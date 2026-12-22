@@ -2,10 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import type { UIMessage } from 'ai';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import type { GraphMutation } from '@secondloop/core';
-import { ChatTextarea } from '@secondloop/ui-canvas';
+import { ChatTextarea, MarkdownProse } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { operatorToken } from '../api.js';
 import { WorkflowAgentTriggerSurface } from './WorkflowAgentTriggerSurface.js';
@@ -429,7 +427,7 @@ function AssistantPart(props: {
   if (part.type === 'text') {
     return (
       <div className="agent-md text-text-primary">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{part.text ?? ''}</ReactMarkdown>
+        <MarkdownProse content={part.text ?? ''} density="drawer" />
       </div>
     );
   }

@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { diffJson, diffText } from './textDiff.js';
+import { diffJson, diffJsonText, diffText } from './textDiff.js';
 import { TextReviewModal } from '../shell/TextReviewModal.js';
 import { JsonReviewModal } from '../shell/JsonReviewModal.js';
 
@@ -245,6 +245,37 @@ describe('JSON 审校弹窗的三个页签', () => {
       React.createElement(JsonReviewModal, jsonModalProps({ initialTab: 'compare', aiOriginal: null }) as never),
     );
     expect(markup).toContain('该产物无 AI 原稿，暂无对比内容');
+  });
+});
+
+describe('diffJsonText 格式化后对比（WP-C1）', () => {
+  it('先 prettyJson 再 diff：紧凑单行的嵌套改动落在自己那一行上', () => {
+    const result = diffJsonText({ a: { x: 1 } }, { a: { x: 2 } });
+    const text = textOf(result.segments);
+    expect(result.count).toBe(1);
+    // 2 空格格式化后有换行，不是把整份 JSON 当一整行判「已修改」。
+    expect(text).toContain('\n');
+    expect(text).toContain('"a": {');
+    expect(text).toContain('"x": ');
+    // 改动收敛到数字本身，而不是整行整块标红。
+    expect(result.segments.some((segment) => segment.type === 'del' && segment.text === '1')).toBe(true);
+    expect(result.segments.some((segment) => segment.type === 'ins' && segment.text.startsWith('2'))).toBe(true);
+  });
+
+  it('相同内容只差排版时 count 为 0', () => {
+    expect(diffJsonText({ a: 1, b: [1, 2] }, { a: 1, b: [1, 2] }).count).toBe(0);
+  });
+
+  it('对象数组的增行按行给出 del / ins，而不是整体标已修改', () => {
+    const result = diffJsonText(
+      { items: [{ title: '一' }] },
+      { items: [{ title: '一' }, { title: '二' }] },
+    );
+    expect(result.count).toBe(1);
+    const text = textOf(result.segments);
+    expect(text).toContain('"title": "一"');
+    expect(text).toContain('"title": "二"');
+    expect(result.segments.some((segment) => segment.type === 'ins')).toBe(true);
   });
 });
 

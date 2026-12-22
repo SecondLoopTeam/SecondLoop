@@ -754,3 +754,151 @@ describe('step model section contrast', () => {
     expect(chip).not.toMatch(/text-accent(?!-ink)/u);
   });
 });
+
+/**
+ * Issue #67: the JSON and Markdown views draw syntax inks, type pills, table headers and
+ * markdown code on their own grounds. Every pair below is small text (11-13px), so the 4.8:1
+ * guard applies. The card's own ground is used where the card draws the text, so a token that
+ * only clears the threshold on white would still fail here.
+ */
+describe('JSON and Markdown rendering tokens', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const issue67Tokens = [
+    '--sl-json-key',
+    '--sl-json-string',
+    '--sl-json-number',
+    '--sl-json-boolean',
+    '--sl-json-null',
+    '--sl-json-pill-bg',
+    '--sl-json-pill-ink',
+    '--sl-json-pill-border',
+    '--sl-json-guide',
+    '--sl-table-header-bg',
+    '--sl-table-border',
+    '--sl-table-stripe',
+    '--sl-table-row-hover',
+    '--sl-md-code-bg',
+    '--sl-md-code-border',
+    '--sl-md-code-ink',
+    '--sl-md-quote-bg',
+    '--sl-md-quote-border',
+    '--sl-md-link',
+  ];
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('defines all 19 issue #67 tokens in the %s theme', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    for (const name of issue67Tokens) {
+      expect(() => token(block, name), name).not.toThrow();
+    }
+  });
+
+  it.each([
+    ['light', ':root', '--sl-card-artifact'],
+    ['dark', '.dark', '--sl-card-artifact'],
+  ])('keeps every JSON syntax ink legible on the %s card ground', (_theme, selector, ground) => {
+    const block = tokenBlock(css, selector);
+    for (const ink of [
+      '--sl-json-key',
+      '--sl-json-string',
+      '--sl-json-number',
+      '--sl-json-boolean',
+      '--sl-json-null',
+    ]) {
+      expect(contrast(token(block, ink), token(block, ground)), ink).toBeGreaterThanOrEqual(
+        MIN_RATIO,
+      );
+    }
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s null ink legible on a hovered table row', (_theme, selector) => {
+    // The tree/table highlight is the tightest ground a null prints on: 4.86:1 light /
+    // 4.84:1 dark in the design, so it is pinned rather than assumed.
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-json-null'), token(block, '--sl-table-row-hover')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s type pill legible on its own ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-json-pill-ink'), token(block, '--sl-json-pill-bg')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s markdown code legible on its code ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-md-code-ink'), token(block, '--sl-md-code-bg')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s markdown link legible on the card ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-md-link'), token(block, '--sl-card-artifact')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s quote legible on its quote ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-text-secondary'), token(block, '--sl-md-quote-bg')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps the %s table header legible on its header ground', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-text-primary'), token(block, '--sl-table-header-bg')),
+    ).toBeGreaterThanOrEqual(MIN_RATIO);
+  });
+
+  it('maps the JSON/table/markdown tokens into Tailwind theme variables', () => {
+    const theme = tokenBlock(css, '@theme inline');
+    for (const name of [
+      '--color-json-key: var(--sl-json-key);',
+      '--color-json-string: var(--sl-json-string);',
+      '--color-json-number: var(--sl-json-number);',
+      '--color-json-boolean: var(--sl-json-boolean);',
+      '--color-json-null: var(--sl-json-null);',
+      '--color-json-pill-bg: var(--sl-json-pill-bg);',
+      '--color-json-pill-ink: var(--sl-json-pill-ink);',
+      '--color-json-pill-border: var(--sl-json-pill-border);',
+      '--color-json-guide: var(--sl-json-guide);',
+      '--color-table-header-bg: var(--sl-table-header-bg);',
+      '--color-table-border: var(--sl-table-border);',
+      '--color-table-stripe: var(--sl-table-stripe);',
+      '--color-table-row-hover: var(--sl-table-row-hover);',
+      '--color-md-code-bg: var(--sl-md-code-bg);',
+      '--color-md-code-border: var(--sl-md-code-border);',
+      '--color-md-code-ink: var(--sl-md-code-ink);',
+      '--color-md-quote-bg: var(--sl-md-quote-bg);',
+      '--color-md-quote-border: var(--sl-md-quote-border);',
+      '--color-md-link: var(--sl-md-link);',
+    ]) {
+      expect(theme).toContain(name);
+    }
+  });
+});

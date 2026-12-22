@@ -116,7 +116,49 @@ export {
   previewKindFor,
   textHead,
 } from './artifact-preview.js';
-export type { ArtifactPreviewView, JsonField, PreviewKind } from './artifact-preview.js';
+export type {
+  ArtifactPreviewView,
+  JsonField,
+  PreviewDensity,
+  PreviewKind,
+} from './artifact-preview.js';
+
+export { ArtifactPreview } from './ArtifactPreview.js';
+export type { ArtifactPreviewProps } from './ArtifactPreview.js';
+export { FileRow } from './FileRow.js';
+export type { FileRowProps } from './FileRow.js';
+export { JsonSummary } from './JsonSummary.js';
+export type { JsonSummaryProps } from './JsonSummary.js';
+export { ARRAY_PAGE_SIZE, JsonTreeView } from './JsonTreeView.js';
+export type { JsonTreeViewProps } from './JsonTreeView.js';
+export { MarkdownProse } from './MarkdownProse.js';
+export type { MarkdownProseProps } from './MarkdownProse.js';
+export { MediaFrame } from './MediaFrame.js';
+export type { MediaFrameProps } from './MediaFrame.js';
+
+export {
+  OBJECT_ARRAY_MAX_COLUMNS,
+  describeNode,
+  isObjectArray,
+  listBadge,
+  objectArrayCell,
+  objectArrayColumns,
+  objectBadge,
+  prettyJson,
+  setAtPath,
+  summarizeScalar,
+  validateJson,
+} from './json-shape.js';
+export type {
+  ArrayShape,
+  JsonNodeKind,
+  JsonShape,
+  JsonValidation,
+  ObjectShape,
+  ScalarSummary,
+  ScalarTag,
+  ScalarType,
+} from './json-shape.js';
 
 export { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, layoutGraph } from './layout.js';
 export type { LayoutGraphOptions } from './layout.js';

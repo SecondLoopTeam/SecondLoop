@@ -844,6 +844,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       status?: string;
       executions?: Array<{ nodeId: string; state: string; attempt?: number }>;
       graph?: unknown;
+      artifacts?: unknown[];
     } = {},
   ) {
     const runRow = {
@@ -858,8 +859,9 @@ describe('GET /runs/:runId run-data derivations', () => {
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
     };
 
-    // Only the `runs` table has rows; every other read (executions, results, approvals,
-    // artifacts) is empty for this view. The `select(fields)` form is `runNumberFor`'s
+    // Only the tables named here have rows; every other read (results, approvals) is empty
+    // for this view. `artifacts` is opt-in so a case can give a node a primary product and
+    // exercise the URLs derived from it. The `select(fields)` form is `runNumberFor`'s
     // `count(*)`; it goes through a self-join, so give it an `innerJoin` hop before resolving
     // a fixed ordinal. These cases do not assert the ordinal, but the query must not throw.
     const countChain = {
@@ -878,7 +880,9 @@ describe('GET /runs/:runId run-data derivations', () => {
               ? chainFor([runRow])
               : table === nodeExecutions
                 ? chainFor(over.executions ?? [])
-                : chainFor([]),
+                : table === artifactsTable
+                  ? chainFor(over.artifacts ?? [])
+                  : chainFor([]),
         };
       },
     };
@@ -1073,6 +1077,71 @@ describe('GET /runs/:runId run-data derivations', () => {
     const art = nodes.get('art-1');
     expect(art?.['state']).toBe('aborted');
     expect(art?.['awaitingApproval']).toBeUndefined();
+  });
+
+  // AC-4 (Issue #67): every primary artifact kind gets a save-as `downloadUrl`, while the
+  // inline `artifactUrl` stays limited to browser-fetchable media. A json/markdown/text
+  // product previously had neither — `artifactUrl` was undefined by design for text kinds —
+  // so its card download button stayed permanently disabled.
+  function primaryRow(
+    type: 'json' | 'markdown' | 'text' | 'image' | 'video',
+    storageUri = `sl://local/ws/ws-test/runs/run-1/art-1/1/artifact.${type}`,
+  ) {
+    return {
+      id: 'a1',
+      runId: 'run-1',
+      workspaceId: 'ws-test',
+      nodeId: 'art-1',
+      attempt: 1,
+      inputHash: 'h',
+      type,
+      summary: '产物',
+      storageUri,
+      sizeBytes: 12,
+      origin: 'run',
+      manifestUri: null,
+      previewMeta: null,
+    };
+  }
+
+  const EXT: Record<'json' | 'markdown' | 'text', string> = {
+    json: 'json',
+    markdown: 'md',
+    text: 'txt',
+  } as const;
+
+  it.each(['json', 'markdown', 'text'] as const)(
+    'gives a %s primary artifact a downloadUrl but no inline artifactUrl',
+    async (type) => {
+      const nodes = await fetchNodes(undefined, { artifacts: [primaryRow(type)] });
+      const art = nodes.get('art-1');
+      const url = art?.['downloadUrl'] as string;
+      expect(url).toContain('download=1');
+      // The name is the node label (`产物`) plus the canonical extension for the kind.
+      expect(decodeURIComponent(url)).toContain(`name=产物.${EXT[type]}`);
+      // The inline field keeps its old, narrower meaning: absent for text kinds.
+      expect(art?.['artifactUrl']).toBeUndefined();
+    },
+  );
+
+  it.each(['image', 'video'] as const)(
+    'gives an %s primary artifact both artifactUrl and downloadUrl',
+    async (type) => {
+      const nodes = await fetchNodes(undefined, { artifacts: [primaryRow(type)] });
+      const art = nodes.get('art-1');
+      // Browser-fetchable media still get the inline URL, unchanged.
+      expect(art?.['artifactUrl']).toBeDefined();
+      const url = art?.['downloadUrl'] as string;
+      expect(url).toContain('download=1');
+      expect(decodeURIComponent(url)).toContain(`name=产物.${type === 'image' ? 'png' : 'mp4'}`);
+    },
+  );
+
+  it('leaves downloadUrl undefined for a node with no primary artifact', async () => {
+    const nodes = await fetchNodes();
+    expect(nodes.get('entry')?.['downloadUrl']).toBeUndefined();
+    expect(nodes.get('step-1')?.['downloadUrl']).toBeUndefined();
+    expect(nodes.get('art-1')?.['downloadUrl']).toBeUndefined();
   });
 });
 

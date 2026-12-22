@@ -4,7 +4,15 @@ import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyMutations, validateGraph } from '@secondloop/core';
-import type { ArtifactNode, GraphIR, RunView, SkillSummary, StepNode } from '@secondloop/core';
+import type {
+  ArtifactNode,
+  ArtifactPreviewResponse,
+  GraphIR,
+  MediaKind,
+  RunView,
+  SkillSummary,
+  StepNode,
+} from '@secondloop/core';
 import type { BrokenLink, LinkingAction, SkillOption } from '@secondloop/ui-canvas';
 import { NodeDetailDrawer } from './NodeDetailDrawer.js';
 import type { NodeDetailDrawerProps, DrawerTab } from './NodeDetailDrawer.js';
@@ -1275,5 +1283,197 @@ describe('执行记录 auto-follow', () => {
     expect(panel.scrollTop).toBe(900);
     expect(panel.getAttribute('data-follow-tail')).toBe('true');
     expect(panel.parentElement?.querySelector('[data-jump-to-latest="true"]')).toBeNull();
+  });
+});
+
+/*
+ * WP-B (Issue #67 AC-1/AC-2/AC-4): the artifact drawer body is the shared `ArtifactPreview`
+ * at drawer density, not a bespoke switch. These lock what that means in the rendered DOM —
+ * a JSON artifact is a real collapsible tree, a markdown one is a real table, and the
+ * download button carries a save-as URL with the right extension — plus the "no second
+ * full-screen review button" rule.
+ */
+
+function mediaGraph(media: MediaKind): GraphIR {
+  const base = graph();
+  return {
+    ...base,
+    nodes: base.nodes.map((node) =>
+      node.id === 'art-1'
+        ? { ...(node as ArtifactNode), dataType: { ...(node as ArtifactNode).dataType, media } }
+        : node,
+    ),
+  };
+}
+
+function mediaRun(
+  media: MediaKind,
+  opts: { downloadUrl?: string; artifactUrl?: string } = {},
+): RunView {
+  const base = runView();
+  return {
+    ...base,
+    nodes: base.nodes.map((node) =>
+      node.nodeId === 'art-1'
+        ? {
+            ...node,
+            ...(opts.artifactUrl === undefined ? { artifactUrl: undefined } : { artifactUrl: opts.artifactUrl }),
+            ...(opts.downloadUrl === undefined ? {} : { downloadUrl: opts.downloadUrl }),
+            artifact: node.artifact === undefined ? undefined : { ...node.artifact, type: media },
+          }
+        : node,
+    ),
+  };
+}
+
+function previewFor(media: MediaKind): ArtifactPreviewResponse {
+  if (media === 'json') {
+    return {
+      artifactId: 'a1',
+      media,
+      json: { ok: true },
+      url: '/storage/obj',
+      sizeBytes: 10,
+    };
+  }
+  return { artifactId: 'a1', media, text: '正文', url: '/storage/obj', sizeBytes: 10 };
+}
+
+function drawerNode(
+  media: MediaKind,
+  opts: {
+    run?: RunView;
+    preview?: ArtifactPreviewResponse;
+    withPreview?: boolean;
+  } = {},
+): React.ReactElement {
+  const g = mediaGraph(media);
+  const node = g.nodes.find((candidate) => candidate.id === 'art-1') as ArtifactNode;
+  return (
+    <NodeDetailDrawer
+      {...baseProps(node)}
+      graph={g}
+      run={opts.run ?? mediaRun(media, { artifactUrl: undefined })}
+      previews={opts.withPreview === false ? {} : { 'art-1': opts.preview ?? previewFor(media) }}
+    />
+  );
+}
+
+describe('artifact drawer preview body (WP-B)', () => {
+  it('renders a JSON artifact as the shared collapsible tree, with paging for a big array', async () => {
+    const preview: ArtifactPreviewResponse = {
+      artifactId: 'a1',
+      media: 'json',
+      json: {
+        meta: { title: '示例' },
+        tags: ['a', 'b', 'c'],
+        big: Array.from({ length: 50 }, (_, index) => index),
+      },
+      url: '/storage/a.json',
+      sizeBytes: 120,
+    };
+    const container = await mount(drawerNode('json', { preview }));
+
+    // The full tree, not the card's field summary.
+    expect(container.querySelector('[data-json-tree="drawer"]')).not.toBeNull();
+    expect(container.textContent).toContain('列表 · 3 项');
+
+    // Expand a folded nested branch and fold it again.
+    const expandMeta = container.querySelector('button[aria-label="展开 meta"]') as HTMLButtonElement;
+    expect(expandMeta).not.toBeNull();
+    act(() => expandMeta.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-json-path="$.meta.title"]')).not.toBeNull();
+    const collapseMeta = container.querySelector('button[aria-label="折叠 meta"]') as HTMLButtonElement;
+    act(() => collapseMeta.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-json-path="$.meta.title"]')).toBeNull();
+
+    // The 50-entry array is paged, not dumped: expanding it offers 展开更多.
+    const expandBig = container.querySelector('button[aria-label="展开 big"]') as HTMLButtonElement;
+    act(() => expandBig.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    const loadMore = container.querySelector('[data-json-load-more="true"]');
+    expect(loadMore).not.toBeNull();
+    expect(loadMore?.textContent).toContain('展开更多');
+  });
+
+  it('typesets a markdown artifact into a real table, never raw pipe syntax', async () => {
+    const preview: ArtifactPreviewResponse = {
+      artifactId: 'a1',
+      media: 'markdown',
+      text: '| 名称 | 数量 |\n| --- | --- |\n| 冷萃 | 2 |',
+      url: '/storage/x.md',
+      sizeBytes: 40,
+    };
+    const container = await mount(drawerNode('markdown', { preview }));
+    expect(container.querySelector('[data-markdown-prose="drawer"]')).not.toBeNull();
+    expect(container.querySelector('table')).not.toBeNull();
+    expect(container.textContent).not.toContain('|---|');
+    expect(container.textContent).toContain('冷萃');
+  });
+
+  it('downloads text-like artifacts with a save-as URL and the correct extension', async () => {
+    const cases: Array<{ media: MediaKind; ext: string }> = [
+      { media: 'json', ext: 'json' },
+      { media: 'markdown', ext: 'md' },
+      { media: 'text', ext: 'txt' },
+    ];
+    for (const { media, ext } of cases) {
+      // No run downloadUrl: the drawer must still derive a *named* save-as URL with the
+      // canonical extension (the old fallback used only the bare label).
+      const container = await mount(drawerNode(media));
+      const button = container.querySelector('[data-download-url]');
+      expect(button, `download button for ${media}`).not.toBeNull();
+      const raw = button?.getAttribute('data-download-url') ?? '';
+      const url = decodeURIComponent(raw);
+      expect(url).toContain('download=1');
+      expect(url).toContain('name=');
+      expect(url).toContain('小红书首图文案');
+      expect(url.endsWith(`.${ext}`)).toBe(true);
+      // The button is enabled because a real URL exists.
+      expect((button as HTMLButtonElement).disabled).toBe(false);
+    }
+  });
+
+  it("prefers the backend's downloadUrl when the run view carries one", async () => {
+    const backendUrl = '/storage/obj?download=1&name=%E5%B0%8F%E7%BA%A2%E4%B9%A6.json';
+    const container = await mount(
+      drawerNode('json', { run: mediaRun('json', { artifactUrl: undefined, downloadUrl: backendUrl }) }),
+    );
+    const button = container.querySelector('[data-download-url]');
+    expect(button?.getAttribute('data-download-url')).toBe(backendUrl);
+  });
+
+  it('restores the album counter and image alt for a multi-image artifact (P2-3)', async () => {
+    const base = mediaRun('image', { artifactUrl: undefined });
+    const run: RunView = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.nodeId === 'art-1'
+          ? { ...node, mediaUrls: ['/storage/a.png', '/storage/b.png', '/storage/c.png'] }
+          : node,
+      ),
+    };
+    const preview: ArtifactPreviewResponse = {
+      artifactId: 'a1',
+      media: 'image',
+      url: '/storage/a.png',
+      sizeBytes: 10,
+    };
+    const container = await mount(drawerNode('image', { run, preview }));
+
+    // The drawer regained what the shared single-image body dropped: the album count...
+    expect(container.querySelector('[data-image-count="true"]')?.textContent).toContain(
+      '共 3 张图片',
+    );
+    // ...and an `alt` of the node's readable label on the shown frame, sourced from node.label.
+    const img = container.querySelector('[data-media-frame="image"] img') as HTMLImageElement | null;
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('alt')).toBe('小红书首图文案');
+  });
+
+  it('shows exactly one review entry point and never a second full-screen button', () => {
+    const html = render(artifact());
+    // One bottom "展开审校 / 编辑" primary button, and no added top "全屏审校" control.
+    expect(html.split('展开审校 / 编辑').length - 1).toBe(1);
+    expect(html).not.toContain('全屏审校');
   });
 });

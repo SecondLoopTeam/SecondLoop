@@ -9,9 +9,9 @@ import type {
 } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
 import {
+  ArtifactPreview,
   artifactPreviewView,
   cacheHitCount,
-  describeRunError,
   stepDurationMs,
   totalRunDurationMs,
   totalRunTokens,
@@ -146,94 +146,6 @@ function SourceInputView(props: { input: SourceInput }) {
       ) : null}
     </div>
   );
-}
-
-/**
- * A preview body, mirroring the drawer's renderer so the panel and the drawer show an
- * artifact the same way (image, video, audio, file, JSON fields, or plain text).
- */
-function PreviewBody(props: {
-  view: ReturnType<typeof artifactPreviewView>;
-  label: string;
-  mediaUrls: readonly string[] | undefined;
-}) {
-  const { view, label } = props;
-  if (view.loading) {
-    return (
-      <div className="flex h-20 items-center justify-center rounded border border-border bg-surface font-body-sm text-body-sm text-text-muted">
-        读取内容中…
-      </div>
-    );
-  }
-  if (view.error !== undefined) {
-    return (
-      <div className="rounded border border-danger/40 bg-danger-soft px-2 py-1 font-body-sm text-body-sm text-danger-ink">
-        {describeRunError(view.error)}
-      </div>
-    );
-  }
-  switch (view.kind) {
-    case 'image': {
-      const urls =
-        props.mediaUrls !== undefined && props.mediaUrls.length > 0
-          ? props.mediaUrls
-          : view.imageUrl === undefined
-            ? []
-            : [view.imageUrl];
-      if (urls.length === 0) {
-        return <div className="flex h-20 items-center justify-center text-text-muted">暂无图片</div>;
-      }
-      return <img alt={label} className="max-h-40 w-full rounded object-contain" src={urls[0]} />;
-    }
-    case 'video':
-      return view.mediaUrl === undefined ? (
-        <div className="flex h-20 items-center justify-center text-text-muted">暂无视频</div>
-      ) : (
-        <video className="max-h-40 w-full rounded object-contain" src={view.mediaUrl} controls preload="metadata" />
-      );
-    case 'audio':
-      return view.mediaUrl === undefined ? null : <audio className="w-full" src={view.mediaUrl} controls />;
-    case 'file':
-      return (
-        <div className="flex items-center gap-2 rounded border border-border bg-surface px-2 py-1">
-          <Icon name="picture_as_pdf" size={16} className="shrink-0 text-accent" />
-          <span className="min-w-0 flex-1 truncate font-body-sm text-body-sm text-text-primary">
-            {view.fileName ?? label}
-          </span>
-          <span className="shrink-0 font-mono-sm text-mono-sm text-text-secondary">{view.sizeLabel}</span>
-        </div>
-      );
-    case 'json':
-      return (
-        <div className="space-y-1 rounded border border-border bg-surface p-2 font-mono-sm text-mono-sm">
-          {(view.jsonFields ?? []).length === 0
-            ? (view.lines ?? []).map((line, index) => (
-                <p key={String(index)} className="break-words">
-                  {line}
-                </p>
-              ))
-            : (view.jsonFields ?? []).map((field) => (
-                <div
-                  key={field.key}
-                  className="flex items-baseline justify-between gap-2 border-b border-border/40 py-0.5 last:border-b-0"
-                >
-                  <span className="shrink-0 text-text-secondary">{field.key}</span>
-                  <span className="min-w-0 truncate text-right text-text-primary">{field.value}</span>
-                </div>
-              ))}
-        </div>
-      );
-    default:
-      return (
-        <div className="whitespace-pre-wrap break-words rounded border border-border bg-surface p-2 font-body-sm text-body-sm text-text-primary">
-          {(view.lines ?? []).join('\n').trim() === '' ? (
-            <span className="text-text-muted">暂无内容</span>
-          ) : (
-            (view.lines ?? []).join('\n')
-          )}
-        </div>
-      );
-  }
 }
 
 export function RunDataPanel(props: RunDataPanelProps) {
@@ -438,6 +350,7 @@ export function RunDataPanel(props: RunDataPanelProps) {
       media: artifact.type,
       sizeBytes: artifact.sizeBytes,
       ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
+      ...(node.downloadUrl === undefined ? {} : { downloadUrl: node.downloadUrl }),
       ...(artifact.summary === '' ? {} : { summary: artifact.summary }),
       preview,
       previewError: error,
@@ -445,7 +358,11 @@ export function RunDataPanel(props: RunDataPanelProps) {
       textLines: 20,
       fromCache: node.fromCache === true,
     });
-    return <PreviewBody view={view} label={artifact.summary} mediaUrls={node.mediaUrls} />;
+    // Give an image the node's readable label so its `alt` is not empty, the same way the
+    // inspector drawer labels its frame (`view.fileName` is what MediaFrame draws as alt).
+    const labelledView =
+      view.kind === 'image' ? { ...view, fileName: nodeLabelOf(graph, node.nodeId) } : view;
+    return <ArtifactPreview view={labelledView} density="drawer" />;
   };
 
   const renderInputs = () => {

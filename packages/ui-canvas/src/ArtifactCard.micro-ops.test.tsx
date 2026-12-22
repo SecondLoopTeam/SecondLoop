@@ -432,3 +432,83 @@ describe('empty preview strip is suppressed on terminal products', () => {
     expect(html).toContain('第一行');
   });
 });
+
+/**
+ * Issue #67 F1 fixes: a malformed JSON preview degrades to monospace full text with a
+ * warning notice, a markdown card is labelled `Markdown` (not 「文档」), and overview zoom
+ * draws the compact reference density rather than the full detail card body.
+ */
+describe('artifact preview F1 fixes (Issue #67)', () => {
+  const previewRuntime = (
+    media: 'json' | 'markdown' | 'text',
+    previews: CanvasRuntimeValue['previews'],
+    lod: LodTier = 'detail',
+  ): CanvasRuntimeValue =>
+    runtime(lod, {
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          artifact: envelope({ type: media }),
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+      previews,
+    });
+
+  it('labels a markdown card Markdown in the footer, not 文档', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'markdown' }))),
+      runtime('detail'),
+    );
+    expect(html).toContain('>Markdown<');
+    expect(html).not.toContain('文档');
+  });
+
+  it('degrades malformed JSON to monospace full text with the fallback notice', () => {
+    const raw = Array.from(
+      { length: 8 },
+      (_, index) => `line-${String(index + 1)}: {broken: ${String(index)}}`,
+    ).join('\n');
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
+      previewRuntime('json', {
+        n1: {
+          artifactId: 'art-1',
+          media: 'json',
+          text: raw,
+          url: '/storage/art-1.json',
+          sizeBytes: 120,
+        },
+      }),
+    );
+    expect(html).toContain('JSON 格式异常，已切换原文显示');
+    expect(html).toContain('data-artifact-json-invalid="true"');
+    expect(html).toContain('data-artifact-json-invalid-text="true"');
+    expect(html).toContain('whitespace-pre-wrap');
+    expect(html).toContain('line-8');
+    expect(html).not.toContain('data-json-summary');
+  });
+
+  it('draws the compact reference density at overview zoom', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'markdown' }))),
+      previewRuntime(
+        'markdown',
+        {
+          n1: {
+            artifactId: 'art-1',
+            media: 'markdown',
+            text: '# 标题\n\n正文',
+            url: '/storage/art-1.md',
+            sizeBytes: 30,
+          },
+        },
+        'overview',
+      ),
+    );
+    expect(html).toContain('data-lod="overview"');
+    expect(html).toContain('data-markdown-prose="reference"');
+  });
+});

@@ -32,4 +32,8 @@ describe('review modal preview loading', () => {
     expect(textModal).toContain('预览读取失败');
     expect(modal).toContain('onRetryPreview');
   });
+
+  // The upstream body travelling whole (no 240-character cut before the reference column)
+  // is asserted through rendered DOM in `review-readability.test.tsx` rather than by
+  // matching implementation source text here.
 });

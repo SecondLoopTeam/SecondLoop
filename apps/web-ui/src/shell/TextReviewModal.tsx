@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MediaKind } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
-import { ArtifactDiffView } from '@secondloop/ui-canvas';
+import { ArtifactDiffView, MarkdownProse } from '@secondloop/ui-canvas';
 import { diffText } from '../lib/textDiff.js';
 import { clearLocalDraft, loadLocalDraft, saveLocalDraft } from '../local-draft.js';
 
@@ -26,6 +27,11 @@ export interface TextReviewModalProps {
   label: string;
   /** The artifact's readable body. */
   text: string;
+  /**
+   * The artifact's media kind: `markdown` is typeset as a document, `text` is plain prose
+   * whose line breaks and punctuation are meaning. Omitted means markdown (legacy callers).
+   */
+  media?: MediaKind;
   /** True when the artifact is already a human-edited version. */
   manual: boolean;
   /** `runtime.state === 'waiting_approval' || runtime.awaitingApproval`. */
@@ -34,8 +40,8 @@ export interface TextReviewModalProps {
   previewError?: string;
   /** Retry the failed preview request. */
   onRetryPreview?(): void;
-  /** Two-hop upstream artifacts, flattened to a label plus a short body. */
-  upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
+  /** Two-hop upstream artifacts, flattened to a label plus their full body / JSON. */
+  upstream: ReadonlyArray<import('./ReviewReferenceSidebar.js').UpstreamReferenceView>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
   /** Read-only shared material list (Issue #33); optional so older callers keep working. */
   sharedAssets?: ReadonlyArray<import('./ReviewReferenceSidebar.js').SharedAssetView>;
@@ -69,37 +75,12 @@ export interface TextReviewModalProps {
   draftKey?: string;
 }
 
-/** Structured fields the text artifacts in this product actually carry. */
-const READABLE_KEYS = ['标题', '标签', '封面描述', '正文'] as const;
-
 /** 顶部三页签：可读排版 / 原文编辑 / 对比 AI 原稿。 */
 const TEXT_TABS: ReadonlyArray<{ id: TextReviewTab; label: string }> = [
   { id: 'readable', label: '可读排版' },
   { id: 'raw', label: '原文编辑' },
   { id: 'compare', label: '对比 AI 原稿' },
 ];
-
-/**
- * Split a text body into its labelled fields.
- *
- * The workbench's text artifacts are key-value prose (`标题：…`), so the readable view is
- * derived rather than stored — the artifact stays one text blob, and a step that emits a
- * plain paragraph simply shows as the single "正文" field.
- */
-function splitFields(text: string): Array<{ key: string; value: string }> {
-  const found: Array<{ key: string; value: string }> = [];
-  const rest: string[] = [];
-  for (const line of text.split('\n')) {
-    const match = /^\s*(标题|标签|封面描述)[:：]\s*(.*)$/u.exec(line);
-    if (match !== null) {
-      found.push({ key: match[1] ?? '', value: match[2] ?? '' });
-    } else {
-      rest.push(line);
-    }
-  }
-  if (rest.join('\n').trim() !== '') found.push({ key: '正文', value: rest.join('\n').trim() });
-  return found;
-}
 
 export type TextReviewTab = 'readable' | 'raw' | 'compare';
 
@@ -172,10 +153,6 @@ export function TextReviewModal(props: TextReviewModalProps) {
   );
 
   const changed = draft !== props.text;
-  const fields = splitFields(draft);
-  const title = fields.find((field) => field.key === '标题')?.value;
-  const tags = fields.find((field) => field.key === '标签')?.value;
-  const body = fields.find((field) => field.key === '正文')?.value ?? (title === undefined ? draft : '');
 
   const copyDraft = useCallback(async () => {
     try {
@@ -367,37 +344,25 @@ export function TextReviewModal(props: TextReviewModalProps) {
             className="mx-auto min-h-[320px] w-full max-w-[600px] flex-1 resize-none rounded-xl border border-border bg-surface p-4 font-body-md text-[14px] leading-[24px] text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
           />
         ) : (
-          <div className="mx-auto w-full max-w-[600px] space-y-6">
-            {title === undefined || title === '' ? null : (
-              <h2 className="font-headline-lg text-headline-lg tracking-tight text-text-primary">
-                {title}
-              </h2>
-            )}
-            <div className="space-y-4 font-body-md text-[15px] leading-[26px] text-text-primary">
-              {(body === '' ? draft : body).split(/\n{2,}/u).map((para, index) => (
-                <p key={`${String(index)}-${para.slice(0, 12)}`} className="whitespace-pre-line">
-                  {para}
-                </p>
-              ))}
-            </div>
-            {tags === undefined || tags.trim() === '' ? null : (
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                {tags
-                  .split(/\s+/u)
-                  .filter((tag) => tag !== '')
-                  .map((tag) => (
-                    <span
-                      key={tag}
-                      className="inline-flex items-center rounded-full bg-accent-soft/60 px-2.5 py-1 font-label-md text-label-md text-accent-ink"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-              </div>
-            )}
-            {props.text.trim() === '' ? (
+          /*
+           * Markdown is typeset as a document (GFM tables, headings, lists, quotes, fenced
+           * code) instead of the old `标题：…` field splitting. A plain-text artifact is NOT
+           * markdown: `*`, `_` and `#` are literal characters and a single line break is a
+           * real break, so it is drawn as pre-wrapped text instead of through GFM.
+           */
+          <div className="mx-auto w-full max-w-[600px]">
+            {draft.trim() === '' ? (
               <p className="font-body-sm text-body-sm text-text-muted">这个产物还没有正文。</p>
-            ) : null}
+            ) : props.media === 'text' ? (
+              <div
+                data-plain-text="true"
+                className="whitespace-pre-wrap break-words font-body-md text-body-md leading-relaxed text-text-primary"
+              >
+                {draft}
+              </div>
+            ) : (
+              <MarkdownProse content={draft} density="drawer" />
+            )}
           </div>
         )}
       </main>
@@ -411,4 +376,3 @@ export function TextReviewModal(props: TextReviewModalProps) {
   );
 }
 
-export { READABLE_KEYS };

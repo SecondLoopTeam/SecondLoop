@@ -331,3 +331,75 @@ describe('RunDataPanel expanded', () => {
     expect(waiting?.className).not.toMatch(/text-warning(?!-ink)/);
   });
 });
+
+/*
+ * WP-B (Issue #67): the run-data panel uses the same shared `ArtifactPreview` at drawer
+ * density instead of its own switch, so a JSON artifact is a real collapsible tree and a
+ * markdown one is a real table here too.
+ */
+describe('RunDataPanel shared artifact preview (WP-B)', () => {
+  it('renders a JSON artifact as the shared collapsible tree', async () => {
+    vi.mocked(getArtifactPreview).mockImplementation(async (artifactId) => ({
+      artifactId,
+      media: 'json',
+      json: { rows: [1, 2, 3] },
+      url: '/storage/a.json',
+      sizeBytes: 40,
+    }));
+    const base = runView();
+    const jsonRun: RunView = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.nodeId === 'a-out'
+          ? {
+              ...node,
+              artifact: node.artifact === undefined ? undefined : { ...node.artifact, type: 'json' },
+            }
+          : node,
+      ),
+    };
+    const container = await mount(<RunDataPanel {...props({ run: jsonRun })} />);
+    expect(container.querySelector('[data-json-tree="drawer"]')).not.toBeNull();
+    expect(container.textContent).toContain('列表 · 3 项');
+  });
+
+  it('typesets a markdown artifact into a real table, never raw pipe syntax', async () => {
+    vi.mocked(getArtifactPreview).mockImplementation(async (artifactId) => ({
+      artifactId,
+      media: 'markdown',
+      text: '| a | b |\n| --- | --- |\n| 1 | 2 |',
+      url: '/storage/x.md',
+      sizeBytes: 30,
+    }));
+    const container = await mount(<RunDataPanel {...props()} />);
+    expect(container.querySelector('[data-markdown-prose="drawer"]')).not.toBeNull();
+    expect(container.querySelector('table')).not.toBeNull();
+    expect(container.textContent).not.toContain('|---|');
+  });
+
+  it('gives an image artifact a readable alt from its node label (P2-5)', async () => {
+    vi.mocked(getArtifactPreview).mockImplementation(async (artifactId) => ({
+      artifactId,
+      media: 'image',
+      url: '/storage/pic.png',
+      sizeBytes: 120,
+    }));
+    const base = runView();
+    const imageRun: RunView = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.nodeId === 'a-out'
+          ? {
+              ...node,
+              artifact:
+                node.artifact === undefined ? undefined : { ...node.artifact, type: 'image' },
+            }
+          : node,
+      ),
+    };
+    const container = await mount(<RunDataPanel {...props({ run: imageRun })} />);
+    const img = container.querySelector('[data-media-frame="image"] img');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('alt')).toBe('首图文案');
+  });
+});

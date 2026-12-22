@@ -3,6 +3,8 @@ import type {
   ArtifactPreviewResponse,
   MediaKind,
 } from '@secondloop/core';
+import { describeNode } from './json-shape.js';
+import type { JsonShape } from './json-shape.js';
 
 /**
  * What an artifact card shows of its own content.
@@ -17,6 +19,16 @@ import type {
  */
 
 export type PreviewKind = 'image' | 'video' | 'audio' | 'file' | 'json' | 'text';
+
+/**
+ * How much room a shared preview component has to draw in.
+ *
+ * The card, the inspector drawer and the upstream reference card all show the same artifact
+ * at different sizes. The size is the only thing that differs, so it is one prop rather than
+ * three components; `reference` is the compact upstream card, which is even tighter than the
+ * canvas card.
+ */
+export type PreviewDensity = 'card' | 'drawer' | 'reference';
 
 export function previewKindFor(media: MediaKind): PreviewKind {
   switch (media) {
@@ -45,7 +57,13 @@ export interface JsonField {
 const MAX_JSON_FIELDS = 6;
 const MAX_JSON_VALUE_CHARS = 60;
 
-/** The top-level keys of a JSON artifact, truncated for the card. */
+/**
+ * The top-level keys of a JSON artifact, truncated for legacy callers.
+ *
+ * Kept exported for backwards compatibility (`index.ts` re-exports it); the card's JSON
+ * body now reads the complete value through `JsonSummary` instead of this pre-flattened
+ * field list.
+ */
 export function jsonFields(value: unknown, limit = MAX_JSON_FIELDS): JsonField[] {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return [];
   return Object.entries(value as Record<string, unknown>)
@@ -80,6 +98,14 @@ export function formatBytes(bytes: number): string {
 /** What the card body should be, given the envelope and whatever preview has arrived. */
 export interface ArtifactPreviewView {
   kind: PreviewKind;
+  /**
+   * The source media kind. `kind` collapses markdown and text into one body; the four views
+   * need the distinction back so a markdown artifact is typeset and a plain-text one is not,
+   * and so the footer badge can say `Markdown` rather than `文本`.
+   */
+  media?: MediaKind;
+  /** Structure and counts of the previewed JSON, for the card, tree and review views. */
+  jsonShape?: JsonShape;
   imageUrl?: string;
   /** Video and audio sources. */
   mediaUrl?: string;
@@ -89,7 +115,22 @@ export interface ArtifactPreviewView {
   fileName?: string;
   sizeLabel: string;
   jsonFields?: JsonField[];
+  /**
+   * The complete parsed JSON, so the drawer's tree can walk all of it. `jsonShape` alone is
+   * structure without values, which is enough for a card's counts but not for a tree.
+   */
+  jsonValue?: unknown;
+  /**
+   * The full body text, so a markdown artifact can be typeset rather than shown as a head of
+   * lines. `lines` stays as the truncated compatibility form for existing callers.
+   */
+  content?: string;
   lines?: string[];
+  /**
+   * The preview carried raw JSON text but no parsed value (malformed JSON), so the body must
+   * degrade to the raw text with a warning instead of an empty JSON summary.
+   */
+  jsonInvalid?: boolean;
   /** Set when the preview request itself failed, so the card can say so instead of lying. */
   error?: string;
   loading: boolean;
@@ -102,6 +143,8 @@ export function artifactPreviewView(params: {
   sizeBytes: number;
   /** `RunNodeView.artifactUrl`, already a browser-fetchable path. */
   artifactUrl?: string;
+  /** A signed URL with an attachment disposition; wins over `artifactUrl` when present. */
+  downloadUrl?: string;
   summary?: string;
   preview?: ArtifactPreviewResponse | null;
   previewError?: string | null;
@@ -120,12 +163,14 @@ export function artifactPreviewView(params: {
     fromCache = false,
   } = params;
   const kind = previewKindFor(media);
+  const downloadUrl = params.downloadUrl ?? artifactUrl;
   const base: ArtifactPreviewView = {
     kind,
+    media,
     sizeLabel: formatBytes(sizeBytes),
     loading: previewError == null && loading,
     fromCache,
-    ...(artifactUrl === undefined || artifactUrl === '' ? {} : { downloadUrl: artifactUrl }),
+    ...(downloadUrl === undefined || downloadUrl === '' ? {} : { downloadUrl }),
     ...(previewError == null ? {} : { error: previewError }),
   };
 
@@ -142,12 +187,32 @@ export function artifactPreviewView(params: {
     case 'file':
       return { ...base, ...(summary === undefined ? {} : { fileName: summary }) };
     case 'json': {
+      const shape = preview?.json === undefined ? undefined : describeNode(preview.json);
+      const valuePart = preview?.json === undefined ? {} : { jsonValue: preview.json };
       const fields = preview?.json === undefined ? [] : jsonFields(preview.json);
-      if (fields.length > 0) return { ...base, jsonFields: fields };
-      // A json artifact whose body did not parse still has text worth showing.
+      const shapePart = shape === undefined ? {} : { jsonShape: shape };
+      if (fields.length > 0) return { ...base, ...shapePart, ...valuePart, jsonFields: fields };
+      if (preview?.json === undefined) {
+        if (preview?.text === undefined) return { ...base, ...shapePart, ...valuePart };
+        // A json artifact whose body did not parse still has its raw text worth showing in
+        // full. Flag it so the renderer degrades to monospace prose with a notice instead of
+        // silently drawing an empty summary from the three-line compatibility head.
+        return {
+          ...base,
+          jsonInvalid: true,
+          content: preview.text,
+          lines: textHead(preview.text, 3),
+        };
+      }
+      // Valid JSON with no top-level object fields (e.g. an empty object/array) still keeps
+      // the complete body text when the preview carries it, never only a 3-line head.
       return {
         ...base,
-        ...(preview?.text === undefined ? {} : { lines: textHead(preview.text, 3) }),
+        ...shapePart,
+        ...valuePart,
+        ...(preview.text === undefined
+          ? {}
+          : { content: preview.text, lines: textHead(preview.text, 3) }),
       };
     }
     case 'text':
@@ -155,7 +220,11 @@ export function artifactPreviewView(params: {
         ...base,
         ...(preview?.text === undefined
           ? {}
-          : { lines: textHead(preview.text, params.textLines ?? 5) }),
+          : /*
+             * `content` is the full body and `lines` the compatibility head: a card clamps
+             * its own height, so it needs the whole text to decide whether it overflows.
+             */
+            { content: preview.text, lines: textHead(preview.text, params.textLines ?? 5) }),
       };
   }
 }

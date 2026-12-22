@@ -478,3 +478,108 @@ describe('floating action bar layout', () => {
     expect(html).toContain('whitespace-nowrap shrink-0');
   });
 });
+
+/**
+ * Issue #67 AC-1/AC-2/AC-4 (card surface): the card body is now the shared `ArtifactPreview`
+ * at `card` density, so markdown is typeset, JSON shows its shared counts, and a clamped text
+ * body keeps its full source in a native `title`. The download button keys off
+ * `view.downloadUrl`, which now carries a save-as URL for json/markdown/text so it is no
+ * longer permanently disabled for those kinds.
+ */
+describe('card body delegation and download URL (Issue #67)', () => {
+  function nodeRuntime(over: {
+    media: 'json' | 'markdown' | 'text';
+    downloadUrl?: string;
+    preview?: { text?: string; json?: unknown };
+  }): CanvasRuntimeValue {
+    return runtime('detail', {
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          artifact: {
+            artifactId: 'art-1',
+            runId: 'run-1',
+            nodeId: 'n1',
+            attempt: 1,
+            inputHash: 'hash',
+            type: over.media,
+            summary: '产物',
+            storageUri: 'storage://art-1',
+            sizeBytes: 128,
+          } as never,
+          ...(over.downloadUrl === undefined ? {} : { downloadUrl: over.downloadUrl }),
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+      previews: {
+        n1: {
+          artifactId: 'art-1',
+          media: over.media,
+          url: 'https://files.example/art-1',
+          sizeBytes: 128,
+          ...(over.preview?.text === undefined ? {} : { text: over.preview.text }),
+          ...(over.preview?.json === undefined ? {} : { json: over.preview.json }),
+        } as never,
+      },
+    });
+  }
+
+  /** The opening tag of the button whose only visible label is `text` (not its class). */
+  function buttonOpenTag(html: string, text: string): string {
+    const label = html.indexOf(`>${text}<`);
+    const start = html.lastIndexOf('<button', label);
+    return html.slice(start, label);
+  }
+
+  it('typesets a markdown card, so a GFM table renders as <table> and not raw pipes', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'markdown' }))),
+      nodeRuntime({
+        media: 'markdown',
+        preview: { text: '| 指标 | 值 |\n| --- | --- |\n| 转化 | 12% |' },
+      }),
+    );
+    expect(html).toContain('<table');
+    expect(html).not.toContain('|---|');
+  });
+
+  it('summarises a JSON card with the shared counts badges', () => {
+    const array = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
+      nodeRuntime({ media: 'json', preview: { json: [1, 2, 3] } }),
+    );
+    expect(array).toContain('列表 · 3 项');
+
+    const object = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
+      nodeRuntime({ media: 'json', preview: { json: { name: 'x', age: 3, tags: ['a'] } } }),
+    );
+    expect(object).toContain('{ } 3 字段');
+  });
+
+  it('restores the full plain text in a native title on the clamped text body', () => {
+    const full = '这是一段纯文本预览，卡片会按高度截断显示';
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'text' }))),
+      nodeRuntime({ media: 'text', preview: { text: full } }),
+    );
+    expect(html).toContain('data-artifact-prose="true"');
+    expect(html).toContain(`title="${full}"`);
+  });
+
+  it('keys the 下载 button off view.downloadUrl: enabled with one, disabled without', () => {
+    const withUrl = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
+      nodeRuntime({ media: 'json', downloadUrl: '/artifacts/art-1.json', preview: { json: { a: 1 } } }),
+    );
+    expect(buttonOpenTag(withUrl, '下载')).not.toMatch(/\bdisabled(?!:)/u);
+
+    const withoutUrl = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
+      nodeRuntime({ media: 'json', preview: { json: { a: 1 } } }),
+    );
+    expect(buttonOpenTag(withoutUrl, '下载')).toMatch(/\bdisabled(?!:)/u);
+  });
+});
