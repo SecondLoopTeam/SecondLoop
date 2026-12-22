@@ -9,6 +9,7 @@ import { loadConfig } from './config.js';
 import { createDependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
+import { createModelRoutes } from './model-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
@@ -111,6 +112,9 @@ async function main(): Promise<void> {
 
   app.route('/api', createApiRoutes(deps));
   app.route('/api', createBuildRoutes(deps));
+  // The provider/model centre (Issue #62) is its own module: one registration point here,
+  // injected with the same catalogue `createDependencies` already built for the runtime.
+  app.route('/api', createModelRoutes(deps));
 
   // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
   // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with

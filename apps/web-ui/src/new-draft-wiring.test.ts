@@ -130,7 +130,7 @@ describe('new draft request guard', () => {
       ['handleUploadSharedAssets', 'const handleUploadSharedAssets = useCallback(', 'const handleRevealSecret = useCallback(', 'captureDraftScope()'],
       ['handleRevealSecret', 'const handleRevealSecret = useCallback(', 'const handleSaveSecret = useCallback(', 'captureDraftScope()'],
       ['handleSaveSecret', 'const handleSaveSecret = useCallback(', 'const handleRenameSecret = useCallback(', 'captureDraftScope()'],
-      ['handleRenameSecret', 'const handleRenameSecret = useCallback(', 'const handleSaveSettings = useCallback(', 'captureDraftScope()'],
+      ['handleRenameSecret', 'const handleRenameSecret = useCallback(', 'const handleReplaceArtifact = useCallback(', 'captureDraftScope()'],
       ['loadMoreRuns', 'const loadMoreRuns = useCallback(', 'Toggle 「收藏锁定」', 'hasValidGraphId()'],
       ['submitAgent', 'const submitAgent = useCallback(', 'const handleBlackboardChange = useCallback(', 'hasValidGraphId()'],
       ['handleBlackboardChange', 'const handleBlackboardChange = useCallback(', 'const highlight: FlowHighlight', 'hasValidGraphId()'],

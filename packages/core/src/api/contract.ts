@@ -19,6 +19,26 @@ import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contra
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
+import type {
+  ModelCapabilities,
+  ModelKind,
+  ProviderProtocol,
+  ReasoningEffort,
+  VisionState,
+} from '../models/types.js';
+import type {
+  ModelDefaultsView,
+  ModelView,
+  ProbeResult,
+  ProviderView,
+} from '../ports/catalog.js';
+
+/**
+ * The wire protocol lives in `models/types.ts` now that the model centre owns it; re-exported
+ * here so the existing `import { ProviderProtocol } from '.../api/contract'` call sites keep
+ * working through the Ticket 1 transition.
+ */
+export type { ProviderProtocol };
 
 /**
  * The HTTP surface the workbench and the control plane agree on.
@@ -600,9 +620,6 @@ export interface CreateNodeRequest {
 /** The three model roles the settings dialog configures. */
 export type ProviderRole = 'agent' | 'fast_text' | 'image';
 
-/** Wire protocol. Only `openai` is implemented this cycle; the others save but fail the test. */
-export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
-
 /** The folded advanced block. Every field is optional; an empty field is not sent upstream. */
 export interface AdvancedParams {
   reasoningEffort?: string;
@@ -707,6 +724,132 @@ export interface TestSettingsResponse {
    */
   supportsVision?: 'true' | 'false' | 'unknown';
 }
+
+/* ------------------------------------------------------------------------- *
+ * Issue #62 — provider / model centre HTTP contract (T1-C implements the routes).
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The stable error codes the model-centre routes may return.
+ *
+ * The user-facing message is supplied by the route layer in Chinese; this union is the machine
+ * contract the UI switches on.
+ */
+export type ApiErrorCode =
+  | 'provider_in_use'
+  | 'model_kind_unsupported'
+  | 'default_llm_required'
+  /** The chosen image/tts/... default is of the wrong kind; distinct from a missing llm. */
+  | 'default_kind_mismatch'
+  | 'duplicate_name'
+  | 'duplicate_model'
+  | 'not_found'
+  | 'read_only'
+  | 'invalid_request'
+  | 'conflict'
+  | 'internal_error'
+  | 'gone'
+  /**
+   * Not emitted by the model-centre routes (the catalogue reports an unsupported protocol as
+   * `model_kind_unsupported`). Kept in the union only because the current model-centre UI still
+   * carries a switch arm for it; remove together with that arm.
+   */
+  | 'protocol_unsupported';
+
+/** `GET /api/providers` — the channels plus whether this deployment lets the UI edit them. */
+export interface ProvidersResponse {
+  providers: ProviderView[];
+  writable: boolean;
+}
+
+export interface CreateProviderRequest {
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  /** Omitted/empty means "no key yet". */
+  apiKey?: string;
+  enabled?: boolean;
+  sortOrder?: number;
+}
+
+export interface UpdateProviderRequest {
+  name?: string;
+  protocol?: ProviderProtocol;
+  baseUrl?: string;
+  /** Omitted/empty means "keep the stored key". */
+  apiKey?: string;
+  enabled?: boolean;
+  sortOrder?: number;
+}
+
+/** `GET /api/models` — the model library. */
+export interface ModelsResponse {
+  models: ModelView[];
+}
+
+export interface CreateModelRequest {
+  providerId: string;
+  modelKey: string;
+  displayName: string;
+  kind: ModelKind;
+  /** `undefined`/`null` = inherit the provider protocol; a value overrides it. */
+  protocolOverride?: ProviderProtocol | null;
+  capabilities: ModelCapabilities;
+  defaults?: { reasoningEffort?: ReasoningEffort; temperature?: number };
+  purposeNote?: string;
+  visionState?: VisionState;
+  enabled?: boolean;
+  sortOrder?: number;
+}
+
+export interface UpdateModelRequest {
+  providerId?: string;
+  modelKey?: string;
+  displayName?: string;
+  kind?: ModelKind;
+  protocolOverride?: ProviderProtocol | null;
+  capabilities?: ModelCapabilities;
+  defaults?: { reasoningEffort?: ReasoningEffort; temperature?: number };
+  purposeNote?: string | null;
+  visionState?: VisionState;
+  enabled?: boolean;
+  sortOrder?: number;
+}
+
+/** `POST /api/providers/probe` / `POST /api/models/probe`. */
+export interface ProbeRequest {
+  scope: 'provider' | 'model';
+  providerId: string;
+  modelId?: string;
+  draft?: {
+    protocol: ProviderProtocol;
+    baseUrl: string;
+    apiKey?: string;
+    /** The model key for a model that has not been saved yet ("does this draft model work"). */
+    modelKey?: string;
+    /**
+     * The kind of a not-yet-saved model, so an image draft is probed by generating an image
+     * instead of a chat call. Defaults to the scope/target when omitted.
+     */
+    kind?: ModelKind;
+  };
+}
+
+export type ProbeResponse = ProbeResult;
+
+/** `GET /api/models/defaults` — the workspace's default-model assignment. */
+export interface ModelDefaultsResponse {
+  defaults: ModelDefaultsView;
+}
+
+/**
+ * `PUT /api/models/defaults`. Each slot is optional; an explicit `null` means "clear this
+ * default" (send `undefined`/omit to leave it unchanged). This mirrors the nullable
+ * `ModelDefaultsView` the catalogue port accepts.
+ */
+export type SaveModelDefaultsRequest = {
+  [K in keyof ModelDefaultsView]?: ModelDefaultsView[K] | null;
+};
 
 /** One workflow the workbench can switch between. */
 export interface WorkflowSummary {

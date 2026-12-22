@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 设置中心 - 模型与外观</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "error": "#ba1a1a",
+            "on-secondary-container": "#007230",
+            "outline-variant": "#c3c6d7",
+            "surface-container": "#eaedff",
+            "surface-container-lowest": "#ffffff",
+            "on-surface": "#131b2e",
+            "tertiary-fixed": "#ffdcc3",
+            "on-error-container": "#93000a",
+            "on-primary-fixed-variant": "#003ea8",
+            "outline": "#737686",
+            "error-container": "#ffdad6",
+            "surface-container-high": "#e2e7ff",
+            "inverse-primary": "#b4c5ff",
+            "secondary": "#006e2d",
+            "on-secondary": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "primary-container": "#2563eb",
+            "surface-bright": "#faf8ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-tint": "#0053db",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "inverse-surface": "#283044",
+            "on-tertiary": "#ffffff",
+            "primary-fixed": "#dbe1ff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-error": "#ffffff",
+            "background": "#faf8ff",
+            "secondary-fixed-dim": "#62df7d",
+            "secondary-container": "#7cf994",
+            "on-primary": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "on-tertiary-container": "#ffede1",
+            "on-primary-container": "#eeefff",
+            "surface": "#faf8ff",
+            "on-secondary-fixed": "#002109",
+            "surface-dim": "#d2d9f4",
+            "secondary-fixed": "#7ffc97",
+            "on-surface-variant": "#434655",
+            "surface-container-highest": "#dae2fd",
+            "surface-container-low": "#f2f3ff",
+            "on-background": "#131b2e",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-primary-fixed": "#00174b",
+            "inverse-on-surface": "#eef0ff",
+            "tertiary": "#824500",
+            "tertiary-container": "#a65900",
+            "primary": "#004ac6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    /* Custom subtle scrollbar for high-density workbench */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #c3c6d7;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #737686;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md antialiased selection:bg-primary-fixed selection:text-primary overflow-hidden h-screen flex flex-col">
+<!-- 1. 顶部轻量页头 (高 48px，纯白底，底边 #c3c6d7) -->
+<header class="h-12 bg-surface-container-lowest border-b border-outline-variant px-space-lg flex items-center justify-between shrink-0 z-30">
+<div class="flex items-center gap-3">
+<button class="inline-flex items-center gap-1.5 px-2.5 h-7 rounded-lg text-label-md font-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="arrow_back">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<h1 class="font-headline-sm text-headline-sm font-semibold text-on-surface tracking-tight">设置中心</h1>
+</div>
+<div class="flex items-center gap-1.5 text-body-sm font-body-sm text-on-surface-variant">
+<span>按</span>
+<kbd class="px-1.5 py-0.5 bg-surface-container-low border border-outline-variant rounded-lg font-mono-sm text-mono-sm text-on-surface">Esc</kbd>
+<span>返回工作台，画布状态自动保留</span>
+</div>
+</header>
+<!-- 主体双栏容器 -->
+<div class="flex flex-1 min-h-0 overflow-hidden">
+<!-- 2. 左侧固定 5 分区导航栏 (宽 220px) -->
+<aside class="w-[220px] shrink-0 bg-surface-container-lowest border-r border-outline-variant flex flex-col py-4 px-3 select-none">
+<div class="px-2.5 pb-2 mb-1">
+<span class="font-label-sm text-label-sm text-outline tracking-wider">工作台配置</span>
+</div>
+<nav aria-label="设置分区导航" class="flex flex-col gap-1">
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" href="#env">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="terminal">terminal</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" href="#accounts">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="language">language</span>
+<span>网站账号</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" href="#proxy">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="hub">hub</span>
+<span>网络代理</span>
+</a>
+<!-- 当前高亮选中态：浅蓝底 #dbe1ff、深蓝文字 #004ac6 -->
+<a aria-current="page" class="relative flex items-center gap-2.5 px-2.5 h-8 rounded-lg font-label-md text-label-md bg-primary-fixed text-primary font-semibold transition-colors" href="#models-appearance">
+<span class="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-primary"></span>
+<span class="material-symbols-outlined text-[18px] text-primary" data-icon="tune" style="font-variation-settings: 'FILL' 1;">tune</span>
+<span>模型与外观</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 h-8 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" href="#storage">
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant" data-icon="database">database</span>
+<span>存储管理</span>
+</a>
+</nav>
+</aside>
+<!-- 3. 右侧主内容区 (宽敞留白，无弹窗或侧抽屉遮挡) -->
+<main class="flex-1 overflow-y-auto bg-background">
+<div class="max-w-[1040px] mx-auto px-8 py-7 flex flex-col gap-7">
+<!-- 顶部标题行 + 紧凑外观主题分段切换器 -->
+<div class="flex items-center justify-between">
+<h2 class="font-headline-lg text-headline-lg text-on-surface">模型与外观</h2>
+<!-- 分段切换器：浅色[当前选中，白底蓝字] / 深色 / 跟随系统 -->
+<div aria-label="外观主题切换" class="inline-flex items-center p-0.5 bg-surface-container-low border border-outline-variant rounded-lg" role="group">
+<button class="theme-seg-btn px-3 h-7 rounded-[3px] font-label-md text-label-md bg-surface-container-lowest text-primary font-semibold shadow-sm transition-all" data-theme-option="light" type="button">
+              浅色
+            </button>
+<button class="theme-seg-btn px-3 h-7 rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all" data-theme-option="dark" type="button">
+              深色
+            </button>
+<button class="theme-seg-btn px-3 h-7 rounded-[3px] font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all" data-theme-option="system" type="button">
+              跟随系统
+            </button>
+</div>
+</div>
+<!-- 区块一：系统默认模型 (紧凑双列卡片) -->
+<section class="flex flex-col gap-3">
+<div class="flex items-center justify-between">
+<h3 class="font-headline-sm text-headline-sm text-on-surface">系统默认模型</h3>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl p-4 grid grid-cols-1 md:grid-cols-2 gap-5">
+<!-- 左列：主 Agent 默认模型 -->
+<div class="flex flex-col gap-1.5">
+<div class="flex items-center gap-2">
+<label class="font-title-md text-title-md text-on-surface" for="default-agent-model">主 Agent 默认模型</label>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-primary font-label-sm text-label-sm">必填</span>
+</div>
+<div class="relative">
+<select class="w-full h-8 pl-2.5 pr-8 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 appearance-none cursor-pointer" id="default-agent-model">
+<option selected="" value="claude-sonnet-4-5">Claude Sonnet 4.5 (Anthropic 官方)</option>
+<option value="gpt-5.2">GPT-5.2 (OpenAI 官方)</option>
+<option value="gemini-2.5-flash">Gemini 2.5 Flash (OneAPI 团队中转)</option>
+<option value="deepseek-r1">DeepSeek R1 (OneAPI 团队中转)</option>
+</select>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" data-icon="expand_more">expand_more</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">
+                自动命名、技能优化及未指定模型的轻量步骤将自动以最低思考档位复用此模型
+              </p>
+</div>
+<!-- 右列：默认生图模型 -->
+<div class="flex flex-col gap-1.5">
+<div class="flex items-center gap-2">
+<label class="font-title-md text-title-md text-on-surface" for="default-image-model">默认生图模型</label>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">选填</span>
+</div>
+<div class="relative">
+<select class="w-full h-8 pl-2.5 pr-8 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 appearance-none cursor-pointer" id="default-image-model">
+<option selected="" value="gpt-image-1">GPT-Image-1 (OpenAI 官方)</option>
+<option value="imagen-3">Imagen 3 (OneAPI 团队中转)</option>
+</select>
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" data-icon="expand_more">expand_more</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 区块二：供应商渠道 -->
+<section class="flex flex-col gap-3">
+<div class="flex items-center justify-between gap-4">
+<div class="flex items-baseline gap-3">
+<h3 class="font-headline-sm text-headline-sm text-on-surface">供应商渠道</h3>
+<span class="font-body-sm text-body-sm text-on-surface-variant">支持 OpenAI / Anthropic / Gemini / OpenRouter / 自定义中转</span>
+</div>
+<button class="inline-flex items-center gap-1 px-3 h-7 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors shrink-0" type="button">
+<span>＋ 添加供应商</span>
+</button>
+</div>
+<div class="flex flex-col gap-2">
+<!-- 渠道 1：OpenAI 官方 -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors">
+<div class="flex items-center gap-3 min-w-0">
+<span class="font-title-md text-title-md text-on-surface shrink-0">OpenAI 官方</span>
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant shrink-0">OpenAI 兼容</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">api.openai.com/v1</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-secondary/10 text-secondary font-label-sm text-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>API Key 已配置</span>
+</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">4 个模型</span>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<!-- 启用开关 -->
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-1">
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">测试连通</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">拉取模型</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+</div>
+<!-- 渠道 2：Anthropic 官方 -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors">
+<div class="flex items-center gap-3 min-w-0">
+<span class="font-title-md text-title-md text-on-surface shrink-0">Anthropic 官方</span>
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant shrink-0">Anthropic</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">api.anthropic.com</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-secondary/10 text-secondary font-label-sm text-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>API Key 已配置</span>
+</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">2 个模型</span>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-1">
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">测试连通</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">拉取模型</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+</div>
+<!-- 渠道 3：OneAPI 团队中转 -->
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors">
+<div class="flex items-center gap-3 min-w-0">
+<span class="font-title-md text-title-md text-on-surface shrink-0">OneAPI 团队中转</span>
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant shrink-0">OpenAI 兼容</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant truncate">relay.internal.dev/v1</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-secondary/10 text-secondary font-label-sm text-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>API Key 已配置</span>
+</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">3 个模型</span>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-1">
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">测试连通</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">拉取模型</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" type="button">编辑</button>
+<button class="px-2 h-7 rounded-lg font-label-md text-label-md text-error hover:bg-error-container/40 transition-colors" type="button">删除</button>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 区块三：模型库 -->
+<section class="flex flex-col gap-3 pb-6">
+<h3 class="font-headline-sm text-headline-sm text-on-surface">模型库</h3>
+<!-- 顶部工具条 -->
+<div class="flex flex-wrap items-center justify-between gap-3">
+<!-- 左侧两个 Tab：语言模型 (7) / 生图模型 (2) -->
+<div class="inline-flex items-center gap-1 border-b border-outline-variant">
+<button class="model-tab-btn px-3 py-1.5 font-label-md text-label-md text-primary font-semibold border-b-2 border-primary -mb-px transition-colors" data-tab="llm" type="button">
+                语言模型 (7)
+              </button>
+<button class="model-tab-btn px-3 py-1.5 font-label-md text-label-md text-on-surface-variant hover:text-on-surface border-b-2 border-transparent -mb-px transition-colors" data-tab="image" type="button">
+                生图模型 (2)
+              </button>
+</div>
+<!-- 右侧筛选、搜索与添加按钮 -->
+<div class="flex items-center gap-2">
+<div class="relative">
+<select class="h-7 pl-2.5 bg-surface-container-lowest border border-outline-variant rounded-lg font-label-md text-label-md text-on-surface focus:outline-none focus:border-primary-container appearance-none cursor-pointer pr-8" id="provider-filter" style="background-image: none;">
+<option value="all">全部供应商</option>
+<option value="Anthropic 官方">Anthropic 官方</option>
+<option value="OpenAI 官方">OpenAI 官方</option>
+<option value="OneAPI 团队中转">OneAPI 团队中转</option>
+</select>
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2" data-icon="expand_more">expand_more</span>
+</div>
+<div class="relative">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2" data-icon="search">search</span>
+<input class="h-7 w-48 pl-8 pr-2.5 bg-surface-container-lowest border border-outline-variant rounded-lg font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="model-search" placeholder="搜索模型名或 ID" type="text"/>
+</div>
+<button class="inline-flex items-center gap-1 px-3 h-7 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary transition-colors shrink-0" type="button">
+<span>＋ 添加模型</span>
+</button>
+</div>
+</div>
+<!-- 语言模型列表 (4 条) -->
+<div class="flex flex-col gap-2" id="llm-list">
+<!-- 模型 1：Claude Sonnet 4.5 -->
+<div class="model-row bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-provider="Anthropic 官方" data-search="claude sonnet 4.5 claude-sonnet-4-5">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<span class="font-title-md text-title-md text-on-surface">Claude Sonnet 4.5</span>
+<code class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">claude-sonnet-4-5</code>
+<span class="font-body-sm text-body-sm text-on-surface-variant">· Anthropic 官方</span>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed/60 text-primary font-label-sm text-label-sm">多模态</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">200K</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">思考: 中</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">
+                  擅长复杂工作流编排、网页视觉理解与精细文案改写
+                </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">被 5 个工作流引用</span>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="flex items-center gap-0.5">
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" title="编辑" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="edit">edit</span>
+</button>
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-error hover:bg-error-container/40 transition-colors" title="删除" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="delete">delete</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 模型 2：GPT-5.2 -->
+<div class="model-row bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-provider="OpenAI 官方" data-search="gpt-5.2">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<span class="font-title-md text-title-md text-on-surface">GPT-5.2</span>
+<code class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">gpt-5.2</code>
+<span class="font-body-sm text-body-sm text-on-surface-variant">· OpenAI 官方</span>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed/60 text-primary font-label-sm text-label-sm">多模态</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">256K</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">思考: 高</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">
+                  适合深度推理、多步数据分析与结构化提取
+                </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">被 3 个工作流引用</span>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="flex items-center gap-0.5">
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" title="编辑" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="edit">edit</span>
+</button>
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-error hover:bg-error-container/40 transition-colors" title="删除" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="delete">delete</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 模型 3：Gemini 2.5 Flash -->
+<div class="model-row bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-provider="OneAPI 团队中转" data-search="gemini 2.5 flash gemini-2.5-flash">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<span class="font-title-md text-title-md text-on-surface">Gemini 2.5 Flash</span>
+<code class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">gemini-2.5-flash</code>
+<span class="font-body-sm text-body-sm text-on-surface-variant">· OneAPI 团队中转</span>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-primary-fixed/60 text-primary font-label-sm text-label-sm">多模态</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">1M</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">思考: 低</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">Gemini 协议</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">
+                  高速低成本，适合长文档摘要与常规图文理解
+                </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">被 2 个工作流引用</span>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="flex items-center gap-0.5">
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" title="编辑" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="edit">edit</span>
+</button>
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-error hover:bg-error-container/40 transition-colors" title="删除" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="delete">delete</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 模型 4：DeepSeek R1 -->
+<div class="model-row bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4 hover:border-outline transition-colors" data-provider="OneAPI 团队中转" data-search="deepseek r1 deepseek-r1">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<span class="font-title-md text-title-md text-on-surface">DeepSeek R1</span>
+<code class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">deepseek-r1</code>
+<span class="font-body-sm text-body-sm text-on-surface-variant">· OneAPI 团队中转</span>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">128K</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">思考: 高</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">
+                  纯文本强逻辑推理，不支持图片输入
+                </p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">被 1 个工作流引用</span>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+<div class="flex items-center gap-0.5">
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-low transition-colors" title="编辑" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="edit">edit</span>
+</button>
+<button class="w-7 h-7 inline-flex items-center justify-center rounded-lg text-on-surface-variant hover:text-error hover:bg-error-container/40 transition-colors" title="删除" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="delete">delete</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- 生图模型列表 (默认隐藏，点击 Tab 可切换) -->
+<div class="hidden flex-col gap-2" id="image-list">
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl px-4 py-3 flex items-center justify-between gap-4">
+<div class="flex flex-col gap-1 min-w-0">
+<div class="flex items-center gap-2.5 flex-wrap">
+<span class="font-title-md text-title-md text-on-surface">GPT-Image-1</span>
+<code class="px-1.5 py-0.5 rounded bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">gpt-image-1</code>
+<span class="font-body-sm text-body-sm text-on-surface-variant">· OpenAI 官方</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container-low text-on-surface-variant font-label-sm text-label-sm">1024×1024</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate">高精度指令遵循与文字渲染生图模型</p>
+</div>
+<div class="flex items-center gap-3 shrink-0">
+<span class="px-2 py-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60 font-label-sm text-label-sm text-on-surface-variant">被 2 个工作流引用</span>
+<button aria-checked="true" class="toggle-switch relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-primary-container transition-colors duration-150 focus:outline-none" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-4"></span>
+</button>
+</div>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+<script>
+    // 外观主题分段切换器交互
+    document.querySelectorAll('.theme-seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.theme-seg-btn').forEach(b => {
+          b.classList.remove('bg-surface-container-lowest', 'text-primary', 'font-semibold', 'shadow-sm');
+          b.classList.add('text-on-surface-variant');
+        });
+        btn.classList.add('bg-surface-container-lowest', 'text-primary', 'font-semibold', 'shadow-sm');
+        btn.classList.remove('text-on-surface-variant');
+      });
+    });
+
+    // 开关交互
+    document.querySelectorAll('.toggle-switch').forEach(sw => {
+      sw.addEventListener('click', () => {
+        const checked = sw.getAttribute('aria-checked') === 'true';
+        const knob = sw.querySelector('span');
+        if (checked) {
+          sw.setAttribute('aria-checked', 'false');
+          sw.classList.remove('bg-primary-container');
+          sw.classList.add('bg-outline-variant');
+          knob.classList.remove('translate-x-4');
+          knob.classList.add('translate-x-0');
+        } else {
+          sw.setAttribute('aria-checked', 'true');
+          sw.classList.add('bg-primary-container');
+          sw.classList.remove('bg-outline-variant');
+          knob.classList.add('translate-x-4');
+          knob.classList.remove('translate-x-0');
+        }
+      });
+    });
+
+    // 模型库 Tab 切换
+    const llmList = document.getElementById('llm-list');
+    const imageList = document.getElementById('image-list');
+    document.querySelectorAll('.model-tab-btn').forEach(tab => {
+      tab.addEventListener('click', () => {
+        document.querySelectorAll('.model-tab-btn').forEach(t => {
+          t.classList.remove('text-primary', 'font-semibold', 'border-primary');
+          t.classList.add('text-on-surface-variant', 'border-transparent');
+        });
+        tab.classList.add('text-primary', 'font-semibold', 'border-primary');
+        tab.classList.remove('text-on-surface-variant', 'border-transparent');
+
+        if (tab.dataset.tab === 'llm') {
+          llmList.classList.remove('hidden');
+          llmList.classList.add('flex');
+          imageList.classList.add('hidden');
+          imageList.classList.remove('flex');
+        } else {
+          imageList.classList.remove('hidden');
+          imageList.classList.add('flex');
+          llmList.classList.add('hidden');
+          llmList.classList.remove('flex');
+        }
+      });
+    });
+
+    // 供应商筛选与搜索
+    const providerFilter = document.getElementById('provider-filter');
+    const modelSearch = document.getElementById('model-search');
+    function filterModels() {
+      const provider = providerFilter.value;
+      const query = modelSearch.value.trim().toLowerCase();
+      document.querySelectorAll('.model-row').forEach(row => {
+        const matchProvider = provider === 'all' || row.dataset.provider === provider;
+        const matchQuery = !query || row.dataset.search.includes(query);
+        row.style.display = (matchProvider && matchQuery) ? 'flex' : 'none';
+      });
+    }
+    providerFilter.addEventListener('change', filterModels);
+    modelSearch.addEventListener('input', filterModels);
+  </script>
+</body></html>

@@ -148,6 +148,13 @@
 			"when": 1796274800000,
 			"tag": "0020_proxy_and_antibot",
 			"breakpoints": true
+		},
+		{
+			"idx": 21,
+			"version": "7",
+			"when": 1796278400000,
+			"tag": "0021_provider_catalog",
+			"breakpoints": true
 		}
 	]
 }

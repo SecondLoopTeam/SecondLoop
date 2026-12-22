@@ -20,7 +20,6 @@ import type {
   PreflightAction,
   PreflightItem,
   PreflightReport,
-  ProviderRole,
   RunHistoryEntry,
   RunSummary,
   RunView,
@@ -143,7 +142,6 @@ import {
   revealSharedSecret,
   saveArtifactVersion,
   saveSharedSecret,
-  saveSettings,
   saveWorkbench,
   retryFailedItems,
   sampleTrial,
@@ -155,7 +153,6 @@ import {
   stopBuildJob,
   submitApproval,
   submitRelay,
-  testSettings,
   undoWorkbench,
 } from './api.js';
 import type {
@@ -187,7 +184,6 @@ import {
 import { TrialRunControls } from './shell/TrialRunControls.js';
 import { BatchReviewConsole } from './shell/BatchReviewConsole.js';
 import type { HotInheritView } from './shell/NodeConcurrencyPanel.js';
-import type { SettingsDraft } from './shell/SettingsDialog.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
 import {
@@ -1177,16 +1173,6 @@ export function App() {
     },
     [],
   );
-  const [settingsBusy, setSettingsBusy] = useState(false);
-  const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [testState, setTestState] = useState<
-    Partial<
-      Record<
-        ProviderRole,
-        { busy: boolean; ok?: boolean; message?: string; supportsVision?: 'true' | 'false' | 'unknown' }
-      >
-    >
-  >({});
 
   const [railOpen, setRailOpen] = useState(false);
   /**
@@ -1425,9 +1411,7 @@ export function App() {
         setSettings(next);
         if (!next.ready.agent) openSettings('models');
       })
-      .catch((cause: unknown) => {
-        if (active) setSettingsError(messageOf(cause));
-      });
+      .catch(() => undefined);
     return () => {
       active = false;
     };
@@ -4645,137 +4629,6 @@ export function App() {
     [blackboard, captureDraftScope, graph, isDraftScopeCurrent, preview.revision, reloadAfterConflict, reportError, workbench],
   );
 
-  const handleSaveSettings = useCallback(
-    async (role: ProviderRole, draft: SettingsDraft) => {
-      setSettingsBusy(true);
-      setSettingsError(null);
-      try {
-        const saved = await saveSettings({
-          role,
-          protocol: draft.protocol,
-          baseUrl: draft.baseUrl,
-          defaultModel: draft.defaultModel,
-          ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
-          inheritAgent: draft.inheritAgent,
-          advancedParams: draft.advancedParams,
-        });
-        setSettings(saved.settings);
-        // Cap1 (Issue #25): a save now returns the freshly probed vision verdict, so mirror it
-        // into the test-state the dialog reads for the three-state badge. A text-only model is
-        // still saved successfully — this only updates the badge.
-        const savedView =
-          role === 'agent'
-            ? saved.settings.agent
-            : role === 'fast_text'
-              ? saved.settings.fastText
-              : saved.settings.image;
-        if (savedView.supportsVision !== undefined) {
-          const supportsVision = savedView.supportsVision;
-          setTestState((current) => ({
-            ...current,
-            [role]: { ...current[role], busy: false, supportsVision },
-          }));
-        }
-      } catch (cause) {
-        setSettingsError(messageOf(cause));
-      } finally {
-        setSettingsBusy(false);
-      }
-    },
-    [],
-  );
-
-  /**
-   * Save every slot the dialog is holding, then close it.
-   *
-   * A slot the operator never touched still gets written: it carries the values the dialog
-   * loaded, so the write is a no-op on the server's side but keeps one code path instead of
-   * a dirty-tracking scheme. An empty slot is skipped — writing an empty base URL would
-   * fail validation for a channel the operator deliberately left unconfigured.
-   */
-  const handleSaveAllSettings = useCallback(
-    async (drafts: Record<ProviderRole, SettingsDraft>) => {
-      setSettingsBusy(true);
-      setSettingsError(null);
-      try {
-        let saved = settings;
-        for (const role of ['agent', 'fast_text', 'image'] as const) {
-          const draft = drafts[role];
-          if (draft.baseUrl.trim() === '' || draft.defaultModel.trim() === '') continue;
-          saved = (
-            await saveSettings({
-              role,
-              protocol: draft.protocol,
-              baseUrl: draft.baseUrl,
-              defaultModel: draft.defaultModel,
-              ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
-              inheritAgent: draft.inheritAgent,
-              advancedParams: draft.advancedParams,
-            })
-          ).settings;
-        }
-        setSettings(saved);
-        // Save-all commits every slot at once; mirror the freshly returned verdicts into the
-        // test-state the dialog reads, replacing any older test entry (including its message)
-        // so a prior draft's result cannot shadow the saved badge next time it opens.
-        if (saved !== null) {
-          setTestState((current) => {
-            const next = { ...current };
-            const savedViews = [
-              ['agent', saved.agent],
-              ['fast_text', saved.fastText],
-              ['image', saved.image],
-            ] as const;
-            for (const [role, view] of savedViews) {
-              if (view.supportsVision === undefined) {
-                delete next[role];
-              } else {
-                next[role] = { busy: false, supportsVision: view.supportsVision };
-              }
-            }
-            return next;
-          });
-        }
-        setView('workbench');
-      } catch (cause) {
-        setSettingsError(messageOf(cause));
-      } finally {
-        setSettingsBusy(false);
-      }
-    },
-    [settings],
-  );
-
-  const handleTestSettings = useCallback(async (role: ProviderRole, draft: SettingsDraft) => {
-    setTestState((current) => ({ ...current, [role]: { busy: true } }));
-    try {
-      // The draft, not the saved row: the button sits under the fields it is testing.
-      const result = await testSettings(role, {
-        protocol: draft.protocol,
-        baseUrl: draft.baseUrl,
-        defaultModel: draft.defaultModel,
-        ...(draft.apiKey === '' ? {} : { apiKey: draft.apiKey }),
-        advancedParams: draft.advancedParams,
-      });
-      setTestState((current) => ({
-        ...current,
-        [role]: {
-          busy: false,
-          ok: result.ok,
-          message: result.message,
-          ...(result.supportsVision === undefined
-            ? {}
-            : { supportsVision: result.supportsVision }),
-        },
-      }));
-    } catch (cause) {
-      setTestState((current) => ({
-        ...current,
-        [role]: { busy: false, ok: false, message: messageOf(cause) },
-      }));
-    }
-  }, []);
-
   /**
    * Replace an artifact with a local file.
    *
@@ -6902,17 +6755,9 @@ export function App() {
         <SettingsCenter
           section={settingsSection}
           onSectionChange={setSettingsSection}
-          settings={settings}
           theme={theme.preference}
           onThemeChange={theme.choose}
-          onSave={(role, draft) => void handleSaveSettings(role, draft)}
-          onSaveAll={(drafts) => void handleSaveAllSettings(drafts)}
-          onTest={(role, draft) => void handleTestSettings(role, draft)}
-          testState={testState}
           onClose={closeSettings}
-          firstRun={settings !== null && !settings.ready.agent}
-          busy={settingsBusy}
-          error={settingsError}
           browserProfiles={browserProfiles}
           onReloadBrowserProfiles={reloadBrowserProfiles}
           {...(settingsFocusProfileKey === undefined

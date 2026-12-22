@@ -1,49 +1,160 @@
-import { describe, expect, it } from 'vitest';
-import { encryptSecret } from '@secondloop/adapters-selfhost';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ModelTarget,
+  ModelView,
+  ProviderProtocol,
+  ProviderView,
+} from '@secondloop/core';
+import { createEnvModelCatalog, type SelfhostModelCatalog } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
-import { classifyVisionProbe } from './settings-routes.js';
 
 /**
- * "Test connection" has to test what the operator is looking at.
+ * The `/api/settings` transition shim (Issue #62, Ticket 1-C).
  *
- * The button sits inside the credential form, so its question is "does what I just typed
- * work". It used to probe only the *saved* row, which answered a different question: a
- * freshly typed wrong key came back `ok: true` because the previous key was still stored,
- * and the operator discovered the mistake on the first real run. That is the silent success
- * the plan forbids by name.
- *
- * These cases drive the real Hono app with a stubbed `fetch`, so the assertion covers the
- * draft parsing, the key reuse and the probe together — none of them is the fix alone.
+ * Two behaviours matter and are pinned here:
+ *  - `GET /settings` derives the old role views from the new catalogue, so the run-gate
+ *    (`ready.agent`) and the legacy per-role shape describe the same configuration the model
+ *    centre writes. `fast_text` is deliberately empty yet `ready.fast_text` is true.
+ *  - `POST /settings/test` maps the old form through the transport, which is what fixes the
+ *    `reasoningEffort`-in-camelCase bug: the upstream must receive `reasoning_effort`, not the
+ *    raw `advancedParams` object the old code spread into the body.
  */
-function harness(probe: (url: string, init: RequestInit) => Response) {
-  const calls: Array<{ url: string; authorization: string; body: string }> = [];
-  // `probeOpenAiCompatible` calls the global `fetch` on purpose: it must hit the endpoint
-  // the operator typed, not whatever the gateway was built with at boot. Stubbing the
-  // global keeps the test on that same path instead of adding a seam only tests use.
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const request = init ?? {};
-    calls.push({
-      url: String(input),
-      authorization: String((request.headers as Record<string, string>)['authorization']),
-      body: String(request.body),
-    });
-    return probe(String(input), request);
-  }) as typeof fetch;
+
+function provider(overrides: Partial<ProviderView> = {}): ProviderView {
+  return {
+    id: 'p1',
+    name: 'OpenAI 官方',
+    protocol: 'openai',
+    baseUrl: 'https://api.example/v1',
+    hasApiKey: true,
+    enabled: true,
+    sortOrder: 0,
+    source: 'db',
+    modelCounts: { llm: 1, image: 0, tts: 0, asr: 0, video: 0 },
+    createdAt: '2024-01-01T00:00:00.000Z',
+    updatedAt: '2024-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function model(overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    id: 'm1',
+    providerId: 'p1',
+    providerName: 'OpenAI 官方',
+    modelKey: 'gpt-4o',
+    displayName: 'GPT-4o',
+    kind: 'llm',
+    protocol: 'openai',
+    protocolInherited: true,
+    capabilities: {
+      vision: 'true',
+      toolCall: true,
+      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      inputModalities: ['text', 'image'],
+      outputModalities: ['text'],
+    },
+    defaults: { reasoningEffort: 'high', temperature: 0.7 },
+    visionState: 'true',
+    enabled: true,
+    sortOrder: 0,
+    source: 'db',
+    ...overrides,
+  };
+}
+
+/** A target the fake catalogue hands back from `resolve`, matching the saved model. */
+function target(overrides: Partial<ModelTarget> = {}): ModelTarget {
+  return {
+    modelId: 'm1',
+    providerId: 'p1',
+    providerName: 'OpenAI 官方',
+    modelKey: 'gpt-4o',
+    displayName: 'GPT-4o',
+    kind: 'llm',
+    protocol: 'openai',
+    capabilities: {
+      vision: 'true',
+      toolCall: true,
+      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      inputModalities: ['text', 'image'],
+      outputModalities: ['text'],
+    },
+    defaults: { reasoningEffort: 'high' },
+    enabled: true,
+    ...overrides,
+  };
+}
+
+interface CatalogStub {
+  providers?: ProviderView[];
+  models?: ModelView[];
+  defaults?: { llmModelId?: string; imageModelId?: string };
+  secrets?: { llm?: string; image?: string };
+}
+
+function fakeCatalog(
+  stub: CatalogStub = {},
+): SelfhostModelCatalog & { probeInputs: unknown[] } {
+  const providers = stub.providers ?? [provider()];
+  const models = stub.models ?? [model()];
+  const defaults = stub.defaults ?? { llmModelId: 'm1' };
+  const probeInputs: unknown[] = [];
+  const resolve = async (ref: string): Promise<ModelTarget | null> => {
+    if (ref === 'default:llm') {
+      return defaults.llmModelId === undefined
+        ? null
+        : target({ modelId: defaults.llmModelId });
+    }
+    if (ref === 'default:image') {
+      return defaults.imageModelId === undefined
+        ? null
+        : target({ modelId: defaults.imageModelId, kind: 'image' });
+    }
+    return null;
+  };
+  const resolveSecret = async (ref: string) => {
+    if (ref === 'default:image') return { apiKey: stub.secrets?.image ?? 'image-key', baseUrl: 'https://api.example/v1' };
+    return { apiKey: stub.secrets?.llm ?? 'stored-llm-key', baseUrl: 'https://api.example/v1' };
+  };
+  return {
+    writable: true,
+    listProviders: async () => providers,
+    listModels: async () => models,
+    readDefaults: async () => defaults,
+    resolve,
+    resolveSecret,
+    // Unused by the settings shim.
+    createProvider: async () => provider(),
+    updateProvider: async () => provider(),
+    deleteProvider: async () => ({ deleted: true }),
+    createModel: async () => model(),
+    updateModel: async () => model(),
+    deleteModel: async () => ({ deleted: true }),
+    probe: async (input: unknown) => {
+      probeInputs.push(input);
+      return { ok: true, message: 'ok' };
+    },
+    writeDefaults: async (patch: unknown) => patch,
+    listForAgent: async () => [],
+    capabilities: async () => null,
+    ready: async () => [],
+    probeInputs,
+  } as unknown as SelfhostModelCatalog & { probeInputs: unknown[] };
+}
+
+function appWith(
+  catalog: SelfhostModelCatalog & { probeInputs?: unknown[] },
+): ReturnType<typeof createApiRoutes> {
   const deps = {
     config: {
       workspaceId: 'ws-test',
       signingSecret: 'secret',
-      llm: {
-        baseUrl: 'https://env.example/v1',
-        apiKey: 'env-key',
-        defaultModel: 'env-model',
-      },
+      llm: { baseUrl: 'https://env.example/v1', apiKey: 'env-key', defaultModel: 'env-model' },
       imageModel: 'gpt-image-2',
     },
     db: {
-      // `createCredentialResolver` reads a row per role; none exist, so the environment
-      // values are the stored configuration.
       select: () => {
         const chain = {
           from: () => chain,
@@ -61,405 +172,269 @@ function harness(probe: (url: string, init: RequestInit) => Response) {
     durableRunner: { runner: { sendHumanSignal: async () => {} } },
     sandbox: { abortJob: async () => {}, killJob: async () => {} },
     repository: { getActiveJobId: async () => null },
+    catalog,
   } as unknown as Dependencies;
-  return { app: createApiRoutes(deps), calls };
+  return createApiRoutes(deps);
 }
 
-function post(body: unknown): Request {
+function get(path: string): Request {
+  return new Request(`http://127.0.0.1${path}`, { headers: { authorization: 'Bearer test' } });
+}
+
+describe('GET /settings (shim over the catalogue)', () => {
+  it('derives the agent view from the default llm model and channel', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(get('/settings'));
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      agent: {
+        protocol: string;
+        baseUrl: string;
+        defaultModel: string;
+        hasApiKey: boolean;
+        supportsVision?: string;
+        advancedParams: { reasoningEffort?: string; temperature?: number };
+      };
+      ready: { agent: boolean; fastText: boolean; image: boolean };
+    };
+    expect(body.agent.protocol).toBe('openai');
+    expect(body.agent.baseUrl).toBe('https://api.example/v1');
+    expect(body.agent.defaultModel).toBe('gpt-4o');
+    expect(body.agent.hasApiKey).toBe(true);
+    expect(body.agent.supportsVision).toBe('true');
+    // `defaults` reverse-maps into the legacy `advancedParams`.
+    expect(body.agent.advancedParams).toEqual({ reasoningEffort: 'high', temperature: 0.7 });
+    expect(body.ready.agent).toBe(true);
+  });
+
+  it('keeps fast_text empty but ready when the default llm resolves (fast steps run on it)', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(get('/settings'));
+    const body = (await response.json()) as {
+      fastText: { defaultModel: string; baseUrl: string; hasApiKey: boolean };
+      ready: { fastText: boolean };
+    };
+    expect(body.fastText.defaultModel).toBe('');
+    expect(body.fastText.baseUrl).toBe('');
+    expect(body.fastText.hasApiKey).toBe(false);
+    // fast_text shares the agent condition: a resolved default llm makes both ready.
+    expect(body.ready.fastText).toBe(true);
+  });
+
+  it('reports agent and fast_text both not ready when no default llm is set', async () => {
+    const app = appWith(fakeCatalog({ defaults: {} }));
+    const response = await app.request(get('/settings'));
+    const body = (await response.json()) as { ready: { agent: boolean; fastText: boolean } };
+    expect(body.ready.agent).toBe(false);
+    // A workflow containing only light steps must not slip past the preflight gate (P1-5).
+    expect(body.ready.fastText).toBe(false);
+  });
+
+  it('renders environment-only configuration as a read-only env source', async () => {
+    const envCatalog = createEnvModelCatalog({
+      baseUrl: 'https://env.example/v1',
+      apiKey: 'env-key',
+      model: 'env/llm-model',
+      imageModel: 'env/image-model',
+    });
+    const app = appWith(envCatalog);
+    const response = await app.request(get('/settings'));
+    const body = (await response.json()) as {
+      agent: { source: string; defaultModel: string; baseUrl: string };
+      image: { source: string; defaultModel: string };
+      ready: { agent: boolean; image: boolean };
+    };
+    expect(body.agent.source).toBe('env');
+    expect(body.agent.defaultModel).toBe('env/llm-model');
+    expect(body.agent.baseUrl).toBe('https://env.example/v1');
+    expect(body.image.source).toBe('env');
+    expect(body.ready.agent).toBe(true);
+    expect(body.ready.image).toBe(true);
+  });
+});
+
+describe('PUT /settings is retired', () => {
+  it('answers 410 with a pointer to the new interface', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      new Request('http://127.0.0.1/settings', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+        body: JSON.stringify({ role: 'agent' }),
+      }),
+    );
+    expect(response.status).toBe(410);
+    const body = (await response.json()) as { message: string };
+    expect(body.message).toContain('新的模型与渠道接口');
+  });
+});
+
+/* ------------------------------------------------------------------------- *
+ * POST /settings/test
+ * ------------------------------------------------------------------------- */
+
+/** A valid OpenAI-compatible stream so the SDK's `streamText` sees text + finish. */
+function chatSse(): Response {
+  const payload =
+    `data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n` +
+    `data: [DONE]\n\n`;
+  return new Response(payload, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+interface RecordedCall {
+  url: string;
+  authorization: string;
+  body: Record<string, unknown>;
+}
+
+function recordFetch(): RecordedCall[] {
+  const calls: RecordedCall[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof init?.body === 'string' ? init.body : '{}';
+    calls.push({
+      url: String(input),
+      authorization: String((init?.headers as Record<string, string> | undefined)?.['authorization'] ?? ''),
+      body: JSON.parse(raw) as Record<string, unknown>,
+    });
+    return chatSse();
+  }) as typeof fetch;
+  return calls;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function postTest(body: unknown): Request {
   return new Request('http://127.0.0.1/settings/test', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
     body: JSON.stringify(body),
   });
 }
 
-/**
- * A row saved without a key is a normal state, not a corrupt one.
- *
- * `save` writes an empty ciphertext when the operator saves a model name without retyping
- * the key and no row existed yet. `describe` reported that as `hasApiKey: false`, but
- * `resolve` handed the empty string to `decryptSecret`, which threw — and because reading
- * the settings screen resolves every role, one keyless row answered the whole screen with
- * a 500. That is the screen an operator would use to supply the missing key.
- */
-describe('GET /settings', () => {
-  it('reports a keyless row instead of failing the whole screen', async () => {
-    const row = {
-      workspaceId: 'ws-test',
-      provider: 'agent',
-      protocol: 'openai',
-      baseUrl: 'https://ui.example/v1',
-      apiKeyCiphertext: '',
-      defaultModel: 'ui-model',
-      inheritAgent: false,
-      advancedParamsJson: {},
-      updatedAt: new Date(),
-    };
-    const app = createApiRoutes({
-      config: {
-        workspaceId: 'ws-test',
-        signingSecret: 'secret',
-        llm: { baseUrl: '', apiKey: '', defaultModel: '' },
-        imageModel: '',
-      },
-      db: {
-        select: () => {
-          const chain = {
-            from: () => chain,
-            where: () => chain,
-            limit: async () => [row],
-            orderBy: () => chain,
-            then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve([row]).then(resolve),
-          };
-          return chain;
-        },
-      },
-      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
-      workflows: { latest: async () => null, list: async () => [] },
-      workbench: {},
-      durableRunner: { runner: { sendHumanSignal: async () => {} } },
-      sandbox: { abortJob: async () => {}, killJob: async () => {} },
-      repository: { getActiveJobId: async () => null },
-    } as unknown as Dependencies);
-
-    const response = await app.request(
-      new Request('http://127.0.0.1/settings', {
-        headers: { authorization: 'Bearer test' },
-      }),
-    );
-    expect(response.status).toBe(200);
-    const body = (await response.json()) as { agent: { hasApiKey: boolean } };
-    expect(body.agent.hasApiKey).toBe(false);
-  });
-});
-
 describe('POST /settings/test', () => {
-  it('probes the draft key, not the stored one, so a wrong key fails immediately', async () => {
-    const { app, calls } = harness(
-      () => new Response('{"error":"invalid key"}', { status: 401 }),
-    );
-
+  it('never leaks the raw camelCase advancedParams onto the probe body', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog());
     const response = await app.request(
-      post({
+      postTest({
         role: 'agent',
         draft: {
           protocol: 'openai',
           baseUrl: 'https://typed.example/v1',
           defaultModel: 'typed-model',
-          apiKey: 'typed-wrong-key',
+          apiKey: 'typed-key',
+          advancedParams: { reasoningEffort: 'high', temperature: 0.3 },
         },
       }),
     );
 
     const body = (await response.json()) as { ok: boolean; message: string };
-    expect(body.ok).toBe(false);
-    expect(body.message).toContain('401');
-    // The typed endpoint and key are what went out; probing the saved ones is the bug.
-    expect(calls[0]?.url).toBe('https://typed.example/v1/chat/completions');
-    expect(calls[0]?.authorization).toBe('Bearer typed-wrong-key');
-    expect(calls[0]?.body).toContain('typed-model');
+    expect(body.ok).toBe(true);
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat).toBeDefined();
+    expect(chat?.url).toBe('https://typed.example/v1/chat/completions');
+    expect(chat?.authorization).toBe('Bearer typed-key');
+    // The fix: the draft's plain sampling knobs reach the body under their wire names rather
+    // than as the raw `advancedParams` object. A connectivity probe deliberately runs at the
+    // model's lowest reasoning tier (P2-2), so the draft's `high` is not exercised here; the
+    // snake_case reasoning_effort mapping itself is pinned in the transport contract suite.
+    expect(chat?.body['temperature']).toBe(0.3);
+    expect('reasoning_effort' in (chat?.body ?? {})).toBe(false);
+    expect('reasoningEffort' in (chat?.body ?? {})).toBe(false);
+    expect('advancedParams' in (chat?.body ?? {})).toBe(false);
   });
 
-  it('reuses the stored key when the draft leaves it blank', async () => {
-    const { app, calls } = harness(() => new Response('{}', { status: 200 }));
-
+  it('reuses the stored key when the draft leaves the key blank', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog({ secrets: { llm: 'stored-llm-key' } }));
     await app.request(
-      post({
+      postTest({
         role: 'agent',
         draft: {
           protocol: 'openai',
           baseUrl: 'https://typed.example/v1',
           defaultModel: 'typed-model',
-          apiKey: '',
         },
       }),
     );
-
-    // Same rule as `PUT /api/settings`: a blank field means "keep the key I already have".
-    expect(calls[0]?.authorization).toBe('Bearer env-key');
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat?.authorization).toBe('Bearer stored-llm-key');
   });
 
-  it('refuses an unsupported protocol instead of reporting success', async () => {
-    const { app, calls } = harness(() => new Response('{}', { status: 200 }));
+  it('probes the saved default llm when no draft is sent', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog());
+    const response = await app.request(postTest({ role: 'agent' }));
+    const body = (await response.json()) as { ok: boolean };
+    expect(body.ok).toBe(true);
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat?.url).toBe('https://api.example/v1/chat/completions');
+    expect(chat?.body['model']).toBe('gpt-4o');
+  });
 
+  it('rejects an unknown role with 400', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(postTest({ role: 'nope' }));
+    expect(response.status).toBe(400);
+  });
+
+  it('rejects a non-JSON body with a 400 Chinese message instead of throwing (P2-4)', async () => {
+    const app = appWith(fakeCatalog());
     const response = await app.request(
-      post({
-        role: 'agent',
+      new Request('http://127.0.0.1/settings/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+        body: 'this is not json',
+      }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { code: string; message: string };
+    expect(body.code).toBe('invalid_request');
+    expect(body.message).toContain('请求体');
+  });
+
+  it('rejects a JSON null body with a 400 instead of reading properties of null (P2-4)', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      new Request('http://127.0.0.1/settings/test', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+        body: 'null',
+      }),
+    );
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { code: string }).code).toBe('invalid_request');
+  });
+
+  it('probes a saved image role through the catalogue (real image probe, P2-12)', async () => {
+    const catalog = fakeCatalog({ defaults: { llmModelId: 'm1', imageModelId: 'img1' } });
+    const app = appWith(catalog);
+    const response = await app.request(postTest({ role: 'image' }));
+    expect(response.status).toBe(200);
+    expect(catalog.probeInputs).toHaveLength(1);
+    expect(catalog.probeInputs[0]).toMatchObject({ kind: 'model', modelId: 'img1' });
+  });
+
+  it('probes an unsaved image draft as an image model, not a chat call (P2-12)', async () => {
+    const catalog = fakeCatalog();
+    const app = appWith(catalog);
+    const response = await app.request(
+      postTest({
+        role: 'image',
         draft: {
-          protocol: 'anthropic',
-          baseUrl: 'https://api.anthropic.com',
-          defaultModel: 'claude',
-          apiKey: 'x',
+          protocol: 'gemini',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+          defaultModel: 'imagen-3',
         },
       }),
     );
-
-    const body = (await response.json()) as { ok: boolean; message: string };
-    expect(body.ok).toBe(false);
-    expect(body.message).toContain('anthropic');
-    // Nothing was probed: the protocol is rejected before any network call.
-    expect(calls).toHaveLength(0);
-  });
-
-  it('falls back to the saved configuration when no draft is sent', async () => {
-    const { app, calls } = harness(() => new Response('{}', { status: 200 }));
-
-    await app.request(post({ role: 'agent' }));
-
-    expect(calls[0]?.url).toBe('https://env.example/v1/chat/completions');
-    expect(calls[0]?.authorization).toBe('Bearer env-key');
-  });
-});
-
-/**
- * Cap1 (Issue #25): a plain-text ping alone could not tell a multimodal model from a
- * text-only one. `classifyVisionProbe` is the pure decision over the image probe's HTTP
- * outcome; it must never turn an unclassifiable error into a false "no vision".
- */
-describe('classifyVisionProbe (Issue #25 Cap1)', () => {
-  it.each([
-    [200, '', 'true'],
-    [201, 'created', 'true'],
-    [400, 'vision is not supported by this model', 'false'],
-    [422, 'image input is not supported', 'false'],
-    [400, 'Invalid content type image_url', 'false'],
-    [400, 'unknown variant `image_url`, expected `text`', 'false'],
-    [400, 'this model is text-only', 'false'],
-    [400, '该模型不支持图片输入', 'false'],
-    [400, '不支持视觉能力', 'false'],
-    [400, 'Invalid image: exceeds 5MB limit', 'unknown'],
-    [422, 'Invalid image format', 'unknown'],
-    [400, 'Invalid image data', 'unknown'],
-    [400, 'failed to download image: 404', 'unknown'],
-    [400, 'image dimensions must be at most 2048x2048', 'unknown'],
-    [400, 'maximum context length is 8192 tokens', 'unknown'],
-    [422, 'temperature must be between 0 and 2', 'unknown'],
-    [401, 'invalid api key', 'unknown'],
-    [403, 'forbidden: vision not supported', 'unknown'],
-    [429, 'rate limited', 'unknown'],
-    [500, 'internal server error: image unsupported', 'unknown'],
-    [503, 'service unavailable', 'unknown'],
-  ] as const)('status %i detail %s -> %s', (status, detail, expected) => {
-    expect(classifyVisionProbe(status, detail)).toBe(expected);
-  });
-});
-
-describe('POST /settings/test — vision verdict (Issue #25 Cap1)', () => {
-  function draftPost(): Request {
-    return post({
-      role: 'agent',
-      draft: {
-        protocol: 'openai',
-        baseUrl: 'https://typed.example/v1',
-        defaultModel: 'vision-model',
-        apiKey: 'typed-key',
-      },
+    expect(response.status).toBe(200);
+    expect(catalog.probeInputs[0]).toMatchObject({
+      kind: 'model',
+      draft: { protocol: 'gemini', modelKey: 'imagen-3', kind: 'image' },
     });
-  }
-
-  it('returns true when the image probe is accepted', async () => {
-    const { app } = harness(() => new Response('{}', { status: 200 }));
-    const body = (await (await app.request(draftPost())).json()) as {
-      ok: boolean;
-      supportsVision?: string;
-    };
-    expect(body.ok).toBe(true);
-    expect(body.supportsVision).toBe('true');
-  });
-
-  it('returns false when the image probe is explicitly rejected as unsupported', async () => {
-    const { app } = harness((_url, init) =>
-      String(init.body).includes('image_url')
-        ? new Response('vision is not supported by this model', { status: 400 })
-        : new Response('{}', { status: 200 }),
-    );
-    const body = (await (await app.request(draftPost())).json()) as {
-      ok: boolean;
-      supportsVision?: string;
-    };
-    expect(body.ok).toBe(true);
-    expect(body.supportsVision).toBe('false');
-  });
-
-  it('returns unknown for an image-unrelated 400 on the image probe', async () => {
-    const { app } = harness((_url, init) =>
-      String(init.body).includes('image_url')
-        ? new Response('maximum context length exceeded', { status: 400 })
-        : new Response('{}', { status: 200 }),
-    );
-    const body = (await (await app.request(draftPost())).json()) as {
-      ok: boolean;
-      supportsVision?: string;
-    };
-    expect(body.ok).toBe(true);
-    expect(body.supportsVision).toBe('unknown');
-  });
-});
-
-/**
- * Saving a changed agent config must probe and persist, not leave the badge on "待确认"
- * (Issue #25 PM addendum 1). A probe failure must never fail the save.
- */
-describe('PUT /settings — save-triggered vision probe (Issue #25 Cap1)', () => {
-  function saveHarness(
-    probe: (url: string, init: RequestInit) => Response,
-    initialRows: Array<Record<string, unknown>> = [],
-  ) {
-    const calls: Array<{ body: string }> = [];
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-      const request = init ?? {};
-      calls.push({ body: String(request.body) });
-      return probe(String(input), request);
-    }) as typeof fetch;
-    const rows: Array<Record<string, unknown>> = initialRows.map((row) => ({ ...row }));
-    const inserted: Array<Record<string, unknown>> = [];
-    const updated: Array<Record<string, unknown>> = [];
-    const chain = (): unknown => {
-      const node: Record<string, unknown> = {
-        from: () => node,
-        where: () => node,
-        limit: async () => rows,
-        orderBy: () => node,
-        then: (resolve: (rows: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
-      };
-      return node;
-    };
-    const db = {
-      select: () => chain(),
-      insert: () => ({
-        values: (values: Record<string, unknown>) => ({
-          onConflictDoUpdate: async () => {
-            inserted.push(values);
-            const index = rows.findIndex(
-              (row) =>
-                row['workspaceId'] === values['workspaceId'] &&
-                row['provider'] === values['provider'],
-            );
-            if (index === -1) rows.push({ ...values });
-            else rows[index] = { ...rows[index], ...values };
-          },
-        }),
-      }),
-      update: () => ({
-        set: (values: Record<string, unknown>) => ({
-          where: async () => {
-            updated.push(values);
-            for (const row of rows) Object.assign(row, values);
-          },
-        }),
-      }),
-    };
-    const deps = {
-      config: {
-        workspaceId: 'ws-test',
-        signingSecret: 'secret',
-        llm: { baseUrl: 'https://env.example/v1', apiKey: 'env-key', defaultModel: 'env-model' },
-        imageModel: 'gpt-image-2',
-      },
-      db,
-      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
-      workflows: { latest: async () => null, list: async () => [] },
-      workbench: {},
-      durableRunner: { runner: { sendHumanSignal: async () => {} } },
-      sandbox: { abortJob: async () => {}, killJob: async () => {} },
-      repository: { getActiveJobId: async () => null },
-    } as unknown as Dependencies;
-    return { app: createApiRoutes(deps), calls, inserted, updated };
-  }
-
-  function put(body: unknown): Request {
-    return new Request('http://127.0.0.1/settings', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
-      body: JSON.stringify(body),
-    });
-  }
-
-  it('probes the agent config on save and persists the verdict', async () => {
-    const { app, calls, updated } = saveHarness(
-      (_url, init) =>
-        String(init.body).includes('image_url')
-          ? new Response('{}', { status: 200 })
-          : new Response('{}', { status: 200 }),
-    );
-
-    const response = await app.request(
-      put({
-        role: 'agent',
-        protocol: 'openai',
-        baseUrl: 'https://typed.example/v1',
-        defaultModel: 'vision-model',
-        apiKey: 'typed-key',
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    // An image probe was actually sent as part of saving...
-    expect(calls.some((call) => call.body.includes('image_url'))).toBe(true);
-    // ...and the verdict was persisted (the update carries the probed `true`).
-    expect(updated.at(-1)?.['supportsVision']).toBe('true');
-    const body = (await response.json()) as {
-      settings: { agent: { supportsVision?: string } };
-    };
-    expect(body.settings.agent.supportsVision).toBe('true');
-  });
-
-  it('never writes false when the plain-text probe fails first', async () => {
-    const { app, calls, updated } = saveHarness((_url, init) =>
-      String(init.body).includes('image_url')
-        ? new Response('vision is not supported by this model', { status: 400 })
-        : new Response('invalid api key', { status: 401 }),
-    );
-
-    const response = await app.request(
-      put({
-        role: 'agent',
-        protocol: 'openai',
-        baseUrl: 'https://typed.example/v1',
-        defaultModel: 'vision-model',
-        apiKey: 'bad-key',
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    // The image probe is never reached: plain-text connectivity failed first.
-    expect(calls.some((call) => call.body.includes('image_url'))).toBe(false);
-    expect(updated.at(-1)?.['supportsVision']).toBe('unknown');
-    const body = (await response.json()) as {
-      settings: { agent: { supportsVision?: string } };
-    };
-    expect(body.settings.agent.supportsVision).toBe('unknown');
-  });
-
-  it('reuses the stored verdict without probing when the config is unchanged', async () => {
-    const existingRow = {
-      workspaceId: 'ws-test',
-      provider: 'agent',
-      protocol: 'openai',
-      baseUrl: 'https://typed.example/v1',
-      apiKeyCiphertext: encryptSecret('secret', 'typed-key'),
-      defaultModel: 'vision-model',
-      inheritAgent: false,
-      supportsVision: 'true',
-      advancedParamsJson: {},
-      updatedAt: new Date(),
-    };
-    const { app, calls } = saveHarness(() => new Response('{}', { status: 500 }), [existingRow]);
-
-    const response = await app.request(
-      put({
-        role: 'agent',
-        protocol: 'openai',
-        baseUrl: 'https://typed.example/v1',
-        defaultModel: 'vision-model',
-      }),
-    );
-
-    expect(response.status).toBe(200);
-    expect(calls).toHaveLength(0);
-    const body = (await response.json()) as {
-      settings: { agent: { supportsVision?: string } };
-    };
-    expect(body.settings.agent.supportsVision).toBe('true');
   });
 });

@@ -31,6 +31,20 @@ function sseResponse(frames: unknown[]): Response {
       for (const frame of frames) {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
       }
+      // A real provider always closes with a finish reason. Only add one when the case itself
+      // did not, so a case that asserts `finish_reason: 'length'` keeps that verdict.
+      const hasFinish = frames.some((frame) => {
+        const choices = (frame as { choices?: Array<{ finish_reason?: unknown }> }).choices;
+        const reason = choices?.[0]?.finish_reason;
+        return typeof reason === 'string' && reason !== '';
+      });
+      if (!hasFinish) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+          ),
+        );
+      }
       controller.enqueue(encoder.encode('data: [DONE]\n\n'));
       controller.close();
     },
@@ -44,7 +58,9 @@ describe('llm gateway reasoning extraction', () => {
       sseResponse([
         { choices: [{ delta: { reasoning_content: '先想' } }] },
         { choices: [{ delta: { reasoning: '再想' } }] },
-        { choices: [{ delta: { thinking: '继续想' } }] },
+        // A relay that spells the reasoning key `thinking`. The transport's wire hop renames it
+        // to `reasoning_content` before the SDK parser sees it (Issue #62 P1-6).
+        { choices: [{ delta: { thinking: '三想' } }] },
         { choices: [{ delta: { content: '答案' } }] },
         { choices: [{ delta: {} }], usage: { prompt_tokens: 3, completion_tokens: 2 } },
       ]),
@@ -64,10 +80,10 @@ describe('llm gateway reasoning extraction', () => {
       },
     });
 
-    expect(reasoning).toEqual(['先想', '再想', '继续想']);
+    expect(reasoning).toEqual(['先想', '再想', '三想']);
     expect(deltas).toEqual(['答案']);
     expect(result.outputText).toBe('答案');
-    expect(result.reasoningText).toBe('先想再想继续想');
+    expect(result.reasoningText).toBe('先想再想三想');
   });
 
   it('never calls onReasoning and omits reasoningText when the model streams none', async () => {

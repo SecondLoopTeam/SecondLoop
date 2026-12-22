@@ -21,6 +21,8 @@ import type { BrowserAccountEnvironmentPort } from './browser-account.js';
 import type { CredentialPort } from './credentials.js';
 import type { AccessAuditPort } from './audit.js';
 import type { ProxyCredentialPort, ProxySettingsPort } from './proxy.js';
+import type { ModelCatalogPort, ModelResolutionPort } from './catalog.js';
+import type { ReasoningEffort } from '../models/types.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -392,11 +394,33 @@ export interface InvokeFastNodeParams {
   messages: unknown[];
   budget: NodeBudget;
   /**
+   * Which channel profile this call spends.
+   *
+   * - `light` is the 4B lightweight channel: it resolves to the workspace's default language
+   *   model at its `lowestTier` reasoning effort, with temperature omitted.
+   * - `agent` (or absent) resolves to the default language model at the channel's own default
+   *   reasoning tier.
+   *
+   * Priority is: an explicit `modelRef` wins over `profile`; `profile: 'light'` uses the default
+   * llm at its lowest tier; `profile: 'agent'`/absent uses the default llm with its channel
+   * default tier.
+   */
+  profile?: 'agent' | 'light';
+  /**
+   * A per-call reasoning-strength override. When present it wins over the profile/model default.
+   * Typed from `models/types.ts` so the gateway and the settings UI share one vocabulary.
+   */
+  reasoningEffort?: ReasoningEffort;
+  /**
    * Which configured role this call spends.
    *
-   * Absent means `agent`. A fast step is meant to run on the operator's cheap text model
-   * when they configured one, and on the agent's when they did not — collapsing the two
-   * would send every fast step to the expensive model the dialog was told to keep out of it.
+   * @deprecated Ticket 1 transition. Use `profile` instead: `role: 'fast_text'` is exactly
+   * equivalent to `profile: 'light'`, and `role: 'agent'` to `profile: 'agent'`. Retained for
+   * one version so existing call sites keep compiling; T1-A moves every caller off it.
+   *
+   * Absent meant `agent`. A fast step used the operator's cheap text model when configured and
+   * the agent's otherwise — collapsing the two would send every fast step to the expensive
+   * model the dialog was told to keep out of it.
    */
   role?: 'agent' | 'fast_text';
   onDelta: (delta: string) => Promise<void>;
@@ -440,6 +464,11 @@ export interface IssueSandboxProxyTokenParams {
 }
 
 export interface LlmGatewayPort {
+  /**
+   * Run a one-shot completion. `profile` picks the channel: `light` is the 4B fast channel (the
+   * default llm at its lowest reasoning tier, temperature omitted), `agent`/absent uses the
+   * default llm at its channel default tier. See {@link InvokeFastNodeParams.profile}.
+   */
   invokeFastNode(params: InvokeFastNodeParams): Promise<InvokeFastNodeResult>;
   issueSandboxProxyToken(params: IssueSandboxProxyTokenParams): Promise<string>;
 }
@@ -512,8 +541,19 @@ export interface PlatformAdapters {
    */
   environment?: EnvironmentStorePort;
   browserAccount?: BrowserAccountEnvironmentPort;
+  /**
+   * @deprecated Ticket 1 transition. Superseded by `modelCatalog` + `modelResolution`; retained
+   * for one version so the old `/api/settings` shim and its tests keep compiling.
+   */
   credentials?: CredentialPort;
   audit?: AccessAuditPort;
+  /**
+   * Issue #62 provider/model centre ports. Optional so existing construction sites keep
+   * compiling; the selfhost adapter wires both in T1-A. The frozen contracts live in
+   * `./catalog.ts`.
+   */
+  modelCatalog?: ModelCatalogPort;
+  modelResolution?: ModelResolutionPort;
   /**
    * Issue #57 proxy / anti-bot credential port. Optional so existing construction sites keep
    * compiling; M3/M4 wire the self-hosted implementation.
@@ -537,3 +577,4 @@ export * from './credentials.js';
 export * from './audit.js';
 export * from './proxy.js';
 export * from './proxy-rules.js';
+export * from './catalog.js';

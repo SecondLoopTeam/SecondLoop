@@ -72,6 +72,10 @@ export interface CredentialReadiness {
  *
  * `resolve` is the trusted runtime path; `describe` is the dialog path (never a key);
  * `save` / `setSupportsVision` persist changes; `ready` answers "can the workbench run".
+ *
+ * @deprecated Ticket 1 transition. Superseded by `ModelCatalogPort` + `ModelResolutionPort`
+ * (`./catalog.ts`). Retained for one version so the legacy `/api/settings` read shim keeps
+ * working until Ticket 3 switches per-step gating over; do not add new consumers.
  */
 export interface CredentialPort {
   /** The effective configuration for a role, or `null` when the role has no usable key. */

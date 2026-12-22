@@ -5,9 +5,9 @@ import {
   FAKE_UPSTREAM_API_KEY,
   describeLlmGatewayPortContract,
 } from '@secondloop/adapter-tests';
+import type { ModelCapabilities, ModelTarget } from '@secondloop/core';
 import {
   createSelfhostLlmGateway,
-  type LlmCredentialSnapshot,
   type SelfhostLlmGateway,
 } from '../src/llm-gateway.js';
 
@@ -58,7 +58,7 @@ beforeAll(async () => {
       );
       frames.push(
         `data: ${JSON.stringify({
-          choices: [{ delta: {} }],
+          choices: [{ delta: {}, finish_reason: 'stop' }],
           usage: { prompt_tokens: 11, completion_tokens: 8 },
         })}\n\n`,
       );
@@ -105,6 +105,8 @@ afterAll(async () => {
 
 describeLlmGatewayPortContract('selfhost openai-compatible proxy', () => gateway, {
   upstreamApiKey: FAKE_UPSTREAM_API_KEY,
+  // The same gateway also owns the sandbox frame contract (`proxy-stream.ts` parses these bytes).
+  proxy: () => gateway,
 });
 
 describe('Selfhost LLM proxy token', () => {
@@ -157,13 +159,76 @@ describe('Selfhost LLM proxy token', () => {
   });
 });
 
-describe('role routing and advanced params', () => {
+/**
+ * A gateway whose model comes from a hand-built resolution port.
+ *
+ * The production resolution is a database catalogue; here the target is explicit so the request
+ * the gateway puts on the wire can be pinned without a database round-trip.
+ */
+function gatewayWithTarget(params: {
+  baseUrl: string;
+  protocol?: 'openai' | 'anthropic' | 'gemini';
+  capabilities?: ModelCapabilities;
+  defaults?: { reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | 'default'; temperature?: number };
+  kind?: 'llm' | 'image';
+  modelKey?: string;
+}): SelfhostLlmGateway {
+  const target: ModelTarget = {
+    modelId: 'model-under-test',
+    providerId: 'provider-under-test',
+    providerName: 'test channel',
+    modelKey: params.modelKey ?? 'fixture/fast-model',
+    displayName: 'test model',
+    kind: params.kind ?? 'llm',
+    protocol: params.protocol ?? 'openai',
+    capabilities:
+      params.capabilities ?? {
+        vision: 'unknown',
+        toolCall: true,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+    defaults: params.defaults ?? {},
+    enabled: true,
+  };
+  const imageTarget: ModelTarget = {
+    ...target,
+    modelId: 'image-under-test',
+    modelKey: 'fixture/image-model',
+    kind: 'image',
+  };
+  return createSelfhostLlmGateway({
+    llm: {
+      baseUrl: 'http://127.0.0.1:1/v1',
+      apiKey: 'env-agent-key',
+      defaultModel: 'env/agent-model',
+      imageModel: 'env/image-model',
+    },
+    signingSecret: 'test-signing-secret',
+    proxyTokenTtlSec: 60,
+    retryDelayMs: 0,
+    resolution: {
+      resolve: async (ref) => {
+        if (ref === 'default:llm') return target;
+        if (ref === 'default:image') return imageTarget;
+        return ref === target.modelId || ref === target.modelKey ? target : null;
+      },
+      capabilities: async () => target.capabilities,
+      ready: async () => [],
+    },
+    // The endpoint rides with the key: ModelTarget deliberately carries neither.
+    resolveSecret: async () => ({ apiKey: 'agent-key', baseUrl: params.baseUrl }),
+  });
+}
+
+describe('profile routing and the 4B light channel', () => {
   /**
    * A recording chat upstream.
    *
-   * The contract under test is the *wire* request — which endpoint, which key, which model,
-   * which folded parameters — so this observes the actual body rather than trusting a stub
-   * to have been called with the shape the implementation intended.
+   * The contract under test is the *wire* request — endpoint, key, model, folded parameters — so
+   * this observes the actual body rather than trusting a stub to have been called with the shape
+   * the implementation intended.
    */
   async function startChatUpstream(): Promise<{
     baseUrl: string;
@@ -187,7 +252,7 @@ describe('role routing and advanced params', () => {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`);
         res.write(
-          `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`,
         );
         res.end('data: [DONE]\n\n');
       });
@@ -210,71 +275,91 @@ describe('role routing and advanced params', () => {
     };
   }
 
-  function gatewayWithSnapshot(snapshot: LlmCredentialSnapshot): SelfhostLlmGateway {
-    return createSelfhostLlmGateway({
-      llm: {
-        baseUrl: 'http://127.0.0.1:1/v1',
-        apiKey: 'env-agent-key',
-        defaultModel: 'env/agent-model',
-        imageModel: 'env/image-model',
-      },
-      signingSecret: 'test-signing-secret',
-      proxyTokenTtlSec: 60,
-      resolveCredentials: async () => snapshot,
-    });
-  }
-
-  it('sends a fast step to the fast-text role when one is configured', async () => {
-    const agentUpstream = await startChatUpstream();
-    const fastUpstream = await startChatUpstream();
+  it('runs a light call at the model\'s lowest tier and drops the temperature', async () => {
+    const upstream = await startChatUpstream();
     try {
-      const roleGateway = gatewayWithSnapshot({
-        baseUrl: agentUpstream.baseUrl,
-        apiKey: 'agent-key',
-        defaultModel: 'agent/model-large',
-        advancedParams: { reasoningEffort: 'high', temperature: 0.9 },
-        fastTextBaseUrl: fastUpstream.baseUrl,
-        fastTextApiKey: 'fast-key',
-        fastTextModel: 'fast/model-small',
-        fastTextAdvancedParams: { temperature: 0.2 },
-        imageModel: 'agent/image',
+      // A model that cannot stop thinking: its lowest physically expressible tier is `low`.
+      const gateway = gatewayWithTarget({
+        baseUrl: upstream.baseUrl,
+        capabilities: {
+          vision: 'unknown',
+          toolCall: true,
+          reasoning: { supported: true, tiers: ['low', 'medium', 'high'] },
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+        },
+        defaults: { reasoningEffort: 'high', temperature: 0.9 },
       });
 
-      await roleGateway.invokeFastNode({
+      await gateway.invokeFastNode({
         actorId: 'operator',
         modelRef: '',
-        role: 'fast_text',
+        profile: 'light',
         messages: [{ role: 'user', content: 'summarise' }],
         budget: { maxTokens: 256 },
         onDelta: async () => {},
       });
 
-      expect(agentUpstream.requests).toHaveLength(0);
-      const sent = fastUpstream.requests[0];
-      expect(sent?.authorization).toBe('Bearer fast-key');
-      expect(sent?.body['model']).toBe('fast/model-small');
-      // The fast role's own folded block wins; inheriting the agent's would apply a
-      // temperature the operator only set for the expensive model.
-      expect(sent?.body['temperature']).toBe(0.2);
-      expect(sent?.body['reasoning_effort']).toBeUndefined();
+      const sent = upstream.requests[0];
+      expect(sent?.authorization).toBe('Bearer agent-key');
+      expect(sent?.body['model']).toBe('fixture/fast-model');
+      // The main model may run at `high`, but the light channel must not spend that budget.
+      expect(sent?.body['reasoning_effort']).toBe('low');
+      // A thinking request and a temperature are mutually exclusive on some protocols.
+      expect(sent?.body['temperature']).toBeUndefined();
     } finally {
-      await agentUpstream.close();
-      await fastUpstream.close();
+      await upstream.close();
     }
   });
 
-  it('falls back to the agent role when fast-text is not configured', async () => {
-    const agentUpstream = await startChatUpstream();
+  it('keeps the agent profile on the model\'s own default tier and temperature', async () => {
+    const upstream = await startChatUpstream();
     try {
-      const fallbackGateway = gatewayWithSnapshot({
-        baseUrl: agentUpstream.baseUrl,
-        apiKey: 'agent-key',
-        defaultModel: 'agent/model-large',
-        advancedParams: { reasoningEffort: 'medium' },
-        imageModel: 'agent/image',
+      const gateway = gatewayWithTarget({
+        baseUrl: upstream.baseUrl,
+        capabilities: {
+          vision: 'unknown',
+          toolCall: true,
+          reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+        },
+        defaults: { reasoningEffort: 'high', temperature: 0.9 },
       });
 
-      await fallbackGateway.invokeFastNode({
+      await gateway.invokeFastNode({
+        actorId: 'operator',
+        modelRef: '',
+        profile: 'agent',
+        messages: [{ role: 'user', content: 'work' }],
+        budget: { maxTokens: 256 },
+        onDelta: async () => {},
+      });
+
+      const sent = upstream.requests[0];
+      expect(sent?.body['reasoning_effort']).toBe('high');
+      expect(sent?.body['temperature']).toBe(0.9);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it('treats the legacy fast_text role as the light profile', async () => {
+    const upstream = await startChatUpstream();
+    try {
+      const gateway = gatewayWithTarget({
+        baseUrl: upstream.baseUrl,
+        capabilities: {
+          vision: 'unknown',
+          toolCall: true,
+          reasoning: { supported: true, tiers: ['low', 'medium', 'high'] },
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+        },
+        defaults: { reasoningEffort: 'high', temperature: 0.9 },
+      });
+
+      await gateway.invokeFastNode({
         actorId: 'operator',
         modelRef: '',
         role: 'fast_text',
@@ -283,15 +368,31 @@ describe('role routing and advanced params', () => {
         onDelta: async () => {},
       });
 
-      const sent = agentUpstream.requests[0];
-      expect(sent?.authorization).toBe('Bearer agent-key');
-      expect(sent?.body['model']).toBe('agent/model-large');
-      expect(sent?.body['reasoning_effort']).toBe('medium');
-      // Temperature was left blank by the operator, so nothing may be sent: a provider
-      // that never heard of the field rejects the whole call rather than ignoring it.
+      const sent = upstream.requests[0];
+      expect(sent?.body['reasoning_effort']).toBe('low');
       expect(sent?.body['temperature']).toBeUndefined();
     } finally {
-      await agentUpstream.close();
+      await upstream.close();
+    }
+  });
+
+  it('falls back to the default llm when a legacy wire model name does not resolve', async () => {
+    const upstream = await startChatUpstream();
+    try {
+      const gateway = gatewayWithTarget({ baseUrl: upstream.baseUrl });
+      const result = await gateway.invokeFastNode({
+        actorId: 'operator',
+        // A wire name written before the model centre existed is not a `models.id`.
+        modelRef: 'legacy/gpt-4o-mini',
+        profile: 'light',
+        messages: [{ role: 'user', content: 'summarise' }],
+        budget: {},
+        onDelta: async () => {},
+      });
+      expect(result.outputText).toBe('ok');
+      expect(upstream.requests[0]?.body['model']).toBe('fixture/fast-model');
+    } finally {
+      await upstream.close();
     }
   });
 });

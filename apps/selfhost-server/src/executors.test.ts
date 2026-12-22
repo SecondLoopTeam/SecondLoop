@@ -786,8 +786,9 @@ describe('startSandboxStep — step budget (Issue #30)', () => {
 describe('startSandboxStep — vision backfill (Issue #25 Cap1)', () => {
   it('threads the resolved agent vision verdict onto the dispatch payload', async () => {
     const { deps, dispatchSkillJob } = harness();
-    (deps as unknown as { credentialResolver?: unknown }).credentialResolver = {
-      resolve: async () => ({ supportsVision: 'false' }),
+    // The verdict comes from the model catalogue's resolved default llm (Issue #62 P1-4).
+    (deps as unknown as { catalog?: unknown }).catalog = {
+      resolve: async () => ({ capabilities: { vision: 'false' } }),
     };
 
     await startSandboxStep(deps, context());
@@ -796,7 +797,7 @@ describe('startSandboxStep — vision backfill (Issue #25 Cap1)', () => {
     expect(payload.supportsVision).toBe('false');
   });
 
-  it('defaults to unknown when no credential resolver is available', async () => {
+  it('defaults to unknown when no catalogue is available', async () => {
     const { deps, dispatchSkillJob } = harness();
 
     await startSandboxStep(deps, context());

@@ -24,7 +24,7 @@ const TEST_SIGNING_SECRET = 'unit-test-signing-secret';
 function okSse(delta = 'hello', promptTokens = 3, completionTokens = 2): Response {
   const frames =
     `data: ${JSON.stringify({ choices: [{ delta: { content: delta } }] })}\n\n` +
-    `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens } })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens } })}\n\n` +
     'data: [DONE]\n\n';
   const body = new ReadableStream<Uint8Array>({
     start(controller) {

@@ -174,7 +174,7 @@ describe('proxy schema (Issue #57 M1)', () => {
     expect(indexLines).toHaveLength(7);
   });
 
-  it('registers the migration in the drizzle journal as the newest (idx 20)', () => {
+  it('registers the migration in the drizzle journal at idx 20', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string }> };
@@ -185,7 +185,8 @@ describe('proxy schema (Issue #57 M1)', () => {
     expect(journal.entries.map((entry) => entry.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
-    expect(journal.entries.at(-1)?.tag).toBe('0020_proxy_and_antibot');
+    // 0021 appends after this one, so the assertion is on idx, not on "is the last entry".
+    expect(journal.entries.at(-1)?.tag).toBe('0021_provider_catalog');
   });
 
   it('does not put the drizzle splitter token inside a comment', () => {
