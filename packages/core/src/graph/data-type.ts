@@ -17,6 +17,85 @@ export function mediaMatches(upstream: MediaKind, downstream: MediaKind): boolea
   return upstream === downstream;
 }
 
+/** Keys longer than this are compared as ordinary strings instead of being parsed as paths. */
+const MAX_FIELD_PATH_LENGTH = 120;
+
+interface FieldPathSegment {
+  readonly name: string;
+  readonly array: boolean;
+}
+
+interface DeclaredField {
+  readonly normalized: string;
+  readonly segments: readonly FieldPathSegment[] | null;
+}
+
+function normalizeFieldPath(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/**
+ * Parse a canonical field path (`videos[].link`) into segments. Returns `null` for malformed
+ * or overlong keys so callers fall back to ordinary string equality — a hostile key must never
+ * crash the type check.
+ */
+function parseFieldPath(normalized: string): readonly FieldPathSegment[] | null {
+  if (normalized === '' || normalized.length > MAX_FIELD_PATH_LENGTH) return null;
+  const segments: FieldPathSegment[] = [];
+  let index = 0;
+  while (index < normalized.length) {
+    const nameStart = index;
+    while (
+      index < normalized.length &&
+      normalized[index] !== '.' &&
+      normalized[index] !== '[' &&
+      normalized[index] !== ']'
+    ) {
+      index += 1;
+    }
+    const name = normalized.slice(nameStart, index);
+    if (name === '') return null;
+    let array = false;
+    if (normalized[index] === '[') {
+      if (normalized[index + 1] !== ']') return null;
+      array = true;
+      index += 2;
+    }
+    segments.push({ name, array });
+    if (index < normalized.length) {
+      if (normalized[index] !== '.') return null;
+      index += 1;
+      if (index === normalized.length) return null;
+    }
+  }
+  return segments.length === 0 ? null : segments;
+}
+
+/**
+ * A downstream requirement is satisfied by an upstream declaration of the same path or a more
+ * specific descendant path (`videos[].link` satisfies `videos`); declaring only the parent
+ * `videos` does NOT satisfy `videos[].link`. Array markers must agree on every shared segment
+ * where the requirement descends (`videos[].link` is not satisfied by `videos.link`).
+ */
+function isFieldDeclared(requiredKey: string, declaredFields: readonly DeclaredField[]): boolean {
+  const normalizedRequired = normalizeFieldPath(requiredKey);
+  const requiredSegments = parseFieldPath(normalizedRequired);
+  return declaredFields.some((declared) => {
+    if (requiredSegments === null || declared.segments === null) {
+      return declared.normalized === normalizedRequired;
+    }
+    if (requiredSegments.length > declared.segments.length) return false;
+    return requiredSegments.every((required, index) => {
+      const candidate = declared.segments?.[index];
+      if (candidate === undefined || candidate.name !== required.name) return false;
+      if (required.array) return candidate.array;
+      // A non-array requirement only constrains the marker when it descends further.
+      if (index < requiredSegments.length - 1) return !candidate.array;
+      return true;
+    });
+  });
+}
+
 /**
  * The type of one element of a list-typed spec (Issue #52 stage B).
  *
@@ -95,8 +174,12 @@ export function compareDataTypes(
   // Layer 2. Every finding here is a warning: the producer may well emit the field even
   // though its declared type does not name it, and the operator is allowed to know that.
   const missingFields: string[] = [];
+  const declaredFields = Object.keys(upstream.requiredFields ?? {}).map((key) => {
+    const normalized = normalizeFieldPath(key);
+    return { normalized, segments: parseFieldPath(normalized) };
+  });
   for (const field of Object.keys(downstream.requiredFields ?? {})) {
-    if ((upstream.requiredFields ?? {})[field] === undefined) missingFields.push(field);
+    if (!isFieldDeclared(field, declaredFields)) missingFields.push(field);
   }
   if (missingFields.length > 0) {
     diagnostics.push({

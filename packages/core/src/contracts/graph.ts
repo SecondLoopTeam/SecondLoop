@@ -48,8 +48,11 @@ export interface DataTypeSpec {
    *
    * A key is either a plain field name (`title`) or a field path addressing a field inside
    * an array element: the single canonical spelling is `videos[].link`, where `[]` means
-   * "inside each element". A downstream path is satisfied by an upstream declaration of the
-   * same path or a longer prefix of it.
+   * "inside each element". Keys are compared case-insensitively after trimming. A downstream
+   * requirement is satisfied only by an upstream declaration of the same path or a more
+   * specific descendant path (`videos[].link` satisfies `videos`, and
+   * `videos[].link.host` satisfies `videos[].link`); declaring only the parent `videos` does
+   * NOT satisfy `videos[].link`.
    */
   requiredFields?: Record<string, FieldKind>;
   mediaConstraints?: {

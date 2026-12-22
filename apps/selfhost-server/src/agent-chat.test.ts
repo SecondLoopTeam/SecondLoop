@@ -41,7 +41,7 @@ import {
   GRAPH_MUTATION_SHAPES,
   OBJECTIVE_FIDELITY_RULES,
 } from './graph-mutation-contract.js';
-import { PRIVATE_STEP_TUNING_RULES } from './agent.js';
+import { PRIVATE_STEP_TUNING_RULES, REQUIRED_FIELDS_CONTRACT_RULES } from './agent.js';
 
 /**
  * The streaming agent's two halves are tested separately.
@@ -343,6 +343,14 @@ describe('GraphMutation contract is in the prompt and the tool description', () 
   it('the system prompt renders the same objective fidelity rules as the one-shot prompt', () => {
     const prompt = buildSystemPrompt({ kind: 'graph' });
     expect(prompt).toContain(OBJECTIVE_FIDELITY_RULES.join('\n'));
+  });
+
+  it('the system prompt renders the shared requiredFields port contract', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).toContain(REQUIRED_FIELDS_CONTRACT_RULES.join('\n'));
+    expect(prompt).toContain('videos[].link');
+    expect(prompt).toContain('inputs[].dataType.requiredFields');
+    expect(prompt).toContain('outputs[].dataType.requiredFields');
   });
 
   it('documented shapes cover every declared kind', () => {
