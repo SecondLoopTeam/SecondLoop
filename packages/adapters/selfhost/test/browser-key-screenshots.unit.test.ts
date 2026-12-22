@@ -413,8 +413,8 @@ describe('browser step key screenshots: login wall (Issue #52 A-3)', () => {
       `ws/${WORKSPACE}/runs/${RUN}/${NODE}/${ATTEMPT}/shots/login_wall-0.jpg`,
     );
 
-    // Release the parked login so the test leaves no dangling promise.
-    gateway.resumePendingLogin('sess-shot');
+    // Release the parked challenge so the test leaves no dangling promise.
+    gateway.resolveInterruption('sess-shot', 'challenge', 'challenge_solved_once');
     await pending;
   });
 });

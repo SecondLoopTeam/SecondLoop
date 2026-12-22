@@ -70,6 +70,24 @@ describe('internal host detection', () => {
     expect(isBlockedHostLikelyInternal('2001:4860:4860::8888')).toBe(false);
   });
 
+  it('blocks multicast, reserved IPv4 and NAT64 / multicast IPv6 ranges (R4 P2-5)', () => {
+    for (const host of [
+      '224.0.0.1',
+      '239.255.255.250',
+      '240.0.0.1',
+      '255.255.255.255',
+      '64:ff9b::1',
+      '64:ff9b::8.8.8.8',
+      '64:ff9b:1::1',
+      'ff02::1',
+      'ff00::',
+    ]) {
+      expect(isBlockedHostLikelyInternal(host), host).toBe(true);
+    }
+    expect(isBlockedHostLikelyInternal('223.255.255.254')).toBe(false);
+    expect(isBlockedHostLikelyInternal('2001:4860:4860::8888')).toBe(false);
+  });
+
   it('blocks every single-label hostname, not just a hard-coded list', () => {
     for (const host of ['localhost', 'redis', 'secondloop-postgres-1', 'app', 'inngest', 'chrome']) {
       expect(isBlockedHostLikelyInternal(host), host).toBe(true);
@@ -81,6 +99,11 @@ describe('internal host detection', () => {
   it('blocks .internal, .local, .localhost and .home.arpa suffixes', () => {
     for (const host of [
       'metadata.google.internal',
+      'metadata.goog',
+      'foo.metadata.goog',
+      'a.b.metadata.goog',
+      'instance-data',
+      'localhost.localdomain',
       'printer.local',
       'host.docker.internal',
       'gateway.docker.internal',
@@ -89,6 +112,8 @@ describe('internal host detection', () => {
     ]) {
       expect(isBlockedHostLikelyInternal(host), host).toBe(true);
     }
+    expect(isBlockedHostLikelyInternal('example.com')).toBe(false);
+    expect(isBlockedHostLikelyInternal('notmetadata.goog')).toBe(false);
   });
 });
 

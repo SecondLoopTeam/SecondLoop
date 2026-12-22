@@ -6,6 +6,7 @@ import { eq } from 'drizzle-orm';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { approvals, runs } from '@secondloop/db/schema';
 import type {
+  AccessAuditAction,
   BlackboardSnapshot,
   BrowserCheckpointKind,
   BrowserProfileSummary,
@@ -17,6 +18,7 @@ import type {
 import {
   classifyNavigationTarget,
   matchesAllowedDomain,
+  matchesProxyDomainPattern,
   normalizeHostname,
   normalizeOrigin,
   registrableDomain,
@@ -71,6 +73,8 @@ const BROWSER_CHECKPOINT_KINDS: readonly BrowserCheckpointKind[] = [
   'local_network_access',
   'sensitive_action',
   'account_selection',
+  // Issue #57 M5: a slider/captcha "安全验证" handoff (amber takeover bar).
+  'challenge',
 ];
 
 function isBrowserCheckpointKind(value: unknown): value is BrowserCheckpointKind {
@@ -283,6 +287,22 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       })
       .catch(() => undefined);
     return c.json({ error: '仅用户可操作网站登录态与账号环境' }, 403);
+  };
+
+  /**
+   * `device.<domain>` rows are clause-level device-trust state stored in `browser_profiles`.
+   * They are never managed through the legacy website-account profile routes — the operator
+   * views/clears them in the proxy/anti-bot settings section.
+   */
+  const rejectDeviceTrustKey = (c: JsonContext, key: string): Response | null => {
+    if (!key.startsWith('device.')) return null;
+    return c.json(
+      {
+        error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+        code: 'device_trust_key_forbidden',
+      },
+      400,
+    );
   };
 
   const notConfigured = (c: JsonContext): Response =>
@@ -511,6 +531,18 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       const list = await store.listProfiles(identity.workspaceId, identity.actorId);
       candidateKey = list.find((row) => row.id === handle.profileId)?.profileKey;
     }
+    // A caller-supplied `profileKey` on complete-login / interruption-decision must not overwrite
+    // a device-trust row (`device.<domain>`), which only the trust kernel may write.
+    if (candidateKey !== undefined && candidateKey.startsWith('device.')) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
+          code: 'device_trust_key_forbidden',
+        },
+      };
+    }
 
     /** Domains a saved login may carry: the profile's scope, else its own site domain. */
     const scopeForProfile = (profile: BrowserProfileSummary): string[] => {
@@ -639,6 +671,111 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     };
   }
 
+  // --- Device-trust persistence (Issue #57 M5) ---
+
+  /** Device-trust TTL default: 7 days. A workspace config item may override it. */
+  const DEFAULT_DEVICE_TRUST_TTL_SEC = 7 * 24 * 60 * 60;
+  function deviceTrustTtlMs(): number {
+    const configured = deps.config.browserDeviceTrustTtlSec;
+    const sec =
+      typeof configured === 'number' && configured > 0
+        ? configured
+        : DEFAULT_DEVICE_TRUST_TTL_SEC;
+    return sec * 1000;
+  }
+
+  /** The site rule's associated-domain allowlist matching the page host, if any. */
+  async function trustCookieDomainsFor(workspaceId: string, host: string): Promise<string[]> {
+    const proxy = deps.proxy;
+    if (proxy === undefined) return [];
+    try {
+      const rules = await proxy.listRules(workspaceId);
+      // P2-4: reuse the SAME domain-matching engine the egress selector / preflight use, so a
+      // site rule never matches here with a second, subtly different rule set.
+      const match = rules.find(
+        (rule) => rule.enabled !== false && matchesProxyDomainPattern(rule.pattern, host),
+      );
+      return match?.trustCookieDomains ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Persist the session's device trust under `device.<registrableDomain>` (Issue #57 M5).
+   *
+   * Distinct from account login state (`profile.<key>` / `auto.<domain>`): it never overwrites
+   * those keys, and carries a 7-day TTL. Associated-domain trust cookies from the site rule's
+   * `trustCookieDomains` survive the scope filter. Audit carries only the key/domain, never a
+   * value.
+   */
+  async function persistDeviceTrust(
+    identity: Identity,
+    sessionId: string,
+    currentUrl: string | undefined,
+  ): Promise<
+    | { ok: true; profileKey: string; lastVerifiedAt?: string }
+    | { ok: false; reason: string }
+  > {
+    if (store === undefined || provider === undefined) return { ok: false, reason: 'not_configured' };
+    if (currentUrl === undefined) return { ok: false, reason: 'no_url' };
+    let hostname: string;
+    let domain: string | null;
+    try {
+      const parsed = new URL(currentUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, reason: 'non_web_url' };
+      }
+      hostname = normalizeHostname(parsed.hostname);
+      domain = registrableDomain(parsed.hostname);
+    } catch {
+      return { ok: false, reason: 'bad_url' };
+    }
+    if (domain === null || domain === '') return { ok: false, reason: 'local_or_unknown' };
+    const profileKey = `device.${domain}`;
+    const scopeDomains = [domain, `*.${domain}`];
+    const trustCookieDomains = await trustCookieDomainsFor(identity.workspaceId, hostname);
+    const upserted = await store.upsertProfile({
+      workspaceId: identity.workspaceId,
+      ownerActorId: identity.actorId,
+      profileKey,
+      displayName: domain,
+      startUrl: currentUrl,
+      allowedDomains: scopeDomains,
+    });
+    const rawState = await provider.exportState(sessionId, {
+      allowedDomains: scopeDomains,
+      ...(trustCookieDomains.length === 0 ? {} : { trustCookieDomains }),
+      targetUrl: currentUrl,
+    });
+    const state = filterBrowserStateForDomains(rawState, [...scopeDomains, ...trustCookieDomains]);
+    const saved = await store.saveEncryptedState({
+      workspaceId: identity.workspaceId,
+      ownerActorId: identity.actorId,
+      profileKey,
+      expectedVersion: upserted.stateVersion,
+      state,
+      expiresAt: new Date(Date.now() + deviceTrustTtlMs()).toISOString(),
+    });
+    void deps.audit
+      ?.record({
+        workspaceId: identity.workspaceId,
+        actorType: 'user',
+        actorId: identity.actorId,
+        // The core audit enum addition (`browser.trust.save`) belongs to M1.
+        action: 'browser.trust.save' as unknown as AccessAuditAction,
+        targetKind: 'browser_account',
+        targetKey: profileKey,
+        meta: { domain },
+      })
+      .catch(() => undefined);
+    return {
+      ok: true,
+      profileKey,
+      ...(saved.lastVerifiedAt === undefined ? {} : { lastVerifiedAt: saved.lastVerifiedAt }),
+    };
+  }
+
   // --- MCP gateway (self-authenticating; no operator identity) ---
   // GET answers 405 ("no server-to-client stream") and DELETE tears the transport down; the
   // gateway validates the job token on both, so mounting them here is what makes those
@@ -687,6 +824,10 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     ) {
       return c.json({ error: 'profileKey, displayName, startUrl and allowedDomains[] are required' }, 400);
     }
+    // R7 P2-1: device-trust rows (`device.<domain>`) are managed exclusively by the proxy /
+    // anti-bot trust endpoints. Without this guard POST /profiles could still upsert over them.
+    const deviceTrustDenied = rejectDeviceTrustKey(c, body.profileKey);
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const allowedDomains = body.allowedDomains.filter((v): v is string => typeof v === 'string');
     const invalid = validateProfileInput({
       profileKey: body.profileKey,
@@ -720,6 +861,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const profile = await store.getProfile(identity.workspaceId, identity.actorId, c.req.param('key'));
     return profile === null ? c.json({ error: 'not found' }, 404) : c.json({ profile });
   });
@@ -729,6 +872,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const denied = requireHuman(c, identity, c.req.param('key'));
     if (denied !== null) return denied;
     await store.deleteProfile(identity.workspaceId, identity.actorId, c.req.param('key'));
@@ -742,6 +887,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const key = c.req.param('key');
     const denied = requireHuman(c, identity, key);
     if (denied !== null) return denied;
@@ -850,6 +997,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const key = c.req.param('key');
     const denied = requireHuman(c, identity, key);
     if (denied !== null) return denied;
@@ -894,6 +1043,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const key = c.req.param('key');
     const bound = requireBoundIdentity(c, identity);
     if (bound !== null) return bound;
@@ -955,6 +1106,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const bound = requireBoundIdentity(c, identity);
     if (bound !== null) return bound;
     const denied = requireHuman(c, identity, c.req.param('key'));
@@ -982,6 +1135,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const bound = requireBoundIdentity(c, identity);
     if (bound !== null) return bound;
     const denied = requireHuman(c, identity, c.req.param('key'));
@@ -1012,6 +1167,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined || provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
+    const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
+    if (deviceTrustDenied !== null) return deviceTrustDenied;
     const key = c.req.param('key');
     const denied = requireHuman(c, identity, key);
     if (denied !== null) return denied;
@@ -1681,6 +1838,77 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         return c.json({ ok: true, resolved: true, decision: 'resumed' });
       }
 
+      // Issue #57 M5: a slider/captcha "安全验证" handoff. Live Watch's primary button goes
+      // through `trust-now`; this endpoint accepts both buttons: `challenge_solved_trust`
+      // persists device trust with the same kernel as `trust-now` before resuming, while
+      // `challenge_solved_once` deliberately persists nothing.
+      if (kind === 'challenge') {
+        const decision = typeof body.decision === 'string' ? body.decision : '';
+        if (
+          decision !== 'challenge_solved_once' &&
+          decision !== 'challenge_solved_trust' &&
+          decision !== 'stopped'
+        ) {
+          return c.json(
+            { error: 'decision 必须是 challenge_solved_once、challenge_solved_trust 或 stopped' },
+            400,
+          );
+        }
+
+        // P1-9: `challenge_solved_trust` must actually persist the device trust (same kernel as
+        // `/trust-now`) before resuming, so a caller cannot report `trustSaved: true` without a
+        // real write. `challenge_solved_once` deliberately persists nothing.
+        let persisted:
+          | { ok: true; profileKey: string; lastVerifiedAt?: string }
+          | { ok: false; reason: string }
+          | undefined;
+        if (decision === 'challenge_solved_trust' && store !== undefined) {
+          const currentUrl = await currentUrlFor(sessionId);
+          persisted = await persistDeviceTrust(identity, sessionId, currentUrl).catch(
+            (error: unknown) => ({
+              ok: false as const,
+              reason: error instanceof Error ? error.name : 'error',
+            }),
+          );
+          if (!persisted.ok) {
+            // Best-effort: a failed trust save logs only a reason code (never a value) and still
+            // resumes; `trustSaved` reports the real outcome.
+            console.warn(
+              `[browser] device trust save skipped for session ${sessionId}: ${persisted.reason}`,
+            );
+          }
+        }
+
+        const resolved = gateway?.resolveInterruption(sessionId, selector, decision) ?? false;
+        if (!resolved) {
+          return c.json(
+            {
+              error: '该会话当前没有等待中的安全验证断点',
+              code: 'no_pending_interruption',
+            },
+            409,
+          );
+        }
+        await publishCheckpointResolved(sessionId, {
+          ...(checkpointId === undefined ? {} : { checkpointId }),
+          checkpointKind: 'challenge',
+          decision,
+        });
+        // P1-9: an abandoned challenge (`stopped`) must resume the step clock too, or the run's
+        // duration/timeout accounting stays paused forever.
+        resumeStepClockForSession(sessionId);
+        return c.json({
+          ok: true,
+          resolved: true,
+          decision,
+          ...(decision === 'stopped' ? {} : { trustSaved: persisted?.ok === true }),
+          ...(persisted?.ok === true ? { profileKey: persisted.profileKey } : {}),
+          ...(persisted?.ok === true && persisted.lastVerifiedAt !== undefined
+            ? { lastVerifiedAt: persisted.lastVerifiedAt }
+            : {}),
+        });
+      }
+
       if (kind === 'browser_login') {
         if (body.decision !== 'login_completed' && body.decision !== 'resumed') {
           return c.json({ error: 'decision must be login_completed' }, 400);
@@ -1835,6 +2063,99 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       });
       resumeStepClockForSession(sessionId);
       return c.json({ ok: true, resolved: true, decision: body.decision });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  // --- Device-trust handoff (Issue #57 M5) ---
+  // Live View primary button: "已完成验证，记住信任态并继续". Encrypts the session's site
+  // device trust under `device.<domain>` (never over `profile.`/`auto.`) and resumes the
+  // parked challenge in place. Secondary "仅本次继续" goes through interruption-decision.
+  api.post('/sessions/:id/trust-now', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const denied = requireHuman(c, identity, c.req.param('id'));
+    if (denied !== null) return denied;
+    const sessionId = c.req.param('id');
+    const handle = await provider.getSession(sessionId);
+    if (handle === null) return c.json({ error: 'session not found' }, 404);
+    if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    const body = (await c.req.json().catch(() => null)) as {
+      saveTrust?: unknown;
+      checkpointId?: unknown;
+    } | null;
+    const saveTrust = body?.saveTrust !== false;
+    const checkpointId =
+      typeof body?.checkpointId === 'string' && body.checkpointId !== ''
+        ? body.checkpointId
+        : undefined;
+    const selector = checkpointId ?? 'challenge';
+    const outcome = saveTrust ? 'challenge_solved_trust' : 'challenge_solved_once';
+    try {
+      let persisted:
+        | { ok: true; profileKey: string; lastVerifiedAt?: string }
+        | { ok: false; reason: string }
+        | undefined;
+      if (saveTrust && store !== undefined) {
+        const currentUrl = await currentUrlFor(sessionId);
+        persisted = await persistDeviceTrust(identity, sessionId, currentUrl).catch(
+          (error: unknown) => ({
+            ok: false as const,
+            reason: error instanceof Error ? error.name : 'error',
+          }),
+        );
+        if (!persisted.ok) {
+          // R3 P1-9 trust-now contract: an unusable page URL is a caller error (400), not a
+          // silent `trustSaved: false`. The operator must use "仅本次继续" for such a page.
+          if (
+            persisted.reason === 'no_url' ||
+            persisted.reason === 'bad_url' ||
+            persisted.reason === 'non_web_url' ||
+            persisted.reason === 'local_or_unknown'
+          ) {
+            return c.json(
+              { error: '当前页面地址无法保存设备信任态（仅支持 http/https 公网域名）' },
+              400,
+            );
+          }
+          // Any other failure (store/export error) is best-effort and never blocks the resume.
+          // The log carries only a reason code, never a cookie value.
+          console.warn(
+            `[browser] device trust save skipped for session ${sessionId}: ${persisted.reason}`,
+          );
+        }
+      }
+      const resolved = gateway?.resolveInterruption(sessionId, selector, outcome) ?? false;
+      if (!resolved) {
+        return c.json(
+          {
+            error: 'no pending challenge checkpoint for this session',
+            code: 'no_pending_interruption',
+          },
+          409,
+        );
+      }
+      await publishCheckpointResolved(sessionId, {
+        ...(checkpointId === undefined ? {} : { checkpointId }),
+        checkpointKind: 'challenge',
+        decision: outcome,
+      });
+      resumeStepClockForSession(sessionId);
+      return c.json({
+        ok: true,
+        resolved: true,
+        decision: outcome,
+        trustSaved: saveTrust && persisted?.ok === true,
+        ...(persisted?.ok === true ? { profileKey: persisted.profileKey } : {}),
+        ...(persisted?.ok === true && persisted.lastVerifiedAt !== undefined
+          ? { lastVerifiedAt: persisted.lastVerifiedAt }
+          : {}),
+      });
     } catch (error) {
       return fail(c, error);
     }

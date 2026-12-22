@@ -266,7 +266,7 @@ beforeAll(async () => {
     image: IMAGE,
     signingSecret: ROOT_SECRET,
     maxConcurrency: 4,
-    extraAllowedInternalHosts: [testHost],
+    extraAllowedInternalHosts: [{ host: testHost, port }],
     onPointerEvent: (payload) => {
       pointerEvents.push(payload);
     },
@@ -509,13 +509,11 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
     const { gateway } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-waituntil' }));
     try {
-      const startedDcl = Date.now();
       const dcl = await client.callTool('browser_goto', {
         url: `${base}/slow`,
         waitUntil: 'domcontentloaded',
       });
       expect(dcl.isError ?? false).toBe(false);
-      const dclMs = Date.now() - startedDcl;
 
       const startedIdle = Date.now();
       const idle = await client.callTool('browser_goto', {
@@ -525,9 +523,10 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
       expect(idle.isError ?? false).toBe(false);
       const idleMs = Date.now() - startedIdle;
       // The slow image takes 400ms and networkidle adds a 500ms quiet window, so a dropped
-      // waitUntil would land far below this threshold.
-      expect(idleMs).toBeGreaterThanOrEqual(350);
-      expect(idleMs).toBeGreaterThan(dclMs);
+      // waitUntil lands near domcontentloaded (~150ms) and misses this floor. An absolute bound
+      // is used rather than `idleMs > dclMs`: that comparison made the first navigation, which
+      // also pays container + CDP warmup, decide the outcome, and it flaked for that reason.
+      expect(idleMs).toBeGreaterThanOrEqual(900);
     } finally {
       await client.close().catch(() => undefined);
       await gateway.cleanup();

@@ -15,6 +15,7 @@ import {
 } from 'playwright-core';
 import type {
   AccessibleNameSource,
+  AuthWallInfo,
   AuthWallKind,
   BrowserActionResult,
   BrowserExtractMode,
@@ -24,6 +25,7 @@ import type {
   BrowserNewTabInfo,
   BrowserPageSnapshot,
   BrowserPointerPayload,
+  BrowserProviderCapabilities,
   BrowserProviderPort,
   BrowserScreenshotMetadata,
   BrowserSessionHandle,
@@ -31,7 +33,10 @@ import type {
   BrowserSessionStatus,
   BrowserSnapshotCard as CoreBrowserSnapshotCard,
   CreateBrowserSessionParams,
+  DeviceProfileParams,
   IssueLiveViewTicketParams,
+  ProxyEgressSelection,
+  ProxyRuleView,
   SerializedBrowserState,
 } from '@secondloop/core';
 import {
@@ -44,13 +49,26 @@ import {
 import type { RepositoryDb } from '@secondloop/db';
 import { browserSessions } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
-import type { DockerEngine } from './docker.js';
+import type { DockerEngine, ContainerSpec } from './docker.js';
 import {
-  classifyBrowserTarget,
   createLocalAccessController,
   type LocalAccessDecision,
   type LocalAccessRequest,
 } from './browser-local-access.js';
+import {
+  egressTierFor,
+  guardEgressTarget,
+  type EgressResolver,
+  type EgressTier,
+} from './egress-guard.js';
+import {
+  EGRESS_DEFAULT_CONTAINER_PORT,
+  EGRESS_DEFAULT_RELAY_HOST,
+  EGRESS_DEFAULT_RELAY_PORT,
+  EGRESS_HOST_GATEWAY_ENTRY,
+  type EgressMode,
+} from './egress-protocol.js';
+import { routingForSession, type EgressRelay, type EgressSessionPolicy } from './egress-relay.js';
 import {
   createLiveViewTicketAuthority,
   type LiveViewTicketAuthority,
@@ -120,6 +138,169 @@ const DEFAULT_BLOCKED_LOCAL_PORTS: readonly number[] = [
   9222, // Chromium CDP inside the container
   9223, // CDP forwarder inside the container
 ];
+
+/**
+ * Static infrastructure ports a browser session must never reach on this host (Issue #57 R4
+ * P1-2). The control-plane egress relay port stays blocked even while no relay session is live
+ * (the relay keeps listening once started), and the in-container SOCKS5 entry port (1080) is
+ * infrastructure too — neither depends on having an active relay session.
+ */
+export function browserStaticBlockedPorts(params: {
+  blockedLocalPorts?: readonly number[];
+  relayPort?: number;
+  envBlockedPorts?: readonly number[];
+} = {}): number[] {
+  const ports = new Set<number>([
+    ...DEFAULT_BLOCKED_LOCAL_PORTS,
+    ...(params.blockedLocalPorts ?? []),
+    ...(params.envBlockedPorts ?? []),
+    params.relayPort ?? EGRESS_DEFAULT_RELAY_PORT,
+    EGRESS_DEFAULT_CONTAINER_PORT,
+  ]);
+  return [...ports].filter((port) => Number.isInteger(port) && port > 0 && port <= 65535);
+}
+
+/**
+ * The viewport every session gets when the caller does not ask for another one.
+ *
+ * Named because three separate contracts depend on it: the SoM label coordinates, the Live
+ * Watch click mapping, and the browser container's whitelisted window geometry. It is also
+ * the viewport a `DeviceProfileParams.screen` is *not* allowed to change: `screen` only tells
+ * the page how big the desktop is, the emulated viewport stays this rectangle so a marker
+ * drawn at (x, y) is at the same (x, y) for the operator.
+ */
+export const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
+
+/** The concrete options object `browser.newContext` accepts (the overloads widen it to `| undefined`). */
+type BrowserContextOptions = NonNullable<Parameters<Browser['newContext']>[0]>;
+
+/**
+ * The context options for one session, as a pure function.
+ *
+ * Split out of `buildContext` so the one property that matters for zero regression — an
+ * absent `deviceProfile` produces *exactly* today's options object, byte for byte — can be
+ * asserted in a unit test without a browser or a container.
+ *
+ * Every field is applied only when it was supplied: an empty string or a partial profile must
+ * not turn into `locale: ''` (which would blank the language) or `undefined` keys (which some
+ * Playwright versions treat as an explicit override).
+ *
+ * Precedence note (measured against 1.55 + Chrome 159): `locale` also makes Playwright set the
+ * browser's `Accept-Language`, and that wins over `extraHTTPHeaders`. So sending both
+ * `locale: 'zh-CN'` and `acceptLanguage: 'zh-CN,zh;q=0.9'` yields the header `zh-CN`;
+ * `acceptLanguage` on its own arrives verbatim. Both are still forwarded because a caller that
+ * needs the exact q-list can omit `locale` and get it.
+ */
+export function buildContextOptions(
+  viewport: { width: number; height: number },
+  initialState: SerializedBrowserState | undefined,
+  deviceProfile: DeviceProfileParams | undefined,
+): BrowserContextOptions {
+  const contextOptions: BrowserContextOptions = { viewport };
+  if (initialState !== undefined) {
+    // `SerializedBrowserState.storageState` is the same payload Playwright emits; the core
+    // type widens cookie fields to `Record<string, unknown>` on purpose (zero Node
+    // dependency), so re-narrow it here where the concrete Playwright shape is required.
+    contextOptions.storageState = initialState.storageState as unknown as typeof contextOptions.storageState;
+  }
+  if (deviceProfile === undefined) return contextOptions;
+  if (deviceProfile.locale !== undefined && deviceProfile.locale !== '') {
+    contextOptions.locale = deviceProfile.locale;
+  }
+  if (deviceProfile.timezoneId !== undefined && deviceProfile.timezoneId !== '') {
+    contextOptions.timezoneId = deviceProfile.timezoneId;
+  }
+  if (deviceProfile.deviceScaleFactor !== undefined && deviceProfile.deviceScaleFactor > 0) {
+    contextOptions.deviceScaleFactor = deviceProfile.deviceScaleFactor;
+  }
+  if (deviceProfile.colorScheme !== undefined) {
+    contextOptions.colorScheme = deviceProfile.colorScheme;
+  }
+  if (deviceProfile.screen !== undefined) {
+    // Only `window.screen`; the emulated viewport is unchanged on purpose (see
+    // DEFAULT_VIEWPORT). Stretching the viewport to the screen size would move every SoM
+    // box and every Live Watch click point.
+    contextOptions.screen = { width: deviceProfile.screen.width, height: deviceProfile.screen.height };
+  }
+  if (deviceProfile.acceptLanguage !== undefined && deviceProfile.acceptLanguage !== '') {
+    contextOptions.extraHTTPHeaders = {
+      ...(contextOptions.extraHTTPHeaders ?? {}),
+      'Accept-Language': deviceProfile.acceptLanguage,
+    };
+  }
+  return contextOptions;
+}
+
+/**
+ * Merge the provider's default device profile with a caller's (Issue #57 M6B).
+ *
+ * Top-level shallow merge, caller wins; `undefined` fields on the caller side never erase a
+ * default. The provider still returns `undefined` when both sides are absent, keeping the
+ * pre-M6B context options byte-for-byte.
+ */
+export function resolveSessionDeviceProfile(
+  defaults: DeviceProfileParams | undefined,
+  overrides: DeviceProfileParams | undefined,
+): DeviceProfileParams | undefined {
+  if (defaults === undefined) return overrides;
+  if (overrides === undefined) return defaults;
+  const definedOverrides = Object.fromEntries(
+    Object.entries(overrides).filter(([, value]) => value !== undefined),
+  ) as DeviceProfileParams;
+  return { ...defaults, ...definedOverrides };
+}
+
+/**
+ * The relay policy for one session, built from the session's frozen egress spec plus the
+ * workspace site rules (Issue #57 R6 follow-up adds the per-rule `remoteDnsFor`).
+ */
+export function buildEgressSessionPolicy(params: {
+  sessionId: string;
+  workspaceId: string;
+  egress: CreateBrowserSessionParams['egress'];
+  rules: readonly ProxyRuleView[];
+  allowedDomains: readonly string[];
+}): EgressSessionPolicy {
+  const spec = params.egress;
+  const kind = spec?.kind ?? 'direct';
+  return {
+    sessionId: params.sessionId,
+    workspaceId: params.workspaceId,
+    routing: routingForSession({
+      egressKind: kind,
+      ...(spec?.targetId === undefined ? {} : { targetId: spec.targetId }),
+      rules: params.rules,
+    }),
+    ...(spec?.subjectKey === undefined ? {} : { subjectKey: spec.subjectKey }),
+    // Issue #57 R4 P0-2: the session's explicit domain scope travels with the relay policy
+    // too, so a proxied CONNECT can never leave the profile's allowlist.
+    ...(params.allowedDomains.length === 0
+      ? {}
+      : { allowedDomains: params.allowedDomains }),
+    remoteDns: spec?.remoteDns === true,
+    remoteDnsFor: buildRemoteDnsFor(spec?.remoteDns === true, params.rules),
+  };
+}
+
+/**
+ * Build the relay's per-rule `remoteDns` resolver from rules annotated by `deps.ts`
+ * (each rule carries `remoteDns: <its route resolves DNS remotely>`; see
+ * `resolveTargetRemoteDns`). A rule-free workspace keeps the session-level answer.
+ */
+export function buildRemoteDnsFor(
+  defaultRemoteDns: boolean,
+  rules: readonly (ProxyRuleView & { remoteDns?: boolean })[],
+): (selection: ProxyEgressSelection) => boolean | undefined {
+  const byRuleId = new Map<string, boolean>();
+  for (const rule of rules) byRuleId.set(rule.id, rule.remoteDns === true);
+  return (selection) => {
+    if (selection.kind === 'direct') return false;
+    if (selection.ruleId !== null) {
+      return byRuleId.has(selection.ruleId) ? byRuleId.get(selection.ruleId) : undefined;
+    }
+    return defaultRemoteDns;
+  };
+}
 
 export type BrowserWaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
 
@@ -270,10 +451,166 @@ export interface BrowserTargetDescription {
   tag: string;
 }
 
+/** The control-plane relay a proxied session is registered on (Issue #57 M3a). */
+export interface SelfhostEgressRelayOptions {
+  /** The running relay that authorises each CONNECT and decides its egress. */
+  relay: EgressRelay;
+  /** Port the container dials on the relay (`SECONDLOOP_EGRESS_RELAY_PORT`, default 3111). */
+  port?: number;
+  /**
+   * Hostname the container uses to reach the control plane (default `host.docker.internal`).
+   * Must be a name: the container also gets it in `ExtraHosts` for native Linux Docker.
+   */
+  host?: string;
+  /**
+   * Resolve the workspace site rules for a new session, so the relay can route per hostname.
+   * Absent means the session's own egress is the entire policy.
+   */
+  rules?: (
+    workspaceId: string,
+  ) => readonly ProxyRuleView[] | undefined | Promise<readonly ProxyRuleView[] | undefined>;
+}
+
+/**
+ * The frozen egress decision for one session.
+ *
+ * Non-optional on `SessionRecord` so every SSRF gate reads one field instead of inferring the
+ * mode from options; `direct` is the pre-Issue-57 behaviour.
+ */
+export interface SessionEgress {
+  mode: EgressMode;
+  /** Relay port the container dials. `0` in direct mode. */
+  relayPort: number;
+  /** SSRF tier (Spec §3): `R` means the remote proxy resolves DNS, so no local check. */
+  tier: EgressTier;
+}
+
+/** One scoped SSRF exemption: a single host on a single port (Issue #57 R4 P1-9). */
+export interface ExtraAllowedInternalHost {
+  host: string;
+  port: number;
+}
+
+/** Fixed fail-closed error when a relay-mode container cannot prove its SOCKS5 entry is up. */
+export const EGRESS_CONTAINER_UNVERIFIED_MESSAGE =
+  '浏览器容器未确认启用出口中继（镜像过旧或 /egress-status 校验失败），已按 fail-closed 销毁容器，避免静默直连泄露真实出口 IP';
+
+export interface VerifyContainerEgressStatusOptions {
+  /** Maximum attempts (default 3). */
+  attempts?: number;
+  /** Per-attempt timeout (default 3s). */
+  timeoutMs?: number;
+  /** Delay between attempts (default 500ms). */
+  retryDelayMs?: number;
+  /** Injected for tests; defaults to global `fetch`. */
+  fetchImpl?: typeof fetch;
+  /** Injected for tests; defaults to a real timer. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Failure log sink; defaults to `console.warn`. Never receives the CDP token. */
+  log?: (message: string) => void;
+}
+
+/**
+ * Verify a relay-mode container actually enabled its in-container SOCKS5 entry
+ * (Issue #57 R4 P1-11, hardened by M6 final validation).
+ *
+ * An old image that ignores `BROWSER_EGRESS_RELAY_PORT` would otherwise browse directly with
+ * the host's real egress IP, so a failed verification must stay fail-closed — the caller
+ * destroys the container. A slow host can need more than one 3s probe while the image starts,
+ * so this retries up to 3 times (3s each, 500ms apart, ~10s ceiling). Only a payload with
+ * `enabled === true` passes; `{enabled:false}`, 5xx, timeout and malformed payloads all keep
+ * retrying and then throw the same fixed Chinese error.
+ */
+export async function verifyContainerEgressStatus(
+  hostPort: number,
+  cdpToken: string,
+  options: VerifyContainerEgressStatusOptions = {},
+): Promise<void> {
+  const attempts = Math.max(1, options.attempts ?? 3);
+  const timeoutMs = options.timeoutMs ?? 3_000;
+  const retryDelayMs = options.retryDelayMs ?? 500;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const sleepImpl =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const log = options.log ?? ((message: string) => console.warn(message));
+  let lastReason = 'unknown';
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetchImpl(`http://127.0.0.1:${String(hostPort)}/egress-status`, {
+        headers: { 'x-secondloop-cdp-token': cdpToken },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
+      const payload: unknown = await response.json();
+      if (egressRelayStatusEnabled(payload)) return;
+      lastReason =
+        payload !== null && typeof payload === 'object' && 'enabled' in payload
+          ? `enabled=${String((payload as { enabled?: unknown }).enabled)}`
+          : 'unexpected payload';
+    } catch (error) {
+      lastReason = error instanceof Error ? error.message : String(error);
+    }
+    const safeReason = lastReason.replaceAll(cdpToken, '[redacted]');
+    log(`[egress-status] attempt ${String(attempt)}/${String(attempts)} failed: ${safeReason}`);
+    if (attempt < attempts) await sleepImpl(retryDelayMs);
+  }
+  throw new Error(EGRESS_CONTAINER_UNVERIFIED_MESSAGE);
+}
+
+/**
+ * True only when the container's authenticated `GET /egress-status` payload reports the
+ * in-container SOCKS5 entry as enabled (`{ enabled: true, port }`). Any other shape — including
+ * an old image's 404 page — is false, so the caller destroys the container instead of letting
+ * Chromium dial the host's real network directly (Issue #57 R4 P1-11).
+ */
+export function egressRelayStatusEnabled(payload: unknown): boolean {
+  if (payload === null || typeof payload !== 'object') return false;
+  return (payload as { enabled?: unknown }).enabled === true;
+}
+
+/** Browser container presentation mode (Issue #57 M2): `BROWSER_MODE` in the container env. */
+export type BrowserRuntimeMode = 'headless' | 'headful';
+
+/** A fixed mode or a per-session resolver (Issue #57 UX R1 P1-3: workspace setting wins). */
+export type BrowserRuntimeModeSource =
+  | BrowserRuntimeMode
+  | (() => BrowserRuntimeMode | Promise<BrowserRuntimeMode>);
+
+/**
+ * The exact `BROWSER_MODE` the container receives: explicit mode when given, `headless` otherwise.
+ * A missing option must keep the pre-M2 container byte-for-byte, never a third state.
+ */
+export function resolveBrowserRuntimeMode(mode: BrowserRuntimeMode | undefined): BrowserRuntimeMode {
+  return mode ?? 'headless';
+}
+
+/** Resolve the (possibly async, per-session) provider mode before building the container env. */
+export async function resolveBrowserRuntimeModeForSession(
+  source: BrowserRuntimeModeSource | undefined,
+): Promise<BrowserRuntimeMode> {
+  const mode = typeof source === 'function' ? await source() : source;
+  return resolveBrowserRuntimeMode(mode);
+}
+
 export interface SelfhostBrowserProviderOptions {
   docker: DockerEngine;
   /** Browser image tag, e.g. `secondloop-browser-image:dev`. */
   image: string;
+  /**
+   * Browser presentation mode (Issue #57 M2): `headless` runs Chrome with `--headless=new`,
+   * `headful` presents the window on the image's Xvfb display. A resolver is invoked once per
+   * new session, so the workspace `headfulModeAck` setting applies without a process restart
+   * (Issue #57 UX R1 P1-3).
+   */
+  browserMode?: BrowserRuntimeModeSource;
+  /**
+   * Default device profile applied to every `createSession` (Issue #57 M6B).
+   *
+   * A caller's own `deviceProfile` is shallow-merged on top (caller wins per field), so the
+   * operator-configured screen/locale/timezone works without every caller repeating it.
+   */
+  deviceProfile?: DeviceProfileParams;
   /** Root secret for Live View ticket HMACs. */
   signingSecret: string;
   /** Global concurrent browser-session ceiling (1..8; default 2). Queues past it; never evicts. */
@@ -294,10 +631,12 @@ export interface SelfhostBrowserProviderOptions {
    */
   connectOverCDP?: (wsUrl: string) => Promise<Browser>;
   /**
-   * Hosts that are normally SSRF-blocked but must be reachable for a controlled test/deploy
-   * (e.g. `host.docker.internal`). Production leaves this empty so internal names stay blocked.
+   * Structured `{ host, port }` exemptions for hosts that are normally SSRF-blocked but must be
+   * reachable for a controlled test/deploy (e.g. `host.docker.internal` on one test port).
+   * Production leaves this empty. The exemption is bound to that single port and never applies
+   * to a port in `blockedPorts()` (relay, CDP or any infrastructure port).
    */
-  extraAllowedInternalHosts?: string[];
+  extraAllowedInternalHosts?: readonly ExtraAllowedInternalHost[];
   cdpReadyTimeoutMs?: number;
   /** Character budget for the CDP accessibility summary (Issue #30, default 3000). */
   axSummaryMaxChars?: number;
@@ -317,6 +656,15 @@ export interface SelfhostBrowserProviderOptions {
    * for a name that points at a private address.
    */
   resolveHost?: (host: string) => Promise<Array<{ address: string; family: number }>>;
+  /**
+   * Control-plane egress relay (Issue #57 M3a).
+   *
+   * Absent — or a session created without an `egress` spec — keeps every container exactly as
+   * it was before this milestone: same env, same argument list, same hosts file. A session that
+   * carries `egress` gets the in-container SOCKS5 entry, the `host.docker.internal` hosts entry
+   * and one registration on the relay.
+   */
+  egressRelay?: SelfhostEgressRelayOptions;
   /** Optional persistence of session rows to `browser_sessions`. */
   db?: RepositoryDb;
   /**
@@ -401,8 +749,27 @@ interface SessionRecord {
   suspendedAtMs?: number;
   closing: boolean;
   runContext?: CreateBrowserSessionParams['runContext'];
+  /**
+   * The device profile the context was created with, kept so a context re-created by
+   * `injectState` (on a pristine page) reports the same locale/timezone/screen instead of
+   * silently falling back to the container defaults of a fresh context.
+   */
+  deviceProfile?: DeviceProfileParams;
   /** The profile/start URL the session was opened for, when one was given. */
   initialUrl?: string;
+  /**
+   * Associated-domain trust-cookie allowlist resolved from the step's site rule (Issue #57).
+   * Used as the default export scope so a device-trust export keeps the site's sibling-domain
+   * cookies; the gateway may refine it once the first `goto` names the session's site.
+   */
+  trustCookieDomains?: readonly string[];
+  /** The frozen egress decision for this session (Issue #57 M3a). */
+  egress: SessionEgress;
+  /**
+   * Drops this session's registration on the control-plane relay. Mirrors `relayPorts`: the
+   * token stops working the moment the session is torn down, even before the container is gone.
+   */
+  egressUnregister?: () => void;
   /** Loopback ports for which an in-container TCP relay is currently listening. */
   relayPorts: Set<number>;
   /** In-flight relay setups per loopback port, so concurrent requests share one POST. */
@@ -510,12 +877,11 @@ export function scrollAtBottomInPage(selector: string | null): {
 /**
  * One deterministic auth-wall verdict: which kind of challenge, the concrete cues that fired,
  * and whether a strong in-container close control exists (so the gateway may dismiss it once).
+ *
+ * Aliased to the core `AuthWallInfo` contract (Issue #57 M1/M5) so the detector verdict and the
+ * snapshot's `authWall` payload are the same shape — no cast needed at the boundary.
  */
-export interface AuthWallDetection {
-  kind: AuthWallKind;
-  signals: string[];
-  closable: boolean;
-}
+export type AuthWallDetection = AuthWallInfo;
 
 /**
  * Deterministic auth-wall detector (Issue #25 Cap2).
@@ -632,6 +998,17 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     }
     return parts.join(' ').toLowerCase();
   };
+  // Challenge vendor family from a frame src / body haystack (Issue #57 M5). Kept inside the
+  // serialized in-page function so `page.evaluate` needs no module references.
+  const vendorOf = (haystack: string): string | undefined => {
+    const h = haystack.toLowerCase();
+    if (/bytedance|snssdk|verifycenter|rmc\.bytedance/.test(h)) return 'bytedance';
+    if (/geetest|gt-|gt_|nc_iconfont|nc-container|nc_container/.test(h)) return 'geetest';
+    if (/challenges\.cloudflare|turnstile|cloudflare/.test(h)) return 'cloudflare';
+    if (/hcaptcha/.test(h)) return 'hcaptcha';
+    if (/recaptcha/.test(h)) return 'recaptcha';
+    return undefined;
+  };
   const strongCloseIn = (container: any): boolean => {
     const controls = qsa(
       container,
@@ -683,10 +1060,23 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
   // 1) CAPTCHA challenge: a *visible, sized* verification frame/widget, or an explicit
   //    human-check sentence on a short blocked page. A bare `/captcha/i` (a footer disclaimer,
   //    a technical doc, this very issue page) must never fire.
+  let captchaFrameUrl: string | undefined;
   const captchaFrame = qsa(doc, 'iframe').some((frame) => {
-    const src = String(frame.getAttribute?.('src') ?? '').toLowerCase();
-    if (!/geetest|captcha|recaptcha|hcaptcha|turnstile|challenges\.cloudflare/.test(src)) return false;
-    return isVisible(frame);
+    const src = String(frame.getAttribute?.('src') ?? '');
+    // R3 P0-4: precise verification hosts/paths only. Bare `bytedance|snssdk|verify|risk|challenge`
+    // matched ordinary in-site iframes (e.g. a regular `*.bytedance.com` embed), turning every
+    // page with such a frame into a captcha pause. Verified real hits still match:
+    // `rmc.bytedance.com/verifycenter/captcha/v2` (verifycenter/captcha) and `verify.snssdk.com`.
+    if (
+      !/geetest|captcha|recaptcha|hcaptcha|turnstile|challenges\.cloudflare|verifycenter|rmc\.bytedance|verify\.snssdk|\/verify\/|\/challenge\//i.test(
+        src,
+      )
+    ) {
+      return false;
+    }
+    if (!isVisible(frame)) return false;
+    captchaFrameUrl = src === '' ? undefined : src;
+    return true;
   });
   const captchaWidget = qsa(doc, '[class],[id],[data-testid]').some((element) => {
     if (!isVisible(element)) return false;
@@ -701,7 +1091,16 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     if (captchaFrame) signals.push('captcha:iframe');
     if (captchaWidget) signals.push('captcha:widget');
     if (captchaText) signals.push('captcha:text');
-    return { kind: 'captcha', signals, closable: false };
+    const frameVendor = captchaFrameUrl === undefined ? undefined : vendorOf(captchaFrameUrl);
+    const captchaVendor = frameVendor ?? vendorOf(`${bodyText} ${urlText}`);
+    return {
+      kind: 'captcha',
+      signals,
+      closable: false,
+      confidence: captchaFrame || captchaWidget ? 'high' : 'medium',
+      ...(captchaVendor === undefined ? {} : { vendor: captchaVendor }),
+      ...(captchaFrame && captchaFrameUrl !== undefined ? { frameUrl: captchaFrameUrl } : {}),
+    };
   }
 
   // 2) Drag-to-verify slider / puzzle.
@@ -712,10 +1111,79 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     );
   });
   const sliderText = /拖动滑块|滑动验证|按住滑块|拖动滑块完成拼图|slide to verify/i.test(bodyText);
-  if (sliderWidget || sliderText) {
+  // Geometric heuristic (Issue #57 M5 / R3 P0-4): a LOW-confidence guess only.
+  // (1) It must sit in an overlay/dialog (`position:fixed|absolute` with a high zIndex, or
+  //     role=dialog / aria-modal) or on a short blocked page — a normal readable page's
+  //     carousel or drag card never qualifies. (2) Bare `slide`/`slider`/`draggable` matching is
+  //     gone: only a verification-semantic widget, an `input[type=range]`, or a track + handle
+  //     pair counts, and carousel class families are explicitly excluded. The gateway never
+  //     parks on a `low` verdict alone (it emits a `challenge_detected` hint only).
+  const isOverlayContext = (element: any): boolean => {
+    let node = element;
+    while (node !== null && node !== undefined && node.nodeType === 1) {
+      const role = String(node.getAttribute?.('role') ?? '').toLowerCase();
+      const modal = String(node.getAttribute?.('aria-modal') ?? '').toLowerCase();
+      const nodeTag = String(node.tagName ?? '').toLowerCase();
+      if (role === 'dialog' || modal === 'true' || nodeTag === 'dialog') return true;
+      const style = styleOf(node);
+      if (
+        style !== null &&
+        (style.position === 'fixed' || style.position === 'absolute') &&
+        (Number.parseInt(String(style.zIndex ?? '0'), 10) || 0) >= 50
+      ) {
+        return true;
+      }
+      if (node === doc.body || node === doc.documentElement) break;
+      node = node.parentElement;
+    }
+    return false;
+  };
+  const CAROUSEL_CLASS = /swiper|carousel|slick|splide|glide|owl-/i;
+  const VERIFY_SEMANTIC =
+    /slide-?verify|slider-?verify|verify-?(?:slider|drag|box|captcha|puzzle)|drag-?verify|captcha|puzzle|nc_(?:container|wrapper|slide)|滑块/i;
+  const geometrySlider =
+    !sliderWidget &&
+    !sliderText &&
+    qsa(
+      doc,
+      'input[type="range"], [class*="track"], [class*="slider"], [class*="drag"], [class*="verify"], [class*="captcha"], [class*="puzzle"], [class*="nc_"], [id*="verify"], [id*="captcha"], [data-testid*="verify"], [data-testid*="captcha"]',
+    ).some((element) => {
+      if (!isVisible(element)) return false;
+      if (!bodyShort && !isOverlayContext(element)) return false;
+      const haystack = haystackOf(element);
+      if (CAROUSEL_CLASS.test(haystack)) return false;
+      const tag = String(element.tagName ?? '').toLowerCase();
+      const type = String(element.getAttribute?.('type') ?? '').toLowerCase();
+      const isRange = tag === 'input' && type === 'range';
+      const semanticVerify = VERIFY_SEMANTIC.test(haystack);
+      const hasHandle = qsa(
+        element,
+        '[class*="handle"], [class*="thumb"], [class*="knob"], [class*="slider-btn"], [class*="drag-btn"], [class*="verify-btn"]',
+      ).some((child) => isVisible(child));
+      if (!isRange && !semanticVerify && !hasHandle) return false;
+      let width = 0;
+      let height = 0;
+      try {
+        const rect = element.getBoundingClientRect();
+        width = rect?.width ?? 0;
+        height = rect?.height ?? 0;
+      } catch {
+        return false;
+      }
+      return width > 200 && height > 40;
+    });
+  if (sliderWidget || sliderText || geometrySlider) {
     if (sliderWidget) signals.push('slider:widget');
     if (sliderText) signals.push('slider:text');
-    return { kind: 'slider', signals, closable: false };
+    if (geometrySlider) signals.push('slider:geometry');
+    const sliderVendor = vendorOf(`${bodyText} ${urlText}`);
+    return {
+      kind: 'slider',
+      signals,
+      closable: false,
+      confidence: sliderWidget || sliderText ? 'high' : 'low',
+      ...(sliderVendor === undefined ? {} : { vendor: sliderVendor }),
+    };
   }
 
   // 3) In-site login modal / overlay: a dialog/fixed high-z container with login content. A QR
@@ -760,7 +1228,7 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     if (looksDialog) signals.push('dialog');
     if (positioned && zIndex >= 50) signals.push('high-z-overlay');
     if (closable) signals.push('close-control');
-    return { kind: 'login_modal', signals, closable };
+    return { kind: 'login_modal', signals, closable, confidence: 'high' };
   }
 
   // 4) Scan-to-login QR challenge — only inside a login container, or on a short blocked page
@@ -777,7 +1245,7 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
   if (qrWidget || qrText) {
     if (qrWidget) signals.push('qr:widget');
     if (qrText) signals.push('qr:text');
-    return { kind: 'qr', signals, closable: false };
+    return { kind: 'qr', signals, closable: false, confidence: 'high' };
   }
 
   // 5) Full-page login wall: a visible password form, or a login-looking URL on a short blocked
@@ -802,7 +1270,7 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     if (hasPasswordField) signals.push('password-input');
     if (loginButton) signals.push('login-button');
     if (loginWord) signals.push('login-text');
-    return { kind: 'login_wall', signals, closable: false };
+    return { kind: 'login_wall', signals, closable: false, confidence: 'medium' };
   }
 
   return null;
@@ -831,11 +1299,43 @@ export function detectAuthWallInFrames(
     /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|account)(?:[/?#&=._-]|$)/i;
   const loginCopy =
     /登录|登陆|sign\s?in|log\s?in|password|密码|continue with|verify your identity|authentication required/i;
+  // Cross-origin challenge copy (Issue #57 M5): a verification iframe whose text asks for a
+  // drag / human check is a slider WITHOUT requiring a login word alongside it.
+  const sliderCopy = /拖动滑块|滑动验证|请完成验证|人机验证|安全验证|完成拼图|按住滑块|slide to verify/i;
+  const vendorOf = (haystack: string): string | undefined => {
+    const h = haystack.toLowerCase();
+    if (/bytedance|snssdk|verifycenter|rmc\.bytedance/.test(h)) return 'bytedance';
+    if (/geetest|gt-|gt_|nc_iconfont|nc-container|nc_container/.test(h)) return 'geetest';
+    if (/challenges\.cloudflare|turnstile|cloudflare/.test(h)) return 'cloudflare';
+    if (/hcaptcha/.test(h)) return 'hcaptcha';
+    if (/recaptcha/.test(h)) return 'recaptcha';
+    return undefined;
+  };
+  for (const frame of frames) {
+    const frameUrl = String(frame.url ?? '');
+    const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
+    if (sliderCopy.test(frameText)) {
+      const vendor = vendorOf(`${frameUrl} ${frameText}`);
+      return {
+        kind: 'slider',
+        signals: ['frame:slider-text'],
+        closable: false,
+        confidence: 'high',
+        ...(frameUrl === '' ? {} : { frameUrl }),
+        ...(vendor === undefined ? {} : { vendor }),
+      };
+    }
+  }
   for (const frame of frames) {
     const frameUrl = String(frame.url ?? '');
     const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
     if (authUrl.test(frameUrl) && loginCopy.test(frameText)) {
-      return { kind: 'login_wall', signals: ['frame:auth', 'frame:login-text'], closable: false };
+      return {
+        kind: 'login_wall',
+        signals: ['frame:auth', 'frame:login-text'],
+        closable: false,
+        confidence: 'medium',
+      };
     }
   }
   return null;
@@ -1017,6 +1517,11 @@ export function dismissAuthWallInPage(): boolean {
 }
 
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
+  /**
+   * What this adapter can actually do (Issue #57 M1). Read by the settings UI and the run
+   * planner instead of feature-sniffing; the gateway mirrors it on `GatewayProviderExtras`.
+   */
+  capabilities: BrowserProviderCapabilities;
   /** Trusted-layer escape hatch: the live Playwright page for a session (Live View / tests). */
   pageFor(sessionId: string): Promise<Page | null>;
   /** Trusted-layer escape hatch: the live Playwright context for a session. */
@@ -1050,6 +1555,11 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     params: CreateBrowserSessionParams,
     options?: CreateBrowserSessionOptions,
   ): Promise<BrowserSessionHandle>;
+  /**
+   * Record the resolved associated-domain trust-cookie allowlist for a live session (Issue #57
+   * M3 final wiring): a session's first `goto` may be the first time its target site is known.
+   */
+  setTrustCookieDomains(sessionId: string, domains: readonly string[]): void;
   /** Observe sessions that were released, so an open Live View WebSocket can be closed. */
   onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void;
   /**
@@ -1078,6 +1588,19 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     url: string,
     timeoutMs?: number,
     waitUntil?: BrowserWaitUntil,
+  ): Promise<BrowserActionResult>;
+  /** Click with an optional light human-pacing flag (Issue #57 M5 P1-7); ref or selector alike. */
+  click(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    options?: { humanize?: boolean },
+  ): Promise<BrowserActionResult>;
+  /** Fill with an optional light human-pacing flag (Issue #57 M5 P1-7); ref or selector alike. */
+  fill(
+    sessionId: string,
+    target: { ref?: string; selector?: string },
+    value: string,
+    options?: { clear?: boolean; pressEnter?: boolean; humanize?: boolean },
   ): Promise<BrowserActionResult>;
   snapshot(
     sessionId: string,
@@ -1167,10 +1690,17 @@ export interface ExportStateOptions {
   targetUrl?: string;
   /** Explicit profile scope; when present only these domains are exported. */
   allowedDomains?: readonly string[];
+  /**
+   * Associated-domain trust-cookie allowlist (Issue #57 M5), from the matching site rule's
+   * `trustCookieDomains`. Widens the exported cookie/storage scope to `allowedDomains ∪
+   * trustCookieDomains` so a site's device-trust cookies on sibling domains are not dropped.
+   */
+  trustCookieDomains?: readonly string[];
 }
 
 export interface BrowserStateScope {
   allowedDomains?: readonly string[];
+  trustCookieDomains?: readonly string[];
   targetUrl?: string;
   targetDomain?: string;
 }
@@ -1187,7 +1717,24 @@ export function filterBrowserStateForScope(
   state: SerializedBrowserState,
   scope: BrowserStateScope,
 ): SerializedBrowserState {
-  const allowedDomains = scope.allowedDomains ?? [];
+  // R3 P1-3: `allowedDomains` and `trustCookieDomains` are handled SEPARATELY. Merging them
+  // into one list made an anonymous session (`allowedDomains: []`) with a trust list look like
+  // an explicit profile scope, which dropped the target site's own cookies.
+  const allowedDomains = [...(scope.allowedDomains ?? [])];
+  const trustDomains: string[] = [];
+  for (const raw of scope.trustCookieDomains ?? []) {
+    const entry = String(raw ?? '')
+      .trim()
+      .toLowerCase();
+    if (entry === '' || entry === '*' || (entry.includes('*') && !entry.startsWith('*.'))) {
+      continue;
+    }
+    const cleaned = entry.startsWith('*.') ? entry.slice(2) : entry;
+    // Fail-safe: a bare public suffix (`*.com`, `*.co.uk`) or a single label would widen the
+    // scope to a whole TLD; registrableDomain() returns null for those, so they are ignored.
+    if (cleaned === '' || cleaned.includes('*') || registrableDomain(cleaned) === null) continue;
+    if (!trustDomains.includes(cleaned)) trustDomains.push(cleaned);
+  }
   const targetDomains = new Set<string>();
   if (scope.targetDomain !== undefined && scope.targetDomain !== '') {
     const rd = registrableDomain(scope.targetDomain);
@@ -1206,13 +1753,22 @@ export function filterBrowserStateForScope(
     const rd = registrableDomain(cleaned);
     if (rd !== null) targetDomains.add(rd);
   }
-  const inScope = (rawHost: string): boolean => {
-    const host = normalizeHostname(rawHost);
-    if (host === '') return false;
+  const baseInScope = (host: string): boolean => {
     // An explicit profile/step scope is authoritative: a targetUrl never widens it.
     if (allowedDomains.length > 0) return matchesAllowedDomain(host, allowedDomains);
     const rd = registrableDomain(host);
     return rd !== null && targetDomains.has(rd);
+  };
+  const trustInScope = (host: string): boolean => {
+    for (const domain of trustDomains) {
+      if (host === domain || host.endsWith(`.${domain}`)) return true;
+    }
+    return false;
+  };
+  const inScope = (rawHost: string): boolean => {
+    const host = normalizeHostname(rawHost);
+    if (host === '') return false;
+    return baseInScope(host) || trustInScope(host);
   };
 
   const cookies = (state.storageState.cookies ?? []).filter((cookie) => {
@@ -1250,78 +1806,105 @@ export function filterBrowserStateForScope(
   };
 }
 
+/** Re-exported from `egress-guard.ts`, which now owns the three-tier SSRF rules. */
+export { isMetadataLinkLocal } from './egress-guard.js';
+
 /**
- * Dotted IPv4 form of an IPv4-mapped IPv6 literal (`::ffff:169.254.169.254` or its hex pair
- * `::ffff:a9fe:a9fe`), or `null` when the address is not an IPv4-mapped literal.
+ * Light human pacing primitives (Issue #57 M5 / R3 P1-7).
  *
- * `normalizeHostname` keeps the literal form, so this is the only place that has to understand
- * the mapping. Both the dotted and the compressed-hex spellings must resolve to the same IPv4
- * address, otherwise a mapped cloud-metadata address slips past the link-local check.
+ * They live in the provider so `click` / `fill` can apply pacing to BOTH `ref` and `selector`
+ * targets (refs only exist inside the provider). The gateway re-exports them unchanged. Global
+ * default is OFF: the `humanize: false` paths perform exactly today's actions with zero extra
+ * mouse events.
  */
-function ipv4MappedDotted(host: string): string | null {
-  const match = /^(?:::ffff:|0:0:0:0:0:ffff:)(.+)$/u.exec(host);
-  if (match === null) return null;
-  const tail = match[1] ?? '';
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(tail)) return tail;
-  const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(tail);
-  if (hex === null) return null;
-  const high = Number.parseInt(hex[1] ?? '0', 16);
-  const low = Number.parseInt(hex[2] ?? '0', 16);
-  return `${String(high >> 8)}.${String(high & 0xff)}.${String(low >> 8)}.${String(low & 0xff)}`;
+export interface PacedLocator {
+  fill(value: string): Promise<void>;
+  pressSequentially(value: string, options?: { delay?: number }): Promise<void>;
+  click(options?: { timeout?: number }): Promise<void>;
+  boundingBox(): Promise<{ x: number; y: number; width: number; height: number } | null>;
 }
 
-/** Private, loopback, link-local, CGNAT or unspecified IPv4 space. */
-function isPrivateOrMetadataIpv4(address: string): boolean {
-  const parts = address.split('.').map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-    return false;
-  }
-  const a = parts[0] ?? -1;
-  const b = parts[1] ?? -1;
-  if (a === 0) return true; // 0.0.0.0/8 "this network"
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 127) return true; // loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local + cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  return false;
+export interface PacedPage {
+  mouse: {
+    move(x: number, y: number, options?: { steps?: number }): Promise<void>;
+    wheel(deltaX: number, deltaY: number): Promise<void>;
+  };
 }
 
-/**
- * True when an address is cloud metadata / link-local (and, for IPv4-mapped IPv6 literals,
- * any mapped private space). Used to refuse a `.local`/`.internal` host or IP literal before
- * the operator is prompted, so a domain resolving to `169.254.169.254` — in dotted, compressed
- * hex, or `::ffff:` mapped form — is hard-blocked instead of being grantable.
- */
-export function isMetadataLinkLocal(address: string): boolean {
-  const host = normalizeHostname(address);
-  if (host === '') return false;
-  if (host === 'fd00:ec2::254') return true;
-  const mapped = ipv4MappedDotted(host);
-  if (mapped !== null) return isPrivateOrMetadataIpv4(mapped);
-  const parts = host.split('.');
-  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/u.test(part))) {
-    // Plain IPv4 literals keep the narrow metadata-only rule so LAN/loopback literals remain
-    // grantable through the local-access flow rather than being mislabelled metadata.
-    return Number(parts[0]) === 169 && Number(parts[1]) === 254;
-  }
-  if (host.includes(':')) {
-    // Legacy IPv4-compatible forms (`::a9fe:a9fe`) that the strict mapped parser above rejects.
-    const match = /([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(host);
-    if (match !== null && (host.includes('::ffff:') || host.startsWith('::'))) {
-      const high = Number.parseInt(match[1] ?? '0', 16);
-      return ((high >> 8) & 0xff) === 169 && (high & 0xff) === 254;
-    }
-  }
-  return false;
+export type PacedRng = () => number;
+export type PacedSleep = (ms: number) => Promise<void>;
+
+/** Short inputs (≤40 chars) are typed; longer ones keep the atomic `fill`. */
+export const HUMANIZE_SHORT_INPUT_MAX = 40;
+
+/** Typing delay centre ±40ms (60±40 → 20..100ms). */
+export function humanizeTypeDelayMs(rng: PacedRng = Math.random): number {
+  return 60 + Math.round((rng() * 2 - 1) * 40);
 }
 
-function isIpLiteralHost(host: string): boolean {
-  const normalized = normalizeHostname(host);
-  if (normalized.includes(':')) return true;
-  const parts = normalized.split('.');
-  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/u.test(part));
+export async function paceFill(
+  _page: PacedPage,
+  locator: PacedLocator,
+  value: string,
+  options: { humanize: boolean; rng?: PacedRng; sleep?: PacedSleep },
+): Promise<void> {
+  if (!options.humanize || value.length === 0 || value.length > HUMANIZE_SHORT_INPUT_MAX) {
+    await locator.fill(value);
+    return;
+  }
+  const rng = options.rng ?? Math.random;
+  await locator.pressSequentially(value, { delay: humanizeTypeDelayMs(rng) });
+}
+
+export async function paceClick(
+  page: PacedPage,
+  locator: PacedLocator,
+  options: {
+    humanize: boolean;
+    rng?: PacedRng;
+    sleep?: PacedSleep;
+    /** Override the final click (e.g. the provider's bounded timeout). */
+    click?: () => Promise<void>;
+  },
+): Promise<void> {
+  const performClick = options.click ?? (() => locator.click());
+  if (!options.humanize) {
+    await performClick();
+    return;
+  }
+  const rng = options.rng ?? Math.random;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const box = await locator.boundingBox().catch(() => null);
+  if (box !== null) {
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const jitter = (): number => Math.round((rng() * 2 - 1) * 30); // ≤30px
+    // Two approach moves with a small jitter, then the real click lands on the element.
+    await page.mouse.move(cx - 24 + jitter(), cy - 18 + jitter(), { steps: 4 });
+    await sleep(60 + Math.round(rng() * 80));
+    await page.mouse.move(cx + jitter() * 0.4, cy + jitter() * 0.4, { steps: 6 });
+    await sleep(40 + Math.round(rng() * 60));
+  }
+  await performClick();
+}
+
+export async function paceScroll(
+  page: PacedPage,
+  deltaY: number,
+  options: { humanize: boolean; rng?: PacedRng; sleep?: PacedSleep },
+): Promise<void> {
+  if (!options.humanize) {
+    await page.mouse.wheel(0, deltaY);
+    return;
+  }
+  const rng = options.rng ?? Math.random;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const steps = 2 + Math.floor(rng() * 4); // 2..5
+  const per = deltaY / steps;
+  for (let index = 0; index < steps; index += 1) {
+    await page.mouse.wheel(0, Math.round(per));
+    await sleep(80 + Math.round(rng() * 120)); // 80..200ms
+  }
 }
 
 function iso(ms: number): string {
@@ -1864,24 +2447,40 @@ export function createSelfhostBrowserProvider(
   const tickets: LiveViewTicketAuthority = createLiveViewTicketAuthority({
     signingSecret: options.signingSecret,
   });
-  const exemptions = new Set(
-    (options.extraAllowedInternalHosts ?? []).map((host) => normalizeHostname(host)),
-  );
+  const exemptions = (options.extraAllowedInternalHosts ?? [])
+    .map((entry) => ({ host: normalizeHostname(entry.host), port: entry.port }))
+    .filter(
+      (entry) =>
+        entry.host !== '' && Number.isInteger(entry.port) && entry.port >= 1 && entry.port <= 65535,
+    );
 
   const envBlockedPorts = (process.env.SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS ?? '')
     .split(',')
     .map((entry) => Number(entry.trim()))
     .filter((entry) => Number.isInteger(entry) && entry > 0 && entry <= 65535);
-  const staticBlockedPorts = new Set<number>([
-    ...DEFAULT_BLOCKED_LOCAL_PORTS,
-    ...(options.blockedLocalPorts ?? []),
-    ...envBlockedPorts,
-  ]);
-  /** Infrastructure ports plus every live session's dynamic host CDP port. */
+  const staticBlockedPorts = new Set<number>(
+    browserStaticBlockedPorts({
+      ...(options.blockedLocalPorts === undefined
+        ? {}
+        : { blockedLocalPorts: options.blockedLocalPorts }),
+      relayPort: options.egressRelay?.port ?? EGRESS_DEFAULT_RELAY_PORT,
+      envBlockedPorts,
+    }),
+  );
+  /**
+   * Infrastructure ports plus every live session's dynamic host CDP port.
+   *
+   * Issue #57 M3a adds the control-plane relay port for every live relay-mode session: a page
+   * must not be able to reach the relay itself and re-originate its own CONNECTs outside the
+   * policy that authorised it.
+   */
   function blockedPorts(): number[] {
     const ports = new Set<number>(staticBlockedPorts);
     for (const record of sessions.values()) {
       if (record.hostPort > 0) ports.add(record.hostPort);
+      if (record.egress.mode === 'relay' && record.egress.relayPort > 0) {
+        ports.add(record.egress.relayPort);
+      }
     }
     return [...ports];
   }
@@ -1947,56 +2546,19 @@ export function createSelfhostBrowserProvider(
     return configuredNetwork;
   }
 
-  function isExempt(host: string): boolean {
-    return exemptions.has(host);
+  function isExempt(host: string, port: number): boolean {
+    // Issue #57 R4 P1-9: an exemption is `{host, port}` scoped and can never whitelist an
+    // infrastructure/relay port.
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+    if (blockedPorts().includes(port)) return false;
+    return exemptions.some((entry) => entry.host === host && entry.port === port);
   }
 
   /**
-   * Resolve a host and refuse it if *any* A/AAAA record is internal.
-   *
-   * The lexical check alone cannot see a public name pointing at `127.0.0.1` (DNS
-   * rebinding) or at `169.254.169.254` (`*.nip.io`). Every intercepted request and every
-   * navigation runs through here, so the answer comes from the resolver rather than the
-   * string. Unresolvable hosts fail closed: they could not be reached anyway.
+   * The session's injected resolver, or the real one. `egress-guard.ts` owns the checks; this
+   * only supplies the test seam (`options.resolveHost`).
    */
-  async function resolveAndCheckHost(
-    host: string,
-  ): Promise<{ ok: true } | { ok: false; detail: string }> {
-    if (isExempt(host)) return { ok: true };
-    let addresses: Array<{ address: string; family: number }>;
-    try {
-      addresses = await (options.resolveHost?.(host) ??
-        lookup(host, { all: true, verbatim: true }));
-    } catch (error) {
-      return { ok: false, detail: `unresolved (${error instanceof Error ? error.message : String(error)})` };
-    }
-    if (addresses.length === 0) return { ok: false, detail: 'no addresses' };
-    for (const entry of addresses) {
-      if (isBlockedHostLikelyInternal(entry.address)) {
-        return { ok: false, detail: `resolves to internal address ${entry.address}` };
-      }
-    }
-    return { ok: true };
-  }
-
-  /**
-   * Domain-form local/private hosts (`.local`, `.internal`, `.home.arpa`, single-label names)
-   * are grantable, but must never be allowed to resolve to a cloud metadata address.
-   * `*.localhost` is browser-defined loopback and skips DNS; IP literals are checked directly.
-   */
-  async function localHostResolvesToMetadata(host: string): Promise<boolean> {
-    if (isExempt(host)) return false;
-    if (host === 'localhost' || host.endsWith('.localhost')) return false;
-    if (isIpLiteralHost(host)) return isMetadataLinkLocal(host);
-    let addresses: Array<{ address: string; family: number }>;
-    try {
-      addresses = await (options.resolveHost?.(host) ??
-        lookup(host, { all: true, verbatim: true }));
-    } catch {
-      return false;
-    }
-    return addresses.some((entry) => isMetadataLinkLocal(entry.address));
-  }
+  const egressResolver: EgressResolver | undefined = options.resolveHost;
 
   // ---------------------------------------------------------------------------
   // Local TCP relay (container loopback -> host.docker.internal)
@@ -2022,6 +2584,12 @@ export function createSelfhostBrowserProvider(
   }
 
   async function ensureRelay(record: SessionRecord, port: number): Promise<void> {
+    if (record.egress.mode !== 'direct') {
+      // Spec §3 ban 2: a proxied session must never use the in-container loopback relay. It
+      // would re-originate the connection from inside the container, i.e. from the host's own
+      // network, bypassing the relay that is supposed to authorise and route it.
+      throw new Error('代理出口模式下已禁用容器内本机端口转发（本机/内网目标一律硬拦截）');
+    }
     if (record.relayPorts.has(port)) return;
     const inFlight = record.relayPromises.get(port);
     if (inFlight !== undefined) return inFlight;
@@ -2059,6 +2627,68 @@ export function createSelfhostBrowserProvider(
       await relayRequest(record, 'DELETE', `/local-relay/${port}`).catch(() => undefined);
     }
     record.relayPorts.clear();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Control-plane egress relay (Issue #57 M3a)
+  // ---------------------------------------------------------------------------
+
+  /** Hostname the container dials to reach the control plane. */
+  const egressRelayHost = options.egressRelay?.host ?? EGRESS_DEFAULT_RELAY_HOST;
+
+  /**
+   * Freeze this session's egress decision.
+   *
+   * The presence of `egress` on the create params is what turns the relay on, and its `kind` is
+   * only the *default* route: a workspace whose global default is `direct` but whose site rules
+   * send `douyin.com` through a pool still needs the relay, because Chromium's proxy is per
+   * session and the per-hostname decision happens in the relay. Conversely a workspace with no
+   * proxy configured sends no `egress` at all, so nothing about the container changes.
+   */
+  function resolveSessionEgress(params: CreateBrowserSessionParams): SessionEgress {
+    const spec = params.egress;
+    if (options.egressRelay === undefined || spec === undefined) {
+      return { mode: 'direct', relayPort: 0, tier: 'D' };
+    }
+    const relayPort = options.egressRelay.port ?? EGRESS_DEFAULT_RELAY_PORT;
+    return {
+      mode: 'relay',
+      relayPort,
+      tier: egressTierFor({
+        mode: 'relay',
+        ...(spec.remoteDns === true ? { remoteDns: true } : {}),
+      }),
+    };
+  }
+
+  /**
+   * Authorise this session's token on the relay, mirroring `revokeRelays` on the other side.
+   *
+   * The relay decides per CONNECT with `selectEgress`, so it is handed the whole routing input
+   * (the session's own egress as the default, plus the workspace site rules when the server has
+   * wired them) rather than a single pre-computed choice.
+   */
+  async function registerEgressRelay(
+    record: SessionRecord,
+    params: CreateBrowserSessionParams,
+  ): Promise<void> {
+    const relayOptions = options.egressRelay;
+    if (relayOptions === undefined || record.egress.mode !== 'relay') return;
+    // Lazy listen: a deployment that never configures a proxy never opens the relay port.
+    await relayOptions.relay.ensureListening();
+    const spec = params.egress;
+    const rules = (await relayOptions.rules?.(params.workspaceId)) ?? [];
+    record.egressUnregister = relayOptions.relay.registerSession({
+      sessionId: record.handle.sessionId,
+      token: record.cdpToken,
+      policy: buildEgressSessionPolicy({
+        sessionId: record.handle.sessionId,
+        workspaceId: params.workspaceId,
+        egress: spec,
+        rules,
+        allowedDomains: params.allowedDomains,
+      }),
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -2122,48 +2752,27 @@ export function createSelfhostBrowserProvider(
     }
     const host = normalizeHostname(parsed.hostname);
     const port = parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port);
-    const exempt = isExempt(host);
+    const exempt = isExempt(host, port);
 
-    // Hard blocks (metadata, internal service names, infrastructure ports on internal or
-    // host-interface addresses) are decided before anything else and never reach the operator.
-    let preClass: 'hard_block' | 'local_private' | 'public' = 'public';
+    // The three-tier SSRF gate (Issue #57 M3a, Spec §3): hard blocks (metadata / internal
+    // service names / infrastructure ports) first, then the DNS-resolved internal check, then —
+    // in relay mode — the upgrade of every local/private target to a hard block. The operator
+    // scope is checked afterwards because it is step policy rather than a network rule.
+    let targetClass: 'public' | 'local_private' = 'public';
     if (!exempt) {
-      preClass = classifyBrowserTarget({
+      const verdict = await guardEgressTarget({
         url: rawUrl,
-        mode: localAccess.mode,
+        mode: record.egress.mode,
+        ...(record.egress.tier === 'R' ? { remoteDns: true } : {}),
+        localNetworkMode: localAccess.mode,
         portBlacklist: blockedPorts(),
         hostInterfaceIps: hostInterfaceIps(),
+        ...(egressResolver === undefined ? {} : { resolve: egressResolver }),
       });
-      if (preClass === 'hard_block') {
-        return {
-          allowed: false,
-          reason: 'blocked_host',
-          url: rawUrl,
-          message: `禁止访问该地址：${rawUrl}（属于禁止访问的协议、云元数据、内部服务名或本机基础设施端口，不可放行）`,
-        };
+      if (!verdict.allowed) {
+        return { allowed: false, reason: verdict.reason, url: rawUrl, message: verdict.message };
       }
-      if (preClass === 'public') {
-        // DNS rebinding check runs before the scope check, so a public name that resolves
-        // into a private range is always reported as blocked_host.
-        const resolved = await resolveAndCheckHost(host);
-        if (!resolved.ok) {
-          return {
-            allowed: false,
-            reason: 'blocked_host',
-            url: rawUrl,
-            message: `禁止访问该地址：${host}（解析到内网地址，${resolved.detail}）`,
-          };
-        }
-      } else if (await localHostResolvesToMetadata(host)) {
-        // A domain-form local/private host must never be grantable if it resolves to the
-        // cloud metadata range.
-        return {
-          allowed: false,
-          reason: 'blocked_host',
-          url: rawUrl,
-          message: `禁止访问该地址：${host}（解析到云元数据地址，安全策略硬阻断）`,
-        };
-      }
+      targetClass = verdict.targetClass;
     }
 
     // An explicit operator scope is enforced before any local-access prompt: asking the
@@ -2180,7 +2789,7 @@ export function createSelfhostBrowserProvider(
       };
     }
 
-    if (!exempt && preClass === 'local_private') {
+    if (!exempt && targetClass === 'local_private') {
       const access = await localAccess.ensureAccess({
         sessionId: record.handle.sessionId,
         workspaceId: record.handle.workspaceId,
@@ -2216,7 +2825,7 @@ export function createSelfhostBrowserProvider(
       url: rawUrl,
       host,
       origin: parsed.origin,
-      targetClass: exempt || preClass === 'public' ? 'public' : 'local_private',
+      targetClass,
       needsRelay: false,
       port,
     };
@@ -2437,8 +3046,10 @@ export function createSelfhostBrowserProvider(
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
       const host = normalizeHostname(parsed.hostname);
+      const port =
+        parsed.port === '' ? (parsed.protocol === 'https:' ? 443 : 80) : Number(parsed.port);
 
-      if (isExempt(host)) {
+      if (isExempt(host, port)) {
         if (
           isDocument &&
           record.handle.allowedDomains.length > 0 &&
@@ -2449,20 +3060,19 @@ export function createSelfhostBrowserProvider(
         return true;
       }
 
-      // Hard blocks and an explicit operator scope are decided before any local-access pause.
-      const preClass = classifyBrowserTarget({
+      // Hard blocks, the resolved-IP check and the relay-mode local/private upgrade are the
+      // same gate the navigation path uses (Issue #57 M3a), so a subresource and a document can
+      // never disagree about whether an address is reachable.
+      const verdict = await guardEgressTarget({
         url,
-        mode: localAccess.mode,
+        mode: record.egress.mode,
+        ...(record.egress.tier === 'R' ? { remoteDns: true } : {}),
+        localNetworkMode: localAccess.mode,
         portBlacklist: blockedPorts(),
         hostInterfaceIps: hostInterfaceIps(),
+        ...(egressResolver === undefined ? {} : { resolve: egressResolver }),
       });
-      if (preClass === 'hard_block') return false;
-      if (preClass === 'public') {
-        // Resolved-IP check on every public request: the lexical test above cannot see a
-        // public name that resolves into a private range.
-        const resolved = await resolveAndCheckHost(host);
-        if (!resolved.ok) return false;
-      }
+      if (!verdict.allowed) return false;
       if (
         isDocument &&
         record.handle.allowedDomains.length > 0 &&
@@ -2470,8 +3080,7 @@ export function createSelfhostBrowserProvider(
       ) {
         return false;
       }
-      if (preClass === 'local_private') {
-        if (await localHostResolvesToMetadata(host)) return false;
+      if (verdict.requestLocalAccess) {
         const access = await localAccess.ensureAccess({
           sessionId: record.handle.sessionId,
           workspaceId: record.handle.workspaceId,
@@ -2603,6 +3212,14 @@ export function createSelfhostBrowserProvider(
         // a listener must never block the release
       }
     }
+    // Withdraw the egress relay registration first (Issue #57 M3a): the token must stop working
+    // before the container is even stopped, so no CONNECT can be authorised for a dead session.
+    try {
+      record.egressUnregister?.();
+    } catch {
+      // teardown must never fail on a registry that already lost the entry
+    }
+    record.egressUnregister = undefined;
     const task = (async () => {
       // Withdraw every loopback relay before the browser goes away, so a released session
       // cannot leave a host port reachable from a container nobody is watching.
@@ -2624,15 +3241,11 @@ export function createSelfhostBrowserProvider(
     viewport: { width: number; height: number },
     initialState: SerializedBrowserState | undefined,
     allowedDomains: readonly string[],
+    deviceProfile: DeviceProfileParams | undefined,
   ): Promise<BrowserContext> {
-    const contextOptions: Parameters<Browser['newContext']>[0] = { viewport };
-    if (initialState !== undefined) {
-      // `SerializedBrowserState.storageState` is the same payload Playwright emits; the
-      // core type widens cookie fields to `Record<string, unknown>` on purpose (zero Node
-      // dependency), so re-narrow it here where the concrete Playwright shape is required.
-      contextOptions.storageState = initialState.storageState as unknown as typeof contextOptions.storageState;
-    }
-    const context = await browser.newContext(contextOptions);
+    // A profile that was not supplied yields `{ viewport }` (plus storageState when there is
+    // state to restore) — the exact options this call used before device profiles existed.
+    const context = await browser.newContext(buildContextOptions(viewport, initialState, deviceProfile));
     // Only origins in scope are restored, and only into an empty slot. Writing the whole
     // captured map on every same-origin document load used to overwrite whatever the app
     // itself had already written into `sessionStorage` during the session.
@@ -2856,11 +3469,29 @@ export function createSelfhostBrowserProvider(
     // container that reaches the mapped port still cannot speak CDP. Never leaves this
     // process (never written to the workspace or handed to a Skill).
     const cdpToken = randomBytes(24).toString('base64url');
+    // Issue #57 M3a: the only per-container egress state is *coordinates* — the SOCKS5 entry
+    // port, the relay host and the relay port. No proxy credential ever enters this container.
+    const egress = resolveSessionEgress(params);
 
+    // Issue #57 UX R1 P1-3: resolve once per new session; the workspace setting (via the
+    // injected resolver) must win over the deployment default without a process restart.
+    const containerBrowserMode = await resolveBrowserRuntimeModeForSession(options.browserMode);
     const containerId = await options.docker.createContainer(containerName, {
       image: options.image,
       workspaceDir: '/opt/browser-image',
-      env: { BROWSER_CDP_TOKEN: cdpToken },
+      env: {
+        BROWSER_CDP_TOKEN: cdpToken,
+        // Issue #57 M2: `headless` / `headful` selects `--headless=new` vs the Xvfb display
+        // inside the image; the entrypoint rejects anything else.
+        BROWSER_MODE: containerBrowserMode,
+        ...(egress.mode === 'relay'
+          ? {
+              BROWSER_EGRESS_PORT: String(EGRESS_DEFAULT_CONTAINER_PORT),
+              BROWSER_EGRESS_HOST: egressRelayHost,
+              BROWSER_EGRESS_RELAY_PORT: String(egress.relayPort),
+            }
+          : {}),
+      },
       user: options.containerUser ?? '10001',
       memoryMb: options.memoryMb ?? 1024,
       cpus: options.cpus ?? 1,
@@ -2872,6 +3503,12 @@ export function createSelfhostBrowserProvider(
       // The browser's CDP is reachable only from host loopback; a Skill container cannot
       // route to 127.0.0.1 on the host, so it cannot speak CDP directly.
       portBindings: { '9223/tcp': { hostIp: '127.0.0.1' } },
+      // Native Linux Docker has no built-in `host.docker.internal`; `host-gateway` maps it to
+      // the daemon's bridge gateway. Docker Desktop / OrbStack already resolve the name, so the
+      // entry is harmless there and a direct-mode container keeps an untouched hosts file.
+      ...(egress.mode === 'relay' && egressRelayHost === EGRESS_DEFAULT_RELAY_HOST
+        ? { extraHosts: [EGRESS_HOST_GATEWAY_ENTRY] }
+        : {}),
       labels: {
         'secondloop.role': 'browser-session',
         'secondloop.session': sessionId,
@@ -2879,11 +3516,18 @@ export function createSelfhostBrowserProvider(
     });
 
     let browser: Browser | undefined;
+    /** Drops the relay registration if the session never reached `sessions.set`. */
+    let pendingEgressUnregister: (() => void) | undefined;
     try {
       await options.docker.startContainer(containerId);
       const runtime = await waitForRuntime(containerId);
       const hostPort = runtime;
       const wsUrl = await waitForCdp(hostPort, cdpToken, Date.now() + cdpReadyTimeoutMs);
+      // Issue #57 R4 P1-11: a relay session must prove the image started the in-container
+      // SOCKS5 entry before any page navigation; otherwise an old image silently dials direct.
+      if (egress.mode === 'relay') {
+        await verifyContainerEgressStatus(hostPort, cdpToken);
+      }
       try {
         browser = await connectOverCDP(wsUrl);
       } catch (error) {
@@ -2896,7 +3540,8 @@ export function createSelfhostBrowserProvider(
         throw new Error(`browser CDP connection failed: ${detail}`);
       }
 
-      const viewport = params.viewport ?? { width: 1280, height: 800 };
+      const deviceProfile = resolveSessionDeviceProfile(options.deviceProfile, params.deviceProfile);
+      const viewport = params.viewport ?? DEFAULT_VIEWPORT;
       // An explicit profile's state is filtered to its allowedDomains scope before it ever
       // reaches a context; a public-open profile keeps its own state untouched.
       const scopedInitialState =
@@ -2907,7 +3552,7 @@ export function createSelfhostBrowserProvider(
                 allowedDomains: params.allowedDomains,
               })
             : params.initialState;
-      const context = await buildContext(browser, viewport, scopedInitialState, params.allowedDomains);
+      const context = await buildContext(browser, viewport, scopedInitialState, params.allowedDomains, deviceProfile);
       const page = await context.newPage();
       const handle: BrowserSessionHandle = {
         sessionId,
@@ -2939,6 +3584,11 @@ export function createSelfhostBrowserProvider(
         closing: false,
         ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
         ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
+        ...(params.trustCookieDomains === undefined || params.trustCookieDomains.length === 0
+          ? {}
+          : { trustCookieDomains: [...params.trustCookieDomains] }),
+        ...(deviceProfile === undefined ? {} : { deviceProfile }),
+        egress,
         relayPorts: new Set<number>(),
         relayPromises: new Map<number, Promise<void>>(),
         bootstrapPages: new WeakSet<Page>(),
@@ -2947,6 +3597,10 @@ export function createSelfhostBrowserProvider(
       await installRouteGuard(record);
       sessions.set(sessionId, record);
       attachLease(sessionId, lease);
+      // Before the first navigation: Chromium already has its `--proxy-server`, so the token has
+      // to be authorised before any page can issue a request through the relay.
+      await registerEgressRelay(record, params);
+      pendingEgressUnregister = record.egressUnregister;
 
       if (params.initialUrl !== undefined && params.initialUrl !== '') {
         await navigate(record, params.initialUrl);
@@ -2954,6 +3608,11 @@ export function createSelfhostBrowserProvider(
       await persistInsert(handle, params.runContext);
       return handle;
     } catch (error) {
+      try {
+        pendingEgressUnregister?.();
+      } catch {
+        // a failed creation must not fail on teardown
+      }
       if (browser !== undefined) await browser.close().catch(() => undefined);
       await options.docker.removeContainer(containerId).catch(() => undefined);
       sessions.delete(sessionId);
@@ -3738,6 +4397,23 @@ export function createSelfhostBrowserProvider(
       }
     },
 
+    capabilities: {
+      // Honest flags for this runtime: challenge detection emits structured
+      // `challenge_detected` / `challenge_resolution` events since M5.
+      screencast: true,
+      liveView: true,
+      // Encrypted login state in the unified vault — never a host volume, never a明文 profile dir.
+      persistentProfile: 'encryptedState',
+      proxy: true,
+      // The relay can serve remote-DNS nodes (class R) and discloses that per node through the
+      // `remoteDns` flag; the local-IP check is then the proxy's responsibility.
+      proxyRemoteDns: true,
+      captchaEvents: true,
+      hitlHandoff: true,
+      cdp: true,
+      maxConcurrency,
+    },
+
     async getSession(sessionId: string): Promise<BrowserSessionHandle | null> {
       const record = sessions.get(sessionId);
       if (record === undefined) return null;
@@ -3836,6 +4512,13 @@ export function createSelfhostBrowserProvider(
       return entries;
     },
 
+    setTrustCookieDomains(sessionId: string, domains: readonly string[]): void {
+      const record = sessions.get(sessionId);
+      if (record === undefined || record.closing) return;
+      record.trustCookieDomains = domains.length === 0 ? undefined : [...domains];
+      touch(record);
+    },
+
     onSessionReleased(listener: (sessionId: string, reason: string) => void): () => void {
       releaseListeners.add(listener);
       return () => releaseListeners.delete(listener);
@@ -3899,8 +4582,14 @@ export function createSelfhostBrowserProvider(
       // its allowedDomains; an anonymous public-open session exports only the target site's
       // registrable domain (defaults to the active page URL the operator just logged in on).
       const allowedDomains = exportOptions?.allowedDomains ?? record.handle.allowedDomains;
+      const trustCookieDomains =
+        exportOptions?.trustCookieDomains ?? record.trustCookieDomains;
+      const trustScope =
+        trustCookieDomains === undefined || trustCookieDomains.length === 0
+          ? {}
+          : { trustCookieDomains };
       if (allowedDomains.length > 0) {
-        return filterBrowserStateForScope(raw, { allowedDomains });
+        return filterBrowserStateForScope(raw, { allowedDomains, ...trustScope });
       }
       // A profile-bound human_login session (settings pre-login / re-login) may finish on a
       // third-party OAuth page; its own start URL decides the site scope so the site's
@@ -3908,7 +4597,7 @@ export function createSelfhostBrowserProvider(
       const profileBoundStartUrl =
         record.handle.profileId !== undefined ? record.initialUrl : undefined;
       const targetUrl = exportOptions?.targetUrl ?? profileBoundStartUrl ?? record.page.url();
-      return filterBrowserStateForScope(raw, { targetUrl });
+      return filterBrowserStateForScope(raw, { targetUrl, ...trustScope });
     },
 
     async issueLiveViewTicket(params: IssueLiveViewTicketParams): Promise<BrowserLiveViewTicket> {
@@ -3976,7 +4665,11 @@ export function createSelfhostBrowserProvider(
       return clicked === true;
     },
 
-    async click(sessionId: string, target: { ref?: string; selector?: string }): Promise<BrowserActionResult> {
+    async click(
+      sessionId: string,
+      target: { ref?: string; selector?: string },
+      clickOptions?: { humanize?: boolean },
+    ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
       const knownTabs = new Set(record.pages.keys());
@@ -3996,7 +4689,16 @@ export function createSelfhostBrowserProvider(
         await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
       }
       try {
-        await locator.click({ timeout: 2_000 });
+        // R3 P1-7: pacing lives here so `ref` and `selector` targets both get it. OFF (the
+        // global default) runs exactly the previous `locator.click({timeout:2000})`.
+        await paceClick(
+          record.page as unknown as PacedPage,
+          locator as unknown as PacedLocator,
+          {
+            humanize: clickOptions?.humanize === true,
+            click: () => locator.click({ timeout: 2_000 }),
+          },
+        );
       } catch (error) {
         throw actionError(error, '点击');
       }
@@ -4232,7 +4934,7 @@ export function createSelfhostBrowserProvider(
       sessionId: string,
       target: { ref?: string; selector?: string },
       value: string,
-      fillOptions?: { clear?: boolean; pressEnter?: boolean },
+      fillOptions?: { clear?: boolean; pressEnter?: boolean; humanize?: boolean },
     ): Promise<BrowserActionResult> {
       const record = require(sessionId);
       touch(record);
@@ -4240,9 +4942,23 @@ export function createSelfhostBrowserProvider(
       const { locator } = locateTarget(record, target);
       await preflightAction(locator);
       try {
+        // R3 P1-7: pacing lives here so `ref` and `selector` targets both get it. OFF runs
+        // exactly the previous fill/type path.
+        const humanize = fillOptions?.humanize === true;
+        const pacedPage = record.page as unknown as PacedPage;
+        const pacedLocator = locator as unknown as PacedLocator;
+        const shortHumanized =
+          humanize && value.length > 0 && value.length <= HUMANIZE_SHORT_INPUT_MAX;
         if (fillOptions?.clear === false) {
           await locator.click({ timeout: 2_000 });
-          await locator.pressSequentially(value);
+          if (shortHumanized) {
+            await paceFill(pacedPage, pacedLocator, value, { humanize: true });
+          } else {
+            await locator.pressSequentially(value);
+          }
+        } else if (shortHumanized) {
+          await locator.fill('', { timeout: 2_000 });
+          await paceFill(pacedPage, pacedLocator, value, { humanize: true });
         } else {
           await locator.fill(value, { timeout: 2_000 });
         }
@@ -4602,6 +5318,7 @@ export function createSelfhostBrowserProvider(
           record.handle.viewport,
           scoped,
           record.handle.allowedDomains,
+          record.deviceProfile,
         );
         record.context = newContext;
         record.pages.clear();

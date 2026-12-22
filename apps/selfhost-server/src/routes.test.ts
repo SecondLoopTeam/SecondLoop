@@ -3641,3 +3641,87 @@ describe('PUT /workbench only gates browser steps whose config changed (R2-P1-2)
     }
   });
 });
+
+
+/**
+ * Issue #57 R9 P2: a graph PUT must reject a `device.*` profile binding unconditionally.
+ * The old 3A gate only ran when the account list was non-empty, so an empty account list made
+ * a hand-written/old draft able to store the proxy-managed trust-state key.
+ */
+describe('PUT /workbench rejects device.* profile bindings (R9 P2)', () => {
+  function harness() {
+    const save = vi.fn(async () => ({
+      ok: true as const,
+      revision: 2,
+      canUndo: true,
+      canRedo: false,
+    }));
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: emptyDb(),
+      auth: {
+        verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }),
+      },
+      workbench: {
+        save,
+        load: async () => ({ graph: {}, blackboard: {}, positions: {}, revision: 1 }),
+        canUndo: async () => false,
+        canRedo: async () => false,
+      },
+      // Empty account list: the 3A selection gate is skipped, so only the unconditional check
+      // added for R9 can catch the binding.
+      browserAccount: { list: async () => [] },
+      durableRunner: { runner: { sendHumanSignal: vi.fn() } },
+      sandbox: { abortJob: vi.fn(), killJob: vi.fn() },
+      repository: { getActiveJobId: async () => null },
+    } as unknown as Dependencies;
+    return { app: createApiRoutes(deps), save };
+  }
+
+  function saveRequest(profileKey: string): Request {
+    return new Request('http://127.0.0.1/workbench', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        graph: {
+          graphId: 'graph-a',
+          version: 1,
+          nodes: [
+            {
+              id: 'step-1',
+              nodeType: 'step',
+              label: '浏览',
+              config: { browserProfileKey: profileKey },
+            },
+          ],
+          edges: [],
+        },
+        blackboard: { entries: {}, assetUris: {} },
+        positions: {},
+        baseRevision: 1,
+      }),
+    });
+  }
+
+  it('answers 400 for device.douyin.com even when accounts are empty, and never saves', async () => {
+    const { app, save } = harness();
+    const response = await app.request(saveRequest('device.douyin.com'));
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      error: expect.stringContaining('设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤'),
+    });
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('still saves an ordinary profile.* binding (no regression)', async () => {
+    const { app, save } = harness();
+    const response = await app.request(saveRequest('profile.acc-1'));
+    expect(response.status).toBe(200);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+});

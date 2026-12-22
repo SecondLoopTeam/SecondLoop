@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, notLike } from 'drizzle-orm';
 import {
   EnvironmentForbiddenError,
   normalizeHostname,
@@ -152,11 +152,15 @@ export function createSelfhostBrowserAccountStore(
 ): SelfhostBrowserAccountStore {
   const { db, workspaceId, ownerActorId, profileStore, provider, audit } = options;
 
+  // P0-3: `device.<domain>` rows are clause-level device-trust state stored in the same table.
+  // They are NOT user-managed accounts: every account lookup excludes them so they can never
+  // pollute the account list or trip the 3A multi-account ambiguity gate.
   const rowWhere = (profileKey: string) =>
     and(
       eq(browserProfiles.workspaceId, workspaceId),
       eq(browserProfiles.ownerActorId, ownerActorId),
       eq(browserProfiles.profileKey, profileKey),
+      notLike(browserProfiles.profileKey, 'device.%'),
     );
 
   const rowByKey = async (profileKey: string): Promise<ProfileRow | null> => {
@@ -250,6 +254,7 @@ export function createSelfhostBrowserAccountStore(
           and(
             eq(browserProfiles.workspaceId, workspaceId),
             eq(browserProfiles.ownerActorId, ownerActorId),
+            notLike(browserProfiles.profileKey, 'device.%'),
           ),
         )
         .orderBy(browserProfiles.createdAt);
@@ -554,9 +559,13 @@ export function createSelfhostBrowserAccountStore(
     },
 
     async remove(profileKey: string, actor?: BrowserAccountAuditActor): Promise<void> {
+      // P2-1: `device.<domain>` rows are device-trust state, not accounts — never delete them
+      // through the account facade, and treat a missing row as a no-op.
+      if (profileKey.startsWith('device.')) return;
       const row = await rowByKey(profileKey);
+      if (row === null) return;
       await profileStore.deleteProfile(workspaceId, ownerActorId, profileKey);
-      await auditAccount('account.delete', profileKey, actor, row === null ? {} : { existed: true });
+      await auditAccount('account.delete', profileKey, actor, { existed: true });
     },
   };
 }

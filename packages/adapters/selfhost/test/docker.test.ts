@@ -131,6 +131,47 @@ describe('createDockerEngine browser extensions', () => {
     expect(payload.HostConfig.AutoRemove).toBe(false);
   });
 
+  it('projects BROWSER_MODE into Env (Issue #57 M2) and refuses any other mode value', async () => {
+    const engine = createDockerEngine({ socketPath });
+    await engine.createContainer(
+      'browser-mode',
+      baseSpec({
+        env: {
+          BROWSER_CDP_TOKEN: '{{SECRET_cdptok00}}',
+          BROWSER_MODE: 'headful',
+          HOST_SECRET: 'leak',
+        },
+      }),
+    );
+    expect(lastCreatePayload().Env).toEqual([
+      'BROWSER_CDP_TOKEN={{SECRET_cdptok00}}',
+      'BROWSER_MODE=headful',
+    ]);
+
+    await engine.createContainer(
+      'browser-mode-invalid',
+      baseSpec({ env: { BROWSER_MODE: '--disable-web-security' } }),
+    );
+    expect(lastCreatePayload().Env).toEqual([]);
+  });
+
+  it('maps extraHosts onto HostConfig.ExtraHosts and omits the key otherwise', async () => {
+    const engine = createDockerEngine({ socketPath });
+    await engine.createContainer(
+      'browser-egress',
+      baseSpec({ extraHosts: ['host.docker.internal:host-gateway'] }),
+    );
+    // Native Linux Docker has no built-in `host.docker.internal`; the relay host has to be
+    // mapped to the daemon's bridge gateway or the container cannot dial the egress relay.
+    expect(lastCreatePayload().HostConfig.ExtraHosts).toEqual([
+      'host.docker.internal:host-gateway',
+    ]);
+
+    await engine.createContainer('plain-1', baseSpec());
+    // A direct-mode container must not gain a hosts entry it never had (zero regression).
+    expect(lastCreatePayload().HostConfig).not.toHaveProperty('ExtraHosts');
+  });
+
   it('an explicit hostPort is passed through as a string', async () => {
     const engine = createDockerEngine({ socketPath });
     await engine.createContainer(

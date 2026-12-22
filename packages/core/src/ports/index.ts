@@ -14,12 +14,13 @@ import type {
   UsageReport,
 } from '../contracts/graph.js';
 import type { SkillProcessSummary } from '../contracts/skill-evolution.js';
-import type { BrowserProfileStorePort, BrowserProviderPort } from './browser.js';
+import type { BrowserProfileStorePort, BrowserProviderPort, BrowserRoutePort } from './browser.js';
 import type { BuildEventPort, BuildJobPort } from './build-job.js';
 import type { EnvironmentStorePort } from './environment.js';
 import type { BrowserAccountEnvironmentPort } from './browser-account.js';
 import type { CredentialPort } from './credentials.js';
 import type { AccessAuditPort } from './audit.js';
+import type { ProxyCredentialPort, ProxySettingsPort } from './proxy.js';
 
 export interface TriggerRunParams {
   runId: string;
@@ -491,6 +492,8 @@ export interface PlatformAdapters {
   /** Optional: absent on deployments that have not enabled browser automation. */
   browserProvider?: BrowserProviderPort;
   browserProfileStore?: BrowserProfileStorePort;
+  /** Optional provider router (Issue #57); defaults to `DEFAULT_SELFHOST_BROWSER_ROUTE`. */
+  browserRoute?: BrowserRoutePort;
   /** Optional build-job persistence/event ports (Issue #35); absent until implemented. */
   buildJobs?: BuildJobPort;
   buildEvents?: BuildEventPort;
@@ -505,6 +508,13 @@ export interface PlatformAdapters {
   credentials?: CredentialPort;
   audit?: AccessAuditPort;
   /**
+   * Issue #57 proxy / anti-bot credential port. Optional so existing construction sites keep
+   * compiling; M3/M4 wire the self-hosted implementation.
+   */
+  proxy?: ProxyCredentialPort;
+  /** Issue #57 workspace-level proxy policy (settings top bar). Optional like `proxy`. */
+  proxySettings?: ProxySettingsPort;
+  /**
    * Issue #52 run-retention policy port. Optional so existing construction sites keep
    * compiling; the cleanup task (stage B) wires the implementation.
    */
@@ -518,3 +528,5 @@ export * from './environment.js';
 export * from './browser-account.js';
 export * from './credentials.js';
 export * from './audit.js';
+export * from './proxy.js';
+export * from './proxy-rules.js';

@@ -95,5 +95,6 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.find((entry) => entry.tag === '0018_skill_evolve_hot_inherit')).toMatchObject({
       idx: 18,
     });
+    expect(journal.entries.at(-1)?.tag).toBe('0020_proxy_and_antibot');
   });
 });

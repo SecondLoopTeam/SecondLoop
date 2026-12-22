@@ -5,13 +5,17 @@ import { Icon } from '../icons/Icon.js';
 import {
   issueBrowserLiveViewTicket,
   requestBrowserTakeover,
+  submitInterruptionDecision,
   submitOperatorTakeoverDecision,
+  trustBrowserDeviceNow,
   type BrowserLoginSession,
   type BrowserTakeoverResponse,
 } from '../api.js';
 import {
+  CHALLENGE_TAKEOVER,
   displayUrl,
   filterNoiseLog,
+  isChallengeCheckpoint,
   liveWatchPhasePill,
   POINTER_HIGHLIGHT_FRESHNESS_MS,
   takeoverBar,
@@ -39,12 +43,51 @@ export interface LiveWatchClient {
     sessionId: string,
     request: { decision: 'continue' | 'stop'; checkpointId?: string; hint?: string },
   ): Promise<{ ok?: boolean; resolved?: boolean; decision?: string }>;
+  /** Issue #57 M5: primary "记住信任态并继续" for a challenge checkpoint. */
+  trustNow?: (
+    sessionId: string,
+    request: { saveTrust: boolean; checkpointId?: string },
+  ) => Promise<{ ok?: boolean; resolved?: boolean; decision?: string; trustSaved?: boolean }>;
+  /** Issue #57 M5: secondary "仅本次继续" (no device trust saved). */
+  challengeOnce?: (
+    sessionId: string,
+    request: { checkpointId?: string },
+  ) => Promise<{ ok?: boolean; resolved?: boolean; decision?: string }>;
+  /** Issue #57 M5: "放弃等待" — stop the parked challenge. */
+  challengeStop?: (
+    sessionId: string,
+    request: { checkpointId?: string },
+  ) => Promise<{ ok?: boolean; resolved?: boolean; decision?: string }>;
 }
+
+/**
+ * The amber bar's guidance names *where* the continue buttons are, so it has to follow the
+ * layout: the compact window stacks them under the sentence, the full-screen window puts them
+ * to its right. Kept beside the component (not in live-watch-helpers) because it is pure layout
+ * wording and each variant must stay in step with the class that produces it below.
+ */
+const CHALLENGE_GUIDANCE = {
+  stacked: '请在下方画面直接拖动完成滑块验证，完成后点击下方按钮记住信任态继续运行',
+  inline: CHALLENGE_TAKEOVER.guidance,
+} as const;
 
 export const defaultLiveWatchClient: LiveWatchClient = {
   issueTicket: (sessionId, readOnly) => issueBrowserLiveViewTicket(sessionId, { readOnly }),
   requestTakeover: (sessionId) => requestBrowserTakeover(sessionId),
   decideTakeover: (sessionId, request) => submitOperatorTakeoverDecision(sessionId, request),
+  trustNow: (sessionId, request) => trustBrowserDeviceNow(sessionId, request),
+  challengeOnce: (sessionId, request) =>
+    submitInterruptionDecision(sessionId, {
+      checkpointKind: 'challenge' as unknown as Parameters<typeof submitInterruptionDecision>[1]['checkpointKind'],
+      decision: 'challenge_solved_once',
+      ...(request.checkpointId === undefined ? {} : { checkpointId: request.checkpointId }),
+    }),
+  challengeStop: (sessionId, request) =>
+    submitInterruptionDecision(sessionId, {
+      checkpointKind: 'challenge' as unknown as Parameters<typeof submitInterruptionDecision>[1]['checkpointKind'],
+      decision: 'stopped' as unknown as Parameters<typeof submitInterruptionDecision>[1]['decision'],
+      ...(request.checkpointId === undefined ? {} : { checkpointId: request.checkpointId }),
+    }),
 };
 
 export interface LiveWatchOverlayProps {
@@ -101,10 +144,17 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   // The embed page's normal close (code 1000/1001) posts `status:'ended'`; this mirror lets the
   // same-origin message end the view even before the parent's `stepEnded` prop catches up.
   const [ended, setEnded] = useState(false);
+  // Connection state from the embed page's `secondloop-live-view` posts. A `disconnected`
+  // state offers the reconnect fallback (Issue §3 "重新连接 / 放弃等待"); a normal close is
+  // `ended`, never a reconnect prompt.
+  const [connection, setConnection] = useState<'connecting' | 'connected' | 'disconnected'>(
+    'connecting',
+  );
 
   const openTicket = useCallback(
     async (readOnly: boolean, nextPhase: LiveWatchPhase): Promise<void> => {
       setError(null);
+      setConnection('connecting');
       try {
         const ticket = await client.issueTicket(props.sessionId, readOnly);
         setEmbedUrl(ticket.embedUrl);
@@ -124,8 +174,11 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     if (props.stepEnded === true || ended) return;
     if (startedRef.current) return;
     startedRef.current = true;
-    const takeover = props.checkpointKind === 'operator_takeover';
-    void openTicket(!takeover, takeover ? 'interactive' : 'readonly');
+    // Issue #57 M5 P0-2: a `challenge` needs an INTERACTIVE ticket (readOnly:false) so the
+    // operator can drag the slider in the canvas; only a plain running step is read-only.
+    const interactiveCheckpoint =
+      props.checkpointKind === 'operator_takeover' || props.checkpointKind === 'challenge';
+    void openTicket(!interactiveCheckpoint, interactiveCheckpoint ? 'interactive' : 'readonly');
   }, [openTicket, props.checkpointKind, props.stepEnded, ended]);
 
   // Issue #26: forward a transient click-location highlight into the same-origin embed page.
@@ -164,6 +217,8 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
       if (data === null || typeof data !== 'object') return;
       if (data.type !== 'secondloop-live-view') return;
       if (data.status === 'ended') setEnded(true);
+      else if (data.status === 'connected') setConnection('connected');
+      else if (data.status === 'disconnected') setConnection('disconnected');
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
@@ -176,12 +231,22 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   useEffect(() => {
     // Nothing to upgrade once the step is over.
     if (props.stepEnded === true || ended) return;
-    if (props.checkpointKind !== 'operator_takeover') return;
+    // Issue #57 M5 P0-2: upgrade to an interactive ticket for both an operator takeover and a
+    // slider/captcha `challenge` (an earlier read-only ticket could not drive the canvas).
+    if (props.checkpointKind !== 'operator_takeover' && props.checkpointKind !== 'challenge') return;
     if (upgradedRef.current) return;
     if (phase !== 'pausing' && phase !== 'readonly') return;
     upgradedRef.current = true;
     void openTicket(false, 'interactive');
   }, [props.checkpointKind, phase, openTicket, props.stepEnded, ended]);
+
+  // Issue §3 reconnect fallback: re-mint a fresh single-use ticket (the old one is consumed)
+  // and reload the frame. Keeps the same interactive/read-only intent as the current checkpoint.
+  const reconnect = useCallback(() => {
+    const interactiveCheckpoint =
+      props.checkpointKind === 'operator_takeover' || props.checkpointKind === 'challenge';
+    void openTicket(!interactiveCheckpoint, interactiveCheckpoint ? 'interactive' : 'readonly');
+  }, [openTicket, props.checkpointKind]);
 
   const startTakeover = useCallback(async () => {
     setBusy(true);
@@ -229,18 +294,68 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     [client, hint, props],
   );
 
+  // Issue #57 M5: the two continue paths of a `challenge` checkpoint.
+  const confirmTrust = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const call = client.trustNow;
+      if (call === undefined) throw new Error('当前环境不支持保存设备信任态');
+      await call(props.sessionId, {
+        saveTrust: true,
+        ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
+      });
+      props.onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setBusy(false);
+    }
+  }, [client, props]);
+
+  const continueOnce = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const call = client.challengeOnce;
+      if (call === undefined) throw new Error('当前环境不支持仅本次继续');
+      await call(props.sessionId, {
+        ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
+      });
+      props.onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setBusy(false);
+    }
+  }, [client, props]);
+
+  const abandonChallenge = useCallback(async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const call = client.challengeStop;
+      await call?.(props.sessionId, {
+        ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
+      });
+      props.onClose();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+      setBusy(false);
+    }
+  }, [client, props]);
+
   const finished = props.stepEnded === true || ended;
   const pill = finished
     ? { text: '已结束', cls: 'bg-surface-sunken text-text-secondary', dot: 'bg-text-muted' }
     : liveWatchPhasePill(phase);
   const interactive = phase === 'interactive' && !finished;
+  const challenge = isChallengeCheckpoint(props.checkpointKind) && !finished;
   const logEntries = filterNoiseLog(props.log ?? []);
   // Cap2 × Cap4: a deterministic browser_login checkpoint is a detected auth wall; failing
   // that, repeated consecutive failures mean the agent is likely stuck behind an overlay.
   const takeover = takeoverBar(props.log ?? [], {
     authWall: props.checkpointKind === 'browser_login',
   });
-  const showTakeoverBar = takeover.show && !interactive && !finished;
+  const showTakeoverBar = takeover.show && !interactive && !finished && !challenge;
   const logVisible = expanded || showLog;
   const shell = expanded
     ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
@@ -270,6 +385,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                   <span className={`h-1.5 w-1.5 rounded-full ${pill.dot}`} />
                   {pill.text}
                 </span>
+                {challenge ? (
+                  <span
+                    data-live-watch-challenge-badge="true"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-warning/40 bg-warning-soft px-2 py-0.5 font-label-sm text-label-sm text-warning-ink"
+                  >
+                    {CHALLENGE_TAKEOVER.badge}
+                  </span>
+                ) : null}
               </div>
               <div className="mt-1 flex min-w-0 items-center gap-1.5">
                 <Icon name="verified_user" size={12} className="shrink-0 text-text-muted" />
@@ -284,9 +407,9 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            {props.actionSummary === undefined ? null : (
+            {props.actionSummary === undefined || !expanded ? null : (
               <span
-                className="hidden max-w-[160px] items-center truncate rounded-lg bg-accent-soft/50 px-2 py-1 font-label-sm text-label-sm text-accent-ink md:inline-flex"
+                className="inline-flex max-w-[160px] shrink-0 items-center truncate rounded-lg bg-accent-soft/50 px-2 py-1 font-label-sm text-label-sm text-accent-ink"
                 title={props.actionSummary}
                 data-live-watch-action="true"
               >
@@ -324,7 +447,47 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
 
         {/* Body: the live frame plus the log; the takeover bar sits above both (Cap2 × Cap4). */}
         <div className="flex min-h-0 flex-1 flex-col bg-surface-sunken/40 p-2">
-          {showTakeoverBar ? (
+          {challenge ? (
+            <div
+              role="status"
+              data-live-watch-challenge-bar="true"
+              className={`mb-1.5 flex shrink-0 flex-col gap-2 rounded-lg border border-warning/40 bg-warning-soft px-3 py-2 ${
+                // M6: the Live Watch window is ~460px wide even on a 1280/1440 desktop, so a
+                // viewport-based `md:flex-row` squeezed the Chinese guidance into a narrow
+                // 4-line column. Stay stacked unless the user expands to the true full width.
+                expanded ? 'md:flex-row md:items-center md:justify-between' : ''
+              }`}
+            >
+              <span className="flex min-w-0 items-center gap-2 font-body-md text-body-md text-warning-ink">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-warning/40 bg-warning-soft">
+                  <Icon name="warning" size={18} className="shrink-0" />
+                </span>
+                <span className="min-w-0" data-live-watch-challenge-guidance="true">
+                  {expanded ? CHALLENGE_GUIDANCE.inline : CHALLENGE_GUIDANCE.stacked}
+                </span>
+              </span>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-live-watch-challenge-trust="true"
+                  onClick={() => void confirmTrust()}
+                  className="flex h-8 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white shadow-sm transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+                >
+                  {CHALLENGE_TAKEOVER.primaryAction}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  data-live-watch-challenge-once="true"
+                  onClick={() => void continueOnce()}
+                  className="flex h-8 items-center rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
+                >
+                  {CHALLENGE_TAKEOVER.secondaryAction}
+                </button>
+              </div>
+            </div>
+          ) : showTakeoverBar ? (
             <div
               role="status"
               data-live-watch-takeover-bar="true"
@@ -339,14 +502,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 disabled={busy}
                 data-live-watch-takeover-bar-action="true"
                 onClick={openLoginOrTakeover}
-                className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-amber-800 px-2.5 font-label-sm text-label-sm text-white hover:bg-amber-900 disabled:opacity-40 dark:bg-amber-400 dark:text-amber-950 dark:hover:bg-amber-300"
+                className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-warning px-2.5 font-label-sm text-label-sm text-white hover:opacity-90 disabled:opacity-40"
               >
                 <Icon name="smart_toy" size={14} />
                 {takeover.actionText}
               </button>
             </div>
           ) : null}
-          {interactive ? (
+          {interactive && !challenge ? (
             <p
               className="mb-1.5 shrink-0 rounded-lg border border-success/40 bg-success-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-success-ink"
               data-live-watch-guidance="true"
@@ -389,26 +552,59 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                   {error ?? '正在连接实时画面…'}
                 </div>
               ) : (
-                <iframe
-                  key={embedUrl}
-                  ref={iframeRef}
-                  onLoad={() => {
-                    const pointer = highlightRef.current;
-                    // Issue #26 P2-5: re-posting on (re)load must re-check the freshness window,
-                    // so a stale pointer captured just before the iframe reloaded is not replayed.
-                    if (
-                      pointer !== undefined &&
-                      Date.now() - pointer.ts < POINTER_HIGHLIGHT_FRESHNESS_MS
-                    ) {
-                      postHighlight(pointer);
-                    }
-                  }}
-                  title={`实时观看：${props.stepLabel}`}
-                  src={embedUrl}
-                  className="h-full w-full border-0"
-                  allow="clipboard-write"
-                  data-live-watch-frame="true"
-                />
+                <>
+                  {connection === 'disconnected' ? (
+                    <div
+                      className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center"
+                      data-live-watch-disconnected="true"
+                    >
+                      <p className="font-body-md text-body-md text-white/80">
+                        实时画面连接已断开（一次性票据已失效）。
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={reconnect}
+                          data-live-watch-reconnect="true"
+                          className="h-8 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+                        >
+                          重新连接
+                        </button>
+                        {challenge ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void abandonChallenge()}
+                            data-live-watch-reconnect-abandon="true"
+                            className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10 disabled:opacity-40"
+                          >
+                            放弃等待
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+                  <iframe
+                    key={embedUrl}
+                    ref={iframeRef}
+                    onLoad={() => {
+                      const pointer = highlightRef.current;
+                      // Issue #26 P2-5: re-posting on (re)load must re-check the freshness window,
+                      // so a stale pointer captured just before the iframe reloaded is not replayed.
+                      if (
+                        pointer !== undefined &&
+                        Date.now() - pointer.ts < POINTER_HIGHLIGHT_FRESHNESS_MS
+                      ) {
+                        postHighlight(pointer);
+                      }
+                    }}
+                    title={`实时观看：${props.stepLabel}`}
+                    src={embedUrl}
+                    className="h-full w-full border-0"
+                    allow="clipboard-write"
+                    data-live-watch-frame="true"
+                  />
+                </>
               )}
             </div>
             {logVisible ? (
@@ -501,6 +697,24 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
               >
                 关闭
+              </button>
+            </>
+          ) : challenge ? (
+            <>
+              <span className="flex min-w-0 items-center gap-1 font-label-sm text-label-sm text-text-muted">
+                <Icon name="verified_user" size={13} className="shrink-0" />
+                <span className="truncate" title={CHALLENGE_TAKEOVER.privacyNote}>
+                  {CHALLENGE_TAKEOVER.privacyNote}
+                </span>
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                data-live-watch-challenge-abandon="true"
+                onClick={() => void abandonChallenge()}
+                className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
+              >
+                放弃等待
               </button>
             </>
           ) : interactive ? (

@@ -8,7 +8,9 @@ import type {
   BrowserCheckpointKind,
   BrowserImageBlock,
   BrowserLoginCheckpoint,
+  ChallengeCheckpoint,
   BrowserProfileStorePort,
+  BrowserProviderCapabilities,
   BrowserProviderPort,
   BrowserSessionHandle,
   BrowserToolContentBlock,
@@ -23,8 +25,11 @@ import type {
 import {
   BROWSER_SCREENSHOT_MIME,
   SENSITIVE_ACTION_KEYWORDS,
+  matchesAllowedDomain,
+  matchesProxyDomainPattern,
   registrableDomain,
 } from '@secondloop/core';
+import type { EgressPolicySnapshot } from './egress-protocol.js';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
 import { scrubRunText } from './secret-registry.js';
 import { workspaceObjectKey } from './storage.js';
@@ -42,7 +47,25 @@ import type {
   SelfhostBrowserSnapshot,
 } from './browser-provider.js';
 import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-access.js';
-import { buildSelectorCorrectionMessage, SELECTOR_CORRECTION_NEXT_STEP } from './browser-provider.js';
+import {
+  buildSelectorCorrectionMessage,
+  paceScroll,
+  readScrollStateInPage,
+  SELECTOR_CORRECTION_NEXT_STEP,
+  type PacedLocator,
+  type PacedPage,
+} from './browser-provider.js';
+// Issue #57 M5 / R3 P1-7: the pacing primitives moved into the provider so `click`/`fill` can
+// pace both `ref` and `selector` targets. Re-exported here so the gateway's public surface and
+// its unit tests stay unchanged.
+export {
+  HUMANIZE_SHORT_INPUT_MAX,
+  humanizeTypeDelayMs,
+  paceClick,
+  paceFill,
+  paceScroll,
+} from './browser-provider.js';
+export type { PacedLocator, PacedPage, PacedRng, PacedSleep } from './browser-provider.js';
 import { isValidNormalizedPoint } from './browser-som.js';
 
 /**
@@ -67,6 +90,53 @@ import { isValidNormalizedPoint } from './browser-som.js';
 
 const TOKEN_PREFIX = 'slpx';
 const TOKEN_PURPOSE = 'browser-mcp';
+
+/** Maximum length of one associated-domain trust-cookie entry (the DNS name limit). */
+export const TRUST_COOKIE_DOMAIN_MAX_LENGTH = 253;
+
+/** A bare lowercase hostname only: at least one dot, no port, scheme, path or wildcard. */
+const TRUST_COOKIE_DOMAIN_PATTERN =
+  /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
+
+/**
+ * Normalise one associated-domain trust-cookie entry, or return `null` when it is invalid.
+ *
+ * The source is a server-side site rule snapshot (`trustCookieDomains`); agent/front-end input
+ * never reaches here. Domains are case-insensitive so a mixed-case entry is lowercased, while
+ * a wildcard (`*.x.com`), scheme, port, path, credentials or over-long name is refused rather
+ * than guessed at.
+ */
+export function normalizeTrustCookieDomain(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === '' || trimmed.length > TRUST_COOKIE_DOMAIN_MAX_LENGTH) return null;
+  if (trimmed.includes('*')) return null;
+  if (!TRUST_COOKIE_DOMAIN_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Filter a raw `trustCookieDomains` list down to valid, deduplicated lowercase domains.
+ *
+ * Every rejected entry is reported through `onReject` once per entry so the gateway can log a
+ * single warning per offending value instead of spamming one per page load.
+ */
+export function sanitizeTrustCookieDomains(
+  raw: unknown,
+  onReject?: (entry: unknown) => void,
+): string[] {
+  if (!Array.isArray(raw)) return [];
+  const domains: string[] = [];
+  for (const entry of raw) {
+    const domain = normalizeTrustCookieDomain(entry);
+    if (domain === null) {
+      onReject?.(entry);
+      continue;
+    }
+    if (!domains.includes(domain)) domains.push(domain);
+  }
+  return domains;
+}
 /** The only protocol version this gateway answers; the client accepts it from its supported set. */
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 
@@ -119,6 +189,30 @@ export interface BrowserMcpTokenClaims {
   /** Domain allowlist this job may navigate; an empty array means public-open. */
   allowedDomains: string[];
   /**
+   * The egress policy frozen for this step (Issue #57 M3a): which route the session leaves
+   * through, whether it uses the control-plane relay at all, and the version stamps of the rule
+   * set / settings snapshot it was frozen from. Carries no credential — a node is an id.
+   */
+  egress?: EgressPolicySnapshot;
+  /**
+   * Site-scoped light human pacing (Issue #57 M5). Absent/false keeps today's exact fast path.
+   * Either the global flag is on or the current host matches one of `pacingDomains`.
+   */
+  humanizePacing?: boolean;
+  /** Site patterns (e.g. `douyin.com`) whose rule enabled light human pacing. */
+  pacingDomains?: string[];
+  /** Associated-domain cookie allowlist for device-trust export (Issue #57 M5). */
+  trustCookieDomains?: string[];
+  /**
+   * Site rule pattern → associated-domain trust-cookie allowlist (Issue #57 M3 final wiring).
+   *
+   * The gateway resolves the matching pattern per session/target domain, so one token can serve
+   * several sites without widening another site's export scope. Server-issued from the
+   * proxy-rules snapshot only; every entry is re-validated when read (see
+   * `sanitizeTrustCookieDomains`).
+   */
+  trustCookieDomainsByPattern?: Record<string, string[]>;
+  /**
    * Whether the agent model can read images (Issue #26). Absent means `unknown`. The
    * gateway reads this as the hard gate for vision-only tools/annotations; type-only here
    * until WP2 wires it.
@@ -144,6 +238,13 @@ export interface IssueBrowserMcpTokenParams {
   plainEnv?: Record<string, string>;
   /** Model vision capability for this step; absent falls back to the gateway option. */
   supportsVision?: 'true' | 'false' | 'unknown';
+  /** Frozen egress policy for this step (Issue #57 M3a); absent means legacy direct. */
+  egress?: EgressPolicySnapshot;
+  /** Site-scoped light human pacing (Issue #57 M5). */
+  humanizePacing?: boolean;
+  pacingDomains?: string[];
+  trustCookieDomains?: string[];
+  trustCookieDomainsByPattern?: Record<string, string[]>;
   ttlSec?: number;
 }
 
@@ -229,7 +330,11 @@ export type BrowserInterruptionOutcome =
   | 'allow_remember'
   | 'deny'
   | 'approve'
-  | 'cancel';
+  | 'cancel'
+  /** Issue #57 M5: a challenge was solved in Live View and the operator chose to save trust. */
+  | 'challenge_solved_trust'
+  /** Issue #57 M5: a challenge was solved in Live View and the operator chose this-run only. */
+  | 'challenge_solved_once';
 
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
@@ -273,6 +378,35 @@ export interface BrowserMcpGatewayOptions {
     checkpointKind: BrowserCheckpointKind,
     decision: BrowserInterruptionOutcome,
   ) => void | Promise<void>;
+  /**
+   * Called when a deterministic challenge (slider / captcha) is detected mid-step (Issue #57
+   * M5), so the control plane can publish a `challenge_detected` event. Absent is a no-op.
+   */
+  onChallengeDetected?: (payload: {
+    sessionId: string;
+    kind: 'slider' | 'captcha' | 'unknown';
+    vendor?: string;
+    confidence?: 'high' | 'medium' | 'low';
+    frameUrl?: string;
+    url?: string;
+    siteDomain?: string;
+  }) => void | Promise<void>;
+  /**
+   * Called when a parked challenge was resolved by a human (Issue #57 M5), so the control
+   * plane can publish a `challenge_resolution` event. Absent is a no-op.
+   */
+  onChallengeResolution?: (payload: {
+    sessionId: string;
+    method: 'human';
+    decision: 'challenge_solved_trust' | 'challenge_solved_once' | 'stopped';
+    trustSaved: boolean;
+    vendor?: string;
+  }) => void | Promise<void>;
+  /**
+   * Device-trust TTL for a normal-case export at step teardown (Issue #57 M5). Defaults to seven
+   * days; the control plane passes `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS` through it.
+   */
+  deviceTrustTtlMs?: number;
   /** Lazy site-session resolver invoked before the first navigation to a public domain. */
   resolveSiteSession?: BrowserSiteSessionResolver;
   /**
@@ -349,6 +483,12 @@ export interface BrowserMcpGateway {
   requestOperatorTakeover(sessionId: string): 'paused' | 'pausing' | 'not_found';
   /** Refresh the attended-takeover idle clock on a user input event (keyboard/mouse). */
   recordUserInput(sessionId: string): void;
+  /**
+   * Mark a live session's challenge watch level (Issue #57 M3b-2 wiring). A sticky pool
+   * exit-node switch upgrades the affected session to `aggressive`; returns false for an
+   * unknown or already released session.
+   */
+  markChallengeWatch(sessionId: string, watch?: 'normal' | 'aggressive'): boolean;
   /**
    * Resolve a pending interruption (any kind) by `checkpointId`, or by kind when the caller
    * only knows the session and kind. Returns true when a waiting call was resolved.
@@ -444,6 +584,27 @@ interface GatewaySession {
    * cap and the one-per-kind dedupe guard; the images themselves live in the object store.
    */
   keyShots: KeyShot[];
+  /** True once this session tripped a slider/captcha challenge (Issue #57 M5 onTrustExport). */
+  challengeSeen?: boolean;
+  /** Challenge watch level (Issue #57 M3b-2): `aggressive` after a sticky pool exit switch. */
+  challengeWatch?: 'normal' | 'aggressive';
+  /** Associated-domain trust allowlist last handed to the provider for this session. */
+  trustCookieDomainsApplied?: readonly string[];
+  /** Timestamp/url of the last deterministic auth-wall recheck, for the 3s rate limit. */
+  lastAuthWallCheckAtMs?: number;
+  lastAuthWallCheckKey?: string;
+  /**
+   * R3 P0-5: set when the operator chose "仅本次继续" (`challenge_solved_once`) or "放弃等待"
+   * (`stopped`)/abort, so the release path must NOT export device trust for this session.
+   */
+  suppressDeviceTrustExport?: boolean;
+  /**
+   * R3 P0-5: set when the operator path (trust-now / interruption-decision
+   * `challenge_solved_trust`) already wrote `device.<domain>`, so release does not write twice.
+   */
+  deviceTrustPersisted?: boolean;
+  /** R3 P0-4: URL for which a low-confidence challenge hint was already emitted (no park). */
+  lowConfidenceChallengeNotified?: string;
 }
 
 /** One key screenshot persisted for a browser step (Issue #52 A-3). */
@@ -505,6 +666,11 @@ interface InterruptionResult {
 
 /** Extra provider capabilities the selfhost runtime implements; optional for fakes. */
 interface GatewayProviderExtras {
+  /**
+   * What the provider can do (Issue #57 M1). Absent on fakes; the selfhost provider always
+   * answers it, and the settings UI / run planner read it instead of sniffing features.
+   */
+  capabilities?: BrowserProviderCapabilities;
   setLocalAccessHandler?(
     handler: ((request: LocalAccessRequest) => Promise<LocalAccessDecision>) | undefined,
   ): void;
@@ -533,6 +699,11 @@ interface GatewayProviderExtras {
   ): Promise<BrowserActionResult>;
   tabs(sessionId: string): Promise<BrowserTabInfo[]>;
   switchTab(sessionId: string, tabId: string): Promise<BrowserActionResult>;
+  /**
+   * Record the resolved associated-domain trust-cookie allowlist for a live session (Issue #57
+   * M3 final wiring): a session's first `goto` can be the first time its target site is known.
+   */
+  setTrustCookieDomains?(sessionId: string, domains: readonly string[]): void;
   screenshot(sessionId: string, options?: BrowserScreenshotOptions): Promise<BrowserScreenshotResult>;
   clickAt?(sessionId: string, x: number, y: number): Promise<BrowserActionResult>;
   describePoint?(
@@ -1280,10 +1451,19 @@ function currentUrlFromToolResult(result: Record<string, unknown>): string | und
  * never bind `handle.profileId`, seed the context or be echoed on a checkpoint (a login on
  * site B would otherwise overwrite `auto.<A>`). Only a step's explicit binding does that.
  */
-function explicitProfileKey(claims: BrowserMcpTokenClaims): string | undefined {
+export function explicitProfileKey(claims: BrowserMcpTokenClaims): string | undefined {
   if (claims.profileKey === undefined || claims.profileKey === '') return undefined;
   if (claims.profileBinding === 'implicit') return undefined;
   if (claims.profileKey.startsWith('auto.')) return undefined;
+  // Issue #57 R9 P2: `device.*` is device-trust state owned by the proxy/anti-bot partition,
+  // never a workflow account. A token carrying it means a hand-written/old draft bypassed the
+  // graph-save gate; loading its cookies/localStorage would leak a managed trust state into an
+  // automation session. Fail loudly instead of silently treating it as anonymous.
+  if (claims.profileKey.startsWith('device.')) {
+    throw new Error(
+      `设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤（${claims.profileKey}）`,
+    );
+  }
   return claims.profileKey;
 }
 
@@ -1342,6 +1522,10 @@ function outcomeMessage(outcome: BrowserInterruptionOutcome): string {
   switch (outcome) {
     case 'resumed':
       return '人工处理完成，浏览器会话已原位恢复。';
+    case 'challenge_solved_trust':
+      return '安全验证已完成，已记住设备信任态并继续运行。';
+    case 'challenge_solved_once':
+      return '安全验证已完成，仅本次继续，未保存设备信任态。';
     case 'stopped':
       return '人工接管已结束，该步骤已停止。';
     case 'suspended_for_later':
@@ -1418,6 +1602,11 @@ function normalizeVisionCapability(value: unknown): VisionCapability {
   return value === 'true' || value === 'false' || value === 'unknown' ? value : 'unknown';
 }
 
+// Issue #57 M5 / R3 P1-7: the light human-pacing primitives (`paceClick`/`paceFill`/
+// `paceScroll`/`humanizeTypeDelayMs`/`HUMANIZE_SHORT_INPUT_MAX` and their types) now live in
+// `browser-provider.ts` and are imported/re-exported above, so the provider applies them to
+// both `ref` and `selector` targets.
+
 export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): BrowserMcpGateway {
   const provider = options.provider;
   let fallbackSupportsVision = normalizeVisionCapability(options.supportsVision);
@@ -1438,6 +1627,259 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   // A dismissed SPA login modal often runs a 150–300ms exit animation; re-snapshot only after a
   // short settle so an in-flight unmount is not mistaken for a still-blocked page (Issue #25 P1 #3).
   const AUTH_WALL_DISMISS_SETTLE_MS = 280;
+  /** Issue #57 M5: min interval between post-action auth-wall DOM rechecks per page/URL. */
+  const AUTH_WALL_RECHECK_THROTTLE_MS = 3000;
+
+  const warnedTrustCookieDomains = new Set<string>();
+  function rejectTrustCookieDomain(entry: unknown): void {
+    const label = typeof entry === 'string' ? entry.slice(0, 80) : `<${typeof entry}>`;
+    if (warnedTrustCookieDomains.has(label)) return;
+    warnedTrustCookieDomains.add(label);
+    console.warn(`[browser] 已忽略非法的 trustCookieDomains 条目：${label}`);
+  }
+
+  /**
+   * Associated-domain trust-cookie allowlist for one target URL (Issue #57 M3 final wiring).
+   *
+   * Reads only the signed claims (`trustCookieDomainsByPattern`, plus the legacy flat list) and
+   * keeps the entries whose rule pattern matches the target host. A caller's URL/tool arguments
+   * cannot add a domain: they only select among the server-issued rule snapshot.
+   */
+  function trustCookieDomainsForUrl(
+    claims: BrowserMcpTokenClaims,
+    url: string | undefined,
+  ): string[] {
+    const domains: string[] = [];
+    const add = (values: string[]): void => {
+      for (const domain of values) if (!domains.includes(domain)) domains.push(domain);
+    };
+    add(sanitizeTrustCookieDomains(claims.trustCookieDomains, rejectTrustCookieDomain));
+    const byPattern = claims.trustCookieDomainsByPattern;
+    if (byPattern === undefined || byPattern === null || typeof byPattern !== 'object') {
+      return domains;
+    }
+    let host = '';
+    try {
+      host = url === undefined || url === '' ? '' : new URL(url).hostname;
+    } catch {
+      host = '';
+    }
+    if (host === '') return domains;
+    for (const [pattern, list] of Object.entries(byPattern)) {
+      if (!matchesProxyDomainPattern(pattern, host)) continue;
+      add(sanitizeTrustCookieDomains(list, rejectTrustCookieDomain));
+    }
+    return domains;
+  }
+
+  /**
+   * Hand a live session's resolved trust-cookie allowlist to the provider once the target site
+   * is known. A session can be created before its first navigation (no profile start URL), so
+   * the first `goto` is where that site becomes observable — the same seam that lazily injects
+   * the site session.
+   */
+  function applyTrustCookieDomainsForUrl(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    url: string,
+  ): void {
+    const domains = trustCookieDomainsForUrl(claims, url);
+    const applied = session.trustCookieDomainsApplied ?? [];
+    if (domains.length === applied.length && domains.every((domain, i) => domain === applied[i])) {
+      return;
+    }
+    const setter = extras.setTrustCookieDomains;
+    if (typeof setter !== 'function') return;
+    try {
+      setter.call(provider, session.sessionId, domains);
+      session.trustCookieDomainsApplied = domains;
+    } catch {
+      // Export-scope bookkeeping must never break the navigation it observes.
+    }
+  }
+
+  /** True when the current host should use light human pacing (Issue #57 M5). */
+  function pacingEnabledFor(session: GatewaySession, url: string | undefined): boolean {
+    if (session.claims.humanizePacing === true) return true;
+    const patterns = session.claims.pacingDomains;
+    if (patterns === undefined || patterns.length === 0) return false;
+    let host = '';
+    try {
+      host = url === undefined || url === '' ? '' : new URL(url).hostname.toLowerCase();
+    } catch {
+      host = '';
+    }
+    if (host === '') return false;
+    return patterns.some((pattern) => {
+      const cleaned = pattern.toLowerCase().trim();
+      if (cleaned === '') return false;
+      if (cleaned.startsWith('*.')) return matchesAllowedDomain(host, [cleaned]);
+      return matchesAllowedDomain(host, [cleaned, `*.${cleaned}`]);
+    });
+  }
+
+  /**
+   * Post-action auth-wall recheck (Issue #57 M5): run after click/fill/press_key so a slider
+   * that appears in response to an action is caught in seconds. Throttled to one DOM check
+   * per 3s per page/URL so a burst of clicks does not pay a full snapshot each time.
+   */
+  async function recheckAuthWallAfterAction(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+  ): Promise<AuthWallFlow> {
+    let url: string | undefined;
+    try {
+      url = await extras.currentUrl?.(session.sessionId);
+    } catch {
+      url = undefined;
+    }
+    const key = url ?? '';
+    const now = Date.now();
+    if (
+      session.lastAuthWallCheckKey === key &&
+      now - (session.lastAuthWallCheckAtMs ?? 0) < AUTH_WALL_RECHECK_THROTTLE_MS
+    ) {
+      return { kind: 'none' };
+    }
+    session.lastAuthWallCheckAtMs = now;
+    session.lastAuthWallCheckKey = key;
+    const snapshot = await snapshotForAuthWall(session);
+    return resolveAuthWallFlow(session, claims, snapshot);
+  }
+
+  /**
+   * Active page for leak-free pacing (Issue #57 M5). `pageFor` is a selfhost-provider helper
+   * not on the frozen port, so it is probed structurally; absent means pacing degrades to the
+   * provider's fast path.
+   */
+  async function pacedPageFor(sessionId: string): Promise<
+    | (PacedPage & {
+        locator(selector: string): PacedLocator;
+        title(): Promise<string>;
+      })
+    | null
+  > {
+    const candidate = provider as unknown as {
+      pageFor?: (id: string) => Promise<
+        | (PacedPage & {
+            locator(selector: string): PacedLocator;
+            title(): Promise<string>;
+          })
+        | null
+      >;
+    };
+    if (typeof candidate.pageFor !== 'function') return null;
+    try {
+      return await candidate.pageFor(sessionId);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Device-trust TTL default (Issue #57 M5): 7 days; deployments may configure another. */
+  const DEFAULT_DEVICE_TRUST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const deviceTrustTtlMs = options.deviceTrustTtlMs ?? DEFAULT_DEVICE_TRUST_TTL_MS;
+  /** R3 P0-5: a `device.<domain>` row verified within this window counts as "just written". */
+  const DEVICE_TRUST_RECENT_WRITE_MS = 5 * 60 * 1000;
+
+  /**
+   * Normal case device-trust export (Issue #57 M5 / R3 P0-5): on a NORMAL step teardown every
+   * public-web session writes its site device trust to `device.<registrableDomain>` (never over
+   * `profile.`/`auto.`), scoped to the site plus the rule's trust-cookie domains. The caller
+   * decides whether the teardown qualifies (clean finish, not suppressed/already-persisted/abort);
+   * failure only warns (and logs the key, never a value) so it never rolls back the finished step.
+   */
+  async function exportDeviceTrustOnRelease(session: GatewaySession): Promise<void> {
+    const profileStore = options.profileStore;
+    if (profileStore === undefined) return;
+    let url: string | undefined;
+    try {
+      url = await extras.currentUrl?.(session.sessionId);
+    } catch {
+      url = undefined;
+    }
+    if (url === undefined || url === '') return;
+    let domain: string | null;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      domain = registrableDomain(parsed.hostname);
+    } catch {
+      return;
+    }
+    if (domain === null || domain === '') return;
+    const profileKey = `device.${domain}`;
+    const scopeDomains = [domain, `*.${domain}`];
+    const trustCookieDomains = trustCookieDomainsForUrl(session.claims, url);
+    // R3 P0-5: the operator path (trust-now) may have just written this exact domain; a
+    // recent row means there is nothing to add (no duplicate write). A stale/absent row is
+    // refreshed by the normal export.
+    const existing =
+      typeof profileStore.getProfile === 'function'
+        ? await profileStore
+            .getProfile(session.claims.workspaceId, session.claims.actorId, profileKey)
+            .catch(() => null)
+        : null;
+    const lastVerifiedMs =
+      existing?.lastVerifiedAt === undefined ? Number.NaN : Date.parse(existing.lastVerifiedAt);
+    if (
+      Number.isFinite(lastVerifiedMs) &&
+      Date.now() - lastVerifiedMs <= DEVICE_TRUST_RECENT_WRITE_MS
+    ) {
+      return;
+    }
+    try {
+      const upserted = await profileStore.upsertProfile({
+        workspaceId: session.claims.workspaceId,
+        ownerActorId: session.claims.actorId,
+        profileKey,
+        displayName: domain,
+        startUrl: url,
+        allowedDomains: scopeDomains,
+      });
+      const exportFn = provider.exportState as unknown as (
+        id: string,
+        options?: {
+          allowedDomains?: readonly string[];
+          trustCookieDomains?: readonly string[];
+          targetUrl?: string;
+        },
+      ) => Promise<SerializedBrowserState>;
+      const state = await exportFn.call(provider, session.sessionId, {
+        allowedDomains: scopeDomains,
+        ...(trustCookieDomains.length === 0 ? {} : { trustCookieDomains }),
+        targetUrl: url,
+      });
+      await profileStore.saveEncryptedState({
+        workspaceId: session.claims.workspaceId,
+        ownerActorId: session.claims.actorId,
+        profileKey,
+        expectedVersion: upserted.stateVersion,
+        state,
+        expiresAt: new Date(Date.now() + deviceTrustTtlMs).toISOString(),
+      });
+    } catch (error) {
+      console.warn(
+        `[browser] device trust export on release skipped for ${profileKey}: ${
+          error instanceof Error ? error.name : 'error'
+        }`,
+      );
+    }
+  }
+
+  /**
+   * R3 P0-5: decide whether a released session may write `device.<domain>`.
+   * The operator declining to remember or an abort/failure teardown never exports; nor does a
+   * release after the operator path already wrote the domain (trust-now). A clean finish of a
+   * plain public-web session (e.g. `step_finished`) always exports.
+   */
+  function shouldExportDeviceTrustOnRelease(session: GatewaySession, reason: string): boolean {
+    if (session.suppressDeviceTrustExport === true) return false;
+    if (session.deviceTrustPersisted === true) return false;
+    // Abnormal / abort / cleanup teardown never exports (matches run/node abort, stalled, stopped).
+    if (/abort|cleanup|stalled|stopped|timeout|failed|cancel|operator/i.test(reason)) return false;
+    return true;
+  }
 
   const sessions = new Map<string, GatewaySession>();
   const creating = new Map<string, Promise<GatewaySession>>();
@@ -1578,6 +2020,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       creatingClaims.set(identity, claims);
       const abortController = new AbortController();
       creatingAborts.set(identity, abortController);
+      // The profile's start URL (when there is one) already names the session's target site, so
+      // the rule's associated-domain allowlist can travel with `createSession` itself.
+      const initialTrustCookieDomains = trustCookieDomainsForUrl(claims, initialUrl);
       try {
         const createSessionWithSignal = provider.createSession as (
           params: CreateBrowserSessionParams,
@@ -1587,6 +2032,24 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           workspaceId: claims.workspaceId,
           ownerActorId: claims.actorId,
           mode: 'automation',
+          // Issue #57 M3a: the frozen route travels with the token, so the session the gateway
+          // creates is the one the step's policy described rather than a workspace-wide guess.
+          ...(claims.egress === undefined
+            ? {}
+            : {
+                egress: {
+                  kind: claims.egress.kind,
+                  ...(claims.egress.targetId === undefined
+                    ? {}
+                    : { targetId: claims.egress.targetId }),
+                  ...(claims.egress.subjectKey === undefined
+                    ? {}
+                    : { subjectKey: claims.egress.subjectKey }),
+                  ...(claims.egress.remoteDns === undefined
+                    ? {}
+                    : { remoteDns: claims.egress.remoteDns }),
+                },
+              }),
           ...(profileId === undefined ? {} : { profileId }),
           ...(state === undefined ? {} : { initialState: state }),
           // Defense in depth (Issue #30 §1.2.2): a profile-bound session is always filtered by
@@ -1595,6 +2058,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             claims.allowedDomains.length > 0
               ? claims.allowedDomains
               : (profileAllowedDomains ?? []),
+          ...(initialTrustCookieDomains.length === 0
+            ? {}
+            : { trustCookieDomains: initialTrustCookieDomains }),
           ...(initialUrl === undefined ? {} : { initialUrl }),
           runContext: {
             runId: claims.runId,
@@ -1616,6 +2082,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           pageVersion: 0,
           lastCaptures: new Map(),
           keyShots: [],
+          ...(initialTrustCookieDomains.length === 0
+            ? {}
+            : { trustCookieDomainsApplied: initialTrustCookieDomains }),
         };
         sessions.set(identity, session);
         // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
@@ -1964,6 +2433,16 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const session = findSessionBySessionId(sessionId);
     if (session === undefined) return;
     extras.noteUserActivity?.(session.sessionId);
+  }
+
+  function markChallengeWatchImpl(
+    sessionId: string,
+    watch: 'normal' | 'aggressive' = 'aggressive',
+  ): boolean {
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return false;
+    session.challengeWatch = watch;
+    return true;
   }
 
   async function handleLocalAccessRequest(request: LocalAccessRequest): Promise<LocalAccessDecision> {
@@ -2616,12 +3095,136 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const kind = authWall.kind;
     const signals = authWall.signals;
     const closable = authWall.closable;
-    // Capture the page that tripped the wall before parking, so a later diagnosis can see what
-    // the model saw. Best-effort; deduped to one `login_wall` shot per step.
-    await captureKeyShot(session, 'login_wall');
     const currentUrl = current.url;
     const siteDomain = domainFromUrl(currentUrl);
     const profileKey = explicitProfileKey(claims);
+
+    // Issue #57 M5: slider / captcha are human "安全验证" challenges, not login walls. They park
+    // on a dedicated `challenge` checkpoint (amber takeover bar, no auto-solve / no auto-retry)
+    // and resolve with `challenge_solved_trust` / `challenge_solved_once` / `stopped`.
+    if (kind === 'slider' || kind === 'captcha') {
+      // R3 P0-4: a LOW-confidence geometric guess must never park an indefinite human wait (an
+      // ordinary carousel / drag card could otherwise deadlock the step). Emit the structured
+      // hint once per URL and let the tool proceed normally.
+      if (authWall.confidence === 'low') {
+        const notifyKey = currentUrl ?? '';
+        if (session.lowConfidenceChallengeNotified !== notifyKey) {
+          session.lowConfidenceChallengeNotified = notifyKey;
+          try {
+            await options.onChallengeDetected?.({
+              sessionId: session.sessionId,
+              kind,
+              ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+              confidence: 'low',
+              ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+              ...(notifyKey === '' ? {} : { url: notifyKey }),
+              ...(siteDomain === undefined ? {} : { siteDomain }),
+            });
+          } catch {
+            // Observability must never break the tool.
+          }
+        }
+        return { kind: 'none' };
+      }
+      session.challengeSeen = true;
+      try {
+        await options.onChallengeDetected?.({
+          sessionId: session.sessionId,
+          kind,
+          ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+          ...(authWall.confidence === undefined ? {} : { confidence: authWall.confidence }),
+          ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+          ...(currentUrl === undefined || currentUrl === '' ? {} : { url: currentUrl }),
+          ...(siteDomain === undefined ? {} : { siteDomain }),
+        });
+      } catch {
+        // Observability must never break the pause.
+      }
+      await captureKeyShot(session, 'login_wall');
+      const challengeCheckpoint: ChallengeCheckpoint = {
+        checkpointKind: 'challenge',
+        checkpointId: '',
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...(profileKey === undefined ? {} : { profileKey }),
+        reason: `页面出现${AUTH_WALL_KIND_ZH[kind]}，请人工在实时画面完成安全验证后继续`,
+        ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
+        ...(siteDomain === undefined ? {} : { siteDomain }),
+        hint: '请在下方实时画面直接拖动完成安全验证，完成后点击「已完成验证，记住信任态并继续」或「仅本次继续」。',
+        challengeKind: kind,
+        ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+        ...(authWall.confidence === undefined ? {} : { confidence: authWall.confidence }),
+        ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+      };
+      const result = await awaitInterruption({
+        session,
+        abortOutcome: 'suspended_for_later',
+        build: (checkpointId) => {
+          challengeCheckpoint.checkpointId = checkpointId;
+          return challengeCheckpoint;
+        },
+      });
+      if (
+        result.outcome === 'resumed' ||
+        result.outcome === 'challenge_solved_trust' ||
+        result.outcome === 'challenge_solved_once'
+      ) {
+        bumpPageVersion(session);
+      }
+      const decision: 'challenge_solved_trust' | 'challenge_solved_once' | 'stopped' =
+        result.outcome === 'challenge_solved_trust'
+          ? 'challenge_solved_trust'
+          : result.outcome === 'stopped' || result.outcome === 'aborted'
+            ? 'stopped'
+            : 'challenge_solved_once';
+      // P2-1: clear the 3s same-URL recheck throttle so the first action after a just-solved
+      // challenge is checked immediately, instead of being blind for 3s.
+      session.lastAuthWallCheckAtMs = undefined;
+      session.lastAuthWallCheckKey = undefined;
+      if (decision === 'challenge_solved_trust') {
+        // R3 P0-5: the operator path (trust-now / interruption-decision) already persisted
+        // `device.<domain>`; the release export must not write a duplicate row.
+        session.deviceTrustPersisted = true;
+      } else {
+        // R3 P0-5: "仅本次继续" (`challenge_solved_once`) / "放弃等待" (`stopped`) declined to
+        // remember this device; a later normal-looking release must not export trust for it.
+        session.suppressDeviceTrustExport = true;
+      }
+      try {
+        await options.onChallengeResolution?.({
+          sessionId: session.sessionId,
+          method: 'human',
+          decision,
+          trustSaved: decision === 'challenge_solved_trust',
+          ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+        });
+      } catch {
+        // Observability must never break the resume.
+      }
+      return {
+        kind: 'paused',
+        result: toolResult({
+          status: result.outcome,
+          challenge: {
+            kind,
+            ...(authWall.confidence === undefined ? {} : { confidence: authWall.confidence }),
+            ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+            ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+          },
+          ...(currentUrl === undefined || currentUrl === '' ? {} : { url: currentUrl }),
+          ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
+          message: result.message,
+          nextStep:
+            '安全验证已由人工处理；请重新调用 browser_snapshot 获取最新元素引用后再继续，不要重复触发同一操作。',
+        }),
+      };
+    }
+
+    // Capture the page that tripped the wall before parking, so a later diagnosis can see what
+    // the model saw. Best-effort; deduped to one `login_wall` shot per step.
+    await captureKeyShot(session, 'login_wall');
     const result = await awaitInterruption({
       session,
       abortOutcome: 'suspended_for_later',
@@ -2698,6 +3301,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         const url = asString(args.url);
         if (url === undefined) return toolResult('browser_goto requires a url', true);
         await maybeInjectSiteSession(session, claims, url);
+        // Issue #57 M3 final wiring: the first `goto` is where a session created without a
+        // profile start URL first reveals its target site, so resolve and hand over that
+        // site rule's trust-cookie allowlist here rather than at creation.
+        applyTrustCookieDomainsForUrl(session, claims, url);
         const waitUntil = asString(args.waitUntil);
         const result: BrowserActionResult = await gotoProvider.goto(
           session.sessionId,
@@ -2820,6 +3427,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           );
         }
         bumpPageVersion(session);
+        const clickAtRecheck = await recheckAuthWallAfterAction(session, claims);
+        if (clickAtRecheck.kind === 'paused') return clickAtRecheck.result;
         if (coordinateResult.newTab !== undefined) {
           return toolResult({
             ...coordinateResult,
@@ -2836,7 +3445,19 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (denied !== undefined) return toolResult(denied);
         let result: BrowserActionResult;
         try {
-          result = await provider.click(session.sessionId, target);
+          const pacingUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
+          // R3 P1-7: pacing now lives inside the provider's `click`, so a `ref` target is paced
+          // exactly like a `selector` one. OFF passes no options (identical to the old call).
+          if (pacingEnabledFor(session, pacingUrl)) {
+            const pacedClick = provider.click as unknown as (
+              sessionId: string,
+              target: { ref?: string; selector?: string },
+              options?: { humanize?: boolean },
+            ) => Promise<BrowserActionResult>;
+            result = await pacedClick.call(provider, session.sessionId, target, { humanize: true });
+          } else {
+            result = await provider.click(session.sessionId, target);
+          }
         } catch (error) {
           // Issue #26: quick-fail diagnosis in Chinese (stale ref / obscured / missing), instead
           // of making the model wait for a 10s actionability timeout or guess a CSS class.
@@ -2853,6 +3474,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           );
         }
         bumpPageVersion(session);
+        const clickRecheck = await recheckAuthWallAfterAction(session, claims);
+        if (clickRecheck.kind === 'paused') return clickRecheck.result;
         if (result.newTab !== undefined) {
           return toolResult({
             ...result,
@@ -2872,10 +3495,27 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         }
         let result: BrowserActionResult;
         try {
-          result = await provider.fill(session.sessionId, target, value, {
+          const pacingUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
+          // R3 P1-7: pacing now lives inside the provider's `fill`, so a `ref` target is paced
+          // exactly like a `selector` one. OFF omits `humanize` (identical to the old call).
+          const fillOptions: { clear?: boolean; pressEnter?: boolean; humanize?: boolean } = {
             ...(typeof args.clear === 'boolean' ? { clear: args.clear } : {}),
             ...(typeof args.pressEnter === 'boolean' ? { pressEnter: args.pressEnter } : {}),
-          });
+            ...(pacingEnabledFor(session, pacingUrl) ? { humanize: true } : {}),
+          };
+          const submitFill = provider.fill as unknown as (
+            sessionId: string,
+            target: { ref?: string; selector?: string },
+            value: string,
+            options?: { clear?: boolean; pressEnter?: boolean; humanize?: boolean },
+          ) => Promise<BrowserActionResult>;
+          result = await submitFill.call(
+            provider,
+            session.sessionId,
+            target,
+            value,
+            fillOptions,
+          );
         } catch (error) {
           // Issue #26 P2-4: browser_fill quick-fails with the same structured
           // `{ status, reason, nextStep }` shape as browser_click, instead of a bare throw.
@@ -2884,6 +3524,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           return toolResult({ status: 'failed', reason, message, nextStep }, true);
         }
         bumpPageVersion(session);
+        const fillRecheck = await recheckAuthWallAfterAction(session, claims);
+        if (fillRecheck.kind === 'paused') return fillRecheck.result;
         return toolResult(result);
       }
       case 'browser_file_upload': {
@@ -2999,12 +3641,48 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           return toolResult('browser_scroll 需要 direction（down/up/top/bottom）', true);
         }
         if (extras.scroll === undefined) return toolResult('当前浏览器提供方不支持滚动页面', true);
-        const result = await extras.scroll.call(provider, session.sessionId, {
-          direction,
-          ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
-          ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
-          ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
-        });
+        const scrollUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
+        const scrollPage =
+          (direction === 'down' || direction === 'up') && pacingEnabledFor(session, scrollUrl)
+            ? await pacedPageFor(session.sessionId)
+            : null;
+        let result: BrowserScrollResult;
+        if (scrollPage !== null) {
+          const selector = asString(args.selector) ?? null;
+          const evaluate = (
+            scrollPage as unknown as { evaluate: (fn: any, arg: any) => Promise<any> }
+          ).evaluate;
+          const before = await evaluate
+            .call(scrollPage, readScrollStateInPage, selector)
+            .catch(() => null);
+          const viewportHeight = before?.viewportHeight ?? 800;
+          const amount =
+            typeof args.amount === 'number' ? args.amount : Math.round(viewportHeight * 0.8);
+          await paceScroll(scrollPage, direction === 'down' ? amount : -amount, { humanize: true });
+          const after = await evaluate
+            .call(scrollPage, readScrollStateInPage, selector)
+            .catch(() => null);
+          result = {
+            url: (await extras.currentUrl?.(session.sessionId).catch(() => '')) ?? '',
+            title: await scrollPage.title().catch(() => ''),
+            scrollY: after?.scrollY ?? before?.scrollY ?? 0,
+            scrollHeight: after?.scrollHeight ?? before?.scrollHeight ?? 0,
+            viewportHeight: after?.viewportHeight ?? viewportHeight,
+            contentChanged:
+              before === null || after === null
+                ? false
+                : before.scrollHeight !== after.scrollHeight ||
+                  before.visibleSummary !== after.visibleSummary,
+            visibleSummary: after?.visibleSummary ?? before?.visibleSummary ?? '',
+          };
+        } else {
+          result = await extras.scroll.call(provider, session.sessionId, {
+            direction,
+            ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
+            ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
+            ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
+          });
+        }
         bumpPageVersion(session);
         return toolResult(result);
       }
@@ -3017,6 +3695,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           : undefined;
         const result = await extras.pressKey.call(provider, session.sessionId, key, modifiers);
         bumpPageVersion(session);
+        const pressRecheck = await recheckAuthWallAfterAction(session, claims);
+        if (pressRecheck.kind === 'paused') return pressRecheck.result;
         return toolResult(result);
       }
       case 'browser_wait': {
@@ -3328,6 +4008,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         ...(params.profileKey === undefined ? {} : { profileKey: params.profileKey }),
         ...(params.profileBinding === undefined ? {} : { profileBinding: params.profileBinding }),
         allowedDomains: params.allowedDomains,
+        ...(params.egress === undefined ? {} : { egress: params.egress }),
+        ...(params.humanizePacing === undefined ? {} : { humanizePacing: params.humanizePacing }),
+        ...(params.pacingDomains === undefined ? {} : { pacingDomains: params.pacingDomains }),
+        ...(params.trustCookieDomains === undefined
+          ? {}
+          : { trustCookieDomains: params.trustCookieDomains }),
+        ...(params.trustCookieDomainsByPattern === undefined
+          ? {}
+          : { trustCookieDomainsByPattern: params.trustCookieDomainsByPattern }),
         supportsVision: normalizeVisionCapability(params.supportsVision ?? fallbackSupportsVision),
         expiresAtSec: Math.floor(Date.now() / 1000) + (params.ttlSec ?? tokenTtlSec),
       };
@@ -3381,6 +4070,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
 
     recordUserInput(sessionId: string) {
       recordUserInputImpl(sessionId);
+    },
+
+    markChallengeWatch(sessionId: string, watch: 'normal' | 'aggressive' = 'aggressive') {
+      return markChallengeWatchImpl(sessionId, watch);
     },
 
     async releaseJobSession(workspaceId, runId, nodeId, attempt, reason, itemKey) {
@@ -3445,6 +4138,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         }
         sensitiveApprovals.delete(session.sessionId);
         injectedDomains.delete(session.sessionId);
+        // Issue #57 M5 / R3 P0-5: a clean teardown exports device trust for every public-web
+        // session, UNLESS the operator declined to remember (once/stop), the operator path
+        // already wrote the same domain (trust-now), or this is an abnormal/abort teardown.
+        if (shouldExportDeviceTrustOnRelease(session, reason)) {
+          await exportDeviceTrustOnRelease(session).catch(() => undefined);
+        }
         await provider.releaseSession(session.sessionId, reason).catch(() => undefined);
         released = true;
       }

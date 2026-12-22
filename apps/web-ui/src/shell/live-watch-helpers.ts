@@ -254,6 +254,27 @@ export interface TakeoverBar {
 const REPEATED_FAILURE_THRESHOLD = 2;
 
 /**
+ * The `challenge` checkpoint's amber takeover copy (Issue #57 M5), matching the Live View
+ * design handoff. Kept in one place so the component and its tests share the exact wording
+ * and no countdown is ever introduced.
+ */
+export const CHALLENGE_TAKEOVER = {
+  title: '实时观看 · 安全验证接管',
+  badge: '需要人工安全验证',
+  guidance: '请在下方画面直接拖动完成滑块验证，完成后点击右侧按钮记住信任态继续运行',
+  primaryAction: '已完成验证，记住信任态并继续',
+  secondaryAction: '仅本次继续',
+  addressHint: '可直接拖拽滑块操作',
+  privacyNote:
+    '选择记住信任态时，验证通过后的设备信任态仅加密保存在本机服务，后续访问同站点自动复用',
+} as const;
+
+/** True when a checkpoint kind is the slider/captcha `challenge` handoff. */
+export function isChallengeCheckpoint(kind: string | undefined): boolean {
+  return kind === 'challenge';
+}
+
+/**
  * The top/bottom highlight bar that offers a one-click takeover (Cap2 × Cap4, Issue #25).
  *
  * A deterministic `browser_login` checkpoint (auth wall) is the strongest signal and gets the

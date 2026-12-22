@@ -313,11 +313,13 @@ export type CanvasStreamEventKind =
   | 'tool_end'
   | 'steering_applied'
   /**
-   * A human pause is pending. `payload.checkpointKind` names which kind: the three browser
-   * kinds (`browser_login` / `local_network_access` / `sensitive_action`) or the step kinds
-   * {@link StepCheckpointKind} (`stalled` since Issue #23 WP2, `operator_takeover` reserved
-   * for WP4). A `stalled` payload carries `stallReason`, `recentActions`, `currentUrl?`,
-   * `browserSessionId?` and `deadlineAtMs` (now + the unattended timeout).
+   * A human pause is pending. `payload.checkpointKind` names which kind: the browser kinds
+   * (`browser_login` / `local_network_access` / `sensitive_action` / `account_selection` /
+   * `challenge`) or the step kinds {@link StepCheckpointKind} (`stalled` since Issue #23 WP2,
+   * `operator_takeover` reserved for WP4). A `stalled` payload carries `stallReason`,
+   * `recentActions`, `currentUrl?`, `browserSessionId?` and `deadlineAtMs` (now + the
+   * unattended timeout). A `challenge` payload carries `challengeKind` (slider / captcha / …),
+   * `vendor?`, `confidence?`, `frameUrl?` (Issue #57 M5).
    */
   | 'checkpoint_waiting'
   /**
@@ -332,8 +334,10 @@ export type CanvasStreamEventKind =
    * A previously published browser checkpoint was answered or abandoned.
    *
    * Payload convention: `{ checkpointId, checkpointKind, decision, nodeId?, attempt? }`
-   * (payload stays `Record<string, unknown>`; the server and canvas match on `checkpointId`
-   * to clear the waiting badge/card without waiting for the step's artifact).
+   * where `decision` is a {@link BrowserCheckpointDecision} (including the Issue #57 M5
+   * `challenge_solved_trust` / `challenge_solved_once` outcomes). Payload stays
+   * `Record<string, unknown>`; the server and canvas match on `checkpointId` to clear the
+   * waiting badge/card without waiting for the step's artifact.
    */
   | 'checkpoint_resolved'
   /**
@@ -351,6 +355,23 @@ export type CanvasStreamEventKind =
    * The node's execution record renders it so a real downgrade is never silent.
    */
   | 'vision_downgraded'
+  /**
+   * A deterministic challenge (slider / captcha / human-check) was detected on the page
+   * (Issue #57 M5). Payload: `{ sessionId, kind, vendor?, confidence?, frameUrl?, url?,
+   * siteDomain? }`. Drives the amber "安全验证接管" bar; never enters the model's tool result.
+   */
+  | 'challenge_detected'
+  /**
+   * A detected challenge was resolved by a human (Issue #57 M5). Payload:
+   * `{ sessionId, method: 'human', decision, trustSaved, vendor? }` where `decision` is
+   * `'challenge_solved_trust' | 'challenge_solved_once' | 'stopped'`.
+   */
+  | 'challenge_resolution'
+  /**
+   * A sticky egress pool switched exit nodes and invalidated the site's device trust
+   * (Issue #57 M3a). Payload: `{ sessionId, siteDomain, fromNodeId?, toNodeId? }`.
+   */
+  | 'proxy_identity_changed'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'

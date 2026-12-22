@@ -31,6 +31,7 @@ const ACTION_LABELS: Record<PreflightAction['kind'], string> = {
   focus: '画布定位',
   'open-models': '去配模型',
   'open-accounts': '去登录',
+  'open-proxy': '去配代理',
   'retry-skills': '重新检查',
 };
 

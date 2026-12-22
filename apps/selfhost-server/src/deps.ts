@@ -33,6 +33,16 @@ import {
   createSelfhostBuildEventBus,
   createSelfhostAuditStore,
   createSelfhostEnvironmentStore,
+  createEgressRelay,
+  createSelfhostProxyStore,
+  createSelfhostEgressDialer,
+  formatEgressEventLine,
+  createEgressPoolResolver,
+  createEgressTunnelManager,
+  createTunnelDownloader,
+  createProxyCredentialVault,
+  type ProxyIdentityChangedEvent,
+  type SelfhostProxyStore,
   createSelfhostBrowserAccountStore,
   type SelfhostBuildJobStore,
   type SelfhostBuildEventBus,
@@ -40,6 +50,7 @@ import {
 import {
   createWorkbenchStore,
   createWorkflowStore,
+  browserSessions,
   type RepositoryDb,
   type WorkbenchStore,
   type WorkflowStore,
@@ -52,6 +63,7 @@ import type {
   BrowserProfileStorePort,
   CanvasStreamEvent,
   CredentialPort,
+  DeviceProfileParams,
   EnvironmentStorePort,
   EventBusPort,
   GraphIR,
@@ -64,8 +76,78 @@ import type {
 } from '@secondloop/core';
 import { matchSharedAssetByFileName, normalizeBlackboard, registrableDomain } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
-import { activeJobs, artifacts, runs } from '@secondloop/db/schema';
+import { activeJobs, artifacts, proxyNodes, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
+import { resolveTargetRemoteDns } from './executors.js';
+
+/**
+ * Derive the `Accept-Language` header from the configured locale (Issue #57 M6B).
+ *
+ * The language itself comes first (unweighted), its base subtag next at q=0.9, then English.
+ * English stays at 0.8 for a Chinese locale so the site prefers Chinese, but at 0.9 otherwise
+ * so a non-Chinese operator still gets a readable fallback.
+ */
+export function acceptLanguageForLocale(locale: string): string {
+  const base = locale.split('-')[0] ?? locale;
+  const parts = [locale];
+  if (base !== locale) parts.push(`${base};q=0.9`);
+  if (base !== 'en') parts.push(`en;q=${base === 'zh' ? '0.8' : '0.9'}`);
+  return parts.join(',');
+}
+
+/**
+ * The workspace setting wins for every new session (Issue #57 UX R1 P1-3): `headfulModeAck`
+ * true -> real desktop/Xvfb mode, false -> headless; absent falls back to the deployment env.
+ */
+export function resolveSessionBrowserMode(
+  headfulModeAck: boolean | undefined,
+  fallback: 'headless' | 'headful',
+): 'headless' | 'headful' {
+  if (headfulModeAck === true) return 'headful';
+  if (headfulModeAck === false) return 'headless';
+  return fallback;
+}
+
+/**
+ * Read the workspace setting at session-creation time (never process-cached), so toggling
+ * 「浏览器桌面隐身模式」 applies to the next new session immediately. A settings read failure
+ * is fail-safe: keep the deployment default and warn, rather than blocking browser work.
+ */
+export async function resolveNewSessionBrowserMode(
+  proxy: SelfhostProxyStore,
+  config: Pick<ServerConfig, 'workspaceId' | 'browserMode'>,
+): Promise<'headless' | 'headful'> {
+  try {
+    const settings = await proxy.getGlobalSettings(config.workspaceId);
+    return resolveSessionBrowserMode(settings.headfulModeAck, config.browserMode);
+  } catch (error) {
+    console.warn(
+      `[browser] 读取 headfulModeAck 失败，回退 SECONDLOOP_BROWSER_MODE=${config.browserMode}：${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return config.browserMode;
+  }
+}
+
+/**
+ * The single default device profile every session starts from (Issue #57 M6B).
+ *
+ * Screen is deliberately larger than `DEFAULT_VIEWPORT` (1280x800) so `window.screen` looks
+ * like a real desktop while SoM boxes and Live Watch click points stay in viewport coordinates.
+ * Only locale/timezone/screen/Accept-Language are defaulted; DPR, colour scheme and platform
+ * stay whatever the image provides.
+ */
+export function resolveDefaultDeviceProfile(
+  config: Pick<ServerConfig, 'browserScreen' | 'browserLocale' | 'browserTimezone'>,
+): DeviceProfileParams {
+  return {
+    screen: { width: config.browserScreen.width, height: config.browserScreen.height },
+    locale: config.browserLocale,
+    timezoneId: config.browserTimezone,
+    acceptLanguage: acceptLanguageForLocale(config.browserLocale),
+  };
+}
 import { listSkills } from './skills.js';
 import { writeSkillPackageFromNode } from './skill-package.js';
 import { StepControlHub, type StepLocation } from './step-control.js';
@@ -139,6 +221,8 @@ export interface Dependencies {
    * deps that never touch a secret route.
    */
   secretVault?: SecretVaultPort;
+  /** Issue #57 proxy node/pool/rule/settings store (settings centre + egress relay). */
+  proxy?: SelfhostProxyStore;
   /** Persisted "allow and remember" grants for local/private origins. */
   browserLocalAccessGrantStore?: SelfhostLocalAccessGrantStore;
   /** Browser session runtime. Absent only in unit tests that build deps by hand. */
@@ -221,16 +305,20 @@ const STATIC_BLOCKED_LOCAL_PORTS: readonly number[] = [
   8288, // Inngest default
   9222, // Chromium CDP inside the container
   9223, // CDP forwarder inside the container
+  1080, // in-container egress SOCKS5 entry (Issue #57 R4 P1-2)
 ];
 
 type LocalPortConfig = Partial<
-  Pick<ServerConfig, 'port' | 'databaseUrl'> & { inngest?: { baseUrl?: string } }
+  Pick<ServerConfig, 'port' | 'databaseUrl' | 'egressRelayPort'> & {
+    inngest?: { baseUrl?: string };
+  }
 >;
 
 /**
  * Infrastructure ports that must never be reachable through the browser: the adapter's static
- * defaults, this deployment's own control-plane / Postgres / Inngest ports, and anything the
- * operator appended via `SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS`.
+ * defaults, this deployment's own control-plane / Postgres / Inngest ports, the egress relay
+ * port (Issue #57 R4 P1-2: a page must not re-originate its own CONNECTs against the relay),
+ * and anything the operator appended via `SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS`.
  */
 export function deploymentBlockedLocalPorts(config: LocalPortConfig | undefined): number[] {
   const ports = new Set<number>(STATIC_BLOCKED_LOCAL_PORTS);
@@ -241,6 +329,14 @@ export function deploymentBlockedLocalPorts(config: LocalPortConfig | undefined)
   if (dbPort !== undefined) ports.add(dbPort);
   const inngestPort = urlPort(config?.inngest?.baseUrl);
   if (inngestPort !== undefined) ports.add(inngestPort);
+  if (
+    typeof config?.egressRelayPort === 'number' &&
+    Number.isInteger(config.egressRelayPort) &&
+    config.egressRelayPort > 0 &&
+    config.egressRelayPort <= 65535
+  ) {
+    ports.add(config.egressRelayPort);
+  }
   for (const raw of (process.env.SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS ?? '').split(',')) {
     const port = Number(raw.trim());
     if (Number.isInteger(port) && port > 0 && port <= 65535) ports.add(port);
@@ -281,6 +377,56 @@ export function collectHostInterfaceIps(
     }
   }
   return [...ips].sort();
+}
+
+/**
+ * Linux interfaces a Docker container reaches the host through when `host.docker.internal`
+ * does not exist (native Docker): the default bridge `docker0` or a user-defined `br-*` bridge.
+ */
+function isDockerBridgeInterface(name: string): boolean {
+  return name === 'docker0' || name.startsWith('br-');
+}
+
+/**
+ * Addresses the control-plane egress relay may listen on (Issue #57 M3a / R4 P1-1).
+ *
+ * Loopback only on macOS / Windows: OrbStack and Docker Desktop forward
+ * `host.docker.internal` to host loopback, and a LAN or public NIC must never expose the
+ * relay. On Linux the Docker bridge interface addresses are added too, because the container
+ * reaches the host through the bridge gateway instead. Explicit addresses from
+ * `SECONDLOOP_EGRESS_RELAY_BIND` are appended, while the wildcard `0.0.0.0` / `::` is always
+ * refused. `hostInterfaceIps` stays a separate list for SSRF checks only.
+ */
+export function egressRelayBindAddresses(params: {
+  platform?: NodeJS.Platform;
+  interfaces?: ReturnType<typeof networkInterfaces>;
+  extra?: readonly string[];
+} = {}): string[] {
+  const platform = params.platform ?? process.platform;
+  const interfaces = params.interfaces ?? networkInterfaces();
+  const addresses = new Set<string>(['127.0.0.1']);
+  if (platform === 'linux') {
+    for (const [name, entries] of Object.entries(interfaces)) {
+      if (!isDockerBridgeInterface(name)) continue;
+      for (const entry of entries ?? []) {
+        if (entry.internal === true) continue;
+        const family = String(entry.family);
+        if (family !== 'IPv4' && family !== '4') continue;
+        const address = entry.address.trim().toLowerCase();
+        if (address === '' || isLoopbackAddress(address)) continue;
+        addresses.add(address);
+      }
+    }
+  }
+  for (const raw of params.extra ?? []) {
+    const address = raw.trim().toLowerCase();
+    if (address === '') continue;
+    if (address === '0.0.0.0' || address === '::' || address === '::0' || address === '*') {
+      throw new Error(`SECONDLOOP_EGRESS_RELAY_BIND 不允许绑定通配地址 ${JSON.stringify(raw)}`);
+    }
+    addresses.add(address);
+  }
+  return [...addresses];
 }
 
 /**
@@ -405,6 +551,168 @@ export function createCheckpointResolutionPublisher(
         );
       }
     },
+  };
+}
+
+/** One live browser session a sticky-pool identity change has to reach. */
+export interface ProxyIdentitySessionTarget {
+  sessionId: string;
+  workspaceId: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+}
+
+/**
+ * Site domain a sticky-pool subject names, if any (Issue #57 M3b-2 wiring).
+ *
+ * `device.<domain>` (device trust) and `workspace:<id>:site:<domain>` (site fallback) both
+ * name `<domain>`; an account key or the bare `workspace:<id>` fallback names none.
+ */
+export function proxyIdentitySiteDomain(subjectKey: string): string | undefined {
+  const devicePrefix = 'device.';
+  if (subjectKey.startsWith(devicePrefix)) {
+    const domain = subjectKey.slice(devicePrefix.length).trim().toLowerCase();
+    return domain === '' ? undefined : domain;
+  }
+  const site = /:site:([^:|]+)$/u.exec(subjectKey);
+  if (site === null) return undefined;
+  const domain = site[1]?.trim().toLowerCase() ?? '';
+  return domain === '' ? undefined : domain;
+}
+
+/** Only the two profile calls the device-trust hooks need (lets a test supply a fake store). */
+export type EgressDeviceTrustProfileStore = Pick<
+  BrowserProfileStorePort,
+  'getProfile' | 'markStatus'
+>;
+
+export interface EgressDeviceTrustHooksOptions {
+  workspaceId: string;
+  actorId: string;
+  profileStore: EgressDeviceTrustProfileStore;
+  now?: () => number;
+}
+
+export interface EgressDeviceTrustHooks {
+  hasDeviceTrust(subjectKey: string): Promise<boolean>;
+  invalidateDeviceTrust(subjectKey: string): Promise<void>;
+}
+
+/**
+ * Device-trust lookup / invalidation for the egress pool resolver (Issue #57 M3b-2 wiring).
+ *
+ * Only `device.<domain>` subjects own a device-trust row in `browser_profiles`; an account key
+ * or the workspace fallback returns false and is never written. Every store call is keyed by
+ * `(workspaceId, actorId, profileKey)`, so one workspace can never read or expire another's row.
+ */
+export function createEgressDeviceTrustHooks(
+  options: EgressDeviceTrustHooksOptions,
+): EgressDeviceTrustHooks {
+  const now = options.now ?? Date.now;
+  const deviceTrustDomain = (subjectKey: string): string | undefined => {
+    const prefix = 'device.';
+    if (!subjectKey.startsWith(prefix)) return undefined;
+    const domain = subjectKey.slice(prefix.length).trim();
+    return domain === '' ? undefined : domain;
+  };
+  return {
+    async hasDeviceTrust(subjectKey: string): Promise<boolean> {
+      if (deviceTrustDomain(subjectKey) === undefined) return false;
+      const profile = await options.profileStore.getProfile(
+        options.workspaceId,
+        options.actorId,
+        subjectKey,
+      );
+      if (profile === null || profile.status !== 'active') return false;
+      if (profile.expiresAt !== undefined) {
+        const expiresMs = Date.parse(profile.expiresAt);
+        if (Number.isFinite(expiresMs) && expiresMs <= now()) return false;
+      }
+      return true;
+    },
+    async invalidateDeviceTrust(subjectKey: string): Promise<void> {
+      if (deviceTrustDomain(subjectKey) === undefined) return;
+      // `expired` is the closed status enum's stale marker (the schema has no `stale` status).
+      // The encrypted blob stays for the TTL sweep, while the next navigation stops treating
+      // this device as trusted on the new exit IP.
+      await options.profileStore.markStatus(
+        options.workspaceId,
+        options.actorId,
+        subjectKey,
+        'expired',
+      );
+    },
+  };
+}
+
+export interface ProxyIdentityChangeNotifierOptions {
+  workspaceId: string;
+  publish: EventBusPort['publish'];
+  listLiveSessions: () => ProxyIdentitySessionTarget[];
+  currentUrl: (sessionId: string) => Promise<string>;
+  markChallengeWatch: (sessionId: string) => void;
+  warn?: (message: string) => void;
+}
+
+/**
+ * Build the pool resolver's `onIdentityChanged` callback (Issue #57 M3b-2 wiring).
+ *
+ * Marks the affected live browser session(s) for aggressive challenge watch and publishes one
+ * redacted `proxy_identity_changed` run event per affected run. The payload carries ids, the
+ * sticky subject and the reason only — never a credential, a vault pointer or the sticky key.
+ */
+export function createProxyIdentityChangeNotifier(
+  options: ProxyIdentityChangeNotifierOptions,
+): (event: ProxyIdentityChangedEvent) => Promise<void> {
+  const warn = options.warn ?? ((message: string) => console.warn(message));
+  return async (event) => {
+    const liveSessions = options
+      .listLiveSessions()
+      .filter((session) => session.workspaceId === options.workspaceId);
+    if (liveSessions.length === 0) {
+      warn('[egress-pool] 出口节点已切换，但当前没有活动的浏览器会话可通知');
+      return;
+    }
+    const siteDomain = proxyIdentitySiteDomain(event.subjectKey);
+    let targets = liveSessions;
+    if (siteDomain !== undefined) {
+      const matched: ProxyIdentitySessionTarget[] = [];
+      for (const session of liveSessions) {
+        const url = await options.currentUrl(session.sessionId).catch(() => '');
+        let host = '';
+        try {
+          host = url === '' ? '' : new URL(url).hostname;
+        } catch {
+          host = '';
+        }
+        if (host !== '' && registrableDomain(host) === siteDomain) matched.push(session);
+      }
+      // A session that has not navigated yet (about:blank) or a workspace-default pool has no
+      // URL to match against; switching the exit IP affects those sessions too, so keep every
+      // live session of this workspace rather than dropping the notification.
+      if (matched.length > 0) targets = matched;
+    }
+    for (const session of targets) {
+      options.markChallengeWatch(session.sessionId);
+      await options.publish(session.runId, {
+        runId: session.runId,
+        nodeId: session.nodeId,
+        attempt: session.attempt,
+        seq: 0,
+        ts: Date.now(),
+        kind: 'proxy_identity_changed',
+        payload: {
+          sessionId: session.sessionId,
+          ...(siteDomain === undefined ? {} : { siteDomain }),
+          poolId: event.poolId,
+          fromNodeId: event.fromNodeId,
+          toNodeId: event.toNodeId,
+          subjectKey: event.subjectKey,
+          reason: event.reason,
+        },
+      } as CanvasStreamEvent);
+    }
   };
 }
 
@@ -575,6 +883,111 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   // reuses the shared secret vault for `secret` values (rows keep only `vault_id`), while the
   // account store wraps the existing encrypted profile store/provider (no parallel table).
   const audit = createSelfhostAuditStore({ db });
+  // Issue #57 M4a/M3: proxy node credentials live in the shared vault (`vault_id` pointers
+  // only) and are decrypted in memory here, never handed to a container or logged.
+  const proxyCredentialVault = createProxyCredentialVault({
+    vault: secretVault,
+  });
+  // Issue #57 M3b-2: optional non-GPL sidecars (xray / hysteria) for vless/vmess/ss2022/
+  // hysteria2. Nothing is bundled in the repo or image: the operator may point at their own
+  // binary (`config.egressTunnelBin*`) or let the SHA-256-pinned downloader fetch it on first
+  // use. Only reachable when a step actually selects such a node.
+  const egressTunnelManager = createEgressTunnelManager({
+    binDir: config.egressTunnelDir,
+    env: {
+      SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY: config.egressTunnelBinXray,
+      SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA: config.egressTunnelBinHysteria,
+    },
+    downloadFile: createTunnelDownloader((input, init) => globalThis.fetch(input, init)),
+  });
+  // Issue #57 M3b-2 wiring: only `device.<domain>` subjects own device-trust rows, and every
+  // profile call is scoped by `(workspaceId, actorId, profileKey)`.
+  const deviceTrust = createEgressDeviceTrustHooks({
+    workspaceId: config.workspaceId,
+    actorId: config.actorId,
+    profileStore: browserProfileStore,
+  });
+  // Sticky pool resolution + health/cooldown state (in-process; no background poller). The
+  // callbacks below are the only links back into the browser session / run event stream.
+  const egressPool = createEgressPoolResolver({
+    workspaceId: config.workspaceId,
+    rootSecret: config.signingSecret,
+    db,
+    hasDeviceTrust: deviceTrust.hasDeviceTrust,
+    invalidateDeviceTrust: deviceTrust.invalidateDeviceTrust,
+    onIdentityChanged: createProxyIdentityChangeNotifier({
+      workspaceId: config.workspaceId,
+      publish: (runId, event) => eventBus.publish(runId, event),
+      listLiveSessions: () => browserGatewayRef?.listSessions() ?? [],
+      currentUrl: (sessionId) => browserProvider.currentUrl(sessionId),
+      markChallengeWatch: (sessionId) => {
+        browserGatewayRef?.markChallengeWatch(sessionId, 'aggressive');
+      },
+    }),
+  });
+  /** Resolve one proxy node row (workspace-scoped, enabled only) to its dial config. */
+  const resolveProxyNode = async (nodeId: string) => {
+    const rows = await db
+      .select({
+        protocol: proxyNodes.protocol,
+        host: proxyNodes.host,
+        port: proxyNodes.port,
+        remoteDns: proxyNodes.remoteDns,
+        vaultId: proxyNodes.vaultId,
+      })
+      .from(proxyNodes)
+      .where(
+        and(
+          eq(proxyNodes.workspaceId, config.workspaceId),
+          eq(proxyNodes.id, nodeId),
+          eq(proxyNodes.enabled, true),
+        ),
+      )
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined) return null;
+    const credential =
+      row.vaultId === null
+        ? null
+        : await proxyCredentialVault.read(config.workspaceId, row.vaultId);
+    // `remoteDns` travels with the node so a dialer can classify the SSRF tier per dial
+    // (Issue #57 R4 P1-8); it is a boolean transparency flag, never a credential.
+    return {
+      protocol: row.protocol,
+      host: row.host,
+      port: row.port,
+      remoteDns: row.remoteDns,
+      credential,
+    };
+  };
+  // Issue #57 M3a: the one protocol-dial seam. Every node/pool dial and every "测速" probe
+  // below goes through this single implementation (native six + optional sidecars above).
+  const egressDialer = createSelfhostEgressDialer({
+    resolveNode: resolveProxyNode,
+    resolvePool: (params) => egressPool.resolvePool(params),
+    reportDialOutcome: (params) => egressPool.reportDialOutcome(params),
+    tunnelManager: egressTunnelManager,
+  });
+  const proxy = createSelfhostProxyStore({
+    db,
+    workspaceId: config.workspaceId,
+    vault: secretVault,
+    // Issue #57 UX R1 P1-3: a new workspace starts at the deployment's intended desktop mode.
+    defaultHeadfulModeAck: config.browserMode === 'headful',
+    // The store's narrow `ProbeDialer` port is adapted field-for-field onto `EgressDialer.testNode`
+    // so "测速" and a real CONNECT share one dial path.
+    dialer: {
+      probe: (request) => {
+        // M4a's store types the decrypted material as `credential: ProxyNodeCredential | null`;
+        // this seam omits it instead, so normalize rather than widening the dialer's request.
+        const { credential, ...rest } = request;
+        return egressDialer.testNode({
+          ...rest,
+          ...(credential === null ? {} : { credential }),
+        });
+      },
+    },
+  });
   const environment = createSelfhostEnvironmentStore({
     db,
     workspaceId: config.workspaceId,
@@ -585,9 +998,41 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const checkpointResolutionPublisher = createCheckpointResolutionPublisher(eventBus);
   const hostInterfaceIps = collectHostInterfaceIps();
   const blockedLocalPorts = deploymentBlockedLocalPorts(config);
+  // Issue #57 M3a: the single egress decision point for proxied browser sessions.
+  //
+  // Bound to loopback, plus only the Linux Docker bridge addresses native containers reach
+  // the host through — never `0.0.0.0` and never a LAN/public NIC (Issue #57 R4 P1-1).
+  // `hostInterfaceIps` above stays an SSRF-only list and is never reused as a bind list.
+  const egressRelayBind = egressRelayBindAddresses({
+    interfaces: networkInterfaces(),
+    ...(config.egressRelayBind === undefined ? {} : { extra: config.egressRelayBind }),
+  });
+  const egressRelay = createEgressRelay({
+    port: config.egressRelayPort,
+    bindAddresses: egressRelayBind,
+    // Issue #57 R4 P0-1: the real protocol dialer must be injected here; without it every
+    // node / pool CONNECT fell back to the unimplemented stub and no proxy could dial.
+    dialer: egressDialer,
+    // Issue #57 R4 P0-2: the relay applies the same lexical SSRF gate as the page guard
+    // (infrastructure ports, host NICs, metadata/internal names) to every CONNECT target.
+    blockedPorts: blockedLocalPorts,
+    hostInterfaceIps,
+    onEvent: (event) => {
+      // Never a URL body or a credential: host + port + decision + source/tier/remoteDns only.
+      console.log(formatEgressEventLine(event));
+    },
+  });
   const browserProvider = createSelfhostBrowserProvider({
     docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
     image: config.browserImage,
+    // Issue #57 M2 + UX R1 P1-3: resolve per new session from the workspace setting
+    // (`headfulModeAck`), falling back to SECONDLOOP_BROWSER_MODE when the read fails. The
+    // provider writes the result to the container's BROWSER_MODE env; no process cache, so a
+    // switch applies to the next session immediately.
+    browserMode: () => resolveNewSessionBrowserMode(proxy, config),
+    // Issue #57 M6B: the one default device profile. Callers may still override any field per
+    // session (the provider shallow-merges, caller wins), but no caller has to remember it.
+    deviceProfile: resolveDefaultDeviceProfile(config),
     signingSecret: config.signingSecret,
     maxConcurrency: config.browserMaxConcurrency,
     memoryMb: config.browserLimits.memoryMb,
@@ -601,6 +1046,38 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // Infrastructure ports derived from this deployment's config, on top of the adapter's
     // static defaults, so a custom control-plane/DB/Inngest port is hard-blocked too.
     blockedLocalPorts,
+    // Issue #57 M3a: a proxied session's container gets the SOCKS5 entry and is registered on
+    // the relay with its frozen policy plus the workspace's site rules, so routing stays
+    // per-hostname without a PAC file or a Chromium restart.
+    egressRelay: {
+      relay: egressRelay,
+      port: config.egressRelayPort,
+      // Issue #57 R4 P1-8 (fail-closed): a failed rules read must abort session creation —
+      // swallowing it to `[]` would silently run the step direct and leak the host's egress IP.
+      rules: async (workspaceId) => {
+        try {
+          const rules = await proxy.listRules(workspaceId);
+          // Issue #57 R6 follow-up: annotate each rule with whether its route resolves DNS at
+          // the proxy, so the relay can stamp `remoteDns`/`tier` from the route a CONNECT hits.
+          // Fail-closed: a node/pool read error propagates and aborts session creation.
+          return await Promise.all(
+            rules.map(async (rule) => ({
+              ...rule,
+              remoteDns: await resolveTargetRemoteDns(
+                proxy,
+                workspaceId,
+                rule.targetKind,
+                rule.targetId,
+              ),
+            })),
+          );
+        } catch (error) {
+          throw new Error(
+            `读取站点代理规则失败，已按 fail-closed 中止浏览器会话创建：${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      },
+    },
     // Issue #33: `browser_file_upload` may only read files under the storage root (the run's
     // uploaded shared assets live there); any other host path is refused by the provider.
     allowedUploadDirs: [config.storageRoot],
@@ -659,8 +1136,33 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     .resolve('agent')
     .then((agent) => agent?.supportsVision ?? 'unknown')
     .catch(() => 'unknown' as const);
+  /**
+   * The run a live browser session belongs to, for gateway callbacks that only carry a session id
+   * (Issue #57 M5 challenge telemetry). `browser_sessions.run_id` is null for a settings-page
+   * pre-login session, which has no run to publish a canvas event into.
+   */
+  async function runLocationForSession(
+    sessionId: string,
+  ): Promise<{ runId: string; nodeId: string; attempt: number } | null> {
+    const rows = await db
+      .select({
+        runId: browserSessions.runId,
+        nodeId: browserSessions.nodeId,
+        attempt: browserSessions.attempt,
+      })
+      .from(browserSessions)
+      .where(and(eq(browserSessions.id, sessionId), eq(browserSessions.workspaceId, config.workspaceId)))
+      .limit(1);
+    const row = rows[0];
+    if (row?.runId === null || row?.runId === undefined) return null;
+    if (row.nodeId === null || row.nodeId === undefined) return null;
+    return { runId: row.runId, nodeId: row.nodeId, attempt: row.attempt ?? 1 };
+  }
+
   // `isJobActive` is the cross-package renewal option (Issue #30) declared by the gateway.
   const browserGatewayOptions: BrowserMcpGatewayOptions = {
+    // Issue #57 M5: the freshness bound on a remembered site trust, from the deployment config.
+    deviceTrustTtlMs: config.browserDeviceTrustTtlSec * 1000,
     provider: browserProvider,
     signingSecret: config.signingSecret,
     supportsVision: bootSupportsVision,
@@ -819,6 +1321,14 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           // The picker needs the real candidates (alias / profileKey / status) to let the
           // operator choose which account this step should bind to (Issue #47 3A).
           kindFields['candidates'] = checkpoint.candidates;
+        } else if (checkpoint.checkpointKind === 'challenge') {
+          // Issue #57 M5: the amber "安全验证接管" bar reads these from the waiting event itself,
+          // so the takeover dialog opens straight from the stream without a second round trip.
+          kindFields['challengeKind'] = checkpoint.challengeKind;
+          if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
+          if (checkpoint.vendor !== undefined) kindFields['vendor'] = checkpoint.vendor;
+          if (checkpoint.confidence !== undefined) kindFields['confidence'] = checkpoint.confidence;
+          if (checkpoint.frameUrl !== undefined) kindFields['frameUrl'] = checkpoint.frameUrl;
         } else {
           kindFields['action'] = checkpoint.action;
           if (checkpoint.targetSite !== undefined) kindFields['targetSite'] = checkpoint.targetSite;
@@ -913,6 +1423,40 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       } catch (error) {
         // Observability must never break the step that just got its browser.
         console.error('[browser] failed to publish browser_session_started', error);
+      }
+    },
+    // Issue #57 M5: challenge telemetry. The amber "安全验证接管" bar is driven by
+    // `challenge_detected`; the resolution event records how the pause ended (and whether the
+    // device trust was saved) so the run log can show it after the fact.
+    onChallengeDetected: async (payload) => {
+      const location = await runLocationForSession(payload.sessionId).catch(() => null);
+      if (location === null) return;
+      try {
+        await eventBus.publish(location.runId, {
+          ...location,
+          seq: 0,
+          ts: Date.now(),
+          kind: 'challenge_detected',
+          payload: { ...payload },
+        });
+      } catch (error) {
+        // Observability must never break the pause it describes.
+        console.error('[browser] failed to publish challenge_detected', error);
+      }
+    },
+    onChallengeResolution: async (payload) => {
+      const location = await runLocationForSession(payload.sessionId).catch(() => null);
+      if (location === null) return;
+      try {
+        await eventBus.publish(location.runId, {
+          ...location,
+          seq: 0,
+          ts: Date.now(),
+          kind: 'challenge_resolution',
+          payload: { ...payload },
+        });
+      } catch (error) {
+        console.error('[browser] failed to publish challenge_resolution', error);
       }
     },
     // Operator takeover (Issue #23 WP4): the gateway-side gate reached a browser tool
@@ -1169,6 +1713,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     credentialResolver,
     credentials: credentialResolver,
     environment,
+    proxy,
     audit,
     browserAccount,
     browserProfileStore,
@@ -1181,6 +1726,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     auth,
     close: async () => {
       stepControl.dispose();
+      await egressRelay.close().catch(() => undefined);
+      await egressTunnelManager.dispose().catch(() => undefined);
       await browserGateway.cleanup().catch(() => undefined);
       await browserProvider.dispose().catch(() => undefined);
       await sandbox.cleanup();

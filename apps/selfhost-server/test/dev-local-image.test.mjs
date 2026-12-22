@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BROWSER_IMAGE_INPUTS,
   BROWSER_IMAGE_REPO,
   SANDBOX_IMAGE_REPO,
   browserImageTag,
   hashInputs,
   imageBuildArgs,
   imageProbeArgs,
+  inputDigest,
   sandboxImageTag,
   serverImageEnv,
 } from '../../../scripts/dev-local-lib.mjs';
@@ -77,6 +79,72 @@ describe('docker invocation uses the content-addressed tag', () => {
       'apps/sandbox-image/Dockerfile',
       '.',
     ]);
+  });
+});
+
+describe('browser image inputs are hashed as bytes', () => {
+  /**
+   * `dev-local` used to read every image input as `'utf8'` text before hashing it. The
+   * browser image's inputs are not all text, and a UTF-8 decode is lossy: distinct invalid
+   * byte sequences collapse to the same replacement character, so two different files could
+   * produce the same content address and an edit would never trigger a rebuild. Reading
+   * Buffers is the fix these tests pin.
+   */
+  it('hashes the bytes, so distinct binary inputs get distinct digests', () => {
+    const a = Buffer.from([0xff, 0x00, 0xfe]);
+    const b = Buffer.from([0xfe, 0x00, 0xff]);
+    expect(inputDigest('font.ttf', a)).not.toBe(inputDigest('font.ttf', b));
+  });
+
+  it('does not collapse through a lossy utf8 decode (the old behaviour)', () => {
+    // Both bytes are invalid on their own and decode to the same U+FFFD string, which is
+    // exactly how a real edit used to keep a stale image alive.
+    expect(Buffer.from([0xff]).toString('utf8')).toBe(Buffer.from([0xfe]).toString('utf8'));
+    expect(inputDigest('font.ttf', Buffer.from([0xff]))).not.toBe(inputDigest('font.ttf', Buffer.from([0xfe])));
+  });
+
+  it('digests text identically whether it arrives as a string or as bytes', () => {
+    // Switching `dev-local` from a text read to a Buffer read must not change the address of
+    // a purely textual input for any other reason than its bytes.
+    expect(inputDigest('entrypoint.mjs', 'const x = 1;\n')).toBe(
+      inputDigest('entrypoint.mjs', Buffer.from('const x = 1;\n', 'utf8')),
+    );
+  });
+
+  it('marks a missing input instead of hashing an empty one', () => {
+    expect(inputDigest('apps/browser-image/Dockerfile', null)).toBe('apps/browser-image/Dockerfile:missing');
+  });
+
+  it('lists every file the browser Dockerfile bakes in', () => {
+    // A file the Dockerfile COPYs but this list omits would leave a stale image in place
+    // forever: the content address only changes when a listed input changes.
+    expect(BROWSER_IMAGE_INPUTS).toEqual([
+      'apps/browser-image/Dockerfile',
+      'apps/browser-image/package.json',
+      'apps/browser-image/entrypoint.mjs',
+      'apps/browser-image/egress-socks5.mjs',
+      'apps/browser-image/99-secondloop-aliases.conf',
+    ]);
+  });
+
+  it('gives the browser image a content address that follows its inputs', () => {
+    const current = hashInputs(BROWSER_IMAGE_INPUTS.map((input) => inputDigest(input, Buffer.from(input))));
+    const edited = hashInputs(
+      BROWSER_IMAGE_INPUTS.map((input) =>
+        inputDigest(input, Buffer.from(input === 'apps/browser-image/99-secondloop-aliases.conf' ? 'edited' : input)),
+      ),
+    );
+    expect(browserImageTag(current)).not.toBe(browserImageTag(edited));
+  });
+
+  it('changes the content address when egress-socks5.mjs changes', () => {
+    const current = hashInputs(BROWSER_IMAGE_INPUTS.map((input) => inputDigest(input, Buffer.from(input))));
+    const edited = hashInputs(
+      BROWSER_IMAGE_INPUTS.map((input) =>
+        inputDigest(input, Buffer.from(input === 'apps/browser-image/egress-socks5.mjs' ? 'edited' : input)),
+      ),
+    );
+    expect(browserImageTag(current)).not.toBe(browserImageTag(edited));
   });
 });
 

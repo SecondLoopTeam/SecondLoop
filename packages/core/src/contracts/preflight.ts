@@ -12,12 +12,20 @@ import type { BlackboardSnapshot, GraphIR } from './graph.js';
 
 export type PreflightSeverity = 'block' | 'suggest';
 
-export type PreflightCategory = 'structure' | 'type' | 'model' | 'skill' | 'browser' | 'fields';
+export type PreflightCategory =
+  | 'structure'
+  | 'type'
+  | 'model'
+  | 'skill'
+  | 'browser'
+  | 'fields'
+  | 'proxy';
 
 export type PreflightAction =
   | { kind: 'focus'; nodeId?: string; edgeIds: string[] }
   | { kind: 'open-models'; role?: ProviderRole }
   | { kind: 'open-accounts'; profileKey?: string }
+  | { kind: 'open-proxy' }
   | { kind: 'retry-skills' };
 
 export interface PreflightItem {
@@ -55,6 +63,27 @@ export interface PreflightReport {
   blockedEdgeIds: string[];
 }
 
+/** The three egress destinations a site rule or the global default can name. */
+export type PreflightProxyEgressKind = 'direct' | 'node' | 'pool';
+
+/**
+ * The proxy/egress facts the pre-run check reasons about (Issue #57).
+ *
+ * `available` is whether the named egress can currently serve a connection: `direct` is always
+ * available; a `node` / `pool` may be disabled, unhealthy or fully evicted. A site rule whose
+ * egress is unavailable and explicitly bound blocks the run; an unavailable global default is
+ * only a suggestion.
+ */
+export interface PreflightProxyInput {
+  defaultEgress: { kind: PreflightProxyEgressKind; available: boolean };
+  siteRules: Array<{ domain: string; egressKind: PreflightProxyEgressKind; available: boolean }>;
+  /**
+   * True when the active egress resolves DNS at a remote third-party proxy. Drives the
+   * transparency suggestion: 「远端 DNS 代理，内网 IP 校验由代理侧承担」.
+   */
+  remoteDns?: boolean;
+}
+
 export interface PreflightInput {
   graph: GraphIR;
   settings: SettingsResponse | null;
@@ -76,4 +105,12 @@ export interface PreflightInput {
    * `account_expired` / `account_pending_login` findings.
    */
   accounts?: readonly PreflightBrowserAccount[];
+  /**
+   * The workspace's proxy / egress state (Issue #57), when available.
+   *
+   * Optional and additive: absent means no proxy findings are emitted, so every existing
+   * caller keeps its behaviour. When present it adds the `proxy-unavailable` suggestion and
+   * the `proxy-required` block.
+   */
+  proxy?: PreflightProxyInput;
 }

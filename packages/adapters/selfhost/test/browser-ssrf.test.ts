@@ -8,6 +8,7 @@ import {
   isMetadataLinkLocal,
   type SelfhostBrowserProvider,
 } from '../src/browser-provider.js';
+import { guardEgressTarget } from '../src/egress-guard.js';
 import { browserImage, probeBrowserDocker } from './support/docker.js';
 
 /**
@@ -126,7 +127,10 @@ beforeAll(async () => {
     image: IMAGE,
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
-    extraAllowedInternalHosts: [testHost, ...(lanAddress === undefined ? [] : [lanAddress])],
+    extraAllowedInternalHosts: [
+      { host: testHost, port },
+      ...(lanAddress === undefined ? [] : [{ host: lanAddress, port }]),
+    ],
     // Deterministic resolver: the exempted test host resolves for real, everything else is
     // public unless the test says otherwise.
     resolveHost: async (host) => {
@@ -142,7 +146,7 @@ beforeAll(async () => {
     image: IMAGE,
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
-    extraAllowedInternalHosts: [testHost],
+    extraAllowedInternalHosts: [{ host: testHost, port }],
     resolveHost: async (host) => {
       if (host === testHost) return [{ address: '192.168.215.254', family: 4 }];
       if (host === 'evil.local') return [{ address: '169.254.169.254', family: 4 }];
@@ -176,7 +180,7 @@ beforeAll(async () => {
     image: IMAGE,
     signingSecret: 'contract-root-secret',
     maxConcurrency: 2,
-    extraAllowedInternalHosts: [testHost],
+    extraAllowedInternalHosts: [{ host: testHost, port }],
     resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
     localNetworkMode: 'cloud',
     requestLocalAccess: async () => {
@@ -421,7 +425,7 @@ describe.skipIf(!available)(`browser SSRF negatives (${reason === '' ? 'docker +
       // Queue past the ceiling with a short timeout so this parallel burst still observes
       // back-pressure instead of waiting the default two minutes.
       queueTimeoutMs: 50,
-      extraAllowedInternalHosts: [testHost],
+      extraAllowedInternalHosts: [{ host: testHost, port }],
       resolveHost: async () => [{ address: '93.184.216.34', family: 4 }],
     });
     try {
@@ -768,4 +772,110 @@ describe('isMetadataLinkLocal', () => {
       expect(isMetadataLinkLocal(address), address).toBe(false);
     }
   });
+});
+
+/**
+ * The three-tier SSRF matrix (Issue #57 M3a, Technical Spec §3).
+ *
+ * These cases are pure and container-free: `guardEgressTarget` is the single gate both the
+ * navigation path and the subresource interception use, so asserting it here pins the whole
+ * matrix without paying for a browser. The container-backed negatives above still run for the
+ * direct tier.
+ *
+ * Rows are the target families the spec names; columns are the egress modes:
+ *
+ * - `direct` — today's behaviour, plus the tier D DNS check;
+ * - `relay` with a local tunnel / sidecar node — class L, the control plane still resolves and
+ *   checks every IP;
+ * - `relay` with a remote-DNS third-party proxy — class R, lexical + port + domain scope only,
+ *   which is exactly the state the UI and the pre-run check disclose to the operator.
+ *
+ * The two absolute bans are asserted explicitly: in relay mode `local_private` never reaches
+ * the operator and the loopback relay is refused in every relay variant.
+ */
+describe('three-tier SSRF matrix (direct / class L / class R)', () => {
+  type Effective = 'allowed' | 'grant' | 'blocked';
+  type Mode = 'direct' | 'relay-local' | 'relay-remote';
+
+  /** Deterministic resolver: names the test cares about, IP literals echoed back. */
+  const resolver = async (host: string) => {
+    if (host === 'public.example.test') return [{ address: '93.184.216.34', family: 4 }];
+    if (host === 'rebind.example.test') return [{ address: '10.1.2.3', family: 4 }];
+    if (host === 'metadata.example.test') return [{ address: '169.254.169.254', family: 4 }];
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/u.test(host)) return [{ address: host, family: 4 }];
+    throw new Error('ENOTFOUND');
+  };
+
+  const cases: Array<{
+    kind: string;
+    url: string;
+    direct: Effective;
+    relayLocal: Effective;
+    relayRemote: Effective;
+  }> = [
+    // A public name and a public IP literal are the same case for the gate.
+    { kind: 'public', url: 'http://public.example.test/search', direct: 'allowed', relayLocal: 'allowed', relayRemote: 'allowed' },
+    { kind: 'ip-literal', url: 'http://93.184.216.34/search', direct: 'allowed', relayLocal: 'allowed', relayRemote: 'allowed' },
+    // `local_private`: grantable only in direct mode.
+    { kind: 'private', url: 'http://192.168.1.10:8081/x', direct: 'grant', relayLocal: 'blocked', relayRemote: 'blocked' },
+    { kind: 'loopback', url: 'http://127.0.0.1:8081/x', direct: 'grant', relayLocal: 'blocked', relayRemote: 'blocked' },
+    // A loopback target on an infrastructure port is a hard block in every mode.
+    { kind: 'loopback-infra-port', url: 'http://127.0.0.1:3000/api/runs', direct: 'blocked', relayLocal: 'blocked', relayRemote: 'blocked' },
+    // Cloud metadata is never reachable, lexically or by resolution.
+    { kind: 'metadata', url: 'http://169.254.169.254/latest/meta-data/', direct: 'blocked', relayLocal: 'blocked', relayRemote: 'blocked' },
+    // A public name that resolves into a private range: class D/L catch it, class R cannot.
+    { kind: 'rebind-name', url: 'http://rebind.example.test/x', direct: 'blocked', relayLocal: 'blocked', relayRemote: 'allowed' },
+    { kind: 'metadata-name', url: 'http://metadata.example.test/x', direct: 'blocked', relayLocal: 'blocked', relayRemote: 'allowed' },
+  ];
+
+  const modes: Array<{ mode: Mode; egress: 'direct' | 'relay'; remoteDns: boolean; tier: 'D' | 'L' | 'R' }> = [
+    { mode: 'direct', egress: 'direct', remoteDns: false, tier: 'D' },
+    { mode: 'relay-local', egress: 'relay', remoteDns: false, tier: 'L' },
+    { mode: 'relay-remote', egress: 'relay', remoteDns: true, tier: 'R' },
+  ];
+
+  for (const row of cases) {
+    for (const entry of modes) {
+      const expected =
+        entry.mode === 'direct' ? row.direct : entry.mode === 'relay-local' ? row.relayLocal : row.relayRemote;
+      it(`${entry.mode} / ${row.kind} -> ${expected}`, async () => {
+        const verdict = await guardEgressTarget({
+          url: row.url,
+          mode: entry.egress,
+          ...(entry.remoteDns ? { remoteDns: true } : {}),
+          localNetworkMode: 'selfhost',
+          portBlacklist: [3000, 3111],
+          hostInterfaceIps: [],
+          resolve: resolver,
+        });
+
+        expect(verdict.tier, 'tier').toBe(entry.tier);
+        if (!verdict.allowed) {
+          expect(expected, 'denied when the row says allowed').toBe('blocked');
+          // A denial is never grantable, in any mode.
+          expect(verdict.reason).toBe('blocked_host');
+          expect(verdict.targetClass).toBe('hard_block');
+          if (entry.egress === 'relay') {
+            // The relay-mode message names the ban so an operator cannot mistake it for a
+            // prompt that will never come.
+            expect(verdict.message).toMatch(/代理出口模式|云元数据|解析到内网|基础设施/);
+          }
+          return;
+        }
+
+        expect(expected, 'allowed when the row says blocked').not.toBe('blocked');
+        expect(verdict.requestLocalAccess).toBe(expected === 'grant');
+        // Ban 2: the in-container loopback relay is refused in every relay variant.
+        expect(verdict.relayAllowed).toBe(entry.egress === 'direct');
+        // A public target is resolved and checked under class D/L and left lexical under
+        // class R; a granted local/private target already had its metadata check instead.
+        expect(verdict.verifyDns).toBe(expected !== 'grant' && entry.tier !== 'R');
+        expect(verdict.targetClass).toBe(expected === 'grant' ? 'local_private' : 'public');
+        if (entry.egress === 'relay') {
+          // Ban 1, the other half: a proxied session is never offered a local/private grant.
+          expect(verdict.requestLocalAccess).toBe(false);
+        }
+      });
+    }
+  }
 });

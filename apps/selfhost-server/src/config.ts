@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
  */
 const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(APP_DIR, '../..');
+import { EGRESS_DEFAULT_RELAY_PORT } from '@secondloop/adapters-selfhost';
 import type { SelfhostConfig } from '@secondloop/adapters-selfhost';
 
 /**
@@ -20,6 +21,14 @@ import type { SelfhostConfig } from '@secondloop/adapters-selfhost';
  * forever.
  */
 export const STALLED_QUEUED_RUN_TIMEOUT_SEC = 3600;
+
+/**
+ * Default lifetime of a stored site device-trust state, in days (Issue #57 M5).
+ *
+ * Seven days balances "the site's slider stops appearing" against "a stale device fingerprint is
+ * still presented". A workspace may override it with `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS`.
+ */
+export const DEFAULT_DEVICE_TRUST_TTL_DAYS = 7;
 
 /**
  * Environment resolution, done once at startup.
@@ -45,6 +54,68 @@ function optionalNumber(name: string, fallback: number): number {
     throw new Error(`environment variable ${name} must be a number, got ${JSON.stringify(raw)}`);
   }
   return parsed;
+}
+
+function optionalString(name: string): string | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  return raw.trim();
+}
+
+/** Default emulated desktop screen when `SECONDLOOP_BROWSER_SCREEN` is unset (Issue #57 M6B). */
+export const DEFAULT_BROWSER_SCREEN = { width: 1920, height: 1080 } as const;
+/** Default emulated locale when `SECONDLOOP_BROWSER_LOCALE` is unset. */
+export const DEFAULT_BROWSER_LOCALE = 'zh-CN';
+/** Default emulated IANA timezone when `SECONDLOOP_BROWSER_TIMEZONE` is unset. */
+export const DEFAULT_BROWSER_TIMEZONE = 'Asia/Shanghai';
+/** Inclusive screen bounds accepted from `SECONDLOOP_BROWSER_SCREEN`. */
+export const BROWSER_SCREEN_MIN = { width: 800, height: 600 } as const;
+export const BROWSER_SCREEN_MAX = { width: 4096, height: 2160 } as const;
+const BROWSER_LOCALE_PATTERN = /^[a-z]{2}(-[A-Z]{2})?$/u;
+
+function parseBrowserScreen(raw: string | undefined): { width: number; height: number } {
+  if (raw === undefined || raw.trim() === '') return { ...DEFAULT_BROWSER_SCREEN };
+  const match = /^(\d{1,4})[xX](\d{1,4})$/u.exec(raw.trim());
+  if (match === null) {
+    throw new Error(
+      `SECONDLOOP_BROWSER_SCREEN 必须是「宽x高」格式（如 1920x1080），当前为 ${JSON.stringify(raw)}`,
+    );
+  }
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (
+    width < BROWSER_SCREEN_MIN.width ||
+    width > BROWSER_SCREEN_MAX.width ||
+    height < BROWSER_SCREEN_MIN.height ||
+    height > BROWSER_SCREEN_MAX.height
+  ) {
+    throw new Error(
+      `SECONDLOOP_BROWSER_SCREEN 超出允许范围 800x600 ~ 4096x2160，当前为 ${JSON.stringify(raw)}`,
+    );
+  }
+  return { width, height };
+}
+
+function parseBrowserLocale(raw: string | undefined): string {
+  const value = raw === undefined ? DEFAULT_BROWSER_LOCALE : raw.trim();
+  if (!BROWSER_LOCALE_PATTERN.test(value)) {
+    throw new Error(
+      `SECONDLOOP_BROWSER_LOCALE 必须是形如 zh-CN 的语言标签（两位小写语言 + 可选两位大写地区），当前为 ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
+}
+
+function parseBrowserTimezone(raw: string | undefined): string {
+  const value = raw === undefined || raw.trim() === '' ? DEFAULT_BROWSER_TIMEZONE : raw.trim();
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: value });
+  } catch {
+    throw new Error(
+      `SECONDLOOP_BROWSER_TIMEZONE 不是有效的 IANA 时区，当前为 ${JSON.stringify(raw)}`,
+    );
+  }
+  return value;
 }
 
 export interface BrowserLimits {
@@ -80,6 +151,55 @@ export interface ServerConfig extends SelfhostConfig {
   browserNetwork: string;
   /** Lifetime of one sandbox job's model-proxy token (fallback when no active job is found). */
   proxyTokenTtlSec: number;
+  /**
+   * Device-trust state lifetime for `device.<domain>` profiles (Issue #57 M5).
+   *
+   * Derived from `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS` (default 7). It is the freshness
+   * bound on a remembered site trust: a stale credential is re-earned rather than reused, which
+   * is the difference between "the slider stopped appearing" and "we keep presenting a fingerprint
+   * the site may already distrust".
+   */
+  browserDeviceTrustTtlSec: number;
+  /**
+   * Port the control-plane egress relay listens on (Issue #57 M3a).
+   *
+   * The browser container dials it at `host.docker.internal:<port>`; nothing else does. Kept
+   * off the default set of infrastructure ports so a deployment can move it.
+   */
+  egressRelayPort: number;
+  /**
+   * Directory the optional non-GPL sidecar binaries live under (Issue #57 M3b-2).
+   *
+   * Defaults to `<storageRoot>/egress-tunnels`; `SECONDLOOP_EGRESS_TUNNEL_DIR` overrides it.
+   * Nothing is bundled in the repo or the image: a binary arrives either from the operator
+   * (`egressTunnelBinXray` / `egressTunnelBinHysteria`) or as a SHA-256-pinned download.
+   */
+  egressTunnelDir: string;
+  /** `SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY`: operator-supplied xray binary (vless/vmess/ss2022). */
+  egressTunnelBinXray?: string;
+  /** `SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA`: operator-supplied hysteria binary (hysteria2). */
+  egressTunnelBinHysteria?: string;
+  /** Emulated desktop screen (`SECONDLOOP_BROWSER_SCREEN`, default 1920x1080). */
+  browserScreen: { width: number; height: number };
+  /** Emulated browser locale (`SECONDLOOP_BROWSER_LOCALE`, default zh-CN). */
+  browserLocale: string;
+  /** Emulated IANA timezone (`SECONDLOOP_BROWSER_TIMEZONE`, default Asia/Shanghai). */
+  browserTimezone: string;
+  /**
+   * Browser container presentation mode (`SECONDLOOP_BROWSER_MODE`: `headless` | `headful`).
+   *
+   * `headful` (default, Issue #57 UX R1 P1-3) presents the window on the image's Xvfb display;
+   * `headless` runs Chrome with `--headless=new`. The workspace setting
+   * `headfulModeAck` overrides this per new session. Only these two closed values are accepted —
+   * the value is projected into the container env and must never be an arbitrary flag carrier.
+   */
+  browserMode: 'headless' | 'headful';
+  /**
+   * Extra addresses the egress relay may bind (`SECONDLOOP_EGRESS_RELAY_BIND`, comma-separated).
+   * Undefined keeps the default: loopback (plus the Linux Docker bridge on Linux). The wildcard
+   * `0.0.0.0` / `::` is refused at load time.
+   */
+  egressRelayBind?: string[];
 }
 
 export function loadConfig(): ServerConfig {
@@ -108,13 +228,38 @@ export function loadConfig(): ServerConfig {
       `environment variable SECONDLOOP_BROWSER_MAX_CONCURRENCY must be an integer between 1 and 8, got ${JSON.stringify(process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'])}`,
     );
   }
+  const storageRoot = resolve(REPO_ROOT, process.env.SECONDLOOP_STORAGE_ROOT ?? '.secondloop/storage');
+  const egressTunnelDirRaw = optionalString('SECONDLOOP_EGRESS_TUNNEL_DIR');
+  const egressTunnelBinXray = optionalString('SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY');
+  const egressTunnelBinHysteria = optionalString('SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA');
+  const rawBrowserMode = (process.env.SECONDLOOP_BROWSER_MODE ?? 'headful').trim().toLowerCase();
+  if (rawBrowserMode !== 'headless' && rawBrowserMode !== 'headful') {
+    throw new Error(
+      `SECONDLOOP_BROWSER_MODE 只能是 headless 或 headful，当前为 ${JSON.stringify(process.env.SECONDLOOP_BROWSER_MODE)}`,
+    );
+  }
+  const rawEgressRelayBind = (process.env.SECONDLOOP_EGRESS_RELAY_BIND ?? '')
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+  for (const address of rawEgressRelayBind) {
+    if (address === '0.0.0.0' || address === '::' || address === '::0' || address === '*') {
+      throw new Error(
+        `SECONDLOOP_EGRESS_RELAY_BIND 不允许绑定通配地址 ${JSON.stringify(address)}`,
+      );
+    }
+  }
+  const browserMode: 'headless' | 'headful' = rawBrowserMode;
+  const browserScreen = parseBrowserScreen(optionalString('SECONDLOOP_BROWSER_SCREEN'));
+  const browserLocale = parseBrowserLocale(optionalString('SECONDLOOP_BROWSER_LOCALE'));
+  const browserTimezone = parseBrowserTimezone(optionalString('SECONDLOOP_BROWSER_TIMEZONE'));
 
   return {
     databaseUrl: required('SECONDLOOP_DATABASE_URL'),
     workspaceId: process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost',
     actorId: process.env.SECONDLOOP_ACTOR_ID ?? 'local-operator',
     workdirRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_WORKDIR_ROOT ?? '.secondloop/workdirs'),
-    storageRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_STORAGE_ROOT ?? '.secondloop/storage'),
+    storageRoot,
     publicBaseUrl,
     controlBaseUrl,
     signingSecret: required('SECONDLOOP_SIGNING_KEY'),
@@ -163,5 +308,20 @@ export function loadConfig(): ServerConfig {
     // with sandbox containers — production should leave this set so the two never touch.
     browserNetwork: process.env.SECONDLOOP_BROWSER_NETWORK ?? 'secondloop-browser-net',
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
+    egressRelayPort: optionalNumber('SECONDLOOP_EGRESS_RELAY_PORT', EGRESS_DEFAULT_RELAY_PORT),
+    browserDeviceTrustTtlSec:
+      optionalNumber('SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS', DEFAULT_DEVICE_TRUST_TTL_DAYS) *
+      24 *
+      60 *
+      60,
+    egressTunnelDir:
+      egressTunnelDirRaw === undefined ? resolve(storageRoot, 'egress-tunnels') : resolve(egressTunnelDirRaw),
+    ...(egressTunnelBinXray === undefined ? {} : { egressTunnelBinXray }),
+    ...(egressTunnelBinHysteria === undefined ? {} : { egressTunnelBinHysteria }),
+    browserMode,
+    browserScreen,
+    browserLocale,
+    browserTimezone,
+    ...(rawEgressRelayBind.length === 0 ? {} : { egressRelayBind: rawEgressRelayBind }),
   };
 }

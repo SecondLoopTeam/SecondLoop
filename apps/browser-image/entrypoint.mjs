@@ -4,8 +4,9 @@
  *
  * Three jobs, all learned from the Phase 0 PoC and hardened for the zero-key boundary:
  *
- * 1. Launch a headless Chromium with a DevTools endpoint on 127.0.0.1:9222. Headless
- *    Chromium ignores `--remote-debugging-address=0.0.0.0` and only binds loopback.
+ * 1. Launch Chrome with a DevTools endpoint on 127.0.0.1:9222 (headless by default, a real
+ *    window on Xvfb when `BROWSER_MODE=headful`). Headless Chrome ignores
+ *    `--remote-debugging-address=0.0.0.0` and only binds loopback.
  * 2. Bridge 0.0.0.0:9223 -> 127.0.0.1:9222 with a small HTTP/WebSocket forwarder.
  * 3. **Authenticate every forwarded request** with a per-session token (`BROWSER_CDP_TOKEN`)
  *    the control plane injects at container start. The token is never in the Skill sandbox
@@ -15,17 +16,78 @@
  *    host-loopback port via `host.docker.internal`, so loopback binding alone is not enough.)
  *
  * Signals are handled so `docker stop` reaps Chromium instead of leaving a zombie.
+ *
+ * The browser is the Chrome for Testing binary baked into this image at
+ * `SECONDLOOP_CHROME_PATH` (real Chrome, proprietary H.264/AAC decoders included), not a
+ * Playwright-downloaded Chromium, so the executable is resolved from that path rather than
+ * from `chromium.executablePath()`.
+ *
+ * `BROWSER_MODE` selects how it is presented:
+ *
+ * - `headless` (default): `--headless=new`, no display, exactly today's behaviour.
+ * - `headful`: a real window on an in-container Xvfb `:99` at the same 1280x800 geometry, and
+ *   `--headless=new` is dropped, so the `HeadlessChrome` UA marker and the headless render
+ *   path disappear.
+ *
+ * Both modes keep the explicit Playwright viewport on the context side, so the page's
+ * viewport (and therefore every SoM label coordinate and Live Watch click point) is the same
+ * 1280x800 rectangle in either mode — the window chrome in headful mode cannot shift it.
  */
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import { chromium } from 'playwright-core';
+import {
+  EGRESS_HANDSHAKE_MAX_BYTES,
+  SOCKS_ATYP_IPV4,
+  SOCKS_VERSION,
+  parseSocks5Handshake,
+} from './egress-socks5.mjs';
 
 const CDP_PORT = Number(process.env.BROWSER_CDP_PORT ?? '9222');
 const FORWARD_PORT = Number(process.env.BROWSER_FORWARD_PORT ?? '9223');
 const WINDOW_SIZE = process.env.BROWSER_WINDOW_SIZE ?? '1280,800';
 const USER_DATA_DIR = process.env.BROWSER_USER_DATA_DIR ?? '/tmp/chrome-profile';
+/** The pinned Chrome for Testing binary installed by the Dockerfile. */
+const CHROME_PATH = process.env.SECONDLOOP_CHROME_PATH ?? '/opt/chrome/chrome';
+/** `headless` keeps today's behaviour; `headful` puts the same browser on an Xvfb window. */
+const BROWSER_MODE = (process.env.BROWSER_MODE ?? 'headless').trim().toLowerCase();
+/** Xvfb display for headful mode (the Dockerfile installs Xvfb). */
+const DISPLAY_NUMBER = process.env.BROWSER_DISPLAY ?? ':99';
+/**
+ * Egress relay entry (Issue #57 M3a).
+ *
+ * When the control plane decided this session must leave through a proxy, it starts the relay
+ * and tells this container where to find it by setting `BROWSER_EGRESS_RELAY_PORT`. That single
+ * variable is the switch: without it nothing below runs, no SOCKS5 listener exists and Chromium
+ * gets exactly the argument list it had before this milestone (zero regression).
+ *
+ * The browser cannot present proxy credentials, and the hard rule is that no credential may
+ * ever be in this container, so the SOCKS5 server here is deliberately *unauthenticated* and
+ * bound to `127.0.0.1` inside this container only. Each CONNECT becomes one TCP connection to
+ * the control-plane relay, prefixed with one handshake line carrying `BROWSER_CDP_TOKEN` — the
+ * token this container already has — so the relay knows which session's policy to apply.
+ * Everything after that line is a byte pipe; the relay owns authentication, routing and SSRF.
+ */
+const EGRESS_RELAY_PORT = parsePortEnv(process.env.BROWSER_EGRESS_RELAY_PORT);
+const EGRESS_ENABLED = EGRESS_RELAY_PORT !== null;
+const EGRESS_PORT = parsePortEnv(process.env.BROWSER_EGRESS_PORT) ?? 1080;
+const EGRESS_RELAY_HOST =
+  (process.env.BROWSER_EGRESS_HOST ?? 'host.docker.internal').trim() || 'host.docker.internal';
+
+function parsePortEnv(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
+  const port = Number(raw.trim());
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+if (BROWSER_MODE !== 'headless' && BROWSER_MODE !== 'headful') {
+  process.stderr.write(
+    `[browser-image] BROWSER_MODE must be 'headless' or 'headful' (got ${JSON.stringify(BROWSER_MODE)})\n`,
+  );
+  process.exit(1);
+}
+const HEADFUL = BROWSER_MODE === 'headful';
 /** Per-session secret. Every proxied request must present it. */
 const CDP_TOKEN = process.env.BROWSER_CDP_TOKEN ?? '';
 /**
@@ -48,27 +110,284 @@ function log(message) {
   process.stdout.write(`[browser-image] ${message}\n`);
 }
 
-const executablePath = chromium.executablePath();
-log(`chromium executable: ${executablePath}`);
+/**
+ * Fail with a sentence instead of a bare `spawn ENOENT` (`docker` would only show the latter
+ * as `node: internal/child_process` noise). A missing binary means the image is broken or an
+ * operator pointed `SECONDLOOP_CHROME_PATH` elsewhere.
+ */
+if (!existsSync(CHROME_PATH)) {
+  process.stderr.write(`[browser-image] Chrome binary not found at ${CHROME_PATH}\n`);
+  process.exit(1);
+}
+log(`chrome executable: ${CHROME_PATH} (mode: ${BROWSER_MODE})`);
+
+/**
+ * Xvfb in headful mode. It is started by this process, as the same non-root user, and the
+ * socket it creates under `/tmp/.X11-unix` is what Chrome waits for.
+ * `-nolisten tcp` keeps the display on the container's unix socket only — nothing may attach
+ * to it from another container over the network.
+ */
+let xvfb;
+if (HEADFUL) {
+  const [width = '1280', height = '800'] = WINDOW_SIZE.split(',');
+  const screen = `${width}x${height}x24`;
+  xvfb = spawn('Xvfb', [DISPLAY_NUMBER, '-screen', '0', screen, '-nolisten', 'tcp'], {
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  // Chrome connects immediately at launch and aborts if the display is not accepting yet, so
+  // the socket has to exist first. Bounded wait: an Xvfb that never comes up is a hard error.
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(`/tmp/.X11-unix/X${DISPLAY_NUMBER.replace(/^:/, '')}`)) {
+    if (Date.now() > deadline) {
+      process.stderr.write(`[browser-image] Xvfb did not create display ${DISPLAY_NUMBER}\n`);
+      process.exit(1);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  log(`xvfb display ${DISPLAY_NUMBER} ready (${screen})`);
+}
+
+/**
+ * Container-local SOCKS5 entry for the egress relay (Issue #57 M3a).
+ *
+ * Minimal on purpose — CONNECT only, no authentication, loopback only. Anything else (BIND, UDP
+ * ASSOCIATE, IPv6 address type) is answered with the matching SOCKS5 error so Chromium fails the
+ * request instead of silently falling back to a direct dial, which would leak the host's real
+ * egress IP.
+ */
+/** SOCKS5 reply codes (RFC 1928 §6) used below. */
+const SOCKS_REP_SERVER_FAILURE = 0x01;
+const SOCKS_REP_CMD_NOT_SUPPORTED = 0x07;
+const SOCKS_REP_ATYP_NOT_SUPPORTED = 0x08;
+/** Per-socket deadline for the two SOCKS5 handshake messages (not for the tunnel itself). */
+const EGRESS_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Deadline for the control-plane relay TCP connect. */
+const EGRESS_RELAY_CONNECT_TIMEOUT_MS = 10_000;
+/** Maximum concurrent in-container SOCKS5 connections. */
+const EGRESS_MAX_CONNECTIONS = 256;
+
+let egressServer;
+const egressSockets = new Set();
+
+function socksReply(client, code) {
+  // BND.ADDR/BND.PORT are all zero: this server never binds a listening endpoint for the client.
+  try {
+    client.write(Buffer.from([SOCKS_VERSION, code, 0x00, SOCKS_ATYP_IPV4, 0, 0, 0, 0, 0, 0]));
+  } catch {
+    // socket already gone
+  }
+}
+
+function egressPipe(client, relay) {
+  const closeBoth = () => {
+    client.destroy();
+    relay.destroy();
+  };
+  client.on('error', closeBoth);
+  relay.on('error', closeBoth);
+  client.on('close', () => relay.destroy());
+  relay.on('close', () => client.destroy());
+  // Forward half-close in both directions (the relay keeps the tunnel open until FIN).
+  client.on('end', () => {
+    try {
+      relay.end();
+    } catch {
+      // already gone
+    }
+  });
+  relay.on('end', () => {
+    try {
+      client.end();
+    } catch {
+      // already gone
+    }
+  });
+  client.pipe(relay);
+  relay.pipe(client);
+}
+
+function handleEgressConnection(client) {
+  egressSockets.add(client);
+  client.once('close', () => egressSockets.delete(client));
+  client.on('error', () => client.destroy());
+  client.setNoDelay(true);
+  let buffer = Buffer.alloc(0);
+  let greetingAckSent = false;
+  const timer = setTimeout(() => client.destroy(), EGRESS_HANDSHAKE_TIMEOUT_MS);
+  timer.unref?.();
+
+  const finishHandshake = () => {
+    clearTimeout(timer);
+    client.removeListener('data', onData);
+    // Bytes that arrive while the relay connects wait in the socket queue instead of being lost;
+    // the pipe resumes flow once it is set up.
+    client.pause();
+  };
+
+  const onData = (chunk) => {
+    // Check the total length BEFORE concatenating, so a hostile stream cannot grow the buffer
+    // past the handshake cap; the pure parser repeats the check for direct callers.
+    if (buffer.length + chunk.length > EGRESS_HANDSHAKE_MAX_BYTES) {
+      finishHandshake();
+      client.destroy();
+      return;
+    }
+    buffer = Buffer.concat([buffer, chunk]);
+    const parsed = parseSocks5Handshake(buffer, EGRESS_HANDSHAKE_MAX_BYTES);
+    if (parsed.greetingAccepted === true && !greetingAckSent) {
+      greetingAckSent = true;
+      try {
+        client.write(Buffer.from([SOCKS_VERSION, 0x00]));
+      } catch {
+        client.destroy();
+        return;
+      }
+    }
+    if (parsed.status === 'need_more') return;
+    if (parsed.status === 'too_long') {
+      finishHandshake();
+      client.destroy();
+      return;
+    }
+    if (parsed.status === 'error') {
+      finishHandshake();
+      if (parsed.action === 'reject_method') {
+        try {
+          client.end(Buffer.from([SOCKS_VERSION, 0xff]));
+        } catch {
+          client.destroy();
+        }
+        return;
+      }
+      if (parsed.action === 'cmd_unsupported') {
+        socksReply(client, SOCKS_REP_CMD_NOT_SUPPORTED);
+        client.end();
+        return;
+      }
+      if (parsed.action === 'atyp_unsupported') {
+        socksReply(client, SOCKS_REP_ATYP_NOT_SUPPORTED);
+        client.end();
+        return;
+      }
+      if (parsed.action === 'server_failure') {
+        socksReply(client, SOCKS_REP_SERVER_FAILURE);
+        client.end();
+        return;
+      }
+      client.destroy();
+      return;
+    }
+    finishHandshake();
+    const { host, port: targetPort, pending } = parsed;
+
+    const relay = net.connect({
+      host: EGRESS_RELAY_HOST,
+      port: EGRESS_RELAY_PORT,
+      allowHalfOpen: true,
+    });
+    egressSockets.add(relay);
+    relay.once('close', () => egressSockets.delete(relay));
+    let connected = false;
+    const connectTimer = setTimeout(() => {
+      if (connected) return;
+      log('egress relay connect timeout');
+      relay.destroy();
+      socksReply(client, SOCKS_REP_SERVER_FAILURE);
+      client.end();
+    }, EGRESS_RELAY_CONNECT_TIMEOUT_MS);
+    connectTimer.unref?.();
+    client.once('close', () => {
+      clearTimeout(connectTimer);
+      if (!connected) relay.destroy();
+    });
+    relay.once('connect', () => {
+      if (client.destroyed) {
+        relay.destroy();
+        return;
+      }
+      connected = true;
+      clearTimeout(connectTimer);
+      // The one line the relay believes: which session (token), and where to.
+      relay.write(`EGRESS ${CDP_TOKEN} ${host} ${targetPort}\n`);
+      socksReply(client, 0x00);
+      if (pending.length > 0) relay.write(pending);
+      client.resume();
+      egressPipe(client, relay);
+      log(`egress connect ${host}:${targetPort} -> relay ${EGRESS_RELAY_HOST}:${EGRESS_RELAY_PORT}`);
+    });
+    relay.once('error', (error) => {
+      clearTimeout(connectTimer);
+      if (connected) return;
+      log(`egress relay unavailable (${error.code ?? error.message})`);
+      socksReply(client, SOCKS_REP_SERVER_FAILURE);
+      client.end();
+    });
+  };
+  client.on('data', onData);
+}
+
+async function startEgressServer() {
+  const server = net.createServer({ allowHalfOpen: true }, handleEgressConnection);
+  server.maxConnections = EGRESS_MAX_CONNECTIONS;
+  await listenRelayServer(server, '127.0.0.1', EGRESS_PORT);
+  egressServer = server;
+  log(
+    `egress socks5 127.0.0.1:${EGRESS_PORT} -> ${EGRESS_RELAY_HOST}:${EGRESS_RELAY_PORT}` +
+      ' (proxy credential stays in the control plane)',
+  );
+}
+
+if (EGRESS_ENABLED) {
+  try {
+    await startEgressServer();
+  } catch (error) {
+    // Without the entry Chromium would be pointed at a dead proxy: fail the container instead of
+    // silently browsing without the egress the control plane asked for.
+    process.stderr.write(
+      `[browser-image] cannot listen on 127.0.0.1:${EGRESS_PORT} for the egress relay: ${error?.code ?? error?.message ?? 'unknown'}\n`,
+    );
+    process.exit(1);
+  }
+}
 
 const args = [
-  '--headless=new',
+  ...(HEADFUL ? [] : ['--headless=new']),
   `--remote-debugging-port=${CDP_PORT}`,
   '--remote-debugging-address=127.0.0.1',
   // Required under CapDrop ALL + no-new-privileges: the setuid sandbox cannot be set up.
   '--no-sandbox',
   '--disable-gpu',
+  // Issue #57 M6: without this Chrome 131+ hands a page no WebGL context at all. The container has
+  // no GPU and `--disable-gpu` is deliberate (software compositing keeps screenshots deterministic),
+  // so the only renderer available is SwiftShader — and since 131 upstream refuses to fall back to
+  // software WebGL unless the embedder explicitly opts in. Measured on Chrome 159: `webgl`/`webgl2`
+  // go from absent to present with this flag alone; adding `--use-gl=angle --use-angle=swiftshader`
+  // changes nothing (same renderer string), and dropping `--disable-gpu` does not help either, so the
+  // one flag is the whole delta. The cost is that the renderer string names SwiftShader
+  // (`ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0)…), SwiftShader driver)`), which is
+  // itself a detectable signal; that is still closer to a real desktop than a browser with no WebGL.
+  '--enable-unsafe-swiftshader',
   '--disable-dev-shm-usage',
   '--no-first-run',
   '--no-default-browser-check',
   '--disable-background-networking',
+  // Issue #57 M3a: only a relay session gets a proxy. There is no `--proxy-bypass-list`: Chromium's
+  // implicit loopback bypass is exactly what is wanted (a page asking for 127.0.0.1 dials the
+  // container's own loopback and is stopped by the page-level SSRF gate, while every public
+  // request goes through the SOCKS5 entry above).
+  ...(EGRESS_ENABLED ? [`--proxy-server=socks5://127.0.0.1:${EGRESS_PORT}`] : []),
   '--remote-allow-origins=*',
   `--window-size=${WINDOW_SIZE}`,
   `--user-data-dir=${USER_DATA_DIR}`,
   'about:blank',
 ];
 
-const chrome = spawn(executablePath, args, { stdio: ['ignore', 'inherit', 'inherit'] });
+const chrome = spawn(CHROME_PATH, args, {
+  stdio: ['ignore', 'inherit', 'inherit'],
+  // Only headful needs a display; setting it in headless mode would be a lie about how the
+  // browser was started.
+  env: HEADFUL ? { ...process.env, DISPLAY: DISPLAY_NUMBER } : process.env,
+});
 
 let shuttingDown = false;
 
@@ -134,7 +453,11 @@ const RELAY_TARGET_HOSTS = new Set(
     .filter((entry) => entry !== ''),
 );
 /** Container-internal ports a relay may never occupy or dial. */
-const RELAY_ALWAYS_BLOCKED = new Set([CDP_PORT, FORWARD_PORT]);
+const RELAY_ALWAYS_BLOCKED = new Set([
+  CDP_PORT,
+  FORWARD_PORT,
+  ...(EGRESS_ENABLED ? [EGRESS_PORT] : []),
+]);
 /** listenPort -> { servers, sockets, targetHost, targetPort } */
 const relays = new Map();
 /** listenPort -> { targetHost, targetPort, promise } while a relay is being set up. */
@@ -355,6 +678,15 @@ const proxy = http.createServer((req, res) => {
     handleLocalRelayDelete(req.url, res);
     return;
   }
+  if (pathname === '/egress-status' && req.method === 'GET') {
+    // Authenticated health metadata: lets the control plane verify the container really enabled
+    // its SOCKS5 entry (an old image without it would silently browse with the host's real IP).
+    sendJson(res, 200, {
+      enabled: EGRESS_ENABLED,
+      port: EGRESS_ENABLED ? EGRESS_PORT : 0,
+    });
+    return;
+  }
   const upstream = http.request(
     {
       host: '127.0.0.1',
@@ -435,12 +767,27 @@ function shutdown(reason, code = 0) {
   log(`${reason}; shutting down`);
   for (const relay of relays.values()) closeRelay(relay);
   relays.clear();
+  for (const socket of egressSockets) {
+    try {
+      socket.destroy();
+    } catch {
+      // already gone
+    }
+  }
+  egressSockets.clear();
+  try {
+    egressServer?.close();
+  } catch {
+    // ignore
+  }
   try {
     proxy.close();
   } catch {
     // ignore
   }
   if (!chrome.killed) chrome.kill('SIGTERM');
+  // Chrome first (it owns the connection), then the display it was drawing on.
+  if (xvfb !== undefined && !xvfb.killed) xvfb.kill('SIGTERM');
   const deadline = setTimeout(() => {
     try {
       chrome.kill('SIGKILL');
@@ -462,4 +809,10 @@ chrome.on('exit', (code, signal) => {
   if (shuttingDown) return;
   log(`chromium exited (code=${code}, signal=${signal})`);
   shutdown('chromium-exit', code ?? 1);
+});
+
+xvfb?.on('exit', (code, signal) => {
+  if (shuttingDown) return;
+  log(`xvfb exited (code=${code}, signal=${signal})`);
+  shutdown('xvfb-exit', code ?? 1);
 });

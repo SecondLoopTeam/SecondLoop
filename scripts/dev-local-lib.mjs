@@ -39,6 +39,36 @@ export function browserImageTag(wanted) {
   return imageTag(BROWSER_IMAGE_REPO, wanted);
 }
 
+/**
+ * The files baked into the browser image.
+ *
+ * Every file the Dockerfile COPYs has to appear here: the content address only rebuilds when
+ * an input changed, so a new baked file that is missing from this list leaves stale images in
+ * place forever (the image keeps serving the old font rules or entrypoint after an edit).
+ */
+export const BROWSER_IMAGE_INPUTS = [
+  'apps/browser-image/Dockerfile',
+  'apps/browser-image/package.json',
+  'apps/browser-image/entrypoint.mjs',
+  'apps/browser-image/egress-socks5.mjs',
+  'apps/browser-image/99-secondloop-aliases.conf',
+];
+
+/**
+ * One `name:hash` part of a content address.
+ *
+ * Reads the input as a **Buffer**, never as `'utf8'` text. The browser image's inputs are not
+ * all text: the font rules and binaries in the build are bytes, and decoding bytes as UTF-8
+ * first is lossy — two different binary files can decode to the same replacement-character
+ * string, so an edit could keep the same content hash and silently never rebuild. A Buffer
+ * hash covers the bytes that actually go into the image.
+ */
+export function inputDigest(input, contents) {
+  if (contents === null) return `${input}:missing`;
+  const bytes = Buffer.isBuffer(contents) ? contents : Buffer.from(contents, 'utf8');
+  return `${input}:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
 /** `docker images -q` argv that probes for the content-addressed tag (not a global `:dev`). */
 export function imageProbeArgs(tag) {
   return ['images', '-q', tag];

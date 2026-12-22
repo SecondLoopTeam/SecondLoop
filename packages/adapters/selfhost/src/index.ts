@@ -112,7 +112,59 @@ export {
   createSelfhostBrowserProvider,
   type SelfhostBrowserProvider,
   type SelfhostBrowserProviderOptions,
+  type SelfhostEgressRelayOptions,
+  type SessionEgress,
 } from './browser-provider.js';
+
+export {
+  createEgressRelay,
+  createUnimplementedEgressDialer,
+  EGRESS_DIALER_UNIMPLEMENTED_MESSAGE,
+  formatEgressEventLine,
+  routingForSession,
+  type EgressDialer,
+  type EgressDialRequest,
+  type EgressDialResult,
+  type EgressRelay,
+  type EgressRelayEvent,
+  type EgressProbeRequest,
+  type EgressProbeResult,
+  type EgressProbeStage,
+  type EgressRelayOptions,
+  type EgressSessionPolicy,
+} from './egress-relay.js';
+
+export {
+  EGRESS_DEFAULT_CONTAINER_PORT,
+  EGRESS_DEFAULT_RELAY_HOST,
+  EGRESS_DEFAULT_RELAY_PORT,
+  EGRESS_HANDSHAKE_MAGIC,
+  EGRESS_HANDSHAKE_MAX_BYTES,
+  EGRESS_HOST_GATEWAY_ENTRY,
+  formatEgressHandshake,
+  parseEgressHandshake,
+  type EgressHandshake,
+  type EgressHandshakeParse,
+  type EgressMode,
+  type EgressPolicySnapshot,
+} from './egress-protocol.js';
+
+export {
+  egressTierFor,
+  egressWithinDomainScope,
+  guardEgressTarget,
+  isMetadataLinkLocal,
+  localHostResolvesToMetadata,
+  resolveAndCheckHost,
+  type EgressAddressRecord,
+  type EgressAllowed,
+  type EgressDenied,
+  type EgressGuardParams,
+  type EgressGuardVerdict,
+  type EgressHostCheck,
+  type EgressResolver,
+  type EgressTier,
+} from './egress-guard.js';
 
 export {
   createLiveViewBridge,
@@ -169,6 +221,43 @@ export {
 } from './browser-account-store.js';
 
 export {
+  createSelfhostProxyStore,
+  ProxyNotFoundError,
+  ProxyValidationError,
+  ProxyNodeNameConflictError,
+  type SelfhostProxyStore,
+  type SelfhostProxyStoreOptions,
+  type ProxyProbeDialer,
+  type ProxyProbeRequest,
+  type ProxyProbeResult,
+  type ProxyProbeStage,
+  type ProxyNodeTestOutcome,
+  type ProxyPoolTestOutcome,
+  type ProxyTrustState,
+  type CreateNodeParams,
+  type UpdateNodeParams,
+  type CreatePoolParams,
+  type UpdatePoolParams,
+  type NodeUpdateResult,
+  type NodeDeleteResult,
+  type PoolDeleteResult,
+} from './proxy-store.js';
+
+export {
+  createProxySticky,
+  type ProxySticky,
+  type ProxyStickyOptions,
+} from './proxy-sticky.js';
+
+export {
+  createProxyCredentialVault,
+  credentialHasContent,
+  sanitizeCredential,
+  type ProxyCredentialVault,
+  type ProxyCredentialVaultOptions,
+} from './proxy-credential-store.js';
+
+export {
   APPROVAL_SUBMITTED_EVENT,
   RUN_REQUESTED_EVENT,
   RUN_ABORTED_EVENT,
@@ -194,3 +283,62 @@ export {
   type AwaitApprovalParams,
   type CheckpointHost,
 } from './durable/checkpoint.js';
+
+export {
+  createSelfhostEgressDialer,
+  POOL_NO_HEALTHY_NODE_MESSAGE,
+  SIDECAR_NOT_READY_PREFIX,
+  SIDECAR_PROTOCOL_MESSAGE,
+  type DialerDeps,
+  type DialerNodeConfig,
+  type DialerPoolResolution,
+  type SelfhostEgressDialer,
+  type SelfhostEgressDialerOptions,
+} from './egress-dialer.js';
+
+export {
+  DEFAULT_COOLDOWN_MS,
+  DEFAULT_FAILURE_THRESHOLD,
+  DEFAULT_STICKY_WINDOW_SEC,
+  computeStickyWindowId,
+  createEgressPoolResolver,
+  createPoolHealthTracker,
+  resolveStickySubject,
+  stickyWindowExpiresAt,
+  type EgressBindingRow,
+  type EgressPoolMemberRow,
+  type EgressPoolNodeRow,
+  type EgressPoolResolution,
+  type EgressPoolResolver,
+  type EgressPoolResolverDeps,
+  type EgressPoolSnapshot,
+  type PoolHealthSnapshot,
+  type PoolHealthTracker,
+  type ProxyIdentityChangedEvent,
+  type ProxyIdentityChangeReason,
+  type ResolveStickySubjectParams,
+  type UpsertEgressBindingParams,
+} from './egress-pool.js';
+
+export {
+  EGRESS_TUNNEL_CORES,
+  EGRESS_TUNNEL_NOT_READY_PREFIX,
+  EgressTunnelUnavailableError,
+  buildHysteriaConfig,
+  buildXrayConfig,
+  coreForProtocol,
+  createEgressTunnelManager,
+  createTunnelDownloader,
+  defaultExtractTunnelArchive,
+  resolveTunnelArch,
+  tunnelBinaryEnvVar,
+  tunnelDownloadUrl,
+  type EgressSidecarTunnelManager,
+  type EgressTunnelArch,
+  type EgressTunnelCoreName,
+  type EgressTunnelCoreRelease,
+  type EgressTunnelManager,
+  type EgressTunnelManagerOptions,
+  type EgressTunnelRequest,
+  type TunnelArchiveExtractor,
+} from './egress-tunnel-manager.js';

@@ -77,7 +77,22 @@ describe('LiveWatchOverlay read-only top bar', () => {
     expect((client.issueTicket as ReturnType<typeof vi.fn>)).toHaveBeenCalledWith('sess-1', true);
     const takeover = container.querySelector<HTMLElement>('[data-live-watch-takeover="true"]');
     expect(takeover?.textContent).toContain('暂停并接管');
-    expect(container.textContent).toContain('向下滚动页面');
+    // R1 P1-2: the live-action capsule is expanded-only. In the ~460px window it crowded the
+    // top bar (and, on a challenge, the amber badge); the URL line still carries the address.
+    expect(container.querySelector('[data-live-watch-action="true"]')).toBeNull();
+    expect(container.textContent).not.toContain('向下滚动页面');
+  });
+
+  it('shows the live-action capsule once the window is expanded', async () => {
+    const { container } = await mount();
+    const expand = container.querySelector<HTMLButtonElement>('[aria-label="放大全屏"]');
+    await act(async () => {
+      expand?.click();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[data-live-watch-action="true"]')?.textContent,
+    ).toContain('向下滚动页面');
   });
 
   it('truncates a 200+ character URL and keeps its full value in the title without squeezing the buttons', async () => {
@@ -259,20 +274,19 @@ describe('LiveWatchOverlay live log (Cap4)', () => {
     );
   });
 
-  it('paints the takeover CTA with a high-contrast amber solid in both themes', async () => {
+  it('paints the takeover CTA with the semantic warning token (no hardcoded amber)', async () => {
     const { container } = await mount({ log: [failEntry, { ...failEntry, ts: 3 }] });
     const action = container.querySelector<HTMLElement>(
       '[data-live-watch-takeover-bar-action="true"]',
     );
     expect(action).not.toBeNull();
     const cls = action?.className ?? '';
-    // Deep amber solid ground with white text, readable on the light bar; the dark: pair keeps
-    // it legible in the dark theme. The old `bg-warning-solid` was an undefined token, so the
-    // button had no ground and white-on-white text — the exact contrast bug the audit caught.
-    expect(cls).toContain('bg-amber-800');
+    // Issue #57 M5 P2-6: the CTA now uses the semantic `warning` token (same family as the
+    // challenge amber bar) instead of hardcoded amber-800/amber-400 pairs.
+    expect(cls).toContain('bg-warning');
     expect(cls).toContain('text-white');
-    expect(cls).toContain('dark:bg-amber-400');
-    expect(cls).toContain('dark:text-amber-950');
+    expect(cls).not.toContain('bg-amber-800');
+    expect(cls).not.toContain('dark:bg-amber-400');
     expect(cls).not.toContain('bg-warning-solid');
   });
 

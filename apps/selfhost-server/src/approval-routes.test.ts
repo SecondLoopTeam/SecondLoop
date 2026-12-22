@@ -294,6 +294,58 @@ describe('GET /approvals/pending', () => {
     });
   });
 
+  it('lists a challenge (slider/captcha) checkpoint on a step node with its cue fields', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'challenge',
+            browserSessionId: 'sess-9',
+            reason: '页面出现滑动验证码，请人工在实时画面完成安全验证后继续',
+            currentUrl: 'https://www.douyin.com/user/MS4wLjABAAAA',
+            stepLabel: '抓取抖音创作者主页',
+            hint: '请拖动滑块',
+            challengeKind: 'slider',
+            vendor: 'bytedance',
+            confidence: 'high',
+            frameUrl: 'https://rmc.bytedance.com/verifycenter/captcha/v2',
+          },
+          ts: 1,
+        } as unknown as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+
+    await expect(response.json()).resolves.toEqual({
+      approvals: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          artifactNodeId: 'step-1',
+          checkpointKind: 'challenge',
+          browserSessionId: 'sess-9',
+          reason: '页面出现滑动验证码，请人工在实时画面完成安全验证后继续',
+          currentUrl: 'https://www.douyin.com/user/MS4wLjABAAAA',
+          stepLabel: '抓取抖音创作者主页',
+          hint: '请拖动滑块',
+          challengeKind: 'slider',
+          vendor: 'bytedance',
+          confidence: 'high',
+          frameUrl: 'https://rmc.bytedance.com/verifycenter/captcha/v2',
+        },
+      ],
+    });
+  });
+
   it('drops a path-A browser_login checkpoint once the step fills its artifact', async () => {
     const app = harness({
       graph: stepGraph(),
