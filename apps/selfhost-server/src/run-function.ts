@@ -50,6 +50,7 @@ import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.
 import type { RecordedSandboxResult } from './sandbox-results.js';
 import {
   recordSkillRunInsightsAtNodeEnd,
+  resolveLatestVariantScriptCount,
   skillEvolveEventId,
   skillEvolveNodeKey,
 } from './skill-run-insights.js';
@@ -146,6 +147,12 @@ export function createRunFunction(deps: Dependencies) {
       // planner, so the retry misses the cache and the executor injects it as an operator
       // correction. It is not written to the draft template, matching the API contract.
       const revisionInstruction = data.revisionInstruction;
+      // Issue #68 D1: steps that must re-execute even when their cache key exists. Carried only
+      // on the event payload (like `scope`), so no run column is required.
+      const forceExecuteNodeIds =
+        data.forceExecuteNodeIds === undefined
+          ? undefined
+          : new Set(data.forceExecuteNodeIds);
 
       try {
       const row = await step.run('load-run', async () => {
@@ -468,6 +475,12 @@ export function createRunFunction(deps: Dependencies) {
             stepId('insights', stepNode.id, context.itemKey, context.attempt),
             async () => {
             try {
+              const scriptCounts = await resolveLatestVariantScriptCount(deps, {
+                workspaceId: row.workspaceId,
+                graphId: graph.graphId,
+                nodeId: stepNode.id,
+                ...(skillRef.variant === undefined ? {} : { snapshotVariant: skillRef.variant }),
+              });
               const insights = await recordSkillRunInsightsAtNodeEnd(deps.db, {
                 runId: context.runId,
                 workspaceId: row.workspaceId,
@@ -479,7 +492,8 @@ export function createRunFunction(deps: Dependencies) {
                 skillId: skillRef.skillId,
                 skillVersion: skillRef.skillVersion,
                 variantId: skillRef.variant?.variantId ?? null,
-                existingScriptCount: Object.keys(skillRef.variant?.scripts ?? {}).length,
+                existingScriptCount: scriptCounts.existingScriptCount,
+                snapshotScriptCount: scriptCounts.snapshotScriptCount,
                 nodeOutcome: outcome,
               });
               if (insights !== null && insights.triggerReason !== null) {
@@ -632,10 +646,12 @@ export function createRunFunction(deps: Dependencies) {
        * run with "could not find step ... to run". The read is a pure query over durable rows,
        * so replaying it costs nothing and cannot diverge.
        */
-      // A partial re-run also reads the run it replaces: the seeded step recomputes, but
-      // everything upstream of it is *not* being redone, so its bytes have to come from the
-      // base run. Reading only this run's rows made the seed dispatch with an empty upstream.
-      const seedArtifacts = await loadExistingArtifacts(deps, runId, row.baseRunId);
+      // A partial re-run also reads the run it replaces and its ancestors: the seeded step
+      // recomputes, but everything upstream of it is *not* being redone, so its bytes have to
+      // come from the ancestor chain (Issue #68 D1). Reading only this run's rows made the seed
+      // dispatch with an empty upstream.
+      const baseRunIds = await resolveBaseRunChain(deps, runId);
+      const seedArtifacts = await loadExistingArtifacts(deps, runId, baseRunIds);
       const itemConcurrency = parseItemConcurrency(process.env['SECONDLOOP_ITEM_CONCURRENCY']);
 
       // Persisted per-node auto-release (Issue #52 stage B, WP-B3): a toggled node releases its
@@ -674,6 +690,7 @@ export function createRunFunction(deps: Dependencies) {
           ? {}
           : { resolveVariantOverride: deps.resolveRunNodeVariantOverride }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
+        ...(forceExecuteNodeIds === undefined ? {} : { forceExecuteNodeIds }),
         // `single` keeps the walk at the seeded nodes; their dependants come back as
         // `stale` skips, which is how the canvas knows to show them out of date without
         // this run having paid to recompute them.
@@ -1135,60 +1152,111 @@ export function replayOnceOnlyKeys(events: readonly CanvasStreamEvent[]): Set<st
   return keys;
 }
 
+/** Maximum number of `base_run_id` hops followed when seeding a partial re-run. */
+export const MAX_BASE_RUN_DEPTH = 8;
+
 /**
- * Every artifact already recorded for this run, keyed by artifact-node id.
+ * The run itself followed by its ancestor chain (`runs.base_run_id`), nearest first.
+ *
+ * The chain is walked with a `visited` set and a depth ceiling: a corrupt cycle or an
+ * accidentally long chain stops at the last valid run (logged) instead of looping forever or
+ * fanning the artifact query out without bound (Issue #68 D1).
+ */
+export async function resolveBaseRunChain(
+  deps: Dependencies,
+  runId: string,
+  maxDepth = MAX_BASE_RUN_DEPTH,
+): Promise<string[]> {
+  const chain: string[] = [runId];
+  const visited = new Set<string>([runId]);
+  let current = runId;
+  for (let depth = 1; ; depth += 1) {
+    const rows = await deps.db
+      .select({ baseRunId: runs.baseRunId })
+      .from(runs)
+      .where(eq(runs.id, current))
+      .limit(1);
+    const parent = rows[0]?.baseRunId ?? null;
+    if (parent === null || parent === '') break;
+    if (visited.has(parent)) {
+      console.warn(
+        `[run] base run chain for ${runId} has a cycle at ${current} -> ${parent}; stopping at ${chain.length} run(s)`,
+      );
+      break;
+    }
+    if (depth > maxDepth) {
+      console.warn(
+        `[run] base run chain for ${runId} exceeded max depth ${String(maxDepth)}; stopping at ${chain.length} run(s)`,
+      );
+      break;
+    }
+    visited.add(parent);
+    chain.push(parent);
+    current = parent;
+  }
+  return chain;
+}
+
+/**
+ * Every artifact already recorded for this run and its ancestor chain, keyed by artifact-node id.
  *
  * An entry artifact carries its value in `sourceInput`, but that is a declaration on the node
  * rather than a stored artifact; the trigger materialises it before this function starts. A
  * step reading an entry needs the envelope here, or the whole downstream chain runs on an empty
  * input slot — the failure that surfaced as `{"error":"no topic"}`.
+ *
+ * `baseRunIds` is ordered nearest-first (`[self, parent, grandparent, ...]`): a node's nearest
+ * distance bucket with any rows is adjudicated by `pickArtifactRow`, so this run always beats
+ * its parent, and the parent beats the grandparent. Mixing the whole chain into one candidate
+ * list let `originRank` pick an older `human_relay` over this run's fresh AI row (P0-A).
  */
 export async function loadExistingArtifacts(
   deps: Dependencies,
   runId: string,
-  baseRunId?: string,
+  baseRunIds?: readonly string[] | string,
 ): Promise<Map<string, ArtifactEnvelope>> {
+  const requested =
+    baseRunIds === undefined ? [] : typeof baseRunIds === 'string' ? [baseRunIds] : [...baseRunIds];
+  const chain = [runId];
+  for (const candidate of requested) {
+    if (!chain.includes(candidate)) chain.push(candidate);
+  }
   const rows = await deps.db
     .select()
     .from(artifactsTable)
     .where(
-      baseRunId === undefined
+      chain.length === 1
         ? eq(artifactsTable.runId, runId)
-        : inArray(artifactsTable.runId, [runId, baseRunId]),
+        : inArray(artifactsTable.runId, chain),
     );
 
-  // Group by node *and* by whether the row belongs to this run or the base run, then let the
-  // shared rule pick. A node can carry both an AI row and a `manual` one, and a rerun must
-  // seed the same version the canvas shows — the manual edit — or the downstream step
-  // consumes the AI original while the card displays the edit.
-  //
-  // The current run always wins over the base run for a given node: the base run is only a
-  // fallback for nodes this run has not produced (upstream of a partial re-run). Mixing both
-  // runs into one candidate list let `originRank` pick the base run's `human_relay` (rank 1)
-  // over this run's freshly written AI row (rank 0) on an Inngest replay, so the replay
-  // silently reverted to the old relayed bytes (P0-A). Preferring the current run's rows
-  // keeps a re-run's new AI output authoritative even after the upstream step wrote it once.
-  const rowsByNode = new Map<
-    string,
-    { current: ArtifactEnvelope[]; base: ArtifactEnvelope[] }
-  >();
+  // Group by node *and* chain distance, then let the shared rule pick inside the nearest
+  // distance bucket that has rows. Item-dimension rows are keyed per (node, itemKey) so one
+  // element step can seed N independent items; the aggregate row keeps the plain node id.
+  const rowsByNode = new Map<string, Map<number, ArtifactEnvelope[]>>();
   for (const row of rows) {
-    // Item-dimension rows are keyed per (node, itemKey) so one element step can seed N
-    // independent items; the aggregate row keeps the plain node id.
     const key =
       row.itemKey === undefined || row.itemKey === ''
         ? row.nodeId
         : `${row.nodeId}#${row.itemKey}`;
-    const bucket = rowsByNode.get(key) ?? { current: [], base: [] };
-    if (row.runId === runId) bucket.current.push(toEnvelope(row));
-    else bucket.base.push(toEnvelope(row));
-    rowsByNode.set(key, bucket);
+    const distance = chain.indexOf(row.runId);
+    if (distance === -1) continue;
+    const buckets = rowsByNode.get(key) ?? new Map<number, ArtifactEnvelope[]>();
+    const bucket = buckets.get(distance) ?? [];
+    bucket.push(toEnvelope(row));
+    buckets.set(distance, bucket);
+    rowsByNode.set(key, buckets);
   }
 
   const byNode = new Map<string, ArtifactEnvelope>();
-  for (const [key, { current, base }] of rowsByNode) {
-    const chosen = pickArtifactRow(current.length > 0 ? current : base);
-    if (chosen !== undefined) byNode.set(key, chosen);
+  for (const [key, buckets] of rowsByNode) {
+    for (const distance of [...buckets.keys()].sort((left, right) => left - right)) {
+      const bucket = buckets.get(distance);
+      if (bucket === undefined || bucket.length === 0) continue;
+      const chosen = pickArtifactRow(bucket);
+      if (chosen !== undefined) byNode.set(key, chosen);
+      break;
+    }
   }
   return byNode;
 }

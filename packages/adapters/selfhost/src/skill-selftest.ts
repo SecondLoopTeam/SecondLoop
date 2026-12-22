@@ -1,8 +1,19 @@
 import { request as httpRequest } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { chmod, chown, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  chown,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS } from '@secondloop/core';
 import type { ContainerSpec, DockerEngine } from './docker.js';
 
@@ -25,12 +36,17 @@ import type { ContainerSpec, DockerEngine } from './docker.js';
 export interface SkillSelfTestRequest {
   skillMarkdown: string;
   scripts: Record<string, string>;
+  /**
+   * Real-run replay inputs (Issue #68 gate 3): the host workdir's `input/` directory is
+   * copied into the throwaway workspace's `input/`, and `stdin` becomes the smoke run's stdin.
+   */
+  replay?: { inputDir?: string; stdin?: string };
 }
 
 export interface SkillSelfTestCheck {
   /** File name inside `scripts/` (or `SKILL.md` for the package check). */
   script: string;
-  phase: 'package' | 'syntax' | 'smoke';
+  phase: 'package' | 'syntax' | 'smoke' | 'manifest';
   ok: boolean;
   exitCode?: number | null;
   signal?: string | null;
@@ -195,6 +211,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   "import { spawnSync } from 'node:child_process';",
   '',
   'const workspace = process.argv[2];',
+  'const REPLAY_STDIN = __REPLAY_STDIN_JSON__;',
   'const scriptsDir = join(workspace, "skill", "scripts");',
   'const LIMIT = 600;',
   'const truncate = (value) => {',
@@ -228,7 +245,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '',
   'function smoke(rel, cmd, args, cwd) {',
   '  const result = spawnSync(cmd, args, {',
-  '    input: "",',
+  '    input: REPLAY_STDIN,',
   '    encoding: "utf8",',
   '    timeout: 15000,',
   '    maxBuffer: 1024 * 1024,',
@@ -317,10 +334,78 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '  checks.push(smoke(rel, process.execPath, [file], workspace));',
   '}',
   '',
+  'const manifestPath = join(workspace, "output", "manifest.json");',
+  'if (existsSync(manifestPath)) {',
+  '  let manifestProblem = "";',
+  '  try {',
+  '    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));',
+  '    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {',
+  '      manifestProblem = "manifest 必须是 JSON 对象";',
+  '    } else if (parsed.schemaVersion !== 1) {',
+  '      manifestProblem = "schemaVersion 必须为数字 1";',
+  '    } else if (typeof parsed.summary !== "string") {',
+  '      manifestProblem = "summary 必须为字符串";',
+  '    } else if (!Array.isArray(parsed.artifacts)) {',
+  '      manifestProblem = "artifacts 必须是数组";',
+  '    } else {',
+  '      const validTypes = new Set(["markdown", "text", "json", "image", "audio", "video", "bundle", "data", "report", "md", "txt"]);',
+  '      const seen = new Set();',
+  '      for (let index = 0; index < parsed.artifacts.length; index += 1) {',
+  '        const artifact = parsed.artifacts[index];',
+  '        if (artifact === null || typeof artifact !== "object" || Array.isArray(artifact)) {',
+  '          manifestProblem = "artifacts[" + index + "] 必须是对象";',
+  '          break;',
+  '        }',
+  '        if (typeof artifact.relativePath !== "string" || artifact.relativePath.trim() === "") {',
+  '          manifestProblem = "artifacts[" + index + "].relativePath 必须是非空字符串";',
+  '          break;',
+  '        }',
+  '        if (typeof artifact.type !== "string" || !validTypes.has(artifact.type.trim().toLowerCase())) {',
+  '          manifestProblem = "artifacts[" + index + "].type 必须为合法类型";',
+  '          break;',
+  '        }',
+  '        if (typeof artifact.mimeType !== "string" || artifact.mimeType.trim() === "") {',
+  '          manifestProblem = "artifacts[" + index + "].mimeType 必须是非空字符串";',
+  '          break;',
+  '        }',
+  '        const relPath = artifact.relativePath;',
+  '        if (relPath.includes("\\0") || relPath.includes("\\\\") || relPath.startsWith("/") || /^[A-Za-z]:/.test(relPath)) {',
+  '          manifestProblem = "artifacts[" + index + "].relativePath 路径非法";',
+  '          break;',
+  '        }',
+  '        const segments = relPath.split("/");',
+  '        if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {',
+  '          manifestProblem = "artifacts[" + index + "].relativePath 路径非法";',
+  '          break;',
+  '        }',
+  '        if (seen.has(relPath)) {',
+  '          manifestProblem = "artifacts[" + index + "].relativePath 重复";',
+  '          break;',
+  '        }',
+  '        seen.add(relPath);',
+  '        const target = join(workspace, "output", ...segments);',
+  '        if (!existsSync(target) || !statSync(target).isFile()) {',
+  '          manifestProblem = "artifacts[" + index + "].relativePath 指向的文件不存在：" + relPath;',
+  '          break;',
+  '        }',
+  '      }',
+  '    }',
+  '  } catch (error) {',
+  '    manifestProblem = error && error.message ? error.message : String(error);',
+  '  }',
+  '  checks.push({ script: "manifest.json", phase: "manifest", ok: manifestProblem === "", ...(manifestProblem === "" ? {} : { message: "输出清单校验未通过：" + manifestProblem }) });',
+  '}',
+  '',
   'const ok = checks.every((check) => check.ok);',
   'process.stdout.write(JSON.stringify({ ok, checks }) + "\\n");',
   'process.exit(ok ? 0 : 1);',
 ].join('\n');
+
+function selftestEntrypointSource(stdin: string): string {
+  return SELFTEST_ENTRYPOINT_SOURCE.replace('__REPLAY_STDIN_JSON__', () =>
+    JSON.stringify(stdin),
+  );
+}
 
 function parseSelfTestOutput(logs: string): {
   ok: boolean;
@@ -347,7 +432,10 @@ function parseSelfTestOutput(logs: string): {
         const entry = raw as Record<string, unknown>;
         const script = typeof entry['script'] === 'string' ? entry['script'] : '';
         const phase =
-          entry['phase'] === 'package' || entry['phase'] === 'syntax' || entry['phase'] === 'smoke'
+          entry['phase'] === 'package' ||
+          entry['phase'] === 'syntax' ||
+          entry['phase'] === 'smoke' ||
+          entry['phase'] === 'manifest'
             ? entry['phase']
             : 'syntax';
         if (script === '') continue;
@@ -381,6 +469,94 @@ function parseSelfTestOutput(logs: string): {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+
+/** Replay input directories/files that must never be copied into a candidate run. */
+const REPLAY_SKIPPED_DIR_NAMES = new Set(['secrets']);
+const REPLAY_SKIPPED_FILE_NAMES = new Set(['blacklist']);
+
+/** True when `candidate` resolves strictly inside `root` (never the root itself). */
+function isStrictlyWithin(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * Open one copied replay directory so the container uid can traverse and read it.
+ *
+ * Uses `lstat` and skips symlinks/non-regular entries: a link created inside the container-
+ * writable `input/` must never make the host process `chmod`/`chown` its target (P0-1).
+ */
+async function relaxReplayPermissions(dir: string): Promise<void> {
+  const stat = await lstat(dir).catch(() => null);
+  if (stat === null || stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    await chmod(dir, 0o755).catch(() => {});
+    await chown(dir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const target = join(dir, entry.name);
+      const targetStat = await lstat(target).catch(() => null);
+      if (targetStat === null || targetStat.isSymbolicLink()) continue;
+      if (targetStat.isDirectory()) {
+        await relaxReplayPermissions(target);
+      } else if (targetStat.isFile()) {
+        await chmod(target, 0o644).catch(() => {});
+        await chown(target, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+      }
+    }
+    return;
+  }
+  if (stat.isFile()) {
+    await chmod(dir, 0o644).catch(() => {});
+    await chown(dir, CONTAINER_UID, CONTAINER_UID).catch(() => {});
+  }
+}
+
+/**
+ * Copy a real run's `input/` directory into the self-test workspace.
+ *
+ * The live run mounts `input/` writable inside the container, so a Skill (or prompt injection)
+ * can leave symlinks pointing at host files there. Copying with `dereference: true` turned
+ * those into host-file reads; this walker instead skips every symlink, the `secrets/` channel
+ * and `blacklist` files, and verifies each copied item's `realpath` stays strictly below the
+ * input root (P0-1). Only regular files and directories are copied.
+ */
+async function copyReplayInput(inputDir: string, targetDir: string): Promise<void> {
+  try {
+    const inputRoot = await realpath(inputDir);
+    const copyDir = async (sourceDir: string, destinationDir: string): Promise<void> => {
+      await mkdir(destinationDir, { recursive: true });
+      const entries = await readdir(sourceDir, { withFileTypes: true });
+      for (const entry of entries) {
+        const source = join(sourceDir, entry.name);
+        const destination = join(destinationDir, entry.name);
+        const info = await lstat(source).catch(() => null);
+        if (info === null || info.isSymbolicLink()) continue;
+        if (info.isDirectory()) {
+          if (REPLAY_SKIPPED_DIR_NAMES.has(entry.name)) continue;
+          const realSource = await realpath(source).catch(() => null);
+          if (realSource === null || !isStrictlyWithin(inputRoot, realSource)) continue;
+          await copyDir(source, destination);
+          await chmod(destination, 0o755).catch(() => {});
+        } else if (info.isFile()) {
+          if (REPLAY_SKIPPED_FILE_NAMES.has(entry.name)) continue;
+          const realSource = await realpath(source).catch(() => null);
+          if (realSource === null || !isStrictlyWithin(inputRoot, realSource)) continue;
+          await copyFile(realSource, destination);
+          await chmod(destination, 0o644).catch(() => {});
+        }
+      }
+    };
+    await copyDir(inputDir, targetDir);
+    await relaxReplayPermissions(targetDir);
+  } catch (error) {
+    // The host workdir may have been cleaned between resolution and the container boot;
+    // degraded replay is an empty input (the caller records `degraded`), never a failure.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw error;
+    }
+  }
+}
 
 export function createSelfhostSkillSelfTest(
   options: SelfhostSkillSelfTestOptions,
@@ -448,7 +624,11 @@ export function createSelfhostSkillSelfTest(
       const entrypointPath = join(selftestDir, 'run.mjs');
       await mkdir(selftestDir, { recursive: true });
       await chmod(selftestDir, 0o755).catch(() => {});
-      await writeFile(entrypointPath, SELFTEST_ENTRYPOINT_SOURCE, 'utf8');
+      await writeFile(
+        entrypointPath,
+        selftestEntrypointSource(request.replay?.stdin ?? ''),
+        'utf8',
+      );
       await chmod(entrypointPath, 0o644).catch(() => {});
       await chown(entrypointPath, CONTAINER_UID, CONTAINER_UID).catch(() => {});
 
@@ -461,6 +641,12 @@ export function createSelfhostSkillSelfTest(
       await mkdir(outputDir, { recursive: true });
       await chmod(inputDir, 0o777).catch(() => {});
       await chmod(outputDir, 0o777).catch(() => {});
+      if (
+        request.replay?.inputDir !== undefined &&
+        request.replay.inputDir !== ''
+      ) {
+        await copyReplayInput(request.replay.inputDir, inputDir);
+      }
 
       const spec: ContainerSpec = {
         image: options.image,

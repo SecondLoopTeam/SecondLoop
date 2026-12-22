@@ -1,16 +1,34 @@
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import type {
   CanvasStreamEvent,
+  GraphIR,
   SkillProcessSummary,
   SkillProcessSummaryStep,
   SkillRunInsights,
   SkillRunOutcome,
   SkillRunSignals,
+  StepNode,
 } from '@secondloop/core';
-import { scrubKnownSecrets, scrubPatterns, shouldEvolve } from '@secondloop/core';
+import {
+  SKILL_EVOLVE_TOOL_NAME,
+  scrubKnownSecrets,
+  scrubPatterns,
+  shouldEvolve,
+} from '@secondloop/core';
 import { knownRunSecrets, scrubRunText } from '@secondloop/adapters-selfhost';
-import type { RepositoryDb } from '@secondloop/db';
-import { canvasEvents, sandboxResults, skillRunInsights } from '@secondloop/db/schema';
+import { createWorkbenchStore } from '@secondloop/db';
+import type { RepositoryDb, WorkbenchStore } from '@secondloop/db';
+import {
+  canvasEvents,
+  runNodeVariantOverrides,
+  runs,
+  sandboxResults,
+  skillEvolutionAttempts,
+  skillEvolutionProposals,
+  skillRunInsights,
+} from '@secondloop/db/schema';
+import { supersedeStalePendingProposals } from './skill-evolve-runtime.js';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 
 /**
  * Issue #42 "2A": aggregate one finished Skill attempt into a compact, desensitised
@@ -47,8 +65,15 @@ export interface BuildSkillRunInsightsInput {
   skillId: string;
   skillVersion: string;
   variantId: string | null;
-  /** Number of companion scripts the node's variant already carried when the attempt ran. */
+  /**
+   * Number of companion scripts the latest draft variant already carries (Issue #68);
+   * falls back to the frozen snapshot when the draft lacks the node.
+   */
   existingScriptCount: number;
+  /** Script count in the frozen run snapshot, for diagnosis. */
+  snapshotScriptCount?: number;
+  /** Definition-fingerprint change unlock (Issue #68); when true Case B may fire once more. */
+  unlockedByDefinitionChange?: boolean;
   nodeOutcome: NodeOutcomeFacts;
   /** The recorded container summary for this attempt, if any. */
   processSummary?: SkillProcessSummary | null;
@@ -279,8 +304,11 @@ function looksRepeatedMechanical(
   steps: readonly SkillProcessSummaryStep[],
   outcome: SkillRunOutcome,
   existingScriptCount: number,
+  unlockedByDefinitionChange = false,
 ): boolean {
-  if (outcome !== 'succeeded' || existingScriptCount > 0) return false;
+  if (outcome !== 'succeeded' || (existingScriptCount > 0 && !unlockedByDefinitionChange)) {
+    return false;
+  }
   if (steps.some((step) => step.kind === 'script')) return false;
   const activity = steps.filter((step) => step.kind === 'tool' || step.kind === 'assistant');
   const nameCounts = new Map<string, number>();
@@ -313,15 +341,15 @@ function evolveTriggerReason(
   if (!shouldEvolve({ outcome, signals })) return null;
   const caseBOnly =
     outcome === 'succeeded' &&
-    signals.existingScriptCount === 0 &&
+    (signals.existingScriptCount === 0 || signals.unlockedByDefinitionChange === true) &&
     signals.repeatedMechanicalOps &&
-    !signals.hasToolError &&
+    signals.fatalToolError !== true &&
     !signals.hasScriptErrorOrTimeout &&
     !signals.hadStall &&
     !signals.hadTakeoverOrHint;
   if (caseBOnly) return 'repeated_mechanical_ops';
   const reasons: string[] = [];
-  if (signals.hasToolError) reasons.push('tool_error');
+  if (signals.fatalToolError === true) reasons.push('tool_error');
   if (signals.hasScriptErrorOrTimeout) reasons.push('script_error');
   if (signals.hadStall || outcome === 'stalled_resumed') reasons.push('stalled');
   if (signals.hadTakeoverOrHint || outcome === 'takeover_resumed') {
@@ -330,6 +358,11 @@ function evolveTriggerReason(
   if (outcome === 'failed') reasons.push('failed');
   if (outcome === 'timed_out') reasons.push('timed_out');
   if (reasons.length === 0 && signals.repeatedMechanicalOps) reasons.push('repeated_mechanical_ops');
+  // Issue #68 P1-1: a clean success right after the step definition changed is its own
+  // reason — the mechanical-repeat heuristic is intentionally quiet once a script exists.
+  if (reasons.length === 0 && signals.unlockedByDefinitionChange === true && outcome === 'succeeded') {
+    reasons.push('definition_changed');
+  }
   return reasons.length === 0 ? 'evolve' : reasons.join(',');
 }
 
@@ -455,9 +488,15 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
   } else if (timedOut) outcome = 'timed_out';
   else outcome = 'failed';
 
+  const unlockedByDefinitionChange = params.unlockedByDefinitionChange === true;
   const repeatedMechanicalOps =
     normalized?.repeatedMechanicalOpsHint === true ||
-    looksRepeatedMechanical(steps, outcome, params.existingScriptCount);
+    looksRepeatedMechanical(
+      steps,
+      outcome,
+      params.existingScriptCount,
+      unlockedByDefinitionChange,
+    );
 
   const syntheticSeen = new Set<string>();
   const addSynthetic = (step: SkillProcessSummaryStep): void => {
@@ -505,9 +544,61 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
   );
   const externalNoise = errorTexts.some((text) => isExternalNoiseText(text));
 
+  // Issue #68 fatal tool error classification: a failed tool call is fatal when the node's
+  // final outcome was not `succeeded`, no successful tool call followed it on the same node
+  // (not self-healed), or it is a script/stall/takeover error. A bypassed probe error in a
+  // succeeded run (e.g. `read_file ENOENT` followed by a successful write) is recoverable.
+  const toolEndEntries = [...attemptEvents]
+    .sort((left, right) => left.seq - right.seq)
+    .filter((event) => event.kind === 'tool_end')
+    .map((event) => ({
+      ok: !isToolEndFailed(event),
+      name: stringField(event.payload, 'toolName') ?? 'tool',
+    }));
+  const summaryToolEntries = (normalized?.steps ?? [])
+    .filter((step) => step.kind === 'tool')
+    .map((step) => ({
+      ok: !(step.ok === false || step.error !== undefined),
+      name: step.name,
+    }));
+  let toolTimeline = toolEndEntries.length > 0 ? toolEndEntries : summaryToolEntries;
+  if (hasToolError && !toolTimeline.some((entry) => !entry.ok)) {
+    // The summary reported a failed tool call but the event log only carried successes; do
+    // not silently treat that error as self-healed.
+    toolTimeline = [...toolTimeline, { ok: false, name: 'tool' }];
+  }
+  let fatalToolError = false;
+  let recoverableProbeErrors = 0;
+  if (hasToolError) {
+    const scriptOrInterrupted =
+      hasScriptErrorOrTimeout || stalled || takeover || hint;
+    for (let index = 0; index < toolTimeline.length; index += 1) {
+      const entry = toolTimeline[index];
+      if (entry === undefined || entry.ok) continue;
+      const followedBySuccess = toolTimeline
+        .slice(index + 1)
+        .some((candidate) => candidate.ok);
+      const isScriptTool =
+        entry.name === SKILL_EVOLVE_TOOL_NAME || /script/iu.test(entry.name);
+      if (
+        outcome !== 'succeeded' ||
+        !followedBySuccess ||
+        isScriptTool ||
+        scriptOrInterrupted
+      ) {
+        fatalToolError = true;
+      } else {
+        recoverableProbeErrors += 1;
+      }
+    }
+    if (!fatalToolError && recoverableProbeErrors === 0) fatalToolError = true;
+  }
+
   const signals: SkillRunSignals = {
     outcome,
     hasToolError,
+    fatalToolError,
+    recoverableProbeErrors,
     hasScriptErrorOrTimeout,
     hadStall: stalled,
     hadTakeoverOrHint: takeover || hint,
@@ -515,6 +606,8 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
     externalNoise,
     repeatedMechanicalOps,
     existingScriptCount: params.existingScriptCount,
+    snapshotScriptCount: params.snapshotScriptCount ?? params.existingScriptCount,
+    unlockedByDefinitionChange,
   };
 
   const summary: SkillProcessSummary = {
@@ -663,6 +756,90 @@ export async function upsertSkillRunInsights(
     });
 }
 
+export interface LatestVariantScriptCount {
+  /** Scripts carried by the latest draft (or its landed runtime override), snapshot fallback. */
+  existingScriptCount: number;
+  /** Scripts in the frozen snapshot that was passed in. */
+  snapshotScriptCount: number;
+}
+
+export interface ResolveLatestVariantScriptCountInput {
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  snapshotVariant?: { scripts?: Record<string, string> } | null;
+}
+
+/**
+ * Resolve the latest draft's companion-script count for Issue #68's Case B convergence rule.
+ *
+ * The latest landed runtime override for the node wins when one exists; otherwise the draft
+ * node's current variant is the latest definition. A draft that lacks the node (deleted /
+ * not yet saved) falls back to the snapshot count.
+ */
+export async function resolveLatestVariantScriptCount(
+  deps: { db: RepositoryDb; workbench: WorkbenchStore },
+  input: ResolveLatestVariantScriptCountInput,
+): Promise<LatestVariantScriptCount> {
+  const snapshotScriptCount = Object.keys(input.snapshotVariant?.scripts ?? {}).length;
+  try {
+    const draft = await deps.workbench.load(input.workspaceId, input.graphId);
+    if (draft === null) {
+      return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
+    }
+    const node = draft.graph.nodes.find(
+      (candidate): candidate is StepNode =>
+        candidate.id === input.nodeId && candidate.nodeType === 'step',
+    );
+    if (node === undefined) {
+      return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
+    }
+    const overrideRows = await deps.db
+      .select({
+        variant: runNodeVariantOverrides.variant,
+        appliedRevision: runNodeVariantOverrides.appliedRevision,
+      })
+      .from(runNodeVariantOverrides)
+      .where(
+        and(
+          eq(runNodeVariantOverrides.workspaceId, input.workspaceId),
+          eq(runNodeVariantOverrides.graphId, input.graphId),
+          eq(runNodeVariantOverrides.nodeId, input.nodeId),
+        ),
+      )
+      .orderBy(
+        desc(runNodeVariantOverrides.appliedRevision),
+        desc(runNodeVariantOverrides.appliedAt),
+      )
+      .limit(1);
+    const override = overrideRows[0];
+    // An override only describes the latest draft while it was applied at the current draft
+    // revision. A restore (revision moves past it, scripts reset) or a manual script delete
+    // must not keep the old override's count alive (P1-2).
+    if (override !== undefined && override.appliedRevision === draft.revision) {
+      return {
+        existingScriptCount: Object.keys(override.variant.scripts ?? {}).length,
+        snapshotScriptCount,
+      };
+    }
+    const draftVariant = node.skillRef?.variant;
+    if (draftVariant === undefined) {
+      return { existingScriptCount: 0, snapshotScriptCount };
+    }
+    return {
+      existingScriptCount: Object.keys(draftVariant.scripts ?? {}).length,
+      snapshotScriptCount,
+    };
+  } catch (error) {
+    console.warn(
+      `[skill-evolve] failed to resolve latest variant script count for ${input.workspaceId}/${input.graphId}/${input.nodeId}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return { existingScriptCount: snapshotScriptCount, snapshotScriptCount };
+  }
+}
+
 export interface RecordNodeInsightsInput {
   runId: string;
   workspaceId: string;
@@ -673,7 +850,93 @@ export interface RecordNodeInsightsInput {
   skillVersion: string;
   variantId: string | null;
   existingScriptCount: number;
+  /** Snapshot script count for diagnostic signals; defaults to `existingScriptCount`. */
+  snapshotScriptCount?: number;
   nodeOutcome: NodeOutcomeFacts;
+}
+
+interface DefinitionChangeForRun {
+  unlockedByDefinitionChange: boolean;
+}
+
+/**
+ * Compare the node's current definition fingerprint with the node's latest applied
+ * proposal (Issue #68). A mismatch means the operator edited the step after the last
+ * evolution, which unlocks one Case B pass and supersedes stale pending suggestions.
+ */
+async function resolveDefinitionChangeForRun(
+  db: RepositoryDb,
+  input: { runId: string; workspaceId: string; nodeId: string },
+): Promise<DefinitionChangeForRun> {
+  const runRows = await db
+    .select({ graphId: runs.graphId, graphSnapshot: runs.graphSnapshot })
+    .from(runs)
+    .where(eq(runs.id, input.runId))
+    .limit(1);
+  const run = runRows[0];
+  if (run === undefined) return { unlockedByDefinitionChange: false };
+  const graphSnapshot = run.graphSnapshot as GraphIR | null;
+  let draftNode: StepNode | undefined;
+  try {
+    const draft = await createWorkbenchStore(db).load(input.workspaceId, run.graphId);
+    const found = draft?.graph.nodes.find(
+      (candidate): candidate is StepNode =>
+        candidate.id === input.nodeId && candidate.nodeType === 'step',
+    );
+    draftNode = found;
+  } catch {
+    draftNode = undefined;
+  }
+  const snapshotNode = graphSnapshot?.nodes?.find(
+    (candidate): candidate is StepNode =>
+      candidate.id === input.nodeId && candidate.nodeType === 'step',
+  );
+  const node = draftNode ?? snapshotNode;
+  if (node === undefined) return { unlockedByDefinitionChange: false };
+  const currentFingerprint = computeStepDefinitionFingerprint(node);
+  await supersedeStalePendingProposals(db, {
+    workspaceId: input.workspaceId,
+    graphId: run.graphId,
+    nodeId: input.nodeId,
+    currentFingerprint,
+  });
+  const appliedRows = await db
+    .select({ definitionFingerprint: skillEvolutionProposals.definitionFingerprint })
+    .from(skillEvolutionProposals)
+    .where(
+      and(
+        eq(skillEvolutionProposals.workspaceId, input.workspaceId),
+        eq(skillEvolutionProposals.graphId, run.graphId),
+        eq(skillEvolutionProposals.nodeId, input.nodeId),
+        eq(skillEvolutionProposals.status, 'applied'),
+      ),
+    )
+    .orderBy(desc(skillEvolutionProposals.createdAt), desc(skillEvolutionProposals.id))
+    .limit(1);
+  const lastAppliedFingerprint = appliedRows[0]?.definitionFingerprint ?? null;
+  if (lastAppliedFingerprint === null || lastAppliedFingerprint === currentFingerprint) {
+    return { unlockedByDefinitionChange: false };
+  }
+  // A `no_change_needed` attempt means this definition fingerprint was already evaluated and
+  // the model chose not to change it. Treat it as evaluated so the unlock is one-shot and
+  // does not call the model on every later successful run (P1-1).
+  const noChangeRows = await db
+    .select({ gateSummary: skillEvolutionAttempts.gateSummary })
+    .from(skillEvolutionAttempts)
+    .where(
+      and(
+        eq(skillEvolutionAttempts.workspaceId, input.workspaceId),
+        eq(skillEvolutionAttempts.graphId, run.graphId),
+        eq(skillEvolutionAttempts.nodeId, input.nodeId),
+        eq(skillEvolutionAttempts.reasonCode, 'no_change_needed'),
+      ),
+    );
+  const alreadyEvaluated = noChangeRows.some(
+    (row) => row.gateSummary?.definitionFingerprint === currentFingerprint,
+  );
+  return {
+    unlockedByDefinitionChange: !alreadyEvaluated,
+  };
 }
 
 /**
@@ -686,12 +949,21 @@ export async function recordSkillRunInsightsAtNodeEnd(
   input: RecordNodeInsightsInput,
 ): Promise<SkillRunInsightsDraft | null> {
   try {
-    const [sandbox, events] = await Promise.all([
+    const [sandbox, events, definitionChange] = await Promise.all([
       loadSandboxAttemptEvidence(db, input.runId, input.nodeId, input.attempt, input.itemKey),
       loadAttemptCanvasEvents(db, input.runId, input.nodeId, input.attempt, input.itemKey),
+      resolveDefinitionChangeForRun(db, input).catch((error: unknown) => {
+        console.warn(
+          `[skill-evolve] failed to evaluate definition fingerprint change for ${input.runId}/${input.nodeId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return { unlockedByDefinitionChange: false };
+      }),
     ]);
     const draft = buildSkillRunInsights({
       ...input,
+      unlockedByDefinitionChange: definitionChange.unlockedByDefinitionChange,
       processSummary: sandbox?.processSummary ?? null,
       sandboxStatus: sandbox?.status ?? null,
       sandboxError: sandbox?.error ?? null,

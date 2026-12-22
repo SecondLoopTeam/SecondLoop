@@ -6,11 +6,18 @@ import type { SkillEvolutionNodeState } from '@secondloop/core';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
+import type { NodeRuntime, NodeStream } from './run-state.js';
 import type { StepFlowData } from './graph-to-flow.js';
 
 const noop = (): void => undefined;
 
-function runtime(evolution?: Record<string, SkillEvolutionNodeState>): CanvasRuntimeValue {
+interface RenderOptions {
+  evolution?: Record<string, SkillEvolutionNodeState>;
+  streams?: Record<string, NodeStream>;
+  runtimes?: Record<string, NodeRuntime>;
+}
+
+function runtime(options: RenderOptions = {}): CanvasRuntimeValue {
   return {
     onRerun: noop,
     onAbort: noop,
@@ -27,9 +34,9 @@ function runtime(evolution?: Record<string, SkillEvolutionNodeState>): CanvasRun
     onLoadPreview: noop,
     runId: null,
     lod: 'detail',
-    runtimes: {},
-    streams: {},
-    ...(evolution === undefined ? {} : { evolution }),
+    runtimes: options.runtimes ?? {},
+    streams: options.streams ?? {},
+    ...(options.evolution === undefined ? {} : { evolution: options.evolution }),
     previews: {},
     previewErrors: {},
     selectedNodeId: null,
@@ -45,7 +52,7 @@ function runtime(evolution?: Record<string, SkillEvolutionNodeState>): CanvasRun
   } as CanvasRuntimeValue;
 }
 
-function stepData(): StepFlowData {
+function stepData(over: Partial<StepFlowData> = {}): StepFlowData {
   return {
     nodeType: 'step',
     label: '整理研究笔记',
@@ -57,18 +64,19 @@ function stepData(): StepFlowData {
     outputPorts: [],
     branchOutputs: [],
     ghost: false,
+    ...over,
   };
 }
 
-function render(evolution?: Record<string, SkillEvolutionNodeState>): string {
+function render(options: RenderOptions = {}, data: StepFlowData = stepData()): string {
   return renderToStaticMarkup(
     React.createElement(
       ReactFlowProvider,
       null,
       React.createElement(
         CanvasRuntimeContext.Provider,
-        { value: runtime(evolution) },
-        React.createElement(StepCard, { id: 'n1', data: stepData(), selected: false } as never),
+        { value: runtime(options) },
+        React.createElement(StepCard, { id: 'n1', data, selected: false } as never),
       ),
     ),
   );
@@ -96,100 +104,328 @@ const proposal = {
   createdAt: '2026-01-01T00:00:00.000Z',
 };
 
-describe('StepCard Skill evolution badges', () => {
+const appliedState: SkillEvolutionNodeState = {
+  applied: {
+    proposalId: 'p1',
+    variantId: 'n1-variant',
+    summary: '补充了输出校验',
+    previousVariant: { skillMarkdown: '# old', scripts: {} },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  },
+};
+
+describe('StepCard Skill evolution 1A four-state footer', () => {
   it('renders nothing extra for a node without evolution state', () => {
     const html = render();
     expect(html).not.toContain('data-evolution-badge');
     expect(html).not.toContain('已自动优化');
-    expect(html).not.toContain('待查看优化建议');
+    expect(html).not.toContain('待确认优化');
   });
 
-  it('shows the gentle applied badge with comparison and restore entries', () => {
+  it('shows applied state with unread dot and 查看改动', () => {
+    const html = render({ evolution: { n1: { ...appliedState, unreadCount: 1 } } });
+    expect(html).toContain('data-evolution-badge="applied"');
+    expect(html).toContain('✨ 已自动优化');
+    expect(html).toContain('查看改动');
+    expect(html).toContain('data-evolution-unread="true"');
+    expect(html).not.toContain('待确认优化');
+  });
+
+  it('shows pending state with the server unread dot', () => {
+    const html = render({ evolution: { n1: { pending: proposal, unreadCount: 1 } } });
+    expect(html).toContain('data-evolution-badge="pending"');
+    expect(html).toContain('⚠ 待确认优化');
+    expect(html).toContain('去核对');
+    expect(html).toContain('data-evolution-unread="true"');
+    expect(html).not.toContain('已自动优化');
+  });
+
+  it('hides the unread dot once the server clears the node unread count', () => {
     const html = render({
-      n1: {
-        applied: {
-          proposalId: 'p1',
-          variantId: 'n1-variant',
-          summary: '补充了输出校验',
-          previousVariant: { skillMarkdown: '# old', scripts: {} },
-          createdAt: '2026-01-01T00:00:00.000Z',
+      evolution: {
+        n1: {
+          pending: { ...proposal, acknowledgedAt: '2026-01-02T00:00:00.000Z' },
+          unreadCount: 0,
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="pending"');
+    expect(html).not.toContain('data-evolution-unread="true"');
+  });
+
+  it('shows the evolving state with a pulse dot', () => {
+    const html = render({
+      evolution: { n1: { running: { attemptId: 'att-1', startedAt: '2026-01-01T00:00:00.000Z' } } },
+    });
+    expect(html).toContain('data-evolution-badge="evolving"');
+    expect(html).toContain('正在后台优化技能…');
+    expect(html).toContain('animate-ping');
+  });
+
+  it('shows the interrupted state instead of the pulse when the claim lease expired', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          running: {
+            attemptId: 'att-1',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            lastInterrupted: {
+              acquiredAt: '2026-01-01T00:00:00.000Z',
+              expiredAt: '2026-01-01T00:10:00.000Z',
+            },
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="interrupted"');
+    expect(html).toContain('上次优化已中断');
+    expect(html).not.toContain('正在后台优化技能…');
+    expect(html).not.toContain('animate-ping');
+    expect(html).toContain('查看记录');
+  });
+
+  it('shows the failed state with 查看原因 when the latest attempt failed', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          unreadCount: 1,
+          latestAttempt: {
+            id: 'sea:run-1:n1::1',
+            nodeId: 'n1',
+            runId: 'run-1',
+            attempt: 1,
+            status: 'failed',
+            reasonMessage: '连续自动修复未解决，请人工介入检查',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).toContain('优化失败');
+    expect(html).toContain('查看原因');
+    expect(html).toContain('data-evolution-unread="true"');
+  });
+
+  it('lays the footer flush to the card edges as a single horizontal row without squeezing', () => {
+    const html = render({ evolution: { n1: appliedState } });
+    const root = classOf(html, 'data-node-kind="step"');
+    expect(root).toContain('flex-col');
+    expect(root).not.toContain('items-center');
+    const group = classOf(html, 'data-evolution-badge-group="true"');
+    expect(group).toContain('flex-row');
+    expect(group).toContain('min-w-0');
+    expect(group).toContain('self-stretch');
+    expect(group).toContain('-mx-3.5');
+    expect(group).toContain('-mb-3.5');
+    expect(group).toContain('rounded-b-[20px]');
+    expect(group).toContain('whitespace-nowrap');
+    expect(group).not.toContain('flex-col');
+    expect(group).not.toContain('w-full');
+    expect(html).toContain('whitespace-nowrap font-label-sm');
+  });
+
+  it('prefers a newer failed attempt over a historical applied proposal and paints the dot red', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          applied: appliedState.applied,
+          unreadCount: 1,
+          latestAttempt: {
+            id: 'sea:run-2:n1::1',
+            nodeId: 'n1',
+            runId: 'run-2',
+            attempt: 1,
+            status: 'failed',
+            reasonCode: 'repair_brake',
+            reasonMessage: '连续自动修复未解决，请人工介入检查',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).not.toContain('data-evolution-badge="applied"');
+    expect(html).toContain('优化失败');
+    expect(html).toContain('查看原因');
+    expect(html).toContain('连续自动修复未解决，请人工介入检查');
+    expect(html).not.toContain('rounded-full bg-success');
+    expect(html).toContain('rounded-full bg-danger');
+    expect(html).toContain('data-evolution-unread="true"');
+  });
+
+  it('prefers a newer failed attempt over a pending proposal', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          pending: proposal,
+          unreadCount: 2,
+          latestAttempt: {
+            id: 'sea:run-3:n1::1',
+            nodeId: 'n1',
+            runId: 'run-3',
+            attempt: 1,
+            status: 'failed',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).not.toContain('data-evolution-badge="pending"');
+    expect(html).toContain('查看原因');
+  });
+
+  it('keeps the historical applied state when no newer event exists', () => {
+    const html = render({ evolution: { n1: appliedState } });
+    expect(html).toContain('data-evolution-badge="applied"');
+    expect(html).toContain('✨ 已自动优化');
+    expect(html).not.toContain('data-evolution-badge="failed"');
+  });
+
+  it('lets a newer applied proposal win over an older expired claim lease', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          running: {
+            attemptId: 'sea:run-1:n1::1',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            lastInterrupted: {
+              acquiredAt: '2026-01-01T00:00:00.000Z',
+              expiredAt: '2026-01-01T00:10:00.000Z',
+            },
+          },
+          applied: {
+            ...appliedState.applied!,
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
+          unreadCount: 1,
         },
       },
     });
     expect(html).toContain('data-evolution-badge="applied"');
-    expect(html).toContain('已自动优化');
-    expect(html).toContain('查看改动对比');
-    expect(html).toContain('一键恢复上一版');
-    expect(html).not.toContain('待查看优化建议');
+    expect(html).not.toContain('data-evolution-badge="interrupted"');
+    expect(html).not.toContain('上次优化已中断');
+    expect(html).not.toContain('animate-ping');
   });
 
-  it('shows a quiet pending suggestion badge', () => {
-    const html = render({ n1: { pending: proposal } });
-    expect(html).toContain('data-evolution-badge="pending"');
-    expect(html).toContain('待查看优化建议');
-    expect(html).not.toContain('已自动优化');
-  });
-
-  it('lays the applied badge as a horizontal full-width footer under the head', () => {
+  it('renders a backend-converged interrupted failed attempt as interrupted without a pulse', () => {
     const html = render({
-      n1: {
-        applied: {
-          proposalId: 'p1',
-          variantId: 'n1-variant',
-          summary: '补充了输出校验',
-          previousVariant: { skillMarkdown: '# old', scripts: {} },
-          createdAt: '2026-01-01T00:00:00.000Z',
+      evolution: {
+        n1: {
+          unreadCount: 1,
+          latestAttempt: {
+            id: 'sea:run-4:n1::1',
+            nodeId: 'n1',
+            runId: 'run-4',
+            attempt: 1,
+            status: 'failed',
+            reasonCode: 'interrupted',
+            reasonMessage: '优化已中断（后台进程未完成）',
+            createdAt: '2026-02-01T00:00:00.000Z',
+          },
         },
       },
     });
-    // The root switches to the stacked layout so the badge is a footer under the head,
-    // not a flex-row sibling squeezed against it.
-    const root = classOf(html, 'data-node-kind="step"');
-    expect(root).toContain('flex-col');
-    expect(root).not.toContain('items-center');
-    // The group is a full-width row, never a squeezed vertical strip fighting the head.
-    const group = classOf(html, 'data-evolution-badge-group="true"');
-    expect(group).toContain('flex-row');
-    expect(group).toContain('w-full');
-    expect(group).toContain('min-w-0');
-    expect(group).not.toContain('flex-col');
-    // The applied badge itself spans the card width and wraps only between items.
-    const badge = classOf(html, 'data-evolution-badge="applied"');
-    expect(badge).toContain('w-full');
-    expect(badge).toContain('flex-wrap');
-    expect(badge).not.toContain('flex-col');
-    // Labels and actions are nowrap so no CJK character wraps one-per-line.
-    expect(html).toContain('whitespace-nowrap font-medium');
-    expect(html).toContain('whitespace-nowrap rounded px-0.5');
+    expect(html).toContain('data-evolution-badge="failed"');
+    expect(html).toContain('上次优化已中断');
+    expect(html).toContain('优化已中断（后台进程未完成）');
+    expect(html).toContain('查看记录');
+    expect(html).not.toContain('正在后台优化技能…');
+    expect(html).not.toContain('animate-ping');
+    expect(html).toContain('rounded-full bg-danger');
   });
 
-  it('lays the pending pill horizontally without squeezing', () => {
-    const html = render({ n1: { pending: proposal } });
+  it('paints the applied footer with the green success semantics (design 409c:278-284)', () => {
+    const html = render({ evolution: { n1: { ...appliedState, unreadCount: 1 } } });
     const group = classOf(html, 'data-evolution-badge-group="true"');
-    expect(group).toContain('flex-row');
-    expect(group).not.toContain('flex-col');
-    const pill = classOf(html, 'data-evolution-badge="pending"');
-    expect(pill).toContain('w-fit');
-    expect(pill).toContain('whitespace-nowrap');
-  });
-
-  it('paints the badge with theme-aware design tokens so both themes stay legible', () => {
-    const html = render({
-      n1: {
-        applied: {
-          proposalId: 'p1',
-          variantId: 'n1-variant',
-          summary: '补充了输出校验',
-          previousVariant: { skillMarkdown: '# old', scripts: {} },
-          createdAt: '2026-01-01T00:00:00.000Z',
-        },
-      },
-    });
-    const badge = classOf(html, 'data-evolution-badge="applied"');
-    expect(badge).toContain('bg-accent-soft/50');
-    expect(badge).toContain('text-accent-ink');
-    expect(badge).toContain('border-accent/30');
-    // No hardcoded colour literals: the accent tokens resolve per theme (light + dark).
+    expect(group).toContain('bg-success-soft');
+    expect(group).toContain('border-success');
+    expect(group).not.toContain('bg-accent-soft');
+    expect(html).toContain('text-success-ink');
+    expect(html).toContain('rounded-full bg-success');
+    // The applied card carries only 查看改动; restoring lives in the records drawer.
+    expect(html).toContain('data-evolution-action="view-diff"');
+    expect(html).not.toContain('data-evolution-action="restore"');
+    // No hardcoded colour literals: the theme tokens resolve light + dark.
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
+  });
+});
+
+describe('StepCard cache reuse pill (Issue #68 D1)', () => {
+  it('shows a neutral cache pill when the step reused a cached result', () => {
+    const html = render({
+      streams: {
+        n1: {
+          attempt: 1,
+          text: '',
+          tools: [],
+          waiting: false,
+          lastSeq: 1,
+          fromCache: true,
+          edited: false,
+        },
+      },
+    });
+    expect(html).toContain('data-cache-pill="true"');
+    expect(html).toContain('已复用缓存结果（未重跑）');
+    const pill = /<span[^>]*data-cache-pill="true"[^>]*>([\s\S]*?)<\/span>/u.exec(html)?.[1] ?? '';
+    expect(pill).toContain('<svg');
+  });
+
+  it('hides the cache pill when the step ran fresh', () => {
+    const html = render();
+    expect(html).not.toContain('data-cache-pill');
+    expect(html).not.toContain('已复用缓存结果');
+  });
+
+  it('shows the cache pill from the run view alone (refresh without events)', () => {
+    const html = render({
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          awaitingApproval: false,
+          branchCandidates: [],
+          fromCache: true,
+          cacheSourceRunId: 'run-source-7',
+        },
+      },
+    });
+    expect(html).toContain('data-cache-pill="true"');
+    expect(html).toContain('已复用缓存结果（未重跑）');
+    expect(html).toContain('title="来源运行：run-source-7"');
+  });
+});
+
+describe('StepCard field-gap warning entry (Issue #68 D5)', () => {
+  it('shows a non-blocking amber warning strip naming the missing field', () => {
+    const html = render(
+      {},
+      stepData({
+        typeState: 'warning',
+        inputPorts: [
+          {
+            slot: 'input',
+            label: '输入',
+            required: true,
+            dataType: {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { 'videos[].link': 'string' },
+            },
+          },
+        ],
+      }),
+    );
+    expect(html).toContain('data-field-gap-warning="true"');
+    expect(html).toContain('字段缺口：下游需要「videos[].link」，上游未声明输出 · 点击定位');
+    expect(html).toContain('bg-warning-soft');
+    expect(html).toContain('text-warning-ink');
+  });
+
+  it('omits the warning strip when the node type state is valid', () => {
+    const html = render();
+    expect(html).not.toContain('data-field-gap-warning');
   });
 });

@@ -119,21 +119,48 @@ const appliedCurrent: SkillVariantPackage = {
 };
 
 describe('SkillPackageDiffView', () => {
-  it('shows markdown excerpts and file-level script add/update/remove differences', () => {
+  it('renders the design file tabs with per-file change badges', () => {
     const html = renderToStaticMarkup(
       <SkillPackageDiffView before={previousVariant} after={proposedVariant} />,
     );
     expect(html).toContain('data-skill-markdown-diff="changed"');
-    expect(html).toContain('规范正文改动');
     expect(html).toContain('data-skill-script-diff="true"');
+    expect(html).toContain('data-diff-file="SKILL.md"');
     expect(html).toContain('data-script-change="updated"');
     expect(html).toContain('data-script-change="added"');
     expect(html).toContain('data-script-change="removed"');
     expect(html).toContain('data-script-name="collect.py"');
     expect(html).toContain('data-script-name="extra.py"');
     expect(html).toContain('data-script-name="helper.py"');
-    expect(html).toContain('new');
-    expect(html).toContain('old');
+    expect(html).toContain('新增');
+    expect(html).toContain('修改');
+    expect(html).toContain('删除');
+  });
+
+  it('shows the selected file as a line-numbered hunk with horizontal scrolling', () => {
+    const html = renderToStaticMarkup(
+      <SkillPackageDiffView before={previousVariant} after={proposedVariant} />,
+    );
+    expect(html).toContain('data-skill-diff-hunk="true"');
+    expect(html).toContain('@@ -');
+    expect(html).toContain('data-diff-line-number="true"');
+    expect(html).toContain('data-diff-line="del"');
+    expect(html).toContain('data-diff-line="ins"');
+    expect(html).toContain('overflow-x-auto');
+    expect(html).toContain('MD · UTF-8');
+  });
+
+  it('switches a script file into the code view', async () => {
+    const container = await mount(
+      <SkillPackageDiffView before={previousVariant} after={proposedVariant} />,
+    );
+    const tab = container.querySelector<HTMLButtonElement>('[data-diff-file="scripts/extra.py"]');
+    expect(tab).not.toBeNull();
+    await act(async () => {
+      tab?.click();
+    });
+    expect(container.textContent).toContain('print("extra")');
+    expect(container.textContent).toContain('UTF-8');
   });
 
   it('reports no changes clearly when both sides match', () => {
@@ -189,6 +216,33 @@ describe('SkillEvolutionPanel', () => {
     expect(html).toContain('一键恢复上一版');
     expect(html).toContain('data-skill-package-diff="true"');
     expect(html).toContain('data-script-name="collect.py"');
+    // P2-3: applied uses the same success semantics as the card and drawer badges.
+    const root = /<section[^>]*data-evolution-panel="applied"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(root).toContain('bg-success-soft');
+    expect(root).toContain('border-success');
+    expect(root).not.toContain('bg-accent-soft');
+    expect(html).toContain('text-success-ink');
+    const restore = /<button[^>]*data-evolution-action="restore"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(restore).toContain('border-success/40');
+    expect(restore).toContain('text-success-ink');
+    expect(restore).not.toContain('text-accent-ink');
+  });
+
+  it('disables panel decisions with an explanation while replaying a snapshot', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ pending: pendingProposal() }}
+        onAccept={() => undefined}
+        onReject={() => undefined}
+        readOnly
+      />,
+    );
+    const accept = /<button[^>]*data-evolution-action="accept"[^>]*>/u.exec(html)?.[0] ?? '';
+    const reject = /<button[^>]*data-evolution-action="reject"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(accept).toContain('disabled');
+    expect(reject).toContain('disabled');
+    expect(accept).toContain('历史回看为只读');
   });
 
   it('renders nothing when the node has no evolution state', () => {

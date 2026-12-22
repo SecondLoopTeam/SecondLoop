@@ -84,6 +84,8 @@ export interface NodeStream {
   lastSeq: number;
   /** Set from the `artifact_ready` payload: the artifact row was reused, not produced. */
   fromCache: boolean;
+  /** Source run id of the reused cached result, from the `artifact_ready` payload (P2-1). */
+  cacheSourceRunId?: string;
   /** Set from `artifact_edited`: a human rewrote the artifact by hand. */
   edited: boolean;
   usage?: NodeUsage;
@@ -127,6 +129,10 @@ export interface NodeRuntime {
   aiOriginalArtifactUrl?: string;
   /** Cost read back from the run view, so a refreshed page still shows it. */
   usage?: NodeUsage;
+  /** Whether this step reused a cached result (read back from `RunNodeView.fromCache`). */
+  fromCache?: boolean;
+  /** Source run id of the reused cached result, when traceable. */
+  cacheSourceRunId?: string;
   awaitingApproval: boolean;
   /** Candidate node ids for a `branch_select` checkpoint, in server order. */
   branchCandidates: string[];
@@ -178,6 +184,10 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
         ? {}
         : { aiOriginalArtifactUrl: node.aiOriginalArtifactUrl }),
       ...(node.usage === undefined ? {} : { usage: usageFromReport(node.usage) }),
+      ...(node.fromCache === undefined ? {} : { fromCache: node.fromCache }),
+      ...(node.cacheSourceRunId === undefined
+        ? {}
+        : { cacheSourceRunId: node.cacheSourceRunId }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
       ...(node.branchOutcome === undefined ? {} : { branchOutcome: node.branchOutcome }),
@@ -220,7 +230,15 @@ export function deriveNodeStreams(
     // attempt's output and showing it would misreport what the model produced.
     const base =
       event.attempt > current.attempt
-        ? { ...current, attempt: event.attempt, text: '', tools: [], fromCache: false, edited: false }
+        ? {
+            ...current,
+            attempt: event.attempt,
+            text: '',
+            tools: [],
+            fromCache: false,
+            cacheSourceRunId: undefined,
+            edited: false,
+          }
         : current;
     streams[event.nodeId] = applyEvent(base, event);
 
@@ -356,15 +374,19 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'browser_pointer':
       return { ...stream, lastSeq: event.seq };
 
-    case 'artifact_ready':
+    case 'artifact_ready': {
+      const fromCache = event.payload['fromCache'] === true;
+      const sourceRunId = fromCache ? readString(event.payload, ['sourceRunId']) : undefined;
       return {
         ...stream,
         lastSeq: event.seq,
         waiting: false,
         checkpoint: undefined,
-        fromCache: event.payload['fromCache'] === true,
+        fromCache,
+        cacheSourceRunId: sourceRunId,
         ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
       };
+    }
 
     case 'artifact_edited':
       return { ...stream, lastSeq: event.seq, edited: true };

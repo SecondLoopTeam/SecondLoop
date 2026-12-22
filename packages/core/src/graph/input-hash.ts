@@ -74,6 +74,12 @@ export interface InputHashComponents {
    * full-list lookup, which is what would let a cache hit resurrect the excluded item.
    */
   partialNamespace?: string;
+  /**
+   * Cache namespace for a forced re-run of a step (Issue #68 D1). Folded only for nodes in the
+   * run's `forceExecuteNodeIds`, with a fresh per-run token, so a forced re-execution writes a
+   * new artifact row instead of overwriting the cached one through `(workspace_id, input_hash)`.
+   */
+  forcedRerunToken?: string;
 }
 
 export function computeInputHash(components: InputHashComponents): string {
@@ -97,6 +103,7 @@ export function computeInputHash(components: InputHashComponents): string {
       actualVariantHash: components.actualVariantHash,
       trialNamespace: components.trialNamespace,
       partialNamespace: components.partialNamespace,
+      forcedRerunToken: components.forcedRerunToken,
     }),
   );
 }

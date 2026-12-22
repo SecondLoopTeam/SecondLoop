@@ -1,6 +1,8 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ArtifactNode,
@@ -27,7 +29,9 @@ import {
   artifacts,
   runNodeVariantOverrides,
   runs,
+  sandboxResults,
   skillEvolutionAbsorbPool,
+  skillEvolutionAttempts,
   skillEvolutionProposals,
   skillRunInsights,
 } from '@secondloop/db/schema';
@@ -40,10 +44,15 @@ import {
   executeSkillEvolution,
   type SkillEvolutionRequest,
 } from './skill-evolve-function.js';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
+import { recordSkillRunInsightsAtNodeEnd } from './skill-run-insights.js';
 import {
   countPendingAbsorbEntries,
+  finishSkillEvolutionAttempt,
+  insightFingerprint,
   loadRunNodeVariantOverride,
   releaseEvolutionClaim,
+  startSkillEvolutionAttempt,
   tryAcquireEvolutionClaim,
 } from './skill-evolve-runtime.js';
 
@@ -299,6 +308,13 @@ interface HarnessOptions {
    * attempt 1, so each needs its own `skill_run_insights` row keyed by the item.
    */
   itemInsights?: string[];
+  /** Issue #68: shape the primary insight evidence for guard/unlock tests. */
+  insightOutcome?: 'failed' | 'succeeded' | 'timed_out' | 'stalled_resumed' | 'aborted';
+  insightTriggerReason?: string | null;
+  insightSummary?: Record<string, unknown>;
+  insightSignals?: Record<string, unknown>;
+  /** Temp workdirRoot used to stage Gate 3 replay inputs. */
+  workdirRoot?: string;
 }
 
 async function withEvolveHarness(
@@ -342,6 +358,7 @@ async function withEvolveHarness(
       blackboardSnapshot: blackboard,
       status: 'failed',
     });
+    const insightOutcome = options.insightOutcome ?? 'failed';
     await db.insert(skillRunInsights).values({
       id: `sri:${runId}:${nodeId}:${attempt}`,
       workspaceId: 'ws-1',
@@ -351,18 +368,23 @@ async function withEvolveHarness(
       skillId: 'writer',
       skillVersion: '1.0.0',
       variantId: 's-1-variant',
-      outcome: 'failed',
-      triggerReason: 'tool_error',
-      summary: {
+      outcome: insightOutcome,
+      triggerReason:
+        options.insightTriggerReason === undefined
+          ? insightOutcome === 'failed'
+            ? 'tool_error'
+            : 'repeated_mechanical_ops'
+          : options.insightTriggerReason,
+      summary: (options.insightSummary ?? {
         version: 1,
         steps: [
           { kind: 'tool', name: 'browser_extract', ok: false, error: 'element not found' },
         ],
         retries: 1,
-      },
+      }) as never,
       signals: {
-        outcome: 'failed',
-        hasToolError: true,
+        outcome: insightOutcome,
+        hasToolError: insightOutcome === 'failed',
         hasScriptErrorOrTimeout: false,
         hadStall: false,
         hadTakeoverOrHint: false,
@@ -370,7 +392,8 @@ async function withEvolveHarness(
         externalNoise: false,
         repeatedMechanicalOps: false,
         existingScriptCount: 0,
-      },
+        ...(options.insightSignals ?? {}),
+      } as never,
     });
     for (const itemKey of options.itemInsights ?? []) {
       await db.insert(skillRunInsights).values({
@@ -443,7 +466,12 @@ async function withEvolveHarness(
       });
     }
     const deps = {
-      config: { workspaceId: 'ws-1', actorId: 'operator', skillsRoot: '/nonexistent' },
+      config: {
+        workspaceId: 'ws-1',
+        actorId: 'operator',
+        skillsRoot: '/nonexistent',
+        ...(options.workdirRoot === undefined ? {} : { workdirRoot: options.workdirRoot }),
+      },
       db,
       workbench,
       workflows: { latest: async () => ({ graphId: graph.graphId }) },
@@ -694,7 +722,8 @@ describe('skill evolution engine', () => {
         expect(rows[0]?.status).toBe('pending');
         expect(rows[0]?.baseRevision).toBe(1);
         expect(rows[0]?.preChangeRevision).toBe(2);
-        expect(rows[0]?.previousVariant).toEqual(previousPackage());
+        expect(rows[0]?.previousVariant).toEqual(manualPackage);
+        expect(rows[0]?.baseVariant).toEqual(previousPackage());
         expect(info).toHaveBeenCalled();
       },
     );
@@ -1357,7 +1386,11 @@ describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)',
         expect(node.skillRef?.variant?.skillMarkdown).toBe(manualMarkdown);
         const rows = await db.select().from(skillEvolutionProposals);
         expect(rows[0]?.status).toBe('pending');
-        expect(rows[0]?.previousVariant.skillMarkdown).toBe(PREVIOUS_MARKDOWN);
+        expect(rows[0]?.previousVariant).toEqual({
+          skillMarkdown: manualMarkdown,
+          scripts: previousPackage().scripts,
+        });
+        expect(rows[0]?.baseVariant).toEqual(previousPackage());
         expect(await loadRunNodeVariantOverride(db, 'run-1', 's-1')).toBeNull();
       },
     );
@@ -1462,5 +1495,779 @@ describe('per-item evolution identities (P0-3, P1-1)', () => {
         expect(log).toHaveBeenCalled();
       },
     );
+  });
+});
+
+
+describe('attempts lifecycle and entry guards (Issue #68)', () => {
+  const nodeFingerprint = (graph: GraphIR): string => {
+    const node = graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+    return computeStepDefinitionFingerprint(node);
+  };
+
+  async function insertAppliedUnread(
+    db: Parameters<Parameters<typeof withEvolveDb>[0]>[0],
+    input: { id: string; nodeId?: string; fingerprint: string; createdAt?: Date },
+  ): Promise<void> {
+    await db.insert(skillEvolutionProposals).values({
+      id: input.id,
+      workspaceId: 'ws-1',
+      graphId: 'g-1',
+      nodeId: input.nodeId ?? 's-1',
+      baseRevision: 1,
+      preChangeRevision: 1,
+      previousVariant: previousPackage(),
+      proposedVariant: { skillMarkdown: PROPOSED_MARKDOWN, scripts: { 'collect.mjs': "process.stdout.write('ok');" } },
+      summary: '先前建议',
+      status: 'applied',
+      definitionFingerprint: input.fingerprint,
+      baseVariant: previousPackage(),
+      ...(input.createdAt === undefined ? {} : { createdAt: input.createdAt }),
+    });
+  }
+
+  async function insertPendingProposal(
+    db: Parameters<Parameters<typeof withEvolveDb>[0]>[0],
+    input: { id: string; nodeId?: string; fingerprint?: string | null },
+  ): Promise<void> {
+    await db.insert(skillEvolutionProposals).values({
+      id: input.id,
+      workspaceId: 'ws-1',
+      graphId: 'g-1',
+      nodeId: input.nodeId ?? 's-1',
+      baseRevision: 1,
+      preChangeRevision: 1,
+      previousVariant: previousPackage(),
+      proposedVariant: { skillMarkdown: PROPOSED_MARKDOWN, scripts: { 'collect.mjs': "process.stdout.write('ok');" } },
+      summary: '待审建议',
+      status: 'pending',
+      ...(input.fingerprint === undefined ? {} : { definitionFingerprint: input.fingerprint }),
+    });
+  }
+
+  it('records a running attempt before the model and an applied terminal attempt', async () => {
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, request }) => {
+      const original = deps.llmGateway.invokeFastNode.bind(deps.llmGateway);
+      let seen: string | undefined;
+      deps.llmGateway.invokeFastNode = async (params) => {
+        const rows = await db.select().from(skillEvolutionAttempts);
+        seen = rows[0]?.status;
+        expect(rows[0]?.finishedAt).toBeNull();
+        return await original(params);
+      };
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result.status).toBe('applied');
+      expect(seen).toBe('running');
+      const rows = await db.select().from(skillEvolutionAttempts);
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(row.status).toBe('applied');
+      expect(row.reasonCode).toBe('applied');
+      expect(row.gateStatus).toBe('passed');
+      expect(row.rounds).toBe(1);
+      expect(row.durationMs).toBeGreaterThanOrEqual(0);
+      expect(row.finishedAt).not.toBeNull();
+      expect(row.gateSummary).toMatchObject({
+        manifestChecked: false,
+        degraded: true,
+        definitionFingerprint: nodeFingerprint(graphWith(previousPackage())),
+      });
+      expect(row.insightFingerprint).toBeTruthy();
+    });
+  });
+
+  it('records a pending terminal attempt when the draft moved under the candidate', async () => {
+    const manualGraph = withVariant(graphWith(previousPackage()), {
+      skillMarkdown: `${PREVIOUS_MARKDOWN}\n\n## 人工补充\n\n只跑白天时段。`,
+    });
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        graph: graphWith(previousPackage()),
+        draftGraph: manualGraph,
+      },
+      async ({ deps, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('pending');
+        const rows = await db.select().from(skillEvolutionAttempts);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+          status: 'pending',
+          reasonCode: 'pending',
+          gateStatus: 'passed',
+          rounds: 1,
+        });
+        expect(rows[0]?.gateSummary).toMatchObject({ manifestChecked: false, degraded: true });
+      },
+    );
+  });
+
+  it('records a failed attempt with the Chinese gate reason and rounds', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [
+          candidateReply({ scripts: { 'collect.mjs': 'function (' } }),
+          candidateReply({ scripts: { 'collect.mjs': 'function (' } }),
+        ],
+      },
+      async ({ deps, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('abandoned');
+        const rows = await db.select().from(skillEvolutionAttempts);
+        expect(rows).toHaveLength(1);
+        const row = rows[0]!;
+        expect(row.status).toBe('failed');
+        expect(row.reasonCode).toBe('gate_failed');
+        expect(row.reasonMessage).toContain('语法检查未通过');
+        expect(row.gateStatus).toBe('failed');
+        expect(row.rounds).toBe(2);
+        expect(row.durationMs).toBeGreaterThanOrEqual(0);
+        expect(row.gateSummary?.manifestChecked).toBe(false);
+      },
+    );
+  });
+
+  it('blocks with pending_unreviewed without superseding or calling the model', async () => {
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      const fp = nodeFingerprint(graphWith(previousPackage()));
+      await insertPendingProposal(db, { id: 'sep-pending-same', fingerprint: fp });
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result).toEqual({ status: 'skipped', reason: 'pending_unreviewed' });
+      expect(llmCalls).toHaveLength(0);
+      const proposals = await db.select().from(skillEvolutionProposals);
+      expect(proposals.find((row) => row.id === 'sep-pending-same')?.status).toBe('pending');
+      const attempts = await db.select().from(skillEvolutionAttempts);
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]).toMatchObject({
+        status: 'skipped',
+        reasonCode: 'pending_unreviewed',
+      });
+      expect(attempts[0]?.reasonMessage).toContain('未处理的优化建议');
+    });
+  });
+
+  it('supersedes stale pending suggestions and lets an unread old-fingerprint suggestion stop suppressing', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: { repeatedMechanicalOps: true, existingScriptCount: 1 },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        await insertAppliedUnread(db, {
+          id: 'sep-old-applied',
+          fingerprint: 'old-fp',
+          createdAt: new Date('2026-12-01T00:00:00Z'),
+        });
+        await insertPendingProposal(db, { id: 'sep-old-pending', fingerprint: 'old-fp' });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
+        const proposals = await db.select().from(skillEvolutionProposals);
+        expect(proposals.find((row) => row.id === 'sep-old-pending')?.status).toBe('superseded');
+        expect(proposals.find((row) => row.id === 'sep-old-applied')?.status).toBe('applied');
+      },
+    );
+  });
+
+  it('suppresses an unread proposal only for the success class on the same fingerprint', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: { repeatedMechanicalOps: true, existingScriptCount: 1 },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        const fp = nodeFingerprint(graphWith(previousPackage()));
+        await insertAppliedUnread(db, { id: 'sep-unread-same', fingerprint: fp });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result).toEqual({ status: 'skipped', reason: 'unread_unacknowledged' });
+        expect(llmCalls).toHaveLength(0);
+        const attempts = await db.select().from(skillEvolutionAttempts);
+        expect(attempts[0]).toMatchObject({
+          status: 'skipped',
+          reasonCode: 'unread_unacknowledged',
+        });
+      },
+    );
+
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      const fp = nodeFingerprint(graphWith(previousPackage()));
+      await insertAppliedUnread(db, { id: 'sep-unread-failure', fingerprint: fp });
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result.status).toBe('applied');
+      expect(llmCalls).toHaveLength(1);
+    });
+  });
+
+  it('enforces the minimum interval for the success class only', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: { repeatedMechanicalOps: true, existingScriptCount: 1 },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-previous',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-previous:s-1::1',
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: 'x',
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result).toEqual({ status: 'skipped', reason: 'min_interval' });
+        expect(llmCalls).toHaveLength(0);
+        const rows = await db.select().from(skillEvolutionAttempts);
+        expect(rows.find((row) => row.runId === 'run-1')).toMatchObject({
+          status: 'skipped',
+          reasonCode: 'min_interval',
+        });
+      },
+    );
+
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      await startSkillEvolutionAttempt(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-previous',
+        attempt: 1,
+        insightFingerprint: 'other-evidence',
+        startedAt: new Date(Date.now() - 60_000),
+      });
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result.status).toBe('applied');
+      expect(llmCalls).toHaveLength(1);
+    });
+  });
+
+  it('does not let its own skipped attempts push the minimum interval forward', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: { repeatedMechanicalOps: true, existingScriptCount: 1 },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        // A real attempt older than the interval, plus a `skipped` row this guard itself wrote
+        // one minute ago. Only the real attempt may count, otherwise every run re-arms the
+        // cooldown and a busy workflow never evaluates again (Issue #68 P1-1 / P2-3).
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-old',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 10 * 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-old:s-1::1',
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: 'x',
+        });
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-skipped',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-skipped:s-1::1',
+          status: 'skipped',
+          reasonCode: 'min_interval',
+          reasonMessage: 'x',
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
+      },
+    );
+  });
+
+  it('lets a step-definition unlock break the minimum interval', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightSignals: {
+          repeatedMechanicalOps: false,
+          existingScriptCount: 1,
+          unlockedByDefinitionChange: true,
+        },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-previous',
+          attempt: 1,
+          insightFingerprint: 'other-evidence',
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('applied');
+        expect(llmCalls).toHaveLength(1);
+      },
+    );
+  });
+
+  it('brakes after two consecutive same-evidence failures and resets when the step fingerprint moved', async () => {
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      const fp = nodeFingerprint(graphWith(previousPackage()));
+      const insightRows = await db.select().from(skillRunInsights);
+      const evidence = insightFingerprint({
+        outcome: insightRows[0]!.outcome,
+        triggerReason: insightRows[0]!.triggerReason,
+        signals: insightRows[0]!.signals,
+        summary: insightRows[0]!.summary,
+      });
+      for (const index of [0, 1]) {
+        const runId = `run-failed-${String(index)}`;
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId,
+          attempt: 1,
+          insightFingerprint: evidence,
+          startedAt: new Date(Date.now() - 3600_000 - index * 1000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: `sea:${runId}:s-1::1`,
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: '失败',
+          gateSummary: { definitionFingerprint: fp },
+        });
+      }
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result).toEqual({ status: 'failed', reason: 'repair_brake' });
+      expect(llmCalls).toHaveLength(0);
+      const current = (await db.select().from(skillEvolutionAttempts)).find(
+        (row) => row.runId === 'run-1',
+      );
+      expect(current).toMatchObject({
+        status: 'failed',
+        reasonCode: 'repair_brake',
+        reasonMessage: '连续自动修复未解决，请人工介入检查',
+      });
+    });
+
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      const insightRows = await db.select().from(skillRunInsights);
+      const evidence = insightFingerprint({
+        outcome: insightRows[0]!.outcome,
+        triggerReason: insightRows[0]!.triggerReason,
+        signals: insightRows[0]!.signals,
+        summary: insightRows[0]!.summary,
+      });
+      for (const index of [0, 1]) {
+        const runId = `run-failed-old-${String(index)}`;
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId,
+          attempt: 1,
+          insightFingerprint: evidence,
+          startedAt: new Date(Date.now() - 3600_000 - index * 1000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: `sea:${runId}:s-1::1`,
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: '失败',
+          gateSummary: { definitionFingerprint: 'stale-fp' },
+        });
+      }
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result.status).toBe('applied');
+      expect(llmCalls).toHaveLength(1);
+    });
+  });
+
+  it('forwards Gate 3 replay inputDir and records a non-degraded attempt summary', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-evolve-replay-'));
+    try {
+      const dir = join(root, 'run-replay-s-1-1-abc');
+      await mkdir(join(dir, 'input', 'upstream'), { recursive: true });
+      await writeFile(join(dir, 'input', 'index.json'), '{"topic":"x"}', 'utf8');
+      await writeFile(join(dir, 'input', 'upstream', 'note.md'), '# note', 'utf8');
+      const runnerCalls: SkillSelfTestRequest[] = [];
+      await withEvolveHarness(
+        {
+          replies: [candidateReply()],
+          runId: 'run-replay',
+          workdirRoot: root,
+        },
+        async ({ deps, db, request }) => {
+          const result = await executeSkillEvolution(deps, request, {
+            selfTestRunner: okRunner(runnerCalls),
+          });
+          expect(result.status).toBe('applied');
+          expect(runnerCalls[0]?.replay?.inputDir).toBe(join(dir, 'input'));
+          const attempt = (await db.select().from(skillEvolutionAttempts))[0];
+          expect(attempt?.gateSummary?.degraded).toBeUndefined();
+          expect(attempt?.gateSummary?.manifestChecked).toBe(false);
+        },
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('records manifestChecked when the self-test reports a manifest check', async () => {
+    const runner: SkillSelfTestRunner = {
+      async run(request) {
+        return {
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          checks: [
+            ...Object.keys(request.scripts).map((script) => ({
+              script,
+              phase: 'smoke' as const,
+              ok: true,
+              exitCode: 0,
+            })),
+            { script: 'manifest.json', phase: 'manifest' as const, ok: true },
+          ],
+        };
+      },
+    };
+    await withEvolveHarness(
+      { replies: [candidateReply()] },
+      async ({ deps, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: runner });
+        expect(result.status).toBe('applied');
+        const attempt = (await db.select().from(skillEvolutionAttempts))[0];
+        expect(attempt?.gateSummary).toMatchObject({ manifestChecked: true, degraded: true });
+      },
+    );
+  });
+
+  it('recordSkillRunInsightsAtNodeEnd unlocks Case B and supersedes old pending on a fingerprint change', async () => {
+    const runId = 'run-unlock';
+    const graph = graphWith(previousPackage());
+    await withEvolveDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph,
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      await db.insert(runs).values({
+        id: runId,
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: blackboard,
+        status: 'succeeded',
+      });
+      await insertAppliedUnread(db, {
+        id: 'sep-applied-old-fp',
+        fingerprint: 'old-fp',
+        createdAt: new Date('2026-12-01T00:00:00Z'),
+      });
+      await insertPendingProposal(db, { id: 'sep-pending-old-fp', fingerprint: 'old-fp' });
+      await db.insert(sandboxResults).values({
+        runId,
+        nodeId: 's-1',
+        attempt: 1,
+        idempotencyKey: 'idem-unlock',
+        status: 'succeeded',
+        processSummary: {
+          version: 1,
+          steps: [],
+          retries: 0,
+          repeatedMechanicalOpsHint: true,
+        },
+      });
+      const insights = await recordSkillRunInsightsAtNodeEnd(db, {
+        runId,
+        workspaceId: 'ws-1',
+        nodeId: 's-1',
+        attempt: 1,
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variantId: 's-1-variant',
+        existingScriptCount: 1,
+        snapshotScriptCount: 0,
+        nodeOutcome: { status: 'succeeded' },
+      });
+      expect(insights?.signals.unlockedByDefinitionChange).toBe(true);
+      expect(insights?.signals.snapshotScriptCount).toBe(0);
+      expect(insights?.triggerReason).toBe('repeated_mechanical_ops');
+      const proposals = await db.select().from(skillEvolutionProposals);
+      expect(proposals.find((row) => row.id === 'sep-pending-old-fp')?.status).toBe('superseded');
+      expect(proposals.find((row) => row.id === 'sep-applied-old-fp')?.status).toBe('applied');
+      const saved = await db.select().from(skillRunInsights).where(eq(skillRunInsights.runId, runId));
+      expect(saved[0]?.signals.unlockedByDefinitionChange).toBe(true);
+      expect(saved[0]?.signals.snapshotScriptCount).toBe(0);
+    });
+  });
+});
+
+describe('F1c rework: unlock convergence and brake boundaries', () => {
+  const nodeFingerprintOf = (graph: GraphIR): string => {
+    const node = graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+    return computeStepDefinitionFingerprint(node);
+  };
+
+  it('does not unlock again after a no_change_needed evaluation for the same fingerprint (P1-1)', async () => {
+    const runId = 'run-nc-next';
+    const graph = graphWith(previousPackage());
+    await withEvolveDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph,
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      await db.insert(runs).values({
+        id: runId,
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: blackboard,
+        status: 'succeeded',
+      });
+      const currentFingerprint = nodeFingerprintOf(graph);
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-applied-old',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: previousPackage(),
+        proposedVariant: { skillMarkdown: PROPOSED_MARKDOWN, scripts: { 'collect.mjs': "process.stdout.write('ok');" } },
+        summary: '先前建议',
+        status: 'applied',
+        definitionFingerprint: 'old-fp',
+      });
+      await db.insert(skillEvolutionAttempts).values({
+        id: 'sea:run-prior:s-1::1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-prior',
+        attempt: 1,
+        status: 'skipped',
+        reasonCode: 'no_change_needed',
+        reasonMessage: '模型判断当前技能无需修改',
+        gateSummary: { definitionFingerprint: currentFingerprint },
+        createdAt: new Date(Date.now() - 60_000),
+        finishedAt: new Date(Date.now() - 60_000),
+      });
+      await db.insert(sandboxResults).values({
+        runId,
+        nodeId: 's-1',
+        attempt: 1,
+        idempotencyKey: 'idem-nc-next',
+        status: 'succeeded',
+        processSummary: {
+          version: 1,
+          steps: [],
+          retries: 0,
+          repeatedMechanicalOpsHint: true,
+        },
+      });
+      const insights = await recordSkillRunInsightsAtNodeEnd(db, {
+        runId,
+        workspaceId: 'ws-1',
+        nodeId: 's-1',
+        attempt: 1,
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variantId: 's-1-variant',
+        existingScriptCount: 1,
+        snapshotScriptCount: 0,
+        nodeOutcome: { status: 'succeeded' },
+      });
+      expect(insights?.signals.unlockedByDefinitionChange).toBe(false);
+      expect(insights?.triggerReason ?? null).toBeNull();
+    });
+  });
+
+  it('still enforces min_interval after a no_change_needed row even when unlock is flagged (P1-1)', async () => {
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        insightOutcome: 'succeeded',
+        insightTriggerReason: 'definition_changed',
+        insightSignals: {
+          repeatedMechanicalOps: true,
+          existingScriptCount: 1,
+          unlockedByDefinitionChange: true,
+        },
+      },
+      async ({ deps, db, llmCalls, request }) => {
+        const fp = nodeFingerprintOf(graphWith(previousPackage()));
+        const insightRows = await db.select().from(skillRunInsights);
+        const evidence = insightFingerprint({
+          outcome: insightRows[0]!.outcome,
+          triggerReason: insightRows[0]!.triggerReason,
+          signals: insightRows[0]!.signals,
+          summary: insightRows[0]!.summary,
+        });
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: 'run-nc',
+          attempt: 1,
+          insightFingerprint: evidence,
+          startedAt: new Date(Date.now() - 60_000),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: 'sea:run-nc:s-1::1',
+          status: 'skipped',
+          reasonCode: 'no_change_needed',
+          reasonMessage: '无需修改',
+          gateSummary: { definitionFingerprint: fp },
+        });
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result).toEqual({ status: 'skipped', reason: 'min_interval' });
+        expect(llmCalls).toHaveLength(0);
+      },
+    );
+  });
+
+  it('records definitionFingerprint on an exception failure (P1-6)', async () => {
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, request }) => {
+      const fp = nodeFingerprintOf(graphWith(previousPackage()));
+      const originalLoad = deps.workbench.load.bind(deps.workbench);
+      let loads = 0;
+      deps.workbench.load = async (workspaceId, graphId) => {
+        loads += 1;
+        if (loads === 2) throw new Error('draft load exploded');
+        return await originalLoad(workspaceId, graphId);
+      };
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result.status).toBe('failed');
+      const row = (await db.select().from(skillEvolutionAttempts)).find(
+        (attempt) => attempt.runId === 'run-1',
+      );
+      expect(row).toMatchObject({ status: 'failed', reasonCode: 'exception' });
+      expect(row?.gateSummary?.definitionFingerprint).toBe(fp);
+    });
+  });
+
+  it('resets the brake after a step edit changes the definition fingerprint (P1-6)', async () => {
+    const oldFp = nodeFingerprintOf(graphWith(previousPackage()));
+    const editedGraph = withVariant(graphWith(previousPackage()), {
+      skillMarkdown: `${PREVIOUS_MARKDOWN}\n\n## 人工改动\n\n只处理新格式。`,
+    });
+    const newFp = nodeFingerprintOf(editedGraph);
+    expect(newFp).not.toBe(oldFp);
+    await withEvolveHarness(
+      { replies: [candidateReply()], draftGraph: editedGraph },
+      async ({ deps, db, llmCalls, request }) => {
+        const insightRows = await db.select().from(skillRunInsights);
+        const evidence = insightFingerprint({
+          outcome: insightRows[0]!.outcome,
+          triggerReason: insightRows[0]!.triggerReason,
+          signals: insightRows[0]!.signals,
+          summary: insightRows[0]!.summary,
+        });
+        for (const index of [0, 1]) {
+          const runId = `run-exc-${String(index)}`;
+          await startSkillEvolutionAttempt(db, {
+            workspaceId: 'ws-1',
+            graphId: 'g-1',
+            nodeId: 's-1',
+            runId,
+            attempt: 1,
+            insightFingerprint: evidence,
+            startedAt: new Date(Date.now() - 3600_000 - index * 1000),
+          });
+          await finishSkillEvolutionAttempt(db, {
+            id: `sea:${runId}:s-1::1`,
+            status: 'failed',
+            reasonCode: 'exception',
+            reasonMessage: '优化执行异常：boom',
+            gateSummary: { definitionFingerprint: oldFp },
+          });
+        }
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).not.toBe('failed');
+        expect(llmCalls).toHaveLength(1);
+      },
+    );
+  });
+
+  it('does not accumulate old fp1 failures across an fp2 segment when the step reverts to fp1 (P1-6)', async () => {
+    const fp1 = nodeFingerprintOf(graphWith(previousPackage()));
+    const fp2 = nodeFingerprintOf(
+      withVariant(graphWith(previousPackage()), {
+        skillMarkdown: `${PREVIOUS_MARKDOWN}\n\n## 临时改动\n\n不同指纹。`,
+      }),
+    );
+    expect(fp2).not.toBe(fp1);
+    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, llmCalls, request }) => {
+      const insightRows = await db.select().from(skillRunInsights);
+      const evidence = insightFingerprint({
+        outcome: insightRows[0]!.outcome,
+        triggerReason: insightRows[0]!.triggerReason,
+        signals: insightRows[0]!.signals,
+        summary: insightRows[0]!.summary,
+      });
+      const seeds = [
+        { runId: 'run-fp1-a', fp: fp1, offset: 3600_000 },
+        { runId: 'run-fp1-b', fp: fp1, offset: 3500_000 },
+        { runId: 'run-fp2-newer', fp: fp2, offset: 100_000 },
+      ];
+      for (const seed of seeds) {
+        await startSkillEvolutionAttempt(db, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          runId: seed.runId,
+          attempt: 1,
+          insightFingerprint: evidence,
+          startedAt: new Date(Date.now() - seed.offset),
+        });
+        await finishSkillEvolutionAttempt(db, {
+          id: `sea:${seed.runId}:s-1::1`,
+          status: 'failed',
+          reasonCode: 'gate_failed',
+          reasonMessage: '失败',
+          gateSummary: { definitionFingerprint: seed.fp },
+        });
+      }
+      const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+      expect(result).not.toEqual({ status: 'failed', reason: 'repair_brake' });
+      expect(llmCalls).toHaveLength(1);
+    });
   });
 });

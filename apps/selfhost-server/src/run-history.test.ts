@@ -114,18 +114,33 @@ describe('listRunHistory paging', () => {
       },
       then: (resolve: (value: unknown) => unknown) => Promise.resolve(rows).then(resolve),
     };
-    // `runNumber` resolves through `runNumberFor`'s self-join count. That query is the only
-    // `select()` here that passes a column map, so its presence distinguishes it from the
-    // page load and the per-row approval reads (both of which call `select()` with no args).
+    // `runNumber` resolves through `runNumberFor`'s self-join count. Its column map is the
+    // only one carrying `total`, which distinguishes it from the page load and the per-row
+    // approval reads (both of which call `select()` with no args).
     const countChain = {
       from: () => countChain,
       innerJoin: () => countChain,
       where: () => Promise.resolve([{ total }]),
     };
+    // Issue #68: the per-page evolution-trigger count (`select({ runId, triggers })`). The
+    // paging tests only assert the page read, so it resolves empty.
+    const insightsChain = {
+      from: () => insightsChain,
+      where: () => insightsChain,
+      groupBy: () => Promise.resolve([]),
+    };
     return {
       config: { workspaceId: 'ws-1' },
       db: {
-        select: (fields?: unknown) => (fields === undefined ? chain : countChain),
+        select: (fields?: unknown) =>
+          fields === undefined
+            ? chain
+            : typeof fields === 'object' &&
+                fields !== null &&
+                'runId' in fields &&
+                'triggers' in fields
+              ? insightsChain
+              : countChain,
       },
       eventBus: { replayAfterSeq: async () => [] },
     } as unknown as Dependencies;
@@ -530,6 +545,53 @@ describe('listRunHistory status', () => {
   });
 });
 
+describe('listRunHistory evolutionTriggers (Issue #68)', () => {
+  it('counts the run insights that asked for evolution and omits runs without any', async () => {
+    await withDb(async (db, sqlClient) => {
+      await insertRun(sqlClient, {
+        id: 'r-1',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'succeeded',
+        createdAt: '2026-01-01T00:00:02.000000Z',
+      });
+      await insertRun(sqlClient, {
+        id: 'r-2',
+        workspaceId: 'ws-1',
+        graphId: 'graph-1',
+        status: 'succeeded',
+        createdAt: '2026-01-01T00:00:01.000000Z',
+      });
+      const insertInsight = async (
+        id: string,
+        runId: string,
+        triggerReason: string | null,
+      ): Promise<void> => {
+        await sqlClient`
+          INSERT INTO skill_run_insights (
+            id, workspace_id, run_id, node_id, attempt, skill_id, skill_version, outcome,
+            trigger_reason, summary, signals
+          ) VALUES (
+            ${id}, 'ws-1', ${runId}, 's-1', 1, 'writer', '1.0.0', 'succeeded',
+            ${triggerReason}, '{}'::jsonb, '{}'::jsonb
+          )
+        `;
+      };
+      await insertInsight('i-1', 'r-1', 'tool_error');
+      await insertInsight('i-2', 'r-1', 'repeated_mechanical_ops');
+      // A recorded insight that triggered nothing must not be counted.
+      await insertInsight('i-3', 'r-1', null);
+      await insertInsight('i-4', 'r-2', null);
+
+      const response = await listRunHistory(historyDeps(db), { graphId: 'graph-1', limit: '10' });
+      expect(response.runs.map((entry) => [entry.runId, entry.evolutionTriggers])).toEqual([
+        ['r-1', 2],
+        ['r-2', undefined],
+      ]);
+    });
+  });
+});
+
 /** A single-step graph, for checkpoint status tests that emit only step-node events. */
 function stepOnlyGraph(): GraphIR {
   return {
@@ -640,6 +702,23 @@ const DDL = [
     "idempotency_key" text NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT "approvals_run_id_node_id_item_key_attempt_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
+  )`,
+  // Issue #68: the run-history evolution tag counts these rows' non-null `trigger_reason`.
+  `CREATE TABLE "skill_run_insights" (
+    "id" text PRIMARY KEY NOT NULL,
+    "workspace_id" text NOT NULL,
+    "run_id" text NOT NULL,
+    "node_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL,
+    "attempt" integer NOT NULL,
+    "skill_id" text NOT NULL,
+    "skill_version" text NOT NULL,
+    "variant_id" text,
+    "outcome" text NOT NULL,
+    "trigger_reason" text,
+    "summary" jsonb NOT NULL,
+    "signals" jsonb NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
 ];
 

@@ -103,6 +103,11 @@ export interface RunNodeView {
    * even though the run had clearly not re-executed the step.
    */
   fromCache?: boolean;
+  /**
+   * 命中缓存时，该产物原本所属的 run id（仅 `fromCache` 为 true 且可追溯时存在）。
+   * 供 UI 标注「复用第 N 次运行的结果」。
+   */
+  cacheSourceRunId?: string;
   /** Why the node did not run, when `state === 'skipped'`. */
   skipReason?: string;
   error?: string;
@@ -952,6 +957,11 @@ export interface RunHistoryEntry extends RunSummary {
   favorite?: boolean;
   /** When the run was locked (Issue #52), or null. Locked runs refuse DELETE (409). */
   lockedAt?: string | null;
+  /**
+   * 本 run 请求过技能优化的次数（口径：`skill_run_insights` 中该 run 带的触发请求数，
+   * 不是已生效提案数）。缺省/0 表示本 run 没有触发过优化。
+   */
+  evolutionTriggers?: number;
 }
 
 export interface ListRunsResponse {

@@ -26,6 +26,7 @@ import type {
   ProxyProtocol,
   ProxyRuleScope,
   ReasoningEffort,
+  SkillEvolutionAttemptStatus,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
   SkillRunOutcome,
@@ -769,8 +770,9 @@ export const buildEvents = pgTable(
  *
  * `baseRevision` is the draft revision the proposal was computed against;
  * `preChangeRevision` the revision right before the apply landed (the pushed undo row's
- * revision). `status` is a closed set: `pending` | `applied` | `rejected` (a restore marks
- * the applied row `rejected` because it is no longer in effect).
+ * revision). `status` is a closed set: `pending` | `applied` | `rejected` | `superseded` |
+ * `rolled_back` (a restore marks the applied row `rolled_back` because it is no longer in
+ * effect; a newer pending/apply supersedes the older pending row).
  */
 export const skillEvolutionProposals = pgTable(
   'skill_evolution_proposals',
@@ -793,6 +795,17 @@ export const skillEvolutionProposals = pgTable(
      * so it is skipped instead of producing a second, near-identical evolution.
      */
     insightFingerprint: text('insight_fingerprint'),
+    /** Read marker for the records drawer (Issue #68); `null` means unread. */
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
+    /** Step-definition fingerprint when generated; gates accept re-check and fingerprint unlock. */
+    definitionFingerprint: text('definition_fingerprint'),
+    /**
+     * The variant baseline frozen in the run snapshot this proposal came from (Issue #68).
+     * `previous_variant` stays the real pre-apply draft package.
+     */
+    baseVariant: jsonb('base_variant').$type<SkillVariantPackage>(),
+    /** Attempt that produced this proposal, pointing at `skill_evolution_attempts.id`. */
+    sourceAttemptId: text('source_attempt_id'),
     status: text('status').$type<SkillEvolutionProposalStatus>().notNull().default('pending'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -803,6 +816,48 @@ export const skillEvolutionProposals = pgTable(
       table.nodeId,
       table.status,
     ),
+  ],
+);
+
+/**
+ * One execution attempt of the evolution engine for a `(run, node, attempt, itemKey)`
+ * (Issue #68).
+ *
+ * Carries the execution state (`running | applied | pending | failed | skipped`), the source
+ * run (proposals themselves have no `run_id`), the operator-facing failure/skip reason, gate
+ * outcome, and the `insight_fingerprint` the repair brake counts consecutive failures on.
+ */
+export const skillEvolutionAttempts = pgTable(
+  'skill_evolution_attempts',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    runId: text('run_id').notNull(),
+    attempt: integer('attempt').notNull(),
+    itemKey: text('item_key').notNull().default(''),
+    status: text('status').$type<SkillEvolutionAttemptStatus>().notNull(),
+    reasonCode: text('reason_code'),
+    reasonMessage: text('reason_message'),
+    gateStatus: text('gate_status'),
+    gateSummary: jsonb('gate_summary').$type<Record<string, unknown>>(),
+    insightFingerprint: text('insight_fingerprint'),
+    rounds: integer('rounds'),
+    durationMs: integer('duration_ms'),
+    /** Read marker for the records drawer (Issue #68, 0023); `null` means unread. */
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('skill_evolution_attempts_graph_node_created_idx').on(
+      table.graphId,
+      table.nodeId,
+      table.createdAt.desc(),
+    ),
+    index('skill_evolution_attempts_run_idx').on(table.runId),
+    index('skill_evolution_attempts_workspace_status_idx').on(table.workspaceId, table.status),
   ],
 );
 

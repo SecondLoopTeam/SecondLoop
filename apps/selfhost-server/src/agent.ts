@@ -822,6 +822,18 @@ export const PRIVATE_STEP_TUNING_RULES: readonly string[] = [
 ];
 
 /**
+ * The port field contract (`requiredFields`) shared verbatim by the one-shot builder and the
+ * streaming chat prompts. Only declarations on both ends are compared deterministically, so a
+ * downstream need left out of `inputs[].dataType.requiredFields` is silently unchecked.
+ */
+export const REQUIRED_FIELDS_CONTRACT_RULES: readonly string[] = [
+  '端口字段契约（requiredFields，只检查两端都声明的字段）：',
+  '- 若某步骤的指令/输出需要用到上游产物中的具体字段（例如表格要「链接」列），必须把该字段写进这个步骤对应输入端口 `inputs[].dataType.requiredFields`，不能只写在 prompt/objective 文字里。',
+  '- 数组元素内部的字段统一用路径写法 `videos[].link`（`[]` 表示数组元素内部，不写 `videos.link`）；值只能是 5 种类型之一：string、number、boolean、array、object。',
+  '- 上游步骤若承诺产出这些字段，应同步写入自己对应输出端口 `outputs[].dataType.requiredFields`（两端都声明才会做字段缺口检查；上游只声明父级 `videos` 不算满足 `videos[].link`，需声明同一路径或更具体的后代路径）。',
+];
+
+/**
  * The "可用账号连接" block shared by the one-shot and streaming agents, so both tell the model
  * the same thing: browser steps need no pre-bound account by default (login state is matched
  * and reused by site domain at run time), and only an explicit operator request binds a real
@@ -1589,6 +1601,8 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     ...OBJECTIVE_FIDELITY_RULES,
     '',
     ...PRIVATE_STEP_TUNING_RULES,
+    '',
+    ...REQUIRED_FIELDS_CONTRACT_RULES,
     '',
     'Well-formedness rules (the resulting graph is validated; a violation rejects the whole proposal):',
     '- The graph must contain at least one ENTRY artifact: an artifact node that no edge feeds (normally with a sourceInput) and that feeds a downstream step. Without one the graph cannot start running.',

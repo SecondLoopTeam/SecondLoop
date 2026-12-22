@@ -13,7 +13,13 @@ import {
   type SkillSummary,
   type StepNode,
 } from '@secondloop/core';
-import { proposeMutations, runBuildAgent, sanitizeMutations, PRIVATE_STEP_TUNING_RULES } from './agent.js';
+import {
+  proposeMutations,
+  runBuildAgent,
+  sanitizeMutations,
+  PRIVATE_STEP_TUNING_RULES,
+  REQUIRED_FIELDS_CONTRACT_RULES,
+} from './agent.js';
 import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 import { listProvenanceSkills } from './skills.js';
 
@@ -276,6 +282,18 @@ describe('proposeMutations prompt — objective field fidelity', () => {
     expect(prompt.indexOf('Hard rules:')).toBeLessThan(prompt.indexOf(rules));
     // Generic across sites: no site name or fabricated field key baked into the rule.
     expect(rules).not.toMatch(/douyin|抖音|publishTime|publish_time/iu);
+  });
+
+  it('renders the port requiredFields contract with the canonical array-element path syntax', async () => {
+    const prompt = await capture('把点赞报告转成 Markdown 表格，包含链接列');
+    const rules = REQUIRED_FIELDS_CONTRACT_RULES.join('\n');
+    expect(prompt).toContain(rules);
+    expect(rules).toContain('inputs[].dataType.requiredFields');
+    expect(rules).toContain('outputs[].dataType.requiredFields');
+    expect(rules).toContain('videos[].link');
+    for (const kind of ['string', 'number', 'boolean', 'array', 'object']) {
+      expect(rules).toContain(kind);
+    }
   });
 
   it('renders the private-step tuning rule so objective and private skillMarkdown stay consistent', async () => {

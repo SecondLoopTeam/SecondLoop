@@ -93,6 +93,7 @@ export function createSelfhostDurableRunner(
         trialScope,
         itemSeedKeys,
         frozenLists,
+        forceExecuteNodeIds,
       } = params;
 
       const inserted = await insertOnce(() =>
@@ -145,6 +146,8 @@ export function createSelfhostDurableRunner(
           ...(trialScope === undefined ? {} : { trialScope }),
           ...(itemSeedKeys === undefined ? {} : { itemSeedKeys }),
           ...(frozenLists === undefined ? {} : { frozenLists }),
+          // Same reasoning as `scope`: event-only per-delivery fact, never a run column.
+          ...(forceExecuteNodeIds === undefined ? {} : { forceExecuteNodeIds }),
         },
       });
     },

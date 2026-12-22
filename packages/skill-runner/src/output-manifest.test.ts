@@ -4,7 +4,15 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { MEDIA_EXTENSIONS, MEDIA_MIME_TYPES } from '@secondloop/core';
 import type { ArtifactType } from '@secondloop/core';
-import { collectOutput, OutputManifestError, validateOutputManifest } from './output-manifest.js';
+import {
+  OUTPUT_MANIFEST_CONTRACT,
+  collectOutput,
+  describeManifestContract,
+  humanizeManifestError,
+  manifestExample,
+  OutputManifestError,
+  validateOutputManifest,
+} from './output-manifest.js';
 
 /**
  * Path-safety tests run against a real temporary directory and real symlinks — mocking the
@@ -184,6 +192,12 @@ describe('collectOutput — structural validation', () => {
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/schemaVersion must be 1/);
   });
 
+  it('rejects a summary written as an object', async () => {
+    await writeManifest(manifestWith([], { summary: { run: 1, videos: [] } }));
+
+    await expect(collectOutput({ outputDir })).rejects.toThrowError(/summary must be a string/);
+  });
+
   it('rejects an empty mimeType', async () => {
     await writeFile(join(outputDir, 'story.md'), 'hello', 'utf8');
     await writeManifest(manifestWith([artifact('story.md', { mimeType: '   ' })]));
@@ -304,6 +318,85 @@ describe('collectOutput — structural validation', () => {
 
     await rm(join(outputDir, 'manifest.json'));
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/cannot read output manifest/);
+  });
+});
+
+describe('manifest contract single source', () => {
+  it('exposes the keys, types, enum and required flags in one contract', () => {
+    expect(OUTPUT_MANIFEST_CONTRACT.schemaVersion).toMatchObject({
+      key: 'schemaVersion',
+      type: 'number',
+      required: true,
+      const: 1,
+    });
+    expect(OUTPUT_MANIFEST_CONTRACT.summary).toMatchObject({
+      key: 'summary',
+      type: 'string',
+      required: true,
+    });
+    expect(OUTPUT_MANIFEST_CONTRACT.artifacts).toMatchObject({
+      key: 'artifacts',
+      type: 'array',
+      required: true,
+    });
+    expect(Object.keys(OUTPUT_MANIFEST_CONTRACT.artifacts.items)).toEqual([
+      'relativePath',
+      'type',
+      'mimeType',
+    ]);
+    expect(OUTPUT_MANIFEST_CONTRACT.artifacts.items['type']?.enum).toEqual([
+      'markdown',
+      'text',
+      'json',
+      'image',
+      'audio',
+      'video',
+      'bundle',
+    ]);
+  });
+
+  it('describes the contract and provides a complete valid example', () => {
+    expect(describeManifestContract()).toContain('summary: string');
+    expect(describeManifestContract()).toContain('纯文本，不要写对象');
+    expect(describeManifestContract()).toContain('relativePath, type, mimeType');
+    expect(describeManifestContract()).toContain(
+      'markdown, text, json, image, audio, video, bundle',
+    );
+    const example = JSON.parse(manifestExample()) as Record<string, unknown>;
+    expect(example).toMatchObject({
+      schemaVersion: 1,
+      summary: expect.any(String),
+      artifacts: [
+        {
+          relativePath: expect.any(String),
+          type: expect.any(String),
+          mimeType: expect.any(String),
+        },
+      ],
+    });
+  });
+});
+
+describe('humanizeManifestError', () => {
+  it('maps each known manifest rejection to a Chinese main sentence', () => {
+    expect(
+      humanizeManifestError('/workspace/output/manifest.json: summary must be a string'),
+    ).toBe('结果清单的 summary 必须是纯文本字符串，当前写成了对象');
+    expect(
+      humanizeManifestError('/workspace/output/manifest.json: schemaVersion must be 1, got 2'),
+    ).toBe('结果清单的 schemaVersion 必须是 1');
+    expect(
+      humanizeManifestError('/workspace/output/manifest.json: artifacts must be an array'),
+    ).toBe('结果清单的 artifacts 必须是数组');
+    expect(
+      humanizeManifestError(
+        '/workspace/output/manifest.json: cannot read output manifest: ENOENT: no such file',
+      ),
+    ).toBe('没有找到 /workspace/output/manifest.json，本次步骤没有产出结果清单');
+  });
+
+  it('leaves an unknown message unchanged for fallback handling', () => {
+    expect(humanizeManifestError('some other error')).toBe('some other error');
   });
 });
 

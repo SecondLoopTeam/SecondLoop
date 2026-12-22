@@ -247,7 +247,7 @@ describe('direction A interaction regressions', () => {
     );
 
     // The bolt is drawn as <CardIcon name="bolt" />; a second literal ⚡ would double it.
-    expect(cached).toContain('缓存命中');
+    expect(cached).toContain('已复用缓存结果（未重跑）');
     expect(cached).not.toContain('\u26a1');
     // Both the footer button and the floating bar trigger carry this card's id, so a press on
     // another card's trigger can be told apart and closes this switcher.

@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · AI 工作流工作台</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-container": "#a65900",
+            "on-secondary-container": "#007230",
+            "on-secondary-fixed-variant": "#005320",
+            "on-surface-variant": "#434655",
+            "inverse-on-surface": "#eef0ff",
+            "on-tertiary-fixed": "#2f1500",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-primary-container": "#eeefff",
+            "on-surface": "#131b2e",
+            "on-primary": "#ffffff",
+            "primary-container": "#2563eb",
+            "secondary": "#006e2d",
+            "error": "#ba1a1a",
+            "on-tertiary-container": "#ffede1",
+            "primary-fixed": "#dbe1ff",
+            "on-secondary-fixed": "#002109",
+            "tertiary": "#824500",
+            "background": "#faf8ff",
+            "secondary-container": "#7cf994",
+            "surface-tint": "#0053db",
+            "outline-variant": "#c3c6d7",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "outline": "#737686",
+            "primary": "#004ac6",
+            "secondary-fixed": "#7ffc97",
+            "tertiary-fixed": "#ffdcc3",
+            "surface-container-high": "#e2e7ff",
+            "error-container": "#ffdad6",
+            "surface-container-lowest": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "on-error": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "on-background": "#131b2e",
+            "surface-dim": "#d2d9f4",
+            "on-primary-fixed": "#00174b",
+            "inverse-surface": "#283044",
+            "on-error-container": "#93000a",
+            "on-tertiary": "#ffffff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-container-low": "#f2f3ff",
+            "inverse-primary": "#b4c5ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-secondary": "#ffffff",
+            "surface-bright": "#faf8ff",
+            "surface-container": "#eaedff",
+            "surface": "#faf8ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "label-sm": ["Inter", "sans-serif"],
+            "headline-sm": ["Inter", "sans-serif"],
+            "headline-md": ["Inter", "sans-serif"],
+            "body-md": ["Inter", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "label-md": ["Inter", "sans-serif"],
+            "title-md": ["Inter", "sans-serif"],
+            "body-sm": ["Inter", "sans-serif"],
+            "headline-lg": ["Inter", "sans-serif"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .scrollbar-thin::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    .scrollbar-thin::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .scrollbar-thin::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 9999px;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] font-body-md text-body-md antialiased overflow-hidden select-none">
+<!-- 1. 顶部导航栏 (48px 高，#111827，底边 1px solid #263147) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-[#111827] border-b border-[#263147] docked full-width top-0">
+<!-- 左侧：Brand + 工作流切换 + 运行历史下拉 -->
+<div class="flex items-center gap-space-md">
+<!-- Brand -->
+<div class="flex items-center gap-space-sm pr-space-sm">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-[#ffffff]">
+<span class="material-symbols-outlined text-[16px]">all_inclusive</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-px bg-[#263147]"></div>
+<!-- 工作流切换下拉 -->
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] hover:bg-[#263147]/60 text-[#f1f5f9] font-label-md text-label-md transition-all duration-150 active:scale-95" type="button">
+<span class="w-2 h-2 rounded-full bg-[#4ade80]"></span>
+<span>竞品视频数据采集流</span>
+<span class="material-symbols-outlined text-[16px] text-[#aebccd]">expand_more</span>
+</button>
+<!-- 运行历史下拉按钮（处于展开激活态） -->
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#172554] text-[#93c5fd] border border-[#2563eb]/50 font-label-md text-label-md font-semibold transition-all duration-150 active:scale-95" id="run-history-trigger" type="button">
+<span class="material-symbols-outlined text-[15px]">history</span>
+<span class="font-mono-md text-mono-md">Run #12</span>
+<span class="material-symbols-outlined text-[16px]">expand_less</span>
+</button>
+</div>
+<!-- 右侧：操作按钮群 -->
+<div class="flex items-center gap-space-sm">
+<!-- 运行 / 停止 -->
+<div class="flex items-center gap-1.5">
+<button class="flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-[#ffffff] font-label-md text-label-md transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+<button class="flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] hover:bg-[#263147]/60 text-[#f1f5f9] font-label-md text-label-md transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">stop</span>
+<span>停止</span>
+</button>
+</div>
+<div class="h-4 w-px bg-[#263147] mx-0.5"></div>
+<!-- 技能优化动态（激活态） -->
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#172554] text-[#93c5fd] border border-[#2563eb]/50 font-label-md text-label-md font-semibold transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">auto_awesome</span>
+<span>技能优化动态</span>
+<span class="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-[#2563eb] text-[#ffffff] font-mono-sm text-mono-sm font-semibold">2</span>
+</button>
+<!-- 整理画布 & 交付物 -->
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] hover:bg-[#263147]/60 text-[#f1f5f9] font-label-md text-label-md transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]">account_tree</span>
+<span>整理画布</span>
+</button>
+<button class="flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] hover:bg-[#263147]/60 text-[#f1f5f9] font-label-md text-label-md transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]">inventory_2</span>
+<span>交付物 (3)</span>
+</button>
+<div class="h-4 w-px bg-[#263147] mx-0.5"></div>
+<!-- 明暗切换与设置图标 -->
+<button class="flex items-center justify-center w-7 h-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] transition-all duration-150 active:scale-95" title="切换明暗主题" type="button">
+<span class="material-symbols-outlined text-[18px]">light_mode</span>
+</button>
+<button class="flex items-center justify-center w-7 h-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] transition-all duration-150 active:scale-95" title="工作台设置" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧点阵画布 + 右侧停靠抽屉 -->
+<main class="relative flex w-full h-[calc(100vh-48px)] overflow-hidden">
+<!-- 2. 左侧点阵画布背景 -->
+<section class="relative flex-1 h-full dot-grid-canvas overflow-hidden">
+<!-- 锚定在顶栏「Run #12」按钮下方展开的「运行历史」下拉菜单浮层 -->
+<div class="absolute left-[292px] top-2 w-[340px] bg-[#1e293b] border border-[#263147] rounded-xl shadow-[0_8px_24px_rgba(0,0,0,0.45)] z-30 overflow-hidden" id="run-history-popover">
+<div class="px-space-md py-2 border-b border-[#263147] bg-[#0f172a]/70 flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-[#aebccd] font-semibold">最近运行记录</span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">共 12 次</span>
+</div>
+<div class="divide-y divide-[#263147]">
+<!-- 记录 1 -->
+<div class="px-space-md py-2.5 bg-[#172554]/50 hover:bg-[#172554]/70 cursor-pointer transition-colors">
+<div class="flex items-center justify-between mb-1">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#4ade80]"></span>
+<span class="font-mono-md text-mono-md font-semibold text-[#f1f5f9]">Run #12</span>
+<span class="font-body-sm text-body-sm text-[#aebccd]">· 刚刚 · 已完成</span>
+</div>
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">check</span>
+</div>
+<div class="pl-3.5">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm">
+<span>✨ 触发了 2 次技能优化</span>
+</span>
+</div>
+</div>
+<!-- 记录 2 -->
+<div class="px-space-md py-2.5 hover:bg-[#263147]/40 cursor-pointer transition-colors">
+<div class="flex items-center justify-between mb-1">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#fca5a5]"></span>
+<span class="font-mono-md text-mono-md font-semibold text-[#f1f5f9]">Run #11</span>
+<span class="font-body-sm text-body-sm text-[#aebccd]">· 18 分钟前 · 部分失败</span>
+</div>
+</div>
+<div class="pl-3.5">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#2c1518] text-[#fca5a5] font-label-sm text-label-sm">
+<span>触发了 1 次优化（失败）</span>
+</span>
+</div>
+</div>
+<!-- 记录 3 -->
+<div class="px-space-md py-2.5 hover:bg-[#263147]/40 cursor-pointer transition-colors">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#4ade80]"></span>
+<span class="font-mono-md text-mono-md font-semibold text-[#f1f5f9]">Run #10</span>
+<span class="font-body-sm text-body-sm text-[#aebccd]">· 昨天 16:40 · 已完成</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 画布节点连线 SVG -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+<path d="M 330 220 C 385 220, 385 280, 440 280" fill="none" stroke="#475569" stroke-width="1.5"></path>
+<path d="M 680 280 C 735 280, 735 420, 440 480" fill="none" stroke="#334155" stroke-dasharray="4 4" stroke-width="1.5"></path>
+<path d="M 330 480 C 385 480, 385 480, 440 480" fill="none" stroke="#475569" stroke-width="1.5"></path>
+</svg>
+<!-- 画布节点卡片 1：采集博主主页视频 -->
+<div class="absolute left-[90px] top-[150px] w-[240px] bg-[#1e293b] border border-[#263147] rounded-xl shadow-sm overflow-hidden">
+<div class="h-8 px-2.5 bg-[#0f172a]/60 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">video_library</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">采集博主主页视频</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] font-mono-sm text-mono-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#2563eb] animate-pulse"></span>
+            优化中
+          </span>
+</div>
+<div class="p-2.5 space-y-1.5">
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#aebccd]">
+<span>OUT: video_urls[]</span>
+<span>24 items</span>
+</div>
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#aebccd]">
+<span>耗时</span>
+<span class="text-[#f1f5f9]">1.4s</span>
+</div>
+</div>
+</div>
+<!-- 画布节点卡片 2：抓取视频点赞 (当前选中关联节点) -->
+<div class="absolute left-[440px] top-[210px] w-[240px] bg-[#1e293b] border-2 border-[#2563eb] rounded-xl shadow-[0_0_0_3px_rgba(37,99,235,0.22)] overflow-hidden">
+<div class="h-8 px-2.5 bg-[#172554]/60 border-b border-[#2563eb]/30 flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">thumb_up</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">抓取视频点赞</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+            已自动生效
+          </span>
+</div>
+<div class="p-2.5 space-y-1.5">
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#aebccd]">
+<span>SCRIPT</span>
+<span class="text-[#93c5fd] font-medium">fetch_likes.mjs</span>
+</div>
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#aebccd]">
+<span>平均耗时</span>
+<span class="text-[#4ade80] font-semibold">2.1s (-88%)</span>
+</div>
+</div>
+</div>
+<!-- 画布节点卡片 3：清洗评论区热词 -->
+<div class="absolute left-[90px] top-[410px] w-[240px] bg-[#1e293b] border border-[#263147] rounded-xl shadow-sm overflow-hidden">
+<div class="h-8 px-2.5 bg-[#0f172a]/60 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#fbbf24]">cleaning_services</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">清洗评论区热词</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#2a1f10] text-[#fbbf24] font-mono-sm text-mono-sm">
+            待确认
+          </span>
+</div>
+<div class="p-2.5 space-y-1.5">
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#aebccd]">
+<span>OUT: keywords[]</span>
+<span>142 terms</span>
+</div>
+</div>
+</div>
+<!-- 画布节点卡片 4：生成竞品洞察报告 -->
+<div class="absolute left-[440px] top-[410px] w-[240px] bg-[#1e293b] border border-[#fca5a5]/40 rounded-xl shadow-sm overflow-hidden">
+<div class="h-8 px-2.5 bg-[#2c1518]/70 border-b border-[#fca5a5]/20 flex items-center justify-between">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#fca5a5]">analytics</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">生成竞品洞察报告</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#2c1518] text-[#fca5a5] font-mono-sm text-mono-sm">
+            优化失败
+          </span>
+</div>
+<div class="p-2.5 space-y-1.5">
+<div class="flex items-center justify-between font-mono-sm text-mono-sm text-[#fca5a5]">
+<span>ERROR</span>
+<span>Missing field: author_id</span>
+</div>
+</div>
+</div>
+<!-- 左下角画布缩放控制浮层 -->
+<div class="absolute left-4 bottom-4 flex items-center gap-1 bg-[#1e293b] border border-[#263147] rounded-lg px-2 py-1 shadow-sm">
+<button class="w-6 h-6 flex items-center justify-center rounded hover:bg-[#263147] text-[#aebccd]" type="button">
+<span class="material-symbols-outlined text-[16px]">remove</span>
+</button>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9] px-1.5">100%</span>
+<button class="w-6 h-6 flex items-center justify-center rounded hover:bg-[#263147] text-[#aebccd]" type="button">
+<span class="material-symbols-outlined text-[16px]">add</span>
+</button>
+<div class="w-px h-3.5 bg-[#263147] mx-1"></div>
+<button class="w-6 h-6 flex items-center justify-center rounded hover:bg-[#263147] text-[#aebccd]" title="适应画布" type="button">
+<span class="material-symbols-outlined text-[16px]">fit_screen</span>
+</button>
+</div>
+</section>
+<!-- 3. 右侧停靠「技能优化记录」抽屉 (宽 520px，全高紧贴顶栏下方) -->
+<aside class="w-[520px] shrink-0 h-full bg-[#111827] border-l border-[#263147] flex flex-col z-20 shadow-[-4px_0_16px_rgba(0,0,0,0.35)]">
+<!-- 抽屉头部 -->
+<div class="h-12 px-space-lg border-b border-[#263147] flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<h2 class="font-headline-sm text-headline-sm font-semibold text-[#f1f5f9]">技能优化记录</h2>
+<span class="px-2 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm font-semibold">2 条未读</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px]">done_all</span>
+<span>全部标为已读</span>
+</button>
+<button class="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] transition-colors" title="关闭抽屉" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 上半部分：状态筛选与记录列表区 -->
+<div class="border-b border-[#263147] flex flex-col shrink-0">
+<!-- 筛选胶囊栏 -->
+<div class="px-space-lg py-2 bg-[#0f172a]/50 border-b border-[#263147] flex items-center gap-1.5">
+<button class="filter-pill px-2.5 py-1 rounded-full bg-[#2563eb] text-[#ffffff] font-label-sm text-label-sm font-medium transition-colors" type="button">全部</button>
+<button class="filter-pill px-2.5 py-1 rounded-full bg-[#1e293b] border border-[#263147] text-[#aebccd] hover:bg-[#263147] font-label-sm text-label-sm transition-colors" type="button">未读</button>
+<button class="filter-pill px-2.5 py-1 rounded-full bg-[#1e293b] border border-[#263147] text-[#aebccd] hover:bg-[#263147] font-label-sm text-label-sm transition-colors" type="button">待确认</button>
+<button class="filter-pill px-2.5 py-1 rounded-full bg-[#1e293b] border border-[#263147] text-[#aebccd] hover:bg-[#263147] font-label-sm text-label-sm transition-colors" type="button">已忽略·已过期</button>
+</div>
+<!-- 5 条状态清晰的记录列表 -->
+<div class="max-h-[290px] overflow-y-auto scrollbar-thin divide-y divide-[#263147]"><div class="px-space-lg py-2.5 hover:bg-[#1e293b]/60 cursor-pointer flex items-start gap-2.5 transition-colors"><div class="flex-1 min-w-0"><div class="flex items-center justify-between gap-2 mb-0.5"><div class="flex items-center gap-1.5 truncate"><span class="font-title-md text-title-md text-[#f1f5f9] truncate">采集博主主页视频</span><span class="font-mono-sm text-mono-sm text-[#8a97a8]">· Run #12</span></div><div class="flex items-center gap-2 shrink-0"><span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm font-medium"><span class="w-1.5 h-1.5 rounded-full bg-[#2563eb] animate-pulse"></span>优化中</span><span class="font-body-sm text-body-sm text-[#8a97a8]">刚刚</span></div></div><p class="font-body-sm text-body-sm text-[#aebccd] truncate">正在后台优化技能…</p></div></div><div class="px-space-lg py-2.5 bg-[#1e293b] border-l-2 border-l-[#2563eb] cursor-pointer flex items-start gap-2.5"><span class="w-2 h-2 rounded-full bg-[#2563eb] mt-1.5 shrink-0" title="未读"></span><div class="flex-1 min-w-0"><div class="flex items-center justify-between gap-2 mb-0.5"><div class="flex items-center gap-1.5 truncate"><span class="font-title-md text-title-md text-[#f1f5f9] truncate">抓取视频点赞</span><span class="font-mono-sm text-mono-sm text-[#8a97a8]">· Run #12</span></div><div class="flex items-center gap-2 shrink-0"><span class="px-1.5 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm font-medium">已自动生效</span><span class="font-body-sm text-body-sm text-[#8a97a8]">2 分钟前</span></div></div><p class="font-body-sm text-body-sm text-[#aebccd] truncate">沉淀伴随脚本 fetch_likes.mjs，平均耗时从 18s 降至 2.1s</p></div></div><div class="px-space-lg py-2.5 hover:bg-[#1e293b]/60 cursor-pointer flex items-start gap-2.5 transition-colors"><span class="w-2 h-2 rounded-full bg-[#2563eb] mt-1.5 shrink-0" title="未读异常"></span><div class="flex-1 min-w-0"><div class="flex items-center justify-between gap-2 mb-0.5"><div class="flex items-center gap-1.5 truncate"><span class="font-title-md text-title-md text-[#f1f5f9] truncate">生成竞品洞察报告</span><span class="font-mono-sm text-mono-sm text-[#8a97a8]">· Run #11</span></div><div class="flex items-center gap-2 shrink-0"><span class="px-1.5 py-0.5 rounded bg-[#2c1518] text-[#fca5a5] font-label-sm text-label-sm font-medium">优化失败</span><span class="font-body-sm text-body-sm text-[#8a97a8]">18 分钟前</span></div></div><p class="font-body-sm text-body-sm text-[#aebccd] truncate">连续 2 次自动修复仍报字段缺失，已暂停自动优化，请人工介入检查</p></div></div><div class="px-space-lg py-2.5 hover:bg-[#1e293b]/60 cursor-pointer flex items-start gap-2.5 transition-colors"><span class="w-2 h-2 rounded-full bg-transparent mt-1.5 shrink-0"></span><div class="flex-1 min-w-0"><div class="flex items-center justify-between gap-2 mb-0.5"><div class="flex items-center gap-1.5 truncate"><span class="font-title-md text-title-md text-[#f1f5f9] truncate">清洗评论区热词</span><span class="font-mono-sm text-mono-sm text-[#8a97a8]">· Run #10</span></div><div class="flex items-center gap-2 shrink-0"><span class="px-1.5 py-0.5 rounded bg-[#2a1f10] text-[#fbbf24] font-label-sm text-label-sm font-medium">待确认</span><span class="font-body-sm text-body-sm text-[#8a97a8]">昨天 16:40</span></div></div><p class="font-body-sm text-body-sm text-[#aebccd] truncate">检测到并行手动编辑，已降级为待确认建议</p></div></div><div class="px-space-lg py-2.5 hover:bg-[#1e293b]/60 cursor-pointer flex items-start gap-2.5 transition-colors"><span class="w-2 h-2 rounded-full bg-transparent mt-1.5 shrink-0"></span><div class="flex-1 min-w-0"><div class="flex items-center justify-between gap-2 mb-0.5"><div class="flex items-center gap-1.5 truncate"><span class="font-title-md text-title-md text-[#f1f5f9] truncate">导出结构化摘要</span><span class="font-mono-sm text-mono-sm text-[#8a97a8]">· Run #9</span></div><div class="flex items-center gap-2 shrink-0"><span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#cbd5e1] font-label-sm text-label-sm font-medium">已回退</span><span class="font-body-sm text-body-sm text-[#8a97a8]">昨天 11:20</span></div></div><p class="font-body-sm text-body-sm text-[#aebccd] truncate">已恢复至上一版技能配置</p></div></div></div>
+</div>
+<!-- 下半部分：选中记录详情与精准 Diff 对比区 -->
+<div class="flex-1 flex flex-col min-h-0 bg-[#111827]">
+<!-- 文件切换标签页 -->
+<div class="px-space-lg pt-2 border-b border-[#263147] flex items-center gap-1 bg-[#0f172a]/50 shrink-0"><button class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-t-lg text-[#aebccd] hover:text-[#f1f5f9] font-label-sm text-label-sm border-b-2 border-transparent whitespace-nowrap" type="button"><span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24] shrink-0"></span><span>SKILL.md</span></button><button class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-t-lg bg-[#0f172a] text-[#93c5fd] font-label-sm text-label-sm font-semibold border-b-2 border-[#2563eb] whitespace-nowrap" type="button"><span class="font-mono-sm text-mono-sm">fetch_likes.mjs</span><span class="px-1.5 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm whitespace-nowrap">新增</span></button><button class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-t-lg text-[#aebccd] hover:text-[#f1f5f9] font-label-sm text-label-sm border-b-2 border-transparent whitespace-nowrap" type="button"><span class="font-mono-sm text-mono-sm">legacy_dom.mjs</span><span class="px-1.5 py-0.5 rounded bg-[#2c1518] text-[#fca5a5] font-label-sm text-label-sm whitespace-nowrap">删除</span></button></div>
+<!-- 代码 Diff 预览区 -->
+<div class="flex-1 overflow-auto scrollbar-thin p-space-md font-mono-sm text-mono-sm leading-5 bg-[#0f172a]">
+<div class="border border-[#263147] rounded-lg bg-[#0f172a] overflow-x-auto">
+<div class="px-3 py-1 bg-[#1e293b]/70 border-b border-[#263147] text-[#8a97a8] flex items-center justify-between"><span class="whitespace-nowrap">@@ -14,5 +14,7 @@ fetchVideoLikes(page, id)</span><span class="whitespace-nowrap">JS · UTF-8</span></div>
+<div class="divide-y divide-[#263147]/40">
+<!-- Context line -->
+<div class="flex px-2 py-0.5 text-[#aebccd]">
+<span class="w-8 shrink-0 text-right pr-2 select-none text-[#8a97a8]">14</span>
+<span class="w-5 shrink-0 select-none"></span>
+<span class="whitespace-pre">  const endpoint = `/api/v2/video/stats?id=${videoId}`;</span>
+</div>
+<!-- Removed lines -->
+<div class="flex px-2 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">15</span>
+<span class="w-5 shrink-0 select-none font-bold">-</span>
+<span class="whitespace-pre">  await page.waitForSelector('.like-count');</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">16</span>
+<span class="w-5 shrink-0 select-none font-bold">-</span>
+<span class="whitespace-pre">  const raw = await page.$eval('.like-count', el =&gt; el.text);</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">17</span>
+<span class="w-5 shrink-0 select-none font-bold">-</span>
+<span class="whitespace-pre">  return parseCompactNumber(rawText);</span>
+</div>
+<!-- Added lines -->
+<div class="flex px-2 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">15</span>
+<span class="w-5 shrink-0 select-none font-bold">+</span>
+<span class="whitespace-pre">  const res = await page.evaluate(async (url) =&gt; {</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">16</span>
+<span class="w-5 shrink-0 select-none font-bold">+</span>
+<span class="whitespace-pre">    const r = await fetch(url, { credentials: 'include' });</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">17</span>
+<span class="w-5 shrink-0 select-none font-bold">+</span>
+<span class="whitespace-pre">    return r.json();</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">18</span>
+<span class="w-5 shrink-0 select-none font-bold">+</span>
+<span class="whitespace-pre">  }, endpoint);</span>
+</div>
+<div class="flex px-2 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-8 shrink-0 text-right pr-2 select-none opacity-75">19</span>
+<span class="w-5 shrink-0 select-none font-bold">+</span>
+<span class="whitespace-pre">  return Number(res?.data?.digg_count ?? 0);</span>
+</div>
+<!-- Context line -->
+<div class="flex px-2 py-0.5 text-[#aebccd]">
+<span class="w-8 shrink-0 text-right pr-2 select-none text-[#8a97a8]">20</span>
+<span class="w-5 shrink-0 select-none"></span>
+<span class="whitespace-pre">}</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 抽屉底部固定操作栏 -->
+<div class="h-12 px-space-lg border-t border-[#263147] bg-[#111827] flex items-center justify-between shrink-0">
+<span class="font-body-sm text-body-sm text-[#8a97a8]">单节点回退不影响工作流其他步骤</span>
+<button class="flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#1e293b] border border-[#263147] hover:bg-[#2c1518] hover:border-[#fca5a5]/50 hover:text-[#fca5a5] text-[#f1f5f9] font-label-md text-label-md font-medium transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">undo</span>
+<span>一键恢复上一版</span>
+</button>
+</div>
+</aside>
+</main>
+<script>
+    const runHistoryTrigger = document.getElementById('run-history-trigger');
+    const runHistoryPopover = document.getElementById('run-history-popover');
+    if (runHistoryTrigger && runHistoryPopover) {
+      runHistoryTrigger.addEventListener('click', () => {
+        runHistoryPopover.classList.toggle('hidden');
+      });
+    }
+  </script>
+</body></html>

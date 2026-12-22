@@ -27,7 +27,11 @@ export type {
  *    no scripts yet, and the process summary shows repeated mechanical work a script could
  *    replace. Once a script exists this branch stops firing, so a stable script that keeps
  *    succeeding without errors is left alone.
- * 5. Everything else: no evolution.
+ * 5. Step-definition unlock: the step was edited after the last applied evolution, so the
+ *    next clean success may be evaluated once more even though scripts already exist. This
+ *    is an independent branch, not a relaxation of Case B — a run whose script merely ran
+ *    (mechanical-repeat heuristics go quiet once a script exists) still unlocks.
+ * 6. Everything else: no evolution.
  */
 export function shouldEvolve(
   insights: Pick<SkillRunInsights, 'outcome' | 'signals'>,
@@ -40,7 +44,10 @@ export function shouldEvolve(
     return false;
   }
 
-  const hasInternalError = signals.hasToolError || signals.hasScriptErrorOrTimeout;
+  // Issue #68: only a fatal tool error counts as an internal defect; recoverable probe
+  // errors (e.g. a bypassed `read_file ENOENT` in a succeeded run) stay in `hasToolError`
+  // for diagnostics but no longer trigger Case A.
+  const hasInternalError = signals.fatalToolError === true || signals.hasScriptErrorOrTimeout;
 
   // 2. External noise with no internal error is silent: the skill itself did nothing wrong.
   if (signals.externalNoise && !hasInternalError) {
@@ -49,7 +56,7 @@ export function shouldEvolve(
 
   // 3. Case A: an internal defect, interruption or unfinished outcome.
   if (
-    signals.hasToolError ||
+    signals.fatalToolError === true ||
     signals.hasScriptErrorOrTimeout ||
     signals.hadStall ||
     signals.hadTakeoverOrHint ||
@@ -59,11 +66,25 @@ export function shouldEvolve(
     return true;
   }
 
-  // 4. Case B: first-time script consolidation for repeated mechanical work.
+  // 4. Case B: first-time script consolidation for repeated mechanical work. A step whose
+  // definition changed after the last applied evolution unlocks one more pass even when the
+  // draft already carries scripts (Issue #68).
   if (
     outcome === 'succeeded' &&
-    signals.existingScriptCount === 0 &&
+    (signals.existingScriptCount === 0 || signals.unlockedByDefinitionChange === true) &&
     signals.repeatedMechanicalOps &&
+    !signals.externalNoise
+  ) {
+    return true;
+  }
+
+  // 5. Step-definition unlock (Issue #68 P1-1): a clean success after the operator edited the
+  // step definition asks for one more pass regardless of the mechanical-repeat heuristic.
+  // That heuristic intentionally goes quiet once a script exists, so Case B alone could never
+  // fire for "success while the old companion script ran".
+  if (
+    signals.unlockedByDefinitionChange === true &&
+    outcome === 'succeeded' &&
     !signals.externalNoise
   ) {
     return true;

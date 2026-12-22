@@ -6,7 +6,12 @@ import { pathToFileURL } from 'node:url';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
 import { scrubPatterns, type SkillProcessSummary } from '@secondloop/core';
-import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
+import {
+  SkillHarness,
+  diagnoseRunFailure,
+  summarizeCollectedOutput,
+  type HarnessRunResult,
+} from './harness.js';
 import { connectMcpServer, type McpServerConnection } from './mcp-tools.js';
 import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
@@ -14,7 +19,13 @@ import { createCheckControlTool, createControlPoller, type ControlPoller } from 
 import { createFileTools } from './file-tools.js';
 import { createSkillScriptTool } from './skill-script-tool.js';
 import { createAgentEventReporter, type AgentPhase } from './agent-event-reporter.js';
-import { OutputManifestError } from './output-manifest.js';
+import {
+  OutputManifestError,
+  describeManifestContract,
+  humanizeManifestError,
+  manifestExample,
+  type ValidatedOutput,
+} from './output-manifest.js';
 import { renderInputContext } from './workspace-input.js';
 
 /**
@@ -65,17 +76,148 @@ const BROWSER_MCP_TIMEOUT_MS =
 /**
  * The one correction turn after `/workspace/output/manifest.json` failed validation.
  *
- * The legal `type` enum is spelled out explicitly: a model that only saw the top-level key
- * list guessed `data` / `report` and burned the whole run on a manifest naming error.
+ * Generated from {@link OUTPUT_MANIFEST_CONTRACT} rather than duplicated here: every key,
+ * type and enum value the validator rejects is named in the prompt the model sees.
  */
 export function buildOutputManifestRetryPrompt(rejection: string): string {
   return (
     `The output manifest was rejected: ${rejection}\n` +
-    'Rewrite /workspace/output/manifest.json so it matches the required shape exactly ' +
-    '(top-level keys: schemaVersion: 1, summary, artifacts[] with relativePath, type, ' +
-    'mimeType). `type` must be exactly one of: markdown, text, json, image, audio, ' +
-    'video, bundle. Do not invent other key names or type values.'
+    'Rewrite /workspace/output/manifest.json so it matches the required shape exactly.\n' +
+    `${describeManifestContract()}\n` +
+    'A valid example (keep the same keys and types, replace the sample values):\n' +
+    `${manifestExample()}\n` +
+    'Do not invent other key names or type values.'
   );
+}
+
+/** A POSIX absolute path on the host, excluding the container's own `/workspace` tree. */
+const HOST_ABSOLUTE_PATH =
+  /(?<![\w./:-])\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
+/**
+ * A `file:///` URL whose path is a host path (Node ESM stack traces use these), excluding
+ * the container's `/workspace` tree. Handled separately because the generic path regex
+ * deliberately ignores `/` after `:` or `/` (to leave `https://` URLs alone).
+ */
+const FILE_URL_HOST_PATH =
+  /file:\/\/\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
+export const HOST_PATH_PLACEHOLDER = '<本机路径>';
+
+/**
+ * Map the real workspace directory to the container's `/workspace` and scrub any other
+ * host absolute path (e.g. `/Volumes/...`, `/tmp/...`, including `file:///…` URLs) to
+ * `<本机路径>`.
+ */
+export function scrubHostPaths(text: string, workspaceDir?: string): string {
+  if (text === '') return text;
+  let out = text;
+  if (workspaceDir !== undefined && workspaceDir !== '' && workspaceDir !== '/workspace') {
+    const normalized = workspaceDir.replace(/\/+$/u, '');
+    if (normalized !== '' && normalized !== '/workspace') {
+      out = out.split(normalized).join('/workspace');
+    }
+  }
+  out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
+  return out.replace(HOST_ABSOLUTE_PATH, HOST_PATH_PLACEHOLDER);
+}
+
+function scrubFailureText(text: string, workspaceDir: string): string {
+  return scrubHostPaths(scrubPatterns(text), workspaceDir);
+}
+
+/**
+ * A failed run's main sentence plus the diagnostic detail demoted out of it.
+ *
+ * `rawReason` is the original English validator/runtime message; `toolErrors` are tool
+ * failures from the run (or its retry turn) that must stay out of the main sentence.
+ */
+export class RunFailureError extends Error {
+  readonly rawReason: string;
+  readonly toolErrors: readonly string[];
+  /** This round's tool error only; `details` keeps earlier rounds' history. */
+  readonly causeToolError: string | undefined;
+
+  constructor(
+    message: string,
+    options: {
+      rawReason: string;
+      toolErrors?: readonly string[];
+      causeToolError?: string;
+    },
+  ) {
+    super(message);
+    this.name = 'RunFailureError';
+    this.rawReason = options.rawReason;
+    this.toolErrors = options.toolErrors ?? [];
+    this.causeToolError = options.causeToolError;
+  }
+}
+
+function manifestRunFailure(
+  rawReason: string,
+  toolErrors: readonly string[],
+  workspaceDir: string,
+  causeToolError: string | undefined,
+): RunFailureError {
+  return new RunFailureError(scrubHostPaths(humanizeManifestError(rawReason), workspaceDir), {
+    rawReason: scrubHostPaths(rawReason, workspaceDir),
+    toolErrors: toolErrors.map((item) => scrubHostPaths(item, workspaceDir)),
+    ...(causeToolError === undefined || causeToolError === ''
+      ? {}
+      : { causeToolError: scrubHostPaths(causeToolError, workspaceDir) }),
+  });
+}
+
+/**
+ * Validate the collected output, retrying once with the contract-derived correction prompt
+ * when the manifest is rejected. Exported so the retry-round diagnosis boundary is testable.
+ */
+export async function collectOutputWithManifestRetry(
+  harness: Pick<SkillHarness, 'workspaceDir' | 'collectOutput' | 'run'>,
+  initialRun: HarnessRunResult,
+  initialDiagnosis: ReturnType<typeof diagnoseRunFailure>,
+): Promise<ValidatedOutput> {
+  try {
+    return await harness.collectOutput();
+  } catch (error) {
+    if (!(error instanceof OutputManifestError)) throw error;
+    // Do not waste another turn when a tool already failed and no manifest exists: still
+    // report the manifest-read failure as the main sentence and demote the tool error.
+    if (
+      initialDiagnosis.toolError !== undefined &&
+      error.message.includes('cannot read output manifest')
+    ) {
+      throw manifestRunFailure(
+        error.message,
+        [initialDiagnosis.toolError],
+        harness.workspaceDir,
+        initialDiagnosis.toolError,
+      );
+    }
+    const retryStartIndex = initialRun.messages.length;
+    const retryRun = await harness.run(
+      buildOutputManifestRetryPrompt(scrubHostPaths(error.message, harness.workspaceDir)),
+    );
+    const retryDiagnosis = diagnoseRunFailure(retryRun.messages, retryStartIndex);
+    if (retryDiagnosis.streamError !== undefined) {
+      throw new Error(`LLM stream failed: ${retryDiagnosis.streamError}`);
+    }
+    try {
+      return await harness.collectOutput();
+    } catch (finalError: unknown) {
+      const rawReason = finalError instanceof Error ? finalError.message : String(finalError);
+      // `details` keeps both rounds' tool errors, but `cause` names only this retry round's
+      // tool error: a recovered first-round failure must not be presented as the final cause.
+      const toolErrors = [retryDiagnosis.toolError, initialDiagnosis.toolError].filter(
+        (item): item is string => item !== undefined && item !== '',
+      );
+      throw manifestRunFailure(
+        rawReason,
+        toolErrors,
+        harness.workspaceDir,
+        retryDiagnosis.toolError,
+      );
+    }
+  }
 }
 
 async function main(): Promise<void> {
@@ -214,26 +356,7 @@ async function main(): Promise<void> {
     // the model simply guesses key names it was never given. Feeding the validator's own
     // message back as one more turn lets it correct itself against the real contract
     // instead of the run dying on a schema the Skill never saw.
-    const validated = await harness.collectOutput().catch(async (error: unknown) => {
-      if (!(error instanceof OutputManifestError)) throw error;
-      // Do not waste another turn when a tool already failed and no manifest exists:
-      // surface the underlying tool error directly so the operator sees why it stopped.
-      if (initialDiagnosis.toolError !== undefined && error.message.includes('cannot read output manifest')) {
-        throw new Error(initialDiagnosis.toolError);
-      }
-      const retryRun = await harness.run(buildOutputManifestRetryPrompt(error.message));
-      const retryDiagnosis = diagnoseRunFailure(retryRun.messages);
-      if (retryDiagnosis.streamError !== undefined) {
-        throw new Error(`LLM stream failed: ${retryDiagnosis.streamError}`);
-      }
-      return harness.collectOutput().catch((finalError: unknown) => {
-        const detail = retryDiagnosis.toolError ?? retryDiagnosis.assistantText;
-        if (detail !== undefined && finalError instanceof OutputManifestError) {
-          throw new Error(`${detail.slice(0, 400)} (${finalError.message})`);
-        }
-        throw finalError;
-      });
-    });
+    const validated = await collectOutputWithManifestRetry(harness, run, initialDiagnosis);
     const summary = summarizeCollectedOutput(validated);
     const processSummary = await harness.buildProcessSummary();
 
@@ -287,38 +410,78 @@ export function buildFailurePayload(
 ): {
   ok: false;
   error: string;
+  cause?: string;
+  details?: string;
   metrics: ReturnType<SkillHarness['measureMetrics']>;
   diagnosis?: ReturnType<typeof diagnoseRunFailure>;
   processSummary?: SkillProcessSummary;
 } {
-  const message = error instanceof Error ? error.message : String(error);
-  const diagnosis = diagnoseRunFailure(harness.agent.state.messages);
+  const workspaceDir = harness.workspaceDir;
+  const failure = error instanceof RunFailureError ? error : undefined;
+  const rawReason = failure?.rawReason ?? (error instanceof Error ? error.message : String(error));
+  const mainMessage =
+    failure?.message ??
+    (error instanceof OutputManifestError ? humanizeManifestError(rawReason) : rawReason);
+  const toolErrors = (failure?.toolErrors ?? []).filter((item) => item !== '');
+  const cause = failure?.causeToolError;
+  const details = [rawReason, ...toolErrors].filter((line) => line !== '').join('\n');
+  // Diagnose only the latest turn, so a retry-round payload never mistakes a recovered
+  // earlier tool error for this turn's cause. The full transcript's raw error stays in
+  // `details` below.
+  const diagnosis = diagnoseRunFailure(harness.agent.state.messages, harness.lastTurnStartIndex);
   const clean = Object.fromEntries(
     Object.entries(diagnosis).filter(([, value]) => value !== undefined),
   );
   // Issue #33: scrub credential-shaped strings from the failure self-report before it prints
   // (the control plane also scrubs known secret values on the callback). Pattern-based only:
-  // the container never holds the known-secret registry.
+  // the container never holds the known-secret registry. Host paths are mapped to the
+  // container's `/workspace` or `<本机路径>` before printing (Issue #68 WP2).
   return {
     ok: false,
-    error: scrubPatterns(message),
+    error: scrubFailureText(mainMessage, workspaceDir),
+    ...(cause === undefined ? {} : { cause: scrubFailureText(cause, workspaceDir) }),
+    ...(details === '' ? {} : { details: scrubFailureText(details, workspaceDir) }),
     metrics: harness.measureMetrics(),
     ...(Object.keys(clean).length === 0
       ? {}
-      : { diagnosis: scrubDiagnosis(clean) as ReturnType<typeof diagnoseRunFailure> }),
-    ...(processSummary === undefined ? {} : { processSummary }),
+      : {
+          diagnosis: scrubDiagnosis(
+            clean,
+            workspaceDir,
+          ) as ReturnType<typeof diagnoseRunFailure>,
+        }),
+    ...(processSummary === undefined
+      ? {}
+      : { processSummary: scrubPathsDeep(processSummary, workspaceDir) }),
   };
 }
 
 /** Scrub every string field of a transcript diagnosis before it is printed. */
 function scrubDiagnosis(
   diagnosis: Partial<ReturnType<typeof diagnoseRunFailure>>,
+  workspaceDir: string,
 ): Partial<ReturnType<typeof diagnoseRunFailure>> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(diagnosis)) {
-    out[key] = typeof value === 'string' ? scrubPatterns(value) : value;
+    out[key] = typeof value === 'string' ? scrubFailureText(value, workspaceDir) : value;
   }
   return out as Partial<ReturnType<typeof diagnoseRunFailure>>;
+}
+
+/** Recursively map host paths in a frozen payload (e.g. process summary strings). */
+function scrubPathsDeep<T>(value: T, workspaceDir: string): T {
+  if (typeof value === 'string') return scrubHostPaths(value, workspaceDir) as T;
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubPathsDeep(item, workspaceDir)) as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value)) {
+      out[key] = scrubPathsDeep(nested, workspaceDir);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 // Only run when executed as the container entrypoint. Guarding this lets the error-path

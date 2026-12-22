@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   cacheHitCount,
+  deriveNodeStreams,
   describeSkipReason,
   formatCost,
   formatDuration,
@@ -300,6 +301,62 @@ describe('runtimesFromRunView', () => {
 
     expect(runtimes['varA']?.branchOutcome).toBe('selected');
     expect(runtimes['varB']?.branchOutcome).toBe('rejected');
+  });
+
+  it('carries fromCache and cacheSourceRunId so a refreshed page shows the reuse pill', () => {
+    const runtimes = runtimesFromRunView({
+      nodes: [
+        {
+          nodeId: 'step-cached',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          fromCache: true,
+          cacheSourceRunId: 'run-source-7',
+        },
+        {
+          nodeId: 'step-fresh',
+          nodeType: 'step',
+          state: 'succeeded',
+          attempt: 1,
+          fromCache: false,
+        },
+      ],
+    } as never);
+
+    expect(runtimes['step-cached']?.fromCache).toBe(true);
+    expect(runtimes['step-cached']?.cacheSourceRunId).toBe('run-source-7');
+    expect(runtimes['step-fresh']?.fromCache).toBe(false);
+    expect(runtimes['step-fresh']?.cacheSourceRunId).toBeUndefined();
+  });
+});
+
+describe('deriveNodeStreams cache source run id (P2-1)', () => {
+  it('records sourceRunId from the artifact_ready payload when the result came from cache', () => {
+    const streams = deriveNodeStreams([
+      {
+        runId: 'run-2',
+        nodeId: 'art-1',
+        attempt: 1,
+        seq: 1,
+        ts: 1000,
+        kind: 'artifact_ready',
+        payload: { fromCache: true, sourceRunId: 'run-source-7' },
+      },
+      {
+        runId: 'run-2',
+        nodeId: 'art-2',
+        attempt: 1,
+        seq: 2,
+        ts: 2000,
+        kind: 'artifact_ready',
+        payload: { fromCache: false },
+      },
+    ]);
+    expect(streams['art-1']?.fromCache).toBe(true);
+    expect(streams['art-1']?.cacheSourceRunId).toBe('run-source-7');
+    expect(streams['art-2']?.fromCache).toBe(false);
+    expect(streams['art-2']?.cacheSourceRunId).toBeUndefined();
   });
 });
 

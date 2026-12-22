@@ -1,5 +1,6 @@
 import { Handle, Position, useUpdateNodeInternals } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
+import type { SkillEvolutionNodeState } from '@secondloop/core';
 import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { BranchOutput, StepFlowNode, StepModelBadge } from './graph-to-flow.js';
@@ -77,6 +78,119 @@ const BRANCH_PILL: Record<BranchOutput['tone'], string> = {
   neutral: 'border-border-step bg-card-artifact text-text-secondary',
 };
 
+type EvolutionCardMode = 'evolving' | 'interrupted' | 'failed' | 'pending' | 'applied';
+
+interface EvolutionCardDisplay {
+  mode: EvolutionCardMode | null;
+  focusRecordId?: string;
+  interruption?: { acquiredAt: string; expiredAt: string };
+  failedReasonCode?: string;
+  failedReasonMessage?: string;
+}
+
+function isoTimeMs(iso: string | undefined): number | undefined {
+  if (iso === undefined) return undefined;
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+/**
+ * Resolve the card's four-state footer from the newest evolution event (Issue #68 F2c P1-1/P1-5).
+ *
+ * The old rule let any historical `applied`/`pending` mask a newer failed attempt or a stale
+ * claim lease. Timestamps decide instead: a newer failure wins over an older applied
+ * proposal, an expired lease only reads as interrupted while nothing settled later, and an
+ * active claim still pulses as evolving. `focusRecordId` names the record the footer action
+ * opens in the records drawer.
+ */
+function resolveEvolutionCardDisplay(
+  state: SkillEvolutionNodeState | undefined,
+): EvolutionCardDisplay {
+  if (state === undefined) return { mode: null };
+  const running = state.running;
+  const interruption = running?.lastInterrupted;
+  const latestAttempt = state.latestAttempt;
+  const latestAttemptInterrupted =
+    latestAttempt?.status === 'failed' && latestAttempt.reasonCode === 'interrupted';
+  const activeRunning =
+    running !== undefined && interruption === undefined && !latestAttemptInterrupted;
+  if (activeRunning) {
+    const focusRecordId = running.attemptId !== '' ? running.attemptId : latestAttempt?.id;
+    return {
+      mode: 'evolving',
+      ...(focusRecordId === undefined || focusRecordId === '' ? {} : { focusRecordId }),
+    };
+  }
+
+  const failedAttempt = latestAttempt?.status === 'failed' ? latestAttempt : undefined;
+  const applied = state.applied;
+  const pending = state.pending;
+  type Candidate = { mode: Exclude<EvolutionCardMode, 'evolving'>; ts: number };
+  const NEG = Number.NEGATIVE_INFINITY;
+  const candidates: Candidate[] = [];
+
+  if (failedAttempt !== undefined) {
+    candidates.push({ mode: 'failed', ts: isoTimeMs(failedAttempt.createdAt) ?? NEG });
+  }
+  if (interruption !== undefined) {
+    const interruptedAt =
+      isoTimeMs(interruption.expiredAt) ?? isoTimeMs(interruption.acquiredAt) ?? NEG;
+    const latestAttemptAt =
+      latestAttempt !== undefined && latestAttempt.status !== 'skipped'
+        ? (isoTimeMs(latestAttempt.createdAt) ?? NEG)
+        : undefined;
+    // P1-5: a stale lease must never permanently cover a later settled event.
+    if (latestAttemptAt === undefined || interruptedAt > latestAttemptAt) {
+      candidates.push({ mode: 'interrupted', ts: interruptedAt });
+    }
+  }
+  if (pending !== undefined) {
+    candidates.push({ mode: 'pending', ts: isoTimeMs(pending.createdAt) ?? NEG });
+  }
+  if (applied !== undefined) {
+    candidates.push({ mode: 'applied', ts: isoTimeMs(applied.createdAt) ?? NEG });
+  }
+
+  let best: Candidate | undefined;
+  for (const candidate of candidates) {
+    if (best === undefined || candidate.ts > best.ts) best = candidate;
+  }
+  if (best === undefined) {
+    // A legacy server can still report a running attempt with no active claim; it is not
+    // active anymore, so show it as interrupted instead of an endless pulse.
+    if (latestAttempt?.status === 'running') {
+      return {
+        mode: 'interrupted',
+        focusRecordId: latestAttempt.id,
+        ...(interruption === undefined ? {} : { interruption }),
+      };
+    }
+    return { mode: null };
+  }
+
+  const focusRecordId =
+    best.mode === 'applied'
+      ? applied?.proposalId
+      : best.mode === 'pending'
+        ? pending?.id
+        : best.mode === 'failed'
+          ? failedAttempt?.id
+          : running !== undefined && running.attemptId !== ''
+            ? running.attemptId
+            : latestAttempt?.id;
+  return {
+    mode: best.mode,
+    ...(focusRecordId === undefined || focusRecordId === '' ? {} : { focusRecordId }),
+    ...(interruption === undefined ? {} : { interruption }),
+    ...(failedAttempt?.reasonCode === undefined
+      ? {}
+      : { failedReasonCode: failedAttempt.reasonCode }),
+    ...(failedAttempt?.reasonMessage === undefined
+      ? {}
+      : { failedReasonMessage: failedAttempt.reasonMessage }),
+  };
+}
+
 export function StepCard(props: NodeProps<StepFlowNode>) {
   const { id, data, selected } = props;
   // While a connection is dragged from another card, this node reports how well it would
@@ -86,12 +200,56 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const receivesConnection = portHint === 'valid' || portHint === 'warning';
   const runtime = useCanvasRuntime();
   const { lod, runtimes, streams, highlight } = runtime;
-  const readOnly = runtime.readOnly === true;
   const node = runtimes[id];
   const stream = streams[id];
-  const evolutionState = runtime.evolution?.[id];
-  const evolutionApplied = evolutionState?.applied !== undefined;
-  const evolutionPending = evolutionState?.pending !== undefined;
+  const evolutionState: SkillEvolutionNodeState | undefined = runtime.evolution?.[id];
+  // Issue #68 F2c: resolve the footer from the newest evolution event rather than a fixed
+  // priority, so a newer failed attempt is not hidden by an older applied proposal and an
+  // expired claim lease cannot mask a later settled state.
+  const evolutionDisplay = resolveEvolutionCardDisplay(evolutionState);
+  const evolutionMode = evolutionDisplay.mode;
+  const latestEvolutionAttempt = evolutionState?.latestAttempt;
+  const evolutionVisible = evolutionMode !== null;
+  const evolutionUnread = (evolutionState?.unreadCount ?? 0) > 0;
+  // Cache cue precedence: the live stream wins when present, then the run view passthrough
+  // (so a refreshed page with no events still shows the reuse pill).
+  const fromCache = stream?.fromCache === true || node?.fromCache === true;
+  const cacheSourceRunId = stream?.cacheSourceRunId ?? node?.cacheSourceRunId;
+  const evolutionFailedReasonCode = evolutionDisplay.failedReasonCode;
+  const evolutionFailedReasonMessage = evolutionDisplay.failedReasonMessage;
+  const evolutionFailedLabel =
+    evolutionFailedReasonCode === 'interrupted' ? '上次优化已中断' : '优化失败';
+  const evolutionFailedActionLabel =
+    evolutionFailedReasonCode === 'interrupted' ? '查看记录' : '查看原因';
+  const openEvolutionRecord = (recordId: string | undefined): void => {
+    if (runtime.onOpenEvolutionRecord !== undefined) {
+      runtime.onOpenEvolutionRecord({
+        nodeId: id,
+        ...(recordId === undefined || recordId === '' ? {} : { recordId }),
+      });
+      return;
+    }
+    if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+    else runtime.onSelectNode(id);
+  };
+  const fieldGap = data.typeState === 'warning';
+  const missingField = (data.inputPorts ?? [])
+    .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))
+    .find((key) => key.trim() !== '');
+  const fieldGapText =
+    missingField === undefined
+      ? '字段缺口：下游需要的字段上游未声明输出 · 点击定位'
+      : `字段缺口：下游需要「${missingField}」，上游未声明输出 · 点击定位`;
+  const evolutionFooterTone =
+    evolutionMode === 'evolving'
+      ? 'border-accent/20 bg-accent-soft/50'
+      : evolutionMode === 'interrupted'
+        ? 'border-border bg-surface-sunken'
+        : evolutionMode === 'pending'
+          ? 'border-warning/30 bg-warning-soft/70'
+          : evolutionMode === 'applied'
+            ? 'border-success/25 bg-success-soft/35'
+            : 'border-danger/30 bg-danger-soft/70';
   const [steering, setSteering] = useState(false);
   const [instruction, setInstruction] = useState('');
 
@@ -196,8 +354,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     hasBrowserCheckpoint ||
     stalled ||
     operatorTakeover ||
-    evolutionApplied ||
-    evolutionPending;
+    evolutionVisible;
 
   /*
    * The per-item progress line belongs *inside* the card it describes (Issue #52 stage B).
@@ -307,8 +464,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     data.label,
     diffBadge,
     skillUnavailable,
-    evolutionApplied,
-    evolutionPending,
+    evolutionMode,
+    latestEvolutionAttempt?.id,
+    evolutionUnread,
+    fromCache,
+    fieldGap,
   ]);
 
   const iconBg =
@@ -426,6 +586,20 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <ModelBadgeChip badge={data.modelBadge} />
             ) : null}
           </div>
+          {fromCache ? (
+            <span
+              data-cache-pill="true"
+              title={
+                cacheSourceRunId === undefined
+                  ? '已复用缓存结果（未重跑）'
+                  : `来源运行：${cacheSourceRunId}`
+              }
+              className="mt-1 inline-flex w-fit max-w-full items-center gap-1 rounded-full border border-border bg-card-artifact px-2 py-0.5 font-label-sm text-label-sm text-text-secondary"
+            >
+              <CardIcon name="cached" size={12} className="shrink-0" />
+              <span className="truncate">已复用缓存结果（未重跑）</span>
+            </span>
+          ) : null}
           {diffBadge === null ? null : (
             <span
               className={`mt-1 inline-flex w-fit items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
@@ -445,62 +619,20 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         />
       ) : null}
 
-      {evolutionApplied || evolutionPending ? (
-        <div
-          className="flex w-full min-w-0 flex-row flex-wrap items-center gap-1.5"
-          data-evolution-badge-group="true"
+      {fieldGap ? (
+        <button
+          type="button"
+          data-field-gap-warning="true"
+          title={fieldGapText}
+          className="nodrag nopan flex w-full min-w-0 flex-row items-center gap-1.5 rounded-[8px] border border-warning/40 bg-warning-soft px-2 py-1 text-left font-label-sm text-label-sm text-warning-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          onClick={() => {
+            if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+            else runtime.onSelectNode(id);
+          }}
         >
-          {evolutionApplied ? (
-            <div
-              data-evolution-badge="applied"
-              className="nodrag nopan flex w-full min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 rounded-[8px] border border-accent/30 bg-accent-soft/50 px-2 py-1 font-label-sm text-label-sm leading-tight text-accent-ink"
-            >
-              <span className="whitespace-nowrap font-medium">已自动优化</span>
-              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
-                ·
-              </span>
-              <button
-                type="button"
-                data-evolution-action="view-diff"
-                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-                onClick={() => {
-                  if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
-                  else runtime.onSelectNode(id);
-                }}
-              >
-                查看改动对比
-              </button>
-              <span aria-hidden="true" className="whitespace-nowrap text-text-muted">
-                /
-              </span>
-              <button
-                type="button"
-                data-evolution-action="restore"
-                disabled={readOnly}
-                className="whitespace-nowrap rounded px-0.5 underline underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-inherit"
-                onClick={() => {
-                  if (!readOnly) runtime.onRestoreEvolution?.(id);
-                }}
-              >
-                一键恢复上一版
-              </button>
-            </div>
-          ) : null}
-          {evolutionPending ? (
-            <button
-              type="button"
-              data-evolution-badge="pending"
-              className="nodrag nopan inline-flex w-fit items-center gap-1 whitespace-nowrap rounded-full border border-accent/30 bg-accent-soft/50 px-2 py-0.5 font-label-sm text-label-sm text-accent-ink hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
-              onClick={() => {
-                if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
-                else runtime.onSelectNode(id);
-              }}
-            >
-              <CardIcon name="auto_awesome" size={11} />
-              待查看优化建议
-            </button>
-          ) : null}
-        </div>
+          <CardIcon name="warning" size={13} />
+          <span className="min-w-0 truncate">{fieldGapText}</span>
+        </button>
       ) : null}
 
       {status === 'busy' ? (
@@ -772,6 +904,149 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           <p className="whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary">
             {progressSummary(itemProgress)}
           </p>
+        </div>
+      ) : null}
+
+      {evolutionVisible ? (
+        <div
+          className={`-mx-3.5 -mb-3.5 flex min-w-0 flex-row items-center justify-between gap-2 self-stretch whitespace-nowrap rounded-b-[20px] border-t px-3 py-1.5 ${evolutionFooterTone}`}
+          data-evolution-badge-group="true"
+        >
+          {evolutionMode === 'evolving' ? (
+            <div
+              data-evolution-badge="evolving"
+              className="flex w-full min-w-0 flex-row items-center gap-1.5"
+            >
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-accent-solid opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-accent-solid" />
+              </span>
+              <span className="min-w-0 truncate font-label-sm text-label-sm font-medium text-accent-ink">
+                正在后台优化技能…
+              </span>
+            </div>
+          ) : evolutionMode === 'interrupted' ? (
+            <div
+              data-evolution-badge="interrupted"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span
+                  className="whitespace-nowrap font-label-sm text-label-sm font-medium text-text-secondary"
+                  title={
+                    evolutionDisplay.interruption === undefined
+                      ? undefined
+                      : `中断于 ${evolutionDisplay.interruption.expiredAt}`
+                  }
+                >
+                  上次优化已中断
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-text-muted"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-record"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-text-secondary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => openEvolutionRecord(evolutionDisplay.focusRecordId)}
+              >
+                查看记录
+              </button>
+            </div>
+          ) : evolutionMode === 'pending' ? (
+            <div
+              data-evolution-badge="pending"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-warning-ink">
+                  ⚠ 待确认优化
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-warning"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="review"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-warning-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => openEvolutionRecord(evolutionDisplay.focusRecordId)}
+              >
+                去核对
+              </button>
+            </div>
+          ) : evolutionMode === 'applied' ? (
+            <div
+              data-evolution-badge="applied"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-success-ink">
+                  ✨ 已自动优化
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-success"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-diff"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-success-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => openEvolutionRecord(evolutionDisplay.focusRecordId)}
+              >
+                查看改动
+              </button>
+            </div>
+          ) : (
+            <div
+              data-evolution-badge="failed"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span
+                  className="whitespace-nowrap font-label-sm text-label-sm font-medium text-danger-ink"
+                  title={
+                    evolutionFailedReasonMessage === undefined
+                      ? evolutionFailedReasonCode === 'interrupted'
+                        ? '优化已中断（后台进程未完成）'
+                        : undefined
+                      : evolutionFailedReasonMessage
+                  }
+                >
+                  {evolutionFailedLabel}
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-danger"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-reason"
+                title={evolutionFailedReasonMessage}
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-danger-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => openEvolutionRecord(evolutionDisplay.focusRecordId)}
+              >
+                {evolutionFailedActionLabel}
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
 

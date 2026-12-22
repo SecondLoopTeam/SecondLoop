@@ -308,6 +308,8 @@ export type { StreamProgressProps } from './StreamProgress.js';
 export { useWorkbench } from './useWorkbench.js';
 export type { WorkbenchApi, WorkbenchDraftState } from './useWorkbench.js';
 
+export { CanvasRuntimeContext } from './canvas-context.js';
+export { ReactFlowProvider } from '@xyflow/react';
 export type {
   CanvasActions,
   CanvasRuntimeValue,

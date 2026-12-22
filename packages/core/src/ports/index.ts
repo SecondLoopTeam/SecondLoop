@@ -55,6 +55,11 @@ export interface TriggerRunParams {
   itemSeedKeys?: string[];
   /** 冻结的中间列表：artifact 节点 id -> frozenListId 映射，冻结在 runs.frozen_lists。 */
   frozenLists?: Record<string, string>;
+  /**
+   * 仅对这些步骤 id 绕过其自身结果缓存，强制重新执行；不影响其他步骤的缓存判定。
+   * 随事件 payload 透传，不落 runs 列（与 `scope`/`revisionInstruction` 同理）。
+   */
+  forceExecuteNodeIds?: readonly string[];
 }
 
 export interface SendSandboxResultParams {

@@ -179,6 +179,10 @@ export function makeCanvasStreamEvent(
   };
 }
 
+/**
+ * Event-only trigger fields (`scope`, `revisionInstruction`, `forceExecuteNodeIds`, ...)
+ * default to absent; pass them via `overrides` when a test exercises their passthrough.
+ */
 export function makeTriggerRunParams(overrides: Partial<TriggerRunParams> = {}): TriggerRunParams {
   return {
     runId: 'run-adapter-tests',

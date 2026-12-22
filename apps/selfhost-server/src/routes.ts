@@ -47,6 +47,7 @@ import type {
   MutateWorkbenchResponse,
   ListRunsResponse,
   RerunNodeRequest,
+  RerunScope,
   RelayStepRequest,
   RelayStepResponse,
   RunNodeState,
@@ -67,6 +68,7 @@ import type {
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
+  affectedSubtree,
   canRun,
   computeBlackboardContentHash,
   isArtifactNode,
@@ -1086,14 +1088,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json({ error: 'unknown node' }, 404);
     }
 
-    // Re-running a card is re-running *its producer*: the operator points at the artifact
-    // they are unhappy with, and the work to redo is the step that wrote it. Seeding at the
-    // artifact itself would skip that step and re-emit the same bytes.
-    const producer = graph.edges.find(
-      (edge) => edge.target === nodeId && edge.direction === 'step_to_artifact',
-    )?.source;
-    const seedId = producer ?? nodeId;
-
     const nextRunId = randomUUID();
 
     // Absent means `downstream`: the behaviour this route had before the field existed, so
@@ -1109,6 +1103,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
       typeof body.revisionInstruction === 'string' && body.revisionInstruction.trim() !== ''
         ? body.revisionInstruction.trim()
         : undefined;
+
+    // Issue #68 D1: run with the latest draft definition of the target step (and its downstream
+    // subtree), not just the frozen bytes of the source run. A draft whose port shape no longer
+    // matches the snapshot edges is rejected before any run row is created.
+    const resolved = await resolveRerunGraph(deps, { sourceRunId: runId, nodeId, scope });
+    if (resolved.status === 'not_found') return c.json({ error: 'not found' }, 404);
+    if (resolved.status === 'unknown_node') return c.json({ error: 'unknown node' }, 404);
+    if (resolved.status === 'step_ports_changed') {
+      return c.json({ error: 'step_ports_changed', message: resolved.message }, 400);
+    }
+    const rerunGraph = resolved.graph;
 
     // A manual version describes the output of the run being replaced: leaving it in place
     // would make the fresh AI row lose the selection rule to a stale edit, so the rerun
@@ -1126,22 +1131,26 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .where(
         and(
           eq(artifactsTable.runId, runId),
-          inArray(artifactsTable.nodeId, artifactsForSeed(graph, seedId)),
+          inArray(artifactsTable.nodeId, artifactsForSeed(rerunGraph, resolved.seedId)),
           eq(artifactsTable.origin, 'manual'),
         ),
       );
 
     await deps.durableRunner.runner.triggerRun({
       runId: nextRunId,
-      graphSnapshot: graph,
+      graphSnapshot: rerunGraph,
       blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
-      startNodeIds: [seedId],
+      startNodeIds: [resolved.seedId],
       scope,
       // Everything upstream of the seed keeps the bytes this run produced. Without the
       // link the new run loaded only its own (empty) artifact set, so a re-run of a sandbox
       // step dispatched with an empty `/workspace/input` and the container failed on
       // `cannot read output manifest` rather than on anything the operator could act on.
       baseRunId: runId,
+      // The seeded step must actually re-execute: its ordered definitions come from the draft,
+      // and without this flag an unchanged input hash would just hit the cache and change
+      // nothing (Issue #68 D1).
+      forceExecuteNodeIds: resolved.forceExecuteNodeIds,
       ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
     });
 
@@ -3409,9 +3418,19 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // A cache hit still ends `succeeded`, so "缓存命中" cannot be inferred from state. The
     // `artifact_ready` event carries `fromCache: true`; a step node borrows the flag from the
     // artifacts it produced because its terminal event lands under the artifact's id.
-    const fromCache =
+    const fromCacheEvent =
       cachedArtifactIdFromEvents(events, node.id) !== undefined ||
       producedIds.some((id) => cachedArtifactIdFromEvents(events, id) !== undefined);
+    let fromCache = fromCacheEvent;
+    let cacheSourceRunId = fromCache
+      ? await resolveCacheSourceRunId(deps, events, node.id, producedIds)
+      : undefined;
+    // A durable replay of this same run looks its own earlier row up; that is not a cache hit
+    // from an earlier run and must not render the "reused previous result" pill (P0-4).
+    if (cacheSourceRunId === runId) {
+      fromCache = false;
+      cacheSourceRunId = undefined;
+    }
 
     // The node's own `node_succeeded` event is where the executor's usage report landed.
     // Read from the log rather than from a live stream so a refresh keeps showing what the
@@ -3517,6 +3536,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(mediaUrls === undefined ? {} : { mediaUrls }),
       ...(items === undefined ? {} : { items }),
       ...(fromCache ? { fromCache: true } : {}),
+      ...(cacheSourceRunId === undefined ? {} : { cacheSourceRunId }),
       ...(startedAt === undefined ? {} : { startedAt }),
       ...(finishedAt === undefined ? {} : { finishedAt }),
       ...(durationMs === undefined ? {} : { durationMs }),
@@ -4566,6 +4586,164 @@ export async function encodeEntryBody(
   return { bytes, contentType: MEDIA_MIME_TYPES.bundle, summary, type: 'bundle' };
 }
 
+
+/**
+ * The graph a single-node / downstream re-run starts from (Issue #68 D1).
+ *
+ * The source run's snapshot stays the base — upstream definitions and all artifact nodes and
+ * edges are copied byte for byte — and only the target step (`scope: 'single'`) or the target
+ * plus its downstream subtree (`scope: 'downstream'`) is replaced with the same-id step from
+ * the current draft. `graph.version` is aligned with the draft revision so `runs.graph_version`
+ * matches the frozen snapshot. When the draft's port shape for a replaced step no longer matches
+ * the snapshot's edges, the rerun is refused before any run row is written.
+ */
+export async function resolveRerunGraph(
+  deps: Dependencies,
+  input: { sourceRunId: string; nodeId: string; scope: RerunScope },
+):
+  Promise<
+    | {
+        status: 'ok';
+        graph: GraphIR;
+        seedId: string;
+        forceExecuteNodeIds: string[];
+      }
+    | { status: 'not_found' }
+    | { status: 'unknown_node' }
+    | { status: 'step_ports_changed'; message: string }
+  > {
+  const found = await deps.db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.id, input.sourceRunId), eq(runs.workspaceId, deps.config.workspaceId)))
+    .limit(1);
+  const row = found[0];
+  if (row === undefined) return { status: 'not_found' };
+
+  const snapshot = row.graphSnapshot as GraphIR;
+  if (!snapshot.nodes.some((node) => node.id === input.nodeId)) {
+    return { status: 'unknown_node' };
+  }
+  // Re-running a card is re-running its producer; clicking a step targets the step itself.
+  const producer = snapshot.edges.find(
+    (edge) => edge.target === input.nodeId && edge.direction === 'step_to_artifact',
+  )?.source;
+  const seedId = producer ?? input.nodeId;
+  // An entry artifact (artifact id, not a step) has no step to force: keep the set empty so
+  // the artifact id is never mistaken for a step id (P2-4).
+  const seedNode = snapshot.nodes.find((node) => node.id === seedId);
+  const forceExecuteNodeIds = seedNode?.nodeType === 'step' ? [seedId] : [];
+
+  const draft =
+    deps.workbench === undefined
+      ? null
+      : await deps.workbench.load(row.workspaceId, snapshot.graphId);
+  if (draft === null) {
+    return { status: 'ok', graph: snapshot, seedId, forceExecuteNodeIds };
+  }
+
+  const replaceIds = new Set<string>();
+  if (input.scope === 'single') {
+    const target = snapshot.nodes.find((node) => node.id === seedId);
+    if (target?.nodeType === 'step') replaceIds.add(seedId);
+  } else {
+    for (const id of affectedSubtree(snapshot, [seedId])) {
+      const node = snapshot.nodes.find((candidate) => candidate.id === id);
+      if (node?.nodeType === 'step') replaceIds.add(id);
+    }
+  }
+
+  const draftNodes = new Map(draft.graph.nodes.map((node) => [node.id, node]));
+  const sameSlots = (
+    left: readonly { slot: string }[],
+    right: readonly { slot: string }[],
+  ): boolean => {
+    const leftSlots = left.map((port) => port.slot).sort();
+    const rightSlots = right.map((port) => port.slot).sort();
+    return (
+      leftSlots.length === rightSlots.length &&
+      leftSlots.every((slot, index) => slot === rightSlots[index])
+    );
+  };
+  let stepPortsChanged = false;
+  const nodes = snapshot.nodes.map((node) => {
+    if (node.nodeType !== 'step' || !replaceIds.has(node.id)) return node;
+    const draftNode = draftNodes.get(node.id);
+    if (draftNode === undefined || draftNode.nodeType !== 'step') return node;
+    // The snapshot edges are frozen, so the replacement step's ports have to bind the same
+    // slots the edges already name.
+    if (!sameSlots(node.inputs, draftNode.inputs) || !sameSlots(node.outputs, draftNode.outputs)) {
+      stepPortsChanged = true;
+      return node;
+    }
+    return { ...draftNode, id: node.id, nodeType: 'step' as const };
+  });
+  if (stepPortsChanged) {
+    return {
+      status: 'step_ports_changed',
+      message: '步骤端口已变化，请先保存并重跑整图',
+    };
+  }
+
+  return {
+    status: 'ok',
+    graph: { ...snapshot, nodes, version: draft.revision },
+    seedId,
+    forceExecuteNodeIds,
+  };
+}
+
+/**
+ * The run a cached artifact row came from, for a node whose artifact hit the cache.
+ *
+ * The `artifact_ready` event names the source artifact id; its row still carries the `run_id`
+ * that produced it. Older logs without the event-level `sourceRunId` therefore still resolve,
+ * and the event payload is the fallback when the row is gone.
+ */
+async function resolveCacheSourceRunId(
+  deps: Dependencies,
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+  producedIds: readonly string[],
+): Promise<string | undefined> {
+  const ownArtifactId = cachedArtifactIdFromEvents(events, nodeId);
+  const producedArtifactId =
+    ownArtifactId === undefined
+      ? producedIds
+          .map((id) => cachedArtifactIdFromEvents(events, id))
+          .find((id) => id !== undefined)
+      : undefined;
+  const artifactId = ownArtifactId ?? producedArtifactId;
+  if (artifactId === undefined) return undefined;
+  try {
+    const rows = await deps.db
+      .select()
+      .from(artifactsTable)
+      .where(eq(artifactsTable.id, artifactId))
+      .limit(1);
+    const runId = rows[0]?.runId;
+    if (typeof runId === 'string' && runId !== '') return runId;
+  } catch {
+    // Fall through to the event payload below.
+  }
+  return ownArtifactId !== undefined
+    ? cachedSourceRunIdFromEvents(events, nodeId)
+    : producedIds
+        .map((id) => cachedSourceRunIdFromEvents(events, id))
+        .find((value) => value !== undefined);
+}
+
+function cachedSourceRunIdFromEvents(
+  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  nodeId: string,
+): string | undefined {
+  const hit = events
+    .filter((event) => event.nodeId === nodeId && event.kind === 'artifact_ready')
+    .filter((event) => event.payload['fromCache'] === true)
+    .at(-1);
+  const sourceRunId = hit?.payload['sourceRunId'];
+  return typeof sourceRunId === 'string' && sourceRunId !== '' ? sourceRunId : undefined;
+}
 
 /**
  * A cached artifact, resolved from the id the `artifact_ready` event named.

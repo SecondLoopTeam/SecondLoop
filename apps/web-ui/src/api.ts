@@ -18,6 +18,13 @@ import type {
   ListRunsResponse,
   ListWorkflowsResponse,
   GetSkillEvolutionStateResponse,
+  GetSkillEvolutionRecordRequest,
+  GetSkillEvolutionRecordResponse,
+  ListSkillEvolutionRecordsRequest,
+  ListSkillEvolutionRecordsResponse,
+  SkillEvolutionRecordView,
+  MarkSkillEvolutionRecordsReadRequest,
+  MarkSkillEvolutionRecordsReadResponse,
   RejectSkillEvolutionProposalResponse,
   RestoreSkillEvolutionRequest,
   RestoreSkillEvolutionResponse,
@@ -253,6 +260,88 @@ export function restoreSkillEvolutionNode(
   request: RestoreSkillEvolutionRequest,
 ): Promise<RestoreSkillEvolutionResponse> {
   return sendJson<RestoreSkillEvolutionResponse>(SKILL_EVOLUTION_ROUTES.restore, 'POST', request);
+}
+
+/**
+ * Evolution history records for the draft graph, newest first (Issue #68 D6).
+ *
+ * `cursor` and `unreadOnly` are optional; the default lists every record of the graph.
+ */
+export function listSkillEvolutionRecords(
+  request: ListSkillEvolutionRecordsRequest,
+): Promise<ListSkillEvolutionRecordsResponse> {
+  const query = new URLSearchParams();
+  query.set('graphId', request.graphId);
+  if (request.cursor !== undefined) query.set('cursor', request.cursor);
+  if (request.unreadOnly === true) query.set('unreadOnly', 'true');
+  return sendJson<ListSkillEvolutionRecordsResponse>(
+    `${SKILL_EVOLUTION_ROUTES.records}?${query.toString()}`,
+    'GET',
+  );
+}
+
+/** Hard cap on pages walked by {@link listAllSkillEvolutionRecords} (safety guard). */
+export const SKILL_EVOLUTION_RECORDS_MAX_PAGES = 20;
+
+/**
+ * Every evolution record of one draft graph, walking `nextCursor` to the end (Issue #68
+ * F2c P1-4).
+ *
+ * The server pages the merged records list (default 20 rows). The drawer's unread total,
+ * focus-by-record lookup and per-node mark-read all need the whole history, and the records
+ * volume is small, so the client collects every page instead of silently dropping
+ * `nextCursor`. Duplicate ids across offset pages (a row inserted between requests) are
+ * removed; the page count is capped as a runaway guard.
+ */
+export async function listAllSkillEvolutionRecords(request: {
+  graphId: string;
+  unreadOnly?: boolean;
+}): Promise<{ records: SkillEvolutionRecordView[] }> {
+  const records: SkillEvolutionRecordView[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < SKILL_EVOLUTION_RECORDS_MAX_PAGES; pageIndex += 1) {
+    const page = await listSkillEvolutionRecords({
+      graphId: request.graphId,
+      ...(request.unreadOnly === true ? { unreadOnly: true } : {}),
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    for (const record of page.records ?? []) {
+      if (seen.has(record.id)) continue;
+      seen.add(record.id);
+      records.push(record);
+    }
+    const next = page.nextCursor;
+    if (next === undefined || next === '' || next === cursor) break;
+    cursor = next;
+  }
+  return { records };
+}
+
+/** One evolution record plus its attempt detail (Issue #68 D6). */
+export function getSkillEvolutionRecord(
+  request: GetSkillEvolutionRecordRequest,
+): Promise<GetSkillEvolutionRecordResponse> {
+  return sendJson<GetSkillEvolutionRecordResponse>(
+    `${SKILL_EVOLUTION_ROUTES.record}?id=${encodeURIComponent(request.id)}`,
+    'GET',
+  );
+}
+
+/**
+ * Batch mark evolution records read (Issue #68 D6).
+ *
+ * `ids` marks just those records; omitting it marks every unread record of `graphId`
+ * (「全部标为已读」).
+ */
+export function markSkillEvolutionRecordsRead(
+  request: MarkSkillEvolutionRecordsReadRequest,
+): Promise<MarkSkillEvolutionRecordsReadResponse> {
+  return sendJson<MarkSkillEvolutionRecordsReadResponse>(
+    SKILL_EVOLUTION_ROUTES.markRecordsRead,
+    'POST',
+    request,
+  );
 }
 
 export function listRuns(params?: {

@@ -1,0 +1,22 @@
+{
+  "name": "Issue #68 技能优化可见性 UX 回归（顶栏入口 + 优化记录抽屉）",
+  "description": "Read-only guard for the Issue #68 evolution-visibility surfaces against the seeded graph 6bda2c76: the top-bar 技能优化动态 entry, the records drawer (filter pills, 全部标为已读, applied/pending/failed badges). It does NOT click records (which would mark them read and break repeat runs).",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "goto-graph", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "entry-visible", "action": "assert", "expect": { "text": "技能优化动态" } },
+    { "name": "open-drawer", "action": "click", "target": "技能优化动态" },
+    { "name": "drawer-title", "action": "assert", "expect": { "text": "技能优化记录" } },
+    { "name": "mark-all-read", "action": "assert", "expect": { "text": "全部标为已读" } },
+    { "name": "filter-all", "action": "assert", "expect": { "text": "全部" } },
+    { "name": "filter-pending", "action": "assert", "expect": { "text": "待确认" } },
+    { "name": "badge-failed", "action": "assert", "expect": { "text": "优化失败" } },
+    { "name": "badge-applied", "action": "assert", "expect": { "text": "已自动优化" } },
+    { "name": "shot-drawer", "action": "wait", "ms": 400, "screenshot": "viewport" }
+  ]
+}

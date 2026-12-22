@@ -111,6 +111,17 @@ describe('SelfhostDurableRunner.triggerRun', () => {
     expect(row).not.toHaveProperty('scope');
   });
 
+  it('sends forceExecuteNodeIds on the event, not the run row', async () => {
+    const { runner, insertedValues, send } = harness();
+
+    await runner.triggerRun(baseParams({ forceExecuteNodeIds: ['s-target'] }));
+
+    const event = send.mock.calls[0]![0];
+    expect(event.data['forceExecuteNodeIds']).toEqual(['s-target']);
+    expect(insertedValues).toHaveLength(1);
+    expect(insertedValues[0]).not.toHaveProperty('forceExecuteNodeIds');
+  });
+
   it('omits the optional fields from the payload when they are absent', async () => {
     const { runner, send } = harness();
 
@@ -120,6 +131,7 @@ describe('SelfhostDurableRunner.triggerRun', () => {
     expect(event.data).not.toHaveProperty('revisionInstruction');
     expect(event.data).not.toHaveProperty('humanRelay');
     expect(event.data).not.toHaveProperty('scope');
+    expect(event.data).not.toHaveProperty('forceExecuteNodeIds');
   });
 });
 

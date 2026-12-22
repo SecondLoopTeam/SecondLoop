@@ -17,10 +17,14 @@ import {
   releaseEvolutionClaim,
   renewEvolutionClaim,
   supersedePendingProposals,
+  supersedeStalePendingProposals,
   tryAcquireEvolutionClaim,
   createRunNodeVariantResolver,
+  finishSkillEvolutionAttempt,
+  startSkillEvolutionAttempt,
+  toSkillEvolutionAttemptView,
 } from './skill-evolve-runtime.js';
-import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { skillEvolutionAttempts, skillEvolutionProposals } from '@secondloop/db/schema';
 
 /**
  * Issue #52 stage B (WP-B4): the runtime side of hot inheritance — the ordered variant
@@ -380,7 +384,7 @@ describe('single-pending rule and dedupe lookup', () => {
       });
       await insert('sep-new', 'pending', 'f-new');
       const rows = await db.select().from(skillEvolutionProposals);
-      expect(rows.find((row) => row.id === 'sep-old')?.status).toBe('rejected');
+      expect(rows.find((row) => row.id === 'sep-old')?.status).toBe('superseded');
       expect(rows.find((row) => row.id === 'sep-new')?.status).toBe('pending');
 
       await insert('sep-applied', 'applied', 'f-fixed');
@@ -434,6 +438,87 @@ describe('run-node variant resolver', () => {
         pushUndo: false,
       });
       expect(await resolve('run-1', 's-1')).toBeNull();
+    });
+  });
+});
+
+describe('definition-fingerprint pending supersede and attempts records (Issue #68)', () => {
+  it('supersedes only pending proposals from a different step definition', async () => {
+    await withDb(async (db) => {
+      const insert = async (id: string, fingerprint: string | null) => {
+        await db.insert(skillEvolutionProposals).values({
+          id,
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          baseRevision: 1,
+          preChangeRevision: 1,
+          previousVariant: { skillMarkdown: 'v1', scripts: {} },
+          proposedVariant: { skillMarkdown: 'v2', scripts: {} },
+          summary: 'x',
+          status: 'pending',
+          definitionFingerprint: fingerprint,
+        });
+      };
+      await insert('sep-same', 'fp-current');
+      await insert('sep-old', 'fp-old');
+      await insert('sep-null', null);
+      await supersedeStalePendingProposals(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        currentFingerprint: 'fp-current',
+      });
+      const rows = await db.select().from(skillEvolutionProposals);
+      expect(rows.find((row) => row.id === 'sep-same')?.status).toBe('pending');
+      expect(rows.find((row) => row.id === 'sep-old')?.status).toBe('superseded');
+      expect(rows.find((row) => row.id === 'sep-null')?.status).toBe('superseded');
+    });
+  });
+
+  it('records a running row then maps the terminal attempt view', async () => {
+    await withDb(async (db) => {
+      const started = await startSkillEvolutionAttempt(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        runId: 'run-1',
+        attempt: 1,
+        insightFingerprint: 'insight-fp',
+      });
+      const runningRows = await db.select().from(skillEvolutionAttempts);
+      expect(runningRows[0]?.status).toBe('running');
+      expect(runningRows[0]?.finishedAt).toBeNull();
+      const runningView = toSkillEvolutionAttemptView(runningRows[0]!);
+      expect(runningView.status).toBe('running');
+      expect(runningView.finishedAt).toBeUndefined();
+
+      await finishSkillEvolutionAttempt(db, {
+        id: started.id,
+        status: 'failed',
+        reasonCode: 'gate_failed',
+        reasonMessage: '语法检查未通过',
+        gateStatus: 'failed',
+        gateSummary: { manifestChecked: false, degraded: true },
+        rounds: 2,
+        durationMs: 1234,
+      });
+      const doneRows = await db.select().from(skillEvolutionAttempts);
+      const view = toSkillEvolutionAttemptView(doneRows[0]!);
+      expect(view).toMatchObject({
+        id: started.id,
+        nodeId: 's-1',
+        runId: 'run-1',
+        attempt: 1,
+        status: 'failed',
+        reasonCode: 'gate_failed',
+        reasonMessage: '语法检查未通过',
+        gateStatus: 'failed',
+        gateSummary: { manifestChecked: false, degraded: true },
+        rounds: 2,
+        durationMs: 1234,
+      });
+      expect(typeof view.finishedAt).toBe('string');
     });
   });
 });

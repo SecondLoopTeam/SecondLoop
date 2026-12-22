@@ -1329,3 +1329,143 @@ describe('aborted per-item approvals', () => {
     expect(started).toEqual(['s-a#e1', 's-a#e2']);
   });
 });
+
+/**
+ * Issue #68 F1c rework (R1 P0-2 / P0-3): the item pipeline's seed preflight must block the
+ * failed step from being scheduled, and a same-run relay must bypass the missing-upstream
+ * failure so the relay guard can skip the step and let downstream proceed.
+ */
+describe('item pipeline seed preflight (F1c)', () => {
+  it('does not schedule an element step whose required scalar entry artifact is missing', async () => {
+    const graph: GraphIR = {
+      graphId: 'g-item-missing-scalar',
+      version: 1,
+      nodes: [
+        artifactNode('a-list', JSON_LIST),
+        artifactNode('a-cfg', JSON_SINGLE),
+        stepNode('s-elem', {
+          inputs: [port('items', JSON_LIST), port('cfg', JSON_SINGLE)],
+          outputs: [port('out', JSON_LIST)],
+        }),
+        artifactNode('a-out', JSON_LIST),
+      ],
+      edges: [
+        {
+          id: 'e-list',
+          source: 'a-list',
+          target: 's-elem',
+          direction: 'artifact_to_step',
+          slot: 'items',
+          kind: 'data',
+          fanout: 'element',
+        },
+        {
+          id: 'e-cfg',
+          source: 'a-cfg',
+          target: 's-elem',
+          direction: 'artifact_to_step',
+          slot: 'cfg',
+          kind: 'data',
+        },
+        {
+          id: 'e-out',
+          source: 's-elem',
+          target: 'a-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+      blackboardSchemaVersion: 1,
+    };
+    const { interpreter, eventBus } = harness();
+    const executed: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-item-missing-scalar',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      startNodeIds: ['s-elem'],
+      scope: 'single',
+      seedArtifacts: new Map([['a-list', listArtifact('a-list', ['e1'])]]),
+      executeNode: async (context) => {
+        executed.push(`${context.planned.node.id}#${context.itemKey ?? ''}`);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, context.itemKey ?? '', context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(executed).toEqual([]);
+    expect(result.status).toBe('failed');
+    expect(result.errors.some((entry) => entry.nodeId === 's-elem')).toBe(true);
+    const kinds = eventBus.events
+      .filter((event) => event.nodeId === 's-elem')
+      .map((event) => event.kind);
+    expect(kinds).toContain('node_failed');
+    expect(kinds).not.toContain('node_started');
+  });
+
+  it('lets a same-run relay bypass the item-pipeline missing-upstream preflight', async () => {
+    // Whole-step chain executed by the item pipeline (itemSeedKeys forces the item-aware path).
+    const graph: GraphIR = {
+      graphId: 'g-item-relay',
+      version: 1,
+      nodes: [
+        artifactNode('a-1', JSON_SINGLE),
+        stepNode('s-2', { inputs: [port('in', JSON_SINGLE)], outputs: [port('out', JSON_SINGLE)] }),
+        artifactNode('a-2', JSON_SINGLE),
+        stepNode('s-3', { inputs: [port('in', JSON_SINGLE)], outputs: [port('out', JSON_SINGLE)] }),
+        artifactNode('a-3', JSON_SINGLE),
+      ],
+      edges: [
+        { id: 'e1', source: 'a-1', target: 's-2', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'e2', source: 's-2', target: 'a-2', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+        { id: 'e3', source: 'a-2', target: 's-3', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'e4', source: 's-3', target: 'a-3', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      ],
+      blackboardSchemaVersion: 1,
+    };
+    const relay: ArtifactEnvelope = {
+      artifactId: 'art-relay',
+      runId: 'run-item-relay',
+      nodeId: 'a-2',
+      attempt: 1,
+      inputHash: 'relay:run-item-relay:a-2:1',
+      type: 'markdown',
+      summary: 'relayed',
+      storageUri: 'artifact://relay',
+      sizeBytes: 3,
+      origin: 'human_relay',
+    };
+    const { interpreter, eventBus } = harness();
+    const executed: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-item-relay',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      startNodeIds: ['s-2'],
+      scope: 'downstream',
+      itemSeedKeys: ['unused'],
+      seedArtifacts: new Map([['a-2', relay]]),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...itemEnvelope(context.outputArtifact.id, '', context.planned.inputHash),
+            runId: 'run-item-relay',
+          },
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(executed).toEqual(['s-3']);
+    const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
+    expect(kinds).toContain('s-2:node_skipped');
+    expect(kinds).not.toContain('s-2:node_failed');
+  });
+});

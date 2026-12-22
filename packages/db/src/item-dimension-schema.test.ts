@@ -174,6 +174,7 @@ describe('item-dimension migration on a fresh empty database', () => {
           'run_items',
           'sandbox_results',
           'skill_evolution_absorb_pool',
+          'skill_evolution_attempts',
           'skill_run_insights',
         ],
       );

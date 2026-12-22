@@ -51,6 +51,7 @@ import { FailureRelayPanel } from './FailureRelayPanel.js';
 import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
 import type { HotInheritView } from './NodeConcurrencyPanel.js';
 import { SkillEvolutionPanel } from './SkillEvolutionPanel.js';
+import { PortFieldsEditor } from './PortFieldsEditor.js';
 import {
   ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
   isTopEscapeScope,
@@ -975,10 +976,33 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
   // A builtin transform runs deterministically, so it has no model block at all
   // (Issue #63, T2-C): the section is absent rather than disabled.
   const builtinTransform = node.kind === 'light' && node.lightSpec?.mode === 'builtin_transform';
+  const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
+    else props.onPropose(mutations, label);
+  };
+  const portFields = node.inputs.length > 0 ? (
+    <PortFieldsEditor
+      ports={node.inputs}
+      disabled={props.readOnly === true}
+      onChange={(next) => {
+        applySetting(
+          [{ kind: 'updateStep', nodeId: node.id, patch: { inputs: next } }],
+          '更新期望输入字段',
+        );
+      }}
+    />
+  ) : null;
   const settings = node.kind === 'light'
     ? <LightSettings {...props} node={node} />
     : <SkillSettings {...props} node={node} />;
-  if (builtinTransform) return settings;
+  if (builtinTransform) {
+    return (
+      <div className="space-y-space-lg">
+        {portFields}
+        {settings}
+      </div>
+    );
+  }
   return (
     <div className="space-y-space-lg">
       <StepModelSection
@@ -995,6 +1019,7 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
         }}
       />
       <div className="h-px bg-border/60" aria-hidden="true" />
+      {portFields}
       {settings}
     </div>
   );
@@ -1320,6 +1345,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
         nodeId={node.id}
         state={props.evolutionState}
         currentVariant={variant ?? { skillMarkdown: body, scripts }}
+        readOnly={props.readOnly === true}
         onAccept={props.onAcceptEvolution}
         onReject={props.onRejectEvolution}
         onRestore={props.onRestoreEvolution}
@@ -2044,7 +2070,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           {fromCache ? (
             <Badge tone="success">
               <Icon name="bolt" size={12} />
-              缓存命中
+              已复用缓存结果（未重跑）
             </Badge>
           ) : null}
         </div>

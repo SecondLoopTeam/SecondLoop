@@ -951,6 +951,86 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(artifact?.['inputArtifactNodeIds']).toBeUndefined();
   });
 
+  it('derives cacheSourceRunId from the cached artifact row for a cache hit', async () => {
+    const nodes = await fetchNodes(
+      [
+        event(1, 'art-1', 'artifact_ready', 2000, {
+          artifactId: 'cached-art-1',
+          fromCache: true,
+        }),
+        event(2, 'art-1', 'artifact_ready', 2100, {
+          artifactId: 'cached-art-1',
+          fromCache: true,
+          sourceRunId: 'run-origin',
+        }),
+      ],
+      {
+        artifacts: [
+          {
+            id: 'cached-art-1',
+            workspaceId: 'ws-test',
+            runId: 'run-origin',
+            nodeId: 'art-1',
+            attempt: 1,
+            inputHash: 'hash-origin',
+            type: 'markdown',
+            summary: 'cached',
+            storageUri: 'sl://local/cached.md',
+            sizeBytes: 12,
+            manifestUri: null,
+            previewMeta: null,
+            origin: 'run',
+            itemKey: '',
+            items: null,
+            partial: false,
+            createdAt: new Date('2026-01-01T00:00:00Z'),
+          },
+        ],
+      },
+    );
+    const artifact = nodes.get('art-1');
+    expect(artifact?.['fromCache']).toBe(true);
+    expect(artifact?.['cacheSourceRunId']).toBe('run-origin');
+  });
+
+  it('does not mark a same-run replay event as fromCache (P0-4)', async () => {
+    const nodes = await fetchNodes(
+      [
+        event(1, 'art-1', 'artifact_ready', 2000, {
+          artifactId: 'own-art-1',
+          fromCache: true,
+          sourceRunId: 'run-1',
+        }),
+      ],
+      {
+        artifacts: [
+          {
+            id: 'own-art-1',
+            workspaceId: 'ws-test',
+            runId: 'run-1',
+            nodeId: 'art-1',
+            attempt: 1,
+            inputHash: 'hash-own',
+            type: 'markdown',
+            summary: 'own',
+            storageUri: 'sl://local/own.md',
+            sizeBytes: 12,
+            manifestUri: null,
+            previewMeta: null,
+            origin: 'run',
+            itemKey: '',
+            items: null,
+            partial: false,
+            createdAt: new Date('2026-01-01T00:00:00Z'),
+          },
+        ],
+      },
+    );
+    const artifact = nodes.get('art-1');
+    expect(artifact?.['fromCache']).toBeUndefined();
+    expect(artifact?.['cacheSourceRunId']).toBeUndefined();
+  });
+
   it('keeps a retried node’s timing inside the attempt it shows', async () => {
     // Attempt 1 failed; attempt 2 started and has not finished. The last start and the last
     // terminal belong to different attempts, so pairing them blindly produced a `finishedAt`
@@ -1217,6 +1297,9 @@ describe('run status across the history list and the detail view', () => {
       orderBy: () => chain,
       limit: () => chain,
       offset: () => chain,
+      // The history list groups insight trigger counts per run (Issue #68); this harness
+      // creates no insights, so the group resolves empty.
+      groupBy: () => Promise.resolve(rows),
       then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
     };
     return chain;
@@ -2186,11 +2269,28 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     return c;
   }
 
-  function harness() {
+  function harness(
+    options: { draft?: GraphIR | null; revision?: number; snapshot?: GraphIR } = {},
+  ) {
     const deletes: Array<Record<string, unknown>> = [];
     const triggerRun = vi.fn(async (_params: Record<string, unknown>) => {});
+    const snapshotRow =
+      options.snapshot === undefined ? runRow : { ...runRow, graphSnapshot: options.snapshot };
+    const draftGraph = options.draft === undefined ? graph() : options.draft;
+    const workbench = {
+      load: vi.fn(async () =>
+        draftGraph === null
+          ? null
+          : {
+              graph: draftGraph,
+              blackboard: snapshotRow.blackboardSnapshot,
+              positions: {},
+              revision: options.revision ?? 1,
+            },
+      ),
+    };
     const db = {
-      select: () => ({ from: (table: unknown) => (table === runs ? makeChain([runRow]) : makeChain([])) }),
+      select: () => ({ from: (table: unknown) => (table === runs ? makeChain([snapshotRow]) : makeChain([])) }),
       delete: (table: unknown) => ({
         where: async (condition: unknown) => {
           deletes.push({ table, condition });
@@ -2200,6 +2300,7 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     const deps = {
       config: { workspaceId: 'ws-test', signingSecret: 'secret', llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' }, imageModel: 'gpt-image-2' },
       db,
+      workbench,
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
       durableRunner: { runner: { triggerRun } },
     } as unknown as Dependencies;
@@ -2262,6 +2363,184 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
     // interpreter's cross-run `runId` guard is what keeps it from suppressing the fresh AI.
     expect(bound).toContain('manual');
     expect(bound).not.toContain('human_relay');
+  });
+
+  it('uses the current draft definition for the target step and carries forceExecuteNodeIds', async () => {
+    const draft = graph() as GraphIR;
+    const draftNodes = draft.nodes.map((node) =>
+      node.id === 's-draft'
+        ? {
+            ...node,
+            label: '写稿（最新草稿）',
+            config: { objective: '新版目标' },
+            skillRef: {
+              skillId: 'x',
+              skillVersion: '1',
+              variant: {
+                baseSkillId: 'x',
+                baseSkillVersion: '1',
+                variantId: 's-draft-variant',
+                skillMarkdown: '# 新版正文',
+                inputs: [],
+                outputs: [],
+                scripts: { 'render.sh': 'echo new' },
+              },
+            },
+          }
+        : node,
+    );
+    const { app, triggerRun } = harness({
+      draft: { ...draft, nodes: draftNodes },
+      revision: 7,
+    });
+    const response = await app.request(rerunRequest({ scope: 'downstream' }));
+
+    expect(response.status).toBe(201);
+    expect(triggerRun).toHaveBeenCalledTimes(1);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    const graphSnapshot = call['graphSnapshot'] as GraphIR;
+    const target = graphSnapshot.nodes.find((node) => node.id === 's-draft');
+    expect(target?.nodeType).toBe('step');
+    if (target?.nodeType === 'step') {
+      expect(target.config).toEqual({ objective: '新版目标' });
+      expect(target.skillRef?.variant?.variantId).toBe('s-draft-variant');
+      expect(target.skillRef?.variant?.scripts).toEqual({ 'render.sh': 'echo new' });
+      expect(target.label).toBe('写稿（最新草稿）');
+    }
+    // graph_version travels with the snapshot, so `runs.graph_version` agrees with the draft.
+    expect(graphSnapshot.version).toBe(7);
+    // Upstream/unchanged nodes keep the source run bytes.
+    expect(graphSnapshot.nodes.find((node) => node.id === 'a-topic')).toEqual(
+      (runRow.graphSnapshot as GraphIR).nodes.find((node) => node.id === 'a-topic'),
+    );
+    expect(call['forceExecuteNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('forces the seeded step on a plain rerun too', async () => {
+    const { app, triggerRun } = harness();
+    await app.request(rerunRequest({}));
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    expect(call['forceExecuteNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('does not force an entry artifact id as a step on rerun (P2-4)', async () => {
+    const { app, triggerRun } = harness();
+    const response = await app.request(
+      new Request('http://127.0.0.1/runs/run-1/nodes/a-topic/rerun', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(response.status).toBe(201);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    expect(call['startNodeIds']).toEqual(['a-topic']);
+    expect(call['forceExecuteNodeIds']).toEqual([]);
+  });
+
+  it('rejects a draft whose step ports no longer match the snapshot edges with 400', async () => {
+    const draft = graph() as GraphIR;
+    const mutated = draft.nodes.map((node) =>
+      node.id === 's-draft'
+        ? {
+            ...node,
+            inputs: [
+              {
+                slot: 'renamed',
+                label: 'renamed',
+                required: true,
+                dataType: { media: 'text' as const, cardinality: 'single' as const },
+              },
+            ],
+          }
+        : node,
+    );
+    const { app, triggerRun } = harness({ draft: { ...draft, nodes: mutated }, revision: 4 });
+    const response = await app.request(rerunRequest({}));
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: 'step_ports_changed',
+      message: '步骤端口已变化，请先保存并重跑整图',
+    });
+    expect(triggerRun).not.toHaveBeenCalled();
+  });
+
+  it('replaces the target and downstream steps but leaves upstream steps on the snapshot', async () => {
+    const base = graph() as GraphIR;
+    const upstreamStep = {
+      id: 's-prep',
+      nodeType: 'step' as const,
+      label: '准备',
+      kind: 'skill' as const,
+      executionTier: 'fast' as const,
+      skillRef: { skillId: 'prep', skillVersion: '1' },
+      inputs: [],
+      outputs: [{ slot: 'prepped', label: 'prepped', required: true, dataType: { media: 'text' as const, cardinality: 'single' as const } }],
+      config: { objective: '旧准备' },
+    };
+    const snapshot: GraphIR = {
+      ...base,
+      nodes: [
+        { id: 'a-prepped', nodeType: 'artifact', label: '准备产物', dataType: { media: 'text', cardinality: 'single' } },
+        upstreamStep,
+        { id: 'a-prep-in', nodeType: 'artifact', label: '入口', dataType: { media: 'text', cardinality: 'single' } },
+        ...base.nodes,
+      ],
+      edges: [
+        ...base.edges,
+        { id: 'e-prep-in', source: 'a-prep-in', target: 's-prep', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'e-prep-out', source: 's-prep', target: 'a-prepped', direction: 'step_to_artifact', slot: 'prepped', kind: 'data' },
+        { id: 'e-prep-draft', source: 'a-prepped', target: 's-draft', direction: 'artifact_to_step', slot: 'extra', kind: 'data' },
+      ],
+    };
+    // `s-draft` needs the same declared ports as the snapshot for compatibility.
+    const withDraft = {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) =>
+        node.id === 's-draft'
+          ? {
+              ...node,
+              inputs: [{ slot: 'extra', label: 'extra', required: false, dataType: { media: 'text' as const, cardinality: 'single' as const } }],
+              outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'markdown' as const, cardinality: 'single' as const } }],
+            }
+          : node,
+      ),
+    };
+    const baseSnapshot = {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) =>
+        node.id === 's-draft'
+          ? {
+              ...node,
+              inputs: [{ slot: 'extra', label: 'extra', required: false, dataType: { media: 'text' as const, cardinality: 'single' as const } }],
+              outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'markdown' as const, cardinality: 'single' as const } }],
+            }
+          : node,
+      ),
+    };
+    const draft = {
+      ...withDraft,
+      nodes: withDraft.nodes.map((node) =>
+        node.id === 's-prep'
+          ? { ...node, config: { objective: '新准备' } }
+          : node.id === 's-draft'
+            ? { ...node, config: { objective: '新草稿' } }
+            : node,
+      ),
+    };
+    const { app, triggerRun } = harness({ draft, revision: 9, snapshot: baseSnapshot });
+    const response = await app.request(rerunRequest({ scope: 'downstream' }));
+
+    expect(response.status).toBe(201);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    const graphSnapshot = call['graphSnapshot'] as GraphIR;
+    const prep = graphSnapshot.nodes.find((node) => node.id === 's-prep');
+    const target = graphSnapshot.nodes.find((node) => node.id === 's-draft');
+    // Upstream step keeps the source run definition; target gets the draft definition.
+    expect(prep?.nodeType === 'step' ? prep.config : undefined).toEqual({ objective: '旧准备' });
+    expect(target?.nodeType === 'step' ? target.config : undefined).toEqual({ objective: '新草稿' });
+    expect(graphSnapshot.version).toBe(9);
   });
 });
 

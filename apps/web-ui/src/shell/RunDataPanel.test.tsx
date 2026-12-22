@@ -322,7 +322,7 @@ describe('RunDataPanel expanded', () => {
           []),
       ].find((element) => element.textContent === text);
 
-    const cache = pill('s-1', '缓存');
+    const cache = pill('s-1', '已复用缓存结果（未重跑）');
     expect(cache?.className).toContain('text-accent-ink');
     expect(cache?.className).not.toMatch(/text-accent(?!-ink)/);
 

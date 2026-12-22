@@ -95,6 +95,9 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.find((entry) => entry.tag === '0018_skill_evolve_hot_inherit')).toMatchObject({
       idx: 18,
     });
-    expect(journal.entries.at(-1)?.tag).toBe('0021_provider_catalog');
+    // Later work appends after 0021, so assert the tag exists rather than being last.
+    expect(journal.entries.find((entry) => entry.tag === '0021_provider_catalog')).toMatchObject({
+      idx: 21,
+    });
   });
 });

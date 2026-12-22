@@ -58,6 +58,8 @@ export const DDL = [
     "item_key" text DEFAULT '' NOT NULL, "items" jsonb, "partial" boolean DEFAULT false NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
+  // Matches `artifacts_cache_idx` in packages/db/src/schema.ts: the cache upsert targets it.
+  `CREATE UNIQUE INDEX "artifacts_cache_idx" ON "artifacts" ("workspace_id", "input_hash")`,
   `CREATE TABLE "sandbox_results" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL, "status" text NOT NULL, "artifacts" jsonb DEFAULT '[]' NOT NULL,

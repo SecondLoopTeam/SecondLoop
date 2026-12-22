@@ -16,8 +16,24 @@ import { isRunFavorite, isRunLocked } from '../run-extras.js';
  * the workflow it belongs to — "run 42" alone tells nobody anything.
  */
 
-function MenuShell(props: { children: React.ReactNode; width: string; align?: 'left' | 'right' }) {
+function MenuShell(props: {
+  children: React.ReactNode;
+  width: string;
+  align?: 'left' | 'right';
+  /** Viewport coordinates of the trigger button; when given the menu is fixed there. */
+  anchor?: { left: number; bottom: number } | null;
+}) {
   const align = props.align ?? 'left';
+  if (props.anchor !== null && props.anchor !== undefined) {
+    return (
+      <div
+        style={{ position: 'fixed', left: props.anchor.left, top: props.anchor.bottom + 4 }}
+        className={`z-50 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+      >
+        {props.children}
+      </div>
+    );
+  }
   return (
     <div
       className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
@@ -197,6 +213,10 @@ export interface RunHistoryMenuProps {
   onToggleFavorite?(runId: string, favorite: boolean): void;
   /** Delete one run after the operator confirms; locked runs are refused. */
   onDeleteRun?(runId: string): void;
+  /** Viewport coordinates of the run-menu trigger, so the menu left-aligns to it (Issue #68 P2 ②). */
+  anchor?: { left: number; bottom: number } | null;
+  /** Open the evolution records drawer focused on this run's records. */
+  onOpenEvolutionRun?(runId: string): void;
 }
 
 const STATUS_DOT: Record<string, string> = {
@@ -222,7 +242,7 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
 
   return (
     <>
-    <MenuShell width="w-[360px]" align="right">
+    <MenuShell width="w-[360px]" align="right" anchor={props.anchor ?? null}>
       <div className="max-h-[360px] min-h-0 overflow-y-auto overscroll-contain p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
@@ -234,11 +254,12 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
           return (
             <div
               key={run.runId}
-              className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 ${
+              className={`group flex flex-col gap-1 rounded-lg px-2 py-1.5 ${
                 active ? 'bg-accent-soft/50' : 'hover:bg-surface-sunken'
               }`}
               data-run-locked={locked ? 'true' : 'false'}
             >
+              <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => props.onSelect(run.runId)}
@@ -299,6 +320,17 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
                   )}
                 </div>
               )}
+              </div>
+              {(run.evolutionTriggers ?? 0) > 0 ? (
+                <button
+                  type="button"
+                  data-evolution-trigger-tag={run.runId}
+                  onClick={() => props.onOpenEvolutionRun?.(run.runId)}
+                  className="ml-3 inline-flex w-fit items-center gap-1 whitespace-nowrap rounded-full bg-accent-soft px-2 py-0.5 font-label-sm text-label-sm text-accent-ink transition-colors hover:bg-accent-soft/80"
+                >
+                  ✨ 触发了 {run.evolutionTriggers} 次技能优化
+                </button>
+              ) : null}
             </div>
           );
         })}

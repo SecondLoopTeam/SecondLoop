@@ -1,13 +1,26 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import type { CanvasStreamEvent, SkillProcessSummary } from '@secondloop/core';
+import type {
+  CanvasStreamEvent,
+  GraphIR,
+  PortSpec,
+  SkillProcessSummary,
+  StepNode,
+} from '@secondloop/core';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
-import { canvasEvents, sandboxResults, skillRunInsights } from '@secondloop/db/schema';
+import { createWorkbenchStore } from '@secondloop/db';
+import {
+  canvasEvents,
+  runNodeVariantOverrides,
+  sandboxResults,
+  skillRunInsights,
+} from '@secondloop/db/schema';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import {
   buildSkillRunInsights,
   isExternalNoiseText,
   recordSkillRunInsightsAtNodeEnd,
+  resolveLatestVariantScriptCount,
   skillEvolveEventId,
   skillRunInsightsId,
   upsertSkillRunInsights,
@@ -110,6 +123,8 @@ describe('buildSkillRunInsights: summary aggregation', () => {
     expect(draft.signals).toEqual({
       outcome: 'stalled_resumed',
       hasToolError: false,
+      fatalToolError: false,
+      recoverableProbeErrors: 0,
       hasScriptErrorOrTimeout: false,
       hadStall: true,
       hadTakeoverOrHint: true,
@@ -117,6 +132,8 @@ describe('buildSkillRunInsights: summary aggregation', () => {
       externalNoise: false,
       repeatedMechanicalOps: false,
       existingScriptCount: 0,
+      snapshotScriptCount: 0,
+      unlockedByDefinitionChange: false,
     });
     expect(draft.triggerReason).toContain('stalled');
   });
@@ -500,9 +517,334 @@ describe('insights persistence and node-end collection', () => {
   });
 });
 
+
+describe('fatalToolError and recoverable probe errors (Issue #68)', () => {
+  it('does not treat a self-healed succeeded-run ENOENT probe as fatal', () => {
+    const events: CanvasStreamEvent[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      events.push(
+        event('tool_end', {
+          payload: { toolName: 'read_file', ok: false, error: 'ENOENT: outputs/cards.json' },
+        }),
+      );
+    }
+    events.push(event('tool_end', { payload: { toolName: 'write_file', ok: true } }));
+
+    const draft = buildSkillRunInsights(
+      baseInput({ existingScriptCount: 1, nodeOutcome: { status: 'succeeded' }, events }),
+    );
+    expect(draft.outcome).toBe('succeeded');
+    expect(draft.signals.hasToolError).toBe(true);
+    expect(draft.signals.fatalToolError).toBe(false);
+    expect(draft.signals.recoverableProbeErrors).toBe(4);
+    expect(draft.triggerReason).toBeNull();
+  });
+
+  it('treats an unhealed tool error, failed outcome or script error as fatal', () => {
+    const unhealed = buildSkillRunInsights(
+      baseInput({
+        nodeOutcome: { status: 'succeeded' },
+        events: [
+          event('tool_end', {
+            payload: { toolName: 'read_file', ok: false, error: 'ENOENT: missing' },
+          }),
+        ],
+      }),
+    );
+    expect(unhealed.signals.hasToolError).toBe(true);
+    expect(unhealed.signals.fatalToolError).toBe(true);
+    expect(unhealed.signals.recoverableProbeErrors).toBe(0);
+    expect(unhealed.triggerReason).toContain('tool_error');
+
+    const failedOutcome = buildSkillRunInsights(
+      baseInput({
+        nodeOutcome: { status: 'failed', error: 'node failed' },
+        events: [
+          event('tool_end', {
+            payload: { toolName: 'read_file', ok: false, error: 'ENOENT: missing' },
+          }),
+          event('tool_end', { payload: { toolName: 'write_file', ok: true } }),
+        ],
+      }),
+    );
+    expect(failedOutcome.signals.fatalToolError).toBe(true);
+    expect(failedOutcome.triggerReason).toContain('tool_error');
+
+    const scriptError = buildSkillRunInsights(
+      baseInput({
+        nodeOutcome: { status: 'succeeded' },
+        events: [
+          event('tool_end', {
+            payload: { toolName: 'run_skill_script', ok: false, error: 'script exited 1' },
+          }),
+          event('tool_end', { payload: { toolName: 'write_file', ok: true } }),
+        ],
+      }),
+    );
+    expect(scriptError.signals.fatalToolError).toBe(true);
+  });
+
+  it('unlocks Case B once when the step definition changed', () => {
+    const summary = processSummary([], { repeatedMechanicalOpsHint: true });
+    const unlocked = buildSkillRunInsights(
+      baseInput({
+        existingScriptCount: 2,
+        snapshotScriptCount: 0,
+        unlockedByDefinitionChange: true,
+        nodeOutcome: { status: 'succeeded' },
+        processSummary: summary,
+      }),
+    );
+    expect(unlocked.signals.unlockedByDefinitionChange).toBe(true);
+    expect(unlocked.signals.snapshotScriptCount).toBe(0);
+    expect(unlocked.triggerReason).toBe('repeated_mechanical_ops');
+
+    const locked = buildSkillRunInsights(
+      baseInput({
+        existingScriptCount: 2,
+        nodeOutcome: { status: 'succeeded' },
+        processSummary: summary,
+      }),
+    );
+    expect(locked.triggerReason).toBeNull();
+  });
+
+  it('still triggers after a step-definition unlock when the old script actually ran', () => {
+    // The mechanical-repeat heuristic deliberately returns false as soon as a script step is
+    // present (the variant already has the script this run used), so the unlock must not
+    // depend on it (Issue #68 P1-1, tester probe C2-b).
+    const summary = processSummary([
+      { kind: 'script', name: 'collect.py', ok: true },
+      { kind: 'tool', name: 'browser_navigate', ok: true },
+    ]);
+    const unlocked = buildSkillRunInsights(
+      baseInput({
+        existingScriptCount: 1,
+        snapshotScriptCount: 1,
+        unlockedByDefinitionChange: true,
+        nodeOutcome: { status: 'succeeded' },
+        processSummary: summary,
+      }),
+    );
+    expect(unlocked.signals.repeatedMechanicalOps).toBe(false);
+    expect(unlocked.signals.unlockedByDefinitionChange).toBe(true);
+    expect(unlocked.triggerReason).toBe('definition_changed');
+  });
+});
+
+describe('resolveLatestVariantScriptCount (Issue #68 draft count)', () => {
+  const PORT = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+  const variant = (scripts: Record<string, string>) => ({
+    baseSkillId: 'writer',
+    baseSkillVersion: '1.0.0',
+    variantId: 's-1-variant',
+    skillMarkdown: '# Writer',
+    scripts,
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+  });
+  const step = (): StepNode => ({
+    id: 's-1',
+    nodeType: 'step',
+    label: 'Write',
+    kind: 'skill',
+    executionTier: 'agentic',
+    skillRef: { skillId: 'writer', skillVersion: '1.0.0', variant: variant({ 'a.mjs': 'a', 'b.mjs': 'b' }) },
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+    config: {},
+  });
+  const graph: GraphIR = {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [step()],
+    edges: [],
+  };
+
+  it('uses the latest draft count, prefers a landed override, and falls back to the snapshot', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph,
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        positions: {},
+        pushUndo: false,
+      });
+      const snapshot = variant({});
+      const draftCount = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        { workspaceId: 'ws-1', graphId: 'g-1', nodeId: 's-1', snapshotVariant: snapshot },
+      );
+      expect(draftCount).toEqual({ existingScriptCount: 2, snapshotScriptCount: 0 });
+
+      await db.insert(runNodeVariantOverrides).values({
+        runId: 'run-override',
+        nodeId: 's-1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        variantHash: 'hash',
+        variant: variant({ 'a.mjs': 'a', 'b.mjs': 'b', 'c.mjs': 'c' }),
+        appliedRevision: 1,
+        appliedAt: new Date(),
+      });
+      const overrideCount = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        { workspaceId: 'ws-1', graphId: 'g-1', nodeId: 's-1', snapshotVariant: snapshot },
+      );
+      expect(overrideCount).toEqual({ existingScriptCount: 3, snapshotScriptCount: 0 });
+
+      const missingNode = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 'missing',
+          snapshotVariant: variant({ 'only.mjs': 'x' }),
+        },
+      );
+      expect(missingNode).toEqual({ existingScriptCount: 1, snapshotScriptCount: 1 });
+    });
+  });
+});
+
 describe('evolution event id', () => {
   it('is deterministic per (runId,nodeId,attempt)', () => {
     expect(skillEvolveEventId('run-1', 'node-1', 1)).toBe('skill-evolve:run-1:node-1:1');
     expect(skillEvolveEventId('run-1', 'node-1', 2)).toBe('skill-evolve:run-1:node-1:2');
+  });
+});
+
+describe('resolveLatestVariantScriptCount outdated override (F1c P1-2)', () => {
+  const PORT = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+  const variant = (scripts: Record<string, string>) => ({
+    baseSkillId: 'writer',
+    baseSkillVersion: '1.0.0',
+    variantId: 's-1-variant',
+    skillMarkdown: '# Writer',
+    scripts,
+    inputs: [PORT('topic')],
+    outputs: [PORT('result')],
+  });
+  const graphWithScripts = (scripts: Record<string, string> | null): GraphIR => {
+    const step: StepNode = {
+      id: 's-1',
+      nodeType: 'step',
+      label: 'Write',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: {
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        ...(scripts === null ? {} : { variant: variant(scripts) }),
+      },
+      inputs: [PORT('topic')],
+      outputs: [PORT('result')],
+      config: {},
+    };
+    return { graphId: 'g-1', version: 1, blackboardSchemaVersion: 1, nodes: [step], edges: [] };
+  };
+  const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} } as const;
+
+  it('ignores an override whose appliedRevision is behind the draft revision', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({ 'a.mjs': 'a', 'b.mjs': 'b' }),
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      await db.insert(runNodeVariantOverrides).values({
+        runId: 'run-override',
+        nodeId: 's-1',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        variantHash: 'hash',
+        variant: variant({ 'a.mjs': 'a', 'b.mjs': 'b', 'c.mjs': 'c' }),
+        appliedRevision: 1,
+        appliedAt: new Date(),
+      });
+      // Apply→restore: the draft moves to revision 2 with zero scripts, while the historical
+      // override row still claims appliedRevision 1 with three.
+      const saved = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({}),
+        blackboard,
+        positions: {},
+        baseRevision: 1,
+        pushUndo: true,
+        undoLabel: 'restore',
+      });
+      expect(saved.ok).toBe(true);
+      const restored = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        { workspaceId: 'ws-1', graphId: 'g-1', nodeId: 's-1', snapshotVariant: variant({}) },
+      );
+      expect(restored).toEqual({ existingScriptCount: 0, snapshotScriptCount: 0 });
+
+      // Manual script deletion keeps the override stale and reports 0 too.
+      const current = await workbench.load('ws-1', 'g-1');
+      const deleted = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts({}),
+        blackboard,
+        positions: {},
+        baseRevision: current?.revision ?? 2,
+        pushUndo: true,
+        undoLabel: 'delete scripts',
+      });
+      expect(deleted.ok).toBe(true);
+      const afterDelete = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          snapshotVariant: variant({ 'only.mjs': 'x' }),
+        },
+      );
+      expect(afterDelete).toEqual({ existingScriptCount: 0, snapshotScriptCount: 1 });
+    });
+  });
+
+  it('returns 0 instead of the snapshot when the draft node has no variant', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: graphWithScripts(null),
+        blackboard,
+        positions: {},
+        pushUndo: false,
+      });
+      const counts = await resolveLatestVariantScriptCount(
+        { db, workbench },
+        {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: 's-1',
+          snapshotVariant: variant({ 'only.mjs': 'x' }),
+        },
+      );
+      expect(counts).toEqual({ existingScriptCount: 0, snapshotScriptCount: 1 });
+    });
   });
 });

@@ -420,6 +420,39 @@ describe('diagnoseRunFailure', () => {
       assistantText: 'Image generation failed so cover.png was not written.',
     });
   });
+
+  it('only inspects messages from sinceIndex onward (no cross-round toolError)', () => {
+    const oldToolErr = {
+      role: 'toolResult' as const,
+      toolCallId: 'c1',
+      toolName: 'read_file',
+      content: [{ type: 'text' as const, text: 'ENOENT: no such file or directory' }],
+      isError: true,
+      timestamp: 1,
+    };
+    const recovered = {
+      role: 'toolResult' as const,
+      toolCallId: 'c2',
+      toolName: 'write_file',
+      content: [{ type: 'text' as const, text: 'Wrote manifest' }],
+      isError: false,
+      timestamp: 2,
+    };
+    const reply = assistantMessage('Fixed the manifest.');
+    const messages = [
+      oldToolErr as unknown as AgentMessage,
+      recovered as unknown as AgentMessage,
+      reply as unknown as AgentMessage,
+    ];
+
+    expect(diagnoseRunFailure(messages)).toEqual({
+      toolError: 'ENOENT: no such file or directory',
+      assistantText: 'Fixed the manifest.',
+    });
+    expect(diagnoseRunFailure(messages, 2)).toEqual({
+      assistantText: 'Fixed the manifest.',
+    });
+  });
 });
 
 describe('type surface', () => {

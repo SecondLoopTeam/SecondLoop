@@ -726,7 +726,8 @@ describe('applyOrStageSkillEvolution', () => {
       // is the revision the draft had reached.
       expect(row?.baseRevision).toBe(1);
       expect(row?.preChangeRevision).toBe(2);
-      expect(row?.previousVariant).toEqual(previousPackage());
+      expect(row?.previousVariant).toEqual(manualPackage);
+      expect(row?.baseVariant).toEqual(previousPackage());
       expect(row?.proposedVariant).toEqual(proposedPackage());
 
       // Accepting the pending suggestion is an explicit adoption against the current draft
@@ -903,5 +904,77 @@ describe('output-contract freeze guard (Issue #52 stage B)', () => {
       // check runs before the gates.
       expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
     });
+  });
+});
+
+describe('Gate 3 replay and manifest summary (Issue #68)', () => {
+  it('forwards replay inputDir/stdin and records degraded + manifest summary', async () => {
+    const calls: SkillSelfTestRequest[] = [];
+    const result = await evaluateSkillEvolutionGates(candidate(), {
+      selfTestRunner: okRunner(calls),
+      replay: { inputDir: '/tmp/replay-input', stdin: 'replay-stdin' },
+    });
+    expect(result).toEqual({ ok: true, failures: [], summary: { manifestChecked: false } });
+    expect(calls[0]?.replay).toEqual({ inputDir: '/tmp/replay-input', stdin: 'replay-stdin' });
+
+    const degraded = await evaluateSkillEvolutionGates(candidate(), {
+      selfTestRunner: okRunner(),
+      replay: { degraded: true },
+    });
+    expect(degraded.summary).toEqual({ degraded: true, manifestChecked: false });
+  });
+
+  it('records manifestChecked and manifestError when a manifest check ran', async () => {
+    const failing: SkillSelfTestRunner = {
+      async run() {
+        return {
+          ok: false,
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          checks: [
+            {
+              script: 'manifest.json',
+              phase: 'manifest',
+              ok: false,
+              message: '输出清单校验未通过：summary 必须为字符串',
+            },
+          ],
+        };
+      },
+    };
+    const fail = await evaluateSkillEvolutionGates(candidate(), {
+      selfTestRunner: failing,
+      replay: { inputDir: '/tmp/in' },
+    });
+    expect(fail.ok).toBe(false);
+    expect(fail.summary).toEqual({
+      manifestChecked: true,
+      manifestError: '输出清单校验未通过：summary 必须为字符串',
+    });
+    expect(
+      fail.failures.some(
+        (failure) =>
+          failure.gate === 'selftest' && failure.message.includes('输出清单校验未通过'),
+      ),
+    ).toBe(true);
+
+    const passing: SkillSelfTestRunner = {
+      async run() {
+        return {
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          checks: [{ script: 'manifest.json', phase: 'manifest', ok: true }],
+        };
+      },
+    };
+    const pass = await evaluateSkillEvolutionGates(candidate(), { selfTestRunner: passing });
+    expect(pass.summary).toEqual({ manifestChecked: true });
   });
 });

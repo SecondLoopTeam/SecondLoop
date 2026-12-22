@@ -11,6 +11,12 @@ const stepCard = read('../../../../packages/ui-canvas/src/StepCard.tsx');
 const drawer = read('./NodeDetailDrawer.tsx');
 const panel = read('./SkillEvolutionPanel.tsx');
 const emptyWorkbench = read('./EmptyWorkbench.tsx');
+const topBar = read('./TopBar.tsx');
+const shellMenus = read('./ShellMenus.tsx');
+const recordsDrawer = read('./SkillEvolutionRecordsDrawer.tsx');
+const toast = read('./SkillEvolutionToast.tsx');
+const portFieldsEditor = read('./PortFieldsEditor.tsx');
+const evolutionStatus = read('../lib/evolution-status.ts');
 
 describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
   it('loads GET /workbench/evolution by the current draft graph and refreshes on revision', () => {
@@ -24,11 +30,12 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(app).toContain('evolutionPollDelayMs');
     expect(app).toContain('evolutionStateChanged');
     expect(app).toContain('isTerminalRunStatus');
-    expect(app).toMatch(/Promise\.all\(\[\s*getSkillEvolutionState\(graphId\),[\s\S]*?getWorkbench\(graphId\),/u);
+    expect(app).toMatch(/Promise\.allSettled\(\[\s*getSkillEvolutionState\(graphId\),[\s\S]*?getWorkbench\(graphId\),[\s\S]*?listAllSkillEvolutionRecords\(\{ graphId \}\),/u);
     expect(app).toContain('draft.revision > previewRevisionRef.current');
     expect(app).toContain('dispatch(resetPreviewFromWorkbench(reloaded))');
     expect(app).toContain("document.addEventListener('visibilitychange', onVisibilityChange)");
     expect(app).toContain("window.addEventListener('focus', onFocus)");
+    expect(app).toContain('pollSeq === evolutionRequestSeqRef.current');
   });
 
   it('reloads draft and evolution state when accept/restore lose the revision race (P1-5)', () => {
@@ -54,16 +61,58 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(canvas).toContain('onRestoreEvolution');
     expect(app).toContain('evolution={evolutionNodes}');
     expect(app).toMatch(/onOpenEvolution=\{\(nodeId\) => \{[\s\S]*?setDrawerTab\('settings'\)/u);
+    expect(app).toContain('onOpenEvolutionRecord={(focus) => {');
+    expect(app).toMatch(/onOpenEvolutionRecord=\{\(focus\) => \{[\s\S]*?openEvolutionRecords\(/u);
     expect(app).toMatch(/onRestoreEvolution=\{\(nodeId\) => \{[\s\S]*?handleRestoreEvolution\(nodeId\)/u);
   });
 
-  it('renders gentle applied and pending badges on the step card', () => {
+  it('renders the 1A four-state footer on the step card', () => {
     expect(stepCard).toContain('已自动优化');
-    expect(stepCard).toContain('查看改动对比');
-    expect(stepCard).toContain('一键恢复上一版');
-    expect(stepCard).toContain('待查看优化建议');
+    expect(stepCard).toContain('查看改动');
+    expect(stepCard).toContain('正在后台优化技能…');
+    expect(stepCard).toContain('待确认优化');
+    expect(stepCard).toContain('优化失败');
     expect(stepCard).toContain('data-evolution-badge="applied"');
     expect(stepCard).toContain('data-evolution-badge="pending"');
+    expect(stepCard).toContain('data-evolution-badge="evolving"');
+    expect(stepCard).toContain('data-evolution-badge="failed"');
+    expect(stepCard).toContain('onOpenEvolutionRecord');
+    expect(stepCard).toContain('resolveEvolutionCardDisplay');
+    expect(stepCard).toContain('-mx-3.5 -mb-3.5');
+  });
+
+  it('mounts the top-bar entry, toast, records drawer and run-history tag (Issue #68)', () => {
+    expect(topBar).toContain('data-evolution-entry="true"');
+    expect(topBar).toContain('data-evolution-unread-badge="true"');
+    expect(topBar).toContain('data-evolution-running="true"');
+    expect(topBar).toContain('bg-accent-soft text-accent-ink');
+    expect(app).toContain('evolutionUnreadCount={evolutionUnreadCount}');
+    expect(app).toContain('onOpenEvolutionRecords=');
+    expect(app).toContain('<SkillEvolutionRecordsDrawer');
+    expect(app).toContain('<SkillEvolutionToast');
+    expect(app).toContain('listAllSkillEvolutionRecords');
+    expect(app).toContain('markSkillEvolutionRecordsRead');
+    expect(recordsDrawer).toContain('全部标为已读');
+    expect(recordsDrawer).toContain('data-evolution-unread-count="true"');
+    expect(panel).toContain('overflow-x-auto');
+    expect(toast).toContain('EVOLUTION_TOAST_AUTO_DISMISS_MS = 6000');
+    expect(toast).toContain('EVOLUTION_TOAST_TEXT');
+    expect(app).toContain('key={`${evolutionToast.kind}:${evolutionToast.nodeId}:${evolutionToast.recordId ?? \'\'}`}');
+    expect(evolutionStatus).toContain('已完成自动优化');
+    expect(shellMenus).toContain('data-evolution-trigger-tag');
+    expect(shellMenus).toContain('触发了');
+    expect(shellMenus).toContain('position: \'fixed\'');
+    expect(shellMenus).toContain('props.anchor.left');
+    expect(app).toContain('setRunMenuAnchor(null)');
+  });
+
+  it('wires PortFieldsEditor into the drawer settings tab (Issue #68 D5)', () => {
+    expect(drawer).toContain("import { PortFieldsEditor } from './PortFieldsEditor.js'");
+    expect(drawer).toContain('<PortFieldsEditor');
+    expect(drawer).toContain('node.inputs.length > 0');
+    expect(drawer).toContain("kind: 'updateStep'");
+    expect(drawer).toContain('更新期望输入字段');
+    expect(portFieldsEditor).toContain('PortFieldsEditorProps');
   });
 
   it('passes per-node state and single-node actions into the drawer', () => {
@@ -95,7 +144,9 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(panel).toContain('data-evolution-action="reject"');
     expect(panel).toContain('data-evolution-action="restore"');
     expect(panel).toContain('data-skill-markdown-diff');
-    expect(panel).toContain('data-script-change={row.change}');
+    expect(panel).toContain('data-script-change={file.change}');
+    expect(panel).toContain('data-diff-file=');
+    expect(panel).toContain('data-diff-line-number=');
   });
 
   it('hides the template section entirely when there are no templates', () => {

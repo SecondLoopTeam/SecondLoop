@@ -44,6 +44,8 @@ export interface RunRequestedData {
   itemSeedKeys?: string[];
   /** 镜像 `TriggerRunParams.frozenLists`；冻结列表引用。 */
   frozenLists?: Record<string, string>;
+  /** 镜像 `TriggerRunParams.forceExecuteNodeIds`；仅这些步骤绕过自身结果缓存。 */
+  forceExecuteNodeIds?: readonly string[];
 }
 
 export interface ApprovalSubmittedData {
