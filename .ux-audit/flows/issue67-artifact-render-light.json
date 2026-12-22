@@ -1,0 +1,647 @@
+{
+  "targetType": "web",
+  "name": "issue67-artifact-render-light",
+  "description": "Issue #67 明色主题 · 产物卡片与审校视图 JSON/Markdown 渲染验收（只读，不保存修改、不触发运行）。覆盖 AC-1/AC-2/AC-3/AC-5：画布四卡（Markdown 真渲染表格+安全外链+任务列表、纯文本保留换行、JSON 字段摘要与列表 · 20 项、badjson 降级横幅）；Markdown 全屏审校 可读排版/原文编辑/对比 AI 原稿；JSON 全屏审校 20 行结构化表格（data-json-row-count=20、row0..row19）+ 全部展开/折叠 + 原始文本 2 空格缩进；下游 i67-text / i67-badjson 上游参考资料（列表 · 20 项 + Markdown 真渲染 table）；JSON 检查器抽屉树（复制 $.videos / 展开 videos / 展开 meta / 数字 / null）与 data-download-url 带 download=1 与 .json 扩展名。",
+  "url": "{{baseUrl}}/?graph=issue67-artifact-render&run=issue67-artifact-render-run-1",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "colorScheme": "light",
+  "steps": [
+    {
+      "name": "l-open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=issue67-artifact-render&run=issue67-artifact-render-run-1"
+    },
+    {
+      "name": "l-settle",
+      "action": "wait",
+      "ms": 2800
+    },
+    {
+      "name": "l-card-md",
+      "action": "assert",
+      "expect": {
+        "text": "点赞数Markdown表格"
+      }
+    },
+    {
+      "name": "l-card-json",
+      "action": "assert",
+      "expect": {
+        "text": "点赞数报告"
+      }
+    },
+    {
+      "name": "l-card-text",
+      "action": "assert",
+      "expect": {
+        "text": "纯文本摘要"
+      }
+    },
+    {
+      "name": "l-card-badjson",
+      "action": "assert",
+      "expect": {
+        "text": "截断的 JSON 报告"
+      }
+    },
+    {
+      "name": "l-md-footer-badge",
+      "action": "assert",
+      "expect": {
+        "text": "Markdown"
+      }
+    },
+    {
+      "name": "l-text-footer-badge",
+      "action": "assert",
+      "expect": {
+        "text": "文本"
+      }
+    },
+    {
+      "name": "l-md-card-table",
+      "action": "assert",
+      "expect": {
+        "visible": "table"
+      }
+    },
+    {
+      "name": "l-md-card-links-safe",
+      "action": "assert",
+      "expect": {
+        "visible": "a[target=\"_blank\"][rel=\"noopener noreferrer\"]"
+      }
+    },
+    {
+      "name": "l-md-card-task-list",
+      "action": "assert",
+      "expect": {
+        "visible": "input[type=\"checkbox\"][disabled]"
+      }
+    },
+    {
+      "name": "l-json-card-count",
+      "action": "assert",
+      "expect": {
+        "text": "列表 · 20 项"
+      }
+    },
+    {
+      "name": "l-json-card-fields",
+      "action": "assert",
+      "expect": {
+        "text": "4 字段"
+      }
+    },
+    {
+      "name": "l-badjson-notice",
+      "action": "assert",
+      "expect": {
+        "text": "JSON 格式异常，已切换原文显示"
+      }
+    },
+    {
+      "name": "l-canvas-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-json-card-array-clue",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-summary-array-clue=\"videos\"]"
+      }
+    },
+    {
+      "name": "l-json-card-array-clue-title",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-summary-array-clue=\"videos\"] span[title*=\"冰箱里放一夜\"]"
+      }
+    },
+    {
+      "name": "l-json-card-videos-pill",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-summary-field=\"videos\"] span:has-text(\"列表 · 20 项\")"
+      }
+    },
+    {
+      "name": "l-json-card-scalar-title",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-summary-entry=\"true\"] span[title*=\"2026-04-18T09:30:00+08:00\"]"
+      }
+    },
+    {
+      "name": "l-open-md",
+      "action": "click",
+      "target": "div.react-flow__node:has-text(\"点赞数Markdown表格\")"
+    },
+    {
+      "name": "l-md-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "l-md-modal-tab-read",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] button:has-text(\"可读排版\")"
+      }
+    },
+    {
+      "name": "l-md-modal-tab-edit",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] button:has-text(\"原文编辑\")"
+      }
+    },
+    {
+      "name": "l-md-modal-tab-diff",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] button:has-text(\"对比 AI 原稿\")"
+      }
+    },
+    {
+      "name": "l-md-modal-table",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] table"
+      }
+    },
+    {
+      "name": "l-md-modal-table-links",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] a.text-md-link[target=\"_blank\"][rel=\"noopener noreferrer\"]"
+      }
+    },
+    {
+      "name": "l-md-modal-code-block",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] pre code"
+      }
+    },
+    {
+      "name": "l-md-modal-quote",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] blockquote"
+      }
+    },
+    {
+      "name": "l-md-modal-task",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] input[type=\"checkbox\"][disabled]"
+      }
+    },
+    {
+      "name": "l-md-modal-share-settings",
+      "action": "assert",
+      "expect": {
+        "text": "共享设定"
+      }
+    },
+    {
+      "name": "l-md-modal-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-md-tab-source",
+      "action": "click",
+      "target": "[role=\"dialog\"] button:has-text(\"原文编辑\")"
+    },
+    {
+      "name": "l-md-tab-source-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-md-source-editable",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] textarea"
+      }
+    },
+    {
+      "name": "l-md-tab-diff",
+      "action": "click",
+      "target": "[role=\"dialog\"] button:has-text(\"对比 AI 原稿\")"
+    },
+    {
+      "name": "l-md-tab-diff-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "l-md-diff-legend",
+      "action": "assert",
+      "expect": {
+        "text": "AI 原稿"
+      }
+    },
+    {
+      "name": "l-md-modal-close",
+      "action": "click",
+      "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "l-md-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-md-drawer-close",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "l-md-drawer-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-open-json",
+      "action": "click",
+      "target": "div.react-flow__node:has-text(\"点赞数报告\")"
+    },
+    {
+      "name": "l-json-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "l-json-filter-hint",
+      "action": "assert",
+      "expect": {
+        "text": "直接改字段与表格单元格"
+      }
+    },
+    {
+      "name": "l-json-table",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] [data-json-table=\"true\"] table"
+      }
+    },
+    {
+      "name": "l-json-row0",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] [data-json-table-row=\"0\"]"
+      }
+    },
+    {
+      "name": "l-json-row19",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] [data-json-table-row=\"19\"]"
+      }
+    },
+    {
+      "name": "l-json-rowcount",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] [data-json-table=\"true\"][data-json-row-count=\"20\"]"
+      }
+    },
+    {
+      "name": "l-json-expand-all",
+      "action": "click",
+      "target": "[role=\"dialog\"] button:has-text(\"全部展开\")"
+    },
+    {
+      "name": "l-json-expand-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-json-filters-open",
+      "action": "assert",
+      "expect": {
+        "text": "minLikes"
+      }
+    },
+    {
+      "name": "l-json-collapse-all",
+      "action": "click",
+      "target": "[role=\"dialog\"] button:has-text(\"全部折叠\")"
+    },
+    {
+      "name": "l-json-collapse-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-json-probe-form",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-json-raw-tab",
+      "action": "click",
+      "target": "[role=\"dialog\"] [data-tab=\"raw\"]"
+    },
+    {
+      "name": "l-json-raw-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-json-raw-hint",
+      "action": "assert",
+      "expect": {
+        "text": "原始文本按 2 空格缩进显示"
+      }
+    },
+    {
+      "name": "l-json-raw-textarea",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] textarea"
+      }
+    },
+    {
+      "name": "l-json-raw-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-json-modal-close",
+      "action": "click",
+      "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "l-json-close-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "l-json-drawer-tree",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label=\"复制 全部 JSON\"]"
+      }
+    },
+    {
+      "name": "l-json-drawer-copy-node",
+      "action": "assert",
+      "expect": {
+        "visible": "button[aria-label=\"复制 $.videos\"]"
+      }
+    },
+    {
+      "name": "l-json-drawer-expand-videos",
+      "action": "click",
+      "target": "button[aria-label=\"展开 videos\"]"
+    },
+    {
+      "name": "l-json-drawer-videos-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-tree-row0-object",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[0]\"][data-json-node=\"object\"]"
+      }
+    },
+    {
+      "name": "l-tree-row0-open",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[0]\"] button[aria-expanded=\"true\"]"
+      }
+    },
+    {
+      "name": "l-tree-row1-open",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[1]\"] button[aria-expanded=\"true\"]"
+      }
+    },
+    {
+      "name": "l-tree-row2-closed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[2]\"] button[aria-expanded=\"false\"]"
+      }
+    },
+    {
+      "name": "l-tree-row0-title-value",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[0].title\"] [data-json-value=\"true\"][title*=\"冰箱里放一夜\"]"
+      }
+    },
+    {
+      "name": "l-tree-generatedAt-title",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.generatedAt\"] [data-json-value=\"true\"][title*=\"2026-04-18T09:30:00+08:00\"]"
+      }
+    },
+    {
+      "name": "l-tree-row0-null-italic",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-json-path=\"$.videos[0].location\"] [data-json-value=\"true\"]"
+      }
+    },
+    {
+      "name": "l-json-drawer-expand-meta",
+      "action": "click",
+      "target": "button[aria-label=\"展开 meta\"]"
+    },
+    {
+      "name": "l-json-drawer-meta-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-json-drawer-scalar-number",
+      "action": "assert",
+      "expect": {
+        "text": "数字"
+      }
+    },
+    {
+      "name": "l-json-drawer-null",
+      "action": "assert",
+      "expect": {
+        "text": "null"
+      }
+    },
+    {
+      "name": "l-json-drawer-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-json-drawer-download-url",
+      "action": "assert",
+      "expect": {
+        "visible": "button[data-download-url*=\"download=1\"][data-download-url*=\".json\"]"
+      }
+    },
+    {
+      "name": "l-json-drawer-close",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "l-json-drawer-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-open-text",
+      "action": "click",
+      "target": "div.react-flow__node:has-text(\"纯文本摘要\")"
+    },
+    {
+      "name": "l-text-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "l-text-plain-line",
+      "action": "assert",
+      "expect": {
+        "text": "第 1 行：纯文本不做 Markdown 排版。"
+      }
+    },
+    {
+      "name": "l-text-upstream-title",
+      "action": "assert",
+      "expect": {
+        "text": "上游参考资料"
+      }
+    },
+    {
+      "name": "l-text-upstream-json-count",
+      "action": "assert",
+      "expect": {
+        "text": "列表 · 20 项"
+      }
+    },
+    {
+      "name": "l-text-upstream-md-table",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] table"
+      }
+    },
+    {
+      "name": "l-text-modal-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-text-modal-close",
+      "action": "click",
+      "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "l-text-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-text-drawer-close",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "l-text-drawer-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-open-badjson",
+      "action": "click",
+      "target": "div.react-flow__node:has-text(\"截断的 JSON 报告\")"
+    },
+    {
+      "name": "l-badjson-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "l-badjson-modal-notice",
+      "action": "assert",
+      "expect": {
+        "text": "JSON 格式异常，已切换原文显示"
+      }
+    },
+    {
+      "name": "l-badjson-raw-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"dialog\"] textarea"
+      }
+    },
+    {
+      "name": "l-badjson-upstream-count",
+      "action": "assert",
+      "expect": {
+        "text": "列表 · 20 项"
+      }
+    },
+    {
+      "name": "l-badjson-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    },
+    {
+      "name": "l-badjson-modal-close",
+      "action": "click",
+      "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "l-badjson-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-badjson-drawer-close",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "l-badjson-drawer-close-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "l-final-probe",
+      "action": "assert",
+      "probe": [
+        "contrast"
+      ]
+    }
+  ]
+}

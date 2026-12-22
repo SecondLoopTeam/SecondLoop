@@ -1,6 +1,7 @@
 import { Handle, Position } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import type { ApprovalDecision, DataTypeSpec, GraphIR, MediaKind } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
 import { checkpointScope, useDecisionKeys } from './approval-key.js';
@@ -10,7 +11,7 @@ import {
   isPreviewLoading,
   withRetryParam,
 } from './artifact-preview.js';
-import type { ArtifactPreviewView } from './artifact-preview.js';
+import type { ArtifactPreviewView, PreviewDensity } from './artifact-preview.js';
 import { describeSkipReason } from './run-state.js';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { ArtifactFlowData, ArtifactFlowNode } from './graph-to-flow.js';
@@ -19,6 +20,7 @@ import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
+import { ArtifactPreview } from './ArtifactPreview.js';
 import { CardIcon } from './icons.js';
 import { NODE_ANCHOR_Y } from './node-size.js';
 import type { CardIconName } from './icons.js';
@@ -35,26 +37,22 @@ const TEXT_CLAMP: Record<number, string> = {
 };
 
 /**
- * How much text the preview request keeps. The card clamps to `previewLines(lod)` with CSS,
- * and a head that was already cut to the clamp could never report that it overflowed.
+ * How much text the preview request keeps. The card lets `ArtifactPreview` clamp the rendered
+ * body with CSS, so a head that was already cut to the clamp could never report that it
+ * overflowed.
  */
 const PREVIEW_TEXT_LINES = 12;
 
-/** The preview height the design gives each zoom tier. */
-function previewLines(lod: LodTier): number {
-  if (lod === 'overview') return 2;
-  if (lod === 'detail') return 6;
-  return 4;
-}
+/** Overview zoom draws the compact body so a bird's-eye canvas stays one card tall. */
+const OVERVIEW_TEXT_LINES = 3;
 
 /**
  * How the card's format chip names each kind: what the artifact *reads like*, not the
- * internal media kind. A markdown artifact is a 文档 to the reader; the node-creator still
- * calls the kind Markdown, because there the operator is choosing a format rather than
- * reading one.
+ * internal media kind. Markdown keeps its own name so it is never confused with plain text
+ * («文本»), matching Issue #67 §2.1.
  */
 const FORMAT_LABEL: Record<MediaKind, string> = {
-  markdown: '文档',
+  markdown: 'Markdown',
   text: '文本',
   json: 'JSON',
   image: '图片',
@@ -62,6 +60,27 @@ const FORMAT_LABEL: Record<MediaKind, string> = {
   video: '视频',
   bundle: '文件包',
 };
+
+/**
+ * Whether a click target sits inside a link.
+ *
+ * A markdown anchor navigates on its own; the card wrapper must not also select the node or
+ * open the full-screen review from the same click.
+ */
+function isLinkClick(target: EventTarget | null): boolean {
+  return (
+    typeof Element !== 'undefined' && target instanceof Element && target.closest('a') !== null
+  );
+}
+
+/** The card's own click rule: links are left to the anchor, controls stop the bubble. */
+function handleCardClick(event: ReactMouseEvent<HTMLElement>): void {
+  if (isLinkClick(event.target)) {
+    event.stopPropagation();
+    return;
+  }
+  stopControlClick(event);
+}
 
 /**
  * An artifact, drawn as a card whose body *is* the artifact.
@@ -266,6 +285,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         media: data.media,
         sizeBytes: node?.artifact?.sizeBytes ?? 0,
         ...(node?.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
+        ...(node?.downloadUrl === undefined ? {} : { downloadUrl: node.downloadUrl }),
         ...(node?.artifact?.summary === undefined ? {} : { summary: node.artifact.summary }),
         preview: preview ?? null,
         previewError: previewErrors[id] ?? null,
@@ -277,13 +297,14 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         }),
         // A generous head, not the LOD's line count: the card clamps with CSS so it can
         // tell whether the text actually overflows (and only then fade its last line).
-        textLines: PREVIEW_TEXT_LINES,
+        textLines: lod === 'overview' ? OVERVIEW_TEXT_LINES : PREVIEW_TEXT_LINES,
         fromCache: stream?.fromCache === true,
       }),
     [
       data.media,
       node?.artifact,
       node?.artifactUrl,
+      node?.downloadUrl,
       preview,
       previewErrors,
       id,
@@ -448,7 +469,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         data-lod={lod}
         data-pruned="true"
         aria-label={`${data.label} — 已跳过`}
-        onClick={stopControlClick}
+        onClick={handleCardClick}
       >
         <div className="flex w-full items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -523,7 +544,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       data-lod={lod}
       data-type-state={data.typeState}
       aria-label={`${data.label} — ${MEDIA_LABEL[data.media]}`}
-      onClick={stopControlClick}
+      onClick={handleCardClick}
     >
       {/*
        * The floating action bar, hidden until the card is hovered or selected.
@@ -743,9 +764,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           ) : (
             <ArtifactBody
               view={view}
-              label={data.label}
               badge={mediaBadge}
-              lines={previewLines(lod)}
+              density={lod === 'overview' ? 'reference' : 'card'}
               hideWhenEmpty={!data.entry && (status === 'bad' || status === 'aborted' || pruned)}
               onRetry={() => onLoadPreview(id)}
               {...(lod === 'overview' ? {} : { onOpen: () => runtime.onOpenReview(id) })}
@@ -1147,38 +1167,50 @@ function TypeSwitcher(props: {
 }
 
 /**
- * The body of a card, per media kind.
+ * The body of a card.
  *
- * Every branch is a *reading* of the artifact, not a placeholder: markdown renders its text,
- * JSON shows its keys, an image is the image, a video is its first frame with a play badge,
- * audio is a player, and a PDF is an attachment row with its size. The design draws each of
- * these, so an unrendered kind would be a visible gap rather than a graceful degradation.
+ * The reading of each artifact kind — markdown typeset, JSON summarised, media framed, a
+ * file/bundle row, plain text — is what `ArtifactPreview` draws at `card` density, so the
+ * card no longer keeps its own copy of that dispatch. What stays here is the *shell* around
+ * the body: the loading / failed-preview states with their retry, the terminal-empty
+ * suppression, the click-through to the full review, the media corner stamp, and the image
+ * retry (the shared `MediaFrame` has no error hook, so the card wraps it).
  *
  * `onOpen` makes the reading itself the way into the full-screen review: the body is what
  * the operator is looking at, so it is what they click to look closer.
  */
 function ArtifactBody(props: {
   view: ArtifactPreviewView;
-  label: string;
   /** The media frame's corner stamp: source ratio and whether there is more than one. */
   badge: string | null;
-  /** How many lines of prose this zoom tier shows. */
-  lines: number;
+  /** Card at detail zoom, compact reference at overview zoom. */
+  density: PreviewDensity;
   /**
-   * When true, the prose placeholder is skipped if there is nothing to show. Failed/aborted/
-   * skipped products have no artifact yet, so the empty grey box would just be a dead strip
-   * between the title and the status box; only real preview content keeps it.
+   * When true, a body with nothing to show is skipped. Failed/aborted/skipped products have
+   * no artifact yet, so the empty box would just be a dead strip between the title and the
+   * status box; only real preview content keeps it.
    */
   hideWhenEmpty?: boolean;
   onRetry(): void;
   onOpen?(): void;
 }) {
-  const { view, label, badge, lines, hideWhenEmpty = false, onRetry, onOpen } = props;
-  const openProps =
+  const { view, badge, density, hideWhenEmpty = false, onRetry, onOpen } = props;
+  const openClick =
     onOpen === undefined
+      ? undefined
+      : (event: ReactMouseEvent<HTMLElement>): void => {
+          // A link inside markdown owns its click; never also open the review modal.
+          if (isLinkClick(event.target)) {
+            event.stopPropagation();
+            return;
+          }
+          onOpen();
+        };
+  const openProps =
+    openClick === undefined
       ? {}
       : {
-          onClick: onOpen,
+          onClick: openClick,
           title: '打开全屏审校',
           className: 'nodrag nopan cursor-pointer',
         };
@@ -1209,104 +1241,49 @@ function ArtifactBody(props: {
     );
   }
 
-  switch (view.kind) {
-    case 'image':
-      return (
-        <ImageArtifactBody
-          view={view}
-          label={label}
-          badge={badge}
-          onRetry={onRetry}
-          {...openProps}
-        />
-      );
-    case 'video':
-      return (
-        <div
-          className={`relative aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken ${
-            openProps.className ?? ''
-          }`}
-          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
-        >
-          {view.mediaUrl === undefined ? null : (
-            <video className="h-full w-full object-cover" src={view.mediaUrl} muted playsInline />
-          )}
-          <span className="absolute inset-0 flex items-center justify-center text-2xl text-white/80">
-            ▶
-          </span>
-          <MediaBadge text={badge} />
-        </div>
-      );
-    case 'audio':
-      return (
-        <div
-          className={`rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1.5 ${
-            openProps.className ?? ''
-          }`}
-          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
-        >
-          {view.mediaUrl === undefined ? null : (
-            <audio className="w-full" src={view.mediaUrl} controls />
-          )}
-        </div>
-      );
-    case 'file':
-      return (
-        <div className="flex items-center gap-1.5 rounded-[4px] border border-border-step/60 bg-surface-sunken px-2 py-1 font-label-sm text-label-sm text-text-primary">
-          <CardIcon name="description" size={14} className="shrink-0 text-accent" />
-          <span className="truncate">{view.fileName ?? label}</span>
-          <span className="shrink-0 font-mono-sm text-mono-sm text-text-secondary">
-            {view.sizeLabel}
-          </span>
-        </div>
-      );
-    case 'json':
-      return (
-        <div
-          className={`space-y-1 rounded-[4px] border border-border-step/50 bg-surface-sunken p-2 font-mono-sm text-mono-sm ${
-            openProps.className ?? ''
-          }`}
-          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
-        >
-          {(view.jsonFields ?? []).length === 0
-            ? (view.lines ?? []).slice(0, 3).map((line, index) => (
-                <p key={`${String(index)}-${line}`} className="truncate">
-                  {line}
-                </p>
-              ))
-            : (view.jsonFields ?? []).slice(0, 3).map((field, index) => (
-                <div
-                  key={field.key}
-                  className={`flex items-baseline justify-between gap-2 ${
-                    index === 0 ? '' : 'border-t border-border-step/40 pt-1'
-                  }`}
-                >
-                  <span className="shrink-0 text-text-secondary">{field.key}</span>
-                  <span className="min-w-0 truncate text-right text-text-primary">
-                    {field.value}
-                  </span>
-                </div>
-              ))}
-        </div>
-      );
-    default: {
-      const text = (view.lines ?? []).join('\n');
-      // No real preview and the card is in a terminal-but-empty state (failed/aborted/
-      // skipped): draw nothing rather than an empty grey strip under the title.
-      if (hideWhenEmpty && text.trim() === '') return null;
-      return (
-        <div
-          className={`rounded-[4px] bg-surface-sunken/60 p-2 font-body-sm text-body-sm leading-relaxed text-text-primary ${
-            openProps.className ?? ''
-          }`}
-          data-artifact-prose="true"
-          {...(onOpen === undefined ? {} : { onClick: onOpen, title: openProps.title })}
-        >
-          <TextPreview text={text} lines={lines} />
-        </div>
-      );
-    }
+  if (view.kind === 'image') {
+    return (
+      <ImageArtifactBody
+        view={view}
+        badge={badge}
+        density={density}
+        onRetry={onRetry}
+        {...openProps}
+      />
+    );
   }
+
+  if (view.kind === 'text') {
+    const full = view.content ?? (view.lines ?? []).join('\n');
+    // No real preview and the card is in a terminal-but-empty state: draw nothing rather
+    // than an empty strip under the title.
+    if (hideWhenEmpty && full.trim() === '') return null;
+    // A plain-text body is not typeset, so its full source is the only faithful way back
+    // from a clamped preview: the native title restores the whole text on hover.
+    const titleProps = view.media === 'markdown' ? {} : { title: full };
+    return (
+      <div
+        className={openProps.className ?? ''}
+        {...(openClick === undefined ? {} : { onClick: openClick, title: '打开全屏审校' })}
+      >
+        <div data-artifact-prose="true" {...titleProps}>
+          <ArtifactPreview view={view} density={density} />
+        </div>
+      </div>
+    );
+  }
+
+  // video / audio / file / json share the same wrapper; only video carries the media corner
+  // stamp the shared frame does not draw.
+  return (
+    <div
+      className={`relative ${openProps.className ?? ''}`}
+      {...(openClick === undefined ? {} : { onClick: openClick, title: '打开全屏审校' })}
+    >
+      <ArtifactPreview view={view} density={density} />
+      {view.kind === 'video' ? <MediaBadge text={badge} /> : null}
+    </div>
+  );
 }
 
 /**
@@ -1352,36 +1329,42 @@ function TextPreview(props: { text: string; lines: number }) {
 /**
  * An image that can say it failed.
  *
- * A signed storage URL can answer 404 or 500 long after the card first rendered (the row
- * behind it was replaced or deleted), and an `<img>` with no `onError` just stays broken.
- * The retry reuses the same URL plus a cache-busting parameter so the browser asks again.
- *
- * The frame is 16:10 and capped: the design's old 3:4 portrait column made one cover image
- * three times as tall as the step that produced it and pushed every card below it off the
- * screen.
+ * The picture itself is `ArtifactPreview`'s `MediaFrame` — the shared card frame — but that
+ * component has no error hook. A signed storage URL can answer 404/500 long after the card
+ * first rendered (the row behind it was replaced or deleted), and an `<img>` with no error
+ * handling just stays broken. The card therefore wraps the frame, catches the media `error`
+ * event in the capture phase (it does not bubble), and offers a retry that re-requests the
+ * same URL with a cache-busting parameter so the browser asks again.
  */
 function ImageArtifactBody(props: {
   view: ArtifactPreviewView;
-  label: string;
   badge: string | null;
+  density: PreviewDensity;
   onRetry(): void;
-  onClick?(): void;
+  onClick?(event: ReactMouseEvent<HTMLElement>): void;
   title?: string;
   className?: string;
 }) {
-  const { view, label, badge, onRetry, onClick, title, className } = props;
+  const { view, badge, density, onRetry, onClick, title, className } = props;
   const [imageFailed, setImageFailed] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+  const frameRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setImageFailed(false);
     setRetryNonce(0);
   }, [view.imageUrl]);
 
+  useEffect(() => {
+    const element = frameRef.current;
+    if (element === null) return;
+    const onImageError = (): void => setImageFailed(true);
+    element.addEventListener('error', onImageError, true);
+    return () => element.removeEventListener('error', onImageError, true);
+  }, [view.imageUrl, retryNonce]);
+
   if (view.imageUrl === undefined) {
-    return (
-      <div className="aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken" />
-    );
+    return <ArtifactPreview view={view} density={density} />;
   }
 
   if (imageFailed) {
@@ -1408,16 +1391,13 @@ function ImageArtifactBody(props: {
 
   return (
     <div
-      className={`relative aspect-[16/10] max-h-[156px] w-full overflow-hidden rounded-[4px] border border-border-step/60 bg-surface-sunken ${
-        className ?? ''
-      }`}
+      ref={frameRef}
+      className={`relative ${className ?? ''}`}
       {...(onClick === undefined ? {} : { onClick, title })}
     >
-      <img
-        alt={label}
-        className="h-full w-full object-cover"
-        src={withRetryParam(view.imageUrl, retryNonce)}
-        onError={() => setImageFailed(true)}
+      <ArtifactPreview
+        view={{ ...view, imageUrl: withRetryParam(view.imageUrl, retryNonce) }}
+        density={density}
       />
       <MediaBadge text={badge} />
     </div>

@@ -32,3 +32,14 @@ describe('user message bubble', () => {
     expect(body()).toContain('whitespace-pre-wrap break-words');
   });
 });
+
+describe('assistant markdown goes through the shared renderer', () => {
+  it('renders assistant text through MarkdownProse, not a direct react-markdown import', () => {
+    const source = body();
+    expect(source).not.toContain("from 'react-markdown'");
+    expect(source).not.toContain("from 'remark-gfm'");
+    // The text part hands off to the shared renderer so link safety/protocol rules come from it.
+    expect(source).toContain('MarkdownProse');
+    expect(source).toContain('<MarkdownProse content={part.text');
+  });
+});

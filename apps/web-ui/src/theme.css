@@ -102,6 +102,28 @@
   --sl-excluded-ink: #676a7a;
   --sl-trial-preview-bg: #ffdcc3;
   --sl-trial-preview-ink: #6e3900;
+  /* Issue #67: the JSON/Markdown rendering palette. Syntax inks, the shared table ground
+     and the markdown code/quote/link colours. Every foreground/background pair the new
+     views draw is pinned at >= 4.8:1 in both themes by theme-contrast.test.ts. */
+  --sl-json-key: #475569;
+  --sl-json-string: #006e2d;
+  --sl-json-number: #1d4ed8;
+  --sl-json-boolean: #6d28d9;
+  --sl-json-null: #5e636f;
+  --sl-json-pill-bg: #eef2ff;
+  --sl-json-pill-ink: #3730a3;
+  --sl-json-pill-border: #c7d2fe;
+  --sl-json-guide: #e2e8f0;
+  --sl-table-header-bg: #f4f6fc;
+  --sl-table-border: #e2e8f0;
+  --sl-table-stripe: #fafbff;
+  --sl-table-row-hover: #eff4ff;
+  --sl-md-code-bg: #f1f5f9;
+  --sl-md-code-border: #e2e8f0;
+  --sl-md-code-ink: #1e293b;
+  --sl-md-quote-bg: #f8fafc;
+  --sl-md-quote-border: #94a3b8;
+  --sl-md-link: #1d4ed8;
   color-scheme: light;
 }
 
@@ -173,6 +195,26 @@
   --sl-excluded-ink: #94a3b8;
   --sl-trial-preview-bg: #3a2410;
   --sl-trial-preview-ink: #fbbf24;
+  /* Issue #67 dark column: the same 19 semantic names repainted, no component literal. */
+  --sl-json-key: #94a3b8;
+  --sl-json-string: #4ade80;
+  --sl-json-number: #60a5fa;
+  --sl-json-boolean: #c084fc;
+  --sl-json-null: #8a97a8;
+  --sl-json-pill-bg: #1e293b;
+  --sl-json-pill-ink: #a5b4fc;
+  --sl-json-pill-border: #334155;
+  --sl-json-guide: #263147;
+  --sl-table-header-bg: #192234;
+  --sl-table-border: #263147;
+  --sl-table-stripe: #131b2b;
+  --sl-table-row-hover: #1d2a42;
+  --sl-md-code-bg: #0d1320;
+  --sl-md-code-border: #263147;
+  --sl-md-code-ink: #e2e8f0;
+  --sl-md-quote-bg: #141d2e;
+  --sl-md-quote-border: #475569;
+  --sl-md-link: #60a5fa;
   color-scheme: dark;
 }
 
@@ -333,6 +375,25 @@
   --color-excluded-ink: var(--sl-excluded-ink);
   --color-trial-preview-bg: var(--sl-trial-preview-bg);
   --color-trial-preview-ink: var(--sl-trial-preview-ink);
+  --color-json-key: var(--sl-json-key);
+  --color-json-string: var(--sl-json-string);
+  --color-json-number: var(--sl-json-number);
+  --color-json-boolean: var(--sl-json-boolean);
+  --color-json-null: var(--sl-json-null);
+  --color-json-pill-bg: var(--sl-json-pill-bg);
+  --color-json-pill-ink: var(--sl-json-pill-ink);
+  --color-json-pill-border: var(--sl-json-pill-border);
+  --color-json-guide: var(--sl-json-guide);
+  --color-table-header-bg: var(--sl-table-header-bg);
+  --color-table-border: var(--sl-table-border);
+  --color-table-stripe: var(--sl-table-stripe);
+  --color-table-row-hover: var(--sl-table-row-hover);
+  --color-md-code-bg: var(--sl-md-code-bg);
+  --color-md-code-border: var(--sl-md-code-border);
+  --color-md-code-ink: var(--sl-md-code-ink);
+  --color-md-quote-bg: var(--sl-md-quote-bg);
+  --color-md-quote-border: var(--sl-md-quote-border);
+  --color-md-link: var(--sl-md-link);
 }
 
 /* The dot grid the canvas draws behind the cards, in both themes. */

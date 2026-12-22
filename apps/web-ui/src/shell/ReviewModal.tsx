@@ -5,6 +5,7 @@ import { TextReviewModal } from './TextReviewModal.js';
 import { JsonReviewModal } from './JsonReviewModal.js';
 import { FileReviewModal } from './FileReviewModal.js';
 import { MediaReviewModal } from './MediaReviewModal.js';
+import type { UpstreamReferenceView } from './ReviewReferenceSidebar.js';
 import { artifactPreviewView } from '@secondloop/ui-canvas';
 
 /**
@@ -161,17 +162,37 @@ export function ReviewModal(props: ReviewModalProps) {
       revisionInstruction: instruction,
     });
 
-  const upstream = upstreamArtifacts.map((candidate) => {
+  const upstream: ReadonlyArray<UpstreamReferenceView> = upstreamArtifacts.map((candidate) => {
     const candidatePreview = previews[candidate.id];
-    const isImage = candidate.nodeType === 'artifact' && candidate.dataType.media === 'image';
+    const candidateError = previewErrors[candidate.id];
+    const candidateMedia =
+      candidate.nodeType === 'artifact' ? candidate.dataType.media : undefined;
+    const isImage = candidateMedia === 'image';
+    const json = candidatePreview?.json;
+    const bodyText =
+      candidatePreview?.text ?? (json === undefined ? undefined : JSON.stringify(json));
+    /*
+     * A body that has not landed yet is not malformed: distinguish "still loading" (an
+     * artifact exists and its preview is on the way) from "failed" (`previewErrors`), so
+     * the reference column never shouts 「JSON 格式异常」 at a pending or failed request.
+     */
+    const pending = candidatePreview === undefined && candidateError === undefined;
+    const artifactExists =
+      run?.nodes.find((entry) => entry.nodeId === candidate.id)?.artifact !== undefined;
     return {
       label: candidate.label,
+      media: candidateMedia,
+      /*
+       * The body travels whole. A 240-character cut here used to slice a legal upstream JSON
+       * in the middle of a bracket and hand the sidebar a malformed fragment; the column's
+       * own renderer clamps what it draws, so the cut belongs there, not in the data.
+       */
       value: isImage
         ? '上游视觉素材'
-        : candidatePreview?.text?.slice(0, 240) ??
-          (candidatePreview?.json === undefined
-            ? '（尚未读取正文）'
-            : JSON.stringify(candidatePreview.json).slice(0, 240)),
+        : bodyText ?? (candidateMedia === 'json' ? '' : '（尚未读取正文）'),
+      ...(json === undefined ? {} : { json }),
+      ...(pending && artifactExists && !isImage ? { loading: true } : {}),
+      ...(candidateError === undefined ? {} : { error: candidateError }),
       ...(isImage && candidatePreview?.url !== undefined
         ? { thumbnailUrl: candidatePreview.url }
         : {}),
@@ -341,6 +362,7 @@ export function ReviewModal(props: ReviewModalProps) {
       <TextReviewModal
         label={node.label}
         text={preview?.text ?? ''}
+        media={media}
         manual={manual}
         waitingApproval={waitingApproval}
         {...(previewError === undefined ? {} : { previewError })}

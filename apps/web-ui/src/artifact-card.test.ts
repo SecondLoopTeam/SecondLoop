@@ -12,7 +12,8 @@ describe('artifact card image failure wiring', () => {
   );
 
   it('turns a broken image into a retryable failure view', () => {
-    expect(card).toContain('onError={() => setImageFailed(true)}');
+    expect(card).toContain('const onImageError = (): void => setImageFailed(true);');
+    expect(card).toContain("addEventListener('error', onImageError, true)");
     expect(card).toContain('withRetryParam(view.imageUrl, retryNonce)');
     expect(card).toContain('图片加载失败，请重试');
   });

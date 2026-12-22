@@ -3284,6 +3284,25 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         .then((url) => new URL(url).pathname + new URL(url).search)
         .catch(() => undefined);
 
+    // A save-as URL for any artifact kind. `browserUrlFor` is deliberately limited to
+    // browser-fetchable media (text kinds have no inline `<img>`), but a *download* works
+    // for every kind: same signed key, plus `download=1` so storage answers with
+    // `Content-Disposition: attachment` and the human file name. Mirrors `downloadPath`
+    // in artifact-routes.ts so the two download surfaces mint the same URL.
+    const downloadUrlFor = async (
+      storageUri: string,
+      name: string,
+    ): Promise<string | undefined> =>
+      deps.storage
+        .getDownloadUrl(storageUri.slice('sl://local/'.length))
+        .then((signed) => {
+          const url = new URL(signed);
+          url.searchParams.set('download', '1');
+          url.searchParams.set('name', name);
+          return url.pathname + url.search;
+        })
+        .catch(() => undefined);
+
     // Issue #52 A-3: collect this node's attempt's key screenshots (login wall / final /
     // failure) as browser-loadable URLs. Only the shown attempt counts; a retried step keeps
     // its older attempt's frames under that attempt's directory and they are not mixed in.
@@ -3311,6 +3330,17 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       primary === undefined || !BROWSER_FETCHABLE_MEDIA.has(primary.type)
         ? undefined
         : await browserUrlFor(primary.storageUri);
+
+    // The save-as URL, for every kind including the text kinds `artifactUrl` skips. The
+    // name is the node's label plus its canonical extension, so a saved json/markdown/text
+    // file downloads as `<label>.json|md|txt` instead of an opaque storage key.
+    const downloadUrl =
+      primary === undefined
+        ? undefined
+        : await downloadUrlFor(
+            primary.storageUri,
+            `${node.label || node.id}.${MEDIA_EXTENSIONS[primary.type]}`,
+          );
 
     // When the shown version is a `manual` edit, the immutable AI original it was made over
     // stays a separate row. The card offers "restore the AI original", so it needs the id and
@@ -3483,6 +3513,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(error === undefined ? {} : { error }),
       ...(primary === undefined ? {} : { artifact: primary }),
       ...(artifactUrl === undefined ? {} : { artifactUrl }),
+      ...(downloadUrl === undefined ? {} : { downloadUrl }),
       ...(mediaUrls === undefined ? {} : { mediaUrls }),
       ...(items === undefined ? {} : { items }),
       ...(fromCache ? { fromCache: true } : {}),

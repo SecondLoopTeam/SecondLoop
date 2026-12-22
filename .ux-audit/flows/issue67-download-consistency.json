@@ -1,0 +1,40 @@
+{
+  "targetType": "web",
+  "name": "issue67-download-consistency",
+  "description": "Issue #67 AC-4 三端下载一致性（只读）。断言画布卡片悬停浮动条「下载」在 i67-json / i67-md / i67-text / i67-badjson 上均可用（非 disabled），且检查器抽屉底部「下载」按钮的 data-download-url 带 download=1 与对应扩展名（.json / .md / .txt）。服务端响应头 Content-Disposition: attachment 与扩展名另由 curl 实测记录在验收报告；顶栏「交付物」弹窗因夹具运行快照未标记最终交付物（deliverableIds 为空）不可动态触达，走代码同源核验。",
+  "url": "{{baseUrl}}/?graph=issue67-artifact-render&run=issue67-artifact-render-run-1",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "light",
+  "steps": [
+    { "name": "dl-open", "action": "goto", "url": "{{baseUrl}}/?graph=issue67-artifact-render&run=issue67-artifact-render-run-1" },
+    { "name": "dl-settle", "action": "wait", "ms": 2800 },
+    { "name": "dl-card-json-enabled", "action": "assert", "expect": { "visible": "div.react-flow__node:has-text(\"点赞数报告\") button:has-text(\"下载\"):not([disabled])" } },
+    { "name": "dl-card-md-enabled", "action": "assert", "expect": { "visible": "div.react-flow__node:has-text(\"点赞数Markdown表格\") button:has-text(\"下载\"):not([disabled])" } },
+    { "name": "dl-card-text-enabled", "action": "assert", "expect": { "visible": "div.react-flow__node:has-text(\"纯文本摘要\") button:has-text(\"下载\"):not([disabled])" } },
+    { "name": "dl-card-badjson-enabled", "action": "assert", "expect": { "visible": "div.react-flow__node:has-text(\"截断的 JSON 报告\") button:has-text(\"下载\"):not([disabled])" } },
+
+    { "name": "dl-open-md", "action": "click", "target": "div.react-flow__node:has-text(\"点赞数Markdown表格\")" },
+    { "name": "dl-md-settle", "action": "wait", "ms": 800 },
+    { "name": "dl-md-modal-close", "action": "click", "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]" },
+    { "name": "dl-md-close-settle", "action": "wait", "ms": 500 },
+    { "name": "dl-md-drawer-url", "action": "assert", "expect": { "visible": "button[data-download-url*=\"download=1\"][data-download-url*=\".md\"]" } },
+    { "name": "dl-md-drawer-close", "action": "click", "target": "button[aria-label=\"关闭抽屉\"]" },
+    { "name": "dl-md-drawer-settle", "action": "wait", "ms": 500 },
+
+    { "name": "dl-open-text", "action": "click", "target": "div.react-flow__node:has-text(\"纯文本摘要\")" },
+    { "name": "dl-text-settle", "action": "wait", "ms": 800 },
+    { "name": "dl-text-modal-close", "action": "click", "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]" },
+    { "name": "dl-text-close-settle", "action": "wait", "ms": 500 },
+    { "name": "dl-text-drawer-url", "action": "assert", "expect": { "visible": "button[data-download-url*=\"download=1\"][data-download-url*=\".txt\"]" } },
+    { "name": "dl-text-drawer-close", "action": "click", "target": "button[aria-label=\"关闭抽屉\"]" },
+    { "name": "dl-text-drawer-settle", "action": "wait", "ms": 500 },
+
+    { "name": "dl-open-json", "action": "click", "target": "div.react-flow__node:has-text(\"点赞数报告\")" },
+    { "name": "dl-json-settle", "action": "wait", "ms": 800 },
+    { "name": "dl-json-modal-close", "action": "click", "target": "[role=\"dialog\"] button[aria-label=\"关闭\"]" },
+    { "name": "dl-json-close-settle", "action": "wait", "ms": 500 },
+    { "name": "dl-json-drawer-url", "action": "assert", "expect": { "visible": "button[data-download-url*=\"download=1\"][data-download-url*=\".json\"]" } },
+    { "name": "dl-json-drawer-close", "action": "click", "target": "button[aria-label=\"关闭抽屉\"]" },
+    { "name": "dl-json-drawer-settle", "action": "wait", "ms": 500 }
+  ]
+}

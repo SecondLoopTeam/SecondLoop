@@ -110,6 +110,8 @@ export interface NodeRuntime {
   attempt: number;
   artifact?: ArtifactEnvelope;
   artifactUrl?: string;
+  /** Signed attachment URL for the primary artifact of any media kind (Issue #67 AC-4). */
+  downloadUrl?: string;
   error?: string;
   skipReason?: string;
   /**
@@ -166,6 +168,7 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
       attempt: node.attempt,
       ...(node.artifact === undefined ? {} : { artifact: node.artifact }),
       ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
+      ...(node.downloadUrl === undefined ? {} : { downloadUrl: node.downloadUrl }),
       ...(node.error === undefined ? {} : { error: node.error }),
       ...(node.skipReason === undefined ? {} : { skipReason: node.skipReason }),
       ...(node.aiOriginalArtifactId === undefined

@@ -73,6 +73,16 @@ export interface RunNodeView {
   /** Short-lived URL the canvas can load directly for an image artifact. */
   artifactUrl?: string;
   /**
+   * Save-as URL for any artifact kind, carrying `attachment` semantics (`download=1`).
+   *
+   * `artifactUrl` stays the inline-render field and is only minted for browser-fetchable
+   * media; a json/markdown/text product has no inline URL, so a card download button keyed
+   * on `artifactUrl` was permanently disabled. This separate field is minted for every
+   * primary artifact kind so a deliverable can always be saved. Absent when the node has no
+   * primary artifact.
+   */
+  downloadUrl?: string;
+  /**
    * Every media URL for this node's artifact, so a multi-image (list/bundle) product can be
    * shown as an album. A single-media artifact has exactly one entry, equal to `artifactUrl`;
    * `artifactUrl` is kept as the compatibility field a single-image card still reads.

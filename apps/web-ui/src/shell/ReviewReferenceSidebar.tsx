@@ -1,15 +1,27 @@
 /**
  * The right-hand reference column shared by the text and JSON review modals.
  *
- * Two groups: the two-hop upstream artifacts (label + a short body or a thumbnail) and the
- * shared blackboard settings the step reads, plus (Issue #33) a read-only list of the shared
+ * Two groups: the two-hop upstream artifacts (label + a readable body) and the shared
+ * blackboard settings the step reads, plus (Issue #33) a read-only list of the shared
  * material files. Pulled into one component because the text and JSON screens carry the
  * identical column — keeping two copies is how one drifts from the other.
+ *
+ * An upstream body is drawn by the same shared `ArtifactPreview` the canvas card and the
+ * inspector drawer use, at `reference` density: a markdown upstream is typeset (a real table
+ * instead of a row of pipes), a JSON one is summarised from its *complete* parsed value
+ * (counts and first values, `列表 · 20 项`), and a malformed JSON one degrades to its raw text
+ * with the shared fixed notice. Passing the body whole — not the old 240-character cut that
+ * sliced a legal upstream document in the middle of a bracket — is what keeps a valid payload
+ * from arriving already malformed.
  *
  * The sidebar must never surface a sensitive plaintext: callers pass already-masked
  * `sharedSettings` (a secret shows `••••••••（敏感已隐藏）`), and this component renders the
  * string it is given verbatim.
  */
+import type { MediaKind } from '@secondloop/core';
+import { ArtifactPreview, describeNode } from '@secondloop/ui-canvas';
+import type { ArtifactPreviewView } from '@secondloop/ui-canvas';
+
 export interface SharedAssetView {
   name: string;
   mimeType?: string;
@@ -18,8 +30,24 @@ export interface SharedAssetView {
   uploaded: boolean;
 }
 
+/** One upstream artifact, carried whole: body text, parsed JSON, or a thumbnail. */
+export interface UpstreamReferenceView {
+  label: string;
+  /** The artifact's complete body text; markdown is typeset, plain text is line-clamped. */
+  value: string;
+  thumbnailUrl?: string;
+  /** Which media the artifact is, so the body can pick its readable form. */
+  media?: MediaKind;
+  /** The complete parsed JSON, never a truncated fragment. */
+  json?: unknown;
+  /** The upstream body is still being fetched; `value` carries no body yet. */
+  loading?: boolean;
+  /** The upstream preview request failed; `value` carries no body. */
+  error?: string;
+}
+
 export interface ReviewReferenceSidebarProps {
-  upstream: ReadonlyArray<{ label: string; value: string; thumbnailUrl?: string }>;
+  upstream: ReadonlyArray<UpstreamReferenceView>;
   sharedSettings: ReadonlyArray<{ key: string; value: string }>;
   /** Read-only shared material list; omitted by callers that predate Issue #33. */
   sharedAssets?: ReadonlyArray<SharedAssetView>;
@@ -40,6 +68,42 @@ function assetMetaLine(asset: SharedAssetView): string {
   return parts.join(' · ');
 }
 
+/**
+ * The `ArtifactPreviewView` an upstream artifact hands the shared renderer.
+ *
+ * Only JSON and markdown need a real decision here; every other media is plain prose (an
+ * image still gets its thumbnail drawn beside this body by the caller). A JSON artifact is
+ * malformed only when an *actual body* arrived and could not be parsed; a body that is
+ * still loading or whose request failed is not malformed and must never show the
+ * 「JSON 格式异常」notice — those two states are drawn as loading / error instead.
+ */
+function upstreamPreviewView(entry: UpstreamReferenceView): ArtifactPreviewView {
+  const loading = entry.loading === true;
+  const base: ArtifactPreviewView = {
+    kind: 'text',
+    sizeLabel: '',
+    loading,
+    fromCache: false,
+    ...(entry.media === undefined ? {} : { media: entry.media }),
+    content: entry.value,
+    ...(entry.error === undefined ? {} : { error: entry.error }),
+  };
+  // 加载中 / 已失败：共享渲染器分别画「读取中」和错误态，不进入 JSON 畸形判定。
+  if (loading || entry.error !== undefined) return base;
+  if (entry.json !== undefined) {
+    return {
+      ...base,
+      kind: 'json',
+      jsonShape: describeNode(entry.json),
+      jsonValue: entry.json,
+    };
+  }
+  if (entry.media === 'json' && entry.value.trim() !== '') {
+    return { ...base, kind: 'json', jsonInvalid: true };
+  }
+  return base;
+}
+
 export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
   const sharedAssets = props.sharedAssets ?? [];
   return (
@@ -49,7 +113,7 @@ export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
           <h3 className="font-label-md text-label-md text-text-secondary">上游参考资料</h3>
           {props.upstream.map((entry) => (
             <div key={entry.label} className="rounded-xl border border-border/80 bg-surface p-3">
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-start gap-2.5">
                 {entry.thumbnailUrl === undefined ? null : (
                   <img
                     alt=""
@@ -57,13 +121,11 @@ export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
                     className="h-[74px] w-14 shrink-0 rounded-lg border border-border/60 object-cover"
                   />
                 )}
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="truncate font-title-md text-title-md text-text-primary">
                     {entry.label}
                   </div>
-                  <div className="mt-0.5 line-clamp-3 font-body-sm text-body-sm text-text-secondary">
-                    {entry.value}
-                  </div>
+                  <ArtifactPreview view={upstreamPreviewView(entry)} density="reference" />
                 </div>
               </div>
             </div>

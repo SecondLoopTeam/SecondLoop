@@ -207,3 +207,133 @@ describe('StepCard in a read-only snapshot', () => {
     expect(restore?.disabled).toBe(true);
   });
 });
+
+/**
+ * Issue #67 AC-4 (card surface): the download button keys off `view.downloadUrl`, which now
+ * carries a save-as URL for json/markdown/text as well as media. These drive the real button
+ * with a click and assert the URL handed to `window.open`.
+ */
+describe('ArtifactCard downloads (Issue #67 AC-4)', () => {
+  function nodeRuntime(over: {
+    media: 'json' | 'markdown' | 'text';
+    downloadUrl?: string;
+    preview?: { text?: string; json?: unknown };
+  }): Partial<CanvasRuntimeValue> {
+    return {
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          artifact: envelope({ type: over.media }),
+          ...(over.downloadUrl === undefined ? {} : { downloadUrl: over.downloadUrl }),
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+      previews: {
+        n1: {
+          artifactId: 'art-1',
+          media: over.media,
+          url: 'https://files.example/art-1',
+          sizeBytes: 128,
+          ...(over.preview?.text === undefined ? {} : { text: over.preview.text }),
+          ...(over.preview?.json === undefined ? {} : { json: over.preview.json }),
+        },
+      } as never,
+    };
+  }
+
+  it.each(['json', 'markdown', 'text'] as const)(
+    'enables 下载 and opens view.downloadUrl on a %s card that has one',
+    async (media) => {
+      const openSpy = vi.fn();
+      vi.stubGlobal('open', openSpy);
+      try {
+        const preview = media === 'json' ? { json: { a: 1 } } : { text: '一句话正文' };
+        const container = await mount(
+          React.createElement(ArtifactCard, {
+            id: 'n1',
+            data: artifactData({ media }),
+            selected: false,
+          } as never),
+          runtime(nodeRuntime({ media, downloadUrl: '/artifacts/art-1', preview })),
+        );
+        const download = buttonByText(container, '下载');
+        expect(download).not.toBeUndefined();
+        expect(download?.disabled).toBe(false);
+        await act(async () => {
+          download?.click();
+        });
+        expect(openSpy).toHaveBeenCalledWith('/artifacts/art-1', '_blank', 'noopener,noreferrer');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it('disables 下载 when the node carries no downloadUrl', async () => {
+    const container = await mount(
+      React.createElement(ArtifactCard, {
+        id: 'n1',
+        data: artifactData({ media: 'json' }),
+        selected: false,
+      } as never),
+      runtime(nodeRuntime({ media: 'json', preview: { json: { a: 1 } } })),
+    );
+    const download = buttonByText(container, '下载');
+    expect(download?.disabled).toBe(true);
+  });
+});
+
+/**
+ * Issue #67 F1 P2-2: a markdown link inside the card body navigates on its own and must not
+ * also trigger the card's full-screen review handler.
+ */
+describe('ArtifactCard markdown link clicks', () => {
+  it('stops a link click from opening the review, while a body click still opens it', async () => {
+    const onOpenReview = vi.fn();
+    const container = await mount(
+      React.createElement(ArtifactCard, {
+        id: 'n1',
+        data: artifactData({ media: 'markdown' }),
+        selected: false,
+      } as never),
+      runtime({
+        onOpenReview,
+        runtimes: {
+          n1: {
+            state: 'succeeded',
+            attempt: 1,
+            artifact: envelope({ type: 'markdown' }),
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+        },
+        previews: {
+          n1: {
+            artifactId: 'art-1',
+            media: 'markdown',
+            text: '看[官网](https://example.com/report)正文',
+            url: '/storage/art-1.md',
+            sizeBytes: 128,
+          } as never,
+        },
+      }),
+    );
+
+    const anchor = container.querySelector('a');
+    expect(anchor).not.toBeNull();
+    anchor?.addEventListener('click', (event) => event.preventDefault());
+    await act(async () => {
+      anchor?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(onOpenReview).not.toHaveBeenCalled();
+
+    const prose = container.querySelector('[data-artifact-prose="true"]');
+    expect(prose).not.toBeNull();
+    await act(async () => {
+      prose?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(onOpenReview).toHaveBeenCalledTimes(1);
+  });
+});

@@ -13,6 +13,7 @@
  * `ins` 表示「当前有、AI 原稿没有」——即我新增/改写出来的部分（绿高亮）。
  */
 import type { JsonDiffField, TextDiffSegment } from '@secondloop/ui-canvas';
+import { prettyJson } from '@secondloop/ui-canvas';
 
 export type { JsonDiffField, TextDiffSegment };
 
@@ -363,6 +364,18 @@ export function diffJson(ai: unknown, current: unknown): JsonDiffResult {
   }
 
   return { count, fields };
+}
+
+/**
+ * JSON 的「格式化后」文本对比。
+ *
+ * JSON 在磁盘上往往是一整行，行级 LCS 面对单行只剩「整行替换」，读者看不出改了哪个字段；
+ * 而 `diffJson` 只比顶层字段，嵌套改动一律整体标「已修改」。这里先把双方各自 `prettyJson`
+ * （2 空格），再复用 `diffText` 的逐行 + 行内 token 收敛：嵌套字段的改动会落在自己那一行上，
+ * 读者看到的是「哪一行变成了什么」，而不是一整行红绿。
+ */
+export function diffJsonText(ai: unknown, current: unknown): TextDiffResult {
+  return diffText(prettyJson(ai), prettyJson(current));
 }
 
 export { MAX_CHARS, MAX_LINES, MAX_JSON_FIELDS, MAX_MATRIX_CELLS };

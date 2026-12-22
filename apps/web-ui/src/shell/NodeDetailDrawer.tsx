@@ -16,6 +16,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import {
+  MEDIA_EXTENSIONS,
   collectInterpolationReferences,
   isMetaSkill,
   skillDeclaresBrowserTools,
@@ -23,6 +24,7 @@ import {
 } from '@secondloop/core';
 import {
   SOURCE_BADGE,
+  ArtifactPreview,
   artifactPreviewView,
   laneForStep,
   canPublish,
@@ -1921,12 +1923,6 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   // the body that is already on screen. Without this the button stayed disabled for every
   // text-like artifact.
   const previewUrl = preview?.url;
-  const downloadUrl =
-    runNode?.artifactUrl !== undefined
-      ? runNode.artifactUrl
-      : previewUrl !== undefined && previewUrl !== ''
-        ? `${previewUrl}${previewUrl.includes('?') ? '&' : '?'}download=1&name=${encodeURIComponent(node.label)}`
-        : undefined;
   const producer = producerStepOf(graph, node.id);
   const manual = runNode?.artifact?.origin === 'manual';
   const humanRelay = runNode?.artifact?.origin === 'human_relay';
@@ -1968,6 +1964,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
     media: node.dataType.media,
     sizeBytes: runNode?.artifact?.sizeBytes ?? 0,
     ...(runNode?.artifactUrl === undefined ? {} : { artifactUrl: runNode.artifactUrl }),
+    ...(runNode?.downloadUrl === undefined ? {} : { downloadUrl: runNode.downloadUrl }),
     ...(runNode?.artifact?.summary === undefined ? {} : { summary: runNode.artifact.summary }),
     preview: preview ?? null,
     previewError: previewError ?? null,
@@ -1975,6 +1972,33 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
     textLines: 40,
     fromCache,
   });
+
+  // Prefer the backend's save-as URL: it is minted for every artifact kind (not only
+  // browser-fetchable media) with `download=1&name=<label>.<ext>`, so a json/markdown/text
+  // file saves with a real extension instead of an opaque key. Only when the run view carries
+  // no `downloadUrl` do we fall back to the signed preview URL — and even then we append the
+  // canonical extension so the fallback is a named file, never a nameless blob.
+  const downloadUrl =
+    view.downloadUrl ??
+    (previewUrl !== undefined && previewUrl !== ''
+      ? `${previewUrl}${previewUrl.includes('?') ? '&' : '?'}download=1&name=${encodeURIComponent(
+          `${node.label}.${MEDIA_EXTENSIONS[node.dataType.media]}`,
+        )}`
+      : undefined);
+
+  // The shared `ArtifactPreview` draws a single image, but a `list` / `bundle` product is an
+  // album: the old bespoke body showed its first URL, an `alt` of the node label and a
+  // 「共 N 张图片」 counter. None of that lives in the shared view, so restore it here from
+  // the run node's own data without touching ui-canvas.
+  const mediaUrls = runNode?.mediaUrls ?? [];
+  const drawerView =
+    view.kind === 'image'
+      ? {
+          ...view,
+          fileName: node.label,
+          ...(mediaUrls.length > 0 ? { imageUrl: mediaUrls[0] } : {}),
+        }
+      : view;
 
   const copy = (): void => {
     const value =
@@ -2078,7 +2102,12 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           </div>
         )}
 
-        <ArtifactPreviewBody view={view} label={node.label} mediaUrls={runNode?.mediaUrls} artifactUrl={runNode?.artifactUrl} />
+        <ArtifactPreview view={drawerView} density="drawer" />
+        {drawerView.kind === 'image' && mediaUrls.length > 1 ? (
+          <p className="font-label-sm text-label-sm text-text-muted" data-image-count="true">
+            共 {mediaUrls.length} 张图片
+          </p>
+        ) : null}
 
         <div className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border bg-surface" data-role-toggles="true">
           <ApprovalToggle
@@ -2137,6 +2166,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         </button>
         <button
           type="button"
+          data-download-url={downloadUrl}
           disabled={downloadUrl === undefined && preview?.text === undefined}
           onClick={() => {
             if (downloadUrl !== undefined) {
@@ -2211,94 +2241,6 @@ function ApprovalToggle(props: { label: string; checked: boolean; onChange(): vo
       </span>
     </button>
   );
-}
-
-function ArtifactPreviewBody(props: {  view: ReturnType<typeof artifactPreviewView>;
-  label: string;
-  mediaUrls: readonly string[] | undefined;
-  artifactUrl: string | undefined;
-}) {
-  const { view, label } = props;
-  if (view.loading) {
-    return <div className="flex h-24 items-center justify-center rounded-xl border border-border bg-surface-sunken font-body-sm text-body-sm text-text-muted">读取内容中…</div>;
-  }
-  if (view.error !== undefined) {
-    return (
-      <div className="rounded-xl border border-danger/40 bg-danger-soft px-3 py-2 font-body-sm text-body-sm text-danger-ink">
-        {describeRunError(view.error)}
-      </div>
-    );
-  }
-  switch (view.kind) {
-    case 'image': {
-      const urls = props.mediaUrls !== undefined && props.mediaUrls.length > 0 ? props.mediaUrls : view.imageUrl === undefined ? [] : [view.imageUrl];
-      return (
-        <div className="space-y-2">
-          <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
-            {urls.length === 0 ? (
-              <div className="flex h-40 items-center justify-center text-text-muted">暂无图片</div>
-            ) : (
-              <img alt={label} className="max-h-[280px] w-full object-contain" src={urls[0]} />
-            )}
-          </div>
-          {urls.length > 1 ? (
-            <p className="font-label-sm text-label-sm text-text-muted">共 {urls.length} 张图片</p>
-          ) : null}
-        </div>
-      );
-    }
-    case 'video':
-      return (
-        <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
-          {view.mediaUrl === undefined ? (
-            <div className="flex h-40 items-center justify-center text-text-muted">暂无视频</div>
-          ) : (
-            <video className="max-h-[280px] w-full object-contain" src={view.mediaUrl} controls preload="metadata" />
-          )}
-        </div>
-      );
-    case 'audio':
-      return (
-        <div className="rounded-xl border border-border bg-surface-sunken p-3">
-          {view.mediaUrl === undefined ? null : <audio className="w-full" src={view.mediaUrl} controls />}
-        </div>
-      );
-    case 'file':
-      return (
-        <div className="flex items-center gap-2 rounded-xl border border-border bg-surface-sunken px-3 py-2">
-          <Icon name="picture_as_pdf" size={18} className="shrink-0 text-accent" />
-          <span className="min-w-0 flex-1 truncate font-body-sm text-body-sm text-text-primary">{view.fileName ?? label}</span>
-          <span className="shrink-0 font-mono-sm text-mono-sm text-text-secondary">{view.sizeLabel}</span>
-        </div>
-      );
-    case 'json':
-      return (
-        <div className="space-y-1 rounded-xl border border-border bg-surface-sunken p-3 font-mono-sm text-mono-sm">
-          {(view.jsonFields ?? []).length === 0
-            ? (view.lines ?? []).map((line, index) => (
-                <p key={`${String(index)}`} className="break-words">
-                  {line}
-                </p>
-              ))
-            : (view.jsonFields ?? []).map((field) => (
-                <div key={field.key} className="flex items-baseline justify-between gap-2 border-b border-border/40 py-1 last:border-b-0">
-                  <span className="shrink-0 text-text-secondary">{field.key}</span>
-                  <span className="min-w-0 truncate text-right text-text-primary">{field.value}</span>
-                </div>
-              ))}
-        </div>
-      );
-    default:
-      return (
-        <div className="whitespace-pre-wrap break-words rounded-xl border border-border bg-surface-sunken p-3 font-body-md text-body-md leading-relaxed text-text-primary">
-          {(view.lines ?? []).join('\n').trim() === '' ? (
-            <span className="text-text-muted">暂无内容</span>
-          ) : (
-            (view.lines ?? []).join('\n')
-          )}
-        </div>
-      );
-  }
 }
 
 /* ------------------------------------------------------------------ *
