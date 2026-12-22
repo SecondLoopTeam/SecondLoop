@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpClient, Tool as McpToolDefinition } from '@earendil-works/pi-mcp';
 import { SkillHarness, diagnoseRunFailure, summarizeCollectedOutput } from './harness.js';
+import { ProgressTracker } from './step-progress.js';
 import { buildFailurePayload } from './main.js';
 import type { McpServerConnection } from './mcp-tools.js';
 import { SkillManifestError } from './skill-manifest.js';
@@ -2000,13 +2001,22 @@ describe('same-page sliding-window stall (harness side)', () => {
     details: undefined,
   });
 
-  it('single turn parallel N>10 same-result calls trip stalled once and share one continue decision', async () => {
+  const extractTool = (execute: (id: string) => Promise<unknown>) =>
+    ({
+      name: 'browser_extract',
+      label: 'Extract',
+      description: 'extract',
+      parameters: { type: 'object', properties: {} },
+      execute,
+    }) as never;
+
+  it('single turn parallel N>10 same-result calls share one resume decision', async () => {
     const dir = await writeBrowserSkill('parallel-single-flight', ['browser_extract']);
     const N = 13;
-    let calls = 0;
+    let streamCalls = 0;
     const streamFn = (() => {
-      calls += 1;
-      if (calls === 1) {
+      streamCalls += 1;
+      if (streamCalls === 1) {
         return fakeStream(parallelToolCallMessage('browser_extract', N, 'par') as never);
       }
       return fakeStream(assistantMessage('done'));
@@ -2035,26 +2045,139 @@ describe('same-page sliding-window stall (harness side)', () => {
       sleep: async () => {},
       controlPollIntervalMs: 1,
       extraTools: [
-        {
-          name: 'browser_extract',
-          label: 'Extract',
-          description: 'extract',
-          parameters: { type: 'object', properties: {} },
-          execute: async () => {
-            executed += 1;
-            // Same url, same entry count and same content fingerprint every call.
-            return extractCard(1);
-          },
-        },
-      ] as never,
+        extractTool(async () => {
+          executed += 1;
+          return extractCard(1);
+        }),
+      ],
     });
 
     const result = await harness.run('extract in parallel');
     expect(result.outputText).toBe('done');
     expect(executed).toBe(N);
-    // Two hooks tripped (calls 6 and 12), but single-flight reports and waits exactly once.
     expect(reports).toHaveLength(1);
     expect(served).toBe(true);
+  });
+
+  it('parallel batch stop ends the run without another LLM request and ignores late same-batch calls', async () => {
+    const dir = await writeBrowserSkill('parallel-stop-late', ['browser_extract']);
+    const N = 13;
+    let streamCalls = 0;
+    const streamFn = (() => {
+      streamCalls += 1;
+      if (streamCalls === 1) {
+        return fakeStream(parallelToolCallMessage('browser_extract', N, 'stop') as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const reports: StallReport[] = [];
+    let reported = false;
+    const control: ControlPoller = {
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+      },
+      async pollCommands() {
+        if (!reported) return [];
+        return [{ id: 'stop-once', kind: 'stop', reason: '用户已停止' }];
+      },
+    };
+    let executed = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      control,
+      sleep: async (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 2))),
+      controlPollIntervalMs: 1,
+      extraTools: [
+        extractTool(async (id) => {
+          executed += 1;
+          const index = Number(id.slice(id.lastIndexOf('-') + 1));
+          // The last seven calls finish well after the operator's stop decision.
+          if (index >= 6) await new Promise((resolve) => setTimeout(resolve, 60));
+          return extractCard(1);
+        }),
+      ],
+    });
+
+    await expect(harness.run('extract in parallel then stop')).rejects.toThrow(/用户已停止/u);
+    expect(executed).toBe(N);
+    expect(reports).toHaveLength(1);
+    // finishTurn must end the run instead of firing one more LLM request.
+    expect(streamCalls).toBe(1);
+  });
+
+  it('parallel batch hint after a simulated >45s wait resets the window and does not false-trip', async () => {
+    const dir = await writeBrowserSkill('parallel-hint-wait', ['browser_extract']);
+    const N = 13;
+    let streamCalls = 0;
+    const streamFn = (() => {
+      streamCalls += 1;
+      if (streamCalls === 1) {
+        return fakeStream(parallelToolCallMessage('browser_extract', N, 'hint') as never);
+      }
+      if (streamCalls <= 6) {
+        return fakeStream(toolCallMessage('browser_extract', {}, `after-${String(streamCalls)}`) as never);
+      }
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+
+    const reports: StallReport[] = [];
+    let reported = false;
+    let releaseHint = false;
+    let hintServed = false;
+    let signalReported: (() => void) | undefined;
+    const reportedPromise = new Promise<void>((resolve) => {
+      signalReported = resolve;
+    });
+    const control: ControlPoller = {
+      async reportStall(report) {
+        reports.push(report);
+        reported = true;
+        signalReported?.();
+      },
+      async pollCommands() {
+        if (!reported || !releaseHint || hintServed) return [];
+        hintServed = true;
+        return [{ id: 'hint-after-wait', kind: 'hint', instruction: '继续' }];
+      },
+    };
+
+    let fakeNow = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const resetSpy = vi.spyOn(ProgressTracker.prototype, 'reset');
+    try {
+      const harness = await SkillHarness.create({
+        workspaceDir,
+        skillDir: dir,
+        streamFn,
+        control,
+        sleep: async () => new Promise((resolve) => setTimeout(resolve, 1)),
+        controlPollIntervalMs: 1,
+        extraTools: [extractTool(async () => extractCard(1))],
+      });
+
+      const runPromise = harness.run('stall, wait, then hint');
+      await reportedPromise;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const resetsBeforeDecision = resetSpy.mock.calls.length;
+
+      // The operator waits >45 s before clicking continue.
+      fakeNow += 60_000;
+      releaseHint = true;
+
+      const result = await runPromise;
+      expect(result.outputText).toBe('done');
+      expect(reports).toHaveLength(1);
+      expect(hintServed).toBe(true);
+      // P1-3: a reset must happen after the decision, not only at the trip moment.
+      expect(resetSpy.mock.calls.length).toBeGreaterThan(resetsBeforeDecision);
+    } finally {
+      resetSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
   });
 
   it('single turn parallel extracts with different content count as progress and do not false-trip', async () => {
@@ -2074,18 +2197,11 @@ describe('same-page sliding-window stall (harness side)', () => {
       skillDir: dir,
       streamFn,
       extraTools: [
-        {
-          name: 'browser_extract',
-          label: 'Extract',
-          description: 'extract',
-          parameters: { type: 'object', properties: {} },
-          execute: async () => {
-            seq += 1;
-            // Same entry count (one card) but every card has different content.
-            return extractCard(seq);
-          },
-        },
-      ] as never,
+        extractTool(async () => {
+          seq += 1;
+          return extractCard(seq);
+        }),
+      ],
     });
 
     const result = await harness.run('extract cards in parallel');
@@ -2125,21 +2241,186 @@ describe('same-page sliding-window stall (harness side)', () => {
       control,
       sleep: async () => {},
       controlPollIntervalMs: 1,
-      extraTools: [
-        {
-          name: 'browser_extract',
-          label: 'Extract',
-          description: 'extract',
-          parameters: { type: 'object', properties: {} },
-          execute: async () => extractCard(1),
-        },
-      ] as never,
+      extraTools: [extractTool(async () => extractCard(1))],
     });
 
     const result = await harness.run('repeat identical extracts');
     expect(result.outputText).toBe('done');
     expect(reports).toHaveLength(1);
     expect(reports[0]?.stallReason).toMatch(/没有变化/u);
+  });
+
+  const tightWindow = {
+    errRepeat: 5,
+    noProgress: 6,
+    scrollNoProgress: 8,
+    stallWindowSteps: 4,
+    stallWindowMs: 45_000,
+  };
+
+  it('browser_wait with changing waitedMs still trips same_page_stall', async () => {
+    const dir = await writeBrowserSkill('wait-jitter', ['browser_wait']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_wait', {}, `wait-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let waited = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: tightWindow,
+      extraTools: [
+        {
+          name: 'browser_wait',
+          label: 'Wait',
+          description: 'wait',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            waited += 3;
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({ url, title: 'blocked', ok: true, waitedMs: waited }),
+                },
+              ],
+              details: undefined,
+            };
+          },
+        },
+      ] as never,
+    });
+    await expect(harness.run('wait on a blocked page')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('browser_scroll oscillating between two positions still trips same_page_stall', async () => {
+    const dir = await writeBrowserSkill('scroll-oscillate', ['browser_scroll']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_scroll', {}, `scroll-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let n = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: tightWindow,
+      extraTools: [
+        {
+          name: 'browser_scroll',
+          label: 'Scroll',
+          description: 'scroll',
+          parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            n += 1;
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: JSON.stringify({
+                    url,
+                    title: 'blocked',
+                    scrollY: n % 2 === 0 ? 800 : 0,
+                    scrollHeight: 1600,
+                    viewportHeight: 800,
+                    contentChanged: false,
+                    visibleSummary: 'same',
+                  }),
+                },
+              ],
+              details: undefined,
+            };
+          },
+        },
+      ] as never,
+    });
+    await expect(harness.run('scroll up and down the same page')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('alternating duplicate-capture hints do not reset the window', async () => {
+    const dir = await writeBrowserSkill('duplicate-hints', ['browser_extract']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_extract', { url }, `dup-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let n = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: tightWindow,
+      extraTools: [
+        extractTool(async () => {
+          n += 1;
+          if (n % 2 === 0) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: '[页面未变化] 与上次相同参数的 browser_extract 结果完全一致，请直接复用前文已有数据推进下一步，不要重复提取。',
+                },
+              ],
+              details: undefined,
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify({ url, title: 'blocked', content: JSON.stringify([{ title: 'same', href: '/v/1' }]) }),
+              },
+            ],
+            details: undefined,
+          };
+        }),
+      ],
+    });
+    await expect(harness.run('extract then repeat hint')).rejects.toThrow(/停留在同一页面/u);
+  });
+
+  it('truncated outputs with changing mcp-output paths do not reset the window', async () => {
+    const dir = await writeBrowserSkill('truncated-output', ['browser_extract']);
+    const url = 'https://www.douyin.com/user/blocked';
+    let turn = 0;
+    const streamFn = (() => {
+      turn += 1;
+      if (turn <= 20) return fakeStream(toolCallMessage('browser_extract', { url }, `trunc-${String(turn)}`) as never);
+      return fakeStream(assistantMessage('done'));
+    }) as unknown as StreamFn;
+    let n = 0;
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn,
+      progressLimits: tightWindow,
+      extraTools: [
+        extractTool(async () => {
+          n += 1;
+          const body = 'x'.repeat(21_000);
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `${body}
+[Full output: /workspace/mcp-output/mcp-output-${String(Date.now())}-${String(n)}.txt (read it with offset/limit)]`,
+              },
+            ],
+            details: undefined,
+          };
+        }),
+      ],
+    });
+    await expect(harness.run('read a huge unchanged page')).rejects.toThrow(/停留在同一页面/u);
   });
 });
 

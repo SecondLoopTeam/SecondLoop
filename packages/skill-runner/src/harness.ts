@@ -267,6 +267,16 @@ function extractCardsFingerprint(content: unknown): string {
   }
 }
 
+/** Collapse obvious wall-clock churn so a ticking page is not read as new content. */
+function normalizeDynamicText(value: string): string {
+  return value
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gu, '<timestamp>')
+    .replace(/\b\d{1,2}:\d{2}:\d{2}\b/gu, '<clock>')
+    .replace(/\b\d{1,2}:\d{2}\b/gu, '<clock>')
+    .replace(/\b\d+\s*(?:秒|s|secs?|seconds?|分钟|mins?|minutes?)\b/giu, '<duration>')
+    .replace(/\b\d+\s*(?:小时|hours?|hrs?|天|days?)\b/giu, '<duration>');
+}
+
 /**
  * The progress fingerprint of one browser tool result.
  *
@@ -289,12 +299,18 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
   switch (bareName) {
     case 'browser_goto':
       return digest(JSON.stringify({ url: r.url, title: r.title }));
+    case 'browser_wait':
+      // `waitedMs` is wall-clock jitter, never progress: keep it out of the fingerprint so a
+      // page that is only waiting still accumulates the no-progress guard.
+      return digest(JSON.stringify({ url: r.url, title: r.title, ok: r.ok }));
     case 'browser_snapshot': {
       const elements = Array.isArray(r.elements) ? r.elements : [];
+      // `ref` is a per-snapshot generation token: the same page hands out different refs.
+      // Key the element signature by stable position/role/name instead.
       const elementSig = elements
-        .map((entry) => {
+        .map((entry, index) => {
           const el = entry as Record<string, unknown>;
-          return `${String(el.ref ?? '')}:${String(el.role ?? '')}:${String(el.name ?? '')}`;
+          return `${String(index)}:${String(el.role ?? '')}:${String(el.name ?? '')}`;
         })
         .join('|');
       const visible =
@@ -306,10 +322,11 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
       return digest(
         JSON.stringify({
           url: r.url,
-          title: r.title,
+          title: typeof r.title === 'string' ? normalizeDynamicText(r.title) : r.title,
           elementSig,
-          visible: visible.slice(0, 4000),
-          axSummary: typeof r.axSummary === 'string' ? r.axSummary : '',
+          visible: normalizeDynamicText(visible).slice(0, 4000),
+          axSummary:
+            typeof r.axSummary === 'string' ? normalizeDynamicText(r.axSummary) : '',
           cards: cardsFingerprint(r.cards),
         }),
       );
@@ -318,7 +335,7 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
       return digest(
         JSON.stringify({
           url: r.url,
-          content: String(r.content ?? '').slice(0, 4000),
+          content: normalizeDynamicText(String(r.content ?? '')).slice(0, 4000),
           cards:
             r.cards === undefined
               ? extractCardsFingerprint(r.content)
@@ -338,6 +355,27 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
     default:
       return undefined;
   }
+}
+
+/** Browser tools whose structured result is real page content, not timing/scroll state. */
+const WINDOW_CONTENT_BROWSER_TOOLS = new Set(['browser_snapshot', 'browser_extract']);
+
+/**
+ * The window-only content fingerprint: only structured snapshot/extract results qualify.
+ * Plain-text duplicate hints (`[页面未变化]`), truncated outputs that point at an
+ * `mcp-output-` file, and any non-JSON text are excluded — their bytes change for reasons
+ * unrelated to the page moving on.
+ */
+function browserWindowContentFingerprint(bareName: string, text: string): string | undefined {
+  if (!WINDOW_CONTENT_BROWSER_TOOLS.has(bareName)) return undefined;
+  if (
+    text.includes('[页面未变化]') ||
+    text.includes('[Full output:') ||
+    text.includes('mcp-output-')
+  ) {
+    return undefined;
+  }
+  return browserResultFingerprint(bareName, text);
 }
 
 /**
@@ -913,6 +951,9 @@ export class SkillHarness {
     // that identity lets the sliding window merge them into a single step instead of
     // counting a burst of parallel calls as a burst of turns.
     const batchKeys = new WeakMap<object, string>();
+    // Batch keys that have already produced one stall decision. Later calls from the same
+    // assistant turn must not re-enter the guard while the decision is being awaited.
+    const trippedBatches = new Set<string>();
     let nextBatchKey = 0;
     const batchKeyFor = (assistantMessage: unknown): string => {
       if (assistantMessage !== null && typeof assistantMessage === 'object') {
@@ -952,6 +993,10 @@ export class SkillHarness {
           browserMinChars: 1_200,
           readFileMinChars: 1_500,
         }),
+      // A `stop` decided inside a parallel batch only marks every *tripped* hook terminate;
+      // the other calls in the batch keep `terminate` unset, so without this the agent loop
+      // would still fire one more full LLM request. End the run here instead.
+      finishTurn: () => (guard.stalled ? { action: 'end' } : undefined),
       // `beforeToolCall` runs before a tool executes. It drives the browser-first nudge and
       // is the *step-internal control boundary* (Issue #23 WP2): a `stop` blocks the call and
       // terminates, a `pause` parks here until `resume`/`stop`. There is deliberately no fixed
@@ -1010,6 +1055,8 @@ export class SkillHarness {
       // result-state guard must live. It records the result fingerprint (or error) and, when
       // the streak trips, either soft-pauses for a decision or falls back to a hard stop.
       afterToolCall: async (context) => {
+        if (guard.stalled) return { terminate: true };
+        const stepKey = batchKeyFor(context.assistantMessage);
         const name = context.toolCall.name;
         // Tool action telemetry (Issue #23 WP5): report the outcome for non-browser tools. The
         // payload carries only the tool name, the relative path, success and a bounded
@@ -1039,9 +1086,16 @@ export class SkillHarness {
         if (guard.recentActions.length > STALL_RECENT_ACTIONS) guard.recentActions.shift();
         if (action.currentUrl !== undefined) guard.currentUrl = action.currentUrl;
 
+        // Telemetry/process history still records this result, but a batch that already made
+        // one stall decision must not feed the progress guard again.
+        if (trippedBatches.has(stepKey)) return undefined;
+
         const fingerprint = context.isError
           ? undefined
           : await computeResultFingerprint(name, context.result);
+        const windowFingerprint = context.isError
+          ? undefined
+          : browserWindowContentFingerprint(bareToolName(name), resultTextOf(context.result));
         // A browser tool that came back from a human login/takeover hand-back is not page
         // progress and, more importantly, the wall clock the human spent must not be charged
         // to the same-page stall window. Reset so the window restarts from this point.
@@ -1062,11 +1116,13 @@ export class SkillHarness {
           isError: context.isError,
           ...(context.isError ? { errorText: resultTextOf(context.result) } : {}),
           ...(fingerprint === undefined ? {} : { fingerprint }),
+          ...(windowFingerprint === undefined ? {} : { windowFingerprint }),
           observation,
-          stepKey: batchKeyFor(context.assistantMessage),
+          stepKey,
         });
         if (!outcome.tripped) return undefined;
 
+        trippedBatches.add(stepKey);
         // Clear the streaks/window the moment the trip is observed, before any await: the
         // other parallel calls in this same batch then start from zero instead of each
         // re-tripping, and a `continue` cannot immediately re-hit the same count.
@@ -1085,7 +1141,9 @@ export class SkillHarness {
           guard.stallReason = decision.reason ?? outcome.reason ?? '疑似卡死，已自动停止';
           return { terminate: true };
         }
-        // A hint resumed the step: the counters were already cleared above.
+        // A hint/continue resumed the step. Reset again *after* the wait so the wall clock the
+        // operator spent and any streak left over from the batch start from the resume moment.
+        self!.progress.reset();
         return undefined;
       },
     });

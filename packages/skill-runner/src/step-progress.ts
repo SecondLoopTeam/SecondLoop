@@ -212,6 +212,12 @@ export interface RecordProgressParams {
    * Multiple calls sharing a key are one step in the sliding window.
    */
   stepKey?: string;
+  /**
+   * A normalized content fingerprint used only by the sliding window's "new content is
+   * progress" channel. Left undefined for tools/results where a change is not a reliable
+   * content signal (dynamic wait/scroll/screenshot output, duplicate hints, truncated text).
+   */
+  windowFingerprint?: string;
 }
 
 /** The `host + path + query` key the window uses to detect a real navigation (hash dropped). */
@@ -259,8 +265,8 @@ export class ProgressTracker {
   private winLastVisible?: string;
   /** The batch key of the last counted window step, so a parallel batch counts once. */
   private winLastStepKey?: string;
-  /** Last result fingerprint per tool inside the window; a change is real progress. */
-  private winLastFingerprintByTool = new Map<string, string>();
+  /** Content fingerprints already seen per tool in this window; only new ones are progress. */
+  private winSeenFingerprintsByTool = new Map<string, Set<string>>();
   /** Highest output-artifact count seen this run; a new artifact is progress. */
   private maxArtifactSeen = Number.NEGATIVE_INFINITY;
 
@@ -284,7 +290,7 @@ export class ProgressTracker {
     this.winMaxScrollHeight = Number.NEGATIVE_INFINITY;
     this.winLastVisible = undefined;
     this.winLastStepKey = undefined;
-    this.winLastFingerprintByTool.clear();
+    this.winSeenFingerprintsByTool.clear();
     this.maxArtifactSeen = Number.NEGATIVE_INFINITY;
   }
 
@@ -295,7 +301,7 @@ export class ProgressTracker {
       const windowOutcome = this.evaluateWindow(
         params.observation,
         params.toolName,
-        params.fingerprint,
+        params.windowFingerprint,
         params.stepKey,
       );
       if (windowOutcome !== undefined) return windowOutcome;
@@ -364,7 +370,7 @@ export class ProgressTracker {
   private evaluateWindow(
     obs: StepObservation,
     toolName: string,
-    fingerprint: string | undefined,
+    windowFingerprint: string | undefined,
     stepKey: string | undefined,
   ): ProgressOutcome | undefined {
     const now = obs.nowMs ?? Date.now();
@@ -380,14 +386,14 @@ export class ProgressTracker {
     if (!hasUrl) {
       // Non-browser step. It never advances the browser window (a file read is not circling
       // a page), but a freshly produced artifact does reset it.
-      if (artifactProgress && this.windowActive) this.restartWindowTimer(now);
+      if (artifactProgress && this.windowActive) this.restartWindowTimer(now, stepKey);
       return undefined;
     }
 
     const urlKey = urlKeyOf(obs.url as string);
     if (!this.windowActive || urlKey !== this.winUrlKey) {
       // First browser result, or a real navigation: baseline every dimension afresh.
-      this.startWindow(urlKey, obs, now, toolName, fingerprint, stepKey);
+      this.startWindow(urlKey, obs, now, toolName, windowFingerprint, stepKey);
       return undefined;
     }
 
@@ -427,14 +433,21 @@ export class ProgressTracker {
       // geometry but scrolling new rows into view): that is real work, not a stall.
       progressed = true;
     }
-    if (fingerprint !== undefined) {
-      // A tool whose result fingerprint changes from its previous value in this window is
-      // producing new content (e.g. extracting a different card), even when the entry count
-      // stays the same. An unchanged fingerprint still counts as no progress.
+    if (windowFingerprint !== undefined) {
+      // New *content* is progress, but only the first time it appears in this window: a
+      // fingerprint already seen (A↔B oscillation) proves the page is not moving on, so it
+      // must not reset the window. This is an extra channel on top of the monotonic
+      // high-water marks above, never a replacement for them.
       const toolKey = bareToolName(toolName);
-      const previous = this.winLastFingerprintByTool.get(toolKey);
-      if (previous !== undefined && previous !== fingerprint) progressed = true;
-      if (previous !== fingerprint) this.winLastFingerprintByTool.set(toolKey, fingerprint);
+      let seen = this.winSeenFingerprintsByTool.get(toolKey);
+      if (seen === undefined) {
+        seen = new Set<string>();
+        this.winSeenFingerprintsByTool.set(toolKey, seen);
+      }
+      if (!seen.has(windowFingerprint)) {
+        seen.add(windowFingerprint);
+        progressed = true;
+      }
     }
 
     if (progressed) {
@@ -473,7 +486,7 @@ export class ProgressTracker {
     obs: StepObservation,
     now: number,
     toolName: string,
-    fingerprint: string | undefined,
+    windowFingerprint: string | undefined,
     stepKey: string | undefined,
   ): void {
     this.windowActive = true;
@@ -486,15 +499,16 @@ export class ProgressTracker {
     this.winMaxScrollHeight = obs.scrollHeight ?? Number.NEGATIVE_INFINITY;
     this.winLastVisible = obs.visibleSummary;
     this.winLastStepKey = stepKey;
-    this.winLastFingerprintByTool.clear();
-    if (fingerprint !== undefined) {
-      this.winLastFingerprintByTool.set(bareToolName(toolName), fingerprint);
+    this.winSeenFingerprintsByTool.clear();
+    if (windowFingerprint !== undefined) {
+      this.winSeenFingerprintsByTool.set(bareToolName(toolName), new Set([windowFingerprint]));
     }
   }
 
   /** Restart the window clock without discarding the domain/content baselines. */
-  private restartWindowTimer(now: number): void {
+  private restartWindowTimer(now: number, stepKey?: string): void {
     this.winStepsSinceProgress = 0;
     this.winStartMs = now;
+    this.winLastStepKey = stepKey;
   }
 }

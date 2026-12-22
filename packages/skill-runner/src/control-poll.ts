@@ -113,7 +113,13 @@ export function createControlPoller(options: ControlPollerOptions): ControlPolle
   const fetchImpl = options.fetchImpl ?? fetch;
   const stallUrl = options.stallUrl ?? deriveStallUrl(options.controlUrl);
   const pausedUrl = options.pausedUrl ?? derivePausedUrl(options.controlUrl);
-  const pollTimeoutMs = options.pollTimeoutMs ?? DEFAULT_CONTROL_POLL_TIMEOUT_MS;
+  const requestedTimeout = options.pollTimeoutMs;
+  const pollTimeoutMs =
+    typeof requestedTimeout === 'number' &&
+    Number.isFinite(requestedTimeout) &&
+    requestedTimeout > 0
+      ? Math.floor(requestedTimeout)
+      : DEFAULT_CONTROL_POLL_TIMEOUT_MS;
   const delivered = new Set<string>();
 
   return {
@@ -167,6 +173,7 @@ export function createControlPoller(options: ControlPollerOptions): ControlPolle
           'content-type': 'application/json',
         },
         body: JSON.stringify(report),
+        signal: AbortSignal.timeout(pollTimeoutMs),
       });
       if (!response.ok) {
         throw new Error(`stall report rejected: HTTP ${String(response.status)}`);
@@ -181,6 +188,7 @@ export function createControlPoller(options: ControlPollerOptions): ControlPolle
           'content-type': 'application/json',
         },
         body: JSON.stringify(params ?? {}),
+        signal: AbortSignal.timeout(pollTimeoutMs),
       });
       if (!response.ok) {
         throw new Error(`paused report rejected: HTTP ${String(response.status)}`);
