@@ -434,7 +434,7 @@ describe('artifact drawer', () => {
     const html = render(artifact());
     expect(html).toContain('待拍板');
     expect(html).toContain('最终交付物');
-    expect(html).toContain('缓存命中');
+    expect(html).toContain('已复用缓存结果（未重跑）');
     expect(html).toContain('由「小红书爆款图文改写」生成');
     expect(html).toContain('查看过程');
     expect(html).toContain('展开审校 / 编辑');

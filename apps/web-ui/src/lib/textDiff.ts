@@ -207,7 +207,14 @@ type Row =
   | { type: 'equal' | 'del' | 'ins'; text: string }
   | { type: 'inline'; segments: TextDiffSegment[] };
 
-export function diffText(ai: string, current: string): TextDiffResult {
+interface DiffRows {
+  rows: Row[];
+  count: number;
+  degraded: boolean;
+}
+
+/** 把两侧文本折算成「相等行 / 整行删除 / 整行新增 / 成对的行内改动」的行序列。 */
+function computeRows(ai: string, current: string): DiffRows {
   const aiLines = ai.split('\n');
   const curLines = current.split('\n');
   const degraded =
@@ -263,6 +270,11 @@ export function diffText(ai: string, current: string): TextDiffResult {
     }
   }
 
+  return { rows, count, degraded };
+}
+
+export function diffText(ai: string, current: string): TextDiffResult {
+  const { rows, count, degraded } = computeRows(ai, current);
   const segments: TextDiffSegment[] = [];
   const append = (type: EditType, text: string): void => {
     if (text === '') return;
@@ -284,6 +296,94 @@ export function diffText(ai: string, current: string): TextDiffResult {
   });
 
   return { count, segments, degraded };
+}
+
+// ---------------------------------------------------------------------------
+// 行号级文本 diff（抽屉 Diff 的文件 Tab / 行号槽用）
+// ---------------------------------------------------------------------------
+
+/**
+ * One rendered diff line.
+ *
+ * `oldNumber` is set on context and removed lines, `newNumber` on context and added lines;
+ * `oldCursor`/`newCursor` are the counts of consumed lines *before* this row, which is what
+ * a hunk header (`@@ -a,b +c,d @@`) needs when a hunk opens on a pure insertion.
+ */
+export interface TextDiffLine {
+  type: 'equal' | 'del' | 'ins';
+  text: string;
+  /** Token-level spans of a paired changed line; the row still renders as one side. */
+  segments?: TextDiffSegment[];
+  oldNumber?: number;
+  newNumber?: number;
+  oldCursor: number;
+  newCursor: number;
+}
+
+export interface TextDiffLinesResult {
+  lines: TextDiffLine[];
+  /** 文本连续改动块数（与 `diffText().count` 同口径）。 */
+  count: number;
+  /** 超过字符/行数上限时降级为行块级比较（无行内 token）。 */
+  degraded: boolean;
+}
+
+/** 一侧的文本：只保留与 `keep` 类型相符（或相等）的 token。 */
+function sideText(segments: readonly TextDiffSegment[], keep: EditType): string {
+  let text = '';
+  for (const segment of segments) {
+    if (segment.type === 'equal' || segment.type === keep) text += segment.text;
+  }
+  return text;
+}
+
+/** 带行号与游标的行级 diff；行内成对的改动被拆成「旧行 + 新行」两行。 */
+export function diffTextLines(ai: string, current: string): TextDiffLinesResult {
+  const { rows, count, degraded } = computeRows(ai, current);
+  const lines: TextDiffLine[] = [];
+  let oldNumber = 1;
+  let newNumber = 1;
+
+  const push = (
+    type: TextDiffLine['type'],
+    text: string,
+    segments?: TextDiffSegment[],
+  ): void => {
+    if (type === 'ins') {
+      lines.push({
+        type,
+        text,
+        ...(segments === undefined ? {} : { segments }),
+        newNumber,
+        oldCursor: oldNumber - 1,
+        newCursor: newNumber - 1,
+      });
+      newNumber++;
+      return;
+    }
+    lines.push({
+      type,
+      text,
+      ...(segments === undefined ? {} : { segments }),
+      oldNumber,
+      ...(type === 'equal' ? { newNumber } : {}),
+      oldCursor: oldNumber - 1,
+      newCursor: newNumber - 1,
+    });
+    oldNumber++;
+    if (type === 'equal') newNumber++;
+  };
+
+  for (const row of rows) {
+    if (row.type === 'inline') {
+      push('del', sideText(row.segments, 'del'), row.segments);
+      push('ins', sideText(row.segments, 'ins'), row.segments);
+    } else {
+      push(row.type, row.text);
+    }
+  }
+
+  return { lines, count, degraded };
 }
 
 // ---------------------------------------------------------------------------

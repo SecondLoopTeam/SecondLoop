@@ -986,7 +986,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               </span>
             ) : view.fromCache ? (
               <span className="inline-flex items-center gap-0.5 font-mono-sm text-mono-sm font-medium text-success-ink">
-                <CardIcon name="bolt" size={12} />缓存命中
+                <CardIcon name="bolt" size={12} />已复用缓存结果（未重跑）
               </span>
             ) : null}
           </div>

@@ -176,7 +176,7 @@ describe('ArtifactCard in a read-only snapshot', () => {
 });
 
 describe('StepCard in a read-only snapshot', () => {
-  it('disables the evolution restore control', async () => {
+  it('offers no evolution mutation from the card — restoring lives in the records drawer', async () => {
     const data = {
       nodeType: 'step',
       label: '步骤',
@@ -202,9 +202,10 @@ describe('StepCard in a read-only snapshot', () => {
       }),
     );
 
-    const restore = container.querySelector<HTMLButtonElement>('[data-evolution-action="restore"]');
-    expect(restore).not.toBeNull();
-    expect(restore?.disabled).toBe(true);
+    // Issue #68 F2 / design 409c: the applied footer keeps only 查看改动. The one-click
+    // restore moved into the records drawer, so a card can never mutate a skill by accident.
+    expect(container.querySelector('[data-evolution-action="restore"]')).toBeNull();
+    expect(container.querySelector('[data-evolution-action="view-diff"]')).not.toBeNull();
   });
 });
 

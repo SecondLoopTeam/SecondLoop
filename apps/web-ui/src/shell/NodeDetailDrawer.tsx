@@ -2069,7 +2069,7 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           {fromCache ? (
             <Badge tone="success">
               <Icon name="bolt" size={12} />
-              缓存命中
+              已复用缓存结果（未重跑）
             </Badge>
           ) : null}
         </div>

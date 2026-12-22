@@ -527,7 +527,7 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         const cached = payload['fromCache'] === true;
         entries.push({
           seq: event.seq,
-          title: cached ? '命中缓存，复用产出' : '保存产出',
+          title: cached ? '已复用缓存结果（未重跑）' : '保存产出',
           tone: 'success',
         });
         break;

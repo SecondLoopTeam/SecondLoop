@@ -253,8 +253,8 @@ export function TopBar(props: TopBarProps) {
           data-evolution-active={props.evolutionDrawerOpen === true ? 'true' : 'false'}
           aria-label={
             (props.evolutionUnreadCount ?? 0) > 0
-              ? `技能优化，${String(props.evolutionUnreadCount)} 条未读`
-              : '技能优化'
+              ? `技能优化动态，${String(props.evolutionUnreadCount)} 条未读`
+              : '技能优化动态'
           }
           title="打开技能优化记录"
           onClick={() => props.onOpenEvolutionRecords?.()}
@@ -272,7 +272,7 @@ export function TopBar(props: TopBarProps) {
               className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-solid"
             />
           ) : null}
-          <span>技能优化</span>
+          <span>技能优化动态</span>
           {(props.evolutionUnreadCount ?? 0) > 0 ? (
             <span
               data-evolution-unread-badge="true"

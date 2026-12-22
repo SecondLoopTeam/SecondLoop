@@ -63,22 +63,27 @@ export function evolutionFollowAnchorMs(input: {
   return Math.max(...candidates);
 }
 
-/** The latest attempt a node state carries, when the server surfaces attempt history on it. */
-type NodeStateWithAttempts = SkillEvolutionNodeState & {
-  attempts?: readonly { id: string; status?: string }[];
-};
-
-function latestAttempt(state: SkillEvolutionNodeState | undefined): { id: string; status?: string } | undefined {
-  const attempts = (state as NodeStateWithAttempts | undefined)?.attempts;
-  if (attempts === undefined || attempts.length === 0) return undefined;
-  return attempts[attempts.length - 1];
+function sameAttempt(
+  left: SkillEvolutionNodeState['latestAttempt'],
+  right: SkillEvolutionNodeState['latestAttempt'],
+): boolean {
+  return (
+    left?.id === right?.id &&
+    left?.status === right?.status &&
+    left?.finishedAt === right?.finishedAt &&
+    left?.acknowledgedAt === right?.acknowledgedAt
+  );
 }
 
-function sameAttempt(
-  left: { id: string; status?: string } | undefined,
-  right: { id: string; status?: string } | undefined,
-): boolean {
-  return left?.id === right?.id && left?.status === right?.status;
+/**
+ * Whether a node's evolution is genuinely in flight.
+ *
+ * An expired claim lease leaves `running` in place with `lastInterrupted`; that one is no
+ * longer active, so it must neither keep the 10-minute follow poll alive nor show the
+ * 「正在后台优化技能…」 pulse (Issue #68 P2-7 ③).
+ */
+export function evolutionNodeActive(state: SkillEvolutionNodeState | undefined): boolean {
+  return state?.running !== undefined && state.running.lastInterrupted === undefined;
 }
 
 function sameRunning(
@@ -123,7 +128,7 @@ export function evolutionStateChanged(
     if (left.applied?.summary !== right.applied?.summary) return true;
     if ((left.unreadCount ?? 0) !== (right.unreadCount ?? 0)) return true;
     if (!sameRunning(left.running, right.running)) return true;
-    if (!sameAttempt(latestAttempt(left), latestAttempt(right))) return true;
+    if (!sameAttempt(left.latestAttempt, right.latestAttempt)) return true;
   }
   const previousFirst = previousRecords?.[0]?.id;
   const nextFirst = nextRecords?.[0]?.id;

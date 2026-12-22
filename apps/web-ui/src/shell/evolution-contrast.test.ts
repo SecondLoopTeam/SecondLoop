@@ -56,6 +56,9 @@ const PAIRS: Array<{ name: string; fg: string; bg: string; min: number }> = [
   { name: 'text-primary on surface-raised', fg: '--sl-text-primary', bg: '--sl-surface-raised', min: 4.5 },
   { name: 'text-secondary on surface-raised', fg: '--sl-text-secondary', bg: '--sl-surface-raised', min: 4.5 },
   { name: 'text-muted on surface-sunken', fg: '--sl-text-muted', bg: '--sl-surface-sunken', min: 4.5 },
+  // The drawer diff line-number gutter: the design pins the light value at #434655
+  // (9.35:1) and the dark twin at #8a97a8, so both sides clear AA.
+  { name: 'diff-gutter on surface', fg: '--sl-diff-gutter', bg: '--sl-surface', min: 4.5 },
 ];
 
 describe('Issue #68 明暗双主题对比度', () => {
@@ -68,6 +71,11 @@ describe('Issue #68 明暗双主题对比度', () => {
         const ratio = contrast(token(theme.block, pair.fg), token(theme.block, pair.bg));
         expect(ratio, `${pair.name} (${theme.name})`).toBeGreaterThanOrEqual(pair.min);
       }
+    });
+
+    it(`keeps the drawer diff gutter on the design's opaque light value in ${theme.name}`, () => {
+      const gutter = token(theme.block, '--sl-diff-gutter');
+      expect(gutter).toBe(theme.name === 'light' ? '#434655' : '#8a97a8');
     });
 
     it(`keeps the solid accent unread badge white-on-blue in ${theme.name}`, () => {

@@ -44,6 +44,10 @@
   --sl-text-primary: #131b2e;
   --sl-text-secondary: #434655;
   --sl-text-muted: #676a7a;
+  /* Issue #68 drawer diff gutter: the design's opaque light line-number colour (9.35:1 on
+     the card ground). Dark swaps to the muted ink (5.55:1 on #0b0f17), so the gutter stays
+     a semantic token in components and the literal lives only here. */
+  --sl-diff-gutter: #434655;
   --sl-accent: #2563eb;
   --sl-accent-soft: #dbe1ff;
   --sl-accent-ink: #1d4ed8;
@@ -147,6 +151,7 @@
   --sl-text-primary: #f1f5f9;
   --sl-text-secondary: #aebccd;
   --sl-text-muted: #8a97a8;
+  --sl-diff-gutter: #8a97a8;
   --sl-accent: #3b82f6;
   --sl-accent-soft: #172554;
   --sl-accent-ink: #93c5fd;
@@ -331,6 +336,7 @@
   --color-text-primary: var(--sl-text-primary);
   --color-text-secondary: var(--sl-text-secondary);
   --color-text-muted: var(--sl-text-muted);
+  --color-diff-gutter: var(--sl-diff-gutter);
   --color-accent: var(--sl-accent);
   --color-accent-soft: var(--sl-accent-soft);
   --color-accent-ink: var(--sl-accent-ink);

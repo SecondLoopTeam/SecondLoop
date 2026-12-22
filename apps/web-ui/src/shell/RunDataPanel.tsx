@@ -539,8 +539,11 @@ export function RunDataPanel(props: RunDataPanelProps) {
                     {nodeLabelOf(graph, node.nodeId)}
                   </span>
                   {node.fromCache ? (
-                    <span className="shrink-0 rounded bg-accent-soft px-1 font-label-sm text-[10px] text-accent-ink">
-                      缓存
+                    <span
+                      title="已复用缓存结果（未重跑）"
+                      className="shrink-0 whitespace-nowrap rounded bg-accent-soft px-1 font-label-sm text-[10px] text-accent-ink"
+                    >
+                      已复用缓存结果（未重跑）
                     </span>
                   ) : null}
                   {node.state === 'waiting_approval' ? (

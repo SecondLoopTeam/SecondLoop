@@ -1,13 +1,20 @@
-import type { SkillEvolutionProposalStatus, SkillEvolutionProposalView } from '@secondloop/core';
+import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
 
 /**
  * The single source of truth for Skill evolution wording in the web shell (Issue #68 P2 ①).
  *
  * The card footer, the records drawer badges and the in-place toast all read from here so
  * 「已自动优化」 / 「待确认」 / 「优化失败」 cannot drift between surfaces.
+ *
+ * Issue #68 F2: the records surface is the contract's merged union
+ * (`SkillEvolutionRecordView` = proposal | attempt), so every helper below narrows on
+ * `kind` instead of guessing at proposal-only fields. `interrupted` is the display state of
+ * a `running` attempt whose claim lease expired (`running.lastInterrupted` on the node
+ * state): it is NOT active, so it must never read as 「优化中」.
  */
 export type EvolutionDisplayStatus =
   | 'running'
+  | 'interrupted'
   | 'applied'
   | 'pending'
   | 'failed'
@@ -17,6 +24,7 @@ export type EvolutionDisplayStatus =
 
 export const EVOLUTION_STATUS_LABEL: Record<EvolutionDisplayStatus, string> = {
   running: '优化中',
+  interrupted: '上次优化已中断',
   applied: '已自动优化',
   pending: '待确认',
   failed: '优化失败',
@@ -28,6 +36,7 @@ export const EVOLUTION_STATUS_LABEL: Record<EvolutionDisplayStatus, string> = {
 /** Semantic badge classes; every pair is an existing theme token. */
 export const EVOLUTION_STATUS_TONE: Record<EvolutionDisplayStatus, string> = {
   running: 'bg-accent-soft text-accent-ink',
+  interrupted: 'bg-surface-sunken text-text-secondary',
   applied: 'bg-success-soft text-success-ink',
   pending: 'bg-warning-soft text-warning-ink',
   failed: 'bg-danger-soft text-danger-ink',
@@ -38,6 +47,7 @@ export const EVOLUTION_STATUS_TONE: Record<EvolutionDisplayStatus, string> = {
 
 export const EVOLUTION_CARD_LABEL = {
   evolving: '正在后台优化技能…',
+  interrupted: '上次优化已中断',
   applied: '✨ 已自动优化',
   pending: '⚠ 待确认优化',
   failed: '优化失败',
@@ -48,16 +58,7 @@ export const EVOLUTION_TOAST_TEXT = {
   failed: (stepName: string) => `步骤「${stepName}」自动优化失败 · 查看原因`,
 } as const;
 
-/** A record as the shell consumes it; the base contract plus optional attempt-derived cues. */
-export type EvolutionRecord = SkillEvolutionProposalView & {
-  attemptStatus?: string;
-  running?: boolean;
-  failed?: boolean;
-  reasonMessage?: string;
-  failureReason?: string;
-};
-
-const KNOWN_PROPOSAL_STATUSES: readonly SkillEvolutionProposalStatus[] = [
+const KNOWN_PROPOSAL_STATUSES: readonly string[] = [
   'pending',
   'applied',
   'rejected',
@@ -66,34 +67,66 @@ const KNOWN_PROPOSAL_STATUSES: readonly SkillEvolutionProposalStatus[] = [
 ];
 
 /**
- * Resolve the status shown for one record.
+ * The node's interruption lease, when the record is the attempt it belongs to.
  *
- * Proposal rows only carry `pending|applied|rejected|superseded|rolled_back`; a running or
- * failed attempt may be merged onto the record by the server. When those cues are absent the
- * proposal status is authoritative.
+ * The server puts an expired-claim lease on `running.lastInterrupted`; the run is no longer
+ * active, but the attempt row still says `running`. Matching on the attempt id keeps an old
+ * interruption from decorating a newer record of the same node (an empty id means the claim
+ * expired with no running row at all, which is exactly the interrupted case).
  */
-export function evolutionRecordStatus(record: EvolutionRecord): EvolutionDisplayStatus {
-  const raw = String(record.status);
-  if (record.running === true || record.attemptStatus === 'running' || raw === 'running') {
-    return 'running';
+export function evolutionAttemptInterrupted(
+  nodeState: SkillEvolutionNodeState | undefined,
+  record: SkillEvolutionRecordView,
+): { acquiredAt: string; expiredAt: string } | undefined {
+  if (nodeState?.running?.lastInterrupted === undefined) return undefined;
+  if (record.kind !== 'attempt' || record.status !== 'running') return undefined;
+  const attemptId = nodeState.running.attemptId;
+  if (attemptId !== '' && attemptId !== record.id) return undefined;
+  return nodeState.running.lastInterrupted;
+}
+
+/** Resolve the status shown for one merged record. */
+export function evolutionRecordStatus(
+  record: SkillEvolutionRecordView,
+  nodeState?: SkillEvolutionNodeState,
+): EvolutionDisplayStatus {
+  if (record.kind === 'attempt') {
+    if (record.status === 'running') {
+      return evolutionAttemptInterrupted(nodeState, record) === undefined
+        ? 'running'
+        : 'interrupted';
+    }
+    // Attempt statuses are a wider closed set than the display badges: a `skipped` attempt
+    // never reaches the records list (only `latestAttempt` can carry it), and it is history
+    // rather than a live state, so it reads as expired.
+    if (record.status === 'skipped') return 'superseded';
+    return record.status;
   }
-  if (record.attemptStatus === 'failed' || record.failed === true || raw === 'failed') {
-    return 'failed';
+  if (KNOWN_PROPOSAL_STATUSES.includes(record.status)) {
+    return record.status as EvolutionDisplayStatus;
   }
-  if (KNOWN_PROPOSAL_STATUSES.includes(record.status)) return record.status;
   return 'superseded';
 }
 
-/** The one-line summary / plain-language failure reason shown in the records list. */
-export function evolutionRecordSummary(record: EvolutionRecord): string {
-  const status = evolutionRecordStatus(record);
-  if (status === 'failed') {
-    const reason = record.reasonMessage ?? record.failureReason;
-    if (reason !== undefined && reason.trim() !== '') return reason;
-    return record.summary !== '' ? record.summary : '自动优化未能完成';
+/**
+ * Whether the record still shows an unread dot (Issue #68 P2-7 ②).
+ *
+ * The server counts `unreadCount` as unread applied/pending proposals plus unread failed
+ * attempts; the dot follows the same rule, so 已忽略/已过期/已回退 records never keep a dot.
+ */
+export function evolutionRecordUnread(record: SkillEvolutionRecordView): boolean {
+  if (record.acknowledgedAt !== undefined) return false;
+  if (record.kind === 'attempt') return record.status === 'failed';
+  return record.status === 'applied' || record.status === 'pending';
+}
+
+/** The plain-language line shown in the records list and detail. */
+export function evolutionRecordSummary(record: SkillEvolutionRecordView): string {
+  if (record.kind === 'attempt') {
+    const reason = record.reasonMessage?.trim() ?? '';
+    if (reason !== '') return reason;
+    return record.status === 'running' ? EVOLUTION_CARD_LABEL.evolving : '自动优化未能完成';
   }
-  if (status === 'running') {
-    return record.summary !== '' ? record.summary : '正在后台优化技能…';
-  }
-  return record.summary !== '' ? record.summary : '（无摘要）';
+  if (record.summary.trim() !== '') return record.summary;
+  return evolutionRecordStatus(record) === 'running' ? EVOLUTION_CARD_LABEL.evolving : '（无摘要）';
 }

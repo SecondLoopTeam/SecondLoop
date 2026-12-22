@@ -136,7 +136,9 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
     expect(panel).toContain('data-evolution-action="reject"');
     expect(panel).toContain('data-evolution-action="restore"');
     expect(panel).toContain('data-skill-markdown-diff');
-    expect(panel).toContain('data-script-change={row.change}');
+    expect(panel).toContain('data-script-change={file.change}');
+    expect(panel).toContain('data-diff-file=');
+    expect(panel).toContain('data-diff-line-number=');
   });
 
   it('hides the template section entirely when there are no templates', () => {

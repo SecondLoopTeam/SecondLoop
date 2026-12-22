@@ -1,41 +1,39 @@
 import { useEffect, useMemo, useState } from 'react';
+import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
 import {
   EVOLUTION_STATUS_LABEL,
   EVOLUTION_STATUS_TONE,
+  evolutionAttemptInterrupted,
   evolutionRecordStatus,
   evolutionRecordSummary,
+  evolutionRecordUnread,
 } from '../lib/evolution-status.js';
-import type { EvolutionDisplayStatus, EvolutionRecord } from '../lib/evolution-status.js';
+import type { EvolutionDisplayStatus } from '../lib/evolution-status.js';
 
 /**
- * The right-hand 「技能优化记录」 drawer (Issue #68 D6 / E2).
+ * The right-hand 「技能优化记录」 drawer (Issue #68 D6 / E2, F2 rework).
  *
- * Lists every evolution record of the active draft newest-first with its status badge,
- * source run tag and unread dot; clicking a row shows the precise diff (baseline is always
- * the real pre-apply draft `previousVariant`) and a fixed bottom action bar whose buttons
- * depend on the record's status. It shares the right dock with `NodeDetailDrawer`; the shell
- * closes one before opening the other.
+ * Lists every merged evolution record of the active draft newest-first
+ * (`SkillEvolutionRecordView`: a proposal in any status, or a `failed`/`running` attempt)
+ * with its status badge, source run tag and unread dot; clicking a row shows either the
+ * precise package diff (baseline is always the real pre-apply draft `previousVariant`) or
+ * the attempt's plain-language failure/interruption detail. The fixed bottom action bar
+ * only offers decisions on proposals — an attempt row is read-only.
  */
 
-export type EvolutionFilter = 'all' | 'unread' | 'pending' | 'applied' | 'rolled_back';
+export type EvolutionFilter = 'all' | 'unread' | 'pending' | 'history';
 
+/** The drawer's filter pills, exactly as the design labels them (add4:377-380). */
 const FILTER_LABEL: Record<EvolutionFilter, string> = {
   all: '全部',
   unread: '未读',
   pending: '待确认',
-  applied: '已自动优化',
-  rolled_back: '已回退',
+  history: '已忽略·已过期',
 };
 
-const FILTERS: readonly EvolutionFilter[] = [
-  'all',
-  'unread',
-  'pending',
-  'applied',
-  'rolled_back',
-];
+const FILTERS: readonly EvolutionFilter[] = ['all', 'unread', 'pending', 'history'];
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -48,8 +46,15 @@ export function formatEvolutionTime(iso: string): string {
   return `${String(date.getFullYear())}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
 
+function formatAttemptDuration(durationMs: number | undefined): string | null {
+  if (durationMs === undefined || !Number.isFinite(durationMs)) return null;
+  return `${(durationMs / 1000).toFixed(1)} 秒`;
+}
+
 export interface SkillEvolutionRecordsDrawerProps {
-  records: readonly EvolutionRecord[];
+  records: readonly SkillEvolutionRecordView[];
+  /** Per-node state, for the interrupted-lease copy on a `running` attempt row. */
+  nodeStates?: Readonly<Record<string, SkillEvolutionNodeState>>;
   unreadCount: number;
   loading?: boolean;
   error?: string | null;
@@ -71,13 +76,16 @@ export interface SkillEvolutionRecordsDrawerProps {
 
 type ActionKind = 'accept' | 'reject' | 'restore' | 'read';
 
-function matchesFilter(record: EvolutionRecord, filter: EvolutionFilter): boolean {
+function matchesFilter(
+  record: SkillEvolutionRecordView,
+  filter: EvolutionFilter,
+  nodeState: SkillEvolutionNodeState | undefined,
+): boolean {
   if (filter === 'all') return true;
-  if (filter === 'unread') return record.acknowledgedAt === undefined;
-  const status = evolutionRecordStatus(record);
+  if (filter === 'unread') return evolutionRecordUnread(record);
+  const status = evolutionRecordStatus(record, nodeState);
   if (filter === 'pending') return status === 'pending';
-  if (filter === 'applied') return status === 'applied';
-  return status === 'rolled_back';
+  return status === 'rejected' || status === 'superseded' || status === 'rolled_back';
 }
 
 function StatusBadge(props: { status: EvolutionDisplayStatus }) {
@@ -98,6 +106,9 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
   const [busy, setBusy] = useState<ActionKind | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const stateOf = (record: SkillEvolutionRecordView): SkillEvolutionNodeState | undefined =>
+    props.nodeStates?.[record.nodeId];
+
   const sorted = useMemo(
     () =>
       [...records].sort(
@@ -107,8 +118,11 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
   );
 
   const visible = useMemo(
-    () => sorted.filter((record) => matchesFilter(record, filter)),
-    [sorted, filter],
+    () => sorted.filter((record) => matchesFilter(record, filter, stateOf(record))),
+    // `nodeStates` participates through `stateOf`; the drawer is remounted/refreshed by the
+    // shell, so the sorted list is the only real input here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sorted, filter, props.nodeStates],
   );
 
   // Pick the focused record when the drawer is opened from a toast / run-history tag, else
@@ -121,7 +135,9 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
       }
     }
     if (props.focusRunId !== null && props.focusRunId !== undefined) {
-      const match = sorted.find((record) => record.sourceRunId === props.focusRunId);
+      const match = sorted.find(
+        (record) => record.kind === 'proposal' && record.sourceRunId === props.focusRunId,
+      );
       if (match !== undefined) {
         setSelectedId(match.id);
         return;
@@ -134,15 +150,20 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
   }, [props.focusRecordId, props.focusRunId, records, sorted]);
 
   const selected = useMemo(
-    () => visible.find((record) => record.id === selectedId) ?? sorted.find((record) => record.id === selectedId) ?? null,
+    () =>
+      visible.find((record) => record.id === selectedId) ??
+      sorted.find((record) => record.id === selectedId) ??
+      null,
     [selectedId, sorted, visible],
   );
 
-  const sourceRunLabel = (record: EvolutionRecord): string | null => {
-    if (record.sourceRunId === undefined || record.sourceRunId === '') return null;
-    const ordinal = props.runNumber?.(record.sourceRunId);
-    if (ordinal !== undefined) return `第 ${String(ordinal)} 次运行`;
-    return `运行 ${record.sourceRunId.slice(0, 8)}`;
+  const sourceRunLabel = (record: SkillEvolutionRecordView): string | null => {
+    const targetRunId =
+      record.kind === 'proposal' ? record.sourceRunId : record.runId;
+    if (targetRunId === undefined || targetRunId === '') return null;
+    const ordinal = props.runNumber?.(targetRunId);
+    if (ordinal !== undefined) return `Run #${String(ordinal)}`;
+    return `运行 ${targetRunId.slice(0, 8)}`;
   };
 
   const run = async (kind: ActionKind, action: () => Promise<void> | void): Promise<void> => {
@@ -158,15 +179,34 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     }
   };
 
-  const selectRecord = (record: EvolutionRecord): void => {
+  const selectRecord = (record: SkillEvolutionRecordView): void => {
     setSelectedId(record.id);
     setActionError(null);
-    if (record.acknowledgedAt === undefined && props.onMarkRecordRead !== undefined) {
+    if (evolutionRecordUnread(record) && props.onMarkRecordRead !== undefined) {
       void Promise.resolve(props.onMarkRecordRead(record.id)).catch(() => undefined);
     }
   };
 
-  const selectedStatus = selected === null ? null : evolutionRecordStatus(selected);
+  const selectedStatus = selected === null ? null : evolutionRecordStatus(selected, stateOf(selected));
+
+  const interruption = selected === null ? undefined : evolutionAttemptInterrupted(stateOf(selected), selected);
+
+  const rowSummary = (record: SkillEvolutionRecordView): string => {
+    if (evolutionAttemptInterrupted(stateOf(record), record) !== undefined) {
+      return '上次优化已中断';
+    }
+    return evolutionRecordSummary(record);
+  };
+
+  const attemptMeta = (record: SkillEvolutionRecordView): string[] => {
+    if (record.kind !== 'attempt') return [];
+    const parts: string[] = [`第 ${String(record.attempt)} 次尝试`];
+    const duration = formatAttemptDuration(record.durationMs);
+    if (duration !== null) parts.push(`耗时 ${duration}`);
+    if (record.rounds !== undefined) parts.push(`自动修复 ${String(record.rounds)} 轮`);
+    if (record.finishedAt !== undefined) parts.push(`结束于 ${formatEvolutionTime(record.finishedAt)}`);
+    return parts;
+  };
 
   return (
     <aside
@@ -249,21 +289,26 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
             </p>
           ) : null}
           {visible.map((record) => {
-            const status = evolutionRecordStatus(record);
-            const unread = record.acknowledgedAt === undefined;
+            const status = evolutionRecordStatus(record, stateOf(record));
+            const unread = evolutionRecordUnread(record);
             const isSelected = record.id === selectedId;
-            const summary = evolutionRecordSummary(record);
+            const summary = rowSummary(record);
             const runLabel = sourceRunLabel(record);
             return (
               <button
                 key={record.id}
                 type="button"
                 data-evolution-record={record.id}
+                data-evolution-record-kind={record.kind}
                 data-evolution-record-status={status}
                 aria-current={isSelected ? 'true' : undefined}
                 onClick={() => selectRecord(record)}
                 className={`flex w-full items-start gap-2.5 px-4 py-2.5 text-left transition-colors ${
-                  isSelected ? 'border-l-2 border-accent-solid bg-accent-soft/35' : 'hover:bg-surface-sunken/60'
+                  isSelected
+                    ? 'border-l-2 border-accent-solid bg-accent-soft/35'
+                    : unread
+                      ? 'border-l-2 border-accent-solid/50 bg-accent-soft/25 hover:bg-accent-soft/40'
+                      : 'hover:bg-surface-sunken/60'
                 }`}
               >
                 <span
@@ -312,7 +357,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
             选择一条记录查看改动对比。
           </p>
         ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate font-title-md text-title-md text-text-primary">
@@ -330,14 +375,38 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
               data-evolution-detail-summary="true"
               className="mb-2 break-words font-body-sm text-body-sm leading-snug text-text-primary"
             >
-              {evolutionRecordSummary(selected)}
+              {rowSummary(selected)}
             </p>
-            <SkillPackageDiffView
-              before={selected.previousVariant}
-              after={selected.proposedVariant}
-              diff={selected.skillPackageDiff}
-              baseVariant={selected.baseVariant}
-            />
+            {selected.kind === 'attempt' ? (
+              <div data-evolution-attempt-detail="true" className="space-y-2">
+                {interruption === undefined ? null : (
+                  <p
+                    data-evolution-interrupted="true"
+                    className="rounded-lg border border-border bg-surface-sunken/60 px-2 py-1.5 font-body-sm text-body-sm text-text-secondary"
+                  >
+                    上次优化已中断（{formatEvolutionTime(interruption.acquiredAt)}）
+                  </p>
+                )}
+                <p className="font-body-sm text-body-sm text-text-secondary">
+                  {attemptMeta(selected).join(' · ')}
+                </p>
+                {selected.gateStatus === undefined ? null : (
+                  <p className="font-body-sm text-body-sm text-text-secondary">
+                    自测门禁：{selected.gateStatus}
+                  </p>
+                )}
+                <p className="font-body-sm text-body-sm text-text-muted">
+                  优化尝试为只读记录，可在步骤抽屉中查看当前技能配置。
+                </p>
+              </div>
+            ) : (
+              <SkillPackageDiffView
+                before={selected.previousVariant}
+                after={selected.proposedVariant}
+                diff={selected.skillPackageDiff}
+                baseVariant={selected.baseVariant}
+              />
+            )}
           </div>
         )}
 
@@ -354,6 +423,10 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
         <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-sunken/40 px-4">
           {selected === null ? (
             <span className="font-body-sm text-body-sm text-text-muted">无选中记录</span>
+          ) : selected.kind === 'attempt' ? (
+            <span data-evolution-readonly="true" className="font-body-sm text-body-sm text-text-muted">
+              该记录为只读，无可用操作
+            </span>
           ) : selectedStatus === 'applied' ? (
             <>
               <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
@@ -363,9 +436,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                 type="button"
                 data-evolution-action="restore"
                 disabled={busy !== null}
-                onClick={() =>
-                  void run('restore', () => props.onRestore(selected.nodeId))
-                }
+                onClick={() => void run('restore', () => props.onRestore(selected.nodeId))}
                 className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md font-medium text-text-primary transition-all duration-150 hover:border-danger hover:bg-danger-soft/40 active:scale-95 disabled:opacity-40"
               >
                 <Icon name="undo" size={16} />

@@ -3,10 +3,9 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SkillEvolutionProposalView } from '@secondloop/core';
+import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
 import { SkillEvolutionRecordsDrawer } from './SkillEvolutionRecordsDrawer.js';
 import type { SkillEvolutionRecordsDrawerProps } from './SkillEvolutionRecordsDrawer.js';
-import type { EvolutionRecord } from '../lib/evolution-status.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -14,8 +13,11 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function makeRecord(over: Partial<EvolutionRecord> = {}): EvolutionRecord {
-  const base: SkillEvolutionProposalView = {
+function makeRecord(
+  over: Partial<Extract<SkillEvolutionRecordView, { kind: 'proposal' }>> = {},
+): SkillEvolutionRecordView {
+  return {
+    kind: 'proposal',
     id: 'rec-1',
     workspaceId: 'ws',
     graphId: 'g1',
@@ -32,8 +34,26 @@ function makeRecord(over: Partial<EvolutionRecord> = {}): EvolutionRecord {
     status: 'applied',
     createdAt: '2026-01-01T00:00:00.000Z',
     acknowledgedAt: '2026-01-01T00:01:00.000Z',
+    ...over,
   };
-  return { ...base, ...over };
+}
+
+function makeAttempt(
+  over: Partial<Extract<SkillEvolutionRecordView, { kind: 'attempt' }>> = {},
+): SkillEvolutionRecordView {
+  return {
+    kind: 'attempt',
+    id: 'sea:run-12:n1::1',
+    nodeId: 'n1',
+    runId: 'run-12',
+    attempt: 1,
+    status: 'failed',
+    reasonMessage: '连续自动修复未解决，请人工介入检查',
+    createdAt: '2026-01-02T00:00:00.000Z',
+    finishedAt: '2026-01-02T00:01:00.000Z',
+    durationMs: 42_000,
+    ...over,
+  };
 }
 
 function baseProps(
@@ -73,7 +93,7 @@ async function mount(props: SkillEvolutionRecordsDrawerProps): Promise<{
 }
 
 describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
-  it('sorts records newest-first and shows status badges, run tag and unread dot', () => {
+  it('sorts records newest-first and shows status badges, Run #N tag and unread dot', () => {
     const html = renderToStaticMarkup(
       <SkillEvolutionRecordsDrawer
         {...baseProps({
@@ -113,30 +133,68 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     expect(html).toContain('已自动优化');
     expect(html).toContain('待确认');
     expect(html).toContain('已回退');
-    expect(html).toContain('第 12 次运行');
-    expect(html).toContain('data-evolution-unread-dot="true"');
+    expect(html).toContain('Run #12');
+    // Only the unread applied/pending row keeps a dot; 已回退 never does (P2-7 ②).
+    expect(html.match(/data-evolution-unread-dot="true"/gu)).toHaveLength(1);
     // Summary is truncated with a title attribute.
     expect(html).toContain('title="待确认的优化建议"');
   });
 
-  it('filters by status including 已回退', async () => {
+  it('uses the design filter pills and groups ignored/expired/reverted under the last one', async () => {
     const { container, unmount } = await mount(
       baseProps({
         records: [
           makeRecord({ id: 'applied-rec', status: 'applied' }),
-          makeRecord({ id: 'rolled-rec', status: 'rolled_back', createdAt: '2025-12-31T00:00:00.000Z' }),
+          makeRecord({
+            id: 'rolled-rec',
+            status: 'rolled_back',
+            createdAt: '2025-12-31T00:00:00.000Z',
+          }),
+          makeRecord({
+            id: 'superseded-rec',
+            status: 'superseded',
+            createdAt: '2025-12-30T00:00:00.000Z',
+          }),
         ],
       }),
     );
-    const rolledFilter = container.querySelector<HTMLButtonElement>(
-      '[data-evolution-filter="rolled_back"]',
+    const pills = [
+      ...container.querySelectorAll<HTMLButtonElement>('[data-evolution-filter]'),
+    ].map((pill) => [pill.getAttribute('data-evolution-filter'), pill.textContent]);
+    expect(pills).toEqual([
+      ['all', '全部'],
+      ['unread', '未读'],
+      ['pending', '待确认'],
+      ['history', '已忽略·已过期'],
+    ]);
+    const history = container.querySelector<HTMLButtonElement>(
+      '[data-evolution-filter="history"]',
     );
-    expect(rolledFilter?.textContent).toBe('已回退');
     await act(async () => {
-      rolledFilter?.click();
+      history?.click();
     });
     expect(container.querySelector('[data-evolution-record="rolled-rec"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-record="superseded-rec"]')).not.toBeNull();
     expect(container.querySelector('[data-evolution-record="applied-rec"]')).toBeNull();
+    await unmount();
+  });
+
+  it('filters to unread records only', async () => {
+    const { container, unmount } = await mount(
+      baseProps({
+        unreadCount: 1,
+        records: [
+          makeRecord({ id: 'read-rec', status: 'applied' }),
+          makeRecord({ id: 'unread-rec', status: 'pending', acknowledgedAt: undefined }),
+        ],
+      }),
+    );
+    const unread = container.querySelector<HTMLButtonElement>('[data-evolution-filter="unread"]');
+    await act(async () => {
+      unread?.click();
+    });
+    expect(container.querySelector('[data-evolution-record="unread-rec"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-record="read-rec"]')).toBeNull();
     await unmount();
   });
 
@@ -166,6 +224,22 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
       markAll?.click();
     });
     expect(onMarkAllRead).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('does not mark an already-read record read again', async () => {
+    const onMarkRecordRead = vi.fn(async () => undefined);
+    const { container, unmount } = await mount(
+      baseProps({
+        onMarkRecordRead,
+        records: [makeRecord({ id: 'read-1', status: 'applied' })],
+      }),
+    );
+    const row = container.querySelector<HTMLButtonElement>('[data-evolution-record="read-1"]');
+    await act(async () => {
+      row?.click();
+    });
+    expect(onMarkRecordRead).not.toHaveBeenCalled();
     await unmount();
   });
 
@@ -229,7 +303,60 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     await unmount();
   });
 
-  it('shows the diff with previousVariant baseline, baseVariant note and degraded notice', async () => {
+  it('renders a failed attempt row with its reason and no proposal actions', async () => {
+    const onAccept = vi.fn(async () => undefined);
+    const { container, unmount } = await mount(
+      baseProps({
+        unreadCount: 1,
+        onAccept,
+        records: [makeAttempt()],
+      }),
+    );
+    const row = container.querySelector('[data-evolution-record="sea:run-12:n1::1"]');
+    expect(row?.getAttribute('data-evolution-record-kind')).toBe('attempt');
+    expect(row?.getAttribute('data-evolution-record-status')).toBe('failed');
+    expect(row?.textContent).toContain('优化失败');
+    expect(row?.textContent).toContain('连续自动修复未解决，请人工介入检查');
+    expect(row?.textContent).toContain('Run #12');
+    expect(container.querySelector('[data-evolution-unread-dot="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-attempt-detail="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-action="accept"]')).toBeNull();
+    expect(container.querySelector('[data-evolution-action="reject"]')).toBeNull();
+    expect(container.querySelector('[data-evolution-action="restore"]')).toBeNull();
+    expect(container.querySelector('[data-evolution-readonly="true"]')).not.toBeNull();
+    await unmount();
+  });
+
+  it('shows the interrupted lease on a running attempt instead of 优化中', async () => {
+    const record = makeAttempt({ status: 'running', reasonMessage: undefined });
+    const nodeStates: Record<string, SkillEvolutionNodeState> = {
+      n1: {
+        running: {
+          attemptId: record.id,
+          startedAt: '2026-01-02T00:00:00.000Z',
+          lastInterrupted: {
+            acquiredAt: '2026-01-02T00:00:00.000Z',
+            expiredAt: '2026-01-02T00:10:00.000Z',
+          },
+        },
+      },
+    };
+    const { container, unmount } = await mount(
+      baseProps({ records: [record], nodeStates }),
+    );
+    expect(
+      container.querySelector('[data-evolution-record="sea:run-12:n1::1"]')?.getAttribute(
+        'data-evolution-record-status',
+      ),
+    ).toBe('interrupted');
+    expect(container.querySelector('[data-evolution-status-badge="interrupted"]')).not.toBeNull();
+    const interrupted = container.querySelector('[data-evolution-interrupted="true"]');
+    expect(interrupted?.textContent).toContain('上次优化已中断（2026-01-02');
+    expect(container.textContent).not.toContain('优化中');
+    await unmount();
+  });
+
+  it('shows the diff with previousVariant baseline, file tabs, line numbers and degraded notice', async () => {
     const longBefore = 'a'.repeat(21_000);
     const longAfter = `${'a'.repeat(21_000)}\nb`;
     const { container, unmount } = await mount(
@@ -254,7 +381,9 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     expect(container.querySelector('[data-skill-diff-degraded="true"]')?.textContent).toContain(
       '内容过长，已按行块展示',
     );
-    // The code container scrolls horizontally.
+    // File tab + line-number gutter + horizontal scroll are part of the design contract.
+    expect(container.querySelector('[data-diff-file="SKILL.md"]')).not.toBeNull();
+    expect(container.querySelector('[data-diff-line-number="true"]')).not.toBeNull();
     expect(container.innerHTML).toContain('overflow-x-auto');
     await unmount();
   });

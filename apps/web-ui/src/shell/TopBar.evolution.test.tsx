@@ -48,7 +48,7 @@ describe('TopBar 技能优化 entry (Issue #68 C)', () => {
   it('always shows the entry and hides the unread badge at zero', () => {
     const html = renderToStaticMarkup(<TopBar {...props()} />);
     expect(html).toContain('data-evolution-entry="true"');
-    expect(html).toContain('技能优化');
+    expect(html).toContain('技能优化动态');
     expect(html).not.toContain('data-evolution-unread-badge');
     expect(html).not.toContain('data-evolution-running');
   });

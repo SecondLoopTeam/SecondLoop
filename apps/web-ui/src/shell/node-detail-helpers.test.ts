@@ -184,7 +184,7 @@ describe('buildTraceTimeline', () => {
 
   it('marks a cache hit as a distinct success line', () => {
     const timeline = buildTraceTimeline([event(1, 'artifact_ready', { fromCache: true })]);
-    expect(timeline[0]?.title).toBe('命中缓存，复用产出');
+    expect(timeline[0]?.title).toBe('已复用缓存结果（未重跑）');
     expect(timeline[0]?.tone).toBe('success');
   });
 

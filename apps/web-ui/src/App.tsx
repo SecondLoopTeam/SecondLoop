@@ -232,7 +232,7 @@ import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
 import { SkillEvolutionToast } from './shell/SkillEvolutionToast.js';
 import { SkillEvolutionRecordsDrawer } from './shell/SkillEvolutionRecordsDrawer.js';
-import type { EvolutionRecord } from './lib/evolution-status.js';
+import { evolutionRecordUnread } from './lib/evolution-status.js';
 import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
@@ -257,6 +257,7 @@ import { alignedRunStatus, deliverablesRefreshKey, isTerminalRunStatus } from '.
 import {
   EVOLUTION_CONFLICT_MESSAGE,
   evolutionFollowAnchorMs,
+  evolutionNodeActive,
   evolutionPollDelayMs,
   evolutionStateChanged,
   isEvolutionRevisionConflict,
@@ -1711,55 +1712,32 @@ export function App() {
         : [],
     [evolutionRecords, evolutionGraphId],
   );
-  const evolutionRecordsLoaded =
-    evolutionRecords !== null && evolutionRecords.graphId === evolutionGraphId;
-  const evolutionUnreadCount = useMemo(() => {
-    if (evolutionRecordsLoaded) {
-      return evolutionRecordList.filter((record) => record.acknowledgedAt === undefined).length;
-    }
-    return Object.values(evolutionNodes).reduce((sum, node) => sum + (node.unreadCount ?? 0), 0);
-  }, [evolutionRecordList, evolutionRecordsLoaded, evolutionNodes]);
+  /*
+   * Issue #68 P2-7 ①: the server owns the unread rule (unread applied/pending proposals plus
+   * unread failed attempts). The badge, the drawer's “N 条未读” and the per-node dot all read
+   * this same sum; no surface recomputes it from the loaded record page, which would count
+   * ignored/expired records and disagree with the cards.
+   */
+  const evolutionUnreadCount = useMemo(
+    () => Object.values(evolutionNodes).reduce((sum, node) => sum + (node.unreadCount ?? 0), 0),
+    [evolutionNodes],
+  );
+  // An expired claim lease (`lastInterrupted`) is history, not activity: it must neither
+  // pulse in the top bar nor keep the background poll alive.
   const evolutionRunning = useMemo(
-    () => Object.values(evolutionNodes).some((node) => node.running !== undefined),
+    () => Object.values(evolutionNodes).some((node) => evolutionNodeActive(node)),
     [evolutionNodes],
   );
 
   const handleMarkEvolutionRecordsRead = useCallback(
     async (request: { ids?: string[]; graphId?: string }): Promise<void> => {
       await markSkillEvolutionRecordsRead(request);
-      const stamp = new Date().toISOString();
-      const ids = request.ids;
-      setEvolutionRecords((current) => {
-        if (current === null || current.graphId !== evolutionGraphIdRef.current) return current;
-        return {
-          ...current,
-          records: current.records.map((record) =>
-            (ids === undefined || ids.includes(record.id)) && record.acknowledgedAt === undefined
-              ? { ...record, acknowledgedAt: stamp }
-              : record,
-          ),
-        };
-      });
-      setEvolution((current) => {
-        if (current === null || current.graphId !== evolutionGraphIdRef.current) return current;
-        const nextNodes: Record<string, SkillEvolutionNodeState> = {};
-        for (const [nodeId, node] of Object.entries(current.nodes)) {
-          const next: SkillEvolutionNodeState = { ...node };
-          if (ids === undefined) {
-            if (next.pending !== undefined) {
-              next.pending = { ...next.pending, acknowledgedAt: next.pending.acknowledgedAt ?? stamp };
-            }
-            if (next.unreadCount !== undefined) next.unreadCount = 0;
-          } else if (next.pending !== undefined && ids.includes(next.pending.id)) {
-            next.pending = { ...next.pending, acknowledgedAt: next.pending.acknowledgedAt ?? stamp };
-            if (next.unreadCount !== undefined) next.unreadCount = Math.max(0, next.unreadCount - 1);
-          }
-          nextNodes[nodeId] = next;
-        }
-        return { ...current, nodes: nextNodes };
-      });
+      // Re-read the node state after the write instead of patching it locally: the server's
+      // `unreadCount` covers proposals and failed attempts in one number, and the top-bar
+      // badge, the drawer header and the card dots must move together (P2-7 ①).
+      await reloadEvolution(evolutionGraphIdRef.current);
     },
-    [],
+    [reloadEvolution],
   );
 
   const openEvolutionRecords = useCallback(
@@ -1793,7 +1771,9 @@ export function App() {
     }> = [];
     for (const [nodeId, state] of Object.entries(evolutionNodes)) {
       if (state.applied !== undefined) {
-        const record = evolutionRecordList.find((item) => item.id === state.applied?.proposalId);
+        const record = evolutionRecordList.find(
+          (item) => item.kind === 'proposal' && item.id === state.applied?.proposalId,
+        );
         entries.push({
           key: `applied:${state.applied.proposalId}`,
           nodeId,
@@ -1801,13 +1781,10 @@ export function App() {
           ...(record === undefined ? {} : { recordId: record.id }),
         });
       }
-      const attempts = (
-        state as unknown as { attempts?: readonly { id: string; status?: string }[] }
-      ).attempts;
-      const latest = attempts?.[attempts.length - 1];
+      const latest = state.latestAttempt;
       if (latest?.status === 'failed') {
         const record = evolutionRecordList.find(
-          (item) => item.kind === 'proposal' && item.sourceAttemptId === latest.id,
+          (item) => item.kind === 'attempt' && item.id === latest.id,
         );
         entries.push({
           key: `failed:${latest.id}`,
@@ -1844,7 +1821,7 @@ export function App() {
     if (selectedRunId === null || evolutionGraphId === null) return;
     const runningNow =
       evolutionRef.current?.graphId === evolutionGraphId &&
-      Object.values(evolutionRef.current.nodes).some((node) => node.running !== undefined);
+      Object.values(evolutionRef.current.nodes).some((node) => evolutionNodeActive(node));
     if (!selectedRunTerminal && !runningNow) return;
     const graphId = evolutionGraphId;
     const scope = captureDraftScope();
@@ -1891,7 +1868,7 @@ export function App() {
         if (cancelled || !isDraftScopeCurrent(activeScope)) return;
         if (stateResult.status === 'fulfilled') {
           const state = stateResult.value;
-          active = Object.values(state.nodes ?? {}).some((node) => node.running !== undefined);
+          active = Object.values(state.nodes ?? {}).some((node) => evolutionNodeActive(node));
           const currentNodes =
             evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
           const currentRecords =
@@ -6847,8 +6824,7 @@ export function App() {
                   setEvolutionDrawerOpen(false);
                   const unreadIds = evolutionRecordList
                     .filter(
-                      (record) =>
-                        record.nodeId === nodeId && record.acknowledgedAt === undefined,
+                      (record) => record.nodeId === nodeId && evolutionRecordUnread(record),
                     )
                     .map((record) => record.id);
                   if (unreadIds.length > 0) {
@@ -7011,10 +6987,10 @@ export function App() {
         />
         ) : null}
 
-        {/* The drawer's renderer still types proposals only; F2 wires it to the union. */}
         {evolutionDrawerOpen && !newDraft ? (
           <SkillEvolutionRecordsDrawer
-            records={evolutionRecordList as unknown as readonly EvolutionRecord[]}
+            records={evolutionRecordList}
+            nodeStates={evolutionNodes}
             unreadCount={evolutionUnreadCount}
             nodeLabel={evolutionNodeLabel}
             runNumber={evolutionRunNumber}

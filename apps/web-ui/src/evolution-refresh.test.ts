@@ -4,6 +4,7 @@ import { ApiRequestError } from '@secondloop/ui-canvas';
 import {
   EVOLUTION_FOLLOW_WINDOW_MS,
   evolutionFollowAnchorMs,
+  evolutionNodeActive,
   evolutionPollDelayMs,
   evolutionStateChanged,
   isEvolutionRevisionConflict,
@@ -134,19 +135,23 @@ describe('evolutionStateChanged (P1-5 / Issue #68 D6)', () => {
     };
     expect(evolutionStateChanged(running, changedAttempt)).toBe(true);
 
-    const attemptFailed = {
-      's-1': {
-        ...base['s-1']!,
-        attempts: [{ id: 'att-1', status: 'failed' }],
-      },
-    } as unknown as Record<string, SkillEvolutionNodeState>;
-    const attemptRunning = {
-      's-1': {
-        ...base['s-1']!,
-        attempts: [{ id: 'att-1', status: 'running' }],
-      },
-    } as unknown as Record<string, SkillEvolutionNodeState>;
+    const attempt = (status: 'running' | 'failed') => ({
+      id: 'sea:run-1:s-1::1',
+      nodeId: 's-1',
+      runId: 'run-1',
+      attempt: 1,
+      status,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      ...(status === 'failed' ? { finishedAt: '2026-01-01T00:01:00.000Z' } : {}),
+    });
+    const attemptRunning: Record<string, SkillEvolutionNodeState> = {
+      's-1': { ...base['s-1']!, latestAttempt: attempt('running'), unreadCount: 0 },
+    };
+    const attemptFailed: Record<string, SkillEvolutionNodeState> = {
+      's-1': { ...base['s-1']!, latestAttempt: attempt('failed'), unreadCount: 1 },
+    };
     expect(evolutionStateChanged(attemptRunning, attemptFailed)).toBe(true);
+    expect(evolutionStateChanged(attemptFailed, structuredClone(attemptFailed))).toBe(false);
   });
 
   it('detects a new first record id in the records list', () => {
@@ -169,5 +174,29 @@ describe('isEvolutionRevisionConflict (P1-5)', () => {
       isEvolutionRevisionConflict(new ApiRequestError(409, { error: 'proposal_not_pending' })),
     ).toBe(false);
     expect(isEvolutionRevisionConflict(new Error('revision_conflict'))).toBe(false);
+  });
+});
+
+describe('evolutionNodeActive (P2-7 ③)', () => {
+  it('treats only a running claim without lastInterrupted as active', () => {
+    expect(evolutionNodeActive(undefined)).toBe(false);
+    expect(evolutionNodeActive({})).toBe(false);
+    expect(
+      evolutionNodeActive({
+        running: { attemptId: 'att-1', startedAt: '2026-01-01T00:00:00.000Z' },
+      }),
+    ).toBe(true);
+    expect(
+      evolutionNodeActive({
+        running: {
+          attemptId: 'att-1',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          lastInterrupted: {
+            acquiredAt: '2026-01-01T00:00:00.000Z',
+            expiredAt: '2026-01-01T00:10:00.000Z',
+          },
+        },
+      }),
+    ).toBe(false);
   });
 });

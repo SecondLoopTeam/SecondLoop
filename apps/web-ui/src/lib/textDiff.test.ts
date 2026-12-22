@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { diffJson, diffJsonText, diffText } from './textDiff.js';
+import { diffJson, diffJsonText, diffText, diffTextLines } from './textDiff.js';
 import { TextReviewModal } from '../shell/TextReviewModal.js';
 import { JsonReviewModal } from '../shell/JsonReviewModal.js';
 
@@ -322,5 +322,47 @@ describe('diffJson 短原语可读（P2-13）', () => {
     expect(
       diffJson({ on: true }, { on: false }).fields.find((field) => field.key === 'on'),
     ).toMatchObject({ kind: 'changed', aiText: 'true', curText: 'false' });
+  });
+});
+
+describe('diffTextLines 行级 diff（抽屉文件 Tab / 行号槽）', () => {
+  it('保留两侧行号：上下文行同时有旧/新号，删除行只有旧号，新增行只有新号', () => {
+    const before = 'a\nb\nc';
+    const after = 'a\nx\nc';
+    const { lines, count, degraded } = diffTextLines(before, after);
+    expect(count).toBe(1);
+    expect(degraded).toBe(false);
+    const equal = lines.filter((line) => line.type === 'equal');
+    expect(equal.map((line) => [line.oldNumber, line.newNumber])).toEqual([
+      [1, 1],
+      [3, 3],
+    ]);
+    const del = lines.find((line) => line.type === 'del');
+    expect(del?.oldNumber).toBe(2);
+    expect(del?.newNumber).toBeUndefined();
+    expect(del?.oldCursor).toBe(1);
+    const ins = lines.find((line) => line.type === 'ins');
+    expect(ins?.newNumber).toBe(2);
+    expect(ins?.oldNumber).toBeUndefined();
+    // The paired del row above already consumed old line 2, so the cursor is two lines in.
+    expect(ins?.oldCursor).toBe(2);
+  });
+
+  it('成对的行内改动拆成旧行 + 新行，只保留各自一侧的 token', () => {
+    const { lines } = diffTextLines('const a = 1;', 'const a = 2;');
+    expect(lines.map((line) => line.type)).toEqual(['del', 'ins']);
+    expect(lines[0]?.text).toBe('const a = 1;');
+    expect(lines[1]?.text).toBe('const a = 2;');
+    // 两侧都拿到同一份 token 片段，渲染时只挑自己一侧（另一侧 token 不出现）。
+    expect(lines[0]?.segments?.some((segment) => segment.type === 'del')).toBe(true);
+    expect(lines[1]?.segments?.some((segment) => segment.type === 'ins')).toBe(true);
+  });
+
+  it('降级模式下保持行块级比较但不进 DP', () => {
+    const longBefore = 'a'.repeat(21_000);
+    const longAfter = `${'a'.repeat(21_000)}\nb`;
+    const { degraded, lines } = diffTextLines(longBefore, longAfter);
+    expect(degraded).toBe(true);
+    expect(lines.some((line) => line.type === 'ins' && line.text === 'b')).toBe(true);
   });
 });

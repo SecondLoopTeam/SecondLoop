@@ -131,8 +131,8 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
     expect(html).not.toContain('待确认优化');
   });
 
-  it('shows pending state with unread dot when the pending record is unacknowledged', () => {
-    const html = render({ evolution: { n1: { pending: proposal } } });
+  it('shows pending state with the server unread dot', () => {
+    const html = render({ evolution: { n1: { pending: proposal, unreadCount: 1 } } });
     expect(html).toContain('data-evolution-badge="pending"');
     expect(html).toContain('⚠ 待确认优化');
     expect(html).toContain('去核对');
@@ -140,10 +140,13 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
     expect(html).not.toContain('已自动优化');
   });
 
-  it('hides the unread dot once the pending record is acknowledged', () => {
+  it('hides the unread dot once the server clears the node unread count', () => {
     const html = render({
       evolution: {
-        n1: { pending: { ...proposal, acknowledgedAt: '2026-01-02T00:00:00.000Z' } },
+        n1: {
+          pending: { ...proposal, acknowledgedAt: '2026-01-02T00:00:00.000Z' },
+          unreadCount: 0,
+        },
       },
     });
     expect(html).toContain('data-evolution-badge="pending"');
@@ -159,13 +162,43 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
     expect(html).toContain('animate-ping');
   });
 
+  it('shows the interrupted state instead of the pulse when the claim lease expired', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          running: {
+            attemptId: 'att-1',
+            startedAt: '2026-01-01T00:00:00.000Z',
+            lastInterrupted: {
+              acquiredAt: '2026-01-01T00:00:00.000Z',
+              expiredAt: '2026-01-01T00:10:00.000Z',
+            },
+          },
+        },
+      },
+    });
+    expect(html).toContain('data-evolution-badge="interrupted"');
+    expect(html).toContain('上次优化已中断');
+    expect(html).not.toContain('正在后台优化技能…');
+    expect(html).not.toContain('animate-ping');
+    expect(html).toContain('查看记录');
+  });
+
   it('shows the failed state with 查看原因 when the latest attempt failed', () => {
     const html = render({
       evolution: {
         n1: {
           unreadCount: 1,
-          attempts: [{ id: 'att-1', status: 'failed' }],
-        } as unknown as SkillEvolutionNodeState,
+          latestAttempt: {
+            id: 'sea:run-1:n1::1',
+            nodeId: 'n1',
+            runId: 'run-1',
+            attempt: 1,
+            status: 'failed',
+            reasonMessage: '连续自动修复未解决，请人工介入检查',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
       },
     });
     expect(html).toContain('data-evolution-badge="failed"');
@@ -188,13 +221,18 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
     expect(html).toContain('whitespace-nowrap font-label-sm');
   });
 
-  it('paints the footer with theme-aware design tokens so both themes stay legible', () => {
-    const html = render({ evolution: { n1: appliedState } });
+  it('paints the applied footer with the green success semantics (design 409c:278-284)', () => {
+    const html = render({ evolution: { n1: { ...appliedState, unreadCount: 1 } } });
     const group = classOf(html, 'data-evolution-badge-group="true"');
-    expect(group).toContain('bg-accent-soft');
-    expect(group).toContain('border-accent');
-    expect(html).toContain('text-accent-ink');
-    // No hardcoded colour literals: the accent tokens resolve per theme (light + dark).
+    expect(group).toContain('bg-success-soft');
+    expect(group).toContain('border-success');
+    expect(group).not.toContain('bg-accent-soft');
+    expect(html).toContain('text-success-ink');
+    expect(html).toContain('rounded-full bg-success');
+    // The applied card carries only 查看改动; restoring lives in the records drawer.
+    expect(html).toContain('data-evolution-action="view-diff"');
+    expect(html).not.toContain('data-evolution-action="restore"');
+    // No hardcoded colour literals: the theme tokens resolve light + dark.
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
   });
 });

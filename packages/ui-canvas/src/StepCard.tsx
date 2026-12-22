@@ -87,34 +87,32 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const receivesConnection = portHint === 'valid' || portHint === 'warning';
   const runtime = useCanvasRuntime();
   const { lod, runtimes, streams, highlight } = runtime;
-  const readOnly = runtime.readOnly === true;
   const node = runtimes[id];
   const stream = streams[id];
-  const evolutionState = runtime.evolution?.[id];
-  const evolutionWithExtras = evolutionState as
-    | (SkillEvolutionNodeState & {
-        attempts?: readonly { id: string; status?: string }[];
-        failed?: unknown;
-      })
-    | undefined;
-  const evolutionAttempts = evolutionWithExtras?.attempts;
-  const latestEvolutionAttempt =
-    evolutionAttempts === undefined || evolutionAttempts.length === 0
-      ? undefined
-      : evolutionAttempts[evolutionAttempts.length - 1];
-  const evolutionRunning = evolutionState?.running !== undefined;
+  const evolutionState: SkillEvolutionNodeState | undefined = runtime.evolution?.[id];
+  // Issue #68 F2: every cue below reads a real contract field. `latestAttempt` names the
+  // newest attempt whatever its status; an expired claim lease on `running.lastInterrupted`
+  // means the previous optimisation was interrupted, so it is neither active nor polled.
+  const latestEvolutionAttempt = evolutionState?.latestAttempt;
+  const evolutionInterrupted = evolutionState?.running?.lastInterrupted !== undefined;
+  const evolutionRunning = evolutionState?.running !== undefined && !evolutionInterrupted;
   const evolutionPending = evolutionState?.pending !== undefined;
   const evolutionApplied = evolutionState?.applied !== undefined;
   const evolutionFailed =
     !evolutionRunning &&
+    !evolutionInterrupted &&
     !evolutionPending &&
     !evolutionApplied &&
-    (latestEvolutionAttempt?.status === 'failed' || evolutionWithExtras?.failed !== undefined);
+    latestEvolutionAttempt?.status === 'failed';
   const evolutionVisible =
-    evolutionRunning || evolutionPending || evolutionApplied || evolutionFailed;
-  const evolutionUnread =
-    (evolutionState?.unreadCount ?? 0) > 0 ||
-    (evolutionState?.pending !== undefined && evolutionState.pending.acknowledgedAt === undefined);
+    evolutionRunning ||
+    evolutionInterrupted ||
+    evolutionPending ||
+    evolutionApplied ||
+    evolutionFailed;
+  // The server owns the unread rule (applied/pending proposals + failed attempts); the card
+  // just paints its count instead of re-deriving it from a subset of records (P2-7 ①).
+  const evolutionUnread = (evolutionState?.unreadCount ?? 0) > 0;
   // Cache cue precedence: the live stream wins when present, then the run view passthrough
   // (so a refreshed page with no events still shows the reuse pill).
   const streamWithCache = stream as (typeof stream & { cacheSourceRunId?: string }) | undefined;
@@ -130,11 +128,13 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : `字段缺口：下游需要「${missingField}」，上游未声明输出 · 点击定位`;
   const evolutionFooterTone = evolutionRunning
     ? 'border-accent/20 bg-accent-soft/50'
-    : evolutionPending
-      ? 'border-warning/30 bg-warning-soft/70'
-      : evolutionApplied
-        ? 'border-accent/25 bg-accent-soft/35'
-        : 'border-danger/30 bg-danger-soft/70';
+    : evolutionInterrupted
+      ? 'border-border bg-surface-sunken'
+      : evolutionPending
+        ? 'border-warning/30 bg-warning-soft/70'
+        : evolutionApplied
+          ? 'border-success/25 bg-success-soft/35'
+          : 'border-danger/30 bg-danger-soft/70';
   const [steering, setSteering] = useState(false);
   const [instruction, setInstruction] = useState('');
 
@@ -539,6 +539,42 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                 正在后台优化技能…
               </span>
             </div>
+          ) : evolutionInterrupted ? (
+            <div
+              data-evolution-badge="interrupted"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+            >
+              <div className="flex min-w-0 flex-row items-center gap-1.5">
+                <span
+                  className="whitespace-nowrap font-label-sm text-label-sm font-medium text-text-secondary"
+                  title={
+                    evolutionState?.running?.lastInterrupted === undefined
+                      ? undefined
+                      : `中断于 ${evolutionState.running.lastInterrupted.expiredAt}`
+                  }
+                >
+                  上次优化已中断
+                </span>
+                {evolutionUnread ? (
+                  <span
+                    data-evolution-unread="true"
+                    title="未读"
+                    className="h-2 w-2 shrink-0 rounded-full bg-text-muted"
+                  />
+                ) : null}
+              </div>
+              <button
+                type="button"
+                data-evolution-action="view-record"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-text-secondary underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => {
+                  if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+                  else runtime.onSelectNode(id);
+                }}
+              >
+                查看记录
+              </button>
+            </div>
           ) : evolutionPending ? (
             <div
               data-evolution-badge="pending"
@@ -552,7 +588,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                   <span
                     data-evolution-unread="true"
                     title="未读"
-                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                    className="h-2 w-2 shrink-0 rounded-full bg-warning"
                   />
                 ) : null}
               </div>
@@ -574,38 +610,27 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
             >
               <div className="flex min-w-0 flex-row items-center gap-1.5">
-                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-accent-ink">
+                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-success-ink">
                   ✨ 已自动优化
                 </span>
                 {evolutionUnread ? (
                   <span
                     data-evolution-unread="true"
                     title="未读"
-                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                    className="h-2 w-2 shrink-0 rounded-full bg-success"
                   />
                 ) : null}
               </div>
               <button
                 type="button"
                 data-evolution-action="view-diff"
-                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-success-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                 onClick={() => {
                   if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
                   else runtime.onSelectNode(id);
                 }}
               >
                 查看改动
-              </button>
-              <button
-                type="button"
-                data-evolution-action="restore"
-                disabled={readOnly}
-                className="nodrag nopan shrink-0 whitespace-nowrap rounded px-0.5 font-label-sm text-label-sm font-medium text-accent-ink underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:no-underline"
-                onClick={() => {
-                  if (!readOnly) runtime.onRestoreEvolution?.(id);
-                }}
-              >
-                一键恢复
               </button>
             </div>
           ) : (
@@ -621,7 +646,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
                   <span
                     data-evolution-unread="true"
                     title="未读"
-                    className="h-2 w-2 shrink-0 rounded-full bg-accent-solid"
+                    className="h-2 w-2 shrink-0 rounded-full bg-danger"
                   />
                 ) : null}
               </div>
