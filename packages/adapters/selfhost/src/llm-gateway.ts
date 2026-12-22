@@ -394,7 +394,8 @@ export function createSelfhostLlmGateway(
           messages: params.messages,
           stream: true,
           stream_options: { include_usage: true },
-          max_tokens: params.budget.maxTokens,
+          // Legacy `budget.maxTokens` is deliberately ignored: no artificial output cap is
+          // sent, and the provider/model applies its own default.
           ...advancedBody(advanced),
         }),
         // Combine the caller's cancellation with the per-request timeout: either aborts the
@@ -416,6 +417,7 @@ export function createSelfhostLlmGateway(
       const pieces: string[] = [];
       const reasoningPieces: string[] = [];
       let usage: UsageReport = emptyUsage();
+      let finishReason: string | undefined;
       for await (const chunk of readOpenAiSse(response.body, combinedSignal)) {
         // A stop can land mid-stream; do not dispatch a late delta to the caller (P1-3).
         if (combinedSignal.aborted) break;
@@ -432,6 +434,7 @@ export function createSelfhostLlmGateway(
           if (params.onReasoning !== undefined) await params.onReasoning(chunk.reasoning);
         }
         if (chunk.usage !== undefined) usage = chunk.usage;
+        if (chunk.finishReason !== undefined) finishReason = chunk.finishReason;
       }
       // Surface a mid-stream abort to the caller with the signal's own reason: a manual stop
       // throws `AbortError`, an expired request budget throws `TimeoutError` (R1 P2).
@@ -443,6 +446,7 @@ export function createSelfhostLlmGateway(
         outputText: pieces.join(''),
         usage: { ...usage, modelCalls: Math.max(1, usage.modelCalls) },
         ...(reasoningPieces.length === 0 ? {} : { reasoningText: reasoningPieces.join('') }),
+        ...(finishReason === undefined ? {} : { finishReason }),
       };
     },
 
@@ -456,7 +460,8 @@ export function createSelfhostLlmGateway(
           ? {}
           : { itemKey: params.itemKey }),
         attempt: params.attempt,
-        budget: params.budget,
+        // Legacy `params.budget.maxTokens` is not persisted: old and new tokens carry no cap.
+        budget: {},
         expiresAtSec: Math.floor(Date.now() / 1000) + options.proxyTokenTtlSec,
       };
       const encoded = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
@@ -504,7 +509,8 @@ export function createSelfhostLlmGateway(
             ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
             stream: true,
             stream_options: { include_usage: true },
-            max_tokens: claims.budget.maxTokens,
+            // Same rule as invokeFastNode: legacy `claims.budget.maxTokens` (including tokens
+            // minted before this change) is ignored, so no `max_tokens` is sent.
             ...advancedBody(creds.advancedParams),
           }),
           signal: AbortSignal.timeout(modelRequestTimeoutMs),
@@ -809,7 +815,9 @@ function parseOpenAiFrame(frame: string): OpenAiChunk | null {
     }
     if (calls.length > 0) chunk.toolCalls = calls;
   }
-  if (typeof choice?.finish_reason === 'string') chunk.finishReason = choice.finish_reason;
+  if (typeof choice?.finish_reason === 'string' && choice.finish_reason !== '') {
+    chunk.finishReason = choice.finish_reason;
+  }
   // Providers send `"usage": null` on ordinary content chunks, not just omitting it.
   // Testing only for `undefined` let that null through to a `.prompt_tokens` read and
   // killed the run mid-stream with "Cannot read properties of null".

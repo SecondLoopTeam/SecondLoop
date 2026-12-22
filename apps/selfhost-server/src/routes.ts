@@ -507,6 +507,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         instruction: body.instruction,
         baseRevision: body.baseRevision,
         ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
+        signal: c.req.raw.signal,
       });
       // A runtime-scope reply is a steering instruction. Deliver it to the live container
       // here so the browser does not have to make a second call it could forget.

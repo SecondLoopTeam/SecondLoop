@@ -36,10 +36,6 @@ interface TemplateSpec {
 /** No shipped combination survives Issue #42; see the file comment. */
 const SPECS: readonly TemplateSpec[] = [];
 
-const STEP_BUDGET = {
-  maxTokens: 8192,
-};
-
 function entryArtifact(id: string): GraphIR['nodes'][number] {
   return {
     id,
@@ -164,7 +160,7 @@ export function buildTemplateGraph(
       inputs: declaredInputs,
       outputs: skill.outputs,
       config: {},
-      budget: { ...STEP_BUDGET },
+      budget: {},
     });
 
     // Each declared output becomes a deliverable artifact, and the first one is what the

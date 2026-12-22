@@ -212,3 +212,27 @@ describe('agentMutate', () => {
     }
   });
 });
+describe('agentMutate signal propagation', () => {
+  it('threads the request AbortSignal into the agent gateway call', async () => {
+    const captured: string[] = [];
+    const deps = makeDeps(captured);
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    (deps as unknown as { llmGateway: { invokeFastNode: (params: { signal?: AbortSignal }) => Promise<unknown> } }).llmGateway = {
+      async invokeFastNode(params: { signal?: AbortSignal }) {
+        seenSignal = params.signal;
+        return { outputText: JSON.stringify({ summary: '', mutations: [] }) };
+      },
+    };
+
+    await agentMutate(deps, {
+      scope: { kind: 'graph' },
+      instruction: '加一个封面步骤',
+      baseRevision: 2,
+      graphId: 'g1',
+      signal: controller.signal,
+    });
+
+    expect(seenSignal).toBe(controller.signal);
+  });
+});

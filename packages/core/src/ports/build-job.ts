@@ -15,8 +15,8 @@ import type {
  * TTL; the two `paused_*` states are recoverable and keep their last valid draft.
  *
  * - `paused_duplicate`: the next round would repeat the previous failure/mutation set.
- * - `paused_max_rounds`: three consecutive rounds failed validation (soft pause — a fourth
- *   `continue` cycle is still allowed, so a fixable case is never hard-capped).
+ * - `paused_max_rounds`: legacy soft-pause status kept for existing rows/UI; the build agent
+ *   no longer imposes a fixed round cap (it only pauses on repeated no-progress).
  */
 export type BuildJobStatus =
   | 'queued'

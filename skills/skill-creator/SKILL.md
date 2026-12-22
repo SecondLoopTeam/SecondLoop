@@ -91,9 +91,9 @@ Three levels, each loaded only when needed:
 2. the `SKILL.md` body, loaded when the skill is selected;
 3. `scripts/` and `references/`, opened on demand.
 
-Keep the body lean — a working target is ≤ ~300 lines / ≤ ~3000 characters. When it grows
-past that, the signal is not "write tighter" — it is that a block of detail belongs in a
-reference file with a pointer from the body, or that the body needs trimming. Group references
+Keep the body lean, with no fixed line or character cap. When it grows, the signal is not
+"write tighter" — it is that a block of detail belongs in a reference file with a pointer from
+the body, or that the body needs trimming. Group references
 by variant when the skill covers more than one domain
 (`references/aws.md`, `references/gcp.md`, …) so a run reads only the branch it needs.
 
@@ -156,10 +156,9 @@ remove what no longer pulls its weight: instructions the model already follows, 
 repeat each other, examples that no longer match the contract, rules added for a bug that is
 now impossible. Read what actually happened in the run, not just the final output; time spent
 fighting an instruction is a reason to delete that instruction, not to add another one
-around it. Keep the body lean — as a working target, aim for ≤ ~300 lines / ≤ ~3000
-characters unless a
-contract genuinely needs more; a bigger body is read on every run and obeyed less. Re-check
-the result against a fresh case before calling it done.
+around it. Keep the body lean, without a fixed line or character cap: if a contract genuinely
+needs more, keep it; a bigger body is read on every run and obeyed less. Re-check the result
+against a fresh case before calling it done.
 
 # Output contract
 

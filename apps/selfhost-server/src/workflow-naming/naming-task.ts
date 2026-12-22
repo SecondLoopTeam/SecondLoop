@@ -2,7 +2,6 @@ import type { CredentialResolver } from '@secondloop/adapters-selfhost';
 import type { SourceAttachment } from '@secondloop/core';
 import { buildNamingPrompt, type NamingPromptAttachment } from './prompt.js';
 import { latchKey, resolveNamingReasoning } from './reasoning.js';
-import { namingTokenParams } from './tokens.js';
 import { cleanNamingOutput } from './clean.js';
 
 /**
@@ -11,12 +10,13 @@ import { cleanNamingOutput } from './clean.js';
  * Names a workflow with one cheap OpenAI-compatible `/chat/completions` call issued directly
  * against the operator's resolved agent endpoint — not through the llm gateway, whose model is
  * frozen at boot. The naming result is opportunistic: the caller races it against drafting, so
- * every failure path (no credential, non-OpenAI protocol, timeout, abort, non-2xx, empty body)
+ * every failure path (no credential, non-OpenAI protocol, abort, non-2xx, empty body)
  * resolves to `null` instead of throwing into the build.
  *
  * The reasoning knob is decided purely by {@link resolveNamingReasoning}; the operator's
  * `advancedParams.reasoningEffort` is deliberately NOT inherited (it belongs to the main build
- * call, not to a one-shot title). A relay that rejects the field with a 400/422 is handled by
+ * call, not to a one-shot title). No `max_tokens`/`max_completion_tokens` cap is sent: the
+ * provider/model decides, same as every other agent flow. A relay that rejects the field with a 400/422 is handled by
  * stripping `reasoning_effort` once and, on success, latching that endpoint+model in-process so
  * every later naming call to it stops sending the field.
  */
@@ -25,8 +25,6 @@ import { cleanNamingOutput } from './clean.js';
 export interface NamingTaskDeps {
   credentialResolver?: Pick<CredentialResolver, 'resolve'>;
 }
-
-const DEFAULT_NAMING_TIMEOUT_MS = 9000;
 
 /**
  * A 400/422 body is only treated as "this relay rejects the reasoning field" when it names one
@@ -41,12 +39,6 @@ const REASONING_REJECTION = /reasoning[\s_-]?effort|\breasoning\b|\bthinking\b/i
  * may have fixed the relay; persistence would keep suppressing the field forever.
  */
 const reasoningRejected = new Set<string>();
-
-function namingTimeoutMs(): number {
-  const raw = process.env['SECONDLOOP_NAMING_TIMEOUT_MS'];
-  const parsed = raw === undefined ? Number.NaN : Number(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_NAMING_TIMEOUT_MS;
-}
 
 /** Only names and a summary travel to the model; never an attachment's bytes. */
 function toPromptAttachments(
@@ -98,7 +90,6 @@ export async function runNamingTask(
 
     const plan = resolveNamingReasoning(cred.protocol, cred.model);
     const key = latchKey(cred.baseUrl, cred.model);
-    const tokenParams = namingTokenParams(plan, cred.model);
     const { system, user } = buildNamingPrompt(instruction, toPromptAttachments(attachments));
 
     const endpoint = `${cred.baseUrl.replace(/\/+$/u, '')}/chat/completions`;
@@ -107,9 +98,8 @@ export async function runNamingTask(
       { role: 'user', content: user },
     ];
 
-    // One total timeout budget covers both the initial call and any strip-and-retry, so a
-    // retry can never double the caller's naming window.
-    const timeoutSignal = AbortSignal.timeout(namingTimeoutMs());
+    // No artificial timeout of its own: naming is bounded only by the build job's abort
+    // signal (operator stop), same as every other agent flow.
     const send = async (includeReasoning: boolean): Promise<Response> => {
       const reasoningPart =
         includeReasoning && plan.mode !== 'omit' && !reasoningRejected.has(key)
@@ -126,9 +116,8 @@ export async function runNamingTask(
           stream: false,
           messages,
           ...reasoningPart,
-          ...tokenParams,
         }),
-        signal: AbortSignal.any([signal, timeoutSignal]),
+        signal,
       });
     };
 

@@ -176,9 +176,20 @@ export async function runBuildJob(
 
   // Issue #41: start naming concurrently with drafting and never await it here. It only ever
   // resolves to a title or `null`, so the draft path cannot be delayed or broken by it.
+  // The naming request gets a child controller that follows the main job controller; failed,
+  // paused and catch paths abort it explicitly so a discarded title cannot hold a connection.
+  const namingController = new AbortController();
+  const onMainAbort = (): void => {
+    namingController.abort(controller.signal.reason);
+  };
+  if (controller.signal.aborted) namingController.abort(controller.signal.reason);
+  else controller.signal.addEventListener('abort', onMainAbort, { once: true });
+  const abortNaming = (): void => {
+    namingController.abort();
+  };
   const namingPromise =
     opts.enableRename === true
-      ? runNamingTask(deps, job.instruction, job.attachments ?? [], controller.signal)
+      ? runNamingTask(deps, job.instruction, job.attachments ?? [], namingController.signal)
       : null;
 
   const aborted = (): boolean =>
@@ -383,6 +394,7 @@ export async function runBuildJob(
         }).mutations;
       } catch (error: unknown) {
         if (error instanceof ProvenanceError) {
+          abortNaming();
           await failJob(deps, creationId, publish, {
             message: `模型返回的方案未通过步骤来源校验：${error.message}`,
             code: 'invalid_plan',
@@ -396,6 +408,7 @@ export async function runBuildJob(
         graph = applyMutationsLenient(baseGraph, mutations).graph;
       } catch (error: unknown) {
         if (error instanceof MutationError) {
+          abortNaming();
           await failJob(deps, creationId, publish, {
             message: `模型返回的方案无法应用，请调整需求后重试：${error.message}`,
             code: 'invalid_plan',
@@ -405,6 +418,7 @@ export async function runBuildJob(
         throw error;
       }
       if (graph.nodes.length === 0) {
+        abortNaming();
         await failJob(deps, creationId, publish, {
           message: '模型没能生成可用的步骤，请补充更具体的需求后重试。',
           code: 'empty_plan',
@@ -417,6 +431,7 @@ export async function runBuildJob(
         blackboard = mergeBlackboard(baseBlackboard, mutations);
       } catch (error: unknown) {
         if (error instanceof MutationError) {
+          abortNaming();
           await failJob(deps, creationId, publish, {
             message: `模型返回的共享设定无法应用：${error.message}`,
             code: 'invalid_shared_settings',
@@ -508,6 +523,7 @@ export async function runBuildJob(
 
     if (result.status === 'paused_duplicate' || result.status === 'paused_max_rounds') {
       // Protocol #5: a soft pause is recoverable, so it keeps NO TTL.
+      abortNaming();
       if (await externalStop()) return;
       const reasonType = result.status === 'paused_duplicate' ? 'duplicate' : 'max_rounds';
       const reason =
@@ -530,12 +546,14 @@ export async function runBuildJob(
     }
 
     // result.status === 'failed' — a controlled Chinese reason from the agent.
+    abortNaming();
     if (await externalStop()) return;
     await failJob(deps, creationId, publish, {
       message: result.failureReason ?? '建流失败，请重试。',
       code: result.failureKind ?? 'failed',
     });
   } catch (error: unknown) {
+    abortNaming();
     // P1-5: `isAbort` only trusts the caller's controller, so an unrelated AbortError from the
     // upstream is treated as a real failure rather than a phantom "手动停止".
     if (controller.signal.aborted) {
@@ -560,6 +578,7 @@ export async function runBuildJob(
     await failJob(deps, creationId, publish, failure).catch(() => undefined);
   } finally {
     if (heartbeat !== null) clearInterval(heartbeat);
+    controller.signal.removeEventListener('abort', onMainAbort);
     deps.buildJobs.releaseAbortController(creationId, controller);
     // P1-4: drop any registered plaintext for this job once it is over; nothing should outlive it.
     clearRunSecrets(creationId);

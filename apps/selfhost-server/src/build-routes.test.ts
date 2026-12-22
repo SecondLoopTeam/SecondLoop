@@ -926,6 +926,51 @@ describe('build jobs — async naming (Issue #41)', () => {
     }
   });
 
+  it('aborts the naming request when the build fails', async () => {
+    let namingSignal: AbortSignal | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            namingSignal = init?.signal as AbortSignal | undefined;
+            const fail = () =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            if (namingSignal?.aborted === true) fail();
+            else namingSignal?.addEventListener('abort', fail, { once: true });
+          }),
+      ),
+    );
+    try {
+      await withDb(async (db) => {
+        const harness = makeHarness(
+          db,
+          {
+            invokeFastNode: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20));
+              return { outputText: '', usage: emptyUsage };
+            },
+          },
+          { credentialResolver: namingCred('https://relay-abort-failed.example/v1') },
+        );
+        const job = await harness.store.create({
+          workspaceId: 'ws-1',
+          graphId: 'g-abort-naming',
+          instruction: '写一条冷萃咖啡笔记',
+          attachments: [],
+        });
+
+        await runBuildJob(harness.deps, job.creationId, { enableRename: true });
+
+        expect((await harness.store.get(job.creationId))?.status).toBe('failed');
+        expect(namingSignal?.aborted).toBe(true);
+        harness.bus.closeAll();
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('re-checks stop after the naming probe so a stop in the probe window leaves no orphan', async () => {
     vi.stubGlobal(
       'fetch',

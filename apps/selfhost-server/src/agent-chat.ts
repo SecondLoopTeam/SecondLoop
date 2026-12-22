@@ -275,9 +275,9 @@ function isValidPort(value: unknown): boolean {
 }
 
 /**
- * Matches `validateStepNode`'s budget rule (Issue #30): `budget` is optional and only the
- * single-request `maxTokens` cap remains. `maxSteps` / `maxTotalTokens` / `timeoutSec` are
- * legacy fields the runtime ignores.
+ * Matches `validateStepNode`'s legacy budget rule: `budget` is optional and any legacy
+ * `maxTokens` is tolerated but ignored at runtime (no artificial cap is sent upstream).
+ * `maxSteps` / `maxTotalTokens` / `timeoutSec` are legacy fields the runtime ignores.
  */
 function isValidBudget(value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -1871,9 +1871,8 @@ export async function streamAgentChat(
     // ends its turn with a non-tool-call response.
     stopWhen: isLoopFinished(),
     abortSignal: signal,
-    // One retry absorbs a single network blip without making a hard 5xx
-    //（or a bad key) wait ~10s through the SDK's default backoff before failing.
-    maxRetries: 1,
+    // No explicit retry cap here: let the SDK's own transport retry policy handle transient
+    // upstream failures, consistent with removing artificial limits from agent flows.
     onError: ({ error }) => {
       // Operators need a server-side record; the browser still gets the readable text via
       // the stream's own onError below.

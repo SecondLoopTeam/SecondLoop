@@ -7,6 +7,9 @@ import {
   resolveImageRequestTimeoutMs,
   resolveModelRequestTimeoutMs,
 } from '../src/llm-gateway.js';
+import { deriveSecret, hmacSha256Base64Url } from '../src/signing.js';
+
+const TEST_SIGNING_SECRET = 'unit-test-signing-secret';
 
 /**
  * Silent upstream retries, token renewal and the removed cumulative token budget.
@@ -46,7 +49,7 @@ function makeGateway(
       defaultModel: 'fixture/model',
       imageModel: 'fixture/image',
     },
-    signingSecret: 'unit-test-signing-secret',
+    signingSecret: TEST_SIGNING_SECRET,
     proxyTokenTtlSec: options.proxyTokenTtlSec ?? 60,
     fetchImpl,
     // The whole point: run the retry path instantly.
@@ -193,6 +196,53 @@ describe('handleProxyRequest has no cumulative token budget (Issue #30)', () => 
     const body = await (await gateway.handleProxyRequest(proxyRequest(token))).text();
     expect(body).toContain('"usage":{"promptTokens":7,"completionTokens":5}');
     expect(body).toContain('"done":true');
+  });
+
+  it('ignores legacy budget.maxTokens on proxy requests and never sends max_tokens', async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return okSse('ok');
+    }) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl);
+    const token = await tokenFor(gateway, { maxTokens: 8192 });
+    const claims = await gateway.verifySandboxProxyToken(token);
+    expect(claims?.budget).toEqual({});
+
+    await (await gateway.handleProxyRequest(proxyRequest(token))).text();
+    expect(capturedBody).toBeDefined();
+    expect(capturedBody).not.toHaveProperty('max_tokens');
+  });
+
+  it('ignores maxTokens on a pre-upgrade token whose claims still carry it', async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return okSse('ok');
+    }) as unknown as typeof fetch;
+    const gateway = makeGateway(fetchImpl);
+    const encoded = Buffer.from(
+      JSON.stringify({
+        version: 1,
+        actorId: 'a',
+        runId: 'run-x',
+        nodeId: 'node-y',
+        attempt: 1,
+        budget: { maxTokens: 8192 },
+        expiresAtSec: Math.floor(Date.now() / 1000) + 600,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const signature = hmacSha256Base64Url(
+      deriveSecret(TEST_SIGNING_SECRET, 'sandbox-proxy-token'),
+      encoded,
+    );
+    const legacyToken = `slpx.${encoded}.${signature}`;
+    expect((await gateway.verifySandboxProxyToken(legacyToken))?.budget.maxTokens).toBe(8192);
+
+    await (await gateway.handleProxyRequest(proxyRequest(legacyToken))).text();
+    expect(capturedBody).toBeDefined();
+    expect(capturedBody).not.toHaveProperty('max_tokens');
   });
 });
 

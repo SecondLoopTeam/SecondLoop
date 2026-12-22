@@ -48,10 +48,8 @@ export interface GraphIssue {
   edgeId?: string;
 }
 
-/** Default per-step budget: only the single-request output cap remains (Issue #30). */
-export const DEFAULT_STEP_BUDGET: NodeBudget = {
-  maxTokens: 8192,
-};
+/** Default per-step budget: no artificial limits; the underlying model/harness decides. */
+export const DEFAULT_STEP_BUDGET: NodeBudget = {};
 
 export function isArtifactNode(node: GraphNode): node is ArtifactNode {
   return node.nodeType === 'artifact';

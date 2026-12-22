@@ -399,14 +399,15 @@ export type LifecycleMode = 'ephemeral' | 'session_reuse';
 export type ReservationReleaseReason = 'failed' | 'aborted' | 'timed_out' | 'cache_hit';
 
 /**
- * Per-step execution budget (Issue #30).
+ * Legacy per-step execution budget (Issue #30 and the agent-limit removal).
  *
- * Only the single-request output cap remains: step count, cumulative token totals and the
- * active wall-clock are deliberately unbounded. Legacy graphs may still carry `maxSteps`,
- * `maxTotalTokens` or `timeoutSec` in jsonb; the runtime tolerates and ignores them.
+ * There is no step ceiling, cumulative token total, active wall-clock or single-request
+ * output cap imposed by SecondLoop any more: the underlying model/harness decides. Legacy
+ * graphs may still carry `maxTokens`, `maxSteps`, `maxTotalTokens` or `timeoutSec` in jsonb;
+ * the runtime tolerates and ignores all of them (the gateway sends no `max_tokens`).
  */
 export interface NodeBudget {
-  /** Single-request output cap passed to the provider's `max_tokens`. */
+  /** Legacy single-request output cap; retained only so old graphs still type-check. Ignored. */
   maxTokens?: number;
 }
 

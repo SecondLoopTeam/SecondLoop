@@ -4,7 +4,6 @@ import {
   cleanNamingOutput,
   detectPrimaryLanguage,
   latchKey,
-  namingTokenParams,
   resolveNamingReasoning,
   truncateToCellWidth,
 } from './workflow-naming/index.js';
@@ -13,9 +12,9 @@ import {
  * Issue #41: async auto-naming for workflows created from natural language.
  *
  * Naming calls an OpenAI-compatible `/chat/completions` endpoint directly. These tests pin the
- * pure decision layer: which reasoning effort to ask for (or omit), which token cap is safe to
- * send, how to clean the model's raw text, how to truncate by visual cell width without
- * splitting graphemes, and what prompt to build.
+ * pure decision layer: which reasoning effort to ask for (or omit), how to clean the model's
+ * raw text, how to truncate by visual cell width without splitting graphemes, and what prompt
+ * to build.
  */
 
 describe('resolveNamingReasoning', () => {
@@ -98,53 +97,6 @@ describe('latchKey', () => {
     expect(latchKey('https://a.example/v1', 'm')).toBe(latchKey('https://a.example/v1', 'm'));
     expect(latchKey('https://a.example/v1', 'm')).not.toBe(latchKey('https://b.example/v1', 'm'));
     expect(latchKey('https://a.example/v1', 'm')).not.toBe(latchKey('https://a.example/v1', 'n'));
-  });
-});
-
-describe('namingTokenParams', () => {
-  it('gives forced reasoning models a real completion budget and no tiny max_tokens', () => {
-    for (const [plan, modelId] of [
-      [resolveNamingReasoning('openai', 'gpt-5'), 'gpt-5'],
-      [resolveNamingReasoning('openai', 'o3'), 'o3'],
-      [resolveNamingReasoning('openai', 'gemini-2.5-pro'), 'gemini-2.5-pro'],
-    ] as const) {
-      const params = namingTokenParams(plan, modelId);
-      expect(params.max_tokens).toBeUndefined();
-      expect(params.max_completion_tokens).toBeGreaterThanOrEqual(256);
-    }
-  });
-
-  it('never sends tiny max_tokens for a thinking-omitted reasoner', () => {
-    const plan = resolveNamingReasoning('openai', 'deepseek-r1');
-    const params = namingTokenParams(plan, 'deepseek-r1');
-    expect(params.max_tokens).toBeUndefined();
-  });
-
-  it('uses a loose small max_tokens cap for plain non-thinking models', () => {
-    const plan = resolveNamingReasoning('openai', 'gpt-4o');
-    expect(namingTokenParams(plan, 'gpt-4o')).toEqual({ max_tokens: 64 });
-  });
-
-  it('does not treat unrelated models containing o-series or gpt-5 substrings as reasoning family', () => {
-    for (const modelId of ['video1', 'studio3', 'proto1', 'gpt-50', 'agpt-5-mini']) {
-      expect(namingTokenParams({ mode: 'omit' }, modelId)).toEqual({ max_tokens: 64 });
-      expect(namingTokenParams({ mode: 'none' }, modelId)).toEqual({ max_tokens: 64 });
-    }
-    // Prefixed real o-series models still match as standalone tokens.
-    expect(namingTokenParams({ mode: 'omit' }, 'openai/o1-mini')).toEqual({});
-  });
-
-  it('uses max_completion_tokens for GPT-5.x with thinking disabled', () => {
-    const plan = resolveNamingReasoning('openai', 'gpt-5.1');
-    const params = namingTokenParams(plan, 'gpt-5.1');
-    expect(params.max_tokens).toBeUndefined();
-    expect(params.max_completion_tokens).toBeGreaterThanOrEqual(24);
-    expect(params.max_completion_tokens).toBeLessThanOrEqual(128);
-  });
-
-  it('uses a loose small max_tokens cap for Gemini Flash with thinking disabled', () => {
-    const plan = resolveNamingReasoning('openai', 'gemini-2.5-flash');
-    expect(namingTokenParams(plan, 'gemini-2.5-flash')).toEqual({ max_tokens: 64 });
   });
 });
 

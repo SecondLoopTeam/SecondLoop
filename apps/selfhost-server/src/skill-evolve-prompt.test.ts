@@ -89,7 +89,7 @@ describe('buildSkillEvolvePrompt', () => {
     });
     expect(prompt).toContain('最小必要修订');
     expect(prompt).toContain('瘦身');
-    expect(prompt).toContain('3000');
+    expect(prompt).not.toContain('3000');
     expect(prompt).toContain('/workspace/input');
     expect(prompt).toContain('/workspace/output');
     expect(prompt).toContain('确定性');
@@ -131,15 +131,16 @@ describe('skill-creator size guidance consistency (REVIEW3 P2-3)', () => {
     'utf8',
   );
 
-  it('states the same ≤ ~300 lines / ≤ ~3000 characters target in SKILL.md', () => {
-    expect(skillMd).toContain('≤ ~300 lines');
-    expect(skillMd).toContain('≤ ~3000');
-    expect(skillMd).not.toContain('500 lines');
+  it('imposes no fixed line/character cap in SKILL.md', () => {
+    expect(skillMd).not.toContain('≤ ~300 lines');
+    expect(skillMd).not.toContain('≤ ~3000');
+    expect(skillMd).toContain('no fixed line or character cap');
   });
 
-  it('matches the shared methodology target', () => {
-    expect(SKILL_CREATOR_METHODOLOGY).toContain('≤ ~300 lines');
-    expect(SKILL_CREATOR_METHODOLOGY).toContain('≤ ~3000');
+  it('matches the shared methodology (no fixed cap)', () => {
+    expect(SKILL_CREATOR_METHODOLOGY).not.toContain('≤ ~300 lines');
+    expect(SKILL_CREATOR_METHODOLOGY).not.toContain('≤ ~3000');
+    expect(SKILL_CREATOR_METHODOLOGY).toContain('no fixed line or character cap');
   });
 });
 

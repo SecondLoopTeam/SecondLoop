@@ -822,8 +822,8 @@ export function isEmptyDiff(diff: GraphDiff): boolean {
  * A fresh step node with sane defaults.
  *
  * Lives here rather than in the UI so the agent and the canvas create identical nodes:
- * a step the agent adds must be editable in the same drawer, with the same budget, as one
- * a human added.
+ * a step the agent adds must be editable in the same drawer, with the same budget shape, as
+ * one a human added.
  */
 export function newStepNode(params: {
   id: string;

@@ -21,10 +21,6 @@ import { computeBlackboardContentHash } from '@secondloop/core';
 
 export const STARTER_GRAPH_ID = 'xhs-card-pipeline';
 
-const STEP_BUDGET = {
-  maxTokens: 8192,
-};
-
 export function starterGraph(): GraphIR {
   return {
     graphId: STARTER_GRAPH_ID,
@@ -70,7 +66,7 @@ export function starterGraph(): GraphIR {
           },
         ],
         config: {},
-        budget: { ...STEP_BUDGET },
+        budget: {},
       },
       {
         id: 'document',

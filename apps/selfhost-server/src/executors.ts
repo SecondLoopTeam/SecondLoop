@@ -56,12 +56,10 @@ import { ensureRunSkillScriptAllowed } from './skill-allowed-tools.js';
  * signed callback.
  */
 
-// There is no step ceiling, cumulative token budget or active wall-clock any more (Issue
-// #30). Only the single-request output cap remains; long steps end when the work finishes
-// or the operator stops them.
-export const DEFAULT_BUDGET: NodeBudget = {
-  maxTokens: 8192,
-};
+// There is no step ceiling, cumulative token budget, active wall-clock or single-request
+// output cap any more (Issue #30 + agent-limit removal). Long steps end when the work
+// finishes or the operator stops them, and the model/harness decides its own output budget.
+export const DEFAULT_BUDGET: NodeBudget = {};
 
 export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
 
@@ -79,12 +77,12 @@ export function stepPath(step: StepNode): StepPath {
 }
 
 /**
- * The budget a step actually runs with: only the single-request output cap.
- * Legacy `maxSteps` / `maxTotalTokens` / `timeoutSec` fields on old graphs are ignored.
+ * The budget a step actually runs with: empty. Legacy `maxTokens` / `maxSteps` /
+ * `maxTotalTokens` / `timeoutSec` fields on old graphs are tolerated and ignored, so no
+ * `max_tokens` is sent upstream and the model/harness decides.
  */
-function budgetFor(context: NodeExecutionContext): NodeBudget {
-  const base = context.planned.node.budget ?? DEFAULT_BUDGET;
-  return { maxTokens: base.maxTokens };
+function budgetFor(_context: NodeExecutionContext): NodeBudget {
+  return { ...DEFAULT_BUDGET };
 }
 
 /**

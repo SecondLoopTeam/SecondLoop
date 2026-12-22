@@ -15,6 +15,7 @@ import {
   oldestPendingAbsorbEntry,
   recordRunNodeVariantOverride,
   releaseEvolutionClaim,
+  renewEvolutionClaim,
   supersedePendingProposals,
   tryAcquireEvolutionClaim,
   createRunNodeVariantResolver,
@@ -143,6 +144,31 @@ describe('per-node evolution claim', () => {
       expect(
         await tryAcquireEvolutionClaim(db, { runId: 'run-1', nodeId: 's-1', token: 'b' }),
       ).toBe(true);
+    });
+  });
+
+  it('renews the lease only for its current holder', async () => {
+    await withDb(async (db) => {
+      expect(
+        await tryAcquireEvolutionClaim(db, {
+          runId: 'run-1',
+          nodeId: 's-1',
+          token: 'a',
+          leaseMs: -1_000,
+        }),
+      ).toBe(true);
+      expect(await evolutionClaimHeld(db, 'run-1', 's-1')).toBe(false);
+      expect(await renewEvolutionClaim(db, { runId: 'run-1', nodeId: 's-1', token: 'a' })).toBe(
+        true,
+      );
+      expect(await evolutionClaimHeld(db, 'run-1', 's-1')).toBe(true);
+      expect(await renewEvolutionClaim(db, { runId: 'run-1', nodeId: 's-1', token: 'b' })).toBe(
+        false,
+      );
+      await releaseEvolutionClaim(db, { runId: 'run-1', nodeId: 's-1', token: 'a' });
+      expect(await renewEvolutionClaim(db, { runId: 'run-1', nodeId: 's-1', token: 'a' })).toBe(
+        false,
+      );
     });
   });
 

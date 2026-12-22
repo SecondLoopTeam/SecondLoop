@@ -78,14 +78,14 @@ export interface SettingsDialogProps {
   embedded?: boolean;
 }
 
-/** The advanced block's persisted fields plus a UI-only token budget. */
+/** The advanced block's persisted fields. */
 export interface SettingsDraft {
   protocol: ProviderProtocol;
   baseUrl: string;
   defaultModel: string;
   apiKey: string;
   inheritAgent: boolean;
-  advancedParams: AdvancedParams & { maxTokens?: number };
+  advancedParams: AdvancedParams;
 }
 
 const PROTOCOL_OPTIONS: Array<{ value: ProviderProtocol; label: string }> = [
@@ -444,15 +444,13 @@ export function SettingsDialog(props: SettingsDialogProps) {
               <span>
                 高级参数（温度：
                 {draft.advancedParams.temperature === undefined ? '留空不传' : draft.advancedParams.temperature}
-                {' · '}最大令牌数：
-                {draft.advancedParams.maxTokens === undefined ? '留空不传' : draft.advancedParams.maxTokens}
                 {' · '}推理强度：{draft.advancedParams.reasoningEffort ?? '模型默认'}）
               </span>
               <span className="text-text-muted">{advancedOpen[role] ? '▾' : '▸'}</span>
             </button>
 
             {advancedOpen[role] ? (
-              <div className="grid grid-cols-3 gap-x-space-md gap-y-space-xs">
+              <div className="grid grid-cols-2 gap-x-space-md gap-y-space-xs">
                 <div className="flex flex-col gap-0.5">
                   <label className="font-label-sm text-label-sm text-text-primary">温度</label>
                   <input
@@ -466,24 +464,6 @@ export function SettingsDialog(props: SettingsDialogProps) {
                         advancedParams: {
                           ...draft.advancedParams,
                           temperature:
-                            event.target.value === '' ? undefined : Number(event.target.value),
-                        },
-                      })
-                    }
-                  />
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <label className="font-label-sm text-label-sm text-text-primary">最大令牌数</label>
-                  <input
-                    type="number"
-                    className={`${FIELD_CLASS} font-mono-sm`}
-                    placeholder="留空不传"
-                    value={draft.advancedParams.maxTokens ?? ''}
-                    onChange={(event) =>
-                      patch(role, {
-                        advancedParams: {
-                          ...draft.advancedParams,
-                          maxTokens:
                             event.target.value === '' ? undefined : Number(event.target.value),
                         },
                       })

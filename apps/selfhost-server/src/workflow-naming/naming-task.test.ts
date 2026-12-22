@@ -5,7 +5,7 @@ import { runNamingTask } from './naming-task.js';
 /**
  * Issue #41 WP1: the async naming call.
  *
- * These pin the wire the naming request puts on the network (which reasoning effort, which token
+ * These pin the wire the naming request puts on the network (which reasoning effort, no token
  * cap, what is NOT inherited) and the failure containment that keeps naming from ever hurting a
  * build: a relay that rejects `reasoning_effort` is retried once without it and then latched, and
  * an abort / empty answer / non-2xx simply yields no name.
@@ -132,16 +132,19 @@ describe('runNamingTask', () => {
     expect(calls[0]?.body).not.toHaveProperty('reasoning_effort');
   });
 
-  it('gives a forced-reasoning model a real completion budget, never a tiny max_tokens', async () => {
-    const { calls } = captureFetch(() => jsonResponse('标题'));
-    await runNamingTask(
-      deps(cred({ model: 'o3', baseUrl: 'https://relay-budget.example/v1' })) as never,
-      '生成标题',
-      [],
-      new AbortController().signal,
-    );
-    expect(calls[0]?.body['max_tokens']).toBeUndefined();
-    expect(Number(calls[0]?.body['max_completion_tokens'])).toBeGreaterThanOrEqual(256);
+  it('sends no token cap at all, letting the provider/model decide', async () => {
+    for (const model of ['o3', 'gpt-5.1', 'gpt-4o', 'deepseek-r1']) {
+      const { calls } = captureFetch(() => jsonResponse('标题'));
+      await runNamingTask(
+        deps(cred({ model, baseUrl: `https://relay-budget-${model}.example/v1` })) as never,
+        '生成标题',
+        [],
+        new AbortController().signal,
+      );
+      expect(calls[0]?.body).not.toHaveProperty('max_tokens');
+      expect(calls[0]?.body).not.toHaveProperty('max_completion_tokens');
+      vi.unstubAllGlobals();
+    }
   });
 
   it('strips reasoning_effort and retries once on a 400 rejection, then latches the endpoint+model', async () => {
@@ -262,49 +265,5 @@ describe('runNamingTask', () => {
     expect(result).toBe('关闭思考后的标题');
     expect(calls).toHaveLength(2);
     expect(calls[1]?.body).not.toHaveProperty('reasoning_effort');
-  });
-
-  it('bounds the 400 retry with the same total timeout budget as the first attempt', async () => {
-    const original = process.env['SECONDLOOP_NAMING_TIMEOUT_MS'];
-    process.env['SECONDLOOP_NAMING_TIMEOUT_MS'] = '600';
-    let calls = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (_url: string, init?: RequestInit) => {
-        const index = calls;
-        calls += 1;
-        if (index === 0) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          return new Response('unsupported parameter: reasoning_effort', { status: 400 });
-        }
-        const signal = init?.signal;
-        return await new Promise<Response>((resolve, reject) => {
-          const abort = (): void => {
-            clearTimeout(timer);
-            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-          };
-          const timer = setTimeout(() => {
-            signal?.removeEventListener('abort', abort);
-            resolve(jsonResponse('迟到的标题'));
-          }, 350);
-          if (signal?.aborted === true) abort();
-          else signal?.addEventListener('abort', abort, { once: true });
-        });
-      }),
-    );
-    try {
-      const result = await runNamingTask(
-        deps(cred({ model: 'gpt-5.1', baseUrl: 'https://relay-shared-timeout.example/v1' })) as never,
-        '生成标题',
-        [],
-        new AbortController().signal,
-      );
-      expect(calls).toBe(2);
-      expect(result).toBeNull();
-    } finally {
-      if (original === undefined) delete process.env['SECONDLOOP_NAMING_TIMEOUT_MS'];
-      else process.env['SECONDLOOP_NAMING_TIMEOUT_MS'] = original;
-      vi.unstubAllGlobals();
-    }
   });
 });

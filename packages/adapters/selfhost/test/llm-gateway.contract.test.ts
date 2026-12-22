@@ -120,7 +120,8 @@ describe('Selfhost LLM proxy token', () => {
     expect(claims?.runId).toBe('run-1');
     expect(claims?.nodeId).toBe('node-a');
     expect(claims?.attempt).toBe(2);
-    expect(claims?.budget.maxTokens).toBe(4096);
+    // Legacy budget input is ignored; tokens are minted without any cap.
+    expect(claims?.budget).toEqual({});
   });
 
   it('rejects a token whose payload was edited after signing', async () => {

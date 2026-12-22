@@ -738,7 +738,7 @@ describe('skill evolution engine', () => {
     );
   });
 
-  it('abandons after exhausting the single auto-fix round and leaves the draft untouched', async () => {
+  it('abandons when the same failing candidate repeats and leaves the draft untouched', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const runnerCalls: SkillSelfTestRequest[] = [];
     await withEvolveHarness(
@@ -768,7 +768,7 @@ describe('skill evolution engine', () => {
     );
   });
 
-  it('retries a structurally invalid model reply once, then abandons if still invalid', async () => {
+  it('retries structurally invalid replies until one repeats, with no fixed round cap', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     await withEvolveHarness(
       { replies: [JSON.stringify({ summary: 's', skillMarkdown: '# M' }), 'not json'] },
@@ -777,10 +777,125 @@ describe('skill evolution engine', () => {
           selfTestRunner: okRunner(),
         });
         expect(result.status).toBe('abandoned');
-        expect(llmCalls).toHaveLength(2);
+        // Two different invalid replies each get a retry; the repeated third answer stops it.
+        expect(llmCalls).toHaveLength(3);
+        expect(result.attempts).toBe(3);
         expect((await db.select().from(skillEvolutionProposals)).length).toBe(0);
         expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
         expect(warn).toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('keeps repairing beyond the old two-round cap when each failure differs', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [
+          candidateReply({ scripts: { 'collect.mjs': 'function (' } }),
+          candidateReply({ scripts: { 'collect.mjs': 'a'.repeat(128 * 1024 + 1) } }),
+          candidateReply(),
+        ],
+      },
+      async ({ deps, llmCalls, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('applied');
+        expect(result.attempts).toBe(3);
+        expect(llmCalls).toHaveLength(3);
+        expect((await db.select().from(skillEvolutionProposals)).length).toBe(1);
+      },
+    );
+  });
+
+  it('normalizes Gate 3 self-test temp paths so the same failure stops the loop', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let runnerCalls = 0;
+    const failingRunner: SkillSelfTestRunner = {
+      async run() {
+        const index = runnerCalls;
+        runnerCalls += 1;
+        return {
+          ok: false,
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          checks: [
+            {
+              script: 'collect.mjs',
+              phase: 'smoke',
+              ok: false,
+              exitCode: 1,
+              stderr: `Error at /tmp/sl-selftest-${index === 0 ? 'aaa111' : 'bbb222'}/skill/scripts/collect.mjs:1`,
+            },
+          ],
+        };
+      },
+    };
+    await withEvolveHarness(
+      {
+        replies: [
+          candidateReply({ summary: '第一次', scripts: { 'collect.mjs': "console.log('one');" } }),
+          candidateReply({ summary: '第二次', scripts: { 'collect.mjs': "console.log('two');" } }),
+        ],
+      },
+      async ({ deps, llmCalls, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: failingRunner,
+        });
+        expect(result.status).toBe('abandoned');
+        expect(result.attempts).toBe(2);
+        expect(llmCalls).toHaveLength(2);
+        expect(runnerCalls).toBe(2);
+        expect((await db.select().from(skillEvolutionProposals)).length).toBe(0);
+      },
+    );
+  });
+
+  it('stops when a retry only changes summary/whitespace but keeps the same candidate package', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [
+          candidateReply({ summary: '第一次', scripts: { 'collect.mjs': 'function (' } }),
+          candidateReply({ summary: '换了个说法', scripts: { 'collect.mjs': 'function (' } }),
+        ],
+      },
+      async ({ deps, llmCalls, db, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('abandoned');
+        expect(result.attempts).toBe(2);
+        expect(llmCalls).toHaveLength(2);
+        expect(result.reason).toContain('内容相同');
+        expect((await db.select().from(skillEvolutionProposals)).length).toBe(0);
+      },
+    );
+  });
+
+  it('uses a stable error signature for model-call failures with dynamic request ids', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await withEvolveHarness(
+      {
+        replies: [
+          new Error('llm upstream responded 502: {"request_id":"req-aaa"}'),
+          new Error('llm upstream responded 502: {"request_id":"req-bbb"}'),
+        ],
+      },
+      async ({ deps, llmCalls, request }) => {
+        const result = await executeSkillEvolution(deps, request, {
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('abandoned');
+        expect(result.attempts).toBe(2);
+        expect(llmCalls).toHaveLength(2);
+        expect(result.reason).toContain('模型调用失败');
+        expect(result.reason).toContain('502');
       },
     );
   });

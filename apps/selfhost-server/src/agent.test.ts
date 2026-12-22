@@ -598,7 +598,7 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
     expect(() => applyMutationsLenient(EMPTY_GRAPH, result.mutations)).toThrow();
   });
 
-  it('soft-pauses after three consecutive failed rounds instead of repairing forever (Issue #35)', async () => {
+  it('has no fixed repair-round cap: distinct failures keep repairing until one passes', async () => {
     const captured = runBuildDouyin([
       REAL_FAILURE_REPLY,
       OTHER_INVALID_REPLY,
@@ -606,26 +606,23 @@ describe('proposeMutations bounded repair loop (P0-1)', () => {
       CORRECTED_REPLY,
     ]);
     const result = await captured.run();
-    // Three distinct failures in a row trip the soft pause; the fixable fourth round is NOT
-    // auto-run (it stays reachable through `continue`), so only three prompts were sent.
-    expect(captured.prompts.length).toBe(3);
-    expect(result.status).toBe('paused_max_rounds');
-    expect(result.rounds).toBe(3);
+    // Four distinct rounds all run; the fourth (valid) proposal completes instead of an
+    // artificial three-round pause stopping the loop before it converges.
+    expect(captured.prompts.length).toBe(4);
+    expect(result.status).toBe('completed');
+    expect(result.rounds).toBe(4);
 
     // Protocol #1: every build event round is 1-based and round_started precedes each round.
-    expect(captured.rounds).toEqual([1, 2, 3]);
-    expect(captured.drafts).toEqual([1, 2, 3]);
-    // Protocol #2: EVERY failed round (including the third that pauses) emits a validation
-    // (ok:false, non-empty conflicts) and a repair_round with its own 1-based round.
-    expect(captured.validations.map((v) => v.round)).toEqual([1, 2, 3]);
-    for (const validation of captured.validations) {
+    expect(captured.rounds).toEqual([1, 2, 3, 4]);
+    expect(captured.drafts).toEqual([1, 2, 3, 4]);
+    // Protocol #2: EVERY failed round emits a validation (ok:false, non-empty conflicts) and
+    // a repair_round with its own 1-based round; the successful fourth does not.
+    expect(captured.validations.map((v) => v.round)).toEqual([1, 2, 3, 4]);
+    for (const validation of captured.validations.slice(0, 3)) {
       expect(validation.ok).toBe(false);
       expect(validation.conflicts.length).toBeGreaterThan(0);
     }
     expect(captured.repairs.map((r) => r.round)).toEqual([1, 2, 3]);
-    // The last attempt is still handed back so the route gate renders its Chinese 4xx.
-    expect(result.finalMutations?.length ?? 0).toBeGreaterThan(0);
-    expect(() => applyMutationsLenient(EMPTY_GRAPH, result.finalMutations ?? [])).toThrow();
   });
 
   it('soft-pauses on a historical A↔B repeat rather than breaking (Issue #35)', async () => {
@@ -1242,5 +1239,108 @@ describe('listProvenanceSkills', () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('runBuildAgent — no token cap and early failure observability', () => {
+  it('passes an empty budget (no maxTokens) so the provider/model decides the output budget', async () => {
+    let seenBudget: unknown;
+    await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async (params: { budget: unknown }) => {
+          seenBudget = params.budget;
+          return {
+            outputText: JSON.stringify(CORRECTED_REPLY),
+            usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+          };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [BROWSER_SKILL],
+      instruction: DOUYIN_INSTRUCTION,
+      browserProfiles: [DOUYIN_PROFILE] as never,
+    });
+    expect(seenBudget).toEqual({});
+  });
+
+  it('classifies a length-truncated reply as truncated and records the round log/usage', async () => {
+    const outcomes: unknown[] = [];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: '{"summary":"cut off","mutations":[{"kind":"addStep","node":',
+          usage: { promptTokens: 10, completionTokens: 4096, sandboxSeconds: 0, modelCalls: 1 },
+          finishReason: 'length',
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [BROWSER_SKILL],
+      instruction: DOUYIN_INSTRUCTION,
+      browserProfiles: [DOUYIN_PROFILE] as never,
+      onRoundResult: (outcome) => {
+        outcomes.push(outcome);
+      },
+    });
+    expect(result.status).toBe('failed');
+    expect(result.failureKind).toBe('truncated');
+    expect(result.failureReason).toContain('截断');
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]).toMatchObject({
+      round: 1,
+      ok: false,
+      usage: { completionTokens: 4096 },
+    });
+  });
+
+  it('classifies malformed JSON as malformed_json instead of no_mutations', async () => {
+    const outcomes: unknown[] = [];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: 'not a json proposal',
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [BROWSER_SKILL],
+      instruction: DOUYIN_INSTRUCTION,
+      browserProfiles: [DOUYIN_PROFILE] as never,
+      onRoundResult: (outcome) => {
+        outcomes.push(outcome);
+      },
+    });
+    expect(result.status).toBe('failed');
+    expect(result.failureKind).toBe('malformed_json');
+    expect(outcomes).toHaveLength(1);
+  });
+
+  it('keeps no_mutations for valid JSON with nothing usable and still records the round log', async () => {
+    const outcomes: unknown[] = [];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: '{"summary":"nothing","mutations":[]}',
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [BROWSER_SKILL],
+      instruction: DOUYIN_INSTRUCTION,
+      browserProfiles: [DOUYIN_PROFILE] as never,
+      onRoundResult: (outcome) => {
+        outcomes.push(outcome);
+      },
+    });
+    expect(result.status).toBe('failed');
+    expect(result.failureKind).toBe('no_mutations');
+    expect(outcomes).toHaveLength(1);
   });
 });

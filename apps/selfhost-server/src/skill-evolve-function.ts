@@ -4,10 +4,11 @@ import { artifacts, runs, skillRunInsights } from '@secondloop/db/schema';
 import { knownRunSecrets } from '@secondloop/adapters-selfhost';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import {
-  SKILL_EVOLVE_MAX_AUTO_FIXES,
   SKILL_EVOLVE_REQUESTED_EVENT,
+  canonicalJson,
   diffSkillVariants,
   normalizeBlackboard,
+  sha256Hex,
   skillVariantHash,
   type GraphIR,
   type SkillVariantOverride,
@@ -40,6 +41,7 @@ import {
   oldestPendingAbsorbEntry,
   recordRunNodeVariantOverride,
   releaseEvolutionClaim,
+  renewEvolutionClaim,
   tryAcquireEvolutionClaim,
   type AbsorbEntryStatus,
 } from './skill-evolve-runtime.js';
@@ -50,8 +52,8 @@ import {
  * One Inngest function consumes `secondloop/skill.evolve.requested` for one finished attempt
  * (`runId`, `nodeId`, `attempt`), reads the recorded desensitised insights plus the node's
  * current draft variant, asks the fast-tier model for one complete candidate package, and
- * runs the WP6 four-gate pipeline. A failing candidate gets at most
- * {@link SKILL_EVOLVE_MAX_AUTO_FIXES} repair rounds with the gate failures fed back; a passing
+ * runs the WP6 four-gate pipeline. A failing candidate gets the gate failures fed back and
+ * retries until it passes or repeats the same failure (no fixed round cap); a passing
  * candidate is applied (or staged on a draft revision conflict) and recorded as a proposal.
  *
  * Every failure — missing insights, missing draft node, model error, parse error, gate
@@ -365,6 +367,35 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Stable no-progress key for a model-call failure.
+ *
+ * Upstream error bodies can carry dynamic request/trace ids, so the raw message must not be
+ * the loop's only repeat signal; the HTTP status/error name/code is stable across retries.
+ */
+function modelCallErrorKey(error: unknown, message: string): string {
+  const statusFromMessage = /llm upstream responded (\d{3})/u.exec(message)?.[1];
+  const record =
+    typeof error === 'object' && error !== null
+      ? (error as { name?: unknown; statusCode?: unknown; status?: unknown; code?: unknown })
+      : {};
+  const status =
+    statusFromMessage ??
+    (typeof record.statusCode === 'number'
+      ? String(record.statusCode)
+      : typeof record.status === 'number'
+        ? String(record.status)
+        : undefined);
+  const name =
+    typeof record.name === 'string' && record.name !== ''
+      ? record.name
+      : error instanceof Error
+        ? error.name
+        : 'Error';
+  const code = typeof record.code === 'string' && record.code !== '' ? `/${record.code}` : '';
+  return `模型调用失败：${status === undefined ? name : `HTTP ${status}`}${code}`;
+}
+
 export function parseSkillEvolutionRequest(data: unknown): SkillEvolutionRequest | null {
   if (data === null || typeof data !== 'object' || Array.isArray(data)) return null;
   const record = data as Record<string, unknown>;
@@ -475,11 +506,17 @@ async function runSerializedEvolution(
     if (settled !== null && settled !== 'pending' && settled !== 'absorbing') {
       return { status: 'skipped', reason: `already ${settled} by an earlier evolution` };
     }
-    const result = await runSkillEvolutionOnce(deps, request, options);
-    return await drainAbsorbPool(deps, request, options, {
-      firstResult: result,
-      ownAttempt: { itemKey: request.itemKey ?? '', attempt: request.attempt },
-    });
+    const result = await runSkillEvolutionOnce(deps, request, options, token);
+    return await drainAbsorbPool(
+      deps,
+      request,
+      options,
+      {
+        firstResult: result,
+        ownAttempt: { itemKey: request.itemKey ?? '', attempt: request.attempt },
+      },
+      token,
+    );
   };
 
   const acquired = await tryAcquireEvolutionClaim(deps.db, {
@@ -528,7 +565,7 @@ async function runSerializedEvolution(
     }))
   ) {
     try {
-      const drained = await drainAbsorbPool(deps, request, options, {});
+      const drained = await drainAbsorbPool(deps, request, options, {}, token);
       console.info(
         `[skill-evolve] drained the absorb pool for ${request.runId}/${request.nodeId} after losing the claim race: ${drained.status}`,
       );
@@ -610,6 +647,7 @@ async function drainAbsorbPool(
     /** The attempt's entry the caller's own result answers, so it is not evolved twice. */
     ownAttempt?: { itemKey: string; attempt: number };
   },
+  claimToken?: string,
 ): Promise<SkillEvolutionRunResult> {
   const maxEntries = Math.max(0, options.maxAbsorbEntries ?? 5);
   if (maxEntries === 0) return params.firstResult ?? { status: 'skipped', reason: 'drain disabled' };
@@ -671,6 +709,7 @@ async function drainAbsorbPool(
               ...options,
               ...(ownResult?.summary === undefined ? {} : { mergeWith: ownResult.summary }),
             },
+        claimToken,
       );
       if (own === undefined) ownResult = absorbed;
       await markAbsorbEntry(deps.db, {
@@ -729,6 +768,7 @@ async function runSkillEvolutionOnce(
   deps: Dependencies,
   request: SkillEvolutionRequest,
   options: SkillEvolutionEngineOptions,
+  claimToken?: string,
 ): Promise<SkillEvolutionRunResult> {
   const { runId, nodeId, attempt, itemKey } = request;
 
@@ -821,11 +861,39 @@ async function runSkillEvolutionOnce(
     previousSkillMarkdown: previousVariant.skillMarkdown,
   });
 
-  const maxRounds = 1 + SKILL_EVOLVE_MAX_AUTO_FIXES;
   let feedback: string[] = [];
   let lastFailure = '未能生成候选变体';
+  let attempts = 0;
+  // No fixed repair-round cap: keep feeding failures back until the model converges or
+  // repeats a failure it already produced (a no-progress loop), which is not an artificial
+  // count limit but a guard against burning calls forever on an identical answer.
+  const seenFailures = new Set<string>();
+  const seenOutputs = new Set<string>();
+  const seenVariantHashes = new Set<string>();
+  const normalizeFailureKey = (failure: string): string =>
+    failure
+      .replace(/sl-skill-syntax-[A-Za-z0-9_-]+/gu, 'sl-skill-syntax-<tmp>')
+      // Gate 3 self-test temp paths carry a random suffix too; normalize the same way.
+      .replace(/selftest-[A-Za-z0-9_-]+/gu, 'selftest-<tmp>');
+  const recordFailure = (failure: string, entries: string[], keyOverride?: string): boolean => {
+    lastFailure = failure;
+    const key = keyOverride ?? normalizeFailureKey(failure);
+    if (seenFailures.has(key)) return false;
+    seenFailures.add(key);
+    feedback = entries;
+    return true;
+  };
+  const ensureClaim = async (phase: string): Promise<void> => {
+    if (claimToken === undefined) return;
+    const renewed = await renewEvolutionClaim(deps.db, { runId, nodeId, token: claimToken });
+    if (!renewed) throw new Error(`evolution claim lost before ${phase}`);
+  };
 
-  for (let round = 0; round < maxRounds; round += 1) {
+  for (let round = 0; ; round += 1) {
+    attempts = round + 1;
+    // Renew before each potentially long round so the single-writer lease never expires
+    // under a legitimate multi-round repair loop; a lost claim stops before writing.
+    await ensureClaim(`round ${String(attempts)}`);
     const prompt = buildSkillEvolvePrompt({
       previousVariant,
       insights: {
@@ -848,17 +916,22 @@ async function runSkillEvolutionOnce(
         modelRef: '',
         role: 'fast_text',
         messages: [{ role: 'user', content: prompt }],
-        budget: { maxTokens: 16_384 },
+        // No artificial output cap: the model/harness decides.
+        budget: {},
         onDelta: async () => {},
       });
       outputText = reply.outputText;
+      // Repeating the exact same answer after it failed is no progress; stop instead of
+      // re-running the gates forever.
+      if (seenOutputs.has(outputText)) break;
+      seenOutputs.add(outputText);
     } catch (error) {
       const message = errorMessage(error);
-      lastFailure = `模型调用失败：${message}`;
+      const failure = `模型调用失败：${message}`;
       console.error(
         `[skill-evolve] model call failed for ${runId}/${nodeId}#${attempt}: ${message}`,
       );
-      feedback = [lastFailure];
+      if (!recordFailure(failure, [failure], modelCallErrorKey(error, message))) break;
       continue;
     }
 
@@ -868,11 +941,11 @@ async function runSkillEvolutionOnce(
     } catch (error) {
       const message =
         error instanceof SkillEvolveOutputError ? error.message : errorMessage(error);
-      lastFailure = `结构化输出解析失败：${message}`;
+      const failure = `结构化输出解析失败：${message}`;
       console.warn(
         `[skill-evolve] invalid candidate output for ${runId}/${nodeId}#${attempt}: ${message}`,
       );
-      feedback = [lastFailure];
+      if (!recordFailure(failure, [failure])) break;
       continue;
     }
 
@@ -888,13 +961,20 @@ async function runSkillEvolutionOnce(
       scripts: parsed.scripts,
     });
     if (!normalized.ok) {
-      lastFailure = `候选包规范化校验失败：${normalized.errors.join('；')}`;
+      const failure = `候选包规范化校验失败：${normalized.errors.join('；')}`;
       console.warn(
-        `[skill-evolve] candidate rejected during normalization for ${runId}/${nodeId}#${attempt}: ${lastFailure}`,
+        `[skill-evolve] candidate rejected during normalization for ${runId}/${nodeId}#${attempt}: ${failure}`,
       );
-      feedback = [lastFailure];
+      if (!recordFailure(failure, [failure])) break;
       continue;
     }
+
+    const candidateHash = sha256Hex(canonicalJson(normalized.variant));
+    if (seenVariantHashes.has(candidateHash)) {
+      lastFailure = '候选包与之前尝试的内容相同，无进展';
+      break;
+    }
+    seenVariantHashes.add(candidateHash);
 
     const diff = diffSkillVariants(previousVariant, normalized.variant);
     const hasScriptChange =
@@ -929,14 +1009,15 @@ async function runSkillEvolutionOnce(
     const gateResult = await evaluateSkillEvolutionGates(candidate, gateOptions);
     if (!gateResult.ok) {
       const failures = gateResult.failures.map(formatGateFailure);
-      lastFailure = failures.join('; ');
+      const failure = failures.join('; ');
       console.warn(
-        `[skill-evolve] candidate failed gates for ${runId}/${nodeId}#${attempt} (round ${String(round + 1)}/${String(maxRounds)}): ${lastFailure}`,
+        `[skill-evolve] candidate failed gates for ${runId}/${nodeId}#${attempt} (round ${String(round + 1)}): ${failure}`,
       );
-      feedback = failures;
+      if (!recordFailure(failure, failures)) break;
       continue;
     }
 
+    await ensureClaim('apply');
     const applied = await applyOrStageSkillEvolution(candidate, {
       ...gateOptions,
       gateResult,
@@ -970,18 +1051,18 @@ async function runSkillEvolutionOnce(
     return {
       status: applied.status,
       proposalId: applied.proposalId,
-      attempts: round + 1,
+      attempts,
       summary: parsed.summary,
     };
   }
 
   console.warn(
-    `[skill-evolve] abandoned evolution for ${runId}/${nodeId}#${attempt} after ${String(maxRounds)} round(s): ${lastFailure}`,
+    `[skill-evolve] abandoned evolution for ${runId}/${nodeId}#${attempt} after ${String(attempts)} round(s): ${lastFailure}`,
   );
   return {
     status: 'abandoned',
     reason: lastFailure,
-    attempts: maxRounds,
+    attempts,
   };
 }
 

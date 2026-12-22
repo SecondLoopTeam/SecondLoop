@@ -121,8 +121,8 @@ export const NODE_SCOPED_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
  */
 export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{},"budget":{"maxTokens":8192}}}',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{}}}',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
   '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
@@ -1068,9 +1068,6 @@ export const GRAPH_MUTATION_EXAMPLE: readonly GraphMutation[] = [
         },
       ],
       config: {},
-      budget: {
-        maxTokens: 8192,
-      },
     },
   },
   {

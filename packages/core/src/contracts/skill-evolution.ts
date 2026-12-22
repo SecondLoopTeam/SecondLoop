@@ -53,9 +53,6 @@ export const SKILL_SCRIPT_STDERR_MAX_BYTES = 16 * 1024;
  */
 export const SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS = 60_000;
 
-/** Automatic fix rounds after a failing self-test: one retry, then surface the failure. */
-export const SKILL_EVOLVE_MAX_AUTO_FIXES = 1;
-
 /** Inngest event that asks the evolution engine to inspect a finished run. */
 export const SKILL_EVOLVE_REQUESTED_EVENT = 'secondloop/skill.evolve.requested';
 

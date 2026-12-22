@@ -672,8 +672,8 @@ describe('executeFastStep — empty output', () => {
 });
 
 /**
- * Issue #30: there is no step ceiling, cumulative token budget or active wall-clock. Only
- * the single-request `maxTokens` cap remains, and the browser token TTL is an independent
+ * Issue #30 + agent-limit removal: there is no step ceiling, cumulative token budget,
+ * active wall-clock or single-request output cap; the browser token TTL is an independent
  * constant decoupled from any step timeout.
  */
 describe('startSandboxStep — step budget (Issue #30)', () => {
@@ -737,7 +737,7 @@ describe('startSandboxStep — step budget (Issue #30)', () => {
     return { deps, dispatchSkillJob, issueSandboxProxyToken, issueToken };
   }
 
-  it('strips legacy maxSteps/maxTotalTokens/timeoutSec from the dispatched budget', async () => {
+  it('ignores legacy maxTokens/maxSteps/maxTotalTokens/timeoutSec on the dispatched budget', async () => {
     const { deps, dispatchSkillJob, issueSandboxProxyToken } = browserHarness();
     const base = browserContext();
     const legacyBudget = {
@@ -756,11 +756,11 @@ describe('startSandboxStep — step budget (Issue #30)', () => {
     const dispatched = dispatchSkillJob.mock.calls[0]?.[0] as unknown as {
       budget: Record<string, unknown>;
     };
-    expect(dispatched.budget).toEqual({ maxTokens: 4096 });
+    expect(dispatched.budget).toEqual({});
     const proxyBudget = (issueSandboxProxyToken.mock.calls[0]?.[0] as unknown as {
       budget: Record<string, unknown>;
     }).budget;
-    expect(proxyBudget).toEqual({ maxTokens: 4096 });
+    expect(proxyBudget).toEqual({});
   });
 
   it('mints a browser MCP token with an independent TTL (>= 3600s)', async () => {
@@ -773,8 +773,8 @@ describe('startSandboxStep — step budget (Issue #30)', () => {
     expect(params.ttlSec).toBeGreaterThanOrEqual(3600);
   });
 
-  it('DEFAULT_BUDGET carries only the single-request output cap', () => {
-    expect(DEFAULT_BUDGET).toEqual({ maxTokens: 8192 });
+  it('DEFAULT_BUDGET carries no artificial limits', () => {
+    expect(DEFAULT_BUDGET).toEqual({});
   });
 });
 

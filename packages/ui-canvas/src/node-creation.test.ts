@@ -174,9 +174,9 @@ describe('buildStepFromSkill', () => {
     expect(add.node.nodeType).toBe('step');
     expect(add.node.skillRef?.skillId).toBe('renderer');
     expect(add.node.inputs).toBe(choice.inputs);
-    // Issue #30: new nodes carry no step-count / wall-clock defaults, only the optional
-    // single-request output cap.
-    expect(add.node.budget).toEqual({ maxTokens: 8192 });
+    // Agent-limit removal: new nodes carry no token/step-count/wall-clock defaults.
+    expect(add.node.budget).toEqual({});
+    expect('maxTokens' in (add.node.budget ?? {})).toBe(false);
     expect('maxSteps' in (add.node.budget ?? {})).toBe(false);
     expect('timeoutSec' in (add.node.budget ?? {})).toBe(false);
 

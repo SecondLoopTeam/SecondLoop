@@ -3,13 +3,14 @@ import { isStepNode, validateGraph } from '@secondloop/core';
 import { STARTER_POSITIONS, starterGraph } from './starter-graph.js';
 
 describe('starterGraph defaults (Issue #30)', () => {
-  it('seeds every step without artificial step or wall-clock limits', () => {
+  it('seeds every step without artificial token, step or wall-clock limits', () => {
     const graph = starterGraph();
     const steps = graph.nodes.filter((node) => node.nodeType === 'step');
     expect(steps.length).toBeGreaterThan(0);
     for (const step of steps) {
       if (step.nodeType !== 'step') continue;
-      expect(step.budget).toEqual({ maxTokens: 8192 });
+      expect(step.budget).toEqual({});
+      expect('maxTokens' in (step.budget ?? {})).toBe(false);
       expect('maxSteps' in (step.budget ?? {})).toBe(false);
       expect('timeoutSec' in (step.budget ?? {})).toBe(false);
       expect('maxTotalTokens' in (step.budget ?? {})).toBe(false);

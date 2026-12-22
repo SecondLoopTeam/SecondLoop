@@ -148,4 +148,67 @@ describe('llm gateway reasoning extraction', () => {
     await expect(pending).rejects.toBeDefined();
     expect(observedSignal?.aborted).toBe(true);
   });
+
+  it('ignores a legacy budget.maxTokens and never sends max_tokens upstream', async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const gateway = gatewayWith(async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return sseResponse([
+        { choices: [{ delta: { content: 'ok' } }] },
+        { choices: [{ delta: {}, finish_reason: 'stop' }] },
+      ]);
+    });
+    await gateway.invokeFastNode({
+      actorId: 'op',
+      modelRef: '',
+      messages: [{ role: 'user', content: 'hi' }],
+      budget: { maxTokens: 8192 },
+      onDelta: async () => {},
+    });
+    expect(capturedBody).toBeDefined();
+    expect(capturedBody).not.toHaveProperty('max_tokens');
+  });
+
+  it('keeps finish_reason=length when a later chunk carries an empty finish_reason', async () => {
+    const gateway = gatewayWith(async () =>
+      sseResponse([
+        { choices: [{ delta: { content: '{"summary":"cut' } }] },
+        { choices: [{ delta: {}, finish_reason: 'length' }] },
+        { choices: [{ delta: {}, finish_reason: '' }] },
+        { choices: [{ delta: {} }], usage: { prompt_tokens: 9, completion_tokens: 4096 } },
+      ]),
+    );
+    const result = await gateway.invokeFastNode({
+      actorId: 'op',
+      modelRef: '',
+      messages: [{ role: 'user', content: 'hi' }],
+      budget: {},
+      onDelta: async () => {},
+    });
+    expect(result.finishReason).toBe('length');
+  });
+
+  it('omits max_tokens for an empty budget and forwards the upstream finish_reason', async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const gateway = gatewayWith(async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return sseResponse([
+        { choices: [{ delta: { reasoning_content: '先想' } }] },
+        { choices: [{ delta: { content: '{"summary":"cut' } }] },
+        { choices: [{ delta: {}, finish_reason: 'length' }] },
+        { choices: [{ delta: {} }], usage: { prompt_tokens: 9, completion_tokens: 4096 } },
+      ]);
+    });
+    const result = await gateway.invokeFastNode({
+      actorId: 'op',
+      modelRef: '',
+      messages: [{ role: 'user', content: 'hi' }],
+      budget: {},
+      onDelta: async () => {},
+    });
+    expect(capturedBody).toBeDefined();
+    expect(capturedBody).not.toHaveProperty('max_tokens');
+    expect(result.outputText).toBe('{"summary":"cut');
+    expect(result.finishReason).toBe('length');
+  });
 });

@@ -92,10 +92,9 @@ export interface ProposeParams {
   environment?: readonly EnvironmentVariableSummary[];
   /** Redacted named browser-account metadata (Issue #47 3A); never carries login state. */
   accounts?: readonly BrowserAccountSummary[];
+  /** Request cancellation boundary (client disconnect / operator stop), threaded upstream. */
+  signal?: AbortSignal;
 }
-
-/** Number of consecutive failed validation rounds before a soft pause (Issue #35). */
-const MAX_CONSECUTIVE_FAILED_ROUNDS = 3;
 
 /** A stable, short hash of a mutation batch, for A<->B oscillation detection. */
 function hashMutations(mutations: readonly GraphMutation[]): string {
@@ -191,10 +190,11 @@ export interface RunBuildAgentResult {
   finalMutations?: GraphMutation[];
   failureReason?: string;
   /**
-   * Which `failed` shape this is: an empty upstream reply / a valid-but-empty batch / a
-   * shared-settings merge failure. The one-shot wrapper maps each to its established surface.
+   * Which `failed` shape this is: an empty upstream reply / a reply truncated by the
+   * provider's output limit / malformed JSON / a valid-but-empty batch. The one-shot wrapper
+   * maps each to its established surface.
    */
-  failureKind?: 'empty_output' | 'no_mutations' | 'blackboard';
+  failureKind?: 'empty_output' | 'truncated' | 'malformed_json' | 'no_mutations' | 'blackboard';
   /** Last parsed summary, so callers can echo it. */
   summary?: string;
   /** Number of rounds actually attempted (1 for a first-round pass). */
@@ -205,12 +205,10 @@ export interface RunBuildAgentResult {
  * The workbench's built-in agent, as a pausable step function.
  *
  * The loop exits when the proposal passes validation (`completed`), when the next round would
- * repeat an earlier failure/mutation set (`paused_duplicate`), or after
- * {@link MAX_CONSECUTIVE_FAILED_ROUNDS} consecutive failed rounds (`paused_max_rounds`). Both
- * pauses are *soft*: they keep the last valid draft and the full round log, and a later
- * `continue` invokes this again with a fresh round budget — the fourth fixable round is never
- * hard-capped. Every callback is awaited so the caller can persist/publish before the next
- * delta arrives.
+ * repeat an earlier failure/mutation set (`paused_duplicate`), or when the upstream reply is
+ * unusable (empty/truncated/malformed/no mutations). There is no fixed round cap: the model
+ * keeps repairing until it converges, repeats itself, or fails at the reply level. Every
+ * callback is awaited so the caller can persist/publish before the next delta arrives.
  */
 export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBuildAgentResult> {
   const scope = params.scope ?? { kind: 'graph' };
@@ -238,7 +236,6 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
   let repair = params.initialRepair;
   // Protocol #1: rounds are 1-based. `initialRound` (continue) is the next 1-based round.
   let round = params.initialRound ?? 1;
-  let consecutiveFailures = 0;
 
   // Historical (not merely adjacent) repeat detection: any earlier identical failure reason or
   // mutation set means the model is oscillating, so a pause spares a pointless extra round.
@@ -260,7 +257,9 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       actorId: params.config.actorId,
       modelRef: '',
       messages: [{ role: 'user', content: prompt }],
-      budget: { maxTokens: 4096 },
+      // No artificial output cap: the model/harness decides how many tokens reasoning and
+      // the final JSON need. The gateway omits `max_tokens` for an empty budget.
+      budget: {},
       onDelta: async (delta) => {
         await params.onDelta?.(delta.length);
       },
@@ -272,25 +271,63 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       ...(params.signal === undefined ? {} : { signal: params.signal }),
     });
 
+    const usage: UsageReport = reply.usage ?? {
+      promptTokens: 0,
+      completionTokens: 0,
+      sandboxSeconds: 0,
+      modelCalls: 1,
+    };
+    const recordEarlyFailure = async (reason: string): Promise<void> => {
+      await params.onRoundResult?.({
+        round,
+        ok: false,
+        validatorReason: reason,
+        excerpt: reply.outputText.slice(0, 2000),
+        usage,
+      });
+    };
+    const truncated = reply.finishReason === 'length';
+
     // An upstream that streams nothing is a failure, not a repairable proposal.
     if (reply.outputText.trim() === '') {
+      const failureKind = truncated ? 'truncated' : 'empty_output';
+      const failureReason = truncated
+        ? '模型输出达到上游长度上限被截断，请重试。'
+        : '模型没有返回任何内容，请重试或换一个模型。';
+      await recordEarlyFailure(failureReason);
       return {
         status: 'failed',
-        failureKind: 'empty_output',
-        failureReason: '模型没有返回任何内容，请重试或换一个模型。',
+        failureKind,
+        failureReason,
         rounds: round,
       };
     }
 
     const parsed = parseAgentReply(reply.outputText);
+    if (parsed.error !== undefined) {
+      const failureKind = truncated ? 'truncated' : 'malformed_json';
+      const failureReason = truncated
+        ? '模型输出达到上游长度上限被截断，工作流 JSON 不完整，请重试。'
+        : '模型返回的工作流 JSON 不完整或格式错误，请重试。';
+      await recordEarlyFailure(failureReason);
+      return {
+        status: 'failed',
+        failureKind,
+        failureReason,
+        summary: parsed.summary,
+        rounds: round,
+      };
+    }
     const sanitized = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
     if (sanitized.length === 0) {
       // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
       // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
+      const failureReason = '模型没有生成有效工作流，请重试或换一个模型。';
+      await recordEarlyFailure(failureReason);
       return {
         status: 'failed',
         failureKind: 'no_mutations',
-        failureReason: '模型没有生成有效工作流，请重试或换一个模型。',
+        failureReason,
         summary: parsed.summary,
         rounds: round,
       };
@@ -377,7 +414,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       mutationHash,
       ...(lastValidDraft === undefined ? {} : { lastValidDraft }),
       excerpt: reply.outputText.slice(0, 2000),
-      usage: reply.usage,
+      usage,
     };
     await params.onRoundResult?.(outcome);
 
@@ -390,8 +427,8 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       };
     }
 
-    // Every failed round — including the third that trips the soft pause — announces its repair
-    // reason (Protocol #2), so the round log has all three.
+    // Every failed round announces its repair reason (Protocol #2), including the last one
+    // before a duplicate no-progress pause.
     await params.onRepairRound?.(round, check.reason);
 
     const repeated = seenFailures.has(check.reason) || seenMutationHashes.has(mutationHash);
@@ -400,17 +437,6 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     if (repeated) {
       return {
         status: 'paused_duplicate',
-        finalMutations: mutations,
-        failureReason: check.reason,
-        summary: parsed.summary,
-        rounds: round,
-      };
-    }
-
-    consecutiveFailures += 1;
-    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILED_ROUNDS) {
-      return {
-        status: 'paused_max_rounds',
         finalMutations: mutations,
         failureReason: check.reason,
         summary: parsed.summary,
@@ -482,6 +508,7 @@ export async function proposeMutations(params: ProposeParams): Promise<AgentMuta
     ...(params.browserProfiles === undefined ? {} : { browserProfiles: params.browserProfiles }),
     ...(params.environment === undefined ? {} : { environment: params.environment }),
     ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
+    ...(params.signal === undefined ? {} : { signal: params.signal }),
   });
 
   if (result.status === 'failed') {
@@ -1040,14 +1067,16 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
 interface ParsedReply {
   summary: string;
   mutations: GraphMutation[];
+  /** Set when the reply could not be parsed as a JSON proposal object. */
+  error?: 'no_json' | 'invalid_json';
 }
 
 /**
  * Parse the model's reply.
  *
- * A reply that is not JSON yields no mutations and says so, rather than being repaired
- * into something plausible: a half-understood edit applied silently is worse than a
- * refusal the operator can retry.
+ * A reply that is not JSON is reported as a parse error, not silently turned into an empty
+ * proposal: the caller distinguishes a truncated/malformed reply from a complete "no change"
+ * so the user sees the real reason.
  */
 function parseAgentReply(raw: string): ParsedReply {
   const trimmed = raw.trim();
@@ -1056,14 +1085,22 @@ function parseAgentReply(raw: string): ParsedReply {
   const start = body.indexOf('{');
   const end = body.lastIndexOf('}');
   if (start < 0 || end <= start) {
-    return { summary: 'The agent did not return a usable change.', mutations: [] };
+    return {
+      summary: 'The agent did not return a usable change.',
+      mutations: [],
+      error: 'no_json',
+    };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(body.slice(start, end + 1));
   } catch {
-    return { summary: 'The agent returned malformed JSON, so nothing was proposed.', mutations: [] };
+    return {
+      summary: 'The agent returned malformed JSON, so nothing was proposed.',
+      mutations: [],
+      error: 'invalid_json',
+    };
   }
 
   if (typeof parsed !== 'object' || parsed === null) {

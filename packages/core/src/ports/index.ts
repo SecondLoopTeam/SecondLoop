@@ -420,6 +420,13 @@ export interface InvokeFastNodeResult {
   usage: UsageReport;
   /** Reasoning text collected for this call, when the model streams any. */
   reasoningText?: string;
+  /**
+   * The upstream `finish_reason` from the final stream chunk, when the provider sent one.
+   *
+   * Callers use `length` to tell a truncated reply apart from a complete one that simply
+   * proposed nothing, instead of misreporting truncation as `no_mutations`.
+   */
+  finishReason?: string;
 }
 
 export interface IssueSandboxProxyTokenParams {

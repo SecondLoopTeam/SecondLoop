@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import { shouldEvolve } from '../graph/skill-evolve-trigger.js';
 import {
   SKILL_EVOLUTION_ROUTES,
-  SKILL_EVOLVE_MAX_AUTO_FIXES,
   SKILL_EVOLVE_REQUESTED_EVENT,
   SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
   SKILL_EVOLVE_TOOL_NAME,
@@ -32,7 +31,6 @@ describe('skill evolution constants', () => {
     expect(SKILL_SCRIPT_STDOUT_MAX_BYTES).toBe(16 * 1024);
     expect(SKILL_SCRIPT_STDERR_MAX_BYTES).toBe(16 * 1024);
     expect(SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS).toBe(60_000);
-    expect(SKILL_EVOLVE_MAX_AUTO_FIXES).toBe(1);
     expect(SKILL_EVOLVE_REQUESTED_EVENT).toBe('secondloop/skill.evolve.requested');
   });
 

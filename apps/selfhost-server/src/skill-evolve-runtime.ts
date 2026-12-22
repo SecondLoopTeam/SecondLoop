@@ -211,6 +211,32 @@ export async function evolutionClaimHeld(
   return rows.length > 0;
 }
 
+/**
+ * Extend the current holder's lease in place.
+ *
+ * Returns false when this caller no longer holds the claim (expired and taken over, or
+ * released), so a long-running loop can stop before writing rather than racing a new holder.
+ */
+export async function renewEvolutionClaim(
+  db: RepositoryDb,
+  params: { runId: string; nodeId: string; token: string; leaseMs?: number },
+): Promise<boolean> {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + (params.leaseMs ?? EVOLUTION_CLAIM_LEASE_MS));
+  const rows = await db
+    .update(skillEvolutionClaims)
+    .set({ expiresAt })
+    .where(
+      and(
+        eq(skillEvolutionClaims.runId, params.runId),
+        eq(skillEvolutionClaims.nodeId, params.nodeId),
+        eq(skillEvolutionClaims.holder, params.token),
+      ),
+    )
+    .returning({ holder: skillEvolutionClaims.holder });
+  return rows.length > 0;
+}
+
 /** Release the lease, but only if this caller still holds it. */
 export async function releaseEvolutionClaim(
   db: RepositoryDb,

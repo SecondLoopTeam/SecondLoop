@@ -203,7 +203,7 @@ describe('GET /workbench', () => {
  * for the buggy version.
  */
 describe('draft-writing routes', () => {
-  function harness(options?: { invokeFastNode?: () => Promise<unknown> }) {
+  function harness(options?: { invokeFastNode?: (params: { signal?: AbortSignal }) => Promise<unknown> }) {
     const loaded: string[] = [];
     const deps = {
       config: {
@@ -303,6 +303,36 @@ describe('draft-writing routes', () => {
     );
 
     expect(loaded).toEqual(['graph-b']);
+  });
+
+  it('forwards the HTTP request AbortSignal to the agent gateway call', async () => {
+    let seenSignal: AbortSignal | undefined;
+    const controller = new AbortController();
+    let abortedWhenCalled = false;
+    const { app } = harness({
+      invokeFastNode: async (params: { signal?: AbortSignal }) => {
+        seenSignal = params.signal;
+        controller.abort();
+        abortedWhenCalled = params.signal?.aborted === true;
+        return { outputText: '{"summary":"","mutations":[]}' };
+      },
+    });
+    const request = new Request('http://127.0.0.1/workbench/agent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        scope: { kind: 'graph' },
+        instruction: '加一个封面步骤',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+      signal: controller.signal,
+    });
+
+    await app.request(request);
+
+    expect(seenSignal).toBeDefined();
+    expect(abortedWhenCalled).toBe(true);
   });
 
   /**

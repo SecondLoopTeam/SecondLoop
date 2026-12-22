@@ -414,6 +414,8 @@ export async function agentMutate(
     instruction: string;
     baseRevision: number;
     graphId?: string;
+    /** Request cancellation boundary forwarded to the agent's upstream calls. */
+    signal?: AbortSignal;
   },
 ): Promise<AgentMutateResponse> {
   const graphId = await resolveGraphId(deps, params.graphId);
@@ -438,6 +440,7 @@ export async function agentMutate(
     browserProfiles: await readBrowserProfiles(deps),
     ...(environment === undefined ? {} : { environment }),
     ...(accounts === undefined ? {} : { accounts }),
+    ...(params.signal === undefined ? {} : { signal: params.signal }),
   });
 }
 
