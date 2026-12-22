@@ -16,6 +16,13 @@ import {
 } from './concurrency.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
+import {
+  BRANCH_ANCHOR_START_Y,
+  BRANCH_ROW_HEIGHT,
+  NODE_ANCHOR_Y,
+  STEP_HEADER_MIN_HEIGHT,
+  forkBandSpacerHeight,
+} from './node-size.js';
 
 /**
  * A step, drawn as a compact blue capsule (Direction A).
@@ -311,7 +318,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         ? 'bg-step-icon-ok'
         : 'bg-step-icon-bg';
   return (
-    <article
+    <div className="relative">
+      <article
       className={[
         'group relative w-[232px]',
         rounding,
@@ -333,17 +341,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       aria-label={data.label}
       onClick={stopControlClick}
     >
-      <Handle
-        type="target"
-        position={Position.Left}
-        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
-        style={
-          receivesConnection
-            ? { boxShadow: '0 0 0 3px var(--sl-success-soft), 0 0 0 1px var(--sl-success)' }
-            : undefined
-        }
-      />
-
       {/*
        * The floating action bar.
        *
@@ -389,7 +386,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       ) : null}
 
       {/* Head: the fixed 36px solid action disc, then two compact lines. */}
-      <div className={`flex w-full gap-3 ${stacked ? 'items-start' : 'items-center'}`}>
+      <div
+        className={`flex w-full gap-3 ${stacked ? 'items-start' : 'items-center'}`}
+        style={forked ? { minHeight: STEP_HEADER_MIN_HEIGHT } : undefined}
+      >
         <div
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
             status === 'aborted' ? 'bg-warning-soft text-warning-ink' : `text-white ${iconBg}`
@@ -430,6 +430,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           )}
         </div>
       </div>
+
+      {forked ? (
+        <div
+          aria-hidden="true"
+          data-fork-band-spacer="true"
+          className="w-full"
+          style={{ height: forkBandSpacerHeight(data.branchOutputs.length) }}
+        />
+      ) : null}
 
       {evolutionApplied || evolutionPending ? (
         <div
@@ -761,36 +770,70 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         </div>
       ) : null}
 
+      </article>
+
+      {/*
+       * Handles and the fork rail live beside the bordered article in a borderless relative
+       * wrapper, so their `top` is measured from the node's outer top edge — a 1px or 2px
+       * card border (or the selected state's wider border) can no longer shift an anchor.
+       */}
+      <Handle
+        type="target"
+        position={Position.Left}
+        className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
+        style={{
+          top: NODE_ANCHOR_Y,
+          ...(receivesConnection
+            ? { boxShadow: '0 0 0 3px var(--sl-success-soft), 0 0 0 1px var(--sl-success)' }
+            : {}),
+        }}
+      />
+
       {/*
        * The named fork handles.
        *
-       * The handle is always mounted, even when the zoom tier hides the label: React Flow
-       * resolves an edge's `sourceHandle` against the handles currently in the DOM, so
-       * unmounting a pill at overview zoom would make its edge disappear (and warn `008`).
-       * At that zoom the pill shrinks to its dot, which is all a map pin needs.
+       * Every handle is mounted, even when the zoom tier hides the label: React Flow resolves
+       * an edge's `sourceHandle` against the handles currently in the DOM, so unmounting a
+       * pill at overview zoom would make its edge disappear (and warn `008`). At that zoom
+       * the pill shrinks to its dot, which is all a map pin needs.
+       *
+       * Each pill row is absolutely positioned at a fixed top offset (the main handle at
+       * ANCHOR_Y, the fork handles stepping down from there), so a card that grows when a
+       * run starts cannot drag its branch lines down with it. Both zoom tiers reserve the
+       * same right padding for the handle so its x anchor cannot drift across the LOD
+       * threshold, and the pill keeps pointer events so nodrag/nopan still work.
        */}
       {forked ? (
-        <div className="flex flex-col items-end gap-2 border-t border-border-step/70 pt-2">
-          {data.branchOutputs.map((branch) => (
+        <div className="pointer-events-none absolute inset-0" data-fork-handles="true">
+          {data.branchOutputs.map((branch, index) => (
             <div
               key={branch.handleId}
-              className={`nodrag nopan relative inline-flex items-center gap-1.5 rounded-full border ${
-                detailed ? 'px-2.5 py-1' : 'p-1'
+              className={`nodrag nopan pointer-events-auto absolute right-0 inline-flex max-w-full -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border ${
+                detailed ? 'pl-2.5 pr-2.5 py-1' : 'p-1 pr-2.5'
               } ${BRANCH_PILL[branch.tone]}`}
+              style={{
+                top: BRANCH_ANCHOR_START_Y + index * BRANCH_ROW_HEIGHT,
+              }}
             >
               {detailed ? (
-                <span className="font-label-sm text-label-sm font-medium">{branch.label}</span>
+                <span
+                  className="min-w-0 truncate font-label-sm text-label-sm font-medium"
+                  title={branch.label}
+                >
+                  {branch.label}
+                </span>
               ) : null}
               {/*
                * A 16px hit area around an 8px dot: the visible mark stays the design's size
                * while the target the pointer has to hit is large enough to grab. The handle is
-               * taken out of React Flow's absolute positioning so it can sit inline at the end
-               * of the pill it belongs to.
+               * static inside this absolutely positioned pill — its row owns the fixed top
+               * offset — and `top: auto` clears React Flow's default percentage anchor.
                */}
               <Handle
                 type="source"
                 position={Position.Right}
                 id={branch.handleId}
+                style={{ top: 'auto' }}
                 className="!static !m-0 !flex !h-4 !w-4 !min-h-0 !min-w-0 !transform-none !items-center !justify-center !rounded-full !border-0 !bg-transparent"
               >
                 <span
@@ -806,16 +849,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       {/*
        * The plain right-hand source handle. A fork keeps it as well: an ordinary data edge
        * out of the same step has nowhere else to attach, and the drag-off-a-card gesture
-       * starts here. It moves up to the head when the card forks, because the branch pills
-       * are flush with the card's right edge and a centred handle would sit on top of one.
+       * starts here. It stays on the same fixed head anchor whether or not the card forks.
        */}
       <Handle
         type="source"
         position={Position.Right}
-        style={forked ? { top: '1.25rem' } : undefined}
+        style={{ top: NODE_ANCHOR_Y }}
         className="!h-2.5 !w-2.5 !border-2 !border-success !bg-surface"
       />
-    </article>
+    </div>
   );
 }
 

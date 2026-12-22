@@ -1,6 +1,7 @@
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { isSequencingEdge } from '@secondloop/core';
 import type { CanvasPositions, GraphIR } from '@secondloop/core';
+import { NODE_ANCHOR_Y } from './node-size.js';
 import type { NodeSize } from './node-size.js';
 
 /**
@@ -86,5 +87,142 @@ export async function layoutGraph(
     }
     positions[child.id] = { x, y };
   }
-  return positions;
+  if ((options.direction ?? 'RIGHT') !== 'RIGHT') return positions;
+  return alignToAnchorRows(positions, graph.nodes.map((node) => node.id), sizeOf);
+}
+
+/** Two boxes are close enough to collide when their x spans come within the node gap. */
+function overlapsHorizontally(
+  first: { x: number; y: number; width: number; height: number },
+  second: { x: number; y: number; width: number; height: number },
+): boolean {
+  const firstCenter = first.x + first.width / 2;
+  const secondCenter = second.x + second.width / 2;
+  return (
+    Math.abs(firstCenter - secondCenter) <
+    (first.width + second.width) / 2 + NODE_SPACING - RELAX_EPSILON
+  );
+}
+
+const RELAX_EPSILON = 0.5;
+/** ELK centres every card in a row on the same axis; anything closer than this is one row. */
+const ROW_EPSILON = 0.5;
+const MAX_ALIGN_PASSES = 64;
+
+interface AlignedBox {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface AlignedRow {
+  /** Shared top edge of every card in the row. */
+  top: number;
+  /** Tallest card in the row, so the row's bottom clears all of them. */
+  height: number;
+  boxes: AlignedBox[];
+}
+
+function rowBottom(row: AlignedRow): number {
+  return row.top + row.height;
+}
+
+function rowsOverlapHorizontally(first: AlignedRow, second: AlignedRow): boolean {
+  for (const upper of first.boxes) {
+    for (const lower of second.boxes) {
+      if (overlapsHorizontally(upper, lower)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Re-seats ELK's centre-aligned rows on the cards' fixed handle line.
+ *
+ * ELK centres every node in a row on a shared horizontal axis, which is what made the
+ * handles line up while they were vertically centred (`top: 50%`). Now that handles sit at a
+ * fixed {@link NODE_ANCHOR_Y} from the top, that shared axis must move to `y + ANCHOR_Y`:
+ * a chain of mixed-height cards gets flush top edges and a perfectly horizontal line, while
+ * the x positions ELK computed are left untouched.
+ *
+ * Moving cards up by half their own height can pull vertically stacked rows closer together.
+ * Separation therefore moves a whole ELK row (every card that shared a centre axis) together:
+ * a pair of horizontally overlapping rows is pushed apart by the taller row's real bottom, so
+ * parallel lanes keep every node in the lane on one top edge and a lane line never breaks.
+ */
+function alignToAnchorRows(
+  positions: CanvasPositions,
+  nodeIds: readonly string[],
+  sizeOf: (nodeId: string) => NodeSize,
+): CanvasPositions {
+  const entries: Array<{ box: AlignedBox; centerY: number }> = [];
+  for (const id of nodeIds) {
+    const point = positions[id];
+    if (point === undefined) continue;
+    const size = sizeOf(id);
+    const centerY = point.y + size.height / 2;
+    entries.push({
+      box: {
+        id,
+        x: point.x,
+        y: centerY - NODE_ANCHOR_Y,
+        width: size.width,
+        height: size.height,
+      },
+      centerY,
+    });
+  }
+  entries.sort(
+    (first, second) =>
+      first.centerY - second.centerY ||
+      first.box.x - second.box.x ||
+      (first.box.id < second.box.id ? -1 : first.box.id > second.box.id ? 1 : 0),
+  );
+
+  const rows: AlignedRow[] = [];
+  for (const entry of entries) {
+    const last = rows[rows.length - 1];
+    if (last !== undefined && Math.abs(entry.centerY - (last.top + NODE_ANCHOR_Y)) <= ROW_EPSILON) {
+      last.top = last.top;
+      entry.box.y = last.top;
+      last.boxes.push(entry.box);
+      last.height = Math.max(last.height, entry.box.height);
+    } else {
+      const top = entry.centerY - NODE_ANCHOR_Y;
+      entry.box.y = top;
+      rows.push({ top, height: entry.box.height, boxes: [entry.box] });
+    }
+  }
+
+  const byTop = (first: AlignedRow, second: AlignedRow): number =>
+    first.top - second.top ||
+    first.boxes[0]!.x - second.boxes[0]!.x ||
+    (first.boxes[0]!.id < second.boxes[0]!.id ? -1 : 1);
+
+  for (let pass = 0; pass < MAX_ALIGN_PASSES; pass += 1) {
+    rows.sort(byTop);
+    let moved = false;
+    for (let upperIndex = 0; upperIndex < rows.length; upperIndex += 1) {
+      const upper = rows[upperIndex]!;
+      for (let lowerIndex = upperIndex + 1; lowerIndex < rows.length; lowerIndex += 1) {
+        const lower = rows[lowerIndex]!;
+        if (!rowsOverlapHorizontally(upper, lower)) continue;
+        const neededTop = rowBottom(upper) + NODE_SPACING;
+        if (lower.top < neededTop - RELAX_EPSILON) {
+          lower.top = neededTop;
+          for (const box of lower.boxes) box.y = neededTop;
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const aligned: CanvasPositions = {};
+  for (const row of rows) {
+    for (const box of row.boxes) aligned[box.id] = { x: box.x, y: box.y };
+  }
+  return aligned;
 }

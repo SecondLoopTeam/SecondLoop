@@ -19,6 +19,8 @@ import {
   highlightFromDiff,
 } from './graph-to-flow.js';
 import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
+import { layoutGraph } from './layout.js';
+import { NODE_ANCHOR_Y } from './node-size.js';
 
 /**
  * These run under Node with no DOM.
@@ -516,6 +518,53 @@ describe('edge runtime state and priority', () => {
     expect(edge?.className).not.toContain('slc-edge--run-succeeded');
     expect(edge?.className).not.toContain('slc-edge--modified');
     expect(edge?.label).toBe('将移除');
+  });
+
+  it('leaves tidy positions untouched when a run starts, is running or has ended', () => {
+    const g = runtimeGraph();
+    const positions = {
+      brief: { x: 0, y: 67 },
+      render: { x: 416, y: 67 },
+      card: { x: 788, y: 67 },
+    };
+    const snapshots = [
+      graphToFlow(g, positions, { run: null }),
+      graphToFlow(g, positions, {
+        run: runView([{ nodeId: 'render', state: 'running', attempt: 1 }]),
+      }),
+      graphToFlow(g, positions, {
+        run: runView([
+          { nodeId: 'brief', state: 'succeeded', attempt: 1 },
+          { nodeId: 'render', state: 'succeeded', attempt: 1 },
+          { nodeId: 'card', state: 'succeeded', attempt: 1 },
+        ]),
+      }),
+    ];
+    for (const { nodes } of snapshots) {
+      expect(flowNodesToPositions(nodes)).toEqual(positions);
+    }
+  });
+
+  it('keeps every chain edge horizontal on the fixed anchor line after a tidy layout', async () => {
+    const g = runtimeGraph();
+    const nodeSizes = new Map([
+      ['brief', { width: 276, height: 252 }],
+      ['render', { width: 232, height: 68 }],
+      ['card', { width: 276, height: 320 }],
+    ]);
+    const positions = await layoutGraph(g, { nodeSizes });
+    const { nodes, edges } = graphToFlow(g, positions, { run: null });
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    expect(edges.length).toBeGreaterThan(0);
+    for (const entry of edges) {
+      const source = byId.get(entry.source);
+      const target = byId.get(entry.target);
+      expect(source).toBeDefined();
+      expect(target).toBeDefined();
+      const sourceAnchorY = source!.position.y + NODE_ANCHOR_Y;
+      const targetAnchorY = target!.position.y + NODE_ANCHOR_Y;
+      expect(Math.abs(sourceAnchorY - targetAnchorY)).toBeLessThanOrEqual(1);
+    }
   });
 
   it('adds the blocked class on top of the edge state', () => {

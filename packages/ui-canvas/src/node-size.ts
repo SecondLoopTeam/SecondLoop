@@ -31,6 +31,63 @@ export type NodeSizeMap = ReadonlyMap<string, NodeSize>;
 /** The step card's width and its idle capsule box. Mirrors `w-[232px]` / `h-[68px]` in `StepCard`. */
 export const STEP_NODE_SIZE: NodeSize = { width: 232, height: 68 };
 
+/**
+ * The fixed vertical anchor every card's main connection handles sit on, measured from the
+ * card's top edge (flow pixels).
+ *
+ * Anchors used to be React Flow's default `top: 50%`, so a card that grew when a run started
+ * (a step opening its stream/actions, an artifact gaining its busy banner or preview) moved
+ * its own handle and tilted the straight lines a tidy-up had just produced. Pinning the
+ * handle to the title/header line keeps it still while the card expands downward: the
+ * compact step capsule is 68px tall (title line centre ~26px, action disc centre 34px), the
+ * folded artifact capsule is 44px (centre 22px), and an artifact title line starts at 12px —
+ * 24px is the one line that reads as the title bar on all of them.
+ */
+export const NODE_ANCHOR_Y = 24;
+
+/**
+ * Step card geometry the fork rail shares with the layout, all in flow pixels.
+ *
+ * The fork handles are absolutely positioned at fixed offsets from the card top (never a
+ * percentage of its height), so their band must start below the tallest header a step can
+ * draw: a two-line title (2 × 20px), its subtitle line (2px gap + 14px) and the optional
+ * diff badge (4px gap + 20px) — 78.5px measured in the browser, rounded up to 80px and
+ * enforced with a min-height on the forked header. The card's stacked form uses `p-3.5`
+ * (14px) and `gap-2.5` (10px), and every branch pill is 26px tall (13px half-height) in
+ * both the detailed and overview tiers.
+ */
+export const STEP_STACKED_PADDING = 14;
+export const STEP_STACKED_GAP = 10;
+export const STEP_HEADER_MIN_HEIGHT = 80;
+export const BRANCH_PILL_HEIGHT = 26;
+export const BRANCH_PILL_HALF_HEIGHT = BRANCH_PILL_HEIGHT / 2;
+export const FORK_BAND_GAP = 8;
+
+/** One named fork row: the 26px pill plus its 4px share of the 30px pitch. */
+export const BRANCH_ROW_HEIGHT = 30;
+
+/**
+ * First named fork handle's top offset (centre) on a step card: the fixed header band plus
+ * the breathing gap and half a pill. Every later handle steps down by `BRANCH_ROW_HEIGHT`.
+ */
+export const BRANCH_ANCHOR_START_Y =
+  STEP_STACKED_PADDING + STEP_HEADER_MIN_HEIGHT + FORK_BAND_GAP + BRANCH_PILL_HALF_HEIGHT;
+
+/**
+ * Height of the in-flow spacer placed after a forked step's header.
+ *
+ * The article is a flex column with `gap-2.5`, so the spacer starts one gap after the header
+ * and the next content block starts one gap after the spacer. Reserving exactly the distance
+ * from the spacer's top to the last pill's bottom plus the band gap keeps the flowing
+ * content clear of the fixed fork rail without hand-tuning per card state.
+ */
+export function forkBandSpacerHeight(count: number): number {
+  const spacerTop = STEP_STACKED_PADDING + STEP_HEADER_MIN_HEIGHT + STEP_STACKED_GAP;
+  const lastPillBottom =
+    BRANCH_ANCHOR_START_Y + (count - 1) * BRANCH_ROW_HEIGHT + BRANCH_PILL_HALF_HEIGHT;
+  return Math.max(0, lastPillBottom + FORK_BAND_GAP - spacerTop - STEP_STACKED_GAP);
+}
+
 /** The artifact card's width and its text-body box. Mirrors `w-[276px]` in `ArtifactCard`. */
 export const ARTIFACT_NODE_SIZE: NodeSize = { width: 276, height: 168 };
 
@@ -41,8 +98,6 @@ const STEP_IDLE_HEIGHT = 68;
 const STEP_RUNNING_HEIGHT = 196;
 const STEP_FAILED_HEIGHT = 196;
 const STEP_BRANCH_HEIGHT = 168;
-/** One extra named-handle row, matching the 22px pill plus its 8px gap. */
-const BRANCH_ROW_HEIGHT = 30;
 /** The in-card item progress line: bar, its gap and the summary row. */
 const ITEM_PROGRESS_HEIGHT = 42;
 
