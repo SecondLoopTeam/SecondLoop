@@ -760,6 +760,12 @@ interface GatewayProviderExtras {
   currentUrl(sessionId: string): Promise<string>;
   /** One deterministic dismiss attempt for a detected login modal (Issue #25 Cap2). */
   dismissAuthWall(sessionId: string): Promise<boolean>;
+  /**
+   * Lightweight auth-wall verdict for the live page (Issue #57 M5 recheck). Same detector a full
+   * snapshot attaches (main frame + cross-origin iframe fallback) without building the snapshot.
+   * Optional so fakes/older providers fall back to the snapshot path.
+   */
+  detectAuthWallForSession?(sessionId: string): Promise<SelfhostBrowserSnapshot['authWall'] | null>;
   /** Record user activity so the provider does not reap an attended session (touch). */
   noteUserActivity?(sessionId: string): void;
   injectState(
@@ -1807,6 +1813,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
     session.lastAuthWallCheckAtMs = now;
     session.lastAuthWallCheckKey = key;
+    // Issue #57 M5: lightweight recheck — run the deterministic detector against the live page
+    // instead of building a full snapshot (no element/ax/card collection). It is the same
+    // detector the snapshot would have attached (main frame + cross-origin iframe fallback), so
+    // captcha / slider / login-wall coverage is unchanged; only the redundant snapshot work goes.
+    if (typeof extras.detectAuthWallForSession === 'function') {
+      const detected = await extras.detectAuthWallForSession(session.sessionId).catch(() => null);
+      // `resolveAuthWallFlow` only reads `url` + `authWall` here; a closable wall's
+      // dismiss-and-recheck still takes a fresh snapshot internally.
+      const lightweight = {
+        url: url ?? '',
+        ...(detected === null || detected === undefined ? {} : { authWall: detected }),
+      } as unknown as SelfhostBrowserSnapshot;
+      return resolveAuthWallFlow(session, claims, lightweight);
+    }
     const snapshot = await snapshotForAuthWall(session);
     return resolveAuthWallFlow(session, claims, snapshot);
   }

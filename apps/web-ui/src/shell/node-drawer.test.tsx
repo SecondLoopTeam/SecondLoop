@@ -1110,3 +1110,87 @@ describe('skill unavailable state behavior (Issue #51 P2-4)', () => {
     );
   });
 });
+
+describe('技能参数 draft sync on external config change (stale-overwrite regression)', () => {
+  const objectiveSkill: SkillSummary = {
+    ...skill,
+    configSchema: [{ key: 'objective', label: 'Objective', type: 'string', required: false }],
+  };
+  const objectiveStep = (objective: string): StepNode => ({ ...step(), config: { objective } });
+
+  function harness(initial: StepNode, onApplyDirect: () => void) {
+    let update: (node: StepNode) => void = () => undefined;
+    function Harness(): React.ReactElement {
+      const [current, setCurrent] = React.useState<StepNode>(initial);
+      update = setCurrent;
+      return (
+        <NodeDetailDrawer
+          {...baseProps(current, 'settings')}
+          skills={[objectiveSkill]}
+          onApplyDirect={onApplyDirect}
+        />
+      );
+    }
+    return { Harness, applyExternal: (node: StepNode) => update(node) };
+  }
+
+  function inputByValue(container: HTMLElement, value: string): HTMLInputElement {
+    const input = Array.from(container.querySelectorAll('input')).find(
+      (candidate) => (candidate as HTMLInputElement).value === value,
+    ) as HTMLInputElement | undefined;
+    if (input === undefined) throw new Error(`input not found for value: ${value}`);
+    return input;
+  }
+
+  it('resyncs an untouched objective and never writes the stale value back on blur', async () => {
+    const onApplyDirect = vi.fn();
+    const { Harness, applyExternal } = harness(
+      objectiveStep('旧的 objective：抓取最近 10 个视频'),
+      onApplyDirect,
+    );
+    const container = await mount(<Harness />);
+
+    expect(inputByValue(container, '旧的 objective：抓取最近 10 个视频')).toBeTruthy();
+
+    // An agent edit / undo / redo changes node.config.objective while the drawer stays open.
+    await act(async () => {
+      applyExternal(objectiveStep('新的 objective：抓取最近 20 个视频'));
+    });
+
+    // The clean (never typed into) input immediately shows the latest value.
+    const refreshed = inputByValue(container, '新的 objective：抓取最近 20 个视频');
+
+    // Blurring the untouched field must not echo the old draft back over the new value.
+    act(() => {
+      refreshed.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+
+    expect(onApplyDirect).not.toHaveBeenCalled();
+    expect(inputByValue(container, '新的 objective：抓取最近 20 个视频').value).toBe(
+      '新的 objective：抓取最近 20 个视频',
+    );
+    // The stale objective text is nowhere left in the form.
+    expect(
+      Array.from(container.querySelectorAll('input')).some(
+        (candidate) => (candidate as HTMLInputElement).value === '旧的 objective：抓取最近 10 个视频',
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps the operator’s in-progress text when config changes externally (dirty wins)', async () => {
+    const onApplyDirect = vi.fn();
+    const { Harness, applyExternal } = harness(objectiveStep('初始值'), onApplyDirect);
+    const container = await mount(<Harness />);
+
+    const input = inputByValue(container, '初始值');
+    setInputValue(input, '用户正在输入');
+
+    await act(async () => {
+      applyExternal(objectiveStep('外部新值'));
+    });
+
+    // A field the operator is actively editing keeps the typed text, not the external value.
+    expect(inputByValue(container, '用户正在输入')).toBeTruthy();
+    expect(onApplyDirect).not.toHaveBeenCalled();
+  });
+});

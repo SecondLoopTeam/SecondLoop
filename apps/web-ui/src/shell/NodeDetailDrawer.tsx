@@ -1172,20 +1172,42 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   const initialDrafts = (): Record<string, string> => {
     const initial: Record<string, string> = {};
     for (const field of fields) {
-      initial[field.key] = field.value === undefined || field.value === null ? '' : String(field.value);
+      initial[field.key] = configDraftText(field.value);
     }
     return initial;
   };
   const [drafts, setDrafts] = useState<Record<string, string>>(initialDrafts);
   const [fieldError, setFieldError] = useState<string | null>(null);
+  // Which parameter inputs the operator is actively typing into. A dirty field keeps the
+  // typed text through an external `node.config` change; every clean field is resynced below.
+  const dirtyFieldsRef = useRef<Set<string>>(new Set());
   // Switching this step to a different skill replaces its `configSchema`; stale draft values
   // keyed to the old schema must be dropped in favour of the new skill's values.
   const schemaKey = `${node.id}|${node.skillRef?.skillId ?? ''}|${fields.map((field) => field.key).join(',')}`;
   useEffect(() => {
+    dirtyFieldsRef.current = new Set();
     setDrafts(initialDrafts());
     setFieldError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [schemaKey]);
+
+  // `node.config` can change from outside this form — an applied agent edit, undo/redo, or a
+  // parameter write from another surface. Keep every *clean* (non-editing) input in step with
+  // the latest value, so a later blur cannot echo a stale draft back over the fresh value.
+  const configValuesKey = fields
+    .map((field) => `${field.key}\u0001${configDraftText(field.value)}`)
+    .join('\u0000');
+  useEffect(() => {
+    setDrafts((current) => {
+      const next = { ...current };
+      for (const field of fields) {
+        if (dirtyFieldsRef.current.has(field.key)) continue;
+        next[field.key] = configDraftText(field.value);
+      }
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configValuesKey]);
 
   /** 「设置与指令」 manual controls write directly when the shell offers it, else preview. */
   const applySetting = (mutations: GraphMutation[], label: string): void => {
@@ -1194,6 +1216,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   };
 
   const commitField = (key: string, type: 'string' | 'number' | 'boolean' | 'array' | 'object'): void => {
+    // Only a field the operator actually edited may produce a write. A plain focus/blur must
+    // never fire a no-op update that appends a spurious「修改技能参数」history entry.
+    if (!dirtyFieldsRef.current.has(key)) return;
     const raw = drafts[key] ?? '';
     const parsed = parseConfigValue(raw, type);
     if (!parsed.ok) {
@@ -1201,7 +1226,14 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
       return;
     }
     setFieldError(null);
+    // Commit against the *latest* `node.config`, merging only this one key. Writing the whole
+    // draft map back would let a stale field clobber a value another surface just changed.
+    if (configValueEquals(parsed.value, node.config[key])) {
+      dirtyFieldsRef.current.delete(key);
+      return;
+    }
     const nextConfig = { ...node.config, [key]: parsed.value };
+    dirtyFieldsRef.current.delete(key);
     // A manually typed 技能参数 is a direct write: it goes straight into the undo stack, not
     // through the AI-proposal preview sheet.
     applySetting([{ kind: 'updateStep', nodeId: node.id, patch: { config: nextConfig } }], '修改技能参数');
@@ -1435,9 +1467,10 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
                 <input
                   className={INPUT_CLASS}
                   value={drafts[field.key] ?? ''}
-                  onChange={(event) =>
-                    setDrafts((current) => ({ ...current, [field.key]: event.target.value }))
-                  }
+                  onChange={(event) => {
+                    dirtyFieldsRef.current.add(field.key);
+                    setDrafts((current) => ({ ...current, [field.key]: event.target.value }));
+                  }}
                   onBlur={() => commitField(field.key, field.type)}
                   onKeyDown={(event) => {
                     if (event.key === 'Enter') commitField(field.key, field.type);
@@ -1497,6 +1530,24 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
       <ConverseBlock {...props} node={node} />
     </div>
   );
+}
+
+/** Render a config value as the text a parameter input shows. */
+function configDraftText(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+/**
+ * Equality for a parsed config value and the value already in `node.config`. Structural (JSON)
+ * comparison handles the array/object fields parsed out of the input; primitives compare fast.
+ */
+function configValueEquals(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 function profileStatusLabel(status: string): string {

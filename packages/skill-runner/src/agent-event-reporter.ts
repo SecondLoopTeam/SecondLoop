@@ -75,7 +75,7 @@ export interface AgentEventReporterOptions {
 }
 
 const DEFAULT_BATCH_SIZE = 20;
-const DEFAULT_FLUSH_INTERVAL_MS = 1500;
+const DEFAULT_FLUSH_INTERVAL_MS = 250;
 const DEFAULT_DELTA_COALESCE_MS = 800;
 const DEFAULT_MAX_QUEUE = 500;
 

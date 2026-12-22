@@ -387,3 +387,95 @@ describe('gateway auth-wall recheck throttle is cleared after a challenge resolv
     expect(snapshotCalls).toBe(2);
   });
 });
+
+describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', () => {
+  const SLIDER_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
+    kind: 'slider',
+    signals: ['slider:widget'],
+    closable: false,
+    confidence: 'high',
+  };
+  const LOGIN_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
+    kind: 'login_wall',
+    signals: ['login-text'],
+    closable: false,
+    confidence: 'medium',
+  };
+
+  function providerWithDetector(
+    detected: SelfhostBrowserSnapshot['authWall'],
+    counters: { snapshotCalls: number },
+  ): BrowserProviderPort {
+    const base = fakeProvider(newState({}));
+    return {
+      ...base,
+      currentUrl: async () => BASE_SNAPSHOT.url,
+      async snapshot() {
+        counters.snapshotCalls += 1;
+        return BASE_SNAPSHOT as SelfhostBrowserSnapshot;
+      },
+      async detectAuthWallForSession() {
+        return detected ?? null;
+      },
+    } as unknown as BrowserProviderPort;
+  }
+
+  const cases: Array<[string, NonNullable<BrowserPageSnapshot['authWall']>, string, string]> = [
+    ['captcha', CAPTCHA_WALL, 'challenge', 'captcha'],
+    ['slider', SLIDER_WALL, 'challenge', 'slider'],
+    ['login wall', LOGIN_WALL, 'browser_login', ''],
+  ];
+
+  for (const [label, wall, checkpointKind, challengeKind] of cases) {
+    it(`still parks on a ${label} after click via detectAuthWallForSession, without a full snapshot`, async () => {
+      const counters = { snapshotCalls: 0 };
+      const checkpoints: BrowserCheckpoint[] = [];
+      const gateway = createBrowserMcpGateway({
+        provider: providerWithDetector(wall, counters),
+        signingSecret: SECRET,
+        onCheckpointWaiting: async (checkpoint) => {
+          checkpoints.push(checkpoint);
+        },
+      });
+      const sharedToken = token(gateway);
+
+      const pending = callTool(gateway, sharedToken, 'browser_click', { selector: '#go' });
+      await waitForCheckpoints(checkpoints, 1);
+      const live = liveCheckpoints(checkpoints);
+      expect(live[0]?.checkpointKind).toBe(checkpointKind);
+      if (challengeKind !== '') {
+        expect((live[0] as { challengeKind?: string }).challengeKind).toBe(challengeKind);
+      }
+
+      // Resolve so the parked tool call settles before the test ends.
+      gateway.resolveInterruption(
+        'sess-auth',
+        live[0]?.checkpointId ?? '',
+        checkpointKind === 'browser_login' ? 'resumed' : 'challenge_solved_once',
+      );
+      await toolText(await pending);
+
+      // The lightweight detector replaced the whole-page snapshot on the recheck path.
+      expect(counters.snapshotCalls).toBe(0);
+    });
+  }
+
+  it('does not pause when the lightweight detector reports no wall', async () => {
+    const counters = { snapshotCalls: 0 };
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithDetector(undefined, counters),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+
+    const result = await toolText(
+      await callTool(gateway, token(gateway), 'browser_click', { selector: '#go' }),
+    );
+    expect(result.isError).toBe(false);
+    expect(liveCheckpoints(checkpoints)).toHaveLength(0);
+    expect(counters.snapshotCalls).toBe(0);
+  });
+});

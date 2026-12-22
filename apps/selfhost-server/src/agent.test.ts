@@ -13,7 +13,7 @@ import {
   type SkillSummary,
   type StepNode,
 } from '@secondloop/core';
-import { proposeMutations, runBuildAgent, sanitizeMutations } from './agent.js';
+import { proposeMutations, runBuildAgent, sanitizeMutations, PRIVATE_STEP_TUNING_RULES } from './agent.js';
 import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 import { listProvenanceSkills } from './skills.js';
 
@@ -276,6 +276,18 @@ describe('proposeMutations prompt — objective field fidelity', () => {
     expect(prompt.indexOf('Hard rules:')).toBeLessThan(prompt.indexOf(rules));
     // Generic across sites: no site name or fabricated field key baked into the rule.
     expect(rules).not.toMatch(/douyin|抖音|publishTime|publish_time/iu);
+  });
+
+  it('renders the private-step tuning rule so objective and private skillMarkdown stay consistent', async () => {
+    const prompt = await capture('把这一步改成不要搜索，直接把 URL 拼好访问');
+    const rules = PRIVATE_STEP_TUNING_RULES.join('\n');
+    expect(prompt).toContain(rules);
+    // The rule ties an objective change on a private step to a matching edit of its own
+    // skillMarkdown, and keeps public read-only steps untouched.
+    expect(rules).toContain('config.objective');
+    expect(rules).toContain('skillMarkdown');
+    expect(rules).toContain('公共只读步骤');
+    expect(rules).toContain('forkSkillVariant');
   });
 });
 /**

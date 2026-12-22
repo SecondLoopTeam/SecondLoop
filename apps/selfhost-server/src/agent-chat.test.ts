@@ -27,6 +27,7 @@ import {
   GRAPH_MUTATION_SHAPES,
   OBJECTIVE_FIDELITY_RULES,
 } from './graph-mutation-contract.js';
+import { PRIVATE_STEP_TUNING_RULES } from './agent.js';
 
 /**
  * The streaming agent's two halves are tested separately.
@@ -1607,5 +1608,17 @@ describe('agent-chat prompt — provenance rules (Issue #51)', () => {
     expect(prompt).toContain('绝不编造 skillId');
     expect(prompt).toContain('若已有精确匹配的业务公共浏览器步骤优先直用');
     expect(prompt).toContain('使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`');
+  });
+
+  it('renders the private-step tuning rule scoping objective↔skillMarkdown sync to private steps', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    const rules = PRIVATE_STEP_TUNING_RULES.join('\n');
+    expect(prompt).toContain(rules);
+    // Objective and the step's own skillMarkdown must move together for a private step,
+    // while public read-only steps keep their shared body untouched.
+    expect(rules).toContain('config.objective');
+    expect(rules).toContain('skillMarkdown');
+    expect(rules).toContain('公共只读步骤');
+    expect(rules).toContain('forkSkillVariant');
   });
 });

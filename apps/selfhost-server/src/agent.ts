@@ -745,6 +745,20 @@ export function summarizeBrowserProfiles(
 }
 
 /**
+ * How to keep a private step's `skillMarkdown` consistent with its `objective` when the
+ * operator tunes how an existing custom step should execute. Shared verbatim by the one-shot
+ * builder prompt and the streaming chat prompt.
+ *
+ * Only private/custom steps (those that carry a `variant.skillMarkdown`) may be reworded this
+ * way; a public read-only step keeps its shared skill body untouched.
+ */
+export const PRIVATE_STEP_TUNING_RULES: readonly string[] = [
+  '微调私有/定制步骤时的正文一致性（仅针对已带 variant / skillMarkdown 的本图私有步骤）：',
+  '- 当用户改变某个私有步骤的具体执行做法（例如「不要搜索，直接把 URL 拼好访问」），不能只改 config.objective：必须在同一批 mutations 中同步修订该步骤的私有 skillMarkdown，删除或改写其中与新做法相矛盾的旧操作步骤，使正文步骤与 objective 表达一致；已有 variant 用 updateStep 的 patch.variant.skillMarkdown 改，尚无 variant 时用 forkSkillVariant。',
+  '- 只对私有/定制步骤（skillRef.variant 存在且 skillMarkdown 非空）适用。公共只读步骤（无 variant、直接复用公共技能原文）保持只读：不得改写其正文；若用户要对某公共步骤改执行做法，按「步骤来源三态分流」用 forkSkillVariant 落为本图私有副本后再改，公共原文保持不变。',
+];
+
+/**
  * The "可用账号连接" block shared by the one-shot and streaming agents, so both tell the model
  * the same thing: browser steps need no pre-bound account by default (login state is matched
  * and reused by site domain at run time), and only an explicit operator request binds a real
@@ -1030,6 +1044,8 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     ...STEP_PROVENANCE_RULES,
     '',
     ...OBJECTIVE_FIDELITY_RULES,
+    '',
+    ...PRIVATE_STEP_TUNING_RULES,
     '',
     'Well-formedness rules (the resulting graph is validated; a violation rejects the whole proposal):',
     '- The graph must contain at least one ENTRY artifact: an artifact node that no edge feeds (normally with a sourceInput) and that feeds a downstream step. Without one the graph cannot start running.',

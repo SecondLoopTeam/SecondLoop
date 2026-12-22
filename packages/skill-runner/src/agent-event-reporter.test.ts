@@ -228,3 +228,32 @@ describe('agent event reporter — vision downgrade (Issue #25 Cap1)', () => {
     ]);
   });
 });
+
+describe('agent event reporter — default flush cadence', () => {
+  it('flushes a lone queued event at ~250ms, not the old 1500ms', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = vi.fn(async () => jsonResponse());
+      const reporter = createAgentEventReporter({
+        eventUrl: 'http://control.test/api/internal/agent-event',
+        token: 'job-token',
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        // No flushIntervalMs: exercise the built-in default the canvas relies on.
+      });
+
+      reporter.report({ kind: 'tool_start', toolName: 'read_file', path: 'input/a.json' });
+
+      // Still queued just before the new cadence.
+      await vi.advanceTimersByTimeAsync(249);
+      expect(fetchImpl).not.toHaveBeenCalled();
+
+      // The default flush fires at 250ms.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      await reporter.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

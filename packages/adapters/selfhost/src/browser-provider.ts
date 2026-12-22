@@ -1342,6 +1342,124 @@ export function detectAuthWallInFrames(
 }
 
 /**
+ * Deterministic auth-wall detection against a live page (Issue #25 Cap2, reused by the #57 M5
+ * post-action recheck).
+ *
+ * Runs the same exported detector the full snapshot attaches: the main frame's DOM first, then the
+ * cross-origin iframe fallback (OAuth/SSO/passport/challenge frames). Callers that already have
+ * frame text (`buildSnapshot`) pass it in; the lightweight recheck lets `page` supply it, so the
+ * detection coverage is identical without building a whole snapshot (no element/ax/card pass).
+ */
+async function collectAuthWallFrameSignals(
+  page: Page,
+  main: Frame,
+): Promise<AuthWallFrameSignal[]> {
+  const signals: AuthWallFrameSignal[] = [];
+  let candidates: Array<{ frame: Frame; depth: number }>;
+  try {
+    candidates = page
+      .frames()
+      .filter((frame) => frame !== main)
+      .map((frame) => {
+        let depth = 0;
+        let parent = frame.parentFrame();
+        while (parent !== null) {
+          depth += 1;
+          parent = parent.parentFrame();
+        }
+        return { frame, depth };
+      })
+      .filter((entry) => entry.depth <= 2)
+      .sort((a, b) => a.depth - b.depth);
+  } catch {
+    return signals;
+  }
+  let frameIndex = 0;
+  for (const { frame } of candidates) {
+    if (frameIndex >= 4) break;
+    frameIndex += 1;
+    let text = '';
+    try {
+      text = await frame.evaluate(() =>
+        String(
+          (globalThis as unknown as { document?: { body?: { innerText?: string } } }).document
+            ?.body?.innerText ?? '',
+        ).slice(0, 2000),
+      );
+    } catch {
+      text = '';
+    }
+    if (text.trim() === '') continue;
+    const title = await frame.title().catch(() => '');
+    signals.push({ url: frame.url(), title, text });
+  }
+  return signals;
+}
+
+async function detectAuthWallOnPage(
+  page: Page,
+  frames?: readonly AuthWallFrameSignal[],
+): Promise<AuthWallDetection | null> {
+  const main = page.mainFrame();
+  try {
+    const detected = (await page.evaluate(detectAuthWall, main.url())) as AuthWallDetection | null;
+    if (detected !== null && detected !== undefined) return detected;
+  } catch {
+    // A page mid-navigation that refuses the evaluate falls back to the frame scan.
+  }
+  const frameSignals = frames ?? (await collectAuthWallFrameSignals(page, main));
+  return detectAuthWallInFrames(frameSignals);
+}
+
+/**
+ * How long the post-click new-tab wait falls back to polling when no popup event arrives. A
+ * `target="_blank"` / OAuth popup is delivered by the browser as a `page` event, so this short
+ * fallback only covers an event that never fires — replacing the old fixed ~700ms spin.
+ */
+export const NEW_TAB_FALLBACK_MS = 150;
+
+/**
+ * Resolve a newly opened tab after an action, event-driven rather than a fixed spin.
+ *
+ * `scan` reports any tab not in `knownTabs`; `subscribe` registers a callback fired when the
+ * browser opens a new `page` and returns its unsubscribe. We scan once immediately (a popup can
+ * register synchronously during the click), then wait for the event and only fall back to a short
+ * {@link NEW_TAB_FALLBACK_MS} poll if it never arrives. A click that opens nothing therefore no
+ * longer burns ~700ms, while a click that does open a page still resolves it.
+ */
+export async function awaitNewTabOpen(
+  scan: () => [string, Page] | undefined,
+  subscribe: (listener: () => void) => () => void,
+  timeoutMs: number,
+): Promise<[string, Page] | undefined> {
+  const already = scan();
+  if (already !== undefined) return already;
+  return await new Promise<[string, Page] | undefined>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let unsubscribe: () => void = () => undefined;
+    function finish(value: [string, Page] | undefined): void {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(value);
+    }
+    function onPage(): void {
+      // The session's own `page` listener runs first (registered at session creation), so by the
+      // time this fires the new tab is already in the page map that `scan` reads.
+      const found = scan();
+      if (found !== undefined) finish(found);
+    }
+    timer = setTimeout(() => finish(scan()), timeoutMs);
+    unsubscribe = subscribe(onPage);
+    // A page may have registered between the first scan and attaching the listener.
+    const race = scan();
+    if (race !== undefined) finish(race);
+  });
+}
+
+/**
  * The browser-context half of the single deterministic dismiss attempt (Issue #25 Cap2).
  *
  * Top-level and exportable for the same reason as `detectAuthWall`: Playwright serializes it
@@ -1662,6 +1780,14 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
    * gateway pauses for human login instead of looping.
    */
   dismissAuthWall(sessionId: string): Promise<boolean>;
+  /**
+   * Deterministic auth-wall verdict for the live page (Issue #57 M5 post-action recheck).
+   *
+   * Runs the same detector a full snapshot would attach — main frame + cross-origin iframe
+   * fallback — but without building the snapshot, so a click/fill re-check stays cheap. Returns
+   * `null` when the page shows no wall.
+   */
+  detectAuthWallForSession(sessionId: string): Promise<AuthWallDetection | null>;
   /**
    * Export the session's 4/4 state scoped to one site.
    *
@@ -2985,6 +3111,24 @@ export function createSelfhostBrowserProvider(
     return tabs;
   }
 
+  /** Adapter from a session record to the pure {@link awaitNewTabOpen} waiter. */
+  function awaitNewTab(
+    record: SessionRecord,
+    knownTabs: Set<string>,
+    timeoutMs: number,
+  ): Promise<[string, Page] | undefined> {
+    return awaitNewTabOpen(
+      () => [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId)),
+      (listener) => {
+        record.context.on('page', listener);
+        return () => {
+          record.context.off('page', listener);
+        };
+      },
+      timeoutMs,
+    );
+  }
+
   async function waitForCdp(hostPort: number, token: string, deadlineMs: number): Promise<string> {
     let lastError = 'unknown';
     while (Date.now() < deadlineMs) {
@@ -3632,7 +3776,7 @@ export function createSelfhostBrowserProvider(
         const info = await options.docker.inspectRuntime(id).catch(() => null);
         const binding = info?.ports['9223/tcp']?.[0];
         if (binding !== undefined && binding.hostPort > 0) return binding.hostPort;
-        await sleep(150);
+        await sleep(30);
       }
       throw new Error('browser container did not publish a CDP host port');
     }
@@ -4342,19 +4486,8 @@ export function createSelfhostBrowserProvider(
     // Issue #25 Cap2: attach the deterministic auth-wall verdict. Runs in-page (real DOM) via
     // the exported detector; a page mid-navigation that refuses the evaluate simply yields no
     // verdict rather than failing the whole snapshot.
-    let authWall: BrowserPageSnapshot['authWall'];
-    try {
-      const detected = (await page.evaluate(detectAuthWall, main.url)) as AuthWallDetection | null;
-      if (detected !== null && detected !== undefined) authWall = detected;
-    } catch {
-      // Deterministic detection is best-effort.
-    }
-    // Cross-origin fallback (Issue #25 P1 #3): when the main frame has no verdict, a login
-    // iframe we already read via `page.frames()` may still carry the wall.
-    if (authWall === undefined) {
-      const frameWall = detectAuthWallInFrames(frames);
-      if (frameWall !== null) authWall = frameWall;
-    }
+    const authWall: BrowserPageSnapshot['authWall'] =
+      (await detectAuthWallOnPage(page, frames)) ?? undefined;
 
     const tabs = await listTabs(record);
     const bodyText = String(main.bodyText ?? '');
@@ -4671,6 +4804,11 @@ export function createSelfhostBrowserProvider(
       return clicked === true;
     },
 
+    async detectAuthWallForSession(sessionId: string): Promise<AuthWallDetection | null> {
+      const record = require(sessionId);
+      return detectAuthWallOnPage(record.page);
+    },
+
     async click(
       sessionId: string,
       target: { ref?: string; selector?: string },
@@ -4708,23 +4846,19 @@ export function createSelfhostBrowserProvider(
       } catch (error) {
         throw actionError(error, '点击');
       }
-      // A click can open a new tab / popup (`target="_blank"`, OAuth window). Give it a moment
-      // to register so the result can tell the agent about it immediately.
+      // A click can open a new tab / popup (`target="_blank"`, OAuth window). Wait for it
+      // event-driven (150ms fallback) so the result can tell the agent about it immediately,
+      // without the old fixed ~700ms spin when the click opens nothing.
       let newTab: BrowserNewTabInfo | undefined;
-      const deadline = Date.now() + 700;
-      while (Date.now() < deadline) {
-        const opened = [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId));
-        if (opened !== undefined) {
-          const [tabId, openedPage] = opened;
-          await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
-          newTab = {
-            tabId,
-            url: openedPage.url(),
-            title: await openedPage.title().catch(() => ''),
-          };
-          break;
-        }
-        await sleep(50);
+      const opened = await awaitNewTab(record, knownTabs, NEW_TAB_FALLBACK_MS);
+      if (opened !== undefined) {
+        const [tabId, openedPage] = opened;
+        await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
+        newTab = {
+          tabId,
+          url: openedPage.url(),
+          title: await openedPage.title().catch(() => ''),
+        };
       }
       await assertStillAllowed(record, 'click');
       touch(record);
@@ -4761,20 +4895,15 @@ export function createSelfhostBrowserProvider(
         throw actionError(error, '点击');
       }
       let newTab: BrowserNewTabInfo | undefined;
-      const deadline = Date.now() + 700;
-      while (Date.now() < deadline) {
-        const opened = [...record.pages.entries()].find(([tabId]) => !knownTabs.has(tabId));
-        if (opened !== undefined) {
-          const [tabId, openedPage] = opened;
-          await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
-          newTab = {
-            tabId,
-            url: openedPage.url(),
-            title: await openedPage.title().catch(() => ''),
-          };
-          break;
-        }
-        await sleep(50);
+      const opened = await awaitNewTab(record, knownTabs, NEW_TAB_FALLBACK_MS);
+      if (opened !== undefined) {
+        const [tabId, openedPage] = opened;
+        await openedPage.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => undefined);
+        newTab = {
+          tabId,
+          url: openedPage.url(),
+          title: await openedPage.title().catch(() => ''),
+        };
       }
       await assertStillAllowed(record, 'click_at');
       touch(record);
