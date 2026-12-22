@@ -35,7 +35,52 @@ export {
   createSelfhostLlmGateway,
   type SandboxProxyTokenClaims,
   type SelfhostLlmGateway,
+  type SelfhostLlmGatewayOptions,
 } from './llm-gateway.js';
+
+export {
+  CatalogError,
+  ENV_IMAGE_MODEL_ID,
+  ENV_LLM_MODEL_ID,
+  ENV_PROVIDER_ID,
+  capabilitiesOf,
+  createEnvModelCatalog,
+  createSelfhostModelCatalog,
+  type CatalogEnv,
+  type CatalogErrorCode,
+  type SelfhostModelCatalog,
+  type SelfhostModelCatalogOptions,
+} from './catalog.js';
+
+export {
+  MODEL_LIST_TIMEOUT_MS,
+  ModelTransportError,
+  aspectRatioForSize,
+  buildLanguageModel,
+  clearModelTransportLatches,
+  createModelTransport,
+  isTransportParamLatched,
+  modelCallSettings,
+  toModelMessages,
+  toPrompt,
+  toToolSet,
+  upstreamErrorInfo,
+  type ModelCallSettings,
+  type ModelTransport,
+  type ModelTransportDeps,
+  type ModelTransportErrorCode,
+  type ProbeModelList,
+  type StreamRequest,
+  type TransportFrame,
+  type TransportSecret,
+} from './model-transport.js';
+
+export {
+  VISION_PROBE_TIMEOUT_MS,
+  probeVision,
+  visionStateForProbeError,
+  type VisionProbeOutcome,
+} from './vision-probe.js';
 
 export { createSelfhostAuth, type OperatorCredential, type SelfhostAuthOptions } from './auth.js';
 

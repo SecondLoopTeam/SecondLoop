@@ -9,7 +9,10 @@ import {
   createSelfhostAuth,
   createSelfhostDurableRunner,
   createCredentialResolver,
+  createModelTransport,
+  createSelfhostModelCatalog,
   type CredentialResolver,
+  type SelfhostModelCatalog,
   createSelfhostEventBus,
   createSelfhostLlmGateway,
   createSelfhostRepository,
@@ -204,6 +207,13 @@ export interface Dependencies {
    * Optional so hand-built test deps that never dispatch a sandbox stay valid.
    */
   credentialResolver?: CredentialResolver;
+  /**
+   * The provider/model catalogue (Issue #62): both frozen ports plus the credential seam.
+   *
+   * The agent chat and the auto-naming call resolve their model through this, so a model saved
+   * in the settings centre is the one that runs — without a restart.
+   */
+  catalog?: SelfhostModelCatalog;
   /** Issue #47 frozen model-credential port; same implementation as `credentialResolver`. */
   credentials?: CredentialPort;
   /**
@@ -800,44 +810,34 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const resolvePausedGraceMs = (claims: SandboxProxyTokenClaims): number =>
     pausedMsByRun(claims.runId, claims.nodeId, claims.attempt);
 
+  // Issue #62: the catalogue owns the credential ciphertext and the runtime resolution. The
+  // gateway only knows the transport and the frozen ports, so a key saved in the dialog is live
+  // on the next call with no restart and no second credential path.
+  // One transport instance serves both the catalogue's probes and the gateway's calls; the
+  // strip-retry latches live in the module anyway, but sharing it keeps the injected fetch (tests)
+  // and the retry policy identical across every path.
+  const modelTransport = createModelTransport();
+  const catalog = createSelfhostModelCatalog({
+    db,
+    workspaceId: config.workspaceId,
+    signingSecret: config.signingSecret,
+    transport: modelTransport,
+    env: {
+      baseUrl: config.llm.baseUrl,
+      apiKey: config.llm.apiKey,
+      model: config.llm.defaultModel,
+      imageModel: config.imageModel,
+    },
+  });
+
   const llmGateway = createSelfhostLlmGateway({
     llm: {
       ...config.llm,
       imageModel: config.imageModel,
     },
-    resolveCredentials: async () => {
-      const [agent, fastText, image] = await Promise.all([
-        credentialResolver.resolve('agent'),
-        credentialResolver.resolve('fast_text'),
-        credentialResolver.resolve('image'),
-      ]);
-      if (agent === null) return null;
-      return {
-        baseUrl: agent.baseUrl,
-        apiKey: agent.apiKey,
-        defaultModel: agent.model,
-        // The agent role's folded advanced block travels with every agent call; a sandbox
-        // step reaches the same model through the proxy, so the block belongs here rather
-        // than at each call site.
-        advancedParams: agent.advancedParams,
-        // The image channel may legitimately have its own endpoint and key; when it does
-        // not, it inherits the agent's, which is the same rule the dialog shows.
-        imageModel: image?.model ?? config.imageModel,
-        ...(image === null
-          ? {}
-          : { imageBaseUrl: image.baseUrl, imageApiKey: image.apiKey }),
-        // Fast-text is optional: when unconfigured its fields stay absent and the gateway
-        // falls back to the agent role, which is exactly what the dialog promises.
-        ...(fastText === null
-          ? {}
-          : {
-              fastTextBaseUrl: fastText.baseUrl,
-              fastTextApiKey: fastText.apiKey,
-              fastTextModel: fastText.model,
-              fastTextAdvancedParams: fastText.advancedParams,
-            }),
-      };
-    },
+    resolution: catalog,
+    resolveSecret: (ref) => catalog.resolveSecret(ref),
+    transport: modelTransport,
     signingSecret: config.signingSecret,
     // Fallback ceiling only used when no active-job authority is wired in unit tests; in
     // production `isJobActive` decides every request (Issue #30).
@@ -1130,12 +1130,13 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     provider: browserProvider,
     audit,
   });
-  // Issue #26: seed the gateway's vision fallback from the stored agent verdict. Per-step
+  // Issue #26: seed the gateway's vision fallback from the resolved default llm's verdict. Per-step
   // tokens carry the freshly resolved value from `startSandboxStep`, and a settings save
-  // refreshes this fallback through `setSupportsVision`.
-  const bootSupportsVision = await credentialResolver
-    .resolve('agent')
-    .then((agent) => agent?.supportsVision ?? 'unknown')
+  // refreshes this fallback through `setSupportsVision`. Read from the model catalogue (Issue #62
+  // P1-4), the same source the settings centre writes.
+  const bootSupportsVision = await catalog
+    .resolve('default:llm')
+    .then((target) => target?.capabilities.vision ?? 'unknown')
     .catch(() => 'unknown' as const);
   /**
    * The run a live browser session belongs to, for gateway callbacks that only carry a session id
@@ -1714,6 +1715,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     sandbox,
     stepControl,
     llmGateway,
+    catalog,
     credentialResolver,
     credentials: credentialResolver,
     environment,

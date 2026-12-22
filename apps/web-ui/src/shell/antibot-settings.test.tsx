@@ -1332,16 +1332,8 @@ describe('设置中心 · 五个分区', () => {
           section="proxy"
           onSectionChange={onSectionChange}
           onClose={() => undefined}
-          settings={null}
           theme="light"
           onThemeChange={() => undefined}
-          onSave={() => undefined}
-          onSaveAll={() => undefined}
-          onTest={() => undefined}
-          testState={{}}
-          firstRun={false}
-          busy={false}
-          error={null}
           browserProfiles={[]}
           onReloadBrowserProfiles={() => undefined}
         />,

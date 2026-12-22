@@ -912,9 +912,10 @@ async function runSkillEvolutionOnce(
     try {
       const reply = await deps.llmGateway.invokeFastNode({
         actorId: deps.config.actorId ?? 'operator',
-        // The gateway resolves the operator's configured fast-text model at call time.
+        // Issue #62/4B: post-run optimisation is a light step on the main agent's default llm at
+        // its lowest reasoning tier; the separate fast-text slot is gone.
         modelRef: '',
-        role: 'fast_text',
+        profile: 'light',
         messages: [{ role: 'user', content: prompt }],
         // No artificial output cap: the model/harness decides.
         budget: {},

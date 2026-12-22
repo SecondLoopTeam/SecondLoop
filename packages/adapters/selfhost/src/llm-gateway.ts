@@ -3,10 +3,24 @@ import {
   type InvokeFastNodeResult,
   type IssueSandboxProxyTokenParams,
   type LlmGatewayPort,
+  type ModelResolutionPort,
+  type ModelTarget,
   type NodeBudget,
+  type ReasoningEffort,
   type UsageReport,
+  lightProfile,
+  scrubKnownSecrets,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
+import { createEnvModelCatalog, type SelfhostModelCatalog } from './catalog.js';
+import {
+  ModelTransportError,
+  upstreamErrorInfo,
+  type ModelTransport,
+  type TransportFrame,
+  type TransportSecret,
+  createModelTransport,
+} from './model-transport.js';
 import { scrubAnyRunText, scrubRunText } from './secret-registry.js';
 import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
 
@@ -19,6 +33,11 @@ import { deriveSecret, equalText, hmacSha256Base64Url } from './signing.js';
  * job-scoped, HMAC-signed handle instead of a key, and the proxy endpoint below exchanges
  * it for real upstream traffic. There is deliberately no cumulative token budget (Issue
  * #30): a long step is bounded only by per-request timeouts and the operator's stop.
+ *
+ * Model calls themselves are no longer built here: they go through {@link ModelTransport},
+ * which speaks OpenAI-compatible / Anthropic / Gemini behind one frame shape, and the target
+ * comes from the catalogue's {@link ModelResolutionPort}. This adapter owns only the token
+ * authority, the retry/timeout policy and the wire formats the sandbox already parses.
  */
 
 /** Default timeout for a single model request (ms), overridable via env. */
@@ -81,43 +100,10 @@ export interface SandboxProxyTokenClaims {
   expiresAtSec: number;
 }
 
-/** The effective endpoint and key for one call, after the dialog's settings are applied. */
-export interface LlmCredentialSnapshot {
-  baseUrl: string;
-  apiKey: string;
-  defaultModel: string;
-  /** The folded advanced block for the agent role; empty when the dialog left it blank. */
-  advancedParams?: Record<string, unknown>;
-  /**
-   * The fast-text role's own endpoint, key and model.
-   *
-   * Absent means "inherit the agent's", which is the rule the dialog states. A fast step is
-   * usually a cheap summarising turn on a different provider, so resolving it through the
-   * agent's key would send that step to a model the operator never chose for it.
-   */
-  fastTextBaseUrl?: string;
-  fastTextApiKey?: string;
-  fastTextModel?: string;
-  fastTextAdvancedParams?: Record<string, unknown>;
-  imageModel: string;
-  /**
-   * The image channel's own endpoint and key, when it is configured separately.
-   *
-   * Absent means "inherit the agent's", which is the same rule the dialog states. A
-   * separate image provider is common — a hosted image API next to a text model — so
-   * forcing both through one key would make the channel unusable in that setup.
-   */
-  imageBaseUrl?: string;
-  imageApiKey?: string;
-}
-
-
 export interface SelfhostLlmGatewayOptions {
   /**
-   * Text config plus the image channel's model.
-   *
-   * Images go to `images/generations` on the same base URL with the same key: there is no
-   * separate image endpoint, only a model override.
+   * The environment channel, used as the zero-configuration fallback when no catalogue is
+   * injected (unit tests, and a deployment that has never opened the settings centre).
    */
   llm: LlmConfig & { imageModel: string };
   /** Root secret; the proxy-token subkey is derived from it. */
@@ -129,15 +115,19 @@ export interface SelfhostLlmGatewayOptions {
    */
   proxyTokenTtlSec: number;
   /**
-   * Where the effective endpoint and key come from at call time.
+   * Where a model reference resolves to a callable target (Issue #62).
    *
-   * The dialog writes to `provider_credentials`, so a gateway built only from
-   * `options.llm` would keep using whatever the process started with and silently ignore
-   * every key an operator saved. Resolving per call is what makes the saved key the one
-   * that runs; absent, the environment values stay authoritative (tests, and a deployment
-   * that has never opened the dialog).
+   * Absent falls back to an environment-only catalogue built from `options.llm`, which is what
+   * keeps this adapter usable in pure unit tests and in a deployment with no settings rows.
    */
-  resolveCredentials?: () => Promise<LlmCredentialSnapshot | null>;
+  resolution?: ModelResolutionPort;
+  /**
+   * Decrypt the credential for a reference. Absent pairs with the environment-only fallback;
+   * the two are always supplied together by `deps.ts`.
+   */
+  resolveSecret?: (ref: string) => Promise<TransportSecret | null>;
+  /** The three-protocol transport; defaults to one built from the injected fetch. */
+  transport?: ModelTransport;
   /** Injected for tests; defaults to the global fetch. */
   fetchImpl?: typeof fetch;
   /**
@@ -192,8 +182,29 @@ export function createSelfhostLlmGateway(
   const modelRequestTimeoutMs = resolveModelRequestTimeoutMs();
   const imageRequestTimeoutMs = resolveImageRequestTimeoutMs();
 
+  // Credentials only ever come from the catalogue: the environment is one synthetic channel in
+  // it, not a second credential path this adapter could accidentally prefer.
+  const envCatalog: SelfhostModelCatalog | null =
+    options.resolution === undefined || options.resolveSecret === undefined
+      ? createEnvModelCatalog({
+          baseUrl: options.llm.baseUrl,
+          apiKey: options.llm.apiKey,
+          model: options.llm.defaultModel,
+          imageModel: options.llm.imageModel,
+        })
+      : null;
+  const resolution: ModelResolutionPort = options.resolution ?? envCatalog!;
+  const resolveSecret =
+    options.resolveSecret ?? ((ref: string) => envCatalog!.resolveSecret(ref));
+  const transport =
+    options.transport ??
+    createModelTransport({
+      ...(options.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+      ...(options.retryDelayMs === undefined ? {} : { retryDelayMs: options.retryDelayMs }),
+    });
+
   /** Transient upstream statuses worth retrying; 4xx (auth, bad request) are not. */
-  function isTransientStatus(status: number): boolean {
+  function isTransientStatus(status: number | undefined): boolean {
     return status === 429 || status === 502 || status === 503 || status === 504;
   }
 
@@ -235,84 +246,122 @@ export function createSelfhostLlmGateway(
     });
   }
 
+  /** A resolved call: the model to run, its secret, and the reasoning tier to ask for. */
+  interface ResolvedCall {
+    target: ModelTarget;
+    secret: TransportSecret;
+    reasoningEffort: ReasoningEffort;
+    temperature: number | undefined;
+    /** True for the light channel: the target's own default temperature must not apply. */
+    omitTemperature: boolean;
+  }
+
   /**
-   * Fetch an upstream request, silently retrying transient failures *before* any bytes are
-   * relayed downstream.
+   * Resolve a reference, falling back to the workspace default.
    *
-   * A network error (a fetch `TypeError`) or a transient status (429/502/503/504) is retried
-   * up to twice with a short jittered backoff. An `AbortError` from the caller's
-   * `AbortSignal.timeout` is never retried — the budget is spent, retrying would only extend
-   * it. A 400/401/403/404 is returned as-is so the caller fails fast with the real status.
-   * The response body of a retried status is cancelled so the connection is freed.
+   * A legacy wire model name (`config.model` written before the model centre existed) is not a
+   * `models.id`, so it does not resolve; falling back to the default language model keeps an old
+   * workflow running on the main agent's model instead of failing the step. Callers that care
+   * (the executors) add a visible note about it.
    */
-  async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
-    for (let attempt = 0; attempt <= MAX_UPSTREAM_RETRIES; attempt += 1) {
-      try {
-        const response = await fetchImpl(url, init);
-        if (response.ok || !isTransientStatus(response.status) || attempt === MAX_UPSTREAM_RETRIES) {
-          return response;
-        }
-        await response.body?.cancel().catch(() => undefined);
-      } catch (error) {
-        if (isAbortError(error, init.signal) || attempt === MAX_UPSTREAM_RETRIES) throw error;
-        // Any non-abort throw out of fetch is a network-level failure; fall through to retry.
-      }
-      await retryDelay(attempt, init.signal);
-      // The backoff wait may itself have been cut short by an abort; do not start another try
-      // against an already-aborted signal (P1-3).
-      const signal = init.signal;
-      if (signal !== null && signal !== undefined && signal.aborted) {
-        throw abortReason(signal);
-      }
+  async function resolveCall(params: {
+    modelRef: string;
+    light: boolean;
+    reasoningEffort?: ReasoningEffort;
+    temperature?: number;
+  }): Promise<ResolvedCall | null> {
+    let target: ModelTarget | null = null;
+    if (params.modelRef.trim() !== '') {
+      target = await resolution.resolve(params.modelRef.trim()).catch(() => null);
     }
-    // Unreachable: the loop returns or throws on its last iteration.
-    throw new Error('upstream request failed after retries');
-  }
+    if (target === null) target = await resolution.resolve('default:llm').catch(() => null);
+    if (target === null) return null;
+    const secret = await resolveSecret(target.modelId).catch(() => null);
+    if (secret === null) return null;
 
-  function signPayload(encodedPayload: string): string {
-    return hmacSha256Base64Url(tokenSecret, encodedPayload);
-  }
-
-  /**
-   * The endpoint, key and model to use right now.
-   *
-   * A resolver that throws or returns null is not an error: it means "nothing configured
-   * through the dialog", and the environment values are the answer. Failing the call
-   * instead would make a deployment that never opened the dialog stop working.
-   */
-  async function effective(): Promise<LlmCredentialSnapshot> {
-    const resolved = await options.resolveCredentials?.().catch(() => null);
-    if (resolved === null || resolved === undefined) {
-      return {
-        baseUrl: options.llm.baseUrl,
-        apiKey: options.llm.apiKey,
-        defaultModel: options.llm.defaultModel,
-        imageModel: options.llm.imageModel,
-      };
-    }
-    return resolved;
-  }
-
-  function upstreamUrl(path: string, baseUrl: string): string {
-    return `${baseUrl.replace(/\/+$/u, '')}/${path.replace(/^\/+/u, '')}`;
-  }
-
-  /**
-   * The folded advanced block, narrowed to what the wire accepts.
-   *
-   * The dialog stores whatever it sent as an opaque JSON blob, so narrowing here is what
-   * keeps a hand-edited row from smuggling arbitrary fields into an upstream request. An
-   * empty value means "do not send it": a provider that does not know `reasoning_effort`
-   * rejects the whole call rather than ignoring the field.
-   */
-  function advancedBody(params: Record<string, unknown> | undefined): Record<string, unknown> {
-    if (params === undefined) return {};
+    const light = params.light ? lightProfile(target) : null;
+    const reasoningEffort: ReasoningEffort =
+      params.reasoningEffort ??
+      light?.reasoningEffort ??
+      target.defaults.reasoningEffort ??
+      'default';
     return {
-      ...(typeof params.reasoningEffort === 'string' && params.reasoningEffort !== ''
-        ? { reasoning_effort: params.reasoningEffort }
-        : {}),
-      ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
+      target,
+      secret,
+      reasoningEffort,
+      // The lightweight channel never sends a temperature: on some protocols thinking and
+      // temperature are mutually exclusive, and the transport drops it there anyway.
+      temperature: light === null ? (params.temperature ?? target.defaults.temperature) : undefined,
+      omitTemperature: light !== null,
     };
+  }
+
+  /**
+   * Run a stream, retrying transient upstream failures that happen before any frame is relayed.
+   *
+   * Retrying after content has been relayed would duplicate it for the consumer, so only a clean
+   * attempt is retried. 4xx is never retried: the request itself is wrong. An abort — manual stop
+   * or an expired request budget — ends the loop immediately with the signal's own reason.
+   */
+  async function* streamWithRetry(
+    call: ResolvedCall,
+    request: { messages: unknown[]; tools?: unknown[]; signal: AbortSignal },
+  ): AsyncGenerator<TransportFrame, void, undefined> {
+    for (let attempt = 0; ; attempt += 1) {
+      let relayed = 0;
+      try {
+        for await (const frame of transport.stream(call.target, call.secret, {
+          messages: request.messages,
+          ...(request.tools === undefined ? {} : { tools: request.tools }),
+          ...(call.temperature === undefined ? {} : { temperature: call.temperature }),
+          ...(call.omitTemperature ? { omitTemperature: true } : {}),
+          reasoningEffort: call.reasoningEffort,
+          signal: request.signal,
+        })) {
+          // A stop can land mid-stream; do not dispatch a late delta to the caller (P1-3).
+          if (request.signal.aborted) break;
+          relayed += 1;
+          yield frame;
+        }
+        return;
+      } catch (error) {
+        if (request.signal.aborted) throw abortReason(request.signal);
+        if (isAbortError(error, request.signal)) throw error;
+        const info = upstreamErrorInfo(error);
+        const transient = info.statusCode === undefined || isTransientStatus(info.statusCode);
+        if (relayed > 0 || !transient || attempt >= MAX_UPSTREAM_RETRIES) {
+          throw upstreamError(error, call.secret);
+        }
+        await retryDelay(attempt, request.signal);
+      }
+    }
+  }
+
+  /** Redact a known credential/endpoint in addition to the credential-shaped patterns. */
+  function withKnownSecrets(text: string, secret: TransportSecret | null): string {
+    if (secret === null) return text;
+    return scrubKnownSecrets(text, [secret.apiKey, secret.baseUrl ?? '']);
+  }
+
+  /** Turn a transport throw into the operator-readable, scrubbed message this adapter always used. */
+  function upstreamError(error: unknown, secret: TransportSecret | null = null): Error {
+    if (error instanceof ModelTransportError) {
+      return new ModelTransportError(error.code, withKnownSecrets(error.message, secret), error.status);
+    }
+    const info = upstreamErrorInfo(error);
+    // Prefer the raw response body alone: it is what the old hand-written client printed, so
+    // the message reads `llm upstream responded <status>: <body>` rather than also prefixing
+    // the SDK's own English message (Issue #62 P1-6).
+    const rawDetail = info.responseBody ?? (info.statusCode === undefined ? info.text : '');
+    const detail = withKnownSecrets(scrubAnyRunText(rawDetail.slice(0, 512)), secret);
+    if (info.statusCode === undefined) {
+      const message =
+        detail === '' ? (error instanceof Error ? error.message : String(error)) : detail;
+      return new Error(message.startsWith('upstream ') ? message : `upstream request failed: ${message}`);
+    }
+    return new Error(
+      `llm upstream responded ${String(info.statusCode)}${detail === '' ? '' : `: ${detail}`}`,
+    );
   }
 
   function verifyToken(
@@ -341,6 +390,10 @@ export function createSelfhostLlmGateway(
     return { claims, expired };
   }
 
+  function signPayload(encodedPayload: string): string {
+    return hmacSha256Base64Url(tokenSecret, encodedPayload);
+  }
+
   /**
    * Verify and authorise a token (Issue #30). With `isJobActive` wired, the active-job
    * authority is checked unconditionally on every request: an unexpired token whose job is
@@ -364,83 +417,57 @@ export function createSelfhostLlmGateway(
 
   return {
     async invokeFastNode(params: InvokeFastNodeParams): Promise<InvokeFastNodeResult> {
-      const creds = await effective();
-      // A fast-text role with nothing configured falls back to the agent's endpoint and key,
-      // which is the dialog's stated rule. Only the model name and the advanced block are
-      // taken from that role, because those are what "仅指定模型" promised to change.
-      const useFastText = params.role === 'fast_text';
-      const baseUrl = (useFastText ? creds.fastTextBaseUrl : undefined) ?? creds.baseUrl;
-      const apiKey = (useFastText ? creds.fastTextApiKey : undefined) ?? creds.apiKey;
-      const model =
-        params.modelRef ||
-        (useFastText ? creds.fastTextModel : undefined) ||
-        creds.defaultModel;
-      const advanced = useFastText
-        ? (creds.fastTextAdvancedParams ?? creds.advancedParams)
-        : creds.advancedParams;
+      // `role: 'fast_text'` is the pre-#62 spelling of `profile: 'light'`; both mean "the default
+      // llm at its lowest reasoning tier", so the transition needs no second code path.
+      const light = params.profile === 'light' || params.role === 'fast_text';
+      const call = await resolveCall({
+        modelRef: params.modelRef,
+        light,
+        ...(params.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: params.reasoningEffort }),
+      });
+      if (call === null) {
+        throw new Error('还没有可用的模型凭据，请先在设置中心配置主 Agent 默认模型。');
+      }
 
       const combinedSignal =
         params.signal === undefined
           ? AbortSignal.timeout(modelRequestTimeoutMs)
           : AbortSignal.any([params.signal, AbortSignal.timeout(modelRequestTimeoutMs)]);
-      const response = await fetchWithRetry(upstreamUrl('chat/completions', baseUrl), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: params.messages,
-          stream: true,
-          stream_options: { include_usage: true },
-          // Legacy `budget.maxTokens` is deliberately ignored: no artificial output cap is
-          // sent, and the provider/model applies its own default.
-          ...advancedBody(advanced),
-        }),
-        // Combine the caller's cancellation with the per-request timeout: either aborts the
-        // upstream call (Issue #35). `AbortSignal.any` needs at least one signal; the timeout
-        // is always present, and the caller signal is added only when supplied.
-        signal: combinedSignal,
-      });
-
-      if (!response.ok || response.body === null) {
-        const detail = await response.text().catch(() => '');
-        // Issue #33 WP5: an upstream error body can echo a credential or a referenced secret.
-        // Scrub before it is thrown back to the executor (which scrubs known values again on
-        // its own catch), so patterns never reach a caller error surface in the clear.
-        throw new Error(
-          `llm upstream responded ${response.status}${detail === '' ? '' : `: ${scrubAnyRunText(detail.slice(0, 512))}`}`,
-        );
-      }
 
       const pieces: string[] = [];
       const reasoningPieces: string[] = [];
       let usage: UsageReport = emptyUsage();
       let finishReason: string | undefined;
-      for await (const chunk of readOpenAiSse(response.body, combinedSignal)) {
-        // A stop can land mid-stream; do not dispatch a late delta to the caller (P1-3).
-        if (combinedSignal.aborted) break;
-        if (chunk.delta !== '') {
-          pieces.push(chunk.delta);
+
+      for await (const frame of streamWithRetry(call, {
+        messages: params.messages,
+        signal: combinedSignal,
+      })) {
+        if (frame.type === 'text') {
+          pieces.push(frame.delta);
           // Awaited on purpose: the caller persists each delta to the event log, and the
           // contract is that no delta is still in flight when the call resolves.
-          await params.onDelta(chunk.delta);
+          await params.onDelta(frame.delta);
         }
-        if (chunk.reasoning !== undefined && chunk.reasoning !== '') {
-          reasoningPieces.push(chunk.reasoning);
-          // Reasoning is kept out of `outputText` and forwarded on its own channel so a UI
-          // can show a thinking stream without polluting the answer (Issue #35).
-          if (params.onReasoning !== undefined) await params.onReasoning(chunk.reasoning);
+        if (frame.type === 'reasoning') {
+          reasoningPieces.push(frame.delta);
+          if (params.onReasoning !== undefined) await params.onReasoning(frame.delta);
         }
-        if (chunk.usage !== undefined) usage = chunk.usage;
-        if (chunk.finishReason !== undefined) finishReason = chunk.finishReason;
+        if (frame.type === 'usage') {
+          usage = {
+            ...usage,
+            promptTokens: frame.promptTokens ?? usage.promptTokens,
+            completionTokens: frame.completionTokens ?? usage.completionTokens,
+            modelCalls: 1,
+          };
+        }
+        if (frame.type === 'finish' && frame.reason !== null) finishReason = frame.reason;
       }
       // Surface a mid-stream abort to the caller with the signal's own reason: a manual stop
       // throws `AbortError`, an expired request budget throws `TimeoutError` (R1 P2).
-      if (combinedSignal.aborted) {
-        throw abortReason(combinedSignal);
-      }
+      if (combinedSignal.aborted) throw abortReason(combinedSignal);
 
       return {
         outputText: pieces.join(''),
@@ -492,74 +519,79 @@ export function createSelfhostLlmGateway(
         return new Response('bad request', { status: 400 });
       }
       const modelRef = typeof body.modelRef === 'string' ? body.modelRef : '';
-      const creds = await effective();
+      const tools =
+        Array.isArray(body.tools) && body.tools.length > 0 ? body.tools : undefined;
 
-      let upstream: Response;
-      try {
-        upstream = await fetchWithRetry(upstreamUrl('chat/completions', creds.baseUrl), {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            authorization: `Bearer ${creds.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: modelRef || creds.defaultModel,
-            messages: body.messages,
-            // Forwarded only when present: some providers reject an empty `tools` array.
-            ...(Array.isArray(body.tools) && body.tools.length > 0 ? { tools: body.tools } : {}),
-            stream: true,
-            stream_options: { include_usage: true },
-            // Same rule as invokeFastNode: legacy `claims.budget.maxTokens` (including tokens
-            // minted before this change) is ignored, so no `max_tokens` is sent.
-            ...advancedBody(creds.advancedParams),
-          }),
-          signal: AbortSignal.timeout(modelRequestTimeoutMs),
-        });
-      } catch (error) {
-        // A persistent network failure is reported as an SSE `{ error }` frame, the same shape
-        // an upstream 4xx/5xx produces, so the sandbox parser reports a model error rather than
-        // receiving a bare HTTP 500 it cannot decode.
-        const detail = error instanceof Error ? error.message : String(error);
-        return sseResponse(async function* networkFailure() {
-          yield { error: scrubRunText(claims.runId, `upstream request failed: ${detail.slice(0, 512)}`) };
+      // A sandbox step is always the agent channel (#63 adds per-step claims). Credential lookup
+      // happens per request so a key saved in the dialog applies without a restart.
+      const call = await resolveCall({ modelRef, light: false }).catch(() => null);
+      if (call === null) {
+        return sseResponse(async function* noModel() {
+          yield {
+            error: scrubRunText(
+              claims.runId,
+              '还没有可用的模型凭据，请先在设置中心配置主 Agent 默认模型。',
+            ),
+          };
         });
       }
 
-      if (!upstream.ok || upstream.body === null) {
-        const detail = await upstream.text().catch(() => '');
-        return sseResponse(async function* relayError() {
-          yield { error: scrubRunText(claims.runId, `upstream ${upstream.status}: ${detail.slice(0, 512)}`) };
-        });
-      }
-
+      const signal = AbortSignal.timeout(modelRequestTimeoutMs);
       return sseResponse(async function* relay() {
         let completionTokens = 0;
         let promptTokens = 0;
         let sawUsage = false;
         let sawToolCalls = false;
-        for await (const chunk of readOpenAiSse(upstream.body as ReadableStream<Uint8Array>)) {
-          if (chunk.delta !== '') {
-            yield { delta: chunk.delta };
+        let finishReason: string | undefined;
+        try {
+          for await (const frame of streamWithRetry(call, {
+            messages: body.messages as unknown[],
+            ...(tools === undefined ? {} : { tools }),
+            signal,
+          })) {
+            switch (frame.type) {
+              case 'text':
+                yield { delta: frame.delta };
+                break;
+              case 'toolCalls':
+                sawToolCalls = true;
+                // Fragments are relayed verbatim: the sandbox keys them by provider index and
+                // assembles each call only once its arguments are complete.
+                yield { toolCalls: frame.parts };
+                break;
+              case 'usage':
+                sawUsage = true;
+                promptTokens = frame.promptTokens ?? promptTokens;
+                completionTokens = frame.completionTokens ?? completionTokens;
+                break;
+              case 'finish':
+                if (frame.reason !== null) {
+                  finishReason = frame.reason;
+                  yield { finishReason: frame.reason };
+                }
+                break;
+              case 'reasoning':
+                // Reasoning deltas are dropped here: the sandbox frame format has no field for
+                // them, and widening it would change `proxy-stream.ts` byte-for-byte.
+                break;
+            }
           }
-          if (chunk.toolCalls !== undefined) {
-            sawToolCalls = true;
-            yield { toolCalls: chunk.toolCalls };
-          }
-          if (chunk.finishReason !== undefined) {
-            yield { finishReason: chunk.finishReason };
-          }
-          if (chunk.usage !== undefined) {
-            sawUsage = true;
-            promptTokens = chunk.usage.promptTokens;
-            completionTokens = chunk.usage.completionTokens;
-          }
+        } catch (error) {
+          // A persistent network failure is reported as an SSE `{ error }` frame, the same shape
+          // an upstream 4xx/5xx produces, so the sandbox parser reports a model error rather than
+          // receiving a bare HTTP 500 it cannot decode.
+          yield { error: scrubRunText(claims.runId, errorMessage(error, call.secret)) };
+          return;
         }
         if (sawUsage) {
           // Kept: `proxy-stream.ts` fills `message.usage` from this frame, which the cost
           // readout and `measureMetrics` depend on.
           yield { usage: { promptTokens, completionTokens } };
         }
-        yield { done: true, ...(sawToolCalls ? { finishReason: 'tool_calls' } : {}) };
+        yield {
+          done: true,
+          ...(sawToolCalls ? { finishReason: 'tool_calls' } : finishReason === undefined ? {} : { finishReason }),
+        };
       });
     },
 
@@ -578,15 +610,15 @@ export function createSelfhostLlmGateway(
         prompt?: unknown;
         size?: unknown;
         referencePaths?: unknown;
+        imageModelRef?: unknown;
       } | null;
       if (body === null || typeof body.prompt !== 'string' || body.prompt.trim() === '') {
         return new Response('bad request', { status: 400 });
       }
-      // Issue #33 P1-7: the image tool sends reference image paths, but the OpenAI
-      // `images/generations` protocol this gateway speaks has no reference-image input. Silently
-      // dropping them (the old behaviour) made a "generate from my logo" call invent an image
-      // with no logo and report success. Fail loudly with a clear, scrubbed degradation message
-      // instead, so the skill (and the operator) know the reference was not honoured.
+      // Issue #33 P1-7: the image tool sends reference image paths, but neither
+      // `images/generations` nor Gemini's image model path takes reference images here.
+      // Silently dropping them (the old behaviour) made a "generate from my logo" call invent an
+      // image with no logo and report success. Fail loudly with a clear, scrubbed message instead.
       const referencePaths = Array.isArray(body.referencePaths)
         ? body.referencePaths.filter(
             (value): value is string => typeof value === 'string' && value.trim() !== '',
@@ -596,7 +628,7 @@ export function createSelfhostLlmGateway(
         return imageFailure(
           scrubRunText(
             claims.runId,
-            '当前图像生成协议（images/generations）不支持参考图（referencePaths），无法按参考图生成；请移除参考图后重试。',
+            '当前图像生成协议不支持参考图（referencePaths），无法按参考图生成；请移除参考图后重试。',
           ),
           501,
         );
@@ -605,57 +637,68 @@ export function createSelfhostLlmGateway(
       // support is a hard 400, while omitting it lets the provider use its own default.
       const size = typeof body.size === 'string' && body.size !== '' ? body.size : undefined;
 
-      const creds = await effective();
-      const imageBase = creds.imageBaseUrl ?? creds.baseUrl;
-      const imageKey = creds.imageApiKey ?? creds.apiKey;
-      const upstream = await fetchImpl(upstreamUrl('images/generations', imageBase), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${imageKey}`,
-        },
-        body: JSON.stringify({
-          model: creds.imageModel,
-          prompt: body.prompt,
-          n: 1,
-          ...(size === undefined ? {} : { size }),
-          response_format: 'b64_json',
-        }),
-        signal: AbortSignal.timeout(imageRequestTimeoutMs),
-      });
-
-      if (!upstream.ok) {
-        const detail = await upstream.text().catch(() => '');
+      const imageRef =
+        typeof body.imageModelRef === 'string' && body.imageModelRef.trim() !== ''
+          ? body.imageModelRef.trim()
+          : 'default:image';
+      const resolved = await resolution.resolve(imageRef).catch(() => null);
+      const secret =
+        resolved === null ? null : await resolveSecret(resolved.modelId).catch(() => null);
+      if (resolved === null || secret === null) {
         return imageFailure(
           scrubRunText(
             claims.runId,
-            `image upstream responded ${upstream.status}: ${detail.slice(0, 512)}`,
+            '还没有可用的生图模型，请先在设置中心配置默认生图模型。',
           ),
         );
       }
 
-      const payload = (await upstream.json().catch(() => null)) as {
-        data?: Array<{ b64_json?: unknown }>;
-      } | null;
-      const encoded = payload?.data?.[0]?.b64_json;
-      if (typeof encoded !== 'string' || encoded === '') {
-        // A 200 with no image is a failure, not an empty picture: returning one would hand
-        // the Skill a zero-byte PNG and hide a broken image model behind a blank card.
-        const detail = JSON.stringify(payload).slice(0, 512);
+      try {
+        const image = await transport.generateImage(resolved, secret, {
+          prompt: body.prompt,
+          ...(size === undefined ? {} : { size }),
+          timeoutMs: imageRequestTimeoutMs,
+        });
+        // The sandbox tool speaks the OpenAI images shape, so the decoded bytes are wrapped
+        // back into it rather than teaching the tool a second response shape.
+        return new Response(JSON.stringify({ data: [{ b64_json: image.b64 }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      } catch (error) {
+        if (error instanceof ModelTransportError && error.code === 'kind_unsupported') {
+          return imageFailure(
+            withKnownSecrets(scrubRunText(claims.runId, error.message), secret),
+            501,
+          );
+        }
         return imageFailure(
-          `image upstream responded ${upstream.status} without data[0].b64_json: ${detail}`,
+          withKnownSecrets(
+            scrubRunText(claims.runId, error instanceof Error ? error.message : String(error)),
+            secret,
+          ),
         );
       }
-
-      // The sandbox tool speaks the OpenAI images shape, so the decoded bytes are wrapped
-      // back into it rather than teaching the tool a second response shape.
-      const bytes = Buffer.from(encoded, 'base64');
-      return new Response(JSON.stringify({ data: [{ b64_json: bytes.toString('base64') }] }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
     },
   };
+}
+
+/** The scrubbed, single-line description of a failed upstream call. */
+function errorMessage(error: unknown, secret: TransportSecret | null = null): string {
+  const scrub = (text: string): string =>
+    secret === null ? text : scrubKnownSecrets(text, [secret.apiKey, secret.baseUrl ?? '']);
+  if (error instanceof ModelTransportError) return scrub(error.message);
+  const info = upstreamErrorInfo(error);
+  // The old hand-written client printed the response body alone; prefer it over the SDK's
+  // English message so the frame reads `upstream <status>: <body>` (Issue #62 P1-6).
+  const raw = info.responseBody ?? info.text;
+  if (info.statusCode !== undefined) {
+    const detail = raw.trim() === '' ? '' : `: ${scrub(raw.slice(0, 512))}`;
+    return `upstream ${String(info.statusCode)}${detail}`;
+  }
+  const detail =
+    raw.trim() === '' ? (error instanceof Error ? error.message : String(error)) : raw;
+  return `upstream request failed: ${scrub(detail.slice(0, 512))}`;
 }
 
 function imageFailure(message: string, status = 502): Response {
@@ -663,177 +706,6 @@ function imageFailure(message: string, status = 502): Response {
     status,
     headers: { 'content-type': 'application/json' },
   });
-}
-
-/** One tool-call fragment exactly as the provider streams it. */
-interface OpenAiToolCallDelta {
-  index: number;
-  id?: string;
-  name?: string;
-  argumentsDelta?: string;
-}
-
-interface OpenAiChunk {
-  delta: string;
-  /** Reasoning/thinking delta, when the provider streams one (`reasoning_content`/`reasoning`/`thinking`). */
-  reasoning?: string;
-  toolCalls?: OpenAiToolCallDelta[];
-  finishReason?: string;
-  usage?: UsageReport;
-}
-
-/**
- * Parse an OpenAI-compatible SSE stream into deltas.
- *
- * Frames are `\n\n`-separated and a trailing partial frame stays buffered: a provider that
- * flushes mid-frame must not turn into a parse error.
- */
-async function* readOpenAiSse(
-  body: ReadableStream<Uint8Array>,
-  signal?: AbortSignal,
-): AsyncGenerator<OpenAiChunk, void, undefined> {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let aborted = false;
-
-  // Explicitly cancel the reader the instant the caller aborts — do not rely on the underlying
-  // fetch surfacing the abort from a blocking read (P1-3, Spec §1.6).
-  const onAbort = (): void => {
-    aborted = true;
-    void reader.cancel().catch(() => undefined);
-  };
-  if (signal !== undefined) {
-    if (signal.aborted) {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-      return;
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
-
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done || aborted) break;
-      if (value !== undefined) buffer += decoder.decode(value, { stream: true });
-
-      let separator = buffer.indexOf('\n\n');
-      while (separator !== -1) {
-        if (aborted) break;
-        const frame = buffer.slice(0, separator);
-        buffer = buffer.slice(separator + 2);
-        separator = buffer.indexOf('\n\n');
-        const chunk = parseOpenAiFrame(frame);
-        if (chunk !== null) yield chunk;
-      }
-    }
-    if (!aborted) {
-      const tail = parseOpenAiFrame(buffer);
-      if (tail !== null) yield tail;
-    }
-  } finally {
-    if (signal !== undefined) signal.removeEventListener('abort', onAbort);
-    try {
-      reader.releaseLock();
-    } catch {
-      // The reader may already be released/cancelled; nothing to do.
-    }
-  }
-}
-
-function parseOpenAiFrame(frame: string): OpenAiChunk | null {
-  const dataLines = frame
-    .split('\n')
-    .filter((line) => line.startsWith('data:'))
-    .map((line) => line.slice('data:'.length).trim());
-  if (dataLines.length === 0) return null;
-  const payload = dataLines.join('\n');
-  if (payload === '[DONE]') return null;
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== 'object' || parsed === null) return null;
-
-  const record = parsed as {
-    choices?: Array<{
-      delta?: {
-        content?: unknown;
-        tool_calls?: unknown;
-        reasoning_content?: unknown;
-        reasoning?: unknown;
-        thinking?: unknown;
-      };
-      finish_reason?: unknown;
-    }>;
-    usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } | null;
-  };
-  const choice = record.choices?.[0];
-  const delta = choice?.delta?.content;
-  const usage = record.usage;
-  const chunk: OpenAiChunk = { delta: typeof delta === 'string' ? delta : '' };
-
-  // Reasoning/thinking arrives under one of three vendor-specific keys. Take the first
-  // non-empty string; a model that streams none simply never sets it (honest fallback).
-  const reasoningFields = [
-    choice?.delta?.reasoning_content,
-    choice?.delta?.reasoning,
-    choice?.delta?.thinking,
-  ];
-  for (const candidate of reasoningFields) {
-    if (typeof candidate === 'string' && candidate !== '') {
-      chunk.reasoning = candidate;
-      break;
-    }
-  }
-
-  // Tool calls arrive as fragments: the first carries id and name, the rest only append
-  // to `arguments`. They must be relayed verbatim — dropping them leaves the model with
-  // no way to call a tool, and it degrades into printing call syntax as text.
-  const rawCalls = choice?.delta?.tool_calls;
-  if (Array.isArray(rawCalls)) {
-    const calls: OpenAiToolCallDelta[] = [];
-    for (const raw of rawCalls) {
-      if (typeof raw !== 'object' || raw === null) continue;
-      const entry = raw as {
-        index?: unknown;
-        id?: unknown;
-        function?: { name?: unknown; arguments?: unknown };
-      };
-      const index = typeof entry.index === 'number' ? entry.index : 0;
-      const call: OpenAiToolCallDelta = { index };
-      if (typeof entry.id === 'string') call.id = entry.id;
-      if (typeof entry.function?.name === 'string') call.name = entry.function.name;
-      if (typeof entry.function?.arguments === 'string') {
-        call.argumentsDelta = entry.function.arguments;
-      }
-      calls.push(call);
-    }
-    if (calls.length > 0) chunk.toolCalls = calls;
-  }
-  if (typeof choice?.finish_reason === 'string' && choice.finish_reason !== '') {
-    chunk.finishReason = choice.finish_reason;
-  }
-  // Providers send `"usage": null` on ordinary content chunks, not just omitting it.
-  // Testing only for `undefined` let that null through to a `.prompt_tokens` read and
-  // killed the run mid-stream with "Cannot read properties of null".
-  if (typeof usage === 'object' && usage !== null) {
-    chunk.usage = {
-      promptTokens: toNumber(usage.prompt_tokens),
-      completionTokens: toNumber(usage.completion_tokens),
-      sandboxSeconds: 0,
-      modelCalls: 1,
-    };
-  }
-  return chunk;
-}
-
-function toNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
 function emptyUsage(): UsageReport {

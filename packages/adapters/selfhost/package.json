@@ -15,9 +15,13 @@
     "build": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "4.0.120",
+    "@ai-sdk/google": "4.0.139",
+    "@ai-sdk/openai-compatible": "3.0.105",
     "@napi-rs/canvas": "1.2.1",
     "@secondloop/core": "workspace:*",
     "@secondloop/db": "workspace:*",
+    "ai": "7.1.5",
     "drizzle-orm": "0.45.4",
     "inngest": "4.27.0",
     "playwright-core": "1.55.0",

@@ -2,9 +2,22 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Hono } from 'hono';
-import { encryptSecret } from '@secondloop/adapters-selfhost';
+import {
+  createEnvModelCatalog,
+  encryptSecret,
+  clearRunSecrets,
+  registerRunSecret,
+  type SelfhostModelCatalog,
+} from '@secondloop/adapters-selfhost';
 import { allowsMetaSkill, applyMutations, buildSharedContextForAgent } from '@secondloop/core';
-import type { GraphIR, GraphMutation, ProvenanceSkill, SkillSummary, StepNode } from '@secondloop/core';
+import type {
+  GraphIR,
+  GraphMutation,
+  ModelTarget,
+  ProvenanceSkill,
+  SkillSummary,
+  StepNode,
+} from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import {
@@ -18,6 +31,7 @@ import {
   safeAdvancedParams,
   buildSystemPrompt,
   createWorkflowAgentTools,
+  logAgentError,
   validateMutationStructure,
   type ChatSnapshot,
 } from './agent-chat.js';
@@ -722,6 +736,48 @@ describe('website account connections', () => {
   });
 });
 
+/**
+ * A catalogue that resolves one hand-built target and its credential.
+ *
+ * Only the members the chat route touches are implemented; the rest would be the settings centre.
+ */
+function catalogForTarget(
+  target: ModelTarget,
+  secret: { apiKey: string; baseUrl: string },
+): SelfhostModelCatalog {
+  return {
+    writable: true,
+    resolve: async (ref: string) =>
+      ref === 'default:llm' || ref === target.modelId ? target : null,
+    capabilities: async () => target.capabilities,
+    ready: async () => [],
+    resolveSecret: async () => secret,
+  } as unknown as SelfhostModelCatalog;
+}
+
+/** A catalogue whose default llm speaks Anthropic at the loopback mock. */
+function anthropicCatalog(baseUrl: string): SelfhostModelCatalog {
+  const target: ModelTarget = {
+    modelId: 'anthropic-model',
+    providerId: 'anthropic-provider',
+    providerName: 'Anthropic mock',
+    modelKey: 'claude-sonnet-4-5',
+    displayName: 'Claude',
+    kind: 'llm',
+    protocol: 'anthropic',
+    capabilities: {
+      vision: 'unknown',
+      toolCall: true,
+      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      inputModalities: ['text'],
+      outputModalities: ['text'],
+    },
+    defaults: {},
+    enabled: true,
+  };
+  return catalogForTarget(target, { apiKey: 'sk-ant-test', baseUrl });
+}
+
 /* ---------- route ---------- */
 
 const DRAFT = {
@@ -756,6 +812,7 @@ function makeDeps(overrides: {
   apiKey: string;
   db?: Dependencies['db'];
   browserProfileStore?: Dependencies['browserProfileStore'];
+  catalog?: SelfhostModelCatalog;
 }): Dependencies {
   return {
     config: {
@@ -767,6 +824,16 @@ function makeDeps(overrides: {
       skillsRoot: '/definitely/not/a/skills/dir',
     },
     db: overrides.db ?? chainDb(),
+    // Issue #62: the agent chat resolves its model through the catalogue. The env-only catalogue
+    // is the zero-configuration path the mock upstream stands in for.
+    catalog:
+      overrides.catalog ??
+      createEnvModelCatalog({
+        baseUrl: overrides.baseUrl,
+        apiKey: overrides.apiKey,
+        model: 'ux-mock',
+        imageModel: 'img',
+      }),
     auth: { verifyRequest: async () => (overrides.verified ? { actorId: 'operator' } : null) },
     workbench: { load: async () => DRAFT },
     workflows: { latest: async () => null },
@@ -792,7 +859,9 @@ const USER_MESSAGE = {
 
 describe('POST /workbench/agent/chat', () => {
   let server: ReturnType<typeof createServer>;
+  let anthropicServer: ReturnType<typeof createServer>;
   let baseURL = '';
+  let anthropicBaseURL = '';
   let lastBody = '';
 
   beforeAll(async () => {
@@ -819,10 +888,54 @@ describe('POST /workbench/agent/chat', () => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address() as AddressInfo;
     baseURL = `http://127.0.0.1:${String(address.port)}/v1`;
+
+    // The Anthropic wire is a different protocol on the same transport; one text block proves the
+    // chat path is no longer gated on an OpenAI-only credential.
+    anthropicServer = createServer((request, response) => {
+      request.resume();
+      request.on('end', () => {
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const frames = [
+          {
+            type: 'message_start',
+            message: {
+              id: 'msg_chat',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-5',
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 4, output_tokens: 1 },
+            },
+          },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'text_delta', text: '正在查看工作流' },
+          },
+          { type: 'content_block_stop', index: 0 },
+          {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 4 },
+          },
+          { type: 'message_stop' },
+        ];
+        for (const frame of frames) {
+          response.write(`data: ${JSON.stringify(frame)}\n\n`);
+        }
+        response.end();
+      });
+    });
+    await new Promise<void>((resolve) => anthropicServer.listen(0, '127.0.0.1', resolve));
+    anthropicBaseURL = `http://127.0.0.1:${String((anthropicServer.address() as AddressInfo).port)}/v1`;
   });
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => anthropicServer.close(() => resolve()));
   });
 
   function app(deps: Dependencies): Hono {
@@ -866,24 +979,21 @@ describe('POST /workbench/agent/chat', () => {
     expect(body.error).toBe('invalid_scope');
   });
 
-  it('answers 400 for a non-OpenAI protocol credential', async () => {
-    const db = rowDb([
-      {
-        provider: 'agent',
-        protocol: 'anthropic',
-        baseUrl: 'https://example.test/v1',
-        defaultModel: 'claude',
-        apiKeyCiphertext: encryptSecret('secret', 'sk-test'),
-        inheritAgent: false,
-        advancedParamsJson: {},
-      },
-    ]);
-    const response = await app(makeDeps({ verified: true, baseUrl: '', apiKey: '', db })).request(
-      chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }),
-    );
-    expect(response.status).toBe(400);
-    const body = (await response.json()) as { error: string };
-    expect(body.error).toBe('unsupported_protocol');
+  it('streams an Anthropic model instead of answering unsupported_protocol', async () => {
+    const response = await app(
+      makeDeps({
+        verified: true,
+        baseUrl: '',
+        apiKey: '',
+        catalog: anthropicCatalog(anthropicBaseURL),
+      }),
+    ).request(chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }));
+
+    // Issue #62 removed the old "only OpenAI-compatible is wired" 400: every protocol is live.
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    expect(body).toContain('正在查看工作流');
+    expect(body).not.toContain('unsupported_protocol');
   });
 
   it('resumes after a cancelled turn that left an unfinished tool part', async () => {
@@ -918,7 +1028,28 @@ describe('POST /workbench/agent/chat', () => {
     expect(body.message).toMatch(/模型/u);
   });
 
-  it('forwards whitelisted advancedParams but never lets them override stream/tools', async () => {
+  it('sends the model defaults and ignores the legacy advancedParams blob', async () => {
+    const target: ModelTarget = {
+      modelId: 'agent-defaults-model',
+      providerId: 'agent-defaults-provider',
+      providerName: 'Agent mock',
+      modelKey: 'ux-mock',
+      displayName: 'Agent model',
+      kind: 'llm',
+      protocol: 'openai',
+      capabilities: {
+        vision: 'unknown',
+        toolCall: true,
+        reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+      defaults: { temperature: 0.25, reasoningEffort: 'high' },
+      enabled: true,
+    };
+    // The legacy blob is still stored for the `/api/settings` shim, but the chat no longer reads
+    // it: only the model's own defaults decide sampling, so a stored `stream:false` or `tools`
+    // key can no longer hijack the request.
     const db = rowDb([
       {
         provider: 'agent',
@@ -927,12 +1058,18 @@ describe('POST /workbench/agent/chat', () => {
         defaultModel: 'ux-mock',
         apiKeyCiphertext: encryptSecret('secret', 'sk-test'),
         inheritAgent: false,
-        advancedParamsJson: { temperature: 0.25, reasoningEffort: 'high', stream: false, tools: [] },
+        advancedParamsJson: { temperature: 0.9, reasoningEffort: 'low', stream: false, tools: [] },
       },
     ]);
-    const response = await app(makeDeps({ verified: true, baseUrl: '', apiKey: '', db })).request(
-      chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }),
-    );
+    const response = await app(
+      makeDeps({
+        verified: true,
+        baseUrl: '',
+        apiKey: '',
+        db,
+        catalog: catalogForTarget(target, { apiKey: 'sk-test', baseUrl: baseURL }),
+      }),
+    ).request(chatRequest({ graphId: 'graph-test', messages: [USER_MESSAGE] }));
     expect(response.status).toBe(200);
     await response.text();
 
@@ -944,7 +1081,7 @@ describe('POST /workbench/agent/chat', () => {
     };
     expect(sent.temperature).toBe(0.25);
     expect(sent.reasoning_effort).toBe('high');
-    // The whitelist must not have clobbered the transport's own fields.
+    // The transport's own fields are untouched by any stored blob.
     expect(sent.stream).toBe(true);
     expect(Array.isArray(sent.tools)).toBe(true);
   });
@@ -1620,5 +1757,25 @@ describe('agent-chat prompt — provenance rules (Issue #51)', () => {
     expect(rules).toContain('skillMarkdown');
     expect(rules).toContain('公共只读步骤');
     expect(rules).toContain('forkSkillVariant');
+  });
+});
+
+describe('logAgentError scrubbing (Issue #62 P1-8)', () => {
+  it('never logs a registered plaintext secret an upstream error echoes', async () => {
+    const { vi } = await import('vitest');
+    const key = '{{SECRET_5k3vzm2q}}';
+    registerRunSecret('run-log', key);
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      logAgentError(
+        Object.assign(new Error(`401 Incorrect API key provided: ${key}`), { statusCode: 401 }),
+      );
+      const serialized = spy.mock.calls.map((call) => JSON.stringify(call)).join('\n');
+      expect(serialized).not.toContain(key);
+      expect(serialized).toContain('***');
+    } finally {
+      spy.mockRestore();
+      clearRunSecrets('run-log');
+    }
   });
 });

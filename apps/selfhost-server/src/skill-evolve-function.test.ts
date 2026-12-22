@@ -483,7 +483,7 @@ describe('skill evolution engine', () => {
         expect(result.attempts).toBe(1);
         expect(result.summary).toContain('元素定位失败');
         expect(llmCalls).toHaveLength(1);
-        expect(llmCalls[0]?.role).toBe('fast_text');
+        expect(llmCalls[0]?.profile).toBe('light');
         expect(llmCalls[0]?.modelRef).toBe('');
         const prompt = String((llmCalls[0]?.messages[0] as { content?: unknown })?.content ?? '');
         expect(prompt).toContain('browser_extract');

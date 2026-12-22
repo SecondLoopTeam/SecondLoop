@@ -28,13 +28,10 @@ import type {
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
   NodeTraceResponse,
-  ProviderRole,
   SaveArtifactVersionRequest,
   SaveArtifactVersionResponse,
-  SaveSettingsRequest,
   SaveWorkbenchRequest,
   SaveWorkbenchResponse,
-  SaveSettingsResponse,
   SettingsResponse,
   SkillDetailResponse,
   SkillSummary,
@@ -45,8 +42,6 @@ import type {
   TrialScope,
   SteerRequest,
   RunView,
-  TestSettingsRequest,
-  TestSettingsResponse,
   UndoWorkbenchRequest,
   UndoWorkbenchResponse,
   WorkbenchState,
@@ -404,34 +399,6 @@ export function deleteWorkflow(graphId: string): Promise<ListWorkflowsResponse> 
 
 export function getSettings(): Promise<SettingsResponse> {
   return sendJson<SettingsResponse>('/settings', 'GET');
-}
-
-export function saveSettings(request: SaveSettingsRequest): Promise<SaveSettingsResponse> {
-  return sendJson<SaveSettingsResponse>('/settings', 'PUT', request);
-}
-
-/**
- * Probe one role's connectivity.
- *
- * It answers 200 with `ok: false` for a reachable-but-wrong key, rather than a 4xx: "the key
- * is wrong" is a successful test that produced a negative result, and conflating the two
- * would make the dialog unable to distinguish a bad key from a broken server.
- */
-/**
- * Probe one role's endpoint.
- *
- * `draft` is the dialog's current form values. Sending them is what makes the button answer
- * "does what I typed work" instead of "did what I saved last time work" — the difference
- * between catching a bad key before saving and finding out on the first real run.
- */
-export function testSettings(
-  role: ProviderRole,
-  draft?: TestSettingsRequest['draft'],
-): Promise<TestSettingsResponse> {
-  return sendJson<TestSettingsResponse>('/settings/test', 'POST', {
-    role,
-    ...(draft === undefined ? {} : { draft }),
-  });
 }
 
 /**

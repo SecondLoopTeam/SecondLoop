@@ -1,11 +1,11 @@
 import { useEffect, useRef } from 'react';
-import type { BrowserProfileSummary, ProviderRole, SettingsResponse } from '@secondloop/core';
+import type { BrowserProfileSummary } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import type { ThemePreference } from '../theme.js';
 import { AntiBotSettings } from './AntiBotSettings.js';
 import { BrowserProfilesTab } from './BrowserProfilesTab.js';
 import { EnvVariablesTab } from './EnvVariablesTab.js';
-import { SettingsDialog, type SettingsDraft } from './SettingsDialog.js';
+import { ModelCenterPanel } from './model-center/ModelCenterPanel.js';
 import { StorageSettings } from './StorageSettings.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
@@ -16,21 +16,8 @@ export interface SettingsCenterProps {
   section: SettingsSection;
   onSectionChange(section: SettingsSection): void;
   onClose(): void;
-  settings: SettingsResponse | null;
   theme: ThemePreference;
   onThemeChange(preference: ThemePreference): void;
-  onSave(role: ProviderRole, draft: SettingsDraft): void;
-  onSaveAll(drafts: Record<ProviderRole, SettingsDraft>): void;
-  onTest(role: ProviderRole, draft: SettingsDraft): void;
-  testState: Partial<
-    Record<
-      ProviderRole,
-      { busy: boolean; ok?: boolean; message?: string; supportsVision?: 'true' | 'false' | 'unknown' }
-    >
-  >;
-  firstRun: boolean;
-  busy: boolean;
-  error: string | null;
   browserProfiles: BrowserProfileSummary[];
   onReloadBrowserProfiles(): void | Promise<void>;
   focusProfileKey?: string;
@@ -206,7 +193,11 @@ export function SettingsCenter(props: SettingsCenterProps) {
           </aside>
 
           <main className="min-w-0 flex-1 overflow-y-auto bg-surface p-6">
-            <div className="mx-auto flex w-full max-w-[880px] flex-col gap-6">
+            <div
+              className={`mx-auto flex w-full flex-col gap-6 ${
+                props.section === 'models' ? 'max-w-[1040px]' : 'max-w-[880px]'
+              }`}
+            >
               {props.section === 'env' ? <EnvVariablesTab /> : null}
               {props.section === 'accounts' ? (
                 <BrowserProfilesTab
@@ -219,26 +210,7 @@ export function SettingsCenter(props: SettingsCenterProps) {
               ) : null}
               {props.section === 'proxy' ? <AntiBotSettings /> : null}
               {props.section === 'models' ? (
-                props.settings === null ? (
-                  <p className="font-body-sm text-body-sm text-text-secondary">正在加载模型凭据…</p>
-                ) : (
-                  <SettingsDialog
-                    embedded
-                    settings={props.settings}
-                    theme={props.theme}
-                    onThemeChange={props.onThemeChange}
-                    onSave={props.onSave}
-                    onSaveAll={props.onSaveAll}
-                    onTest={props.onTest}
-                    testState={props.testState}
-                    onClose={props.onClose}
-                    firstRun={props.firstRun}
-                    busy={props.busy}
-                    error={props.error}
-                    browserProfiles={props.browserProfiles}
-                    onReloadBrowserProfiles={props.onReloadBrowserProfiles}
-                  />
-                )
+                <ModelCenterPanel theme={props.theme} onThemeChange={props.onThemeChange} />
               ) : null}
               {props.section === 'storage' ? <StorageSettings /> : null}
             </div>

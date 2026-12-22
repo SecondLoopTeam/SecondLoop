@@ -961,10 +961,23 @@ export async function executeFastStep(
 ): Promise<NodeOutcome> {
   const step = context.planned.node;
   const configured = context.planned.effectiveConfig['model'];
-  // Empty unless the step pins one: the gateway resolves the role's configured model at
-  // call time, and filling in the boot-time default here would silently override a model
-  // the operator saved in the settings dialog.
-  const modelRef = typeof configured === 'string' ? configured : '';
+  // A step may pin a model from the provider/model centre (#62). Anything else — including a wire
+  // model name written before the model centre existed — is not a `models.id`, so it must not be
+  // passed through: the gateway would fail to resolve it. Falling back to the main agent's default
+  // model keeps an old workflow running, and the note tells the operator why their pin is gone.
+  let modelRef = '';
+  if (typeof configured === 'string' && configured.trim() !== '') {
+    const pinned = await deps.catalog?.resolve(configured.trim()).catch(() => null);
+    if (pinned === null || pinned === undefined) {
+      await context.emit('tool_update', {
+        toolName: 'model_binding',
+        status: 'warning',
+        message: '旧模型名不再生效，已使用主 Agent 默认模型',
+      });
+    } else {
+      modelRef = pinned.modelId;
+    }
+  }
 
   const startedAtMs = Date.now();
   let knownSecrets: string[] = [];
@@ -977,10 +990,9 @@ export async function executeFastStep(
     const result = await deps.llmGateway.invokeFastNode({
       actorId: deps.config.actorId,
       modelRef,
-      // A fast step is the workbench's own summarising turn, so it spends the operator's
-      // fast-text role when they configured one. The model ref above still wins when the
-      // step named a model explicitly.
-      role: 'fast_text',
+      // Issue #62/4B: a light step runs on the main agent's default llm at its *lowest* reasoning
+      // tier. The model ref above still wins when the step named a model explicitly.
+      profile: 'light',
       messages:
         skillBody === null ? messages : [{ role: 'system', content: skillBody }, ...messages],
       budget: budgetFor(context),
@@ -1202,13 +1214,14 @@ export async function startSandboxStep(
   const attempt = context.attempt;
 
   // Cap1 (Issue #25): the agent model's probed vision capability travels with the job so a
-  // known text-only model's container skips image blocks from the very first turn. It is
-  // resolved here (not at boot) for the same reason the model name is: a save is live.
-  const agentCredential =
-    deps.credentialResolver === undefined
+  // known text-only model's container skips image blocks from the very first turn. It is read
+  // from the model catalogue's resolved default llm (Issue #62 P1-4) — the same source the
+  // settings centre writes — so a save is live without a restart.
+  const agentTarget =
+    deps.catalog === undefined
       ? null
-      : await deps.credentialResolver.resolve('agent').catch(() => null);
-  const supportsVision = agentCredential?.supportsVision ?? 'unknown';
+      : await deps.catalog.resolve('default:llm').catch(() => null);
+  const supportsVision = agentTarget?.capabilities.vision ?? 'unknown';
 
   const budget = budgetFor(context);
 

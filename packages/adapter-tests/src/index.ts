@@ -18,6 +18,12 @@ export { describeDurableRunnerPortContract } from './durable-runner.suite.js';
 export type { LlmGatewayPortContractOptions } from './llm-gateway.suite.js';
 export { describeLlmGatewayPortContract } from './llm-gateway.suite.js';
 
+export type {
+  ModelTransportContractFixture,
+  ModelTransportContractOptions,
+} from './model-transport.suite.js';
+export { describeModelTransportContract } from './model-transport.suite.js';
+
 export type { AuthPortFixture } from './auth.suite.js';
 export { describeAuthPortContract } from './auth.suite.js';
 

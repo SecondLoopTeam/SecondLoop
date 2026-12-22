@@ -52,6 +52,10 @@ const MIGRATIONS = [
   // Issue #57 M1: seven proxy / anti-bot tables (nodes, pools, members, rules, bindings, probes,
   // plus the workspace-level browser_antibot_settings singleton).
   '0020_proxy_and_antibot.sql',
+  // Issue #62 provider/model centre: `providers`, `models`, `workspace_model_defaults` plus the
+  // legacy `provider_credentials` copy. The catalogue suite reads the real migration, so it must
+  // be applied here like every other schema source.
+  '0021_provider_catalog.sql',
 ];
 
 export interface TestDatabase {
@@ -162,6 +166,8 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0020 creates the seven proxy/anti-bot tables; guard on the LAST one (browser_antibot_settings)
   // so a database that already built the first six still gets the seventh on a re-run.
   '0020_proxy_and_antibot.sql': 'browser_antibot_settings',
+  // 0021 creates the provider catalogue tables; guard on `providers`.
+  '0021_provider_catalog.sql': 'providers',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

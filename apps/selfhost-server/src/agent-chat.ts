@@ -1,4 +1,9 @@
-import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import {
+  buildLanguageModel,
+  modelCallSettings,
+  scrubAnyRunText,
+  type TransportSecret,
+} from '@secondloop/adapters-selfhost';
 import { convertToModelMessages, isLoopFinished, safeValidateUIMessages, streamText, tool } from 'ai';
 import type { ToolSet, UIMessage } from 'ai';
 import { z } from 'zod';
@@ -38,7 +43,6 @@ import {
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
-import { createCredentialResolver, type ResolvedModel } from '@secondloop/adapters-selfhost';
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
 import { listSkillCatalog, provenanceSkillsFromSummaries } from './skills.js';
@@ -1458,12 +1462,13 @@ export function createWorkflowAgentTools(
 }
 
 /**
- * The request-body fields the dialog may tune, whitelisted.
+ * The request-body fields the legacy settings blob may tune, whitelisted.
  *
- * `advancedParams` is persisted as an opaque JSON blob; spreading it wholesale into the
- * outgoing body (as a first cut did) would let a stored `stream:false`, `tools` or `messages`
- * key hijack the AI SDK request. Only a small, explicit set of sampling knobs is forwarded,
- * and `reasoningEffort` is renamed to the OpenAI wire field it belongs to.
+ * Retained for the one-release `GET /api/settings` shim and its tests (#62 T1-C): the agent chat
+ * itself now reads the model's own defaults and the frozen {@link modelCallSettings}, so a
+ * hand-edited JSON blob can no longer smuggle a wire field into the request. Only a small,
+ * explicit set of sampling knobs was ever forwarded, and `reasoningEffort` was renamed to the
+ * OpenAI wire field it belonged to.
  */
 export function safeAdvancedParams(advanced: Record<string, unknown>): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
@@ -1474,20 +1479,6 @@ export function safeAdvancedParams(advanced: Record<string, unknown>): Record<st
     safe['reasoning_effort'] = advanced['reasoningEffort'];
   }
   return safe;
-}
-
-function buildModel(resolved: ResolvedModel) {
-  const advanced = safeAdvancedParams(resolved.advancedParams);
-  const provider = createOpenAICompatible({
-    name: 'secondloop-agent',
-    baseURL: resolved.baseUrl.replace(/\/+$/u, ''),
-    apiKey: resolved.apiKey,
-    includeUsage: true,
-    // Merge only the whitelisted sampling knobs; spread order keeps the transport's own
-    // `stream` / `messages` / `tools` authoritative.
-    transformRequestBody: (args) => ({ ...args, ...advanced }),
-  });
-  return provider(resolved.model);
 }
 
 /**
@@ -1573,7 +1564,7 @@ export function logAgentError(error: unknown): void {
       : error instanceof Error
         ? error.name
         : 'Error';
-  const message = error instanceof Error ? error.message : String(error);
+  const message = scrubAnyRunText(error instanceof Error ? error.message : String(error));
   console.error('[agent-chat] upstream error', { statusCode, name, message });
 }
 
@@ -1791,32 +1782,25 @@ export async function streamAgentChat(
     return Response.json({ error: 'no_draft', message: '该工作流草稿不存在。' }, { status: 404 });
   }
 
-  const resolver = createCredentialResolver({
-    db: deps.db,
-    workspaceId: deps.config.workspaceId,
-    signingSecret: deps.config.signingSecret,
-    env: {
-      baseUrl: deps.config.llm.baseUrl,
-      apiKey: deps.config.llm.apiKey,
-      model: deps.config.llm.defaultModel,
-      imageModel: deps.config.imageModel,
-    },
-  });
-  const resolved = await resolver.resolve('agent');
-  if (resolved === null) {
+  // The model comes from the provider/model centre (#62), never from a frozen boot config: a
+  // model or key saved in the settings centre applies to the very next turn.
+  const target = await deps.catalog?.resolve('default:llm').catch(() => null);
+  const secret: TransportSecret | null =
+    target === null || target === undefined || deps.catalog === undefined
+      ? null
+      : (await deps.catalog.resolveSecret(target.modelId).catch(() => null)) ?? null;
+  if (
+    target === null ||
+    target === undefined ||
+    secret === null ||
+    // A model with neither an endpoint nor a key is not callable: the transport refuses to build
+    // a provider for an empty base URL, and answering with a structured 400 is clearer than a 500.
+    (secret.baseUrl ?? '').trim() === ''
+  ) {
     return Response.json(
       {
         error: 'model_not_configured',
         message: '还没有可用的 Agent 模型凭据，请先在设置中填写 Base URL 与 API Key。',
-      },
-      { status: 400 },
-    );
-  }
-  if (resolved.protocol !== 'openai') {
-    return Response.json(
-      {
-        error: 'unsupported_protocol',
-        message: `当前仅支持 OpenAI 兼容协议的 Agent 模型（已配置为 ${resolved.protocol}）。`,
       },
       { status: 400 },
     );
@@ -1864,9 +1848,23 @@ export async function streamAgentChat(
     environmentSummaries ?? [],
     accountSummaries ?? [],
   );
+  // Every protocol now goes through the same transport: reasoning maps to its own wire field (or
+  // is omitted), and Anthropic always gets a `max_tokens` above its thinking budget.
+  const callSettings = modelCallSettings(
+    target,
+    target.defaults.reasoningEffort ?? 'default',
+    target.defaults.temperature,
+  );
   const result = streamText({
-    model: buildModel(resolved),
+    model: buildLanguageModel(target, secret),
     system: systemPrompt,
+    ...(callSettings.providerOptions === undefined
+      ? {}
+      : { providerOptions: callSettings.providerOptions as never }),
+    ...(callSettings.maxOutputTokens === undefined
+      ? {}
+      : { maxOutputTokens: callSettings.maxOutputTokens }),
+    ...(callSettings.temperature === undefined ? {} : { temperature: callSettings.temperature }),
     messages: modelMessages,
     tools: createWorkflowAgentTools(snapshot, toolContext),
     // No fixed step ceiling (Issue #30). The SDK's default is one step, so the explicit

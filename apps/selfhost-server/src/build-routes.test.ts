@@ -8,6 +8,7 @@ import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import type { BlackboardSnapshot, BuildJobRecord, GraphIR } from '@secondloop/core';
 import {
+  createEnvModelCatalog,
   createSelfhostBuildEventBus,
   createSelfhostBuildJobStore,
   registerRunSecret,
@@ -156,7 +157,7 @@ interface Harness {
 function makeHarness(
   db: PgDatabase<any>,
   gateway: { invokeFastNode: (params: any) => Promise<any> },
-  extra: { credentialResolver?: unknown; skillsRoot?: string } = {},
+  extra: { credentialResolver?: unknown; catalog?: unknown; skillsRoot?: string } = {},
 ): Harness {
   const store = createSelfhostBuildJobStore({ db: db as never });
   const bus = createSelfhostBuildEventBus({ db: db as never });
@@ -181,6 +182,7 @@ function makeHarness(
     ...(extra.credentialResolver === undefined
       ? {}
       : { credentialResolver: extra.credentialResolver }),
+    ...(extra.catalog === undefined ? {} : { catalog: extra.catalog }),
     buildJobs: store,
     buildEvents: bus,
     llmGateway: gateway,
@@ -831,17 +833,19 @@ describe('build job store in-process state (R1 P2)', () => {
 });
 
 describe('build jobs — async naming (Issue #41)', () => {
+  /**
+   * Issue #62: naming resolves through the catalogue, not the legacy role resolver.
+   *
+   * The env-only catalogue is exactly the "one channel, no database rows" shape these cases need
+   * and keeps the base URL under test control.
+   */
   function namingCred(baseUrl: string) {
-    return {
-      resolve: async () => ({
-        protocol: 'openai',
-        baseUrl,
-        apiKey: 'sk-test',
-        model: 'gpt-4o',
-        advancedParams: {},
-        supportsVision: 'unknown',
-      }),
-    };
+    return createEnvModelCatalog({
+      baseUrl,
+      apiKey: 'sk-test',
+      model: 'gpt-4o',
+      imageModel: '',
+    });
   }
 
   function stubNamingFetch(content: string, delayMs = 0): void {
@@ -849,9 +853,14 @@ describe('build jobs — async naming (Issue #41)', () => {
       'fetch',
       vi.fn(async () => {
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+        // The naming call streams through the shared transport, so the stub speaks SSE.
+        const frames =
+          `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n` +
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+          'data: [DONE]\n\n';
+        return new Response(frames, {
           status: 200,
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'text/event-stream' },
         });
       }),
     );
@@ -877,7 +886,7 @@ describe('build jobs — async naming (Issue #41)', () => {
         const harness = makeHarness(
           db,
           { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
-          { credentialResolver: namingCred('https://relay-timing-a.example/v1') },
+          { catalog: namingCred('https://relay-timing-a.example/v1') },
         );
         const app = createBuildRoutes(harness.deps);
         const res = await app.request(
@@ -903,7 +912,7 @@ describe('build jobs — async naming (Issue #41)', () => {
         const harness = makeHarness(
           db,
           { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
-          { credentialResolver: namingCred('https://relay-timing-b.example/v1') },
+          { catalog: namingCred('https://relay-timing-b.example/v1') },
         );
         const app = createBuildRoutes(harness.deps);
         const res = await app.request(
@@ -951,7 +960,7 @@ describe('build jobs — async naming (Issue #41)', () => {
               return { outputText: '', usage: emptyUsage };
             },
           },
-          { credentialResolver: namingCred('https://relay-abort-failed.example/v1') },
+          { catalog: namingCred('https://relay-abort-failed.example/v1') },
         );
         const job = await harness.store.create({
           workspaceId: 'ws-1',
@@ -990,7 +999,7 @@ describe('build jobs — async naming (Issue #41)', () => {
         const harness = makeHarness(
           db,
           { invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_REPLY), usage: emptyUsage }) },
-          { credentialResolver: namingCred('https://relay-stop-probe.example/v1') },
+          { catalog: namingCred('https://relay-stop-probe.example/v1') },
         );
         const job = await harness.store.create({
           workspaceId: 'ws-1',

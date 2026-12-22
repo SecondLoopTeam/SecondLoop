@@ -182,6 +182,58 @@ const DDL = [
     CONSTRAINT "skill_evolution_absorb_pool_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
   )`,
   `CREATE INDEX "skill_evolution_absorb_pool_pending_idx" ON "skill_evolution_absorb_pool" USING btree ("run_id","node_id","item_key","status")`,
+  // Issue #62 provider/model centre (migration 0021). Registered here so `withDb()` random
+  // schemas carry the new tables; the migration test does not depend on this file.
+  `CREATE TABLE "providers" (
+    "id" uuid DEFAULT gen_random_uuid() NOT NULL,
+    "workspace_id" text NOT NULL,
+    "name" text NOT NULL,
+    "protocol" text NOT NULL,
+    "base_url" text NOT NULL,
+    "api_key_ciphertext" text DEFAULT '' NOT NULL,
+    "enabled" boolean DEFAULT true NOT NULL,
+    "sort_order" integer DEFAULT 0 NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "providers_id_pk" PRIMARY KEY("id")
+  )`,
+  `CREATE UNIQUE INDEX "providers_workspace_name_idx" ON "providers" USING btree ("workspace_id","name")`,
+  `CREATE TABLE "models" (
+    "id" uuid DEFAULT gen_random_uuid() NOT NULL,
+    "workspace_id" text NOT NULL,
+    "provider_id" uuid NOT NULL,
+    "model_key" text NOT NULL,
+    "display_name" text NOT NULL,
+    "kind" text NOT NULL,
+    "protocol_override" text,
+    "capabilities_json" jsonb DEFAULT '{}'::jsonb NOT NULL,
+    "defaults_json" jsonb DEFAULT '{}'::jsonb NOT NULL,
+    "purpose_note" text,
+    "vision_state" text DEFAULT 'unknown' NOT NULL,
+    "enabled" boolean DEFAULT true NOT NULL,
+    "sort_order" integer DEFAULT 0 NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "models_id_pk" PRIMARY KEY("id"),
+    CONSTRAINT "models_provider_id_fk" FOREIGN KEY ("provider_id") REFERENCES "providers"("id") ON DELETE restrict
+  )`,
+  `CREATE UNIQUE INDEX "models_provider_key_kind_idx" ON "models" USING btree ("provider_id","model_key","kind")`,
+  `CREATE INDEX "models_workspace_kind_enabled_idx" ON "models" USING btree ("workspace_id","kind","enabled")`,
+  `CREATE TABLE "workspace_model_defaults" (
+    "workspace_id" text NOT NULL,
+    "llm_model_id" uuid,
+    "image_model_id" uuid,
+    "tts_model_id" uuid,
+    "asr_model_id" uuid,
+    "video_model_id" uuid,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "workspace_model_defaults_workspace_id_pk" PRIMARY KEY("workspace_id"),
+    CONSTRAINT "workspace_model_defaults_llm_model_id_fk" FOREIGN KEY ("llm_model_id") REFERENCES "models"("id") ON DELETE set null,
+    CONSTRAINT "workspace_model_defaults_image_model_id_fk" FOREIGN KEY ("image_model_id") REFERENCES "models"("id") ON DELETE set null,
+    CONSTRAINT "workspace_model_defaults_tts_model_id_fk" FOREIGN KEY ("tts_model_id") REFERENCES "models"("id") ON DELETE set null,
+    CONSTRAINT "workspace_model_defaults_asr_model_id_fk" FOREIGN KEY ("asr_model_id") REFERENCES "models"("id") ON DELETE set null,
+    CONSTRAINT "workspace_model_defaults_video_model_id_fk" FOREIGN KEY ("video_model_id") REFERENCES "models"("id") ON DELETE set null
+  )`,
 ];
 
 export type TestDb = PgDatabase<any>;

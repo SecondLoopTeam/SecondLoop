@@ -65,11 +65,37 @@ describe('llm gateway upstream error scrubbing', () => {
       gw.invokeFastNode({
         actorId: 'operator',
         modelRef: '',
-        messages: [],
+        messages: [{ role: 'user', content: 'hi' }],
         budget: { maxTokens: 10 },
         onDelta: async () => {},
       }),
     ).rejects.toThrow(/api_key=\*\*\*/);
+  });
+
+  it('scrubs a non-`sk-` known key a provider echoes back (Gemini/custom-relay shape)', async () => {
+    const nonSkKey = 'AIzaSyD-non-sk-key-1234567890';
+    const gw = gateway(
+      async () => new Response(`Incorrect API key provided: ${nonSkKey}`, { status: 401 }),
+    );
+    const token = await gw.issueSandboxProxyToken({
+      actorId: 'operator',
+      runId: 'run-scrub',
+      nodeId: 'node-a',
+      attempt: 1,
+      budget: { maxTokens: 100 },
+    });
+    registerRunSecret('run-scrub', nonSkKey);
+
+    const response = await gw.handleProxyRequest(
+      new Request('http://control.test/api/internal/llm', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+      }),
+    );
+    const body = await response.text();
+    expect(body).not.toContain(nonSkKey);
+    expect(body).toContain('***');
   });
 });
 

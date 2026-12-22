@@ -416,6 +416,9 @@ describe('danger fill button classes', () => {
     './shell/EdgeWarningPanel.tsx',
     './shell/SettingsDialog.tsx',
     './shell/WorkflowAgentPanelBody.tsx',
+    './shell/model-center/ProvidersSection.tsx',
+    './shell/model-center/ModelDrawer.tsx',
+    './shell/model-center/ModelLibrary.tsx',
     '../../../packages/ui-canvas/src/StepCard.tsx',
     '../../../packages/ui-canvas/src/ArtifactCard.tsx',
   ];
@@ -441,6 +444,43 @@ describe('danger fill button classes', () => {
         .filter((line) => line.includes('bg-danger-solid') && line.includes('text-white'));
       expect(solid.length, source).toBeGreaterThan(0);
     }
+  });
+});
+
+/**
+ * Issue #62 model centre: the channel-row 删除 and the drawer 删除模型 sit on the raised
+ * surface. In the dark theme the plain `--sl-danger` reads 3.89:1 there, so destructive action
+ * text must use `--sl-danger-ink` (already the AA ink), not the plain danger token.
+ */
+describe('destructive action ink (model centre)', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps --sl-danger-ink legible on --sl-surface-raised in %s', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(
+      contrast(token(block, '--sl-danger-ink'), token(block, '--sl-surface-raised')),
+    ).toBeGreaterThanOrEqual(MIN_STATUS_RATIO);
+  });
+
+  it('paints the channel-row delete and the drawer delete with text-danger-ink', () => {
+    const providers = readFileSync(
+      new URL('./shell/model-center/ProvidersSection.tsx', import.meta.url),
+      'utf8',
+    );
+    expect(providers).toContain('font-label-md text-label-md text-danger-ink');
+    const drawer = readFileSync(
+      new URL('./shell/model-center/ModelDrawer.tsx', import.meta.url),
+      'utf8',
+    );
+    expect(drawer).toContain('font-label-md text-label-md text-danger-ink');
+    const library = readFileSync(
+      new URL('./shell/model-center/ModelLibrary.tsx', import.meta.url),
+      'utf8',
+    );
+    expect(library).toContain('hover:text-danger-ink');
   });
 });
 

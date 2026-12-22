@@ -9,9 +9,13 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from 'drizzle-orm/pg-core';
 import type {
   ArtifactItem,
+  ModelCapabilities,
+  ModelKind,
+  ProviderProtocol,
   ProxyBindingState,
   ProxyEgressKind,
   ProxyHealth,
@@ -21,6 +25,7 @@ import type {
   ProxyProbeStage,
   ProxyProtocol,
   ProxyRuleScope,
+  ReasoningEffort,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
   SkillRunOutcome,
@@ -28,6 +33,7 @@ import type {
   SkillVariantOverride,
   SkillVariantPackage,
   TrialScope,
+  VisionState,
 } from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
@@ -1260,5 +1266,91 @@ export const browserAntibotSettings = pgTable('browser_antibot_settings', {
   /** Operator intent only; the effective desktop mode is still decided by `BROWSER_MODE`. */
   headfulModeAck: boolean('headful_mode_ack').notNull().default(false),
   humanizeDefault: boolean('humanize_default').notNull().default(false),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * A configured provider channel (Issue #62, migration 0021).
+ *
+ * One row per channel per workspace; `name` is unique within the workspace so two "OpenAI 官方"
+ * channels cannot be confused. The API key is stored only as ciphertext (`credential-crypto`'s
+ * AES-256-GCM, purpose `provider-credentials`), which is why it can be copied verbatim from the
+ * legacy `provider_credentials` table with no decryption during migration.
+ */
+export const providers = pgTable(
+  'providers',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    workspaceId: text('workspace_id').notNull(),
+    name: text('name').notNull(),
+    protocol: text('protocol').$type<ProviderProtocol>().notNull(),
+    baseUrl: text('base_url').notNull(),
+    apiKeyCiphertext: text('api_key_ciphertext').notNull().default(''),
+    enabled: boolean('enabled').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('providers_workspace_name_idx').on(table.workspaceId, table.name)],
+);
+
+/**
+ * One model under a provider (Issue #62, migration 0021).
+ *
+ * `kind` is one of the five frozen model kinds (2A), though only `llm`/`image` are exercised this
+ * cycle. `protocolOverride` is the single-model protocol override (1A): null means inherit the
+ * provider's protocol; a value lets one relay host mix protocols under one base URL + key.
+ * `capabilitiesJson`/`defaultsJson` are opaque JSON so the five-kind shape can grow without a
+ * migration. `visionState` is the three-state probe verdict, reset to `unknown` when the
+ * protocol/base URL/key/model id changes.
+ */
+export const models = pgTable(
+  'models',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    workspaceId: text('workspace_id').notNull(),
+    providerId: uuid('provider_id')
+      .notNull()
+      .references(() => providers.id, { onDelete: 'restrict' }),
+    modelKey: text('model_key').notNull(),
+    displayName: text('display_name').notNull(),
+    kind: text('kind').$type<ModelKind>().notNull(),
+    protocolOverride: text('protocol_override').$type<ProviderProtocol>(),
+    capabilitiesJson: jsonb('capabilities_json')
+      .$type<ModelCapabilities>()
+      .notNull()
+      .default({} as ModelCapabilities),
+    defaultsJson: jsonb('defaults_json')
+      .$type<{ reasoningEffort?: ReasoningEffort; temperature?: number }>()
+      .notNull()
+      .default({}),
+    purposeNote: text('purpose_note'),
+    visionState: text('vision_state').$type<VisionState>().notNull().default('unknown'),
+    enabled: boolean('enabled').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('models_provider_key_kind_idx').on(table.providerId, table.modelKey, table.kind),
+    index('models_workspace_kind_enabled_idx').on(table.workspaceId, table.kind, table.enabled),
+  ],
+);
+
+/**
+ * The workspace's default model per kind (Issue #62, migration 0021).
+ *
+ * One row per workspace. `llmModelId` is application-required but not enforced here; the other
+ * four are reserved (2A) and stay null this cycle. `on delete set null` means deleting a model
+ * clears the default rather than blocking the delete — letting the route surface a clear
+ * "default required" error is friendlier than a foreign-key failure.
+ */
+export const workspaceModelDefaults = pgTable('workspace_model_defaults', {
+  workspaceId: text('workspace_id').primaryKey(),
+  llmModelId: uuid('llm_model_id').references(() => models.id, { onDelete: 'set null' }),
+  imageModelId: uuid('image_model_id').references(() => models.id, { onDelete: 'set null' }),
+  ttsModelId: uuid('tts_model_id').references(() => models.id, { onDelete: 'set null' }),
+  asrModelId: uuid('asr_model_id').references(() => models.id, { onDelete: 'set null' }),
+  videoModelId: uuid('video_model_id').references(() => models.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
