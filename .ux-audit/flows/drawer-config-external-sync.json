@@ -1,0 +1,119 @@
+{
+  "targetType": "web",
+  "name": "drawer-config-external-sync",
+  "networkPolicy": "none",
+  "description": "步骤详情抽屉「技能参数」与 node.config 外部更新同步、失焦不回写回归（fix/drawer-stale-and-browser-waits）。覆盖：抽屉保持打开时撤销/重做（外部改 node.config）→ 参数输入框即时同步显示最新值；聚焦后回车/失焦不做修改 → 绝不回写旧值、不产生多余「修改技能参数」撤销记录。断言口径：DSL 无「读取输入框 value」动作，故用可断言的撤销栈信号替代——新的一次写会清空重做栈（重做按钮 disabled），撤销后重做可用（redo 可用），失焦不回写后重做仍可用。值级同步以每步截图（44-flow-11-undo…/51-flow-18-undo…）与库内核对：workbench_drafts.graph 的 fetch-likes.config.objective 与 workbench_undo 行数/undo_seq。剧本自带恢复：最后一次撤销把 objective 还原为初始文案，重复运行不改变草稿内容（只多一行同 label 的 undo 快照）。前置：隔离栈 Web5290/API3200 + 图 6bda2c76-b1bc-4e3f-8738-ab44667f7996（抖音主页近20条视频点赞采集）。",
+  "vars": {},
+  "steps": [
+    {
+      "name": "goto",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996"
+    },
+    {
+      "name": "wait-canvas",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "open-step-drawer",
+      "action": "click",
+      "target": "抓取主页视频点赞数"
+    },
+    {
+      "name": "drawer-open",
+      "action": "assert",
+      "expect": {
+        "text": "概览与运行"
+      }
+    },
+    {
+      "name": "goto-settings-tab",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "settings-params-panel",
+      "action": "assert",
+      "expect": {
+        "text": "技能参数"
+      }
+    },
+    {
+      "name": "objective-field",
+      "action": "assert",
+      "expect": {
+        "text": "Objective"
+      }
+    },
+    {
+      "name": "edit-objective",
+      "action": "fill",
+      "target": "div.space-y-space-sm input",
+      "value": "【UX验收外同步】打开抖音站点，找到账号 {{param:douyinAccount}} 的主页作品列表，取最近 {{param:videoLimit}} 条视频的点赞数并写出 JSON 报告。"
+    },
+    {
+      "name": "commit-blur",
+      "action": "press",
+      "key": "Tab"
+    },
+    {
+      "name": "redo-cleared-by-real-edit",
+      "action": "assert",
+      "expect": {
+        "visible": "button[title=\"重做\"][disabled]"
+      }
+    },
+    {
+      "name": "undo-with-drawer-open",
+      "action": "click",
+      "target": "撤销"
+    },
+    {
+      "name": "undo-applied-redo-available",
+      "action": "assert",
+      "expect": {
+        "visible": "button[title=\"重做\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "focus-param-field",
+      "action": "click",
+      "target": "div.space-y-space-sm input"
+    },
+    {
+      "name": "no-op-enter",
+      "action": "press",
+      "key": "Enter"
+    },
+    {
+      "name": "no-op-blur",
+      "action": "press",
+      "key": "Tab"
+    },
+    {
+      "name": "no-writeback-keeps-redo",
+      "action": "assert",
+      "expect": {
+        "visible": "button[title=\"重做\"]:not([disabled])"
+      }
+    },
+    {
+      "name": "redo-resync-forward",
+      "action": "click",
+      "target": "重做"
+    },
+    {
+      "name": "undo-restore",
+      "action": "click",
+      "target": "撤销"
+    },
+    {
+      "name": "restored-redo-available",
+      "action": "assert",
+      "expect": {
+        "visible": "button[title=\"重做\"]:not([disabled])"
+      }
+    }
+  ]
+}
