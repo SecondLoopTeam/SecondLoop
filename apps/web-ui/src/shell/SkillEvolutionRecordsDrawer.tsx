@@ -76,6 +76,16 @@ export interface SkillEvolutionRecordsDrawerProps {
 
 type ActionKind = 'accept' | 'reject' | 'restore' | 'read';
 
+/**
+ * The run a record came from: a proposal joins its source run through `sourceRunId`, while an
+ * attempt row carries the run directly in `runId`. The run tag and the run-history focus
+ * share this one accessor so a failed attempt (which has no proposal row) is still found when
+ * the drawer is opened from 「✨ 触发了 N 次技能优化」.
+ */
+function recordRunId(record: SkillEvolutionRecordView): string | undefined {
+  return record.kind === 'proposal' ? record.sourceRunId : record.runId;
+}
+
 function matchesFilter(
   record: SkillEvolutionRecordView,
   filter: EvolutionFilter,
@@ -136,7 +146,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     }
     if (props.focusRunId !== null && props.focusRunId !== undefined) {
       const match = sorted.find(
-        (record) => record.kind === 'proposal' && record.sourceRunId === props.focusRunId,
+        (record) => recordRunId(record) === props.focusRunId,
       );
       if (match !== undefined) {
         setSelectedId(match.id);
@@ -158,8 +168,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
   );
 
   const sourceRunLabel = (record: SkillEvolutionRecordView): string | null => {
-    const targetRunId =
-      record.kind === 'proposal' ? record.sourceRunId : record.runId;
+    const targetRunId = recordRunId(record);
     if (targetRunId === undefined || targetRunId === '') return null;
     const ordinal = props.runNumber?.(targetRunId);
     if (ordinal !== undefined) return `Run #${String(ordinal)}`;

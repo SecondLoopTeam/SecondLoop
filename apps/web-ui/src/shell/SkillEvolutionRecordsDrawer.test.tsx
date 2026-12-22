@@ -414,6 +414,33 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     await unmount();
   });
 
+  it('focuses a failed attempt by its runId when the run produced no proposal', async () => {
+    const { container, unmount } = await mount(
+      baseProps({
+        focusRunId: 'run-12',
+        records: [
+          makeRecord({
+            id: 'other-run',
+            status: 'applied',
+            createdAt: '2026-01-03T00:00:00.000Z',
+            sourceRunId: 'run-99',
+          }),
+          makeAttempt({
+            id: 'sea:run-12:n1::1',
+            runId: 'run-12',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    const attemptRow = container.querySelector('[data-evolution-record="sea:run-12:n1::1"]');
+    expect(attemptRow?.getAttribute('aria-current')).toBe('true');
+    expect(
+      container.querySelector('[data-evolution-record="other-run"]')?.getAttribute('aria-current'),
+    ).toBeNull();
+    await unmount();
+  });
+
   it('surfaces a 409/stale error message in the drawer', async () => {
     const onAccept = vi.fn(async () => {
       throw new Error('草稿已被更新（版本冲突），已同步最新草稿与优化状态，请重试。');
