@@ -10,6 +10,7 @@ import { createDependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
+import { recoverStaleStepEditTasks } from './step-edit-recovery.js';
 import { createModelRoutes } from './model-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
@@ -65,18 +66,10 @@ async function main(): Promise<void> {
   // draft + timeline for retry), then reap expired terminal tasks now and hourly. Without this a
   // stranded `running` row would keep occupying its (graph, node) active slot forever.
   try {
-    const reason = '服务已重启，本次 AI 修改已中断，可一键重试';
-    const recovered = await deps.stepEditTasks.recoverStale(reason, Date.now());
-    for (const taskId of recovered) {
-      await deps
-        .stepEditEvents.append(taskId, {
-          kind: 'failed',
-          phase: 'ready',
-          payload: { code: 'interrupted', message: reason },
-        })
-        .catch(() => undefined);
-    }
-    await deps.stepEditTasks.prune(Date.now());
+    await recoverStaleStepEditTasks(
+      deps,
+      '服务已重启，本次 AI 修改已中断，可一键重试',
+    );
   } catch (error: unknown) {
     console.error(
       '[step-edit] startup recovery failed',

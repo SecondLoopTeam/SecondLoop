@@ -13,6 +13,7 @@ import {
 } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
+import { recoverStaleStepEditTasks } from './step-edit-recovery.js';
 
 /**
  * Seam 3 (Issue #82 WP1): the single-step REST + SSE surface against a real Postgres store and a
@@ -519,6 +520,30 @@ describe('step-edit routes (Seam 3)', () => {
       expect(retried.status).toBe(409);
       const body = (await retried.json()) as { error: string; taskId?: string };
       expect(body.taskId).toBe(task2);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('startup recovery republishes the failed event with phase=failed (P2-3)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
+      });
+      // A task left queued/in-flight by the previous process. Created directly so no runner runs.
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '重启前未完成',
+        baseRevision: 1,
+      });
+      const recovered = await recoverStaleStepEditTasks(harness.deps, '服务已重启，本次 AI 修改已中断');
+      expect(recovered).toContain(task.id);
+      const after = await harness.store.load(task.id);
+      expect(after?.status).toBe('failed');
+      const events = await harness.bus.replayAfterSeq(task.id, 0);
+      // The startup-recovery failure must carry the accurate `failed` phase (P2-3 residual).
+      expect(events.find((event) => event.kind === 'failed')?.phase).toBe('failed');
       harness.bus.closeAll();
     });
   }, 30_000);
