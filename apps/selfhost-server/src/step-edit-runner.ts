@@ -171,18 +171,41 @@ function buildApproxAppliedGraph(
 }
 
 /**
+ * Whether an operator instruction is the 1B 「上下游联动对齐」 one.
+ *
+ * The drawer starts an alignment task with the exact sentence built by
+ * `alignmentInstruction()` (`请按上下游联动对齐以下字段缺口：…`). We match its
+ * distinctive body rather than any tweak of `syncDownstream`, so a normal single-step
+ * edit on a canvas that already carries an unrelated field warning is NOT treated as an
+ * alignment task (and thus is not required to reduce those gaps). Deliberately narrow:
+ * a bare mention of 「对齐」 or 「联动」 in ordinary copy does not qualify.
+ */
+export function isAlignmentInstruction(instruction: string): boolean {
+  return (
+    instruction.includes('按上下游联动对齐以下字段缺口') ||
+    instruction.includes('上下游联动对齐以下字段缺口')
+  );
+}
+
+/**
  * Deterministic 1B field-alignment gate (Issue #83 regression).
  *
  * Compares the editable-subtree field gaps before vs after the candidate mutations:
  * - the new graph may NEVER add a field warning (per-gap edge key + missing field, not a count);
- * - when the baseline already has gaps (an alignment task), the edit must strictly reduce them.
+ *   this is always-on for every subtree linkage edit;
+ * - only when the task is an *alignment* task (`requireReduction`, derived from the operator's
+ *   instruction) must the edit strictly reduce the existing target gaps. A plain single-step
+ *   edit on a canvas that already happens to carry an unrelated field warning must still pass,
+ *   otherwise a normal edit gets falsely paused after two repair rounds.
  * A failure is a repairable Chinese reason, never a silent pass.
  */
 function evaluateFieldAlignmentGate(
   beforeGraph: GraphIR,
   candidateGraph: GraphIR,
   rootNodeId: string,
+  options: { requireReduction?: boolean } = {},
 ): FieldAlignmentGate {
+  const requireReduction = options.requireReduction ?? false;
   const editable = subtreeEditableNodeIds(beforeGraph, rootNodeId);
   const before = alignmentGapSnapshot(beforeGraph, editable);
   const after = alignmentGapSnapshot(candidateGraph, editable);
@@ -209,7 +232,7 @@ function evaluateFieldAlignmentGate(
       issues: added,
     };
   }
-  if (beforeTotal > 0 && afterTotal >= beforeTotal) {
+  if (requireReduction && beforeTotal > 0 && afterTotal >= beforeTotal) {
     const remaining = [...after.values()]
       .map((gap) => `${gap.focusNodeId} 仍缺 ${gap.missingFields.join('、')}`)
       .join('；');
@@ -677,7 +700,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
             let alignment: FieldAlignmentGate;
             try {
               const candidateGraph = buildApproxAppliedGraph(draft.graph, mutations, scriptsPatches);
-              alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId);
+              alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId, {
+                requireReduction: isAlignmentInstruction(task.instruction),
+              });
             } catch (error) {
               alignment = {
                 ok: false,

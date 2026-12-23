@@ -21,7 +21,7 @@ import {
   type SelfhostStepEditTaskStore,
 } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
-import { runStepEditJob } from './step-edit-runner.js';
+import { isAlignmentInstruction, runStepEditJob } from './step-edit-runner.js';
 import { undoDraft } from './workbench-routes.js';
 
 /**
@@ -1040,4 +1040,128 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
       }
     });
   }, 30_000);
+
+  it('applies a normal single-step edit even when the canvas already has an unrelated field warning (P1 no false pause)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const LABEL_ONLY = {
+        summary: '仅改表格步骤标签',
+        mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(LABEL_ONLY), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        // The canvas already carries 1 unrelated field warning, but this is a plain edit.
+        expect(fieldWarningCount(issueGraph())).toBe(1);
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '把表格这一步的名字改成生成表格 v2',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(1); // no repair loop
+        expect(harness.saved).toHaveLength(1);
+        expect(applied.status).toBe('applied');
+        // The unrelated warning is untouched (not asked to fix it), but nothing was added.
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(1);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('still pauses an alignment instruction that neither reduces nor adds gaps', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const LABEL_ONLY = {
+        summary: '仅改表格步骤标签',
+        mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }],
+      };
+      const ALIGN_INSTRUCTION =
+        '请按上下游联动对齐以下字段缺口：上游「抓取点赞」新增字段 videos[].link 需同步到下游「生成表格」。同步更新受影响的产物与下游步骤的输入字段、指令，以及已有自动化脚本，确保新字段被真实采集产出；不要改动上游与无关分支。';
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(LABEL_ONLY), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        // initial + exactly two alignment repair rounds, then a hard pause.
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('repair_round');
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(pausedEvent?.payload).toMatchObject({ reasonType: 'alignment_gate' });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('intercepts a new field warning from a plain (non-alignment) edit', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(WORSENING), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          // No alignment wording — the always-on no-new-gap rule must still intercept it.
+          instruction: '把表格步骤的输入换成视频链接',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('isAlignmentInstruction only matches the drawer alignment wording, not ordinary copy', () => {
+    expect(
+      isAlignmentInstruction(
+        '请按上下游联动对齐以下字段缺口：上游「抓取点赞」新增字段 videos[].link 需同步到下游「生成表格」。',
+      ),
+    ).toBe(true);
+    expect(isAlignmentInstruction('把表格这一步的名字改成生成表格 v2')).toBe(false);
+    // A bare mention of 对齐 / 联动 in ordinary copy must not qualify.
+    expect(isAlignmentInstruction('请让这两个步骤对齐一下，并联动下游')).toBe(false);
+  });
 });
