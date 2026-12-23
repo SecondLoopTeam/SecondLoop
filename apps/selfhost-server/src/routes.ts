@@ -523,7 +523,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (
       scope === undefined ||
       scope === null ||
-      (scope.kind !== 'graph' && scope.kind !== 'node')
+      (scope.kind !== 'graph' && scope.kind !== 'node' && scope.kind !== 'subtree')
+    ) {
+      return c.json({ error: 'scope required' }, 400);
+    }
+    // A subtree request is only safe through a real root: the server recomputes the editable
+    // set from it, so a missing root has no authority to grant.
+    if (
+      scope.kind === 'subtree' &&
+      (typeof scope.rootNodeId !== 'string' || scope.rootNodeId.trim() === '')
     ) {
       return c.json({ error: 'scope required' }, 400);
     }

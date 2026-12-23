@@ -12,12 +12,14 @@ import type { AgentScope } from '@secondloop/core';
  */
 
 export type AgentMode = 'design' | 'runtime';
-export type AgentTargetKind = 'node' | 'graph';
+export type AgentTargetKind = 'node' | 'subtree' | 'graph';
 
 export interface AgentTarget {
   kind: AgentTargetKind;
   /** Required for `kind: 'node'`. */
   nodeId?: string | null;
+  /** Required for `kind: 'subtree'`: the root whose downstream subtree is editable. */
+  rootNodeId?: string | null;
   /** Required for `mode: 'runtime'`: steering belongs to one run. */
   runId?: string | null;
 }
@@ -34,6 +36,21 @@ export function resolveAgentScope(mode: AgentMode, target: AgentTarget): ScopeRe
       return { ok: false, reason: 'runtime corrections target one node, not the whole graph' };
     }
     return { ok: true, scope: { kind: 'graph' } };
+  }
+
+  if (target.kind === 'subtree') {
+    // A subtree linkage edit (Issue #83) is a draft change: it rewrites the root step and its
+    // downstream subtree, which has no runtime analogue. The editable set is computed
+    // server-side from the root, so the client sends an empty list it is allowed to leave
+    // blank here; the server never trusts it.
+    if (mode === 'runtime') {
+      return { ok: false, reason: 'subtree linkage edits the draft, not a running node' };
+    }
+    const rootNodeId = target.rootNodeId ?? target.nodeId ?? null;
+    if (rootNodeId === null || rootNodeId === '') {
+      return { ok: false, reason: 'select a node first' };
+    }
+    return { ok: true, scope: { kind: 'subtree', rootNodeId, editableNodeIds: [] } };
   }
 
   const nodeId = target.nodeId ?? null;

@@ -43,6 +43,30 @@ describe('resolveAgentScope', () => {
     const resolved = resolveAgentScope('design', { kind: 'node', nodeId: 'card', runId: 'run-7' });
     expect(resolved).toEqual({ ok: true, scope: { kind: 'node', nodeId: 'card', mode: 'design' } });
   });
+
+  it('turns a subtree design request into a subtree scope rooted at the node', () => {
+    // The client sends an empty editable list: the server recomputes it from the root.
+    expect(resolveAgentScope('design', { kind: 'subtree', rootNodeId: 'card' })).toEqual({
+      ok: true,
+      scope: { kind: 'subtree', rootNodeId: 'card', editableNodeIds: [] },
+    });
+    // A subtree target may also carry its root on the canonical `nodeId` field.
+    expect(resolveAgentScope('design', { kind: 'subtree', nodeId: 'card' })).toEqual({
+      ok: true,
+      scope: { kind: 'subtree', rootNodeId: 'card', editableNodeIds: [] },
+    });
+  });
+
+  it('refuses a subtree with no selected root rather than widening to the graph', () => {
+    expect(resolveAgentScope('design', { kind: 'subtree', rootNodeId: null }).ok).toBe(false);
+    expect(resolveAgentScope('design', { kind: 'subtree' }).ok).toBe(false);
+  });
+
+  it('refuses a runtime subtree: linkage edits the draft, not a running node', () => {
+    expect(
+      resolveAgentScope('runtime', { kind: 'subtree', rootNodeId: 'card', runId: 'run-7' }).ok,
+    ).toBe(false);
+  });
 });
 
 describe('isApplicableReply', () => {

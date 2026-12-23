@@ -364,13 +364,20 @@ export interface UndoWorkbenchResponse {
 /**
  * A natural-language edit request.
  *
- * Two scopes, deliberately separated: `node` edits one node's definition and is told it may
- * not touch its neighbours, `graph` edits the whole draft. Neither can touch an in-flight
- * run — those read a frozen snapshot.
+ * Three scopes, deliberately separated: `node` edits one node's definition and is told it may
+ * not touch its neighbours; `subtree` edits one node plus every downstream step/artifact
+ * reachable through data edges (used by #83's linkage runner) and must never touch upstream
+ * nodes or unrelated branches; `graph` edits the whole draft. None of them can touch an
+ * in-flight run — those read a frozen snapshot.
+ *
+ * For `subtree`, only `rootNodeId` is trusted: the server recomputes the editable set with
+ * `affectedSubtree(graph, [rootNodeId])`. The client's `editableNodeIds` is advisory only and
+ * is ignored (or intersected) server-side, so a caller cannot widen its own authority.
  */
 export type AgentScope =
   | { kind: 'node'; nodeId: string; mode: 'design' }
   | { kind: 'node'; nodeId: string; mode: 'runtime'; runId: string }
+  | { kind: 'subtree'; rootNodeId: string; editableNodeIds: string[] }
   | { kind: 'graph' };
 
 export interface AgentMutateRequest {

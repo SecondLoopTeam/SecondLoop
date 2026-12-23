@@ -30,6 +30,7 @@ import type {
   VisionState,
 } from '@secondloop/core';
 import {
+  affectedSubtree,
   allowsMetaSkill,
   applyMutations,
   applyMutationsLenient,
@@ -696,7 +697,12 @@ function problemMessages(graph: GraphIR, scope: AgentScope): string[] {
  * a neighbour's unrelated problem.
  */
 function problemDetails(graph: GraphIR, scope: AgentScope): ProblemDetail[] {
-  const scopeIds = scope.kind === 'node' ? new Set([scope.nodeId]) : null;
+  const scopeIds =
+    scope.kind === 'node'
+      ? new Set([scope.nodeId])
+      : scope.kind === 'subtree'
+        ? subtreeEditableNodeIds(graph, scope.rootNodeId)
+        : null;
   const details: ProblemDetail[] = [];
   for (const issue of validateGraph(graph)) {
     const refs: string[] = [];
@@ -756,6 +762,20 @@ function describeScope(input: { graph: GraphIR; scope: AgentScope }): ScopeConte
       neighbours,
     };
   }
+  if (scope.kind === 'subtree') {
+    // Issue #83: the editable set is *recomputed here* from the root over data edges. The
+    // client's `editableNodeIds` is deliberately ignored, so a caller cannot widen the
+    // subtree to upstream nodes or an unrelated branch. Every non-editable node is shown as
+    // read-only context, so the model can see what it must not touch.
+    const editableSet = subtreeEditableNodeIds(graph, scope.rootNodeId);
+    const neighbours: ScopeContext['neighbours'] = graph.nodes
+      .filter((node) => !editableSet.has(node.id))
+      .map((node) => ({ nodeId: node.id, summary: describeNode(node) }));
+    return {
+      editableNodeIds: [...editableSet],
+      neighbours,
+    };
+  }
   return {
     editableNodeIds: graph.nodes.map((node) => node.id),
     neighbours: [],
@@ -786,9 +806,20 @@ export function describeNode(node: StepNode | ArtifactNode): string {
       : node.skillRef?.variant === undefined
         ? `skill:${node.skillRef?.skillId ?? '?'}@${node.skillRef?.skillVersion ?? '?'}`
         : `variant of ${node.skillRef.variant.baseSkillId}`;
-  const ins = node.inputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
-  const outs = node.outputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
-  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]`;
+  const formatPort = (port: StepNode['inputs'][number]): string => {
+    const fields = port.dataType.requiredFields;
+    const fieldPart =
+      fields === undefined ? '' : `{${Object.keys(fields).join(',')}}`;
+    return `${port.slot}:${port.dataType.media}${fieldPart}`;
+  };
+  const ins = node.inputs.map(formatPort).join(',');
+  const outs = node.outputs.map(formatPort).join(',');
+  // Issue #83: surface the companion scripts the model must keep in sync. A private step's
+  // variant carries the authoritative whole script set; the model otherwise cannot know a
+  // script exists and would leave it emitting the old, now-incomplete fields.
+  const scriptNames = Object.keys(node.skillRef?.variant?.scripts ?? {});
+  const scriptsPart = scriptNames.length === 0 ? '' : ` | scripts=[${scriptNames.join(',')}]`;
+  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]${scriptsPart}`;
 }
 
 /**
@@ -1505,7 +1536,12 @@ export function describeConfigField(field: SkillSummary['configSchema'][number])
 function describeSkillForPrompt(skill: SkillSummary): string {
   const ports = (items: SkillSummary['inputs']) =>
     items
-      .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
+      .map((port) => {
+        const fields = port.dataType.requiredFields;
+        const fieldPart =
+          fields === undefined ? '' : `{${Object.keys(fields).join(',')}}`;
+        return `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}${fieldPart}`;
+      })
       .join(',');
   return `- ${skill.name} (${skill.executionTier}) | 描述=${skill.description} | in=[${ports(
     skill.inputs,
@@ -1548,7 +1584,26 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
   const scopeLine =
     params.scope.kind === 'node'
       ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
-      : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
+      : params.scope.kind === 'subtree'
+        ? `Scope: node "${params.scope.rootNodeId}" and its downstream subtree only. You may edit that node and every downstream step/artifact reachable through data edges, but you may NOT touch upstream nodes or unrelated branches.`
+        : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
+
+  // Issue #83: show the current type diagnostics up front so a linkage edit plans against
+  // real field gaps instead of only the prose instruction. `incompatible` is a hard block,
+  // `warning` is a field gap the edit is expected to close; healthy graphs add no noise.
+  const diagnostics = validateTypes(params.graph).filter(
+    (diagnostic) => diagnostic.state === 'incompatible' || diagnostic.state === 'warning',
+  );
+  const diagnosticsSection =
+    diagnostics.length === 0
+      ? []
+      : [
+          'Current diagnostics (fix every incompatible one; warnings are field gaps to close):',
+          ...diagnostics.map(
+            (diagnostic) => `- [${diagnostic.state}/${diagnostic.layer}] ${diagnostic.message}`,
+          ),
+          '',
+        ];
 
   const palette = buildSkillPalette(params.skills, params.allowMeta);
 
@@ -1570,6 +1625,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '',
     scopeLine,
     '',
+    ...diagnosticsSection,
     'Nodes:',
     nodes === '' ? '(none)' : nodes,
     '',
@@ -1706,6 +1762,55 @@ function parseAgentReply(raw: string): ParsedReply {
   return { summary, mutations: rawMutations as GraphMutation[] };
 }
 
+/** Mutation kinds that only make sense on a step node; applying them to an artifact throws. */
+const STEP_TARGETED_MUTATION_KINDS: ReadonlySet<string> = new Set([
+  'updateStep',
+  'forkSkillVariant',
+  'promoteVariantToSkill',
+  'exportLightToSkill',
+]);
+
+/** Mutation kinds that only make sense on an artifact node. */
+const ARTIFACT_TARGETED_MUTATION_KINDS: ReadonlySet<string> = new Set([
+  'updateArtifactType',
+  'setApproval',
+  'setSourceInput',
+]);
+
+/**
+ * The node ids a subtree scope may edit: the root plus everything reachable from it over data
+ * edges. Computed server-side so the client's `editableNodeIds` never widens authority, and so
+ * an upstream node or unrelated branch can never be edited through a subtree request.
+ */
+export function subtreeEditableNodeIds(graph: GraphIR, rootNodeId: string): Set<string> {
+  const existing = new Set(graph.nodes.map((node) => node.id));
+  const editable = new Set<string>();
+  for (const id of affectedSubtree(graph, [rootNodeId])) {
+    if (existing.has(id)) editable.add(id);
+  }
+  return editable;
+}
+
+/** The node kind a mutation kind can legally target, or `null` when it is kind-agnostic. */
+export function mutationTargetNodeType(kind: string): 'step' | 'artifact' | null {
+  if (STEP_TARGETED_MUTATION_KINDS.has(kind)) return 'step';
+  if (ARTIFACT_TARGETED_MUTATION_KINDS.has(kind)) return 'artifact';
+  return null;
+}
+
+/**
+ * Whether a node-scoped mutation fits the target node's actual kind. A `forkSkillVariant` on
+ * an artifact, for example, would throw `requireStep` only at apply time — rejecting it here
+ * keeps a bad proposal out of the graph instead of surfacing an English 500.
+ */
+export function mutationFitsNodeType(graph: GraphIR, nodeId: string, kind: string): boolean {
+  const required = mutationTargetNodeType(kind);
+  if (required === null) return true;
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) return false;
+  return node.nodeType === required;
+}
+
 /**
  * Drop anything the mutation layer would reject outright, and anything out of scope.
  *
@@ -1722,6 +1827,8 @@ export function sanitizeMutations(
   secretKeys?: Iterable<string>,
 ): GraphMutation[] {
   const allowed = new Set(graph.nodes.map((node) => node.id));
+  const subtreeEditable =
+    scope?.kind === 'subtree' ? subtreeEditableNodeIds(graph, scope.rootNodeId) : undefined;
   const result: GraphMutation[] = [];
   // Accumulate secret keys *across* the batch (P1-4): a model that splits `secret:true` in one
   // `setBlackboard` and the plaintext entry in a later one must not slip past the check. Mirror
@@ -1744,6 +1851,20 @@ export function sanitizeMutations(
       if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) continue;
       const target = (mutation as { nodeId?: unknown }).nodeId;
       if (typeof target !== 'string' || target !== scope.nodeId) continue;
+    }
+
+    // A subtree linkage edit (Issue #83) is the same allow-list plus two extra constraints:
+    // the target must be inside the server-computed editable set, and the verb must fit the
+    // node's actual kind (a `forkSkillVariant` points a step, an `updateArtifactType` an
+    // artifact). Both are enforced here so neither the one-shot nor the streaming path can
+    // widen past the subtree or reach an upstream / unrelated branch.
+    if (scope !== undefined && scope.kind === 'subtree') {
+      if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) continue;
+      const target = (mutation as { nodeId?: unknown }).nodeId;
+      if (typeof target !== 'string' || subtreeEditable === undefined || !subtreeEditable.has(target)) {
+        continue;
+      }
+      if (!mutationFitsNodeType(graph, target, kind)) continue;
     }
 
     // A proposal may build its own context: on a blank canvas the nodes and the edges
@@ -1830,7 +1951,11 @@ export function collectConflicts(
   }
 
   const scopeIds =
-    scope.kind === 'node' ? new Set([scope.nodeId]) : new Set(next.nodes.map((node) => node.id));
+    scope.kind === 'node'
+      ? new Set([scope.nodeId])
+      : scope.kind === 'subtree'
+        ? subtreeEditableNodeIds(next, scope.rootNodeId)
+        : new Set(next.nodes.map((node) => node.id));
 
   const conflicts: string[] = [];
   for (const diagnostic of validateTypes(next)) {

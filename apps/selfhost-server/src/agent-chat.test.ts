@@ -630,6 +630,21 @@ describe('parseAgentScope', () => {
     expect(parseAgentScope('graph')).toBe('invalid');
     expect(parseAgentScope(null)).toBe('invalid');
   });
+
+  it('accepts a subtree scope rooted at a non-empty node and never trusts editableNodeIds', () => {
+    expect(
+      parseAgentScope({ kind: 'subtree', rootNodeId: 'r1', editableNodeIds: ['a', 'b'] }),
+    ).toEqual({ kind: 'subtree', rootNodeId: 'r1', editableNodeIds: ['a', 'b'] });
+    // A subtree request without editableNodeIds is still valid: the server recomputes it.
+    expect(parseAgentScope({ kind: 'subtree', rootNodeId: 'r1' })).toEqual({
+      kind: 'subtree',
+      rootNodeId: 'r1',
+      editableNodeIds: [],
+    });
+    expect(parseAgentScope({ kind: 'subtree', rootNodeId: '' })).toBe('invalid');
+    expect(parseAgentScope({ kind: 'subtree', rootNodeId: '   ' })).toBe('invalid');
+    expect(parseAgentScope({ kind: 'subtree' })).toBe('invalid');
+  });
 });
 
 describe('humanizeAgentError', () => {
@@ -1795,5 +1810,194 @@ describe('logAgentError scrubbing (Issue #62 P1-8)', () => {
       spy.mockRestore();
       clearRunSecrets('run-log');
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #83 WP-SCOPE: subtree scope in the streaming tool path.
+// ---------------------------------------------------------------------------
+
+const mkMarkdownPort = (slot: string) => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+});
+const mkJsonPort = (slot: string) => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'json' as const, cardinality: 'single' as const },
+});
+
+/** entry -> s1 -> a1 -> s2 -> a2, plus a disconnected side branch (s_side). */
+const SUBTREE_CHAT_GRAPH: GraphIR = {
+  graphId: 'g-subtree-chat',
+  version: 1,
+  blackboardSchemaVersion: 1,
+  nodes: [
+    {
+      id: 'entry',
+      nodeType: 'artifact',
+      label: '入口',
+      dataType: { media: 'markdown', cardinality: 'single' },
+      sourceInput: { value: 'x' },
+    },
+    {
+      id: 's1',
+      nodeType: 'step',
+      label: '抓取',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base', skillVersion: '1.0.0' },
+      inputs: [mkMarkdownPort('in')],
+      outputs: [mkJsonPort('out')],
+      config: {},
+    },
+    { id: 'a1', nodeType: 'artifact', label: '中间', dataType: { media: 'json', cardinality: 'single' } },
+    {
+      id: 's2',
+      nodeType: 'step',
+      label: '下游',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base2', skillVersion: '1.0.0' },
+      inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+      outputs: [mkJsonPort('out')],
+      config: {},
+    },
+    { id: 'a2', nodeType: 'artifact', label: '最终', dataType: { media: 'json', cardinality: 'single' } },
+    {
+      id: 'side_entry',
+      nodeType: 'artifact',
+      label: '旁路入口',
+      dataType: { media: 'markdown', cardinality: 'single' },
+      sourceInput: { value: 'y' },
+    },
+    {
+      id: 's_side',
+      nodeType: 'step',
+      label: '旁路',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base3', skillVersion: '1.0.0' },
+      inputs: [mkMarkdownPort('in')],
+      outputs: [mkJsonPort('out')],
+      config: {},
+    },
+    { id: 'a_side', nodeType: 'artifact', label: '旁路产物', dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  edges: [
+    { id: 'e1', source: 'entry', target: 's1', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e2', source: 's1', target: 'a1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    { id: 'e3', source: 'a1', target: 's2', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e4', source: 's2', target: 'a2', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    { id: 'e5', source: 'side_entry', target: 's_side', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e6', source: 's_side', target: 'a_side', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+  ],
+};
+
+describe('subtree scope — inspect + structural validation (Issue #83)', () => {
+  it('inspect_workflow echoes the server-computed editable set, ignoring the client list', () => {
+    const result = inspectWorkflow(
+      snapshot({
+        graph: SUBTREE_CHAT_GRAPH,
+        scope: { kind: 'subtree', rootNodeId: 's1', editableNodeIds: ['s_side'] },
+      }),
+    ) as { scope: { kind: string; rootNodeId?: string; editable?: string[] } };
+    expect(result.scope.kind).toBe('subtree');
+    expect(result.scope.rootNodeId).toBe('s1');
+    // The client's `['s_side']` is ignored; the server recomputes from the root.
+    expect([...(result.scope.editable ?? [])].sort()).toEqual(['a1', 'a2', 's1', 's2']);
+  });
+
+  it('rejects graph-level verbs under a subtree proposal', () => {
+    const error = validateMutationStructure(
+      [{ kind: 'setBlackboard', entries: { topic: 'x' } }],
+      { kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] },
+      { graph: SUBTREE_CHAT_GRAPH },
+    );
+    expect(error).toMatch(/子树模式/u);
+  });
+
+  it('rejects a target outside the editable subtree (upstream or side branch)', () => {
+    const error = validateMutationStructure(
+      [{ kind: 'updateStep', nodeId: 's_side', patch: { label: '越权' } }],
+      { kind: 'subtree', rootNodeId: 's1', editableNodeIds: ['s_side'] },
+      { graph: SUBTREE_CHAT_GRAPH },
+    );
+    expect(error).toMatch(/不在本次子树可编辑范围/u);
+  });
+
+  it('rejects a verb that does not fit the target node kind', () => {
+    const error = validateMutationStructure(
+      [{ kind: 'forkSkillVariant', nodeId: 'a1', skillMarkdown: '# x' }],
+      { kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] },
+      { graph: SUBTREE_CHAT_GRAPH },
+    );
+    expect(error).toMatch(/类型不匹配/u);
+  });
+
+  it('accepts an editable step and artifact mutation', () => {
+    expect(
+      validateMutationStructure(
+        [
+          { kind: 'updateStep', nodeId: 's1', patch: { label: 'x' } },
+          { kind: 'updateArtifactType', nodeId: 'a1', dataType: { media: 'json', cardinality: 'single' } },
+        ],
+        { kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] },
+        { graph: SUBTREE_CHAT_GRAPH },
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('list_skills — requiredFields only when declared (Issue #83)', () => {
+  it('adds dataType.requiredFields to a decorated port and keeps plain ports unchanged', () => {
+    const skills: SkillSummary[] = [
+      {
+        uri: 'skill://s',
+        name: 's',
+        description: 'd',
+        role: 'business',
+        allowedTools: [],
+        executionTier: 'fast',
+        inputs: [
+          {
+            slot: 'in',
+            label: 'In',
+            required: true,
+            dataType: {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { 'videos[].link': 'string' },
+            },
+          },
+        ],
+        outputs: [{ slot: 'out', label: 'Out', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+        configSchema: [],
+      },
+    ];
+    const result = listSkillsForAgent(skills) as {
+      skills: Array<{
+        inputs: Array<{ dataType: Record<string, unknown> }>;
+        outputs: Array<{ dataType: Record<string, unknown> }>;
+      }>;
+    };
+    expect(result.skills[0]?.inputs[0]?.dataType).toEqual({
+      media: 'json',
+      cardinality: 'single',
+      requiredFields: { 'videos[].link': 'string' },
+    });
+    // No requiredFields -> the key is not present at all (pre-#83 shape preserved).
+    expect(result.skills[0]?.outputs[0]?.dataType).toEqual({ media: 'json', cardinality: 'single' });
+  });
+});
+
+describe('buildSystemPrompt — subtree scope line (Issue #83)', () => {
+  it('states the downstream-only boundary and forbids upstream edits', () => {
+    const prompt = buildSystemPrompt({ kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] });
+    expect(prompt).toContain('下游子图');
+    expect(prompt).toContain('严禁修改上游');
   });
 });
