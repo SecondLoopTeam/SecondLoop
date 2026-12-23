@@ -599,7 +599,7 @@ export function plannedSteps(plan: ExecutionPlan): PlannedStep[] {
  * chooses between: including them would make every candidate "downstream" of the winner and
  * defeat the whole point of a branch decision.
  */
-function collectDataDownstream(graph: GraphIR, roots: readonly string[]): Set<string> {
+export function collectDataDownstream(graph: GraphIR, roots: readonly string[]): Set<string> {
   const outgoing = new Map<string, string[]>();
   for (const edge of graph.edges) {
     if (edge.kind !== 'data') continue;

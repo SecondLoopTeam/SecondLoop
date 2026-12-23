@@ -1664,3 +1664,23 @@ describe('buildPrompt — validateTypes diagnostics injection (Issue #83)', () =
     expect(captured).toMatch(/\[incompatible\//u);
   });
 });
+
+// Issue #83 P1-2: subtree reachability must follow data edges only, never loop/branch.
+describe('subtreeEditableNodeIds ignores non-data back-edges', () => {
+  it('does not walk a loop edge back into an upstream artifact', () => {
+    const loopGraph: GraphIR = {
+      ...SUBTREE_GRAPH,
+      edges: [
+        ...SUBTREE_GRAPH.edges,
+        // Quality loop points from downstream qa (s2) back at its upstream artifact (a1).
+        { id: 'loop-back', source: 's2', target: 'a1', direction: 'step_to_artifact', slot: 'out', kind: 'loop' },
+      ],
+    };
+    const editable = subtreeEditableNodeIds(loopGraph, 's2');
+    // s2 is the root; only a2 is data-downstream. a1 (reached only by the loop edge) and the
+    // entry must never become editable.
+    expect([...editable].sort()).toEqual(['a2', 's2']);
+    expect(editable.has('a1')).toBe(false);
+    expect(editable.has('entry')).toBe(false);
+  });
+});

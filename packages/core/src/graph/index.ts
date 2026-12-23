@@ -130,6 +130,7 @@ export type {
 } from './plan.js';
 export {
   affectedSubtree,
+  collectDataDownstream,
   planExecution,
   planNodeIds,
   plannedSteps,

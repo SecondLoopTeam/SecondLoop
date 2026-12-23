@@ -290,6 +290,22 @@ export interface SaveWorkbenchResponse {
 }
 
 /**
+ * Issue #83 2A: a filename-scoped patch of one step's companion scripts.
+ *
+ * Scripts travel as a whole map on the graph, which risks deleting a file the caller forgot
+ * to echo back. A patch names only the files to create/overwrite and delete; the server merges
+ * it onto the node's current variant map, so an unmentioned file is preserved.
+ */
+export interface ScriptsPatch {
+  /** The step node whose variant scripts are being patched. */
+  nodeId: string;
+  /** Files to create or overwrite, keyed by filename. */
+  upsert?: Record<string, string>;
+  /** Filenames to remove explicitly. */
+  delete?: string[];
+}
+
+/**
  * A batch of graph changes.
  *
  * `dryRun` is the whole reason this endpoint exists rather than a `PUT /workbench`: the
@@ -320,6 +336,11 @@ export interface MutateWorkbenchRequest {
    * Optional so existing callers keep compiling and behave exactly as before.
    */
   origin?: 'agent' | 'user';
+  /**
+   * Issue #83 2A: filename-scoped script patches, merged into this batch's variant writes.
+   * Kept alongside `mutations` (not inside them) so a script edit is not a graph mutation.
+   */
+  scriptsPatches?: ScriptsPatch[];
 }
 
 export interface MutateWorkbenchResponse {

@@ -30,8 +30,8 @@ import type {
   VisionState,
 } from '@secondloop/core';
 import {
-  affectedSubtree,
   allowsMetaSkill,
+  collectDataDownstream,
   applyMutations,
   applyMutationsLenient,
   artifactNodes,
@@ -792,7 +792,9 @@ export function describeNode(node: StepNode | ArtifactNode): string {
     const { media, cardinality, semanticTag, requiredFields } = node.dataType;
     const parts = [`artifact "${node.id}" (${node.label})`, `${media}/${cardinality}`];
     if (semanticTag !== undefined) parts.push(`tag=${semanticTag}`);
-    if (requiredFields !== undefined) parts.push(`fields=${Object.keys(requiredFields).join(',')}`);
+    if (requiredFields !== undefined && Object.keys(requiredFields).length > 0) {
+      parts.push(`fields=${Object.keys(requiredFields).join(',')}`);
+    }
     if (node.requiresApproval === true) parts.push('requires approval');
     if (node.deliverable === true) parts.push('deliverable');
     return parts.join(' | ');
@@ -809,7 +811,9 @@ export function describeNode(node: StepNode | ArtifactNode): string {
   const formatPort = (port: StepNode['inputs'][number]): string => {
     const fields = port.dataType.requiredFields;
     const fieldPart =
-      fields === undefined ? '' : `{${Object.keys(fields).join(',')}}`;
+      fields === undefined || Object.keys(fields).length === 0
+        ? ''
+        : `{${Object.keys(fields).join(',')}}`;
     return `${port.slot}:${port.dataType.media}${fieldPart}`;
   };
   const ins = node.inputs.map(formatPort).join(',');
@@ -1539,7 +1543,9 @@ function describeSkillForPrompt(skill: SkillSummary): string {
       .map((port) => {
         const fields = port.dataType.requiredFields;
         const fieldPart =
-          fields === undefined ? '' : `{${Object.keys(fields).join(',')}}`;
+          fields === undefined || Object.keys(fields).length === 0
+            ? ''
+            : `{${Object.keys(fields).join(',')}}`;
         return `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}${fieldPart}`;
       })
       .join(',');
@@ -1591,7 +1597,15 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
   // Issue #83: show the current type diagnostics up front so a linkage edit plans against
   // real field gaps instead of only the prose instruction. `incompatible` is a hard block,
   // `warning` is a field gap the edit is expected to close; healthy graphs add no noise.
-  const diagnostics = validateTypes(params.graph).filter(
+  // A malformed historical draft (a port missing `dataType`) could make `validateTypes` throw;
+  // diagnostics are advisory here, so a failure must degrade to "no diagnostics", not 500.
+  let graphDiagnostics: ReturnType<typeof validateTypes> = [];
+  try {
+    graphDiagnostics = validateTypes(params.graph);
+  } catch {
+    graphDiagnostics = [];
+  }
+  const diagnostics = graphDiagnostics.filter(
     (diagnostic) => diagnostic.state === 'incompatible' || diagnostic.state === 'warning',
   );
   const diagnosticsSection =
@@ -1785,7 +1799,7 @@ const ARTIFACT_TARGETED_MUTATION_KINDS: ReadonlySet<string> = new Set([
 export function subtreeEditableNodeIds(graph: GraphIR, rootNodeId: string): Set<string> {
   const existing = new Set(graph.nodes.map((node) => node.id));
   const editable = new Set<string>();
-  for (const id of affectedSubtree(graph, [rootNodeId])) {
+  for (const id of collectDataDownstream(graph, [rootNodeId])) {
     if (existing.has(id)) editable.add(id);
   }
   return editable;

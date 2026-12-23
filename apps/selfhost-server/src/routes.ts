@@ -78,6 +78,7 @@ import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   affectedSubtree,
+  collectDataDownstream,
   applyModelOverridesToSteps,
   canRun,
   computeBlackboardContentHash,
@@ -109,7 +110,6 @@ import {
   validateBlackboardForStore,
 } from './workbench-routes.js';
 import { SkillEvolutionGateError } from './skill-evolve-guard.js';
-import type { ScriptsPatch } from './linkage-scripts.js';
 import { computeArtifactDefinitionStale } from './linkage-stale.js';
 import {
   findForbiddenAgentPayload,
@@ -380,6 +380,38 @@ function configsEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
+/** Issue #83 2A: structural validation for `scriptsPatches`; returns an error string or null. */
+function validateScriptsPatches(value: unknown): string | null {
+  if (!Array.isArray(value)) return 'scriptsPatches 必须是数组';
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      return 'scriptsPatches 的每一项必须是对象';
+    }
+    const patch = entry as Record<string, unknown>;
+    if (typeof patch['nodeId'] !== 'string' || patch['nodeId'].trim() === '') {
+      return 'scriptsPatches 的 nodeId 必须是非空字符串';
+    }
+    if (patch['upsert'] !== undefined) {
+      const upsert = patch['upsert'];
+      if (typeof upsert !== 'object' || upsert === null || Array.isArray(upsert)) {
+        return 'scriptsPatches 的 upsert 必须是文件名到源码的字符串映射';
+      }
+      for (const source of Object.values(upsert as Record<string, unknown>)) {
+        if (typeof source !== 'string') {
+          return 'scriptsPatches 的 upsert 值必须是字符串';
+        }
+      }
+    }
+    if (patch['delete'] !== undefined) {
+      const del = patch['delete'];
+      if (!Array.isArray(del) || del.some((name) => typeof name !== 'string')) {
+        return 'scriptsPatches 的 delete 必须是字符串数组';
+      }
+    }
+  }
+  return null;
+}
+
 export function createApiRoutes(deps: Dependencies): Hono {
   const api = new Hono();
 
@@ -446,9 +478,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const body = (await c.req.json()) as MutateWorkbenchRequest & {
-      scriptsPatches?: ScriptsPatch[];
-    };
+    const body = (await c.req.json()) as MutateWorkbenchRequest;
     if (!Array.isArray(body.mutations)) return c.json({ error: 'mutations required' }, 400);
     // P2-1: validate the origin enum at the boundary. A typo like 'Agent'/'ai' must be a 400, not a
     // silent fall-through to the 'user' channel that skips the §2 agent-origin safety gate.
@@ -460,8 +490,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json({ error: "origin must be 'agent' or 'user'" }, 400);
     }
     // Issue #83 2A: filename-scoped script patches ride alongside the batch (not inside it).
-    if (body.scriptsPatches !== undefined && !Array.isArray(body.scriptsPatches)) {
-      return c.json({ error: 'scriptsPatches required array' }, 400);
+    // Validate the shape here so a bad payload is a 400, never a TypeError deeper in the merge.
+    if (body.scriptsPatches !== undefined) {
+      const invalid = validateScriptsPatches(body.scriptsPatches);
+      if (invalid !== null) return c.json({ error: invalid }, 400);
     }
 
     try {
@@ -5037,24 +5069,39 @@ export async function resolveRerunGraph(
   }
 
   const draftNodes = new Map(draft.graph.nodes.map((node) => [node.id, node]));
-  // Issue #83 3A: artifacts inside the seed's downstream closure also take their same-id
-  // `dataType` from the current draft (fields/contract drift), while nodes and edges stay
-  // byte-identical. Only dataType is synced; a changed port shape is still refused below.
+  // Issue #83 3A: same-id artifacts inside the seed closure take their `dataType` from the
+  // current draft (fields/contract drift), while nodes and edges stay byte-identical. For a
+  // single-step rerun only the seed's *direct* products may be touched; a downstream product
+  // belongs to a step we are not re-running and must keep its snapshot bytes.
   const artifactReplaceIds = new Set<string>();
-  for (const id of affectedSubtree(snapshot, [seedId])) {
-    const node = snapshot.nodes.find((candidate) => candidate.id === id);
-    if (node?.nodeType === 'artifact') artifactReplaceIds.add(id);
+  if (input.scope === 'single') {
+    for (const edge of snapshot.edges) {
+      if (edge.source !== seedId || edge.direction !== 'step_to_artifact' || edge.kind !== 'data') {
+        continue;
+      }
+      const node = snapshot.nodes.find((candidate) => candidate.id === edge.target);
+      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
+    }
+  } else {
+    for (const id of collectDataDownstream(snapshot, [seedId])) {
+      const node = snapshot.nodes.find((candidate) => candidate.id === id);
+      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
+    }
   }
-  const sameSlots = (
-    left: readonly { slot: string }[],
-    right: readonly { slot: string }[],
+  const samePorts = (
+    left: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
+    right: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
   ): boolean => {
-    const leftSlots = left.map((port) => port.slot).sort();
-    const rightSlots = right.map((port) => port.slot).sort();
-    return (
-      leftSlots.length === rightSlots.length &&
-      leftSlots.every((slot, index) => slot === rightSlots[index])
-    );
+    if (left.length !== right.length) return false;
+    const rightBySlot = new Map(right.map((port) => [port.slot, port]));
+    return left.every((port) => {
+      const other = rightBySlot.get(port.slot);
+      return (
+        other !== undefined &&
+        other.dataType.media === port.dataType.media &&
+        other.dataType.cardinality === port.dataType.cardinality
+      );
+    });
   };
   let stepPortsChanged = false;
   const nodes = snapshot.nodes.map((node) => {
@@ -5069,7 +5116,7 @@ export async function resolveRerunGraph(
     if (draftNode === undefined || draftNode.nodeType !== 'step') return node;
     // The snapshot edges are frozen, so the replacement step's ports have to bind the same
     // slots the edges already name.
-    if (!sameSlots(node.inputs, draftNode.inputs) || !sameSlots(node.outputs, draftNode.outputs)) {
+    if (!samePorts(node.inputs, draftNode.inputs) || !samePorts(node.outputs, draftNode.outputs)) {
       stepPortsChanged = true;
       return node;
     }

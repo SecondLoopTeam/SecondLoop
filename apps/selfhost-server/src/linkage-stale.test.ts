@@ -78,3 +78,28 @@ describe('definitionStaleArtifactIds', () => {
     expect([...stale].sort()).toEqual(['a1', 'a2']);
   });
 });
+
+describe('definitionStaleArtifactIds ignores loop back-edges (Issue #83 P1-2)', () => {
+  // s1 -> a1 -> s2 -> a2, plus a quality loop `s2 --loop--> a1` that points back upstream.
+  function loopGraph(s2Objective: string): GraphIR {
+    const g = graph('step one');
+    const s2 = g.nodes.find((node) => node.id === 's2') as StepNode;
+    return {
+      ...g,
+      nodes: g.nodes.map((node) => (node.id === 's2' ? { ...s2, lightSpec: { mode: 'inline_prompt', prompt: s2Objective } } : node)),
+      edges: [
+        ...g.edges,
+        { id: 'loop', source: 's2', target: 'a1', direction: 'step_to_artifact', slot: 'out', kind: 'loop' },
+      ],
+    };
+  }
+
+  it('marks only data-downstream artifacts, never the upstream artifact reached by a loop edge', () => {
+    const snapshot = loopGraph('qa v1');
+    const staleSteps = computeDefinitionStale(snapshot, loopGraph('qa v2'));
+    expect(staleSteps['s2']).toBe(true);
+    const staleArtifacts = definitionStaleArtifactIds(snapshot, staleSteps);
+    // a2 is downstream of s2 over a data edge; a1 is only reachable via the loop back-edge.
+    expect([...staleArtifacts].sort()).toEqual(['a2']);
+  });
+});

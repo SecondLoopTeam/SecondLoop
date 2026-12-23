@@ -259,6 +259,7 @@ async function assertScriptsPassStaticGates(
   for (const mutation of mutations) {
     let nodeId: string;
     let proposed: SkillVariantPackage;
+    let previousPackage: SkillVariantPackage | undefined;
     if (mutation.kind === 'forkSkillVariant') {
       nodeId = mutation.nodeId;
       const node = nodes.get(nodeId);
@@ -268,6 +269,10 @@ async function assertScriptsPassStaticGates(
         skillMarkdown: mutation.skillMarkdown,
         scripts: mutation.scripts ?? previous?.scripts ?? {},
       };
+      previousPackage =
+        previous === undefined
+          ? undefined
+          : { skillMarkdown: previous.skillMarkdown, scripts: previous.scripts ?? {} };
     } else if (
       mutation.kind === 'updateStep' &&
       mutation.patch?.variant !== undefined &&
@@ -279,16 +284,23 @@ async function assertScriptsPassStaticGates(
         // A supplied variant replaces scripts wholesale; an omitted map clears them.
         scripts: mutation.patch.variant.scripts ?? {},
       };
+      const node = nodes.get(nodeId);
+      const previous =
+        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+      previousPackage =
+        previous === undefined
+          ? undefined
+          : { skillMarkdown: previous.skillMarkdown, scripts: previous.scripts ?? {} };
+    } else if (mutation.kind === 'addStep') {
+      // A new step may carry a private variant with its own scripts; those are written verbatim
+      // by `addStep`, so they must clear the same syntax/sensitive gate as a fork does.
+      const variant = mutation.node.skillRef?.variant;
+      if (variant === undefined) continue;
+      proposed = { skillMarkdown: variant.skillMarkdown, scripts: variant.scripts ?? {} };
+      previousPackage = undefined;
     } else {
       continue;
     }
-    const node = nodes.get(nodeId);
-    const previousVariant =
-      node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
-    const previousPackage: SkillVariantPackage | undefined =
-      previousVariant === undefined
-        ? undefined
-        : { skillMarkdown: previousVariant.skillMarkdown, scripts: previousVariant.scripts ?? {} };
     failures.push(...(await evaluateStaticGates(proposed, undefined, previousPackage)));
   }
   if (failures.length > 0) throw new SkillEvolutionGateError(failures);
@@ -397,7 +409,7 @@ export async function mutateDraft(
   // Issue #83 §2: fold purely-additive output-field syncs into the same batch. The planner is
   // conservative — a removal, rename, media/cardinality change or broken downstream dependency
   // yields no extra mutation, leaving the mismatch for the AI linkage path instead of faking it.
-  const fieldSync = planDeterministicFieldSyncDetailed(applied.graph, workingMutations);
+  const fieldSync = planDeterministicFieldSyncDetailed(draft.graph, applied.graph, workingMutations);
   const combinedMutations =
     fieldSync.mutations.length === 0 ? workingMutations : [...workingMutations, ...fieldSync.mutations];
   const finalApply =

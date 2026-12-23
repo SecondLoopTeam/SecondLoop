@@ -1,4 +1,4 @@
-import type { GraphIR, GraphMutation, StepNode } from '@secondloop/core';
+import type { GraphIR, GraphMutation, ScriptsPatch, StepNode } from '@secondloop/core';
 
 /**
  * Issue #83 2A: filename-scoped script patches.
@@ -8,13 +8,7 @@ import type { GraphIR, GraphMutation, StepNode } from '@secondloop/core';
  * `{ upsert, delete }` patch per node and the server merges it onto the current variant's map,
  * so a file nobody mentions is preserved by construction.
  */
-export interface ScriptsPatch {
-  nodeId: string;
-  /** Files to create or overwrite, keyed by filename. */
-  upsert?: Record<string, string>;
-  /** Filenames to remove explicitly. */
-  delete?: string[];
-}
+export type { ScriptsPatch } from '@secondloop/core';
 
 /**
  * Merge one filename patch onto a current scripts map.
@@ -36,12 +30,12 @@ export function mergeScriptsPatch(
   return merged;
 }
 
-/** The variant-writing mutation for one node, or `undefined` when the batch carries none. */
-function variantMutationFor(
+/** Every variant-writing mutation for one node in the batch. */
+function variantMutationsFor(
   mutations: readonly GraphMutation[],
   nodeId: string,
-): GraphMutation | undefined {
-  return mutations.find(
+): GraphMutation[] {
+  return mutations.filter(
     (mutation) =>
       (mutation.kind === 'forkSkillVariant' && mutation.nodeId === nodeId) ||
       (mutation.kind === 'updateStep' &&
@@ -51,13 +45,19 @@ function variantMutationFor(
   );
 }
 
+function stepVariantScripts(node: StepNode): Record<string, string> {
+  return node.skillRef?.variant?.scripts ?? {};
+}
+
 /**
- * Fold `scriptsPatches` into the batch's `forkSkillVariant` / `updateStep.patch.variant`
- * mutations, after merging each patch onto the node's current variant scripts.
+ * Fold `scriptsPatches` into the batch's variant writes.
  *
- * A patch must have a matching variant-writing mutation in the same batch — the scripts only
- * exist inside a variant. A batch that already carries explicit `scripts` for that node
- * conflicts with a `scriptsPatch` for it (two sources of truth) and is refused.
+ * - If the node already has a variant but the batch carries no variant write for it, a
+ *   `forkSkillVariant` is synthesized from the current variant (preserving its skillMarkdown
+ *   and ports), so a script-only edit does not force the caller to re-send the body.
+ * - A node with more than one variant write in the same batch is ambiguous and refused.
+ * - A batch that already carries explicit `scripts` for a node conflicts with a patch for it
+ *   (two sources of truth) and is refused.
  */
 export function applyScriptsPatches(
   mutations: readonly GraphMutation[],
@@ -76,16 +76,35 @@ export function applyScriptsPatches(
 
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   const resolvedByNode = new Map<string, Record<string, string>>();
+  const synthesized: GraphMutation[] = [];
   for (const [nodeId, patch] of byNode) {
     const node = nodes.get(nodeId);
     if (node === undefined || node.nodeType !== 'step') {
       throw new Error(`脚本补丁的目标节点不存在或不是步骤：${nodeId}`);
     }
-    const mutation = variantMutationFor(mutations, nodeId);
+    const variantMutations = variantMutationsFor(mutations, nodeId);
+    if (variantMutations.length > 1) {
+      throw new Error(`同一节点的 variant 在同一批被写入多次，无法安全合并脚本：${nodeId}`);
+    }
+    const mutation = variantMutations[0];
     if (mutation === undefined) {
-      throw new Error(
-        `脚本补丁必须与同一批的 forkSkillVariant 或 updateStep.patch.variant 一起提交：${nodeId}`,
-      );
+      // No variant write in the batch: synthesize one from the current variant so a
+      // script-only patch works without the caller re-sending skillMarkdown/ports.
+      const variant = node.skillRef?.variant;
+      if (variant === undefined) {
+        throw new Error(
+          `脚本补丁必须与同一批的 forkSkillVariant 或 updateStep.patch.variant 一起提交（或节点已有 variant）：${nodeId}`,
+        );
+      }
+      synthesized.push({
+        kind: 'forkSkillVariant',
+        nodeId,
+        skillMarkdown: variant.skillMarkdown,
+        inputs: variant.inputs,
+        outputs: variant.outputs,
+        scripts: mergeScriptsPatch(stepVariantScripts(node), patch),
+      });
+      continue;
     }
     const alreadyHasScripts =
       mutation.kind === 'forkSkillVariant'
@@ -96,11 +115,10 @@ export function applyScriptsPatches(
     if (alreadyHasScripts) {
       throw new Error(`脚本补丁与 mutations 冲突：节点「${nodeId}」同一批已显式携带 scripts。`);
     }
-    const currentScripts = stepVariantScripts(node);
-    resolvedByNode.set(nodeId, mergeScriptsPatch(currentScripts, patch));
+    resolvedByNode.set(nodeId, mergeScriptsPatch(stepVariantScripts(node), patch));
   }
 
-  return mutations.map((mutation) => {
+  const attached = mutations.map((mutation) => {
     if (mutation.kind !== 'forkSkillVariant' && mutation.kind !== 'updateStep') return mutation;
     const merged = resolvedByNode.get(mutation.nodeId);
     if (merged === undefined) return mutation;
@@ -112,8 +130,5 @@ export function applyScriptsPatches(
     }
     return mutation;
   });
-}
-
-function stepVariantScripts(node: StepNode): Record<string, string> {
-  return node.skillRef?.variant?.scripts ?? {};
+  return [...attached, ...synthesized];
 }

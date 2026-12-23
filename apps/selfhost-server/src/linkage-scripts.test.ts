@@ -18,10 +18,24 @@ function stepWithScripts(scripts: Record<string, string>): StepNode {
         variantId: 's-variant',
         skillMarkdown: '# body',
         scripts,
-        inputs: [],
+        inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'text', cardinality: 'single' } }],
         outputs: [],
       },
     },
+    inputs: [],
+    outputs: [],
+    config: {},
+  };
+}
+
+function lightStep(): StepNode {
+  return {
+    id: 's',
+    nodeType: 'step',
+    label: '轻量',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: { mode: 'inline_prompt', prompt: 'x' },
     inputs: [],
     outputs: [],
     config: {},
@@ -40,6 +54,11 @@ describe('mergeScriptsPatch', () => {
     );
     expect(merged).toEqual({ 'build_report.mjs': 'B2', 'keep.md': 'K', 'new.mjs': 'N' });
   });
+
+  it('applies delete-then-upsert so a name in both ends up present with the upsert source', () => {
+    const merged = mergeScriptsPatch({ 'a.mjs': 'old' }, { delete: ['a.mjs'], upsert: { 'a.mjs': 'new' } });
+    expect(merged).toEqual({ 'a.mjs': 'new' });
+  });
 });
 
 describe('applyScriptsPatches', () => {
@@ -53,8 +72,17 @@ describe('applyScriptsPatches', () => {
     const resolved = applyScriptsPatches(mutations, [{ nodeId: 's', upsert: { 'build_report.mjs': 'B2' } }], graph);
     const fork = resolved[0] as Extract<GraphMutation, { kind: 'forkSkillVariant' }>;
     expect(fork.scripts).toEqual({ 'resolve_account.mjs': 'R', 'build_report.mjs': 'B2', 'keep.md': 'K' });
-    // The input batch is not mutated in place.
     expect((mutations[0] as Extract<GraphMutation, { kind: 'forkSkillVariant' }>).scripts).toBeUndefined();
+  });
+
+  it('synthesizes a fork (preserving skillMarkdown/ports) for a script-only patch when the node has a variant', () => {
+    const graph = graphWith(stepWithScripts({ 'a.mjs': 'A' }));
+    const resolved = applyScriptsPatches([], [{ nodeId: 's', upsert: { 'a.mjs': 'A2' } }], graph);
+    const fork = resolved[0] as Extract<GraphMutation, { kind: 'forkSkillVariant' }>;
+    expect(fork.kind).toBe('forkSkillVariant');
+    expect(fork.skillMarkdown).toBe('# body');
+    expect(fork.scripts).toEqual({ 'a.mjs': 'A2' });
+    expect(fork.outputs).toEqual([]);
   });
 
   it('rejects a scriptsPatch that conflicts with explicit scripts in the same batch', () => {
@@ -67,13 +95,23 @@ describe('applyScriptsPatches', () => {
     ).toThrow(/冲突/u);
   });
 
-  it('rejects duplicate patches for one node and patches without a variant-writing mutation', () => {
+  it('rejects duplicate patches, ambiguous multi-variant writes, and a patch on a variant-less node', () => {
     const graph = graphWith(stepWithScripts({}));
     expect(() =>
       applyScriptsPatches([], [{ nodeId: 's', upsert: {} }, { nodeId: 's', upsert: {} }], graph),
     ).toThrow(/重复/u);
-    expect(() => applyScriptsPatches([], [{ nodeId: 's', upsert: { 'a.mjs': 'A' } }], graph)).toThrow(
-      /必须与同一批/u,
-    );
+
+    const twoForks: GraphMutation[] = [
+      { kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# a' },
+      { kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# b' },
+    ];
+    expect(() =>
+      applyScriptsPatches(twoForks, [{ nodeId: 's', upsert: { 'a.mjs': 'A' } }], graph),
+    ).toThrow(/多次/u);
+
+    const lightGraph = graphWith(lightStep());
+    expect(() =>
+      applyScriptsPatches([], [{ nodeId: 's', upsert: { 'a.mjs': 'A' } }], lightGraph),
+    ).toThrow(/必须与同一批/u);
   });
 });

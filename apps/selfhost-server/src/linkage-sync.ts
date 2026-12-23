@@ -1,25 +1,28 @@
 import {
-  compareDataTypes,
   isArtifactNode,
   isStepNode,
   type DataTypeSpec,
   type FieldKind,
   type GraphIR,
   type GraphMutation,
+  type PortSpec,
   type StepNode,
 } from '@secondloop/core';
 
 /**
- * Issue #83 §2: deterministic, zero-LLM field sync.
+ * Issue #83 §2: deterministic, zero-LLM field sync — computed against the *before* and *after*
+ * graphs so it can prove a change is a pure field addition before mirroring it onto an artifact.
  *
- * When an edit only *adds* output fields to a step and the adjacent artifact simply has not
- * mirrored them yet, adding the same fields to the artifact is safe and instant. Anything that
- * looks like a removal, rename, media/cardinality change, or a downstream-dependency break is
- * left for the AI linkage path — never faked green here.
+ * It only fires when every one of these holds:
+ * - the step's effective output port is unchanged in media/cardinality and its `requiredFields`
+ *   is a pure superset of the before set (no removal/rename, same `FieldKind` for shared keys);
+ * - the step has no companion scripts, OR this batch actually rewrote them (otherwise a synced
+ *   artifact would look green while the old script still emits the old fields — Spec §2 假绿);
+ * - every added nested field's *exact* parent is already declared before or is itself added in
+ *   this batch (no sibling-leaf self-endorsement, no cross-level matching);
+ * - the artifact exists before and after.
  *
- * The plan is computed against the graph *after* the user's batch was applied, from the
- * mutations that touched a step's outputs, and returned as additional `GraphMutation`s to fold
- * into the same batch (one undo).
+ * Anything else falls through to the AI linkage path instead of being patched here.
  */
 
 export interface DeterministicFieldSync {
@@ -27,12 +30,9 @@ export interface DeterministicFieldSync {
   autoSynced: Array<{ artifactId: string; fields: string[] }>;
 }
 
-/** The fields `downstream` requires that `upstream` does not declare. */
-function gapFields(upstream: DataTypeSpec, downstream: DataTypeSpec): string[] {
-  const diagnostic = compareDataTypes(upstream, downstream).diagnostics.find(
-    (entry) => entry.layer === 'fields',
-  );
-  return diagnostic?.missingFields ?? [];
+/** The ports a step actually runs with: its variant's when it has one, else its own. */
+function effectiveOutputs(step: StepNode): PortSpec[] {
+  return step.skillRef?.variant?.outputs ?? step.outputs;
 }
 
 /** The parent path of a canonical field key (`videos[].link` → `videos`; `title` → null). */
@@ -50,30 +50,55 @@ function parentFieldPath(raw: string): string | null {
   return parent === '' ? null : parent;
 }
 
-/**
- * Whether a new field's parent path is already declared among the step's output fields.
- * A nested addition is only safe when it extends an existing structure (`videos[].link`
- * requires `videos` to already exist), never when it would fabricate a parent out of nothing.
- */
-function parentAlreadyDeclared(declaredKeys: readonly string[], field: string): boolean {
-  const parent = parentFieldPath(field);
-  if (parent === null) return true;
-  const p = parent.trim().toLowerCase();
-  const self = field.trim().toLowerCase();
-  return declaredKeys.some((key) => {
-    const nk = key.trim().toLowerCase();
-    if (nk === self) return false;
-    return (
-      nk === p ||
-      nk.startsWith(`${p}.`) ||
-      nk.startsWith(`${p}[]`) ||
-      p.startsWith(`${nk}.`) ||
-      p.startsWith(`${nk}[]`)
-    );
-  });
+function normalizeKey(key: string): string {
+  return key.trim().toLowerCase();
 }
 
-/** The step ids whose outputs a batch actually changed. */
+/** A field's declared kind map, keyed by normalized name. */
+function fieldKindMap(spec: DataTypeSpec): Map<string, FieldKind> {
+  const map = new Map<string, FieldKind>();
+  for (const [key, kind] of Object.entries(spec.requiredFields ?? {})) {
+    map.set(normalizeKey(key), kind);
+  }
+  return map;
+}
+
+/**
+ * Whether a new field's parent is safe to add: the exact parent key must already be declared
+ * in the *before* step output, or be one of this batch's own added keys. Only an exact parent
+ * (`nk === p`) qualifies — a sibling leaf must not endorse the parent, and a top-level ancestor
+ * must not stand in for a missing intermediate level.
+ */
+function parentAlreadyDeclared(
+  beforeKeys: ReadonlySet<string>,
+  addedKeys: ReadonlySet<string>,
+  field: string,
+): boolean {
+  const parent = parentFieldPath(field);
+  if (parent === null) return true;
+  const p = normalizeKey(parent);
+  return beforeKeys.has(p) || addedKeys.has(p);
+}
+
+/** Step ids whose scripts this batch rewrote (so a sync against them is not "fake green"). */
+function scriptsTouchedNodeIds(mutations: readonly GraphMutation[]): Set<string> {
+  const ids = new Set<string>();
+  for (const mutation of mutations) {
+    if (mutation.kind === 'forkSkillVariant' && mutation.scripts !== undefined) {
+      ids.add(mutation.nodeId);
+    } else if (
+      mutation.kind === 'updateStep' &&
+      mutation.patch?.variant !== undefined &&
+      mutation.patch.variant !== null &&
+      mutation.patch.variant.scripts !== undefined
+    ) {
+      ids.add(mutation.nodeId);
+    }
+  }
+  return ids;
+}
+
+/** The step ids whose output ports a batch actually changed. */
 function touchedStepIds(mutations: readonly GraphMutation[]): Set<string> {
   const ids = new Set<string>();
   for (const mutation of mutations) {
@@ -81,102 +106,109 @@ function touchedStepIds(mutations: readonly GraphMutation[]): Set<string> {
       if (mutation.patch?.outputs !== undefined || mutation.patch?.variant !== undefined) {
         ids.add(mutation.nodeId);
       }
-    } else if (mutation.kind === 'forkSkillVariant' && mutation.outputs !== undefined) {
-      ids.add(mutation.nodeId);
+    } else if (mutation.kind === 'forkSkillVariant') {
+      // A fork with outputs changes ports; one with only scripts changes no field.
+      if (mutation.outputs !== undefined) ids.add(mutation.nodeId);
     }
   }
   return ids;
 }
 
 interface StepPlan {
-  stepMutation: GraphMutation | null;
   artifactMutations: GraphMutation[];
   synced: Array<{ artifactId: string; fields: string[] }>;
 }
 
-function planOneStep(step: StepNode, graph: GraphIR): StepPlan | null {
+function planOneStep(
+  beforeStep: StepNode,
+  afterStep: StepNode,
+  beforeGraph: GraphIR,
+  afterGraph: GraphIR,
+  scriptsTouched: ReadonlySet<string>,
+): StepPlan | null {
+  // Fake-green guard: a step that ships companion scripts must have them rewritten in this same
+  // batch, or the artifact would be declared clean while the old script still emits old fields.
+  const scriptCount = Object.keys(afterStep.skillRef?.variant?.scripts ?? {}).length;
+  if (scriptCount > 0 && !scriptsTouched.has(afterStep.id)) return null;
+
+  const beforePorts = effectiveOutputs(beforeStep);
+  const afterPorts = effectiveOutputs(afterStep);
   const artifactMutations: GraphMutation[] = [];
   const synced: Array<{ artifactId: string; fields: string[] }> = [];
-  let needsVariantRepair = false;
-  let affected = false;
 
-  for (const edge of graph.edges) {
-    if (edge.source !== step.id || edge.direction !== 'step_to_artifact' || edge.kind !== 'data') {
+  for (const edge of afterGraph.edges) {
+    if (edge.source !== afterStep.id || edge.direction !== 'step_to_artifact' || edge.kind !== 'data') {
       continue;
     }
-    const artifact = graph.nodes.find((node) => node.id === edge.target);
-    if (artifact === undefined || !isArtifactNode(artifact)) continue;
-    const port = step.outputs.find((candidate) => candidate.slot === edge.slot);
-    if (port === undefined) continue;
+    const beforePort = beforePorts.find((port) => port.slot === edge.slot);
+    const afterPort = afterPorts.find((port) => port.slot === edge.slot);
+    // A port added or removed is a structural edit, not a field sync.
+    if (beforePort === undefined || afterPort === undefined) return null;
+    const bp = beforePort.dataType;
+    const ap = afterPort.dataType;
+    if (bp.media !== ap.media || bp.cardinality !== ap.cardinality) return null;
 
-    // A media/cardinality change is a structural edit, not a field sync: hand it to linkage.
-    if (port.dataType.media !== artifact.dataType.media) return null;
-    if (port.dataType.cardinality !== artifact.dataType.cardinality) return null;
-
-    // If the artifact declares a field the step output no longer does, the edit removed or
-    // renamed something. Sync only ever adds, so this must not be auto-patched.
-    if (gapFields(port.dataType, artifact.dataType).length > 0) return null;
-
-    const missing = gapFields(artifact.dataType, port.dataType);
-    if (missing.length === 0) continue;
-
-    const outputFieldKeys = Object.keys(port.dataType.requiredFields ?? {});
-    // Any nested field whose parent is not already declared would fabricate structure.
-    if (missing.some((field) => !parentAlreadyDeclared(outputFieldKeys, field))) return null;
-
-    const currentFields = artifact.dataType.requiredFields ?? {};
-    const mergedFields: Record<string, FieldKind> = { ...currentFields };
-    for (const field of missing) {
-      mergedFields[field] = port.dataType.requiredFields?.[field] ?? 'string';
+    const beforeKinds = fieldKindMap(bp);
+    const afterKinds = fieldKindMap(ap);
+    // Pure superset: nothing removed, and every shared key keeps its kind.
+    for (const [key, kind] of beforeKinds) {
+      if (!afterKinds.has(key)) return null;
+      if (afterKinds.get(key) !== kind) return null;
     }
+    const added = [...afterKinds.entries()].filter(([key]) => !beforeKinds.has(key));
+    if (added.length === 0) continue;
+
+    const afterArtifact = afterGraph.nodes.find((node) => node.id === edge.target);
+    const beforeArtifact = beforeGraph.nodes.find((node) => node.id === edge.target);
+    if (afterArtifact === undefined || !isArtifactNode(afterArtifact)) return null;
+    if (beforeArtifact === undefined || !isArtifactNode(beforeArtifact)) return null;
+
+    const beforeKeys = new Set(
+      Object.keys(beforePort.dataType.requiredFields ?? {}).map(normalizeKey),
+    );
+    const addedKeys = new Set(added.map(([key]) => key));
+    const alreadyDeclared = new Set(
+      Object.keys(afterArtifact.dataType.requiredFields ?? {}).map(normalizeKey),
+    );
+
+    const toAdd = added.filter(([key]) => !alreadyDeclared.has(key));
+    if (toAdd.length === 0) continue;
+    // Every nested addition needs its exact parent declared before or added in this batch.
+    if (toAdd.some(([key]) => !parentAlreadyDeclared(beforeKeys, addedKeys, key))) return null;
+
+    const mergedFields: Record<string, FieldKind> = {
+      ...(afterArtifact.dataType.requiredFields ?? {}),
+    };
+    for (const [key, kind] of toAdd) mergedFields[key] = kind;
+
     artifactMutations.push({
       kind: 'updateArtifactType',
-      nodeId: artifact.id,
-      dataType: { ...artifact.dataType, requiredFields: mergedFields },
+      nodeId: afterArtifact.id,
+      dataType: { ...afterArtifact.dataType, requiredFields: mergedFields },
     });
-    synced.push({ artifactId: artifact.id, fields: [...missing] });
-    affected = true;
-
-    if (step.skillRef?.variant !== undefined) {
-      const variantPort = step.skillRef.variant.outputs.find(
-        (candidate) => candidate.slot === edge.slot,
-      );
-      const variantMissing =
-        variantPort === undefined ? missing : gapFields(variantPort.dataType, port.dataType);
-      if (variantMissing.length > 0) needsVariantRepair = true;
-    }
+    synced.push({ artifactId: afterArtifact.id, fields: toAdd.map(([key]) => key) });
   }
 
-  if (!affected) return { stepMutation: null, artifactMutations: [], synced: [] };
-
-  let stepMutation: GraphMutation | null = null;
-  if (needsVariantRepair && step.skillRef?.variant !== undefined) {
-    // Repair the variant's ports without touching its scripts: `scripts` is omitted so the
-    // apply inherits the current map instead of clearing it (see mutations.ts).
-    stepMutation = {
-      kind: 'forkSkillVariant',
-      nodeId: step.id,
-      skillMarkdown: step.skillRef.variant.skillMarkdown,
-      inputs: step.inputs,
-      outputs: step.outputs,
-    };
-  }
-
-  return { stepMutation, artifactMutations, synced };
+  if (artifactMutations.length === 0) return null;
+  return { artifactMutations, synced };
 }
 
 export function planDeterministicFieldSyncDetailed(
-  graphAfterApply: GraphIR,
+  beforeGraph: GraphIR,
+  afterGraph: GraphIR,
   appliedMutations: readonly GraphMutation[],
 ): DeterministicFieldSync {
   const mutations: GraphMutation[] = [];
   const autoSynced: Array<{ artifactId: string; fields: string[] }> = [];
+  const scriptsTouched = scriptsTouchedNodeIds(appliedMutations);
+  const beforeById = new Map(beforeGraph.nodes.map((node) => [node.id, node]));
   for (const stepId of touchedStepIds(appliedMutations)) {
-    const step = graphAfterApply.nodes.find((node) => node.id === stepId);
-    if (step === undefined || !isStepNode(step)) continue;
-    const plan = planOneStep(step, graphAfterApply);
+    const beforeStep = beforeById.get(stepId);
+    const afterStep = afterGraph.nodes.find((node) => node.id === stepId);
+    if (beforeStep === undefined || afterStep === undefined) continue;
+    if (!isStepNode(beforeStep) || !isStepNode(afterStep)) continue;
+    const plan = planOneStep(beforeStep, afterStep, beforeGraph, afterGraph, scriptsTouched);
     if (plan === null) continue;
-    if (plan.stepMutation !== null) mutations.push(plan.stepMutation);
     mutations.push(...plan.artifactMutations);
     autoSynced.push(...plan.synced);
   }
@@ -185,8 +217,9 @@ export function planDeterministicFieldSyncDetailed(
 
 /** Fold-in mutations for every safe, purely-additive field sync in this batch. */
 export function planDeterministicFieldSync(
-  graphAfterApply: GraphIR,
+  beforeGraph: GraphIR,
+  afterGraph: GraphIR,
   appliedMutations: readonly GraphMutation[],
 ): GraphMutation[] {
-  return planDeterministicFieldSyncDetailed(graphAfterApply, appliedMutations).mutations;
+  return planDeterministicFieldSyncDetailed(beforeGraph, afterGraph, appliedMutations).mutations;
 }

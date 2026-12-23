@@ -389,6 +389,66 @@ describe('draft-writing routes', () => {
     // The old behaviour leaked the English message and the JSON body verbatim.
     expect(body.message).not.toMatch(/llm upstream|Internal Server|APICallError|\{/u);
   });
+
+  it('accepts a subtree scope with a non-empty root (Issue #83 P2-1)', async () => {
+    const { app, loaded } = harness();
+    const response = await app.request(
+      post('/workbench/agent', {
+        scope: { kind: 'subtree', rootNodeId: 'n1', editableNodeIds: [] },
+        instruction: '联动修改下游',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    // Not rejected by the scope whitelist: the request reached the draft.
+    expect(response.status).toBe(200);
+    expect(loaded).toEqual(['graph-b']);
+  });
+
+  it('rejects a subtree scope with an empty/blank rootNodeId (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    for (const scope of [
+      { kind: 'subtree', rootNodeId: '', editableNodeIds: [] },
+      { kind: 'subtree', editableNodeIds: [] },
+    ]) {
+      const response = await app.request(
+        post('/workbench/agent', { scope, instruction: 'x', baseRevision: 1, graphId: 'graph-b' }),
+      );
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toEqual({ error: 'scope required' });
+    }
+  });
+
+  it('returns 400 script_gate_failed with gateSummary when a script fails the static gate (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    const response = await app.request(
+      post('/workbench/mutations', {
+        mutations: [
+          { kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body', scripts: { 'a.mjs': 'const broken = ;' } },
+        ],
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string; gateSummary?: { failures?: unknown[] } };
+    expect(body.error).toBe('script_gate_failed');
+    expect(Array.isArray(body.gateSummary?.failures)).toBe(true);
+    expect((body.gateSummary?.failures ?? []).length).toBeGreaterThan(0);
+  });
+
+  it('returns 400 for a non-array scriptsPatches payload (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    const response = await app.request(
+      post('/workbench/mutations', {
+        mutations: [],
+        scriptsPatches: 'not-an-array',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    expect(response.status).toBe(400);
+  });
 });
 
 

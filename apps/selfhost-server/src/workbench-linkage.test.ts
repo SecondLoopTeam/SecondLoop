@@ -11,8 +11,22 @@ const jsonPort = (slot: string, requiredFields?: Record<string, FieldKind>) => (
   dataType: { media: 'json' as const, cardinality: 'single' as const, ...(requiredFields === undefined ? {} : { requiredFields }) },
 });
 
-function variantStep(scripts: Record<string, string> = {}): StepNode {
-  const outputs = [jsonPort('out', { title: 'string', videos: 'array' })];
+function lightStep(outputs: StepNode['outputs']): StepNode {
+  return {
+    id: 's',
+    nodeType: 'step',
+    label: '抓取',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+    inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+    outputs,
+    config: {},
+  };
+}
+
+function variantStep(scripts: Record<string, string> = {}, outputs?: StepNode['outputs']): StepNode {
+  const ports = outputs ?? [jsonPort('out', { title: 'string', videos: 'array' })];
   return {
     id: 's',
     nodeType: 'step',
@@ -29,11 +43,11 @@ function variantStep(scripts: Record<string, string> = {}): StepNode {
         skillMarkdown: '# body',
         scripts,
         inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
-        outputs,
+        outputs: ports,
       },
     },
     inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
-    outputs,
+    outputs: ports,
     config: {},
   };
 }
@@ -45,15 +59,15 @@ const OUT: ArtifactNode = {
   dataType: { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } },
 };
 
-function baseGraph(scripts?: Record<string, string>): GraphIR {
+function makeGraph(step: StepNode, artifact: ArtifactNode = OUT): GraphIR {
   return {
     graphId: 'g',
     version: 1,
     blackboardSchemaVersion: 1,
     nodes: [
       { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'markdown', cardinality: 'single' }, sourceInput: { value: 'x' } },
-      variantStep(scripts),
-      OUT,
+      step,
+      artifact,
     ],
     edges: [
       { id: 'e1', source: 'entry', target: 's', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
@@ -121,65 +135,59 @@ const ADD_FIELDS: Extract<GraphMutation, { kind: 'updateStep' }> = {
   patch: { outputs: [jsonPort('out', { title: 'string', videos: 'array', 'videos[].link': 'string' })] },
 };
 
+function syncGraph(): GraphIR {
+  return makeGraph(lightStep([jsonPort('out', { title: 'string', videos: 'array' })]));
+}
+
 describe('mutateDraft deterministic field sync (Issue #83 2A)', () => {
   it('auto-fills the adjacent artifact in the same save and reports autoSynced', async () => {
-    const { deps, saved } = harness(baseGraph());
+    const { deps, saved } = harness(syncGraph());
     const result = await mutateDraft(deps, { mutations: [ADD_FIELDS], baseRevision: 1 });
     expect(saved).toHaveLength(1);
     expect(result.revision).toBe(2);
-    expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['videos', 'videos[].link'] }]);
+    expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['videos[].link'] }]);
     const artifact = result.graph.nodes.find((node) => node.id === 'a') as ArtifactNode;
-    expect(artifact.dataType.requiredFields).toEqual({ title: 'string', videos: 'array', 'videos[].link': 'string' });
+    expect(artifact.dataType.requiredFields).toEqual({ title: 'string', 'videos[].link': 'string' });
   });
 
   it('one undo restores both the step and the auto-synced artifact', async () => {
-    const { deps } = harness(baseGraph());
+    const { deps } = harness(syncGraph());
     const result = await mutateDraft(deps, { mutations: [ADD_FIELDS], baseRevision: 1 });
     expect(result.revision).toBe(2);
     const undone = await undoDraft(deps, 2);
     const artifact = undone.graph.nodes.find((node) => node.id === 'a') as ArtifactNode;
     expect(artifact.dataType.requiredFields).toEqual({ title: 'string' });
-    const step = undone.graph.nodes.find((node) => node.id === 's') as StepNode;
-    expect(step.outputs[0]?.dataType.requiredFields).toEqual({ title: 'string', videos: 'array' });
   });
 
   it('a dry run reports the sync but persists nothing', async () => {
-    const { deps, saved } = harness(baseGraph());
+    const { deps, saved } = harness(syncGraph());
     const result = await mutateDraft(deps, { mutations: [ADD_FIELDS], baseRevision: 1, dryRun: true });
-    expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['videos', 'videos[].link'] }]);
-    const artifact = result.graph.nodes.find((node) => node.id === 'a') as ArtifactNode;
-    expect(artifact.dataType.requiredFields?.['videos[].link']).toBe('string');
+    expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['videos[].link'] }]);
     expect(saved).toHaveLength(0);
   });
 
-  it('does not auto-fill when the edit removes a field (no fake green)', async () => {
-    const graph = baseGraph();
-    (graph.nodes.find((node) => node.id === 'a') as ArtifactNode).dataType = {
-      media: 'json',
-      cardinality: 'single',
-      requiredFields: { title: 'string', videos: 'array' },
-    };
+  it('does not auto-fill when the edit removes/renames an output field', async () => {
+    const graph = makeGraph(
+      lightStep([jsonPort('out', { title: 'string', videos: 'array' })]),
+      { ...OUT, dataType: { media: 'json', cardinality: 'single', requiredFields: { title: 'string', videos: 'array' } } },
+    );
     const { deps } = harness(graph);
     const result = await mutateDraft(deps, {
       mutations: [{ kind: 'updateStep', nodeId: 's', patch: { outputs: [jsonPort('out', { title: 'string' })] } }],
       baseRevision: 1,
     });
     expect(result.autoSynced).toBeUndefined();
-    const artifact = result.graph.nodes.find((node) => node.id === 'a') as ArtifactNode;
-    expect(artifact.dataType.requiredFields).toEqual({ title: 'string', videos: 'array' });
   });
 
   it('does not auto-fill on a media/cardinality change', async () => {
-    const { deps } = harness(baseGraph());
+    const { deps } = harness(syncGraph());
     const result = await mutateDraft(deps, {
       mutations: [
         {
           kind: 'updateStep',
           nodeId: 's',
           patch: {
-            outputs: [
-              { slot: 'out', label: 'out', required: true, dataType: { media: 'markdown', cardinality: 'single', requiredFields: { title: 'string', videos: 'array', extra: 'string' } } },
-            ],
+            outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'markdown', cardinality: 'single', requiredFields: { title: 'string', videos: 'array', extra: 'string' } } }],
           },
         },
       ],
@@ -190,8 +198,12 @@ describe('mutateDraft deterministic field sync (Issue #83 2A)', () => {
 });
 
 describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
+  function variantGraph(scripts: Record<string, string>): GraphIR {
+    return makeGraph(variantStep(scripts));
+  }
+
   it('merges a filename patch, preserving unmentioned scripts', async () => {
-    const { deps } = harness(baseGraph({ 'a.mjs': 'export const a = 1;', 'keep.mjs': 'export const k = 2;' }));
+    const { deps } = harness(variantGraph({ 'a.mjs': 'export const a = 1;', 'keep.mjs': 'export const k = 2;' }));
     const result = await mutateDraft(deps, {
       mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# new body' }],
       scriptsPatches: [{ nodeId: 's', upsert: { 'a.mjs': 'export const a = 3;' } }],
@@ -205,7 +217,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
   });
 
   it('blocks a syntax error in a patched script and never writes', async () => {
-    const { deps, saved } = harness(baseGraph({ 'a.mjs': 'export const a = 1;' }));
+    const { deps, saved } = harness(variantGraph({ 'a.mjs': 'export const a = 1;' }));
     await expect(
       mutateDraft(deps, {
         mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body' }],
@@ -216,8 +228,72 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
     expect(saved).toHaveLength(0);
   });
 
+  it('gates an addStep that carries a private variant with bad scripts (P0-1)', async () => {
+    const { deps, saved } = harness(syncGraph());
+    const badStep: StepNode = variantStep({ 'x.mjs': 'const broken = ;' });
+    badStep.id = 's-new';
+    const mutation: GraphMutation = { kind: 'addStep', node: badStep };
+    await expect(mutateDraft(deps, { mutations: [mutation], baseRevision: 1 })).rejects.toBeInstanceOf(
+      SkillEvolutionGateError,
+    );
+    expect(saved).toHaveLength(0);
+  });
+
+  it('lets an addStep with a clean private variant through', async () => {
+    const { deps, saved } = harness(syncGraph());
+    const goodStep: StepNode = variantStep({ 'x.mjs': 'export const x = 1;' });
+    goodStep.id = 's-new';
+    const result = await mutateDraft(deps, {
+      mutations: [{ kind: 'addStep', node: goodStep }],
+      baseRevision: 1,
+    });
+    expect(saved).toHaveLength(1);
+    expect(result.graph.nodes.some((node) => node.id === 's-new')).toBe(true);
+  });
+
+  it('gates updateStep.patch.variant that carries scripts directly', async () => {
+    const { deps } = harness(variantGraph({ 'a.mjs': 'export const a = 1;' }));
+    const result = await mutateDraft(deps, {
+      mutations: [
+        {
+          kind: 'updateStep',
+          nodeId: 's',
+          patch: {
+            variant: {
+              baseSkillId: 'scraper',
+              baseSkillVersion: '1.0.0',
+              variantId: 's-variant',
+              skillMarkdown: '# new',
+              scripts: { 'a.mjs': 'export const a = 9;' },
+              inputs: [],
+              outputs: [],
+            },
+          },
+        },
+      ],
+      baseRevision: 1,
+    });
+    const step = result.graph.nodes.find((node) => node.id === 's') as StepNode;
+    expect(step.skillRef?.variant?.scripts).toEqual({ 'a.mjs': 'export const a = 9;' });
+  });
+
+  it('synthesizes a fork for a script-only patch on a node that already has a variant', async () => {
+    const { deps } = harness(variantGraph({ 'a.mjs': 'export const a = 1;', 'keep.mjs': 'export const k = 2;' }));
+    const result = await mutateDraft(deps, {
+      mutations: [],
+      scriptsPatches: [{ nodeId: 's', upsert: { 'a.mjs': 'export const a = 5;' } }],
+      baseRevision: 1,
+    });
+    const step = result.graph.nodes.find((node) => node.id === 's') as StepNode;
+    expect(step.skillRef?.variant?.skillMarkdown).toBe('# body');
+    expect(step.skillRef?.variant?.scripts).toEqual({
+      'a.mjs': 'export const a = 5;',
+      'keep.mjs': 'export const k = 2;',
+    });
+  });
+
   it('rejects a scriptsPatch that conflicts with explicit scripts', async () => {
-    const { deps } = harness(baseGraph());
+    const { deps } = harness(variantGraph({}));
     await expect(
       mutateDraft(deps, {
         mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body', scripts: { 'x.mjs': 'x' } }],

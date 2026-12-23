@@ -26,3 +26,24 @@ describe('evaluateStaticGates (Issue #83 2A fast pre-write gate)', () => {
     expect(failures.some((failure) => failure.gate === 'sensitive')).toBe(true);
   });
 });
+
+describe('evaluateStaticGates structural limits (Issue #83 2A)', () => {
+  it('rejects a .sh executable script', async () => {
+    const failures = await evaluateStaticGates({ skillMarkdown: '# R', scripts: { 'run.sh': 'echo hi' } });
+    expect(failures.some((failure) => failure.gate === 'syntax' && failure.script === 'run.sh')).toBe(true);
+  });
+
+  it('rejects a single script over the 128KiB per-file limit', async () => {
+    const big = `// ${'x'.repeat(128 * 1024)}`;
+    const failures = await evaluateStaticGates({ skillMarkdown: '# R', scripts: { 'big.mjs': big } });
+    expect(failures.some((failure) => failure.gate === 'syntax' && failure.script === 'big.mjs')).toBe(true);
+  });
+
+  it('rejects a package over the 512KiB total limit', async () => {
+    const chunk = `// ${'y'.repeat(110 * 1024)}`;
+    const scripts: Record<string, string> = {};
+    for (let index = 0; index < 5; index += 1) scripts[`f${index}.mjs`] = chunk;
+    const failures = await evaluateStaticGates({ skillMarkdown: '# R', scripts });
+    expect(failures.some((failure) => failure.gate === 'syntax')).toBe(true);
+  });
+});

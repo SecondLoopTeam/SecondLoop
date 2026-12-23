@@ -678,8 +678,11 @@ export async function evaluateStaticGates(
   known?: readonly string[],
   previousVariant?: SkillVariantPackage,
 ): Promise<SkillEvolutionGateFailure[]> {
-  const failures: SkillEvolutionGateFailure[] = [...(await evaluateSyntaxGate(proposed, known))];
-  failures.push(...evaluateSensitiveGate(proposed, known ?? [], previousVariant));
+  // Normalize first, exactly like `evaluateSkillEvolutionGates`: a malformed package (missing
+  // scripts map, non-string source) must degrade to a readable gate result, never a TypeError.
+  const normalized = normalizePackage(proposed);
+  const failures: SkillEvolutionGateFailure[] = [...(await evaluateSyntaxGate(normalized, known))];
+  failures.push(...evaluateSensitiveGate(normalized, known ?? [], previousVariant));
   return failures;
 }
 

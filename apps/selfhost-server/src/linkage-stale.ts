@@ -1,4 +1,4 @@
-import { affectedSubtree, isArtifactNode, isStepNode, type GraphIR, type StepNode } from '@secondloop/core';
+import { collectDataDownstream, isArtifactNode, isStepNode, type GraphIR, type StepNode } from '@secondloop/core';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 
 /**
@@ -48,7 +48,7 @@ export function definitionStaleArtifactIds(
   const changedStepIds = Object.keys(staleSteps).filter((id) => staleSteps[id] === true);
   const stale = new Set<string>();
   if (changedStepIds.length === 0) return stale;
-  const downstream = affectedSubtree(snapshotGraph, changedStepIds);
+  const downstream = collectDataDownstream(snapshotGraph, changedStepIds);
   for (const node of snapshotGraph.nodes) {
     if (isArtifactNode(node) && downstream.has(node.id)) stale.add(node.id);
   }

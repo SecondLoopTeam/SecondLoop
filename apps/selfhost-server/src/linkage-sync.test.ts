@@ -5,11 +5,11 @@ import {
   planDeterministicFieldSyncDetailed,
 } from './linkage-sync.js';
 
-const JSON_OUT = (requiredFields?: Record<string, FieldKind>) => ({
+const OUT = (requiredFields?: Record<string, FieldKind>, media: 'json' | 'markdown' = 'json') => ({
   slot: 'out',
   label: 'Out',
   required: true,
-  dataType: { media: 'json' as const, cardinality: 'single' as const, ...(requiredFields === undefined ? {} : { requiredFields }) },
+  dataType: { media, cardinality: 'single' as const, ...(requiredFields === undefined ? {} : { requiredFields }) },
 });
 
 function lightStep(outputs: StepNode['outputs']): StepNode {
@@ -26,10 +26,7 @@ function lightStep(outputs: StepNode['outputs']): StepNode {
   };
 }
 
-function variantStep(
-  outputs: StepNode['outputs'],
-  variantOutputs: StepNode['outputs'] = outputs,
-): StepNode {
+function variantStep(outputs: StepNode['outputs'], scripts: Record<string, string>): StepNode {
   return {
     id: 's',
     nodeType: 'step',
@@ -44,9 +41,9 @@ function variantStep(
         baseSkillVersion: '1.0.0',
         variantId: 's-variant',
         skillMarkdown: '# body',
-        scripts: { 'keep.mjs': 'export {};' },
+        scripts,
         inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
-        outputs: variantOutputs,
+        outputs,
       },
     },
     inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
@@ -55,12 +52,12 @@ function variantStep(
   };
 }
 
-function artifact(requiredFields?: Record<string, FieldKind>): ArtifactNode {
+function artifact(requiredFields?: Record<string, FieldKind>, media: 'json' | 'markdown' = 'json'): ArtifactNode {
   return {
     id: 'a',
     nodeType: 'artifact',
     label: '产物',
-    dataType: { media: 'json', cardinality: 'single', ...(requiredFields === undefined ? {} : { requiredFields }) },
+    dataType: { media, cardinality: 'single', ...(requiredFields === undefined ? {} : { requiredFields }) },
   };
 }
 
@@ -83,86 +80,101 @@ function graph(step: StepNode, out: ArtifactNode): GraphIR {
 
 describe('planDeterministicFieldSync', () => {
   it('adds a newly declared output field to the adjacent artifact only (purely additive)', () => {
-    const step = lightStep([JSON_OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })]);
-    const out = artifact({ title: 'string', videos: 'array' });
+    const before = graph(lightStep([OUT({ title: 'string', videos: 'array' })]), artifact({ title: 'string' }));
+    const after = graph(lightStep([OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })]), artifact({ title: 'string' }));
     const mutation: GraphMutation = {
       kind: 'updateStep',
       nodeId: 's',
-      patch: { outputs: [JSON_OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })] },
+      patch: { outputs: [OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })] },
     };
-    const result = planDeterministicFieldSyncDetailed(graph(step, out), [mutation]);
+    const result = planDeterministicFieldSyncDetailed(before, after, [mutation]);
     expect(result.mutations.map((m) => m.kind)).toEqual(['updateArtifactType']);
     const update = result.mutations[0] as Extract<GraphMutation, { kind: 'updateArtifactType' }>;
-    expect(update.dataType.requiredFields).toEqual({ title: 'string', videos: 'array', 'videos[].link': 'string' });
+    expect(update.dataType.requiredFields).toEqual({ title: 'string', 'videos[].link': 'string' });
     expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['videos[].link'] }]);
   });
 
-  it('repairs a variant step whose variant.outputs drifted from its node.outputs, without touching scripts', () => {
-    const step = variantStep(
-      [JSON_OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })],
-      [JSON_OUT({ title: 'string', videos: 'array' })],
+  it('does NOT auto-sync when the step has companion scripts the batch did not rewrite (no fake green)', () => {
+    const scripts = { 'keep.mjs': 'export {};' };
+    const before = graph(variantStep([OUT({ title: 'string', videos: 'array' })], scripts), artifact({ title: 'string' }));
+    const after = graph(
+      variantStep([OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })], scripts),
+      artifact({ title: 'string' }),
     );
-    const out = artifact({ title: 'string' });
+    // A plain outputs patch does not touch scripts, so syncing the artifact would be fake green.
     const mutation: GraphMutation = {
       kind: 'updateStep',
       nodeId: 's',
-      patch: { outputs: [JSON_OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })] },
+      patch: { outputs: [OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })] },
     };
-    const result = planDeterministicFieldSync(graph(step, out), [mutation]);
-    const kinds = result.map((m) => m.kind);
-    expect(kinds).toContain('forkSkillVariant');
-    expect(kinds).toContain('updateArtifactType');
-    const fork = result.find((m) => m.kind === 'forkSkillVariant') as Extract<GraphMutation, { kind: 'forkSkillVariant' }>;
-    // scripts omitted => inherit the current map rather than clearing it.
-    expect(fork.scripts).toBeUndefined();
-    expect(fork.outputs?.[0]?.dataType.requiredFields).toEqual({
-      title: 'string',
-      videos: 'array',
-      'videos[].link': 'string',
-    });
+    expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
+  });
+
+  it('auto-syncs a step with scripts when the batch rewrote them', () => {
+    const before = graph(variantStep([OUT({ title: 'string' })], { 'keep.mjs': 'export {};' }), artifact({ title: 'string' }));
+    const after = graph(
+      variantStep([OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })], { 'keep.mjs': 'export {};' }),
+      artifact({ title: 'string' }),
+    );
+    const mutation: GraphMutation = {
+      kind: 'forkSkillVariant',
+      nodeId: 's',
+      skillMarkdown: '# new body',
+      scripts: { 'keep.mjs': 'export {};' },
+      outputs: [OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })],
+    };
+    expect(planDeterministicFieldSync(before, after, [mutation]).map((m) => m.kind)).toEqual([
+      'updateArtifactType',
+    ]);
+  });
+
+  it('does not auto-patch a rename/removal of an output field', () => {
+    const before = graph(lightStep([OUT({ title: 'string', likes: 'number' })]), artifact({ title: 'string' }));
+    const after = graph(lightStep([OUT({ title: 'string', likeCount: 'number' })]), artifact({ title: 'string' }));
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: { outputs: [OUT({ title: 'string', likeCount: 'number' })] },
+    };
+    expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
+  });
+
+  it('does not auto-patch when a shared field changes its FieldKind', () => {
+    const before = graph(lightStep([OUT({ likes: 'number' })]), artifact());
+    const after = graph(lightStep([OUT({ likes: 'string', extra: 'string' })]), artifact());
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: { outputs: [OUT({ likes: 'string', extra: 'string' })] },
+    };
+    expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
+  });
+
+  it('does not fabricate a nested field whose parent is not declared before or added exactly now', () => {
+    const before = graph(lightStep([OUT({ title: 'string' })]), artifact({ title: 'string' }));
+    const after = graph(lightStep([OUT({ title: 'string', 'videos[].link': 'string' })]), artifact({ title: 'string' }));
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: { outputs: [OUT({ title: 'string', 'videos[].link': 'string' })] },
+    };
+    expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
   });
 
   it('does not touch a step whose output port changed media/cardinality', () => {
-    const step = lightStep([
-      { slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
-    ]);
-    const out = artifact();
+    const before = graph(lightStep([OUT({ title: 'string' }, 'json')]), artifact({ title: 'string' }, 'json'));
+    const after = graph(lightStep([OUT({ title: 'string', extra: 'string' }, 'markdown')]), artifact({ title: 'string' }, 'json'));
     const mutation: GraphMutation = {
       kind: 'updateStep',
       nodeId: 's',
-      patch: {
-        outputs: [{ slot: 'out', label: 'Out', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
-      },
+      patch: { outputs: [OUT({ title: 'string', extra: 'string' }, 'markdown')] },
     };
-    expect(planDeterministicFieldSync(graph(step, out), [mutation])).toEqual([]);
-  });
-
-  it('does not auto-patch when the edit removed a field the artifact still depends on', () => {
-    const step = lightStep([JSON_OUT({ title: 'string' })]);
-    const out = artifact({ title: 'string', videos: 'array' });
-    const mutation: GraphMutation = {
-      kind: 'updateStep',
-      nodeId: 's',
-      patch: { outputs: [JSON_OUT({ title: 'string' })] },
-    };
-    expect(planDeterministicFieldSync(graph(step, out), [mutation])).toEqual([]);
-  });
-
-  it('does not fabricate a nested field whose parent is not declared', () => {
-    const step = lightStep([JSON_OUT({ 'videos[].link': 'string' })]);
-    const out = artifact();
-    const mutation: GraphMutation = {
-      kind: 'updateStep',
-      nodeId: 's',
-      patch: { outputs: [JSON_OUT({ 'videos[].link': 'string' })] },
-    };
-    expect(planDeterministicFieldSync(graph(step, out), [mutation])).toEqual([]);
+    expect(planDeterministicFieldSyncDetailed(before, after, [mutation]).mutations).toEqual([]);
   });
 
   it('ignores a batch that does not touch a step output', () => {
-    const step = lightStep([JSON_OUT()]);
-    const out = artifact();
+    const g = graph(lightStep([OUT()]), artifact());
     const mutation: GraphMutation = { kind: 'updateStep', nodeId: 's', patch: { label: 'rename only' } };
-    expect(planDeterministicFieldSync(graph(step, out), [mutation])).toEqual([]);
+    expect(planDeterministicFieldSync(g, g, [mutation])).toEqual([]);
   });
 });
