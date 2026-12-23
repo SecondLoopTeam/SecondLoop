@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
 import type {
   ArtifactEnvelope,
+  ArtifactNode,
   CanvasStreamEvent,
   GraphIR,
   ModelDefaultsView,
@@ -387,6 +388,66 @@ describe('draft-writing routes', () => {
     expect(body.message).toMatch(/暂时不可用|稍后重试/u);
     // The old behaviour leaked the English message and the JSON body verbatim.
     expect(body.message).not.toMatch(/llm upstream|Internal Server|APICallError|\{/u);
+  });
+
+  it('accepts a subtree scope with a non-empty root (Issue #83 P2-1)', async () => {
+    const { app, loaded } = harness();
+    const response = await app.request(
+      post('/workbench/agent', {
+        scope: { kind: 'subtree', rootNodeId: 'n1', editableNodeIds: [] },
+        instruction: '联动修改下游',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    // Not rejected by the scope whitelist: the request reached the draft.
+    expect(response.status).toBe(200);
+    expect(loaded).toEqual(['graph-b']);
+  });
+
+  it('rejects a subtree scope with an empty/blank rootNodeId (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    for (const scope of [
+      { kind: 'subtree', rootNodeId: '', editableNodeIds: [] },
+      { kind: 'subtree', editableNodeIds: [] },
+    ]) {
+      const response = await app.request(
+        post('/workbench/agent', { scope, instruction: 'x', baseRevision: 1, graphId: 'graph-b' }),
+      );
+      expect(response.status).toBe(400);
+      await expect(response.json()).resolves.toEqual({ error: 'scope required' });
+    }
+  });
+
+  it('returns 400 script_gate_failed with gateSummary when a script fails the static gate (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    const response = await app.request(
+      post('/workbench/mutations', {
+        mutations: [
+          { kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body', scripts: { 'a.mjs': 'const broken = ;' } },
+        ],
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string; gateSummary?: { failures?: unknown[] } };
+    expect(body.error).toBe('script_gate_failed');
+    expect(Array.isArray(body.gateSummary?.failures)).toBe(true);
+    expect((body.gateSummary?.failures ?? []).length).toBeGreaterThan(0);
+  });
+
+  it('returns 400 for a non-array scriptsPatches payload (Issue #83 P2-1)', async () => {
+    const { app } = harness();
+    const response = await app.request(
+      post('/workbench/mutations', {
+        mutations: [],
+        scriptsPatches: 'not-an-array',
+        baseRevision: 1,
+        graphId: 'graph-b',
+      }),
+    );
+    expect(response.status).toBe(400);
   });
 });
 
@@ -850,6 +911,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       executions?: Array<{ nodeId: string; state: string; attempt?: number }>;
       graph?: unknown;
       artifacts?: unknown[];
+      workbench?: unknown;
     } = {},
   ) {
     const runRow = {
@@ -903,6 +965,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
       eventBus: { replayAfterSeq: async () => events },
       storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+      ...(over.workbench === undefined ? {} : { workbench: over.workbench }),
     } as unknown as Dependencies;
 
     return createApiRoutes(deps);
@@ -954,6 +1017,29 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(artifact?.['durationMs']).toBe(5000);
     // An artifact node never carries the step-only upstream list.
     expect(artifact?.['inputArtifactNodeIds']).toBeUndefined();
+  });
+
+  it('marks a downstream artifact definitionStale when its upstream step changed in the draft', async () => {
+    const snapshot = graph() as GraphIR;
+    const draftGraph: GraphIR = {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) =>
+        node.id === 'step-1' ? { ...node, config: { objective: 'changed' } } : node,
+      ),
+    };
+    const nodes = await fetchNodes(undefined, {
+      workbench: { load: async () => ({ graph: draftGraph }) },
+    });
+    // step-1 changed -> its produced artifact art-1 is stale; the upstream entry is not.
+    expect(nodes.get('art-1')?.['definitionStale']).toBe(true);
+    expect(nodes.get('entry')?.['definitionStale']).toBeUndefined();
+  });
+
+  it('leaves artifacts unmarked when the draft step definition is unchanged', async () => {
+    const nodes = await fetchNodes(undefined, {
+      workbench: { load: async () => ({ graph: graph() }) },
+    });
+    expect(nodes.get('art-1')?.['definitionStale']).toBeUndefined();
   });
 
   it('derives cacheSourceRunId from the cached artifact row for a cache hit', async () => {
@@ -2424,6 +2510,28 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
       (runRow.graphSnapshot as GraphIR).nodes.find((node) => node.id === 'a-topic'),
     );
     expect(call['forceExecuteNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('syncs the same-id downstream artifact dataType from the draft (Issue #83 3A)', async () => {
+    const draft = graph() as GraphIR;
+    const draftNodes = draft.nodes.map((node) =>
+      node.id === 'a-draft' && node.nodeType === 'artifact'
+        ? { ...node, dataType: { ...node.dataType, requiredFields: { title: 'string' as const } } }
+        : node,
+    );
+    const { app, triggerRun } = harness({ draft: { ...draft, nodes: draftNodes }, revision: 9 });
+    const response = await app.request(rerunRequest({}));
+    expect(response.status).toBe(201);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    const graphSnapshot = call['graphSnapshot'] as GraphIR;
+    const artifact = graphSnapshot.nodes.find(
+      (node): node is ArtifactNode => node.id === 'a-draft' && node.nodeType === 'artifact',
+    );
+    expect(artifact?.dataType.requiredFields).toEqual({ title: 'string' });
+    // No node added or removed — only the artifact's dataType was synced.
+    expect(graphSnapshot.nodes.map((node) => node.id).sort()).toEqual(
+      (graph() as GraphIR).nodes.map((node) => node.id).sort(),
+    );
   });
 
   it('forces the seeded step on a plain rerun too', async () => {

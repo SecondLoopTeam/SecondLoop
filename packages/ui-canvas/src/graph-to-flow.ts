@@ -20,6 +20,7 @@ import type {
   StepNode,
   StepModelSource,
   TypeMatchState,
+  FieldFocus,
 } from '@secondloop/core';
 import { deriveEdgeRuntimes } from './edge-runtime.js';
 import type { EdgeRuntimeView } from './edge-runtime.js';
@@ -27,9 +28,10 @@ import { isSkillUnavailable } from './skill-variant.js';
 import type { SkillAvailability } from './skill-variant.js';
 import {
   entryArtifactIds,
+  fieldFocusForDiagnostic,
   isArtifactNode,
   isStepNode,
-  nodeTypeState,
+  validateTypes,
   worstState,
 } from '@secondloop/core';
 import { compareEdgeTypes } from './edge-types.js';
@@ -76,6 +78,22 @@ export type ArtifactFlowData = {
   portHint?: TypeMatchState;
   /** The slot the port hint refers to, when known. */
   portHintSlot?: string;
+  /**
+   * The single-source field-gap notice for this node (Issue #83 §1).
+   *
+   * Only the side that actually still needs to sync carries it: a `step → artifact` field
+   * warning focuses the artifact, an `artifact → step` warning focuses the downstream step,
+   * so the other end never paints the same yellow. Absent for every other layer, so the card
+   * keeps its old behaviour there.
+   */
+  fieldFocus?: FieldFocus;
+  /**
+   * The artifact's stored result was produced from an older definition (Issue #83 3A).
+   *
+   * Read-only: the card keeps the previous content for viewing/comparison and adds a gentle
+   * 「定义已更新 · 结果待刷新」 mark instead of clearing it.
+   */
+  definitionStale?: boolean;
 };
 
 export type StepFlowData = {
@@ -116,6 +134,14 @@ export type StepFlowData = {
    * package has no IO and must not learn the model-centre API.
    */
   modelBadge?: StepModelBadge;
+  /**
+   * The single-source field-gap notice for this step (Issue #83 §1).
+   *
+   * Only present when this step is the downstream target of an `artifact → step` field
+   * warning; a step that merely *declares* the fields (the producer side) carries none, so
+   * it is not painted the same yellow as the artifact it feeds.
+   */
+  fieldFocus?: FieldFocus;
 };
 
 export type BranchTone = 'success' | 'danger' | 'neutral';
@@ -391,6 +417,8 @@ function artifactData(
   entry: boolean,
   ghost: boolean,
   portHint?: TypeMatchState,
+  fieldFocus?: FieldFocus,
+  definitionStale?: boolean,
 ): ArtifactFlowData {
   return {
     nodeType: 'artifact',
@@ -410,6 +438,8 @@ function artifactData(
     entry,
     ...(node.sourceInput === undefined ? {} : { sourceInput: node.sourceInput }),
     ...(portHint === undefined ? {} : { portHint }),
+    ...(fieldFocus === undefined ? {} : { fieldFocus }),
+    ...(definitionStale === true ? { definitionStale: true } : {}),
     ghost,
   };
 }
@@ -422,6 +452,7 @@ function stepData(
   portHint?: TypeMatchState,
   skillAvailability?: SkillAvailability,
   modelBadge?: StepModelBadge,
+  fieldFocus?: FieldFocus,
 ): StepFlowData {
   return {
     nodeType: 'step',
@@ -445,6 +476,7 @@ function stepData(
     ...(portHint === undefined ? {} : { portHint }),
     ...(isSkillUnavailable(node, skillAvailability) ? { skillUnavailable: true } : {}),
     ...(modelBadge === undefined ? {} : { modelBadge }),
+    ...(fieldFocus === undefined ? {} : { fieldFocus }),
     ghost,
   };
 }
@@ -554,6 +586,13 @@ export interface GraphToFlowOptions {
    * here simply draws no badge, which is the "follows the default" case.
    */
   stepModelBadges?: Readonly<Record<string, StepModelBadge>>;
+  /**
+   * Artifact node ids whose stored result predates the current definition (Issue #83 3A).
+   *
+   * Derived read-only by the shell from the run's graph snapshot vs the current draft; the
+   * canvas only renders the light mark and never clears the old content.
+   */
+  definitionStaleArtifactIds?: ReadonlySet<string>;
 }
 
 export function graphToFlow(
@@ -562,6 +601,37 @@ export function graphToFlow(
   options: GraphToFlowOptions = {},
 ): { nodes: FlowNode[]; edges: FlowEdge[] } {
   const entries = new Set(entryArtifactIds(graph));
+  // Derive the diagnostics once (not per node) and fold the single-source field focus into
+  // both the node's display state and its `fieldFocus`, so the producer side of a fields
+  // warning stops being painted the same yellow as the side that still needs to sync.
+  const diagnosticFocuses = validateTypes(graph).map((diagnostic) => ({
+    diagnostic,
+    focus: fieldFocusForDiagnostic(graph, diagnostic),
+  }));
+  const fieldFocusByNode = new Map<string, FieldFocus>();
+  for (const { focus } of diagnosticFocuses) {
+    if (focus !== null && !fieldFocusByNode.has(focus.focusNodeId)) {
+      fieldFocusByNode.set(focus.focusNodeId, focus);
+    }
+  }
+  const effectiveTypeState = (nodeId: string): TypeMatchState => {
+    const states: TypeMatchState[] = [];
+    for (const { diagnostic, focus } of diagnosticFocuses) {
+      const touches =
+        diagnostic.nodeId === nodeId ||
+        graph.edges.some(
+          (edge) =>
+            edge.id === diagnostic.edgeId && (edge.source === nodeId || edge.target === nodeId),
+        );
+      if (!touches) continue;
+      // A fields warning belongs to its single focus node only; every other layer keeps
+      // painting both ends as before.
+      if (focus !== null && focus.focusNodeId !== nodeId) continue;
+      states.push(diagnostic.state);
+    }
+    return worstState(states);
+  };
+  const definitionStaleIds = options.definitionStaleArtifactIds;
   const highlight = options.highlight;
   const addedNodeIds = new Set((highlight?.addedNodes ?? []).map((node) => node.id));
   const modifiedNodes = new Set(highlight?.modifiedNodeIds ?? []);
@@ -587,7 +657,8 @@ export function graphToFlow(
 
   const nodes: FlowNode[] = graph.nodes.map((node, index) => {
     const position = positions[node.id] ?? fallbackPosition(index);
-    const typeState = nodeTypeState(graph, node.id);
+    const typeState = effectiveTypeState(node.id);
+    const fieldFocus = fieldFocusByNode.get(node.id);
     const className = [
       addedNodeIds.has(node.id) ? 'slc-node--added' : '',
       modifiedNodes.has(node.id) ? 'slc-node--modified' : '',
@@ -598,7 +669,15 @@ export function graphToFlow(
     const portHint = options.portHints?.[node.id];
 
     if (isArtifactNode(node)) {
-      const data = artifactData(node, typeState, entries.has(node.id), false, portHint);
+      const data = artifactData(
+        node,
+        typeState,
+        entries.has(node.id),
+        false,
+        portHint,
+        fieldFocus,
+        definitionStaleIds?.has(node.id) === true,
+      );
       const flow: ArtifactFlowNode = {
         id: node.id,
         type: ARTIFACT_NODE_TYPE,
@@ -618,6 +697,7 @@ export function graphToFlow(
       portHint,
       options.skillAvailability,
       options.stepModelBadges?.[node.id],
+      fieldFocus,
     );
     const flow: StepFlowNode = {
       id: node.id,

@@ -121,11 +121,14 @@ export type {
 } from './build.js';
 
 export type {
+  ScriptsPatch,
   StepEditAbilityLoadedPayload,
+  StepEditAppliedPayload,
   StepEditContentDeltaPayload,
   StepEditDraftReadyPayload,
   StepEditDraftSummary,
   StepEditEvent,
+  StepEditGateSummary,
   StepEditEventKind,
   StepEditFailedPayload,
   StepEditHeartbeatPayload,
@@ -135,6 +138,7 @@ export type {
   StepEditReasoningDeltaPayload,
   StepEditRepairRoundPayload,
   StepEditRoundStartedPayload,
+  StepEditScriptGateFailure,
   StepEditSettledPayload,
   StepEditStagePayload,
   StepEditStoppedPayload,

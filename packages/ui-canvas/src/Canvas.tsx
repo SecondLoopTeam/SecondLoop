@@ -57,7 +57,7 @@ import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
 import { NodeContextMenu } from './NodeContextMenu.js';
 import { NodeRenameEditor } from './NodeRenameEditor.js';
-import { RuntimeEdge, EdgeDisconnectContext } from './RuntimeEdge.js';
+import { RuntimeEdge, EdgeDisconnectContext, EdgeWarningContext } from './RuntimeEdge.js';
 import type { NodeAction, NodeMenuNode } from './node-actions-types.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
@@ -207,6 +207,12 @@ export interface CanvasProps extends CanvasActions {
    * the drawer open. Omitted keeps every card badge-free.
    */
   aiEditByNode?: Readonly<Record<string, AiEditBadge>>;
+  /**
+   * Artifact node ids whose stored result predates the current definition (Issue #83 3A).
+   * Derived read-only by the shell from the run snapshot vs the current draft; the canvas only
+   * renders the light mark and never clears the old content.
+   */
+  definitionStaleArtifactIds?: ReadonlySet<string>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -286,6 +292,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onDecision,
     onOpenTrace,
     onOpenAgent,
+    onOpenAlignment,
     onOpenReview,
     onOpenLogin,
     onOpenLiveWatch,
@@ -321,6 +328,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     frozenListIds,
     stepModelBadges,
     aiEditByNode,
+    definitionStaleArtifactIds,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -346,6 +354,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
         ...(skillAvailability === undefined ? {} : { skillAvailability }),
         ...(stepModelBadges === undefined ? {} : { stepModelBadges }),
+        ...(definitionStaleArtifactIds === undefined ? {} : { definitionStaleArtifactIds }),
         ...(dragSourceId === null
           ? {}
           : { portHints: deriveDragPortHints(graph, dragSourceId) }),
@@ -360,6 +369,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       dragSourceId,
       skillAvailability,
       stepModelBadges,
+      definitionStaleArtifactIds,
     ],
   );
   // The rendered edge list: the derived lines plus the one selection, recomputed from the id
@@ -933,6 +943,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onRestoreOriginal,
       onOpenBranchCompare,
       onReplaceArtifact,
+      onOpenAlignment,
       onFreezeList,
       graph,
       // The in-card concurrency progress panel reads the same per-item lists the overlay
@@ -998,6 +1009,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       nodeItems,
       frozenListIds,
       onFreezeList,
+      onOpenAlignment,
       aiEditByNode,
       onRuntimeSteer,
     ],
@@ -1008,6 +1020,16 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       <div ref={flowWrapRef} className="relative h-full w-full">
       <div className="relative z-10 h-full w-full">
       <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
+      <EdgeWarningContext.Provider
+        value={
+          readOnly === true
+            ? null
+            : {
+                ...(onOpenAlignment === undefined ? {} : { onOpenAlignment }),
+                ...(onOpenEdgeWarning === undefined ? {} : { onOpenEdgeWarning }),
+              }
+        }
+      >
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -1069,6 +1091,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
          */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
+      </EdgeWarningContext.Provider>
       </EdgeDisconnectContext.Provider>
       </div>
       <ConcurrencyOverlay

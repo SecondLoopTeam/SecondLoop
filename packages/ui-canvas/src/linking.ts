@@ -263,6 +263,52 @@ export function analyzeLinking(graph: GraphIR, changedNodeId: string): LinkingRe
       });
     }
 
+    // The artifact's producer also lands on this artifact, and its fields are the ones the
+    // artifact has to mirror. Scanning only out-edges is why the card's 「告警」 button used to
+    // stay dead for a step → artifact field gap (Issue #83 §1 bug): the broken edge was an
+    // *inbound* one. Scan it here so `report.broken` hits the product side too.
+    for (const edge of graph.edges) {
+      if (edge.target !== node.id) continue;
+      const step = graph.nodes.find((candidate) => candidate.id === edge.source);
+      if (step === undefined || !isStepNode(step)) continue;
+
+      const port = portOf(step, edge.slot, 'outputs');
+      if (port === undefined) {
+        broken.push(
+          danglingLink({
+            edgeId: edge.id,
+            slot: edge.slot,
+            artifact: node,
+            step,
+            changedSide: 'artifact',
+            message: `"${step.label}" no longer declares the output "${edge.slot}".`,
+          }),
+        );
+        continue;
+      }
+
+      const compared = compareEdgeTypes(node.dataType, port.dataType, edge.fanout);
+      if (compared.state === 'valid') continue;
+      broken.push({
+        edgeId: edge.id,
+        slot: edge.slot,
+        artifactNodeId: node.id,
+        stepNodeId: step.id,
+        state: compared.state,
+        changedSide: 'artifact',
+        message: compared.diagnostics[0]?.message ?? 'the two types no longer line up',
+        actions: repairsFor({
+          edgeId: edge.id,
+          artifact: node,
+          step,
+          port,
+          changedSide: 'artifact',
+          missingFields: compared.diagnostics[0]?.missingFields,
+          layer: compared.diagnostics[0]?.layer,
+        }),
+      });
+    }
+
     // The artifact's producer is the step that must emit the new type. If it has no port
     // for that media at all, no repair on the *consumers* can help.
     const producer = producerOf(graph, node.id);

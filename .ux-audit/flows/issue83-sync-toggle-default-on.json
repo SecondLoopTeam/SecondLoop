@@ -1,0 +1,24 @@
+{
+  "targetType": "web",
+  "name": "issue83-sync-toggle-default-on",
+  "description": "Issue #83 §1B 联动开关默认开启：主图 A 悬浮步骤『抓取主页视频点赞数』→『✨ AI 修改』打开右侧『AI 修改步骤』抽屉，存在『同步联动下游步骤和产物』开关且默认 on（data-sync-downstream-toggle=true, data-sync-downstream-value=on）；点开关切到 off（退回单步模式『关闭：仅修改当前步骤』），再切回 on。",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"fetch-likes\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 400 },
+    { "name": "open-ai-edit", "action": "click", "target": "[data-node-id=\"fetch-likes\"] button:has-text(\"AI 修改\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 900 },
+    { "name": "drawer-visible", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "toggle-default-on", "action": "assert", "expect": { "visible": "[data-sync-downstream-toggle=\"true\"][data-sync-downstream-value=\"on\"]" } },
+    { "name": "toggle-off", "action": "click", "target": "[data-sync-downstream-toggle=\"true\"]" },
+    { "name": "off-settle", "action": "wait", "ms": 300 },
+    { "name": "toggle-now-off", "action": "assert", "expect": { "visible": "[data-sync-downstream-toggle=\"true\"][data-sync-downstream-value=\"off\"]" } },
+    { "name": "single-step-hint", "action": "assert", "expect": { "text": "关闭：仅修改当前步骤" } },
+    { "name": "toggle-back-on", "action": "click", "target": "[data-sync-downstream-toggle=\"true\"]" },
+    { "name": "on-settle", "action": "wait", "ms": 300 },
+    { "name": "toggle-on-again", "action": "assert", "expect": { "visible": "[data-sync-downstream-toggle=\"true\"][data-sync-downstream-value=\"on\"]" } }
+  ]
+}

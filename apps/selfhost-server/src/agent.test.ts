@@ -7,6 +7,7 @@ import {
   applyMutationsLenient,
   validateGraph,
   validateTypes,
+  type AgentScope,
   type GraphIR,
   type GraphMutation,
   type ProvenanceSkill,
@@ -14,9 +15,11 @@ import {
   type StepNode,
 } from '@secondloop/core';
 import {
+  describeNode,
   proposeMutations,
   runBuildAgent,
   sanitizeMutations,
+  subtreeEditableNodeIds,
   PRIVATE_STEP_TUNING_RULES,
   REQUIRED_FIELDS_CONTRACT_RULES,
 } from './agent.js';
@@ -1372,5 +1375,325 @@ describe('runBuildAgent — no token cap and early failure observability', () =>
     expect(result.status).toBe('failed');
     expect(result.failureKind).toBe('no_mutations');
     expect(outcomes).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #83 WP-SCOPE: subtree AgentScope — the server recomputes the editable set.
+// ---------------------------------------------------------------------------
+
+const mdPort = (slot: string) => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'markdown' as const, cardinality: 'single' as const },
+});
+const jsonPort = (slot: string) => ({
+  slot,
+  label: slot,
+  required: true,
+  dataType: { media: 'json' as const, cardinality: 'single' as const },
+});
+
+/**
+ * entry -> s1 -> a1 -> s2 -> a2, plus an unrelated side branch. Editing subtree rooted at
+ * `s1` may touch s1/a1/s2/a2 only; `entry` is upstream and `s_side` is a separate branch.
+ */
+const SUBTREE_GRAPH: GraphIR = {
+  graphId: 'g-subtree',
+  version: 1,
+  blackboardSchemaVersion: 1,
+  nodes: [
+    {
+      id: 'entry',
+      nodeType: 'artifact',
+      label: '入口',
+      dataType: { media: 'markdown', cardinality: 'single' },
+      sourceInput: { value: 'x' },
+    },
+    {
+      id: 's1',
+      nodeType: 'step',
+      label: '抓取',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base', skillVersion: '1.0.0' },
+      inputs: [mdPort('in')],
+      outputs: [jsonPort('out')],
+      config: {},
+    },
+    { id: 'a1', nodeType: 'artifact', label: '中间产物', dataType: { media: 'json', cardinality: 'single' } },
+    {
+      id: 's2',
+      nodeType: 'step',
+      label: '下游',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base2', skillVersion: '1.0.0' },
+      inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+      outputs: [jsonPort('out')],
+      config: {},
+    },
+    { id: 'a2', nodeType: 'artifact', label: '最终产物', dataType: { media: 'json', cardinality: 'single' } },
+    {
+      id: 'side_entry',
+      nodeType: 'artifact',
+      label: '旁路入口',
+      dataType: { media: 'markdown', cardinality: 'single' },
+      sourceInput: { value: 'y' },
+    },
+    {
+      id: 's_side',
+      nodeType: 'step',
+      label: '旁路步骤',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'base3', skillVersion: '1.0.0' },
+      inputs: [mdPort('in')],
+      outputs: [jsonPort('out')],
+      config: {},
+    },
+    { id: 'a_side', nodeType: 'artifact', label: '旁路产物', dataType: { media: 'json', cardinality: 'single' } },
+  ],
+  edges: [
+    { id: 'e1', source: 'entry', target: 's1', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e2', source: 's1', target: 'a1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    { id: 'e3', source: 'a1', target: 's2', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e4', source: 's2', target: 'a2', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    { id: 'e5', source: 'side_entry', target: 's_side', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e6', source: 's_side', target: 'a_side', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+  ],
+};
+
+const SUBTREE_SCOPE: AgentScope = { kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] };
+
+describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
+  it('computes the editable set from the root over data edges only', () => {
+    expect([...subtreeEditableNodeIds(SUBTREE_GRAPH, 's1')].sort()).toEqual(['a1', 'a2', 's1', 's2']);
+    // The upstream entry and the unrelated side branch are outside the subtree.
+    expect(subtreeEditableNodeIds(SUBTREE_GRAPH, 's1').has('entry')).toBe(false);
+    expect(subtreeEditableNodeIds(SUBTREE_GRAPH, 's1').has('s_side')).toBe(false);
+  });
+
+  it('ignores a client-supplied editableNodeIds that tries to widen the scope', () => {
+    const widened = sanitizeMutations(
+      [{ kind: 'updateStep', nodeId: 's_side', patch: { label: '越权' } }],
+      SUBTREE_GRAPH,
+      { kind: 'subtree', rootNodeId: 's1', editableNodeIds: ['s_side'] },
+    );
+    expect(widened).toEqual([]);
+  });
+
+  it('allows editing an editable downstream step and artifact', () => {
+    const result = sanitizeMutations(
+      [
+        { kind: 'updateStep', nodeId: 's1', patch: { label: '抓取 v2' } },
+        { kind: 'updateArtifactType', nodeId: 'a1', dataType: { media: 'json', cardinality: 'single' } },
+        { kind: 'updateStep', nodeId: 's2', patch: { label: '下游 v2' } },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result.map((mutation) => mutation.kind)).toEqual([
+      'updateStep',
+      'updateArtifactType',
+      'updateStep',
+    ]);
+  });
+
+  it('drops an upstream node edit and an unrelated-branch edit', () => {
+    const result = sanitizeMutations(
+      [
+        { kind: 'updateArtifactType', nodeId: 'entry', dataType: { media: 'markdown', cardinality: 'single' } },
+        { kind: 'updateStep', nodeId: 's_side', patch: { label: '旁路' } },
+        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result.map((mutation) => (mutation as { nodeId?: string }).nodeId)).toEqual(['s1']);
+  });
+
+  it('drops promotion verbs promoted to write skills/ from a subtree proposal (P1-4)', () => {
+    const result = sanitizeMutations(
+      [
+        { kind: 'promoteVariantToSkill', nodeId: 's1', targetSkillId: 'public' },
+        { kind: 'exportLightToSkill', nodeId: 's2', targetSkillId: 'public2' },
+        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result.map((mutation) => mutation.kind)).toEqual(['updateStep']);
+  });
+
+  it('drops graph-level verbs under a subtree proposal', () => {
+    const result = sanitizeMutations(
+      [
+        { kind: 'setBlackboard', entries: { topic: 'x' } },
+        {
+          kind: 'addArtifact',
+          node: { id: 'new', nodeType: 'artifact', label: 'n', dataType: { media: 'json', cardinality: 'single' } },
+        },
+        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result).toHaveLength(1);
+    expect(result[0]?.kind).toBe('updateStep');
+  });
+
+  it('drops a mutation whose verb does not fit the target node kind', () => {
+    const result = sanitizeMutations(
+      [
+        // forkSkillVariant on an artifact would throw requireStep at apply time -> drop it now.
+        { kind: 'forkSkillVariant', nodeId: 'a1', skillMarkdown: '# x' },
+        // updateArtifactType on a step would throw requireArtifact -> drop it now.
+        { kind: 'updateArtifactType', nodeId: 's2', dataType: { media: 'json', cardinality: 'single' } },
+        // A step verb on a step target survives.
+        { kind: 'forkSkillVariant', nodeId: 's1', skillMarkdown: '# x' },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result.map((mutation) => mutation.kind)).toEqual(['forkSkillVariant']);
+    expect((result[0] as { nodeId?: string }).nodeId).toBe('s1');
+  });
+});
+
+describe('describeNode — port fields + scripts context injection (Issue #83)', () => {
+  it('renders an output port requiredFields and the variant script file names', () => {
+    const step: StepNode = {
+      id: 's1',
+      nodeType: 'step',
+      label: '抓取主页视频',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: {
+        skillId: 'douyin-scraper',
+        skillVersion: '1.0.0',
+        variant: {
+          baseSkillId: 'douyin-scraper',
+          baseSkillVersion: '1.0.0',
+          variantId: 's1-variant',
+          skillMarkdown: '# variant',
+          scripts: { 'resolve_account.mjs': '// a', 'build_report.mjs': '// b' },
+          inputs: [mdPort('account')],
+          outputs: [
+            {
+              slot: 'videos',
+              label: 'Videos',
+              required: true,
+              dataType: {
+                media: 'json',
+                cardinality: 'list',
+                requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+              },
+            },
+          ],
+        },
+      },
+      inputs: [mdPort('account')],
+      outputs: [
+        {
+          slot: 'videos',
+          label: 'Videos',
+          required: true,
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+          },
+        },
+      ],
+      config: {},
+    };
+    const text = describeNode(step);
+    expect(text).toContain('videos[].link');
+    expect(text).toContain('videos[].likes');
+    expect(text).toContain('scripts=[resolve_account.mjs,build_report.mjs]');
+  });
+
+  it('renders an artifact requiredFields', () => {
+    const artifact = {
+      id: 'a',
+      nodeType: 'artifact' as const,
+      label: '报告',
+      dataType: {
+        media: 'json' as const,
+        cardinality: 'single' as const,
+        requiredFields: { 'videos[].link': 'string' as const },
+      },
+    };
+    expect(describeNode(artifact)).toContain('fields=videos[].link');
+  });
+});
+
+describe('buildPrompt — validateTypes diagnostics injection (Issue #83)', () => {
+  it('surfaces an incompatible type gap at the top of the one-shot prompt', async () => {
+    const mismatched: GraphIR = {
+      graphId: 'g-diag',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a',
+          nodeType: 'artifact',
+          label: 'md',
+          dataType: { media: 'markdown', cardinality: 'single' },
+          sourceInput: { value: 'x' },
+        },
+        {
+          id: 's',
+          nodeType: 'step',
+          label: '需要 json',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: { skillId: 'base', skillVersion: '1.0.0' },
+          inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+          outputs: [jsonPort('out')],
+          config: {},
+        },
+      ],
+      edges: [{ id: 'e', source: 'a', target: 's', direction: 'artifact_to_step', slot: 'in', kind: 'data' }],
+    };
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: mismatched,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: { kind: 'graph' },
+      instruction: '修一下这个类型不匹配',
+    });
+    expect(captured).toContain('Current diagnostics');
+    expect(captured).toMatch(/\[incompatible\//u);
+  });
+});
+
+// Issue #83 P1-2: subtree reachability must follow data edges only, never loop/branch.
+describe('subtreeEditableNodeIds ignores non-data back-edges', () => {
+  it('does not walk a loop edge back into an upstream artifact', () => {
+    const loopGraph: GraphIR = {
+      ...SUBTREE_GRAPH,
+      edges: [
+        ...SUBTREE_GRAPH.edges,
+        // Quality loop points from downstream qa (s2) back at its upstream artifact (a1).
+        { id: 'loop-back', source: 's2', target: 'a1', direction: 'step_to_artifact', slot: 'out', kind: 'loop' },
+      ],
+    };
+    const editable = subtreeEditableNodeIds(loopGraph, 's2');
+    // s2 is the root; only a2 is data-downstream. a1 (reached only by the loop edge) and the
+    // entry must never become editable.
+    expect([...editable].sort()).toEqual(['a2', 's2']);
+    expect(editable.has('a1')).toBe(false);
+    expect(editable.has('entry')).toBe(false);
   });
 });

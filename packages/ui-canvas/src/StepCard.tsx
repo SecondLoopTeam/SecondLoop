@@ -9,6 +9,7 @@ import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
 import { AiEditBadgeChip } from './ai-edit-badge.js';
+import { fieldGapMessage } from './field-focus-copy.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import {
@@ -251,10 +252,16 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const missingField = (data.inputPorts ?? [])
     .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))
     .find((key) => key.trim() !== '');
+  // Single-source focus (Issue #83 §1): when the graph promoted this step to the one side a
+  // fields warning belongs to, the copy names the upstream source and *every* missing field
+  // instead of the old "和上下游不匹配" strip. The producer side carries no `fieldFocus`, so it
+  // never reaches here; non-field warnings keep the legacy wording.
   const fieldGapText =
-    missingField === undefined
-      ? '字段缺口：下游需要的字段上游未声明输出 · 点击定位'
-      : `字段缺口：下游需要「${missingField}」，上游未声明输出 · 点击定位`;
+    data.fieldFocus !== undefined
+      ? fieldGapMessage(data.fieldFocus)
+      : missingField === undefined
+        ? '字段缺口：下游需要的字段上游未声明输出 · 点击定位'
+        : `字段缺口：下游需要「${missingField}」，上游未声明输出 · 点击定位`;
   const evolutionFooterTone =
     evolutionMode === 'evolving'
       ? 'border-accent/20 bg-accent-soft/50'
@@ -594,7 +601,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
            * the title tooltip.
            */}
           <h3
-            className={`break-words font-title-md text-title-md leading-snug text-text-primary ${
+            className={`min-w-0 break-words font-title-md text-title-md leading-snug text-text-primary ${
               lod === 'overview' ? 'line-clamp-1' : 'line-clamp-2'
             }`}
             title={data.label}
@@ -653,14 +660,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           type="button"
           data-field-gap-warning="true"
           title={fieldGapText}
-          className="nodrag nopan flex w-full min-w-0 flex-row items-center gap-1.5 rounded-[8px] border border-warning/40 bg-warning-soft px-2 py-1 text-left font-label-sm text-label-sm text-warning-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          className="nodrag nopan flex w-full min-w-0 flex-row items-start gap-1.5 rounded-[8px] border border-warning/40 bg-warning-soft px-2 py-1 text-left font-label-sm text-label-sm text-warning-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
           onClick={() => {
-            if (runtime.onOpenEvolution !== undefined) runtime.onOpenEvolution(id);
+            // Every warning entry converges on the same right-hand alignment drawer.
+            if (runtime.onOpenAlignment !== undefined) runtime.onOpenAlignment(id);
             else runtime.onSelectNode(id);
           }}
         >
-          <CardIcon name="warning" size={13} />
-          <span className="min-w-0 truncate">{fieldGapText}</span>
+          <CardIcon name="warning" size={13} className="mt-0.5 shrink-0" />
+          <span
+            aria-hidden="true"
+            className="mt-0.5 shrink-0 font-mono-sm text-mono-sm text-warning-ink"
+          >
+            →
+          </span>
+          {/* Full field list, never truncated: wrapping is what lets every gap stay named. */}
+          <span className="min-w-0 flex-1 break-words">{fieldGapText}</span>
         </button>
       ) : null}
 

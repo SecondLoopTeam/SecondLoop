@@ -230,3 +230,47 @@ describe('linkingMutation — sync_neighbour_type', () => {
     ]);
   });
 });
+
+describe('analyzeLinking — artifact inbound edge (Issue #83 bug)', () => {
+  it('hits the product side for a step → artifact field gap that only an inbound edge carries', () => {
+    // Before the fix the artifact branch scanned only out-edges (artifact → step), so a
+    // producer step declaring more fields than its artifact had left `report.broken` empty:
+    // the card's 「告警」 button opened nothing. Now the inbound edge is scanned too, so this
+    // graph goes from broken=0 to broken=1.
+    const g: GraphIR = {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        step('scrape', {
+          outputs: [
+            port('out', {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+            }),
+          ],
+        }),
+        artifact('report', { media: 'json', cardinality: 'single' }),
+      ],
+      edges: [
+        {
+          id: 'e1',
+          source: 'scrape',
+          target: 'report',
+          slot: 'out',
+          kind: 'data',
+          direction: 'step_to_artifact',
+        },
+      ],
+    };
+    const report = analyzeLinking(g, 'report');
+    expect(report.broken).toHaveLength(1);
+    const link = report.broken[0]!;
+    expect(link.edgeId).toBe('e1');
+    expect(link.artifactNodeId).toBe('report');
+    expect(link.stepNodeId).toBe('scrape');
+    expect(link.state).toBe('warning');
+    expect(link.message).toContain('videos[].link');
+  });
+});

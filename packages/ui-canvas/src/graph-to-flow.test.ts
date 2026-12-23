@@ -759,3 +759,92 @@ describe('graphToFlow skill availability', () => {
     }
   });
 });
+
+describe('single-source field focus (Issue #83 §1)', () => {
+  const threeFields = {
+    'videos[].link': 'string' as const,
+    'videos[].likes': 'number' as const,
+    'videos[].title': 'string' as const,
+  };
+
+  it('paints only the artifact side of a step → artifact field warning, with every field named', () => {
+    const g = graph({
+      nodes: [
+        step('scrape', {
+          outputs: [port('out', { media: 'json', cardinality: 'single', requiredFields: threeFields })],
+        }),
+        artifact('report', { media: 'json', cardinality: 'single' }),
+      ],
+      edges: [
+        { id: 'e', source: 'scrape', target: 'report', slot: 'out', kind: 'data', direction: 'step_to_artifact' },
+      ],
+    });
+    const { nodes } = graphToFlow(g, {});
+    const scraped = nodes.find((node) => node.id === 'scrape')!;
+    const report = nodes.find((node) => node.id === 'report')!;
+
+    // The target artifact keeps the yellow; the producer step that already declares the
+    // fields is no longer painted the same colour.
+    expect(artifactData(report.data).typeState).toBe('warning');
+    expect(stepData(scraped.data).typeState).toBe('valid');
+
+    const focus = artifactData(report.data).fieldFocus;
+    expect(focus?.focusKind).toBe('artifact');
+    expect(focus?.upstreamLabel).toBe('scrape');
+    expect(focus?.downstreamLabel).toBe('report');
+    // The whole list survives; nothing is truncated to a head field.
+    expect(focus?.missingFields).toEqual(['videos[].link', 'videos[].likes', 'videos[].title']);
+    expect(stepData(scraped.data).fieldFocus).toBeUndefined();
+  });
+
+  it('paints only the downstream step of an artifact → step field warning', () => {
+    const g = graph({
+      nodes: [
+        step('producer', {
+          outputs: [port('result', { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } })],
+        }),
+        artifact('videos', { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } }),
+        step('markdown', {
+          inputs: [
+            port('in', {
+              media: 'json',
+              cardinality: 'single',
+              requiredFields: { title: 'string', 'videos[].link': 'string' },
+            }),
+          ],
+          outputs: [port('out', { media: 'markdown', cardinality: 'single' })],
+        }),
+      ],
+      edges: [
+        { id: 'p', source: 'producer', target: 'videos', slot: 'result', kind: 'data', direction: 'step_to_artifact' },
+        { id: 'e', source: 'videos', target: 'markdown', slot: 'in', kind: 'data', direction: 'artifact_to_step' },
+      ],
+    });
+    const { nodes } = graphToFlow(g, {});
+    const videos = nodes.find((node) => node.id === 'videos')!;
+    const markdown = nodes.find((node) => node.id === 'markdown')!;
+
+    expect(stepData(markdown.data).typeState).toBe('warning');
+    expect(artifactData(videos.data).typeState).toBe('valid');
+
+    const focus = stepData(markdown.data).fieldFocus;
+    expect(focus?.focusKind).toBe('step');
+    expect(focus?.upstreamLabel).toBe('producer');
+    expect(focus?.downstreamLabel).toBe('markdown');
+    expect(focus?.missingFields).toEqual(['videos[].link']);
+    expect(artifactData(videos.data).fieldFocus).toBeUndefined();
+  });
+});
+
+describe('definitionStale artifact mark (Issue #83 3A)', () => {
+  const g = graph({ nodes: [artifact('report', { media: 'json', cardinality: 'single' })] });
+
+  it('marks only the artifact ids the shell hands it as stale', () => {
+    const stale = graphToFlow(g, {}, { definitionStaleArtifactIds: new Set(['report']) });
+    expect(artifactData(stale.nodes[0]?.data).definitionStale).toBe(true);
+  });
+
+  it('leaves the artifact unmarked when no stale set is supplied', () => {
+    expect(artifactData(graphToFlow(g, {}).nodes[0]?.data).definitionStale).toBeUndefined();
+  });
+});

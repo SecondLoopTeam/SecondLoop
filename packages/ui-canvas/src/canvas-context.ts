@@ -105,6 +105,15 @@ export interface CanvasActions {
   onOpenInterruption?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
   onSelectNode(nodeId: string | null): void;
   /**
+   * Open the unified right-hand 「上下游联动对齐」 drawer (Issue #83 §1/§3).
+   *
+   * Every warning entry — the top-bar capsule, a step's field-gap strip, an artifact's
+   * 「告警」 badge or a canvas edge — routes here with the node it concerns (or no id for the
+   * whole graph). Optional so a shell that has not wired the drawer yet still renders; the
+   * cards fall back to their older callbacks.
+   */
+  onOpenAlignment?(nodeId?: string): void;
+  /**
    * A type edit is a server round-trip, never a local `graph` write: the resulting
    * diagnostics are what tells the operator their change rippled downstream.
    */

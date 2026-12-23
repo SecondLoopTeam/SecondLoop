@@ -1,0 +1,22 @@
+{
+  "targetType": "web",
+  "name": "issue83-field-gap-and-alignment",
+  "description": "Issue #83 §1 单源聚焦告警 + 四入口统一右侧对齐抽屉：主图 A（graph 6bda2c76）上只有目标产物『点赞数报告』侧显示完整缺口文案（videos[].link、videos[].likes、videos[].title 共 3 个字段），上游步骤『抓取主页视频点赞数』不再被模糊涂黄（单源聚焦）；点顶栏告警胶囊打开同一个右侧全高『上下游联动对齐』抽屉（data-alignment-view），固定吸底含『✨ AI 自动对齐下游』(ai) 与『仅同步字段声明』(field-sync) 两档。",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "artifact-gap-warning-visible", "action": "assert", "expect": { "visible": "[data-field-gap-warning=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "gap-lists-link", "action": "assert", "expect": { "text": "videos[].link" } },
+    { "name": "gap-lists-likes", "action": "assert", "expect": { "text": "videos[].likes" } },
+    { "name": "gap-lists-title", "action": "assert", "expect": { "text": "videos[].title" } },
+    { "name": "top-capsule-one-warning", "action": "assert", "expect": { "text": "1 告警" } },
+    { "name": "open-alignment-drawer", "action": "click", "target": "[data-topbar-alignment=\"true\"]" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "alignment-view-visible", "action": "assert", "expect": { "visible": "[data-alignment-view=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "ai-action-visible", "action": "assert", "expect": { "visible": "[data-alignment-actions=\"true\"] [data-alignment-action=\"ai\"]" } },
+    { "name": "field-sync-action-visible", "action": "assert", "expect": { "visible": "[data-alignment-actions=\"true\"] [data-alignment-action=\"field-sync\"]" } },
+    { "name": "drawer-lists-missing", "action": "assert", "expect": { "visible": "[data-alignment-view=\"true\"] [data-alignment-item]" } }
+  ]
+}

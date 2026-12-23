@@ -108,6 +108,8 @@ import {
   undoDraft,
   validateBlackboardForStore,
 } from './workbench-routes.js';
+import { SkillEvolutionGateError } from './skill-evolve-guard.js';
+import { computeArtifactDefinitionStale } from './linkage-stale.js';
 import {
   findForbiddenAgentPayload,
   validateEnvBindingKinds,
@@ -377,6 +379,38 @@ function configsEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 }
 
+/** Issue #83 2A: structural validation for `scriptsPatches`; returns an error string or null. */
+function validateScriptsPatches(value: unknown): string | null {
+  if (!Array.isArray(value)) return 'scriptsPatches 必须是数组';
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      return 'scriptsPatches 的每一项必须是对象';
+    }
+    const patch = entry as Record<string, unknown>;
+    if (typeof patch['nodeId'] !== 'string' || patch['nodeId'].trim() === '') {
+      return 'scriptsPatches 的 nodeId 必须是非空字符串';
+    }
+    if (patch['upsert'] !== undefined) {
+      const upsert = patch['upsert'];
+      if (typeof upsert !== 'object' || upsert === null || Array.isArray(upsert)) {
+        return 'scriptsPatches 的 upsert 必须是文件名到源码的字符串映射';
+      }
+      for (const source of Object.values(upsert as Record<string, unknown>)) {
+        if (typeof source !== 'string') {
+          return 'scriptsPatches 的 upsert 值必须是字符串';
+        }
+      }
+    }
+    if (patch['delete'] !== undefined) {
+      const del = patch['delete'];
+      if (!Array.isArray(del) || del.some((name) => typeof name !== 'string')) {
+        return 'scriptsPatches 的 delete 必须是字符串数组';
+      }
+    }
+  }
+  return null;
+}
+
 export function createApiRoutes(deps: Dependencies): Hono {
   const api = new Hono();
 
@@ -454,6 +488,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
     ) {
       return c.json({ error: "origin must be 'agent' or 'user'" }, 400);
     }
+    // Issue #83 2A: filename-scoped script patches ride alongside the batch (not inside it).
+    // Validate the shape here so a bad payload is a 400, never a TypeError deeper in the merge.
+    if (body.scriptsPatches !== undefined) {
+      const invalid = validateScriptsPatches(body.scriptsPatches);
+      if (invalid !== null) return c.json({ error: invalid }, 400);
+    }
 
     try {
       const result: MutateWorkbenchResponse = await mutateDraft(deps, {
@@ -463,12 +503,25 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ...(body.label === undefined ? {} : { label: body.label }),
         ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
         ...(body.origin === undefined ? {} : { origin: body.origin }),
+        ...(body.scriptsPatches === undefined ? {} : { scriptsPatches: body.scriptsPatches }),
       });
       return c.json(result);
     } catch (error) {
       if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
       if (error instanceof RevisionConflict) {
         return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+      }
+      // Issue #83 2A: a failed script gate is a 400 carrying the structural failures, so the
+      // drawer can show which file/line failed instead of a generic save error.
+      if (error instanceof SkillEvolutionGateError) {
+        return c.json(
+          {
+            error: 'script_gate_failed',
+            message: error.message,
+            gateSummary: { failures: error.failures },
+          },
+          400,
+        );
       }
       // A structurally invalid batch is the operator's mistake, not a server fault: 400
       // with the reason, so the drawer can show it against the field they just changed.
@@ -523,7 +576,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (
       scope === undefined ||
       scope === null ||
-      (scope.kind !== 'graph' && scope.kind !== 'node')
+      (scope.kind !== 'graph' && scope.kind !== 'node' && scope.kind !== 'subtree')
+    ) {
+      return c.json({ error: 'scope required' }, 400);
+    }
+    // A subtree request is only safe through a real root: the server recomputes the editable
+    // set from it, so a missing root has no authority to grant.
+    if (
+      scope.kind === 'subtree' &&
+      (typeof scope.rootNodeId !== 'string' || scope.rootNodeId.trim() === '')
     ) {
       return c.json({ error: 'scope required' }, 400);
     }
@@ -3214,6 +3275,14 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   if (row === undefined) return null;
 
   const graph = row.graphSnapshot as GraphIR;
+  // Issue #83 3A: derive read-only `definitionStale` for artifacts by comparing each step's
+  // snapshot definition fingerprint with the live draft. No draft (or no workbench wired)
+  // means nothing can be proven stale, so leave every artifact unmarked.
+  let staleArtifactIds = new Set<string>();
+  if (deps.workbench !== undefined) {
+    const draft = await deps.workbench.load(row.workspaceId, row.graphId).catch(() => null);
+    if (draft !== null) staleArtifactIds = computeArtifactDefinitionStale(graph, draft.graph);
+  }
   const executions = await deps.db
     .select()
     .from(nodeExecutions)
@@ -3630,6 +3699,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(durationMs === undefined ? {} : { durationMs }),
       ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
       ...(producerStepId === undefined ? {} : { producerStepId }),
+      ...(isArtifactNode(node) && staleArtifactIds.has(node.id) ? { definitionStale: true } : {}),
       ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
       ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
       ...(nodeToolResultSummary === undefined
@@ -4998,34 +5068,85 @@ export async function resolveRerunGraph(
   }
 
   const draftNodes = new Map(draft.graph.nodes.map((node) => [node.id, node]));
-  const sameSlots = (
-    left: readonly { slot: string }[],
-    right: readonly { slot: string }[],
+  // Issue #83 3A: same-id artifacts inside the seed closure take their `dataType` from the
+  // current draft (fields/contract drift), while nodes and edges stay byte-identical. For a
+  // single-step rerun only the seed's *direct* products may be touched; a downstream product
+  // belongs to a step we are not re-running and must keep its snapshot bytes.
+  const artifactReplaceIds = new Set<string>();
+  if (input.scope === 'single') {
+    for (const edge of snapshot.edges) {
+      if (edge.source !== seedId || edge.direction !== 'step_to_artifact' || edge.kind !== 'data') {
+        continue;
+      }
+      const node = snapshot.nodes.find((candidate) => candidate.id === edge.target);
+      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
+    }
+  } else {
+    // Issue #83 P2-4: use the SAME reachability closure as `replaceIds` (the plan's
+    // `affectedSubtree`), so in a loop graph a side-branch artifact reached via the loop back-edge
+    // is refreshed alongside its step instead of silently keeping stale `dataType`.
+    for (const id of affectedSubtree(snapshot, [seedId])) {
+      const node = snapshot.nodes.find((candidate) => candidate.id === id);
+      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
+    }
+  }
+  const samePorts = (
+    left: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
+    right: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
   ): boolean => {
-    const leftSlots = left.map((port) => port.slot).sort();
-    const rightSlots = right.map((port) => port.slot).sort();
-    return (
-      leftSlots.length === rightSlots.length &&
-      leftSlots.every((slot, index) => slot === rightSlots[index])
-    );
+    if (left.length !== right.length) return false;
+    const rightBySlot = new Map(right.map((port) => [port.slot, port]));
+    return left.every((port) => {
+      const other = rightBySlot.get(port.slot);
+      return (
+        other !== undefined &&
+        other.dataType.media === port.dataType.media &&
+        other.dataType.cardinality === port.dataType.cardinality
+      );
+    });
   };
   let stepPortsChanged = false;
+  // Issue #83 P2-4: an artifact inside the closure whose own media/cardinality drifted from the
+  // snapshot cannot be patched field-by-field — the whole graph has to be re-run.
+  let artifactTypeChanged = false;
+  for (const id of artifactReplaceIds) {
+    const node = snapshot.nodes.find((candidate) => candidate.id === id);
+    const draftNode = draftNodes.get(id);
+    if (node?.nodeType !== 'artifact' || draftNode === undefined || draftNode.nodeType !== 'artifact') {
+      continue;
+    }
+    if (
+      node.dataType.media !== draftNode.dataType.media ||
+      node.dataType.cardinality !== draftNode.dataType.cardinality
+    ) {
+      artifactTypeChanged = true;
+      break;
+    }
+  }
   const nodes = snapshot.nodes.map((node) => {
+    if (node.nodeType === 'artifact') {
+      if (!artifactReplaceIds.has(node.id)) return node;
+      const draftNode = draftNodes.get(node.id);
+      if (draftNode === undefined || draftNode.nodeType !== 'artifact') return node;
+      return { ...node, dataType: draftNode.dataType };
+    }
     if (node.nodeType !== 'step' || !replaceIds.has(node.id)) return node;
     const draftNode = draftNodes.get(node.id);
     if (draftNode === undefined || draftNode.nodeType !== 'step') return node;
     // The snapshot edges are frozen, so the replacement step's ports have to bind the same
     // slots the edges already name.
-    if (!sameSlots(node.inputs, draftNode.inputs) || !sameSlots(node.outputs, draftNode.outputs)) {
+    if (!samePorts(node.inputs, draftNode.inputs) || !samePorts(node.outputs, draftNode.outputs)) {
       stepPortsChanged = true;
       return node;
     }
     return { ...draftNode, id: node.id, nodeType: 'step' as const };
   });
-  if (stepPortsChanged) {
+  if (stepPortsChanged || artifactTypeChanged) {
     return {
       status: 'step_ports_changed',
-      message: '步骤端口已变化，请先保存并重跑整图',
+      message: artifactTypeChanged
+        ? '产物类型已变化，请先保存并重跑整图'
+        : '步骤端口已变化，请先保存并重跑整图',
     };
   }
 

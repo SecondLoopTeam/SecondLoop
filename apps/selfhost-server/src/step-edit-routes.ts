@@ -19,6 +19,10 @@ interface CreateStepEditTaskBody {
   nodeId?: unknown;
   instruction?: unknown;
   baseRevision?: unknown;
+  /** Issue #83 1B: subtree linkage edit (default false = #82 single node). */
+  syncDownstream?: unknown;
+  /** Issue #83 1B: auto-apply a clean batch (default false = #82 preview). */
+  autoApply?: unknown;
 }
 
 /**
@@ -38,6 +42,9 @@ interface StepEditTaskListView {
   round: number;
   baseRevision: number;
   instruction: string;
+  /** Issue #83 1B flags, echoed so the drawer can restore the right mode after a refresh. */
+  syncDownstream: boolean;
+  autoApply: boolean;
   errorCode: string | null;
   createdAt: number;
   updatedAt: number;
@@ -46,6 +53,8 @@ interface StepEditTaskListView {
 /** The full task view (draft + summary) for restoring a preview after a refresh. */
 interface StepEditTaskDetailView extends StepEditTaskListView {
   lastValidDraft: unknown;
+  /** Issue #83 2A: filename-scoped script patches for the pending preview. */
+  lastValidScriptsPatches: unknown;
   prevDraftSummary: unknown;
 }
 
@@ -79,6 +88,24 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     return task;
   };
 
+  /**
+   * Issue #83 P2-5: a retry/continue regenerates against the current draft, so point the task's
+   * CAS baseline at the latest revision now. Otherwise the model would run a full round and only
+   * then hit a needless 409 on the stale baseRevision. Returns the (possibly updated) task.
+   */
+  const refreshClaimBaseRevision = async (claimed: StepEditTask): Promise<StepEditTask | null> => {
+    const draft = await deps.workbench.load(deps.config.workspaceId, claimed.graphId).catch(() => null);
+    if (draft === null || draft.revision === claimed.baseRevision) return claimed;
+    // R3-P2-1: guarded by the claimed status. A concurrent `/stop` or `/finalize(discard)` that
+    // moved the row while we loaded the draft must win — never resurrect a terminal task just to
+    // update its CAS baseline.
+    const updated = await deps.stepEditTasks.updateStatusIf(claimed.id, claimed.status, [claimed.status], {
+      baseRevision: draft.revision,
+    });
+    if (!updated) return null;
+    return { ...claimed, baseRevision: draft.revision };
+  };
+
   const toList = (task: StepEditTask): StepEditTaskListView => ({
     id: task.id,
     graphId: task.graphId,
@@ -88,6 +115,8 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     baseRevision: task.baseRevision,
     // Scrub on read: the instruction is user text and must never carry a registered plaintext.
     instruction: scrubRunText(task.id, task.instruction),
+    syncDownstream: task.syncDownstream,
+    autoApply: task.autoApply,
     errorCode: task.errorCode,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -96,6 +125,7 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
   const toDetail = (task: StepEditTask): StepEditTaskDetailView => ({
     ...toList(task),
     lastValidDraft: task.lastValidDraft,
+    lastValidScriptsPatches: task.lastValidScriptsPatches,
     prevDraftSummary: task.prevDraftSummary,
   });
 
@@ -111,9 +141,17 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
         ? body.baseRevision
         : Number.NaN;
+    const syncDownstream = body.syncDownstream === true;
+    const autoApply = body.autoApply === true;
     if (graphId === '' || nodeId === '') return c.json({ error: 'graphId and nodeId required' }, 400);
     if (instruction === '') return c.json({ error: 'instruction required' }, 400);
     if (!Number.isInteger(baseRevision)) return c.json({ error: 'baseRevision required' }, 400);
+    if (body.syncDownstream !== undefined && typeof body.syncDownstream !== 'boolean') {
+      return c.json({ error: 'syncDownstream must be a boolean' }, 400);
+    }
+    if (body.autoApply !== undefined && typeof body.autoApply !== 'boolean') {
+      return c.json({ error: 'autoApply must be a boolean' }, 400);
+    }
 
     // Idempotent focus (never a 409): one active task per (graph, node) — reuse the running one.
     const existing = await deps.stepEditTasks.loadActiveByNode(
@@ -131,6 +169,8 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
         nodeId,
         instruction,
         baseRevision,
+        syncDownstream,
+        autoApply,
       });
     } catch (error: unknown) {
       // A concurrent create won the partial-unique-index race: focus its task instead of erroring.
@@ -333,14 +373,18 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return c.json({ error: '仅可继续已就绪或已暂停的修改任务' }, 400);
     }
 
+    const claimedWithRevision = await refreshClaimBaseRevision(claimed);
+    if (claimedWithRevision === null) {
+      return c.json({ error: '任务状态已变化，请刷新后重试' }, 409);
+    }
     // On a paused resume, seed the first round's repair hint from the recorded pause reason.
     const initialRepair = wasPaused ? (task.prevDraftSummary?.summary ?? task.instruction) : undefined;
     void runStepEditJob({
-      task: claimed,
+      task: claimedWithRevision,
       deps,
       ...(initialRepair === undefined || initialRepair === '' ? {} : { initialRepair }),
     }).catch(() => undefined);
-    return c.json({ taskId: claimed.id }, 202);
+    return c.json({ taskId: claimedWithRevision.id }, 202);
   });
 
   api.post('/step-edit-tasks/:id/retry', async (c) => {
@@ -387,8 +431,12 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return c.json({ error: '当前任务状态不可重试' }, 400);
     }
 
-    void runStepEditJob({ task: claimed, deps }).catch(() => undefined);
-    return c.json({ taskId: claimed.id }, 202);
+    const claimedWithRevision = await refreshClaimBaseRevision(claimed);
+    if (claimedWithRevision === null) {
+      return c.json({ error: '任务状态已变化，请刷新后重试' }, 409);
+    }
+    void runStepEditJob({ task: claimedWithRevision, deps }).catch(() => undefined);
+    return c.json({ taskId: claimedWithRevision.id }, 202);
   });
 
   api.post('/step-edit-tasks/:id/finalize', async (c) => {

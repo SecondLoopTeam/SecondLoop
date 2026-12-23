@@ -32,6 +32,7 @@ import type {
   SkillSummary,
   SourceAttachment,
   SourceInput,
+  StepEditAppliedPayload,
   WorkbenchState,
   WorkflowSummary,
   WorkflowTemplate,
@@ -205,6 +206,11 @@ import { ZoomCluster } from './shell/CanvasFloating.js';
 import { StepEditMiniCapsule } from './shell/CanvasFloating.js';
 import type { StepEditCapsuleItem } from './shell/CanvasFloating.js';
 import { StepEditDrawer } from './shell/StepEditDrawer.js';
+import { buildAlignmentItems, buildFieldSyncMutations } from './shell/step-edit-alignment.js';
+import type { AlignmentItem } from './shell/step-edit-alignment.js';
+import { LinkedApplyToast, FieldSyncToast } from './shell/LinkedApplyToast.js';
+import { useRerunDownstream, rerunFailureBanner } from './hooks/useRerunDownstream.js';
+import { definitionStaleArtifactIds as definitionStaleArtifactIdsOf } from './shell/definition-stale.js';
 import {
   badgesFromTasks,
   capsuleStatus,
@@ -1302,11 +1308,36 @@ export function App() {
   const [edgeWarningNodeId, setEdgeWarningNodeId] = useState<string | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
   /**
-   * The single-step AI edit drawer's target (Issue #82 WP2B). Non-null means it is open and
-   * locked to that step; `nodeId` is the only payload because the drawer reads the rest from the
-   * graph and the active-task list. It is one of the four mutually-exclusive right-hand drawers.
+   * The single-step AI edit / alignment drawer's target (Issue #82 WP2B, extended #83 §1).
+   * Non-null means it is open and locked to that step; `mode` selects the #82 edit flow or the
+   * unified 「上下游联动对齐」 flow. It is one of the four mutually-exclusive right-hand drawers.
    */
-  const [stepEditTarget, setStepEditTarget] = useState<{ nodeId: string } | null>(null);
+  const [stepEditTarget, setStepEditTarget] = useState<{
+    nodeId: string;
+    mode: 'edit' | 'alignment';
+    /** In alignment mode, the card/edge node whose gap was clicked (if any). */
+    focusNodeId?: string;
+  } | null>(null);
+  /** Issue #83 1B: the top-right auto-apply toast payload (counts + root node). */
+  const [linkedApplyToast, setLinkedApplyToast] = useState<{
+    rootNodeId: string;
+    artifactCount: number;
+    stepCount: number;
+    hasScripts: boolean;
+    applied: StepEditAppliedPayload;
+  } | null>(null);
+  /** The applied snapshot re-opened by 「查看改动」 when the drawer is otherwise closed. */
+  const [appliedSnapshot, setAppliedSnapshot] = useState<{
+    nodeId: string;
+    payload: StepEditAppliedPayload;
+  } | null>(null);
+  /** Issue #83 §2: the deterministic manual field-sync toast (artifact labels + undo). */
+  const [fieldSyncToast, setFieldSyncToast] = useState<{ artifactLabels: string[] } | null>(null);
+  /** Issue #83 3A: a plain-language rerun degradation with the 「从头完整运行」 offer. */
+  const [rerunFallback, setRerunFallback] = useState<{
+    message: string;
+    offerFullRun: boolean;
+  } | null>(null);
   /** A step just received an applied AI edit; it pulses briefly and a top toast announces it. */
   const [stepEditAppliedNode, setStepEditAppliedNode] = useState<string | null>(null);
   // The canvas is a flex sibling of the docked panel, so its width shrinks when the panel
@@ -2038,6 +2069,30 @@ export function App() {
   /** Per-node run state, shared by the drawer's status pills and the step overview. */
   const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
 
+  /** Issue #83 §1: every misaligned field group, folded from `validateTypes` (pure, memoised). */
+  const alignmentItems = useMemo<AlignmentItem[]>(() => {
+    if (graph === null) return [];
+    return buildAlignmentItems(graph);
+  }, [graph]);
+
+  /** Issue #83 3A: artifact ids whose stored result predates the current definition. */
+  const definitionStaleArtifactIds = useMemo<ReadonlySet<string>>(
+    () => definitionStaleArtifactIdsOf(run),
+    [run],
+  );
+
+  /** Node id → label / kind, used to group the applied-diff drawer without re-reading the graph. */
+  const nodeLabelMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const node of graph?.nodes ?? []) map[node.id] = node.label;
+    return map;
+  }, [graph]);
+  const nodeKindMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const node of graph?.nodes ?? []) map[node.id] = node.nodeType;
+    return map;
+  }, [graph]);
+
   /* ---- Issue #52 stage B: per-item concurrency data ---- */
   const concurrencyGraph = displayGraph ?? graph;
   /**
@@ -2611,6 +2666,15 @@ export function App() {
         diff: result.diff,
       });
       if (needsLayout) setFitViewKey((value) => value + 1);
+      // Issue #83 §2: a manual output-field save may have deterministically synced adjacent
+      // artifacts' declarations. Surface the undoable field-sync toast (labels from the batch).
+      if ((result.autoSynced?.length ?? 0) > 0) {
+        const labels = result.autoSynced!.map(
+          (entry) =>
+            result.graph.nodes.find((node) => node.id === entry.artifactId)?.label ?? entry.artifactId,
+        );
+        setFieldSyncToast({ artifactLabels: labels });
+      }
       // Publishing a variant/light step creates a public skill on the server; refresh the
       // list so the new skill stops reading as 技能不可用. Both `applyPreview` and
       // `applyMutationsDirect` (and the shared-settings queue) land here, so this is the
@@ -4122,8 +4186,51 @@ export function App() {
     setDrawerTab(null);
     setAgentPanelOpen(false);
     setEvolutionDrawerOpen(false);
-    setStepEditTarget({ nodeId });
+    setAppliedSnapshot(null);
+    setStepEditTarget({ nodeId, mode: 'edit' });
   }, []);
+
+  /**
+   * Open the unified 「上下游联动对齐」 drawer (Issue #83 §1).
+   *
+   * Every warning entry — the top-bar capsule, a step's gap strip, an artifact's 「告警」 badge
+   * or a canvas edge — routes here. With no specific node (the top-bar capsule) it anchors on
+   * the first misaligned upstream step so the AI action has a real subtree root; the list still
+   * shows every gap in the graph.
+   */
+  const handleOpenAlignment = useCallback(
+    (nodeId?: string) => {
+      // R2b P2-9: never open an empty alignment drawer. If there is no fields-layer gap to
+      // align (e.g. only an incompatible/media warning), say so gently instead.
+      if (alignmentItems.length === 0) {
+        setToast('当前没有需要同步的上下游字段对齐项');
+        return;
+      }
+      const focusedItem =
+        nodeId === undefined ? undefined : alignmentItems.find((item) => item.focusNodeId === nodeId);
+      const focusedStep =
+        nodeId !== undefined && graph?.nodes.some((node) => node.id === nodeId && node.nodeType === 'step')
+          ? nodeId
+          : undefined;
+      const target =
+        focusedItem?.upstreamStepId ??
+        focusedStep ??
+        alignmentItems[0]?.upstreamStepId ??
+        graph?.nodes.find((node) => node.nodeType === 'step')?.id;
+      if (target === undefined) return;
+      setSelectedNodeId(null);
+      setDrawerTab(null);
+      setAgentPanelOpen(false);
+      setEvolutionDrawerOpen(false);
+      setAppliedSnapshot(null);
+      setStepEditTarget({
+        nodeId: target,
+        mode: 'alignment',
+        ...(nodeId === undefined ? {} : { focusNodeId: nodeId }),
+      });
+    },
+    [alignmentItems, graph],
+  );
 
   /**
    * Re-run one node, at the scope the operator asked for.
@@ -4160,10 +4267,20 @@ export function App() {
         setRunCursor(page.nextCursor ?? null);
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return;
+        // Issue #83 UX R1 P1: a downstream rerun that hits a structural change
+        // (`step_ports_changed`) or a missing run degrades to the same plain-language banner +
+        // 「从头完整运行」 offer the applied drawer uses — not a bare red error. This is the
+        // shared path for the canvas step-card bar and the node-detail 底栏 (both go through
+        // here with runScope==='downstream'). Normal reruns are unchanged: no auto full-run.
+        const banner = rerunFailureBanner(runScope, cause);
+        if (banner !== null) {
+          setRerunFallback(banner);
+          return;
+        }
         reportError(cause);
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, reportError, runId],
+    [captureDraftScope, isDraftScopeCurrent, reportError, runId, setRerunFallback],
   );
 
   /**
@@ -6297,6 +6414,114 @@ export function App() {
   );
 
   /**
+   * Issue #83 1B: an auto-applied linkage batch just landed. Reload the draft so the change is
+   * visible, refresh `canUndo`, pulse the root step and raise the actionable LinkedApplyToast.
+   */
+  const handleLinkedApplied = useCallback(
+    async (rootNodeId: string, payload: StepEditAppliedPayload) => {
+      const scope = captureDraftScope();
+      try {
+        const state = await workbench.reload();
+        if (scope !== null && !isDraftScopeCurrent(scope)) return;
+        dispatch({
+          type: 'reset',
+          revision: state.revision,
+          canUndo: state.canUndo,
+          canRedo: state.canRedo,
+        });
+      } catch (cause) {
+        reportError(cause);
+      }
+      setStepEditAppliedNode(rootNodeId);
+      void stepEditTaskList.refresh();
+      // Issue #83 3A/R2b P1-1: the draft just moved, but `definitionStale` is computed by the
+      // read-only run view from the run snapshot vs the *current* draft. Draft changes fire no
+      // run-stream event, so re-fetch the run or the stale mark never appears until something
+      // else refreshes it.
+      void refreshRun();
+      let artifactCount = 0;
+      let stepCount = 0;
+      for (const id of payload.affectedNodeIds ?? []) {
+        const kind = nodeKindMap[id];
+        if (kind === 'artifact') artifactCount += 1;
+        else if (kind === 'step' && id !== rootNodeId) stepCount += 1;
+      }
+      setLinkedApplyToast({
+        rootNodeId,
+        artifactCount,
+        stepCount,
+        hasScripts: (payload.scriptsPatches?.length ?? 0) > 0,
+        applied: payload,
+      });
+    },
+    [captureDraftScope, isDraftScopeCurrent, workbench, dispatch, reportError, stepEditTaskList, nodeKindMap, refreshRun],
+  );
+
+  /** Issue #83 §1: 「仅同步字段声明」 — the deterministic 0-LLM declaration completion. */
+  const handleFieldSync = useCallback(
+    (items: AlignmentItem[]) => {
+      if (graph === null) return;
+      const { mutations, syncedArtifactIds } = buildFieldSyncMutations(graph, items);
+      if (mutations.length === 0) {
+        setToast('没有可安全自动补齐的字段声明，请用「AI 自动对齐下游」');
+        return;
+      }
+      void (async () => {
+        await applyMutationsDirect(mutations, '同步字段声明');
+        // R2b P1-1: re-pull the run view so the 3A stale mark reflects the just-synced fields.
+        void refreshRun();
+        const labels = syncedArtifactIds.map((id) => nodeLabelMap[id] ?? id);
+        setFieldSyncToast({ artifactLabels: labels });
+      })();
+    },
+    [graph, applyMutationsDirect, nodeLabelMap, refreshRun],
+  );
+
+  /** Issue #83 1B: 「一键撤销本组联动」 — one undo snapshot already backs the whole batch. */
+  const handleUndoLinked = useCallback(() => {
+    setLinkedApplyToast(null);
+    void handleUndo();
+  }, [handleUndo]);
+
+  /** Issue #83 4: 「查看改动」 re-opens the drawer on the applied diff. */
+  const handleViewLinkedChanges = useCallback(() => {
+    if (linkedApplyToast === null) return;
+    setSelectedNodeId(null);
+    setDrawerTab(null);
+    setAgentPanelOpen(false);
+    setEvolutionDrawerOpen(false);
+    setAppliedSnapshot({ nodeId: linkedApplyToast.rootNodeId, payload: linkedApplyToast.applied });
+    setStepEditTarget({ nodeId: linkedApplyToast.rootNodeId, mode: 'edit' });
+    setLinkedApplyToast(null);
+  }, [linkedApplyToast]);
+
+  /**
+   * Issue #83 3A: 「重跑下游刷新产物」 from the applied footer / toast. On a structural change or
+   * a missing run the hook degrades to a plain sentence plus 「从头完整运行」, never a raw code.
+   */
+  const handleRerunDownstream = useRerunDownstream({
+    sourceRunId: runId,
+    ensureDefinitionApplied: async () => {
+      if (preview.preview !== null) await applyPreview();
+      return true;
+    },
+    rerun: (sourceRunId: string, nodeId: string) =>
+      rerunNode(sourceRunId, nodeId, { scope: 'downstream' }),
+    onRerunStarted: async (newRunId: string) => {
+      setSelectedRunId(newRunId);
+      const activeGraph = activeGraphIdRef.current;
+      if (activeGraph !== null) {
+        const page = await listRuns({ graphId: activeGraph });
+        setRuns(page.runs);
+        setRunHistory(page.runs);
+        setRunCursor(page.nextCursor ?? null);
+      }
+    },
+    notify: (message: string, options: { offerFullRun: boolean }) =>
+      setRerunFallback({ message, offerFullRun: options.offerFullRun }),
+  });
+
+  /**
    * Blackboard edits arrive once per keystroke, so they are debounced into one save.
    *
    * These are manual shared-settings edits, not AI proposals: they are written straight
@@ -6836,6 +7061,7 @@ export function App() {
                   : 'idle'
         }
         warnings={warnings.length}
+        onOpenAlignment={() => handleOpenAlignment()}
         errors={errors.length}
         pendingApprovals={
           pendingApprovals.filter((entry) => entry.checkpointKind === undefined).length
@@ -7022,6 +7248,62 @@ export function App() {
               }}
               onClose={() => setEvolutionToast(null)}
             />
+          )}
+
+          {linkedApplyToast === null ? null : (
+            <LinkedApplyToast
+              key={`linked:${linkedApplyToast.rootNodeId}:${String(linkedApplyToast.applied.revision ?? '')}`}
+              artifactCount={linkedApplyToast.artifactCount}
+              stepCount={linkedApplyToast.stepCount}
+              hasScriptUpdates={linkedApplyToast.hasScripts}
+              onViewChanges={handleViewLinkedChanges}
+              onRerunDownstream={() => {
+                const rootNodeId = linkedApplyToast.rootNodeId;
+                setLinkedApplyToast(null);
+                void handleRerunDownstream(rootNodeId);
+              }}
+              onUndo={handleUndoLinked}
+              onClose={() => setLinkedApplyToast(null)}
+            />
+          )}
+
+          {fieldSyncToast === null ? null : (
+            <FieldSyncToast
+              key={`field-sync:${fieldSyncToast.artifactLabels.join(',')}`}
+              artifactLabels={fieldSyncToast.artifactLabels}
+              onUndo={handleUndoLinked}
+              onClose={() => setFieldSyncToast(null)}
+            />
+          )}
+
+          {rerunFallback === null ? null : (
+            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/95 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
+              <Icon name="info" size={15} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{rerunFallback.message}</span>
+              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+                {rerunFallback.offerFullRun ? (
+                  <button
+                    type="button"
+                    data-rerun-fallback-action="full-run"
+                    onClick={() => {
+                      setRerunFallback(null);
+                      void handleStartRun(false);
+                    }}
+                    className="h-7 whitespace-nowrap rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover"
+                  >
+                    从头完整运行
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setRerunFallback(null)}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-warning transition-colors hover:bg-warning-soft"
+                  aria-label="关闭"
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+            </div>
           )}
 
           {workflowMenuOpen ? (
@@ -7212,6 +7494,7 @@ export function App() {
                 skillAvailability={skillAvailability}
                 stepModelBadges={stepModelBadges}
                 aiEditByNode={aiEditByNode}
+                definitionStaleArtifactIds={definitionStaleArtifactIds}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
                   // Selecting a node clears any connection selection: one gesture, one target.
@@ -7260,6 +7543,7 @@ export function App() {
                 onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
                 onNodeSizesChange={handleNodeSizesChange}
                 onOpenEdgeWarning={setEdgeWarningNodeId}
+                onOpenAlignment={(nodeId) => handleOpenAlignment(nodeId)}
                 onOpenSettings={() => openSettings('models')}
                 evolution={evolutionNodes}
                 onOpenEvolution={(nodeId) => {
@@ -7316,6 +7600,11 @@ export function App() {
                     onAskAgent={(instruction) => {
                       handleAskAgent(instruction);
                       setEdgeWarningNodeId(null);
+                    }}
+                    onOpenAlignment={() => {
+                      const target = edgeWarningNodeId ?? undefined;
+                      setEdgeWarningNodeId(null);
+                      handleOpenAlignment(target);
                     }}
                     onClose={() => setEdgeWarningNodeId(null)}
                   />
@@ -7549,14 +7838,38 @@ export function App() {
             graphId={graph?.graphId ?? ''}
             nodeId={stepEditNode.id}
             nodeLabel={stepEditNode.label}
+            mode={stepEditTarget.mode}
             open
-            onClose={() => setStepEditTarget(null)}
+            alignmentItems={alignmentItems}
+            {...(stepEditTarget.mode === 'alignment'
+              ? {
+                  focusAlignmentNodeId: stepEditTarget.focusNodeId ?? stepEditTarget.nodeId,
+                }
+              : {})}
+            nodeLabels={nodeLabelMap}
+            nodeKinds={nodeKindMap}
+            nodeInputs={stepEditNode.nodeType === 'step' ? stepEditNode.inputs : []}
+            nodeOutputs={stepEditNode.nodeType === 'step' ? stepEditNode.outputs : []}
+            {...(appliedSnapshot !== null && appliedSnapshot.nodeId === stepEditNode.id
+              ? { appliedSnapshot: appliedSnapshot.payload }
+              : {})}
+            onClose={() => {
+              setStepEditTarget(null);
+              setAppliedSnapshot(null);
+            }}
             onOpenNodeDetail={() => {
               const nodeId = stepEditNode.id;
               setStepEditTarget(null);
               setSelectedNodeId(nodeId);
             }}
             onApplied={() => void handleStepEditApplied(stepEditNode.id)}
+            onAutoApplied={(payload) => {
+              setAppliedSnapshot(null);
+              void handleLinkedApplied(stepEditNode.id, payload);
+            }}
+            onFieldSync={(items) => handleFieldSync(items)}
+            onRerunDownstream={() => void handleRerunDownstream(stepEditNode.id)}
+            onUndoLinked={handleUndoLinked}
             onTaskStateChange={() => void stepEditTaskList.refresh()}
           />
         )}

@@ -67,6 +67,8 @@ const MIGRATIONS = [
   // Issue #82 WP0: step_edit_tasks + step_edit_events (Agent single-step edit). Registered here
   // so every adapter suite bootstrapping this shared schema gets the tables.
   '0025_step_edit_tasks.sql',
+  // Issue #83 1B+2A: linkage options + script patches columns on step_edit_tasks.
+  '0026_step_edit_linkage.sql',
 ];
 
 export interface TestDatabase {
@@ -194,6 +196,8 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0025 creates `step_edit_tasks` and `step_edit_events`; guard on the first table so a re-run
   // of the whole file (every statement is IF NOT EXISTS) is a no-op.
   '0025_step_edit_tasks.sql': 'step_edit_tasks',
+  // 0026 adds the linkage columns; guard on `sync_downstream` so a re-run is a no-op.
+  '0026_step_edit_linkage.sql': { table: 'step_edit_tasks', column: 'sync_downstream' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

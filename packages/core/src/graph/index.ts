@@ -61,6 +61,9 @@ export {
 
 export { cardinalityMatches, compareDataTypes, elementTypeOf, mediaMatches, worstState } from './data-type.js';
 
+export type { FieldFocus } from './field-focus.js';
+export { fieldFocusForDiagnostic } from './field-focus.js';
+
 export type {
   ExecutionWave,
   GraphIssue,
@@ -127,6 +130,7 @@ export type {
 } from './plan.js';
 export {
   affectedSubtree,
+  collectDataDownstream,
   planExecution,
   planNodeIds,
   plannedSteps,

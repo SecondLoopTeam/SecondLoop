@@ -148,7 +148,12 @@ export async function parseFailure(response: Response): Promise<ApiRequestError>
   const failure = new ApiRequestError(response.status, {
     error: body.message ?? body.error ?? statusMessageZh(response.status),
   }) as ApiRequestFailure;
+  // Preserve the stable machine code so callers can branch on it (e.g. `step_ports_changed`),
+  // even though the human-readable `message` is what lands in `error.message`. The control
+  // plane sends `{ "error": "<code>", "message": "<中文>" }`; a few endpoints also add a
+  // dedicated `code`. Prefer the explicit `code`, then the legacy `error` code.
   if (typeof body.code === 'string') failure.code = body.code;
+  else if (typeof body.error === 'string') failure.code = body.error;
   if (body.details !== undefined) failure.details = body.details;
   return failure;
 }

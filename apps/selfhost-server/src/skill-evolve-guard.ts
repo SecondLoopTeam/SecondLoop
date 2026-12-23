@@ -578,7 +578,7 @@ function hasCredentialPattern(text: string): boolean {
 }
 
 /** Gate 2: credential/secret patterns, known one-time values and hardcoded-data heuristics. */
-function evaluateSensitiveGate(
+export function evaluateSensitiveGate(
   proposed: SkillVariantPackage,
   knownValues: readonly string[],
   previousVariant?: SkillVariantPackage,
@@ -663,6 +663,26 @@ function evaluateSensitiveGate(
       message: `疑似硬编码一次性业务数据（软阈值累计 ${String(softFindings.length)} 项：${softFindings.slice(0, 4).join('；')}）`,
     });
   }
+  return failures;
+}
+
+/**
+ * Issue #83 2A: the synchronous, pre-write static gate.
+ *
+ * Runs only Gate 1 (syntax / structure / byte budgets) and Gate 2 (credential / hardcoded
+ * one-time data). Gate 3 (a container self-test) is deliberately NOT run here: the linkage
+ * write path must stay fast (~1-2s) and must not boot a sandbox just to save a draft.
+ */
+export async function evaluateStaticGates(
+  proposed: SkillVariantPackage,
+  known?: readonly string[],
+  previousVariant?: SkillVariantPackage,
+): Promise<SkillEvolutionGateFailure[]> {
+  // Normalize first, exactly like `evaluateSkillEvolutionGates`: a malformed package (missing
+  // scripts map, non-string source) must degrade to a readable gate result, never a TypeError.
+  const normalized = normalizePackage(proposed);
+  const failures: SkillEvolutionGateFailure[] = [...(await evaluateSyntaxGate(normalized, known))];
+  failures.push(...evaluateSensitiveGate(normalized, known ?? [], previousVariant));
   return failures;
 }
 

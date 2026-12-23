@@ -18,6 +18,7 @@ import type {
   ModelDescriptor,
   ModelKind,
   ModelView,
+  ScriptsPatch,
   SkillSummary,
   StepModelBinding,
   StepModelIndex,
@@ -31,6 +32,7 @@ import type {
 } from '@secondloop/core';
 import {
   allowsMetaSkill,
+  collectDataDownstream,
   applyMutations,
   applyMutationsLenient,
   artifactNodes,
@@ -47,6 +49,7 @@ import {
   producerOf,
   ProvenanceError,
   secretParamKeys,
+  scrubPatterns,
   skillDeclaresBrowserTools,
   skillRole,
   stepNodes,
@@ -67,6 +70,7 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
+  SUBTREE_MUTATION_KINDS,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
   STEP_PROVENANCE_RULES,
@@ -205,8 +209,12 @@ export interface RunBuildAgentParams {
   onDelta?: (chars: number) => Promise<void> | void;
   /** Emitted before each round's model call (Protocol #1: `round_started` precedes the invoke). */
   onRoundStarted?: (round: number) => Promise<void> | void;
-  /** A parsed draft batch, emitted before it is validated. */
-  onDraft?: (mutations: GraphMutation[], round: number) => Promise<void> | void;
+  /** A parsed draft batch, emitted before it is validated. `scriptsPatches` is Issue #83 2A. */
+  onDraft?: (
+    mutations: GraphMutation[],
+    round: number,
+    scriptsPatches: ScriptsPatch[],
+  ) => Promise<void> | void;
   /** The validation verdict for one round. */
   onValidation?: (
     round: number,
@@ -229,6 +237,8 @@ export interface RunBuildAgentParams {
 export interface RunBuildAgentResult {
   status: 'completed' | 'paused_duplicate' | 'paused_max_rounds' | 'failed';
   finalMutations?: GraphMutation[];
+  /** Issue #83 2A: filename-scoped script patches accompanying `finalMutations`. */
+  scriptsPatches?: ScriptsPatch[];
   failureReason?: string;
   /**
    * Which `failed` shape this is: an empty upstream reply / a reply truncated by the
@@ -361,8 +371,21 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
         rounds: round,
       };
     }
-    const sanitized = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
-    if (sanitized.length === 0) {
+    const sanitizedMutations = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
+    let sanitizedScriptsPatches = sanitizeScriptsPatches(parsed.scriptsPatches, params.graph, scope);
+    let sanitized = sanitizedMutations;
+    if (scope.kind === 'subtree') {
+      // Issue #83 2A: whole-map `scripts` writes are folded into filename patches, so a file the
+      // model did not name is preserved instead of silently deleted.
+      const folded = foldExplicitScriptsIntoPatches(
+        params.graph,
+        sanitized,
+        sanitizedScriptsPatches,
+      );
+      sanitized = folded.mutations;
+      sanitizedScriptsPatches = folded.patches;
+    }
+    if (sanitized.length === 0 && sanitizedScriptsPatches.length === 0) {
       // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
       // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
       const failureReason = '模型没有生成有效工作流，请重试或换一个模型。';
@@ -415,7 +438,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       const resolved = resolveAgentModelMutations(params.graph, mutations, modelIndex);
       mutations = resolved.mutations;
       for (const notice of resolved.notices) await params.onModelNotice?.(notice, round);
-      await params.onDraft?.(mutations, round);
+      await params.onDraft?.(mutations, round, sanitizedScriptsPatches);
     }
 
     // A draft snapshot lets a refresh / continue rebuild the canvas before anything is
@@ -488,6 +511,9 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       return {
         status: 'completed',
         finalMutations: mutations,
+        ...(sanitizedScriptsPatches.length === 0
+          ? {}
+          : { scriptsPatches: sanitizedScriptsPatches }),
         summary: parsed.summary,
         rounds: round,
       };
@@ -696,7 +722,12 @@ function problemMessages(graph: GraphIR, scope: AgentScope): string[] {
  * a neighbour's unrelated problem.
  */
 function problemDetails(graph: GraphIR, scope: AgentScope): ProblemDetail[] {
-  const scopeIds = scope.kind === 'node' ? new Set([scope.nodeId]) : null;
+  const scopeIds =
+    scope.kind === 'node'
+      ? new Set([scope.nodeId])
+      : scope.kind === 'subtree'
+        ? subtreeEditableNodeIds(graph, scope.rootNodeId)
+        : null;
   const details: ProblemDetail[] = [];
   for (const issue of validateGraph(graph)) {
     const refs: string[] = [];
@@ -756,6 +787,20 @@ function describeScope(input: { graph: GraphIR; scope: AgentScope }): ScopeConte
       neighbours,
     };
   }
+  if (scope.kind === 'subtree') {
+    // Issue #83: the editable set is *recomputed here* from the root over data edges. The
+    // client's `editableNodeIds` is deliberately ignored, so a caller cannot widen the
+    // subtree to upstream nodes or an unrelated branch. Every non-editable node is shown as
+    // read-only context, so the model can see what it must not touch.
+    const editableSet = subtreeEditableNodeIds(graph, scope.rootNodeId);
+    const neighbours: ScopeContext['neighbours'] = graph.nodes
+      .filter((node) => !editableSet.has(node.id))
+      .map((node) => ({ nodeId: node.id, summary: describeNode(node) }));
+    return {
+      editableNodeIds: [...editableSet],
+      neighbours,
+    };
+  }
   return {
     editableNodeIds: graph.nodes.map((node) => node.id),
     neighbours: [],
@@ -772,7 +817,9 @@ export function describeNode(node: StepNode | ArtifactNode): string {
     const { media, cardinality, semanticTag, requiredFields } = node.dataType;
     const parts = [`artifact "${node.id}" (${node.label})`, `${media}/${cardinality}`];
     if (semanticTag !== undefined) parts.push(`tag=${semanticTag}`);
-    if (requiredFields !== undefined) parts.push(`fields=${Object.keys(requiredFields).join(',')}`);
+    if (requiredFields !== undefined && Object.keys(requiredFields).length > 0) {
+      parts.push(`fields=${Object.keys(requiredFields).join(',')}`);
+    }
     if (node.requiresApproval === true) parts.push('requires approval');
     if (node.deliverable === true) parts.push('deliverable');
     return parts.join(' | ');
@@ -786,9 +833,22 @@ export function describeNode(node: StepNode | ArtifactNode): string {
       : node.skillRef?.variant === undefined
         ? `skill:${node.skillRef?.skillId ?? '?'}@${node.skillRef?.skillVersion ?? '?'}`
         : `variant of ${node.skillRef.variant.baseSkillId}`;
-  const ins = node.inputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
-  const outs = node.outputs.map((port) => `${port.slot}:${port.dataType.media}`).join(',');
-  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]`;
+  const formatPort = (port: StepNode['inputs'][number]): string => {
+    const fields = port.dataType.requiredFields;
+    const fieldPart =
+      fields === undefined || Object.keys(fields).length === 0
+        ? ''
+        : `{${Object.keys(fields).join(',')}}`;
+    return `${port.slot}:${port.dataType.media}${fieldPart}`;
+  };
+  const ins = node.inputs.map(formatPort).join(',');
+  const outs = node.outputs.map(formatPort).join(',');
+  // Issue #83: surface the companion scripts the model must keep in sync. A private step's
+  // variant carries the authoritative whole script set; the model otherwise cannot know a
+  // script exists and would leave it emitting the old, now-incomplete fields.
+  const scriptNames = Object.keys(node.skillRef?.variant?.scripts ?? {});
+  const scriptsPart = scriptNames.length === 0 ? '' : ` | scripts=[${scriptNames.join(',')}]`;
+  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]${scriptsPart}`;
 }
 
 /**
@@ -1505,7 +1565,14 @@ export function describeConfigField(field: SkillSummary['configSchema'][number])
 function describeSkillForPrompt(skill: SkillSummary): string {
   const ports = (items: SkillSummary['inputs']) =>
     items
-      .map((port) => `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}`)
+      .map((port) => {
+        const fields = port.dataType.requiredFields;
+        const fieldPart =
+          fields === undefined || Object.keys(fields).length === 0
+            ? ''
+            : `{${Object.keys(fields).join(',')}}`;
+        return `${port.slot}:${port.dataType.media}/${port.dataType.cardinality}${fieldPart}`;
+      })
       .join(',');
   return `- ${skill.name} (${skill.executionTier}) | 描述=${skill.description} | in=[${ports(
     skill.inputs,
@@ -1544,15 +1611,259 @@ function buildSkillPalette(skills: readonly SkillSummary[], allowMeta: boolean):
   return lines.join('\n');
 }
 
+/**
+ * Issue #83 2A: render the companion scripts of every editable subtree step into the prompt.
+ *
+ * The model has to see the actual script source to update it coherently (a filename alone leaves
+ * it guessing). Content is credential-scrubbed and capped per file and in total so one huge
+ * script cannot crowd out the rest of the prompt. A step with no variant scripts is simply not
+ * listed: linkage must never fabricate a script for a step that has none.
+ */
+export function describeEditableScripts(graph: GraphIR, scope: AgentScope): string {
+  if (scope.kind !== 'subtree') return '';
+  const editable = subtreeEditableNodeIds(graph, scope.rootNodeId);
+  const perFile = 6000;
+  const total = 18000;
+  const sections: string[] = [];
+  let used = 0;
+  for (const node of graph.nodes) {
+    if (!isStepNode(node) || !editable.has(node.id)) continue;
+    const scripts = node.skillRef?.variant?.scripts ?? {};
+    const names = Object.keys(scripts);
+    if (names.length === 0) continue;
+    const lines = [`- step "${node.id}" (${node.label}) companion scripts:`];
+    let rendered = 0;
+    for (const name of names) {
+      if (used >= total) break;
+      const raw = scripts[name] ?? '';
+      const scrubbed = scrubPatterns(raw);
+      const budget = Math.min(perFile, total - used);
+      const shown =
+        scrubbed.length > budget
+          ? `${scrubbed.slice(0, budget)}\n/* …已截断（原文 ${String(scrubbed.length)} 字符） */`
+          : scrubbed;
+      used += shown.length;
+      rendered += 1;
+      lines.push(`  - file "${name}" (${String(Buffer.byteLength(raw, 'utf8'))} bytes):`);
+      lines.push('    ```');
+      for (const line of shown.split('\n')) lines.push(`    ${line}`);
+      lines.push('    ```');
+    }
+    // P2-3: if the global budget was exhausted before this step's first file, do not emit an
+    // empty "step ... companion scripts:" heading.
+    if (rendered === 0) continue;
+    if (used >= total && rendered < names.length) {
+      lines.push('  - （其余脚本因长度上限省略）');
+    }
+    sections.push(lines.join('\n'));
+  }
+  if (sections.length === 0) return '';
+  return [
+    'Companion scripts in the editable subtree (read them before changing a step whose requirements or output fields change):',
+    ...sections,
+  ].join('\n');
+}
+
+/** Rules shared by the prompt section and the reply-shape description. */
+const SSubtreeScriptRules: string = [
+  '脚本联动规则（仅子树联动模式）：',
+  '- 只修改上面已经列出的、步骤原本就有的伴随脚本；原本没有脚本的步骤不要凭空创建脚本。',
+  '- 脚本改动必须放在顶层 "scriptsPatches" 数组里（不是放进 mutations）：[{"nodeId":"步骤id","upsert":{"文件名":"完整源码"},"delete":["可选要删的文件名"]}]。',
+  '- 只列出你真正要改或要删的文件；未提及的文件会被自动保留，绝不会因漏回传而误删。',
+  '- 需要改步骤正文/端口时优先且只用 forkSkillVariant（同一批会自动保留原脚本与端口）；不要用 updateStep.patch.variant 改写正文，也绝不要在 forkSkillVariant.scripts 或 updateStep.patch.variant.scripts 里整包回传脚本（那会覆盖其它未提及的辅助脚本）。',
+].join('\n');
+
+/**
+ * Issue #83 2A: validate the model's raw `scriptsPatches`.
+ *
+ * Only subtree scopes may patch scripts, only steps inside the server-computed editable set,
+ * and only steps that already have companion scripts (never fabricate one). Malformed entries
+ * are dropped rather than failing the whole proposal.
+ */
+export function sanitizeScriptsPatches(
+  raw: unknown,
+  graph: GraphIR,
+  scope?: AgentScope,
+): ScriptsPatch[] {
+  if (scope === undefined || scope.kind !== 'subtree' || !Array.isArray(raw)) return [];
+  const editable = subtreeEditableNodeIds(graph, scope.rootNodeId);
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const byNode = new Map<string, ScriptsPatch>();
+  for (const entry of raw) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const nodeId = typeof record['nodeId'] === 'string' ? record['nodeId'].trim() : '';
+    if (nodeId === '' || !editable.has(nodeId)) continue;
+    const node = nodes.get(nodeId);
+    if (node === undefined || !isStepNode(node)) continue;
+    const existing = node.skillRef?.variant?.scripts ?? {};
+    if (Object.keys(existing).length === 0) continue;
+    let patch = byNode.get(nodeId) ?? { nodeId };
+    const upsert: Record<string, string> = { ...(patch.upsert ?? {}) };
+    const deletes = new Set<string>(patch.delete ?? []);
+    const rawUpsert = record['upsert'];
+    if (typeof rawUpsert === 'object' && rawUpsert !== null && !Array.isArray(rawUpsert)) {
+      for (const [name, source] of Object.entries(rawUpsert as Record<string, unknown>)) {
+        const trimmed = name.trim();
+        if (trimmed === '' || typeof source !== 'string') continue;
+        upsert[trimmed] = source;
+        deletes.delete(trimmed);
+      }
+    }
+    if (Array.isArray(record['delete'])) {
+      for (const name of record['delete']) {
+        if (typeof name === 'string' && name.trim() !== '') deletes.add(name.trim());
+      }
+    }
+    if (Object.keys(upsert).length === 0 && deletes.size === 0) continue;
+    patch = {
+      nodeId,
+      ...(Object.keys(upsert).length === 0 ? {} : { upsert }),
+      ...(deletes.size === 0 ? {} : { delete: [...deletes] }),
+    };
+    byNode.set(nodeId, patch);
+  }
+  return [...byNode.values()];
+}
+
+/**
+ * Issue #83 2A: never let a subtree proposal overwrite a whole scripts map.
+ *
+ * A model that still puts `scripts` on a variant mutation had the old whole-map contract in
+ * mind. Treat those entries as upserts for the files it named (preserving every unmentioned
+ * file) and strip the map from the mutation so `applyScriptsPatches` remains the single writer.
+ * A step without existing scripts is left alone: no script is fabricated.
+ */
+export function foldExplicitScriptsIntoPatches(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  patches: readonly ScriptsPatch[],
+): { mutations: GraphMutation[]; patches: ScriptsPatch[] } {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const byNode = new Map<string, ScriptsPatch>();
+  for (const patch of patches) {
+    const upsert = { ...(patch.upsert ?? {}) };
+    const deletes = new Set(patch.delete ?? []);
+    for (const name of Object.keys(upsert)) deletes.delete(name);
+    byNode.set(patch.nodeId, {
+      nodeId: patch.nodeId,
+      ...(Object.keys(upsert).length === 0 ? {} : { upsert }),
+      ...(deletes.size === 0 ? {} : { delete: [...deletes] }),
+    });
+  }
+  const next: GraphMutation[] = [];
+  for (const mutation of mutations) {
+    if (mutation.kind === 'forkSkillVariant') {
+      const explicit = mutation.scripts;
+      const node = nodes.get(mutation.nodeId);
+      const hasExisting =
+        node !== undefined && isStepNode(node) && Object.keys(node.skillRef?.variant?.scripts ?? {}).length > 0;
+      if (explicit !== undefined && hasExisting) addUpserts(byNode, mutation.nodeId, explicit);
+      const { scripts: _scripts, ...rest } = mutation;
+      next.push(rest as GraphMutation);
+      continue;
+    }
+    if (
+      mutation.kind === 'updateStep' &&
+      mutation.patch?.variant !== undefined &&
+      mutation.patch.variant !== null
+    ) {
+      const explicit = (mutation.patch.variant as { scripts?: unknown }).scripts;
+      const node = nodes.get(mutation.nodeId);
+      const existingScripts =
+        node !== undefined && isStepNode(node) ? { ...(node.skillRef?.variant?.scripts ?? {}) } : {};
+      const hasExisting = Object.keys(existingScripts).length > 0;
+      const explicitUpserts: Record<string, string> = {};
+      if (hasExisting && typeof explicit === 'object' && explicit !== null) {
+        for (const [name, source] of Object.entries(explicit as Record<string, unknown>)) {
+          if (typeof source === 'string' && name.trim() !== '') explicitUpserts[name.trim()] = source;
+        }
+      }
+      const variantRest = { ...mutation.patch.variant };
+      if (hasExisting && !byNode.has(mutation.nodeId) && Object.keys(explicitUpserts).length === 0) {
+        // Issue #83 P0-1: `updateStep.patch.variant` replaces the variant WHOLESALE, so an omitted
+        // (or empty) scripts map would delete every existing companion script. There is no script
+        // patch for this node, so write the current files straight back onto the variant. We do
+        // NOT inject a synthetic scriptsPatch: that would make the applied event claim a script
+        // update that never happened.
+        variantRest.scripts = { ...existingScripts };
+      } else {
+        // R3-P1-1: if the model already submitted a scriptsPatch for this node (or folded explicit
+        // upserts), never merge the OLD files into it — that would overwrite the new source and
+        // cancel an explicit delete. Let applyScriptsPatches merge onto the current map instead.
+        if (Object.keys(explicitUpserts).length > 0) {
+          addUpserts(byNode, mutation.nodeId, explicitUpserts);
+        }
+        delete (variantRest as { scripts?: unknown }).scripts;
+      }
+      next.push({ ...mutation, patch: { ...mutation.patch, variant: variantRest } });
+      continue;
+    }
+    next.push(mutation);
+  }
+  return { mutations: next, patches: [...byNode.values()].filter((patch) => patchHasContent(patch)) };
+}
+
+function addUpserts(
+  byNode: Map<string, ScriptsPatch>,
+  nodeId: string,
+  entries: Record<string, string>,
+): void {
+  const patch = byNode.get(nodeId) ?? { nodeId };
+  const upsert = { ...(patch.upsert ?? {}) };
+  for (const [name, source] of Object.entries(entries)) {
+    if (typeof source === 'string' && name.trim() !== '') upsert[name.trim()] = source;
+  }
+  const deletes = new Set(patch.delete ?? []);
+  for (const name of Object.keys(upsert)) deletes.delete(name);
+  byNode.set(nodeId, {
+    nodeId,
+    ...(Object.keys(upsert).length === 0 ? {} : { upsert }),
+    ...(deletes.size === 0 ? {} : { delete: [...deletes] }),
+  });
+}
+
+function patchHasContent(patch: ScriptsPatch): boolean {
+  return Object.keys(patch.upsert ?? {}).length > 0 || (patch.delete ?? []).length > 0;
+}
+
 function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string): string {
   const scopeLine =
     params.scope.kind === 'node'
       ? `Scope: ONE node only ("${params.scope.nodeId}"). You may change this node's label, its data type, its config, its ports, or its instructions. You may NOT modify any other node.`
-      : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
+      : params.scope.kind === 'subtree'
+        ? `Scope: node "${params.scope.rootNodeId}" and its downstream subtree only. You may edit that node and every downstream step/artifact reachable through data edges, but you may NOT touch upstream nodes or unrelated branches.`
+        : 'Scope: the whole graph. You may add, remove, or rewire nodes and edges.';
+
+  // Issue #83: show the current type diagnostics up front so a linkage edit plans against
+  // real field gaps instead of only the prose instruction. `incompatible` is a hard block,
+  // `warning` is a field gap the edit is expected to close; healthy graphs add no noise.
+  // A malformed historical draft (a port missing `dataType`) could make `validateTypes` throw;
+  // diagnostics are advisory here, so a failure must degrade to "no diagnostics", not 500.
+  let graphDiagnostics: ReturnType<typeof validateTypes> = [];
+  try {
+    graphDiagnostics = validateTypes(params.graph);
+  } catch {
+    graphDiagnostics = [];
+  }
+  const diagnostics = graphDiagnostics.filter(
+    (diagnostic) => diagnostic.state === 'incompatible' || diagnostic.state === 'warning',
+  );
+  const diagnosticsSection =
+    diagnostics.length === 0
+      ? []
+      : [
+          'Current diagnostics (fix every incompatible one; warnings are field gaps to close):',
+          ...diagnostics.map(
+            (diagnostic) => `- [${diagnostic.state}/${diagnostic.layer}] ${diagnostic.message}`,
+          ),
+          '',
+        ];
 
   const palette = buildSkillPalette(params.skills, params.allowMeta);
 
   const nodes = params.graph.nodes.map((node) => `- ${describeNode(node)}`).join('\n');
+  const scriptContext = describeEditableScripts(params.graph, params.scope);
   const edges = params.graph.edges
     .map((edge) => `- ${edge.id}: ${edge.source} -> ${edge.target} slot=${edge.slot} kind=${edge.kind}`)
     .join('\n');
@@ -1570,11 +1881,13 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '',
     scopeLine,
     '',
+    ...diagnosticsSection,
     'Nodes:',
     nodes === '' ? '(none)' : nodes,
     '',
     'Edges:',
     edges === '' ? '(none)' : edges,
+    ...(scriptContext === '' ? [] : ['', scriptContext]),
     '',
     'Shared settings (cross-step params & assets; sensitive params show only key + filled state, never plaintext):',
     shared.summary,
@@ -1608,11 +1921,21 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     'Reply with ONE JSON object and nothing else, in this exact shape:',
     '{',
     '  "summary": "one sentence in the operator\'s language describing what you changed",',
-    '  "mutations": [ ... ]',
+    '  "mutations": [ ... ]' + (params.scope.kind === 'subtree' ? ',' : ''),
+    ...(params.scope.kind === 'subtree'
+      ? ['  "scriptsPatches": [ { "nodeId": "...", "upsert": { "file.mjs": "完整源码" }, "delete": ["可选"] } ]']
+      : []),
     '}',
     '',
+    ...(params.scope.kind === 'subtree' ? [SSubtreeScriptRules, ''] : []),
     'Mutation shapes you may use:',
-    ...GRAPH_MUTATION_SHAPES,
+    ...(params.scope.kind === 'subtree'
+      ? GRAPH_MUTATION_SHAPES.filter(
+          (shape) =>
+            !shape.includes('"kind":"promoteVariantToSkill"') &&
+            !shape.includes('"kind":"exportLightToSkill"'),
+        )
+      : GRAPH_MUTATION_SHAPES),
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
@@ -1661,6 +1984,8 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
 interface ParsedReply {
   summary: string;
   mutations: GraphMutation[];
+  /** Issue #83 2A: raw filename-scoped script patches (validated later, subtree only). */
+  scriptsPatches?: unknown;
   /** Set when the reply could not be parsed as a JSON proposal object. */
   error?: 'no_json' | 'invalid_json';
 }
@@ -1703,7 +2028,62 @@ function parseAgentReply(raw: string): ParsedReply {
   const record = parsed as Record<string, unknown>;
   const summary = typeof record['summary'] === 'string' ? record['summary'] : 'Proposed change';
   const rawMutations = Array.isArray(record['mutations']) ? record['mutations'] : [];
-  return { summary, mutations: rawMutations as GraphMutation[] };
+  return {
+    summary,
+    mutations: rawMutations as GraphMutation[],
+    ...(record['scriptsPatches'] === undefined
+      ? {}
+      : { scriptsPatches: record['scriptsPatches'] }),
+  };
+}
+
+/** Mutation kinds that only make sense on a step node; applying them to an artifact throws. */
+const STEP_TARGETED_MUTATION_KINDS: ReadonlySet<string> = new Set([
+  'updateStep',
+  'forkSkillVariant',
+  'promoteVariantToSkill',
+  'exportLightToSkill',
+]);
+
+/** Mutation kinds that only make sense on an artifact node. */
+const ARTIFACT_TARGETED_MUTATION_KINDS: ReadonlySet<string> = new Set([
+  'updateArtifactType',
+  'setApproval',
+  'setSourceInput',
+]);
+
+/**
+ * The node ids a subtree scope may edit: the root plus everything reachable from it over data
+ * edges. Computed server-side so the client's `editableNodeIds` never widens authority, and so
+ * an upstream node or unrelated branch can never be edited through a subtree request.
+ */
+export function subtreeEditableNodeIds(graph: GraphIR, rootNodeId: string): Set<string> {
+  const existing = new Set(graph.nodes.map((node) => node.id));
+  const editable = new Set<string>();
+  for (const id of collectDataDownstream(graph, [rootNodeId])) {
+    if (existing.has(id)) editable.add(id);
+  }
+  return editable;
+}
+
+/** The node kind a mutation kind can legally target, or `null` when it is kind-agnostic. */
+export function mutationTargetNodeType(kind: string): 'step' | 'artifact' | null {
+  if (STEP_TARGETED_MUTATION_KINDS.has(kind)) return 'step';
+  if (ARTIFACT_TARGETED_MUTATION_KINDS.has(kind)) return 'artifact';
+  return null;
+}
+
+/**
+ * Whether a node-scoped mutation fits the target node's actual kind. A `forkSkillVariant` on
+ * an artifact, for example, would throw `requireStep` only at apply time — rejecting it here
+ * keeps a bad proposal out of the graph instead of surfacing an English 500.
+ */
+export function mutationFitsNodeType(graph: GraphIR, nodeId: string, kind: string): boolean {
+  const required = mutationTargetNodeType(kind);
+  if (required === null) return true;
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined) return false;
+  return node.nodeType === required;
 }
 
 /**
@@ -1722,6 +2102,8 @@ export function sanitizeMutations(
   secretKeys?: Iterable<string>,
 ): GraphMutation[] {
   const allowed = new Set(graph.nodes.map((node) => node.id));
+  const subtreeEditable =
+    scope?.kind === 'subtree' ? subtreeEditableNodeIds(graph, scope.rootNodeId) : undefined;
   const result: GraphMutation[] = [];
   // Accumulate secret keys *across* the batch (P1-4): a model that splits `secret:true` in one
   // `setBlackboard` and the plaintext entry in a later one must not slip past the check. Mirror
@@ -1744,6 +2126,20 @@ export function sanitizeMutations(
       if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) continue;
       const target = (mutation as { nodeId?: unknown }).nodeId;
       if (typeof target !== 'string' || target !== scope.nodeId) continue;
+    }
+
+    // A subtree linkage edit (Issue #83) is the same allow-list plus two extra constraints:
+    // the target must be inside the server-computed editable set, and the verb must fit the
+    // node's actual kind (a `forkSkillVariant` points a step, an `updateArtifactType` an
+    // artifact). Both are enforced here so neither the one-shot nor the streaming path can
+    // widen past the subtree or reach an upstream / unrelated branch.
+    if (scope !== undefined && scope.kind === 'subtree') {
+      if (!SUBTREE_MUTATION_KINDS.has(kind)) continue;
+      const target = (mutation as { nodeId?: unknown }).nodeId;
+      if (typeof target !== 'string' || subtreeEditable === undefined || !subtreeEditable.has(target)) {
+        continue;
+      }
+      if (!mutationFitsNodeType(graph, target, kind)) continue;
     }
 
     // A proposal may build its own context: on a blank canvas the nodes and the edges
@@ -1830,7 +2226,11 @@ export function collectConflicts(
   }
 
   const scopeIds =
-    scope.kind === 'node' ? new Set([scope.nodeId]) : new Set(next.nodes.map((node) => node.id));
+    scope.kind === 'node'
+      ? new Set([scope.nodeId])
+      : scope.kind === 'subtree'
+        ? subtreeEditableNodeIds(next, scope.rootNodeId)
+        : new Set(next.nodes.map((node) => node.id));
 
   const conflicts: string[] = [];
   for (const diagnostic of validateTypes(next)) {

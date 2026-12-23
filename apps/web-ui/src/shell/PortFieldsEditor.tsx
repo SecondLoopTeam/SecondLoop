@@ -22,11 +22,19 @@ export const FIELD_KINDS: readonly FieldKind[] = [
 ];
 
 export interface PortFieldsEditorProps {
-  /** The step's input ports whose `dataType.requiredFields` this editor edits. */
+  /** The ports whose `dataType.requiredFields` this editor edits. */
   ports: PortSpec[];
   /** Called with a new `PortSpec[]`; the passed-in `ports` and its nested objects are never mutated. */
   onChange: (next: PortSpec[]) => void | Promise<void>;
   disabled?: boolean;
+  /** Heading; defaults to 「期望输入字段」 so existing input callers are unchanged. */
+  title?: string;
+  /** The one-line advisory under the heading. */
+  hint?: string;
+  /** The empty state when `ports` is empty. */
+  emptyPortsHint?: string;
+  /** Accessible label for the section. */
+  ariaLabel?: string;
 }
 
 /** Safety valve for a dropped parent write: never leave the editor latched busy forever. */
@@ -205,7 +213,14 @@ function PortFieldRow(props: PortFieldRowProps) {
 }
 
 export function PortFieldsEditor(props: PortFieldsEditorProps) {
-  const { ports, disabled = false } = props;
+  const {
+    ports,
+    disabled = false,
+    title = '期望输入字段',
+    hint = '字段缺口预警是提示性的，不阻断运行；两端都声明后才参与检查',
+    emptyPortsHint = '该步骤没有输入端口',
+    ariaLabel = '期望输入字段',
+  } = props;
   // P2-7: a rapid second add/remove while the shell's direct-apply write is in flight was
   // dropped by `directApplyingRef` while the form had already cleared itself. Hold the
   // editor briefly busy until the parent confirms by delivering new `ports`, with a timer
@@ -293,15 +308,13 @@ export function PortFieldsEditor(props: PortFieldsEditorProps) {
     <section
       data-port-fields-editor="true"
       data-port-fields-applying={applying ? 'true' : 'false'}
-      aria-label="期望输入字段"
+      aria-label={ariaLabel}
       aria-busy={applying || undefined}
       className="flex flex-col gap-3"
     >
       <div className="flex flex-col gap-1">
-        <h3 className="font-label-md text-label-md text-text-primary">期望输入字段</h3>
-        <p className="font-body-sm text-body-sm text-text-muted">
-          字段缺口预警是提示性的，不阻断运行；两端都声明后才参与检查
-        </p>
+        <h3 className="font-label-md text-label-md text-text-primary">{title}</h3>
+        <p className="font-body-sm text-body-sm text-text-muted">{hint}</p>
       </div>
 
       {ports.length === 0 ? (
@@ -309,7 +322,7 @@ export function PortFieldsEditor(props: PortFieldsEditorProps) {
           data-port-fields-empty="ports"
           className="rounded-lg border border-border bg-surface-sunken px-3 py-2 font-body-sm text-body-sm text-text-secondary"
         >
-          该步骤没有输入端口
+          {emptyPortsHint}
         </p>
       ) : (
         <div className="flex flex-col gap-2">

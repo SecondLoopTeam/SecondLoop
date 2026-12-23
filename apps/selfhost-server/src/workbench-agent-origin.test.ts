@@ -106,6 +106,29 @@ function makeDeps(graph: GraphIR, revision = 1): {
   return { deps, savedCount: () => saved };
 }
 
+function twoStepGraph(): GraphIR {
+  const s1 = step('writer', { id: 's1' });
+  const s2 = step('writer', { id: 's2' });
+  return {
+    graphId: 'g-2',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      { id: 'brief', nodeType: 'artifact', label: '简报', dataType: MD },
+      s1,
+      { id: 'mid', nodeType: 'artifact', label: '中间', dataType: JSON_TYPE },
+      s2,
+      { id: 'final', nodeType: 'artifact', label: '最终', dataType: JSON_TYPE },
+    ],
+    edges: [
+      { id: 'e1', source: 'brief', target: 's1', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e2', source: 's1', target: 'mid', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e3', source: 'mid', target: 's2', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e4', source: 's2', target: 'final', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
 function findStep(graph: GraphIR, id = 'step-1'): StepNode {
   const node = graph.nodes.find((candidate) => candidate.id === id);
   if (node === undefined || node.nodeType !== 'step') throw new Error('step missing');
@@ -270,4 +293,36 @@ describe('workbench agent-origin gate (Issue #82)', () => {
     );
     expect(response.status).toBe(400);
   });
+  it('aggregates fieldChanges for every touched step in a multi-step linkage batch (P1-3)', async () => {
+    const { deps } = makeDeps(twoStepGraph());
+    const response = await mutateDraft(deps, {
+      mutations: [
+        { kind: 'updateStep', nodeId: 's1', patch: { label: '抓取 v2' } },
+        { kind: 'updateStep', nodeId: 's2', patch: { label: '表格 v2' } },
+      ],
+      baseRevision: 1,
+      graphId: 'g-2',
+      dryRun: true,
+      origin: 'agent',
+    });
+    const nameChanges = (response.fieldChanges ?? []).filter((change) => change.scope === 'name');
+    expect(nameChanges).toHaveLength(2);
+    expect(nameChanges.map((change) => change.after)).toEqual(
+      expect.arrayContaining(['抓取 v2', '表格 v2']),
+    );
+  });
+
+  it('rejects promotion verbs in an agent-origin batch (P1-4)', async () => {
+    const { deps, savedCount } = makeDeps(graphWith(step('writer')));
+    await expect(
+      mutateDraft(deps, {
+        mutations: [{ kind: 'exportLightToSkill', nodeId: 'step-1', targetSkillId: 'public' }],
+        baseRevision: 1,
+        graphId: 'g-1',
+        origin: 'agent',
+      }),
+    ).rejects.toThrow(/不允许|公共技能/u);
+    expect(savedCount()).toBe(0);
+  });
+
 });

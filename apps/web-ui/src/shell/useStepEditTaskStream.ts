@@ -59,7 +59,11 @@ export interface StepEditController {
   actionError: string | null;
   /** The last apply was refused with a 409 revision conflict — never overwrite the canvas. */
   conflict: boolean;
-  start(instruction: string, baseRevision: number): Promise<void>;
+  start(
+    instruction: string,
+    baseRevision: number,
+    options?: { syncDownstream?: boolean; autoApply?: boolean },
+  ): Promise<void>;
   stop(): Promise<void>;
   continueWith(instruction: string): Promise<void>;
   retry(instruction?: string): Promise<void>;
@@ -133,6 +137,10 @@ export interface CreateStepEditTaskParams {
   nodeId: string;
   instruction: string;
   baseRevision: number;
+  /** Issue #83 1B: edit the current step + its downstream subtree (server-computed). */
+  syncDownstream?: boolean;
+  /** Issue #83 1B: apply the validated batch automatically (single undo) instead of previewing. */
+  autoApply?: boolean;
 }
 
 export function createStepEditTask(
@@ -326,7 +334,8 @@ export function useStepEditTaskStream(
   useEffect(() => {
     if (baseView.status !== 'ready' || preview.loaded) return;
     const mutations = baseView.mutations;
-    if (mutations.length === 0) {
+    const scriptsPatches = baseView.scriptsPatches;
+    if (mutations.length === 0 && scriptsPatches.length === 0) {
       setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: true });
       return;
     }
@@ -340,6 +349,7 @@ export function useStepEditTaskStream(
           graphId,
           dryRun: true,
           origin: 'agent',
+          ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
         });
         if (cancelled) return;
         setPreview({
@@ -363,14 +373,18 @@ export function useStepEditTaskStream(
     return () => {
       cancelled = true;
     };
-  }, [baseView.status, baseView.mutations, preview.loaded, graphId]);
+  }, [baseView.status, baseView.mutations, baseView.scriptsPatches, preview.loaded, graphId]);
 
   const resetPreview = useCallback(() => {
     setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
   }, []);
 
   const start = useCallback(
-    async (instruction: string, baseRevision: number) => {
+    async (
+      instruction: string,
+      baseRevision: number,
+      options?: { syncDownstream?: boolean; autoApply?: boolean },
+    ) => {
       setBusy(true);
       setActionError(null);
       setConflict(false);
@@ -379,7 +393,16 @@ export function useStepEditTaskStream(
       baseRevisionRef.current = baseRevision;
       try {
         const { taskId: created } = await createStepEditTask(
-          { graphId, nodeId, instruction, baseRevision },
+          {
+            graphId,
+            nodeId,
+            instruction,
+            baseRevision,
+            ...(options?.syncDownstream === undefined
+              ? {}
+              : { syncDownstream: options.syncDownstream }),
+            ...(options?.autoApply === undefined ? {} : { autoApply: options.autoApply }),
+          },
           basePath,
           token,
         );
@@ -498,6 +521,7 @@ export function useStepEditTaskStream(
     async (): Promise<boolean> => {
       if (taskId === null) return false;
       const mutations = baseView.mutations;
+      const scriptsPatches = baseView.scriptsPatches;
       setBusy(true);
       setActionError(null);
       setConflict(false);
@@ -509,6 +533,7 @@ export function useStepEditTaskStream(
           dryRun: false,
           origin: 'agent',
           label: 'AI 修改步骤',
+          ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
         });
         // Release the active slot so a refresh cannot resurrect the applied preview.
         await requestVoid(
@@ -530,7 +555,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, baseView.mutations, graphId, basePath, token, notifyTaskStateChange],
+    [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange],
   );
 
   const resume = useCallback(async (): Promise<boolean> => {

@@ -797,8 +797,14 @@ export const stepEditTasks = pgTable(
     baseRevision: integer('base_revision').notNull(),
     /** The operator's original natural-language edit instruction. */
     instruction: text('instruction').notNull(),
+    /** Issue #83 1B: edit the root + downstream subtree (server-computed) instead of one node. */
+    syncDownstream: boolean('sync_downstream').notNull().default(false),
+    /** Issue #83 1B: apply a validated batch automatically as one undo snapshot. */
+    autoApply: boolean('auto_apply').notNull().default(false),
     /** Last validated candidate mutations (GraphMutation[]); empty array = no-op change. */
     lastValidDraft: jsonb('last_valid_draft'),
+    /** Issue #83 2A: filename-scoped script patches accompanying `last_valid_draft`. */
+    lastValidScriptsPatches: jsonb('last_valid_scripts_patches'),
     /** A one-line summary of the previous draft, carried into `continue`. */
     prevDraftSummary: jsonb('prev_draft_summary'),
     errorCode: text('error_code'),

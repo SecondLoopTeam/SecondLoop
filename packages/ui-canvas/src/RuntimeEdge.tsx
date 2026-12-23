@@ -17,6 +17,42 @@ import type { FlowEdge, FlowEdgeData } from './graph-to-flow.js';
 export const EdgeDisconnectContext = createContext<((edgeId: string) => void) | null>(null);
 
 /**
+ * Issue #83 §1 fourth entry: a type-warning edge label is clickable and routes to a repair.
+ *
+ * `onOpenAlignment` handles a fields-layer gap (the unified drawer); `onOpenEdgeWarning`
+ * keeps the legacy `EdgeWarningPanel` path for incompatible / media / cardinality problems
+ * (where `sync_neighbour_type` is the real fix). Provided by the canvas around the flow so
+ * `RuntimeEdge` stays a pure view of its `data`.
+ */
+export interface EdgeWarningActions {
+  onOpenAlignment?(nodeId: string): void;
+  onOpenEdgeWarning?(nodeId: string): void;
+}
+
+export const EdgeWarningContext = createContext<EdgeWarningActions | null>(null);
+
+/**
+ * Route a click on a type-warning edge: a fields-layer `warning` opens the unified alignment
+ * drawer; an `incompatible` (media/cardinality) opens the edge-warning repair panel, where
+ * `sync_neighbour_type` is the real fix. Exported so the routing can be unit-tested without a
+ * mounted React Flow store (edges do not mount under happy-dom).
+ */
+export function routeEdgeWarning(
+  typeState: 'valid' | 'warning' | 'incompatible',
+  targetId: string,
+  actions: EdgeWarningActions | null,
+): void {
+  if (typeState === 'valid' || actions === null) return;
+  if (typeState === 'incompatible') {
+    if (actions.onOpenEdgeWarning !== undefined) actions.onOpenEdgeWarning(targetId);
+    else actions.onOpenAlignment?.(targetId);
+    return;
+  }
+  if (actions.onOpenAlignment !== undefined) actions.onOpenAlignment(targetId);
+  else actions.onOpenEdgeWarning?.(targetId);
+}
+
+/**
  * The one edge component the canvas draws.
  *
  * React Flow's default edge can paint a stroke and a text label, but the run path needs
@@ -127,6 +163,7 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
     data,
   } = props;
   const onDisconnectEdge = useContext(EdgeDisconnectContext);
+  const edgeWarn = useContext(EdgeWarningContext);
   const sourceNode = useInternalNode(source);
   const targetNode = useInternalNode(target);
   const [edgePath, labelX, labelY] = getBezierPath({
@@ -168,6 +205,17 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           gap: EDGE_PILL_GAP,
         });
   const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
+  // A data edge that a type diagnostic flags is still clickable even when not selected: the
+  // reviewer-flagged fourth entry (Issue #83 §1 / R2b P1-2). Fields gaps open the unified
+  // alignment drawer; incompatible/media gaps keep the edge-warning repair panel.
+  const actionableEdge =
+    data.kind === 'data' &&
+    data.ghost !== true &&
+    data.diffHighlight === undefined &&
+    data.typeState !== 'valid' &&
+    pill === undefined &&
+    staticLabel !== undefined &&
+    (edgeWarn?.onOpenAlignment !== undefined || edgeWarn?.onOpenEdgeWarning !== undefined);
   // Only a healthy data edge offers a quick disconnect; a branch's handle and a ghost's
   // removal are structural edits, not a single connection to cut.
   const showDisconnect =
@@ -205,7 +253,26 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           >
             {pill.text}
           </div>
-        ) : staticLabel === undefined ? null : (
+        ) : staticLabel === undefined ? null : actionableEdge ? (
+          <button
+            type="button"
+            data-edge-warning={id}
+            data-edge-warning-state={data.typeState}
+            title={
+              data.typeState === 'incompatible' ? '类型不匹配，查看修复方式' : '字段需核对，查看差异'
+            }
+            className={`nodrag nopan pointer-events-auto absolute whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm shadow-sm transition-colors hover:brightness-95 ${LABEL_TONE[visual]}`}
+            style={{
+              transform: `translate(-50%, -50%) translate(${String(labelX)}px, ${String(labelY)}px)`,
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              routeEdgeWarning(data.typeState, target, edgeWarn);
+            }}
+          >
+            {staticLabel}
+          </button>
+        ) : (
           <div
             className={`nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm ${LABEL_TONE[visual]}`}
             style={{

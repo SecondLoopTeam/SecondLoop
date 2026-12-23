@@ -1,9 +1,12 @@
 import type {
   FieldChange,
   GraphMutation,
+  ScriptsPatch,
   StepEditAbilityLoadedPayload,
+  StepEditAppliedPayload,
   StepEditDraftReadyPayload,
   StepEditFailedPayload,
+  StepEditGateSummary,
   StepEditHeartbeatPayload,
   StepEditModelNoticePayload,
   StepEditPausedPayload,
@@ -29,7 +32,14 @@ import type {
  */
 
 /** The coarse status the drawer routes on. `idle` = the operator has not submitted yet. */
-export type StepEditUiStatus = 'idle' | 'running' | 'ready' | 'stopped' | 'failed' | 'paused';
+export type StepEditUiStatus =
+  | 'idle'
+  | 'running'
+  | 'ready'
+  | 'stopped'
+  | 'failed'
+  | 'paused'
+  | 'applied';
 
 export type StepEditStageKey = 'ability' | 'drafting' | 'validating' | 'ready';
 
@@ -90,6 +100,20 @@ export interface StepEditView {
   /** Preview payload from the terminal `draft_ready` (empty array = no substantive change). */
   summary: string;
   mutations: GraphMutation[];
+  /** Issue #83 2A: filename-scoped script patches from `draft_ready` (empty when none). */
+  scriptsPatches: ScriptsPatch[];
+
+  /**
+   * Issue #83 1B: the terminal `applied` payload when an auto-apply batch landed. Non-null
+   * only for `status === 'applied'`; it carries the whole linkage batch (summary, mutations,
+   * script patches, diff, fieldChanges, affected nodes, undo metadata, model notices).
+   */
+  applied: StepEditAppliedPayload | null;
+
+  /** Issue #83 2A: structured script-gate failures from validation/paused/failed. */
+  gateSummary: StepEditGateSummary | null;
+  /** Issue #83 1B/2A: why the task paused (`script_gate` / `revision_conflict` / …). */
+  pauseReasonType: StepEditPausedPayload['reasonType'] | null;
 
   /** Field-level projection from the dry-run mutate call (filled by the hook, not the stream). */
   fieldChanges: FieldChange[];
@@ -144,6 +168,10 @@ export function initStepEditView(
     roundLog: [],
     summary: '',
     mutations: [],
+    scriptsPatches: [],
+    applied: null,
+    gateSummary: null,
+    pauseReasonType: null,
     fieldChanges: [],
     diagnostics: [],
     modelNotices: [],
@@ -325,9 +353,11 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
         issues?: string[];
         reason?: string;
         round?: number;
+        gateSummary?: StepEditGateSummary;
       };
       const round = payload.round ?? state.round;
       next.round = Math.max(state.round, round);
+      if (payload.gateSummary !== undefined) next.gateSummary = payload.gateSummary;
       if (payload.ok === true) {
         next.stages = setStage(state.stages, 'validating', 'done');
         next.stages = setStage(next.stages, 'ready', 'active');
@@ -359,6 +389,20 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       next.phase = 'ready';
       next.summary = payload.summary;
       next.mutations = payload.mutations;
+      next.scriptsPatches = payload.scriptsPatches ?? [];
+      next.stages = completeAllStages(state.stages);
+      return next;
+    }
+
+    case 'applied': {
+      const payload = event.payload as StepEditAppliedPayload;
+      next.status = 'applied';
+      next.phase = 'ready';
+      next.summary = payload.summary;
+      next.mutations = payload.mutations;
+      next.scriptsPatches = payload.scriptsPatches ?? [];
+      next.applied = payload;
+      if (payload.fieldChanges !== undefined) next.fieldChanges = payload.fieldChanges;
       next.stages = completeAllStages(state.stages);
       return next;
     }
@@ -368,6 +412,8 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       next.status = 'paused';
       next.round = Math.max(state.round, payload.round);
       next.repairReason = payload.reason;
+      next.pauseReasonType = payload.reasonType;
+      if (payload.gateSummary !== undefined) next.gateSummary = payload.gateSummary;
       next.roundLog = upsertRoundLog(state.roundLog, payload.round, payload.reason, 'addIfMissing');
       next.stages = setStage(state.stages, 'validating', 'warning');
       return next;
@@ -382,6 +428,7 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       const payload = event.payload as StepEditFailedPayload;
       next.status = 'failed';
       next.failedMessage = payload.message;
+      if (payload.gateSummary !== undefined) next.gateSummary = payload.gateSummary;
       return next;
     }
 
@@ -417,5 +464,5 @@ export function formatStageDuration(durationMs: number | undefined): string | nu
 
 /** A true when the terminal preview carries no substantive change (the gentle info card). */
 export function isEmptyChange(view: StepEditView): boolean {
-  return view.status === 'ready' && view.mutations.length === 0;
+  return view.status === 'ready' && view.mutations.length === 0 && view.scriptsPatches.length === 0;
 }

@@ -128,6 +128,12 @@
   --sl-md-quote-bg: #f8fafc;
   --sl-md-quote-border: #94a3b8;
   --sl-md-link: #1d4ed8;
+  /* Issue #83 3A: the 「定义已更新 · 结果待刷新」light mark. Indigo (not the accent blue), so
+     it belongs exclusively to the 3A stale mark and stays distinct from the amber type
+     warning and the blue primary action. Ink is pinned for AA on its soft ground. */
+  --sl-stale: #4f46e5;
+  --sl-stale-soft: #eef2ff;
+  --sl-stale-ink: #3730a3;
   color-scheme: light;
 }
 
@@ -220,6 +226,10 @@
   --sl-md-quote-bg: #141d2e;
   --sl-md-quote-border: #475569;
   --sl-md-link: #60a5fa;
+  /* Issue #83 3A dark column: the same indigo family repainted for the deep canvas. */
+  --sl-stale: #818cf8;
+  --sl-stale-soft: #1e1b4b;
+  --sl-stale-ink: #a5b4fc;
   color-scheme: dark;
 }
 
@@ -400,6 +410,9 @@
   --color-md-quote-bg: var(--sl-md-quote-bg);
   --color-md-quote-border: var(--sl-md-quote-border);
   --color-md-link: var(--sl-md-link);
+  --color-stale: var(--sl-stale);
+  --color-stale-soft: var(--sl-stale-soft);
+  --color-stale-ink: var(--sl-stale-ink);
 }
 
 /* The dot grid the canvas draws behind the cards, in both themes. */

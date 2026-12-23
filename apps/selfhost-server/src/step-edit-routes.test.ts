@@ -30,9 +30,14 @@ function testDatabaseUrl(): string {
 }
 
 async function loadStepEditDdl(): Promise<string[]> {
-  const url = new URL('../../../packages/db/migrations/0025_step_edit_tasks.sql', import.meta.url);
-  const raw = await readFile(url, 'utf8');
-  return raw
+  const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql'];
+  const chunks = await Promise.all(
+    files.map((file) =>
+      readFile(new URL(`../../../packages/db/migrations/${file}`, import.meta.url), 'utf8'),
+    ),
+  );
+  return chunks
+    .join('\n--> statement-breakpoint\n')
     .split(/\n\s*-->\s*statement-breakpoint\s*\n/u)
     .map((statement) => statement.trim())
     .filter((statement) => statement !== '');
@@ -544,6 +549,160 @@ describe('step-edit routes (Seam 3)', () => {
       const events = await harness.bus.replayAfterSeq(task.id, 0);
       // The startup-recovery failure must carry the accurate `failed` phase (P2-3 residual).
       expect(events.find((event) => event.kind === 'failed')?.phase).toBe('failed');
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+});
+
+describe('step-edit routes — Issue #83 linkage flags', () => {
+  it('persists syncDownstream/autoApply and echoes them in list + detail', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const created = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: '联动改下游',
+          baseRevision: 1,
+          syncDownstream: true,
+          autoApply: false,
+        }),
+      );
+      expect(created.status).toBe(202);
+      const { taskId } = (await created.json()) as { taskId: string };
+      await waitFor(harness.store, taskId, (task) => task.status === 'ready');
+
+      const list = await harness.app.request(request('/step-edit-tasks?graphId=g-1'));
+      const listBody = (await list.json()) as Array<{
+        id: string;
+        syncDownstream: boolean;
+        autoApply: boolean;
+      }>;
+      expect(listBody.find((row) => row.id === taskId)).toMatchObject({
+        syncDownstream: true,
+        autoApply: false,
+      });
+
+      const detail = await harness.app.request(request(`/step-edit-tasks/${taskId}`));
+      const detailBody = (await detail.json()) as {
+        syncDownstream: boolean;
+        autoApply: boolean;
+        lastValidScriptsPatches: unknown;
+      };
+      expect(detailBody.syncDownstream).toBe(true);
+      expect(detailBody.autoApply).toBe(false);
+      expect(detailBody.lastValidScriptsPatches).toBeNull();
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('rejects non-boolean linkage flags at the boundary', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const badSync = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: 'x',
+          baseRevision: 1,
+          syncDownstream: 'yes',
+        }),
+      );
+      expect(badSync.status).toBe(400);
+      const badAuto = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: 'x',
+          baseRevision: 1,
+          autoApply: 1,
+        }),
+      );
+      expect(badAuto.status).toBe(400);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+});
+
+describe('step-edit routes — P2-5 refresh baseRevision on continue/retry', () => {
+  it('points a resumed task at the latest draft revision before rerunning', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '继续改温暖点',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'paused_repair', {
+        round: 1,
+        lastValidDraft: [],
+        prevDraftSummary: { round: 1, summary: '端口不匹配', instruction: '继续改温暖点' },
+        expiresAt: null,
+      });
+      // The canvas has moved on since the task was created.
+      (harness.deps.workbench as unknown as { load: () => Promise<unknown> }).load = async () => ({
+        graph: fixtureGraph(),
+        blackboard: EMPTY_BB,
+        positions: {},
+        revision: 2,
+      });
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/continue`, 'POST', {}),
+      );
+      expect(cont.status).toBe(202);
+      await waitFor(harness.store, task.id, (current) => current.status === 'ready');
+      const after = await harness.store.load(task.id);
+      expect(after?.baseRevision).toBe(2);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+});
+
+describe('step-edit routes — R3-P2-1 guarded baseRevision refresh', () => {
+  it('does not revive a task that became terminal while the draft was being loaded', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '继续改',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'paused_repair', {
+        round: 1,
+        lastValidDraft: [],
+        prevDraftSummary: { round: 1, summary: '暂停', instruction: '继续改' },
+        expiresAt: null,
+      });
+      let first = true;
+      (harness.deps.workbench as unknown as { load: () => Promise<unknown> }).load = async () => {
+        if (first) {
+          first = false;
+          // Emulate /stop or finalize(discard) landing in the load gap.
+          await harness.store.updateStatus(task.id, 'stopped', { expiresAt: Date.now() + 60_000 });
+        }
+        return { graph: fixtureGraph(), blackboard: EMPTY_BB, positions: {}, revision: 2 };
+      };
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/continue`, 'POST', {}),
+      );
+      expect(cont.status).toBe(409);
+      const after = await harness.store.load(task.id);
+      expect(after?.status).toBe('stopped');
+      expect(after?.baseRevision).toBe(1);
       harness.bus.closeAll();
     });
   }, 30_000);

@@ -49,7 +49,15 @@ import {
 import type { Hono } from 'hono';
 import type { Dependencies } from './deps.js';
 import { listSkillCatalog, provenanceSkillsFromSummaries } from './skills.js';
-import { collectConflicts, describeNode, MEDIA_KINDS, sanitizeMutations } from './agent.js';
+import {
+  collectConflicts,
+  describeNode,
+  MEDIA_KINDS,
+  mutationFitsNodeType,
+  mutationTargetNodeType,
+  sanitizeMutations,
+  subtreeEditableNodeIds,
+} from './agent.js';
 import type {
   AccountConnectionSummary,
   BrowserAccountSummary,
@@ -79,6 +87,7 @@ import {
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
+  SUBTREE_MUTATION_KINDS,
   resolveStepAccountSelection,
   SET_BLACKBOARD_USAGE,
   STEP_PROVENANCE_RULES,
@@ -147,7 +156,13 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
     scope:
       snapshot.scope.kind === 'node'
         ? { kind: 'node', nodeId: snapshot.scope.nodeId, editable: [snapshot.scope.nodeId] }
-        : { kind: 'graph' },
+        : snapshot.scope.kind === 'subtree'
+          ? {
+              kind: 'subtree',
+              rootNodeId: snapshot.scope.rootNodeId,
+              editable: [...subtreeEditableNodeIds(snapshot.graph, snapshot.scope.rootNodeId)],
+            }
+          : { kind: 'graph' },
     nodes: snapshot.graph.nodes.map((node) => ({
       id: node.id,
       kind: node.nodeType,
@@ -222,7 +237,15 @@ export function listSkillsForAgent(
     slot: port.slot,
     label: port.label,
     required: port.required,
-    dataType: { media: port.dataType.media, cardinality: port.dataType.cardinality },
+    dataType: {
+      media: port.dataType.media,
+      cardinality: port.dataType.cardinality,
+      // Only add the key when the skill actually declares fields, so a plain port stays
+      // byte-identical to the pre-#83 shape (existing `toEqual` assertions must not regress).
+      ...(port.dataType.requiredFields === undefined
+        ? {}
+        : { requiredFields: port.dataType.requiredFields }),
+    },
   });
   return {
     skills: visible.map((skill) => ({
@@ -275,9 +298,13 @@ export interface ProposeToolResult {
 }
 
 function scopeNodeIds(snapshot: ChatSnapshot, graph: GraphIR): Set<string> {
-  return snapshot.scope.kind === 'node'
-    ? new Set([snapshot.scope.nodeId])
-    : new Set(graph.nodes.map((node) => node.id));
+  if (snapshot.scope.kind === 'node') return new Set([snapshot.scope.nodeId]);
+  // Issue #83: the subtree editable set is computed server-side from the root; ignore any
+  // client-supplied `editableNodeIds` so a subtree request cannot become a whole-graph edit.
+  if (snapshot.scope.kind === 'subtree') {
+    return subtreeEditableNodeIds(graph, snapshot.scope.rootNodeId);
+  }
+  return new Set(graph.nodes.map((node) => node.id));
 }
 
 const ALLOWED_MUTATION_KINDS = GRAPH_MUTATION_KINDS.join(', ');
@@ -335,7 +362,7 @@ function isValidBudget(value: unknown): boolean {
 export function validateMutationStructure(
   rawMutations: readonly unknown[],
   scope: AgentScope,
-  context: { secretKeys?: Iterable<string> } = {},
+  context: { secretKeys?: Iterable<string>; graph?: GraphIR } = {},
 ): string | null {
   for (const [index, mutation] of rawMutations.entries()) {
     const position = index + 1;
@@ -357,6 +384,26 @@ export function validateMutationStructure(
     // of letting the sanitizer silently drop the mutation and reporting "越权".
     if (scope.kind === 'node' && !NODE_SCOPED_MUTATION_KINDS.has(kind)) {
       return `单节点模式下仅允许修改当前节点「${scope.nodeId}」，不能提交图级的 "${kind}" 操作。允许的 kind 为：${[...NODE_SCOPED_MUTATION_KINDS].join(', ')}。`;
+    }
+    // Issue #83: a subtree edit is a bounded version of the node allow-list — graph-level
+    // verbs are rejected, and the target must be inside the server-computed editable set and
+    // fit the node's kind. When no graph is supplied (a bare structural probe) the target
+    // checks are left to `sanitizeMutations`, which always enforces them.
+    if (scope.kind === 'subtree') {
+      if (!SUBTREE_MUTATION_KINDS.has(kind)) {
+        return `子树模式下仅允许修改根「${scope.rootNodeId}」及其下游子图内的节点，不能提交图级的 "${kind}" 操作（联动模式也不允许 promoteVariantToSkill / exportLightToSkill 自动写公共技能目录）。允许的 kind 为：${[...SUBTREE_MUTATION_KINDS].join(', ')}。`;
+      }
+      const target = record['nodeId'];
+      if (typeof target === 'string' && target !== '' && context.graph !== undefined) {
+        const editable = subtreeEditableNodeIds(context.graph, scope.rootNodeId);
+        if (!editable.has(target)) {
+          return `第 ${position} 条 ${kind} 的目标节点「${target}」不在本次子树可编辑范围内（根「${scope.rootNodeId}」及其沿数据流可达的下游）；严禁修改上游或无关旁路节点。`;
+        }
+        if (!mutationFitsNodeType(context.graph, target, kind)) {
+          const required = mutationTargetNodeType(kind);
+          return `第 ${position} 条 ${kind} 的目标节点「${target}」类型不匹配：该操作只能作用于${required === 'step' ? '步骤' : '产物'}节点。`;
+        }
+      }
     }
     if (kind === 'addArtifact' || kind === 'addStep') {
       const expected = kind === 'addArtifact' ? 'artifact' : 'step';
@@ -490,6 +537,7 @@ export function proposeWorkflowChanges(
   // guessing the same wrong shape again. Name the exact defect instead.
   const structuralError = validateMutationStructure(rawMutations, snapshot.scope, {
     secretKeys: secretParamKeys(normalizeBlackboard(snapshot.blackboard)),
+    graph: snapshot.graph,
   });
   if (structuralError !== null) {
     return { ok: false, error: structuralError };
@@ -758,6 +806,8 @@ function asRecord(value: unknown): Record<string, unknown> {
 function resolveToolMode(runtime: WorkflowAgentToolRuntime): WorkflowAgentMode {
   if (runtime.mode !== undefined) return runtime.mode;
   const scope = runtime.snapshot.scope;
+  // Only a node runtime scope steers a live container; subtree linkage (#83) is a builder
+  // (design) scope, so it always resolves to 'builder'.
   return scope.kind === 'node' && scope.mode === 'runtime' ? 'runtime' : 'builder';
 }
 
@@ -1634,7 +1684,7 @@ export function logAgentError(error: unknown): void {
   console.error('[agent-chat] upstream error', { statusCode, name, message });
 }
 
-/** Accept only the two `AgentScope` shapes the agent understands. */
+/** Accept the `AgentScope` shapes the agent understands. */
 export function parseAgentScope(value: unknown): AgentScope | undefined | 'invalid' {
   if (value === undefined) return undefined;
   if (typeof value !== 'object' || value === null) return 'invalid';
@@ -1652,6 +1702,19 @@ export function parseAgentScope(value: unknown): AgentScope | undefined | 'inval
     }
     return { kind: 'node', nodeId, mode: 'design' };
   }
+  if (record['kind'] === 'subtree') {
+    // Only `rootNodeId` is trusted; `editableNodeIds` is parsed for shape compatibility but
+    // the server recomputes the real set (see `describeScope` / `subtreeEditableNodeIds`).
+    const rootNodeId = record['rootNodeId'];
+    if (typeof rootNodeId !== 'string' || rootNodeId.trim() === '') return 'invalid';
+    const rawEditable = record['editableNodeIds'];
+    const editableNodeIds = Array.isArray(rawEditable)
+      ? rawEditable.filter(
+          (id): id is string => typeof id === 'string' && id.trim() !== '',
+        )
+      : [];
+    return { kind: 'subtree', rootNodeId, editableNodeIds };
+  }
   return 'invalid';
 }
 
@@ -1666,7 +1729,9 @@ export function buildSystemPrompt(
   const scopeLine =
     scope.kind === 'node'
       ? `本次仅限修改节点「${scope.nodeId}」本身（标签、类型、配置、端口、指令）；严禁新增/删除节点、改黑板或改连线。`
-      : '本次可修改整个工作流（新增/删除节点、改连线、改黑板）。';
+      : scope.kind === 'subtree'
+        ? `本次仅限修改节点「${scope.rootNodeId}」及其沿数据流可达的下游子图（下游步骤与产物）；严禁修改上游节点、无关旁路分支，也严禁新增/删除节点、改黑板或改连线；不受本次改动影响的下游节点保持原样不动。`
+        : '本次可修改整个工作流（新增/删除节点、改连线、改黑板）。';
   return [
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
@@ -1708,7 +1773,13 @@ export function buildSystemPrompt(
     '不要使用 op / type / action 等字段名。',
     '',
     '合法的 mutation 结构：',
-    ...GRAPH_MUTATION_SHAPES,
+    ...(scope.kind === 'subtree'
+      ? GRAPH_MUTATION_SHAPES.filter(
+          (shape) =>
+            !shape.includes('"kind":"promoteVariantToSkill"') &&
+            !shape.includes('"kind":"exportLightToSkill"'),
+        )
+      : GRAPH_MUTATION_SHAPES),
     '',
     '节点与端口要点：',
     '- artifact 的载体是 node.dataType = { media, cardinality }；media ∈ markdown|text|json|image|audio|video|bundle，cardinality ∈ single|list。没有 artifactType 这种字段。',
@@ -1818,7 +1889,8 @@ export async function streamAgentChat(
     return Response.json(
       {
         error: 'invalid_scope',
-        message: 'scope 必须为 { kind: "graph" } 或包含非空 nodeId 的 { kind: "node" }。',
+        message:
+          'scope 必须为 { kind: "graph" }、包含非空 nodeId 的 { kind: "node" }，或包含非空 rootNodeId 的 { kind: "subtree" }。',
       },
       { status: 400 },
     );
@@ -1910,6 +1982,8 @@ export async function streamAgentChat(
     ...(agentModels.index === undefined ? {} : { modelIndex: agentModels.index }),
   };
   const toolMode: WorkflowAgentMode =
+    // A subtree scope (#83) is a design builder edit, never runtime; only a node runtime
+    // scope steers a live container.
     snapshot.scope.kind === 'node' && snapshot.scope.mode === 'runtime' ? 'runtime' : 'builder';
   const toolContext: WorkflowAgentToolContext = {
     actorId: deps.config.actorId,

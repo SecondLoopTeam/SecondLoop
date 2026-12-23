@@ -8,6 +8,7 @@ import type {
   GraphMutation,
   GraphNode,
   LightTransformOp,
+  PortSpec,
   RerunScope,
   RunView,
   SkillEvolutionNodeState,
@@ -1050,18 +1051,103 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
     if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
     else props.onPropose(mutations, label);
   };
-  const portFields = node.inputs.length > 0 ? (
-    <PortFieldsEditor
-      ports={node.inputs}
-      disabled={props.readOnly === true}
-      onChange={(next) => {
-        applySetting(
-          [{ kind: 'updateStep', nodeId: node.id, patch: { inputs: next } }],
-          '更新期望输入字段',
-        );
-      }}
-    />
-  ) : null;
+  // Declared-output editing must never drift a private variant's ports (Issue #83 §1): a step
+  // with `skillRef.variant` writes the whole variant back with its existing scripts carried
+  // forward, so `patch.outputs` cannot leave `node.outputs` and `variant.outputs` disagreeing.
+  const saveOutputs = (next: PortSpec[]): void => {
+    const variant = node.skillRef?.variant;
+    if (variant !== undefined) {
+      applySetting(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: node.id,
+            patch: {
+              variant: {
+                baseSkillId: variant.baseSkillId,
+                baseSkillVersion: variant.baseSkillVersion,
+                variantId: variant.variantId,
+                skillMarkdown: variant.skillMarkdown,
+                scripts: variant.scripts,
+                inputs: variant.inputs,
+                outputs: next,
+              },
+            },
+          },
+        ],
+        '更新声明输出字段',
+      );
+      return;
+    }
+    applySetting(
+      [{ kind: 'updateStep', nodeId: node.id, patch: { outputs: next } }],
+      '更新声明输出字段',
+    );
+  };
+  // R2b P2-6: the input side must be variant-safe too, or editing an input field on a variant
+  // step drifts `variant.inputs` (read by step-source identity/hash) from `node.inputs`.
+  const saveInputs = (next: PortSpec[]): void => {
+    const variant = node.skillRef?.variant;
+    if (variant !== undefined) {
+      applySetting(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: node.id,
+            patch: {
+              variant: {
+                baseSkillId: variant.baseSkillId,
+                baseSkillVersion: variant.baseSkillVersion,
+                variantId: variant.variantId,
+                skillMarkdown: variant.skillMarkdown,
+                scripts: variant.scripts,
+                inputs: next,
+                outputs: variant.outputs,
+              },
+            },
+          },
+        ],
+        '更新期望输入字段',
+      );
+      return;
+    }
+    applySetting(
+      [{ kind: 'updateStep', nodeId: node.id, patch: { inputs: next } }],
+      '更新期望输入字段',
+    );
+  };
+  // The effective (runtime) ports: a private variant's inputs are authoritative, so the editor
+  // renders them — writing `patch.inputs` on a variant step would only touch `node.inputs` and
+  // leave `variant.inputs` (which step-source identity/hash reads) drifted.
+  const inputPorts = node.skillRef?.variant?.inputs ?? node.inputs;
+  const outputPorts = node.outputs;
+  const portFields =
+    inputPorts.length > 0 || outputPorts.length > 0 ? (
+      <div className="space-y-space-lg">
+        {inputPorts.length > 0 ? (
+          <PortFieldsEditor
+            ports={inputPorts}
+            disabled={props.readOnly === true}
+            title="期望输入字段"
+            ariaLabel="期望输入字段"
+            onChange={(next) => {
+              saveInputs(next);
+            }}
+          />
+        ) : null}
+        {outputPorts.length > 0 ? (
+          <PortFieldsEditor
+            ports={outputPorts}
+            disabled={props.readOnly === true}
+            title="声明输出字段"
+            ariaLabel="声明输出字段"
+            hint="声明本步骤会产出的字段，下游可据此互补声明；仅修改声明不触发重新运行"
+            emptyPortsHint="该步骤没有输出端口"
+            onChange={saveOutputs}
+          />
+        ) : null}
+      </div>
+    ) : null;
   const settings = node.kind === 'light'
     ? <LightSettings {...props} node={node} />
     : <SkillSettings {...props} node={node} />;
