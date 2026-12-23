@@ -35,6 +35,7 @@ export interface StepEditTaskSummary {
   baseRevision: number;
   instruction: string;
   errorCode: string | null;
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -63,8 +64,11 @@ export interface StepEditController {
   continueWith(instruction: string): Promise<void>;
   retry(instruction?: string): Promise<void>;
   discard(): Promise<void>;
-  /** `true` when the batch landed on the canvas (caller then closes / highlights). */
-  apply(baseRevision: number): Promise<boolean>;
+  /** `true` when the batch landed on the canvas (caller then closes / highlights). The CAS base
+   * is always the revision the proposal was generated from (the task's `baseRevision`), never a
+   * revision the caller observed later — a newer revision would silently overwrite edits made
+   * to the canvas after the AI started. */
+  apply(): Promise<boolean>;
   /** Reload any active task for this (graph, node) and reattach the stream. Returns found. */
   resume(): Promise<boolean>;
   clearConflict(): void;
@@ -146,19 +150,6 @@ export function listActiveStepEditTasks(
   );
 }
 
-export function loadStepEditTask(
-  taskId: string,
-  basePath = DEFAULT_BASE_PATH,
-  token = operatorToken(),
-): Promise<StepEditTaskDetail> {
-  return requestJson<StepEditTaskDetail>(
-    basePath,
-    token,
-    `/step-edit-tasks/${encodeURIComponent(taskId)}`,
-    'GET',
-  );
-}
-
 /** Stop a task from outside the drawer (the canvas mini capsule's own stop button). */
 export function stopStepEditTask(
   taskId: string,
@@ -221,8 +212,9 @@ export function useStepEditTaskStream(
   const [preview, setPreview] = useState<{
     fieldChanges: FieldChange[];
     diagnostics: TypeDiagnostic[];
+    modelNotices: string[];
     loaded: boolean;
-  }>({ fieldChanges: [], diagnostics: [], loaded: false });
+  }>({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
 
   const lastSeqRef = useRef(0);
   const baseRevisionRef = useRef(0);
@@ -322,7 +314,7 @@ export function useStepEditTaskStream(
     if (baseView.status !== 'ready' || preview.loaded) return;
     const mutations = baseView.mutations;
     if (mutations.length === 0) {
-      setPreview({ fieldChanges: [], diagnostics: [], loaded: true });
+      setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: true });
       return;
     }
     let cancelled = false;
@@ -340,12 +332,17 @@ export function useStepEditTaskStream(
         setPreview({
           fieldChanges: response.fieldChanges ?? [],
           diagnostics: response.diagnostics ?? [],
+          modelNotices: response.modelNotices ?? [],
           loaded: true,
         });
       } catch (error) {
         if (cancelled) return;
-        setActionError(errorMessage(error));
-        setPreview({ fieldChanges: [], diagnostics: [], loaded: true });
+        // A 409 on the preview means the proposal was generated against a stale revision: the
+        // canvas is now ahead. Surface it as the real conflict state (not just an action error)
+        // so the recovery UI is reachable through the actual flow, never only a crafted prop.
+        if (isRevisionConflict(error)) setConflict(true);
+        else setActionError(errorMessage(error));
+        setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: true });
       } finally {
         if (!cancelled) setBusy(false);
       }
@@ -356,7 +353,7 @@ export function useStepEditTaskStream(
   }, [baseView.status, baseView.mutations, preview.loaded, graphId]);
 
   const resetPreview = useCallback(() => {
-    setPreview({ fieldChanges: [], diagnostics: [], loaded: false });
+    setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
   }, []);
 
   const start = useCallback(
@@ -409,7 +406,9 @@ export function useStepEditTaskStream(
       setActionError(null);
       setConflict(false);
       resetPreview();
-      setInstructionText(instruction);
+      // An empty instruction means "resume the paused task without a new directive"; keep the
+      // preserved instruction visible instead of blanking it while the resume runs.
+      setInstructionText((prev) => (instruction.trim() === '' ? prev : instruction));
       try {
         await requestVoid(
           basePath,
@@ -478,7 +477,7 @@ export function useStepEditTaskStream(
   }, [taskId, basePath, token]);
 
   const apply = useCallback(
-    async (baseRevision: number): Promise<boolean> => {
+    async (): Promise<boolean> => {
       if (taskId === null) return false;
       const mutations = baseView.mutations;
       setBusy(true);
@@ -487,7 +486,7 @@ export function useStepEditTaskStream(
       try {
         await mutateWorkbench({
           mutations,
-          baseRevision,
+          baseRevision: baseRevisionRef.current,
           graphId,
           dryRun: false,
           origin: 'agent',
@@ -544,6 +543,7 @@ export function useStepEditTaskStream(
       instruction: instructionText,
       fieldChanges: preview.fieldChanges,
       diagnostics: preview.diagnostics,
+      modelNotices: [...new Set([...baseView.modelNotices, ...preview.modelNotices])],
     }),
     [baseView, taskId, instructionText, preview],
   );

@@ -65,7 +65,6 @@ function baseRuntime(
   return {
     onRerun: noop,
     onAbort: noop,
-    onSteer: noop,
     onDecision: noop,
     onOpenTrace: noop,
     onOpenAgent: noop,

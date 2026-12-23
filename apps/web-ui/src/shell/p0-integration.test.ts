@@ -305,9 +305,11 @@ describe('canvas deletion and edge-selection wiring (F2)', () => {
 });
 
 describe('drawer and settings shortcuts', () => {
-  it('hands the drawer a settings shortcut and keeps runtime converse on the selected run', () => {
+  it('hands the drawer a settings shortcut and routes runtime corrections through onRuntimeSteer', () => {
     expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onOpenSettings=\{\(\) => openSettings\('models'\)\}/u);
-    expect(app).toMatch(/mode === 'runtime' && selectedRunId !== null[\s\S]*?mode: 'runtime', runId: selectedRunId/u);
+    expect(app).toMatch(/<NodeDetailDrawer[\s\S]*?onRuntimeSteer=\{\(nodeId, instruction\) => void handleRuntimeSteer\(nodeId, instruction\)\}/u);
+    // The dead `onConverse` prop was removed (P2-5); the runtime short route replaces it.
+    expect(app).not.toContain('onConverse=');
   });
 });
 

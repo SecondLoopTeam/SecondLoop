@@ -68,7 +68,7 @@ const portChange: FieldChange = {
   scope: 'ports',
   kind: 'add',
   before: null,
-  after: { slot: 'specs', label: 'specs', required: false, dataType: 'object' },
+  after: { slot: 'specs', label: 'specs', required: false, dataType: { media: 'json', cardinality: 'list' } },
   label: '输出端口 specs',
 };
 const configChange: FieldChange = {
@@ -139,6 +139,13 @@ describe('StepEditDrawerView — four states', () => {
     expect(html).toContain('data-stage-key="drafting"');
     expect(html).toContain('data-stage-key="validating"');
     expect(html).toContain('data-stage-key="ready"');
+  });
+
+  it('warns that the event stream is reconnecting while a task is still running', () => {
+    const view = makeView({ status: 'running', startedAt: null, elapsedMs: 5000 });
+    const html = render({ view, connected: false });
+    expect(html).toContain('data-step-stream-warning="true"');
+    expect(html).toContain('事件流已断开，正在重连');
   });
 
   it('renders the preview state with the summary and three-state footer', () => {
@@ -223,10 +230,39 @@ describe('StepEditDrawerView — field-level preview blocks', () => {
     });
     const html = render({ view });
     expect(html).toContain('已自动转为本流程定制');
-    expect(html).toContain('已保护手动指定模型');
+    expect(html).toContain('已保护你的手动指定模型');
     expect(html).toContain('1 处下游连线提示');
     expect(html).toContain('data-step-model-change="protected"');
     expect(html).toContain('保留你的手动指定模型');
+  });
+
+  it('renders a port dataType object as its media kind, never [object Object]', () => {
+    const view = makeView({
+      status: 'ready',
+      summary: '总结',
+      mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+      fieldChanges: [portChange],
+    });
+    const html = render({ view });
+    expect(html).toContain('data-step-diff-section="ports"');
+    expect(html).toContain('(json)');
+    expect(html).not.toContain('[object Object]');
+  });
+
+  it('shows the protected-model notices surfaced from the dry-run response', () => {
+    const notice =
+      '步骤「抓取商品详情」的模型槽位 llm 已由用户手动指定，主 Agent 不能更改这个模型槽位';
+    const view = makeView({
+      status: 'ready',
+      summary: '总结',
+      mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+      fieldChanges: [configChange],
+      modelNotices: [notice],
+    });
+    const html = render({ view });
+    expect(html).toContain('data-step-model-notices="true"');
+    expect(html).toContain('已保护你的手动指定模型');
+    expect(html).toContain('已由用户手动指定');
   });
 });
 
@@ -315,6 +351,31 @@ describe('step-edit projection', () => {
     expect(formatClock(0)).toBe('00:00');
     expect(formatClock(18_000)).toBe('00:18');
     expect(formatClock(125_000)).toBe('02:05');
+  });
+
+  it('collects model_notice events into the preview notices', () => {
+    const state = projectStepEditEvent(
+      { ...initStepEditView('g', 'n', '指令'), status: 'running' },
+      {
+        seq: 9,
+        ts: 900,
+        taskId: 't',
+        kind: 'model_notice',
+        phase: 'drafting',
+        payload: { message: '思考能力已回退，已改走默认模型' },
+      } as never,
+    );
+    expect(state.modelNotices).toContain('思考能力已回退，已改走默认模型');
+    // Idempotent: a replayed frame does not duplicate the notice.
+    const again = projectStepEditEvent(state, {
+      seq: 9,
+      ts: 900,
+      taskId: 't',
+      kind: 'model_notice',
+      phase: 'drafting',
+      payload: { message: '思考能力已回退，已改走默认模型' },
+    } as never);
+    expect(again.modelNotices).toHaveLength(1);
   });
 });
 

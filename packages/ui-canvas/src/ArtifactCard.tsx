@@ -22,7 +22,6 @@ import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import { ArtifactPreview } from './ArtifactPreview.js';
 import { CardIcon } from './icons.js';
-import { AiEditBadgeChip } from './ai-edit-badge.js';
 import { NODE_ANCHOR_Y } from './node-size.js';
 import type { CardIconName } from './icons.js';
 
@@ -381,7 +380,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     [data, id, runtime, readOnly],
   );
 
-  const aiEdit = runtime.aiEditByNode?.[id];
   const role = data.entry
     ? '入口'
     : data.deliverable
@@ -417,7 +415,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const showBranchCompare = data.media === 'image' && imageCandidateCount > 1;
   // A header badge row exists only for a special role or a type problem; when it is absent
   // the title is the first element and must not carry the gap the badge row would need.
-  const showHeader = role !== null || data.typeState !== 'valid' || diffBadge !== null || aiEdit !== undefined;
+  const showHeader = role !== null || data.typeState !== 'valid' || diffBadge !== null;
 
   /*
    * The border carries the run state, and only one thing at a time: a card that is both
@@ -675,9 +673,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               >
                 {diffBadgeLabel(diffBadge)}
               </span>
-            )}
-            {aiEdit === undefined ? null : (
-              <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
             )}
             {runtime.trialRun === true ? (
               <span

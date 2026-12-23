@@ -54,6 +54,8 @@ export interface StepEditDrawerViewProps {
   busy?: boolean;
   actionError?: string | null;
   streamError?: string | null;
+  /** Whether the SSE event stream is currently connected; used to warn when it drops. */
+  connected?: boolean;
   /** The last apply was refused with a 409 — show the conflict recovery, never overwrite. */
   conflict?: boolean;
   examples?: string[];
@@ -354,19 +356,37 @@ function summarizeValue(value: unknown): string {
   }
 }
 
+/**
+ * A port's `dataType` is a `DataTypeSpec` object (`media/cardinality/...`) on the wire, never a
+ * bare string — rendering it directly would print `[object Object]`. Show the media kind, or
+ * fall back to the JSON summary for an unexpected shape.
+ */
+function describeDataType(dataType: unknown): string {
+  if (dataType === null || dataType === undefined) return '';
+  if (typeof dataType === 'string') return dataType;
+  if (typeof dataType === 'object') {
+    const media = (dataType as { media?: unknown }).media;
+    if (typeof media === 'string' && media !== '') return media;
+  }
+  return summarizeValue(dataType);
+}
+
 interface DisplayTag {
   text: string;
   className: string;
 }
 
 /** The impact chips above the diff, derived from what actually changed. */
-function impactTags(changes: FieldChange[]): DisplayTag[] {
+function impactTags(changes: FieldChange[], modelNotices: string[]): DisplayTag[] {
   const tags: DisplayTag[] = [];
   if (changes.some((c) => c.scope === 'variantSource' && c.kind === 'add')) {
     tags.push({ text: '已自动转为本流程定制', className: ACCENT_TAG });
   }
-  if (changes.some((c) => c.scope === 'models' && c.label.includes('保留你的手动指定模型'))) {
-    tags.push({ text: '已保护手动指定模型', className: SUCCESS_TAG });
+  if (
+    modelNotices.length > 0 ||
+    changes.some((c) => c.scope === 'models' && c.label.includes('保留你的手动指定模型'))
+  ) {
+    tags.push({ text: '已保护你的手动指定模型', className: SUCCESS_TAG });
   }
   const edgeCount = changes.filter((c) => c.scope === 'edges').length;
   if (edgeCount > 0) {
@@ -393,10 +413,9 @@ function PortsBlock(props: { changes: FieldChange[] }) {
                 ? 'text-danger-ink'
                 : 'text-warning-ink';
           const prefix = change.kind === 'add' ? '+' : change.kind === 'remove' ? '-' : '~';
-          const after = change.after as { label?: string; dataType?: string } | null;
-          const before = change.before as { label?: string; dataType?: string } | null;
-          const slot = (after ?? before)?.label ?? (after ?? before)?.dataType ?? '';
-          const dataType = (after ?? before)?.dataType ?? '';
+          const shape = (change.after ?? change.before) as { label?: string; dataType?: unknown } | null;
+          const slot = shape?.label ?? describeDataType(shape?.dataType);
+          const dataType = describeDataType(shape?.dataType);
           return (
             <div
               key={`${change.label}-${String(index)}`}
@@ -523,7 +542,7 @@ function PreviewBody(props: { view: StepEditView }) {
   const configModels = [...(grouped.get('config') ?? []), ...(grouped.get('models') ?? [])];
   const variantSource = grouped.get('variantSource') ?? [];
   const edges = grouped.get('edges') ?? [];
-  const tags = impactTags(props.view.fieldChanges);
+  const tags = impactTags(props.view.fieldChanges, props.view.modelNotices);
   const snapshots = useMemo(() => instructionSnapshots(instruction), [instruction]);
 
   return (
@@ -543,6 +562,19 @@ function PreviewBody(props: { view: StepEditView }) {
               </span>
             ))}
           </div>
+        ) : null}
+        {props.view.modelNotices.length > 0 ? (
+          <ul data-step-model-notices="true" className="space-y-1">
+            {props.view.modelNotices.map((notice) => (
+              <li
+                key={notice}
+                className="flex items-start gap-1 font-body-sm text-body-sm text-success-ink"
+              >
+                <Icon name="verified_user" size={14} className="mt-0.5 shrink-0" />
+                <span>{notice}</span>
+              </li>
+            ))}
+          </ul>
         ) : null}
       </div>
 
@@ -612,6 +644,13 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const state = resolveState(view, conflict);
   const examples = props.examples ?? DEFAULT_EXAMPLES;
   const busy = props.busy === true;
+
+  // A running task whose event stream dropped looks frozen but is actually retrying; say so
+  // instead of leaving the operator thinking it is still progressing.
+  const streamWarning =
+    view.status === 'running' && (props.streamError !== null && props.streamError !== undefined || props.connected === false)
+      ? (props.streamError ?? '事件流已断开，正在重连…')
+      : null;
 
   const [draft, setDraft] = useState(view.instruction);
   const [editing, setEditing] = useState(false);
@@ -749,6 +788,15 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
         {state === 'running' ? (
           <>
             <div className="flex-1 overflow-y-auto p-4">
+              {streamWarning !== null ? (
+                <div
+                  data-step-stream-warning="true"
+                  className="mb-3 flex items-center gap-1.5 rounded-lg border border-warning-soft bg-warning-soft/40 px-2.5 py-1.5 font-label-sm text-label-sm text-warning-ink"
+                >
+                  <Icon name="info" size={14} />
+                  <span>{streamWarning}</span>
+                </div>
+              ) : null}
               <div className="mb-3 flex flex-col gap-2 rounded-xl border border-border bg-surface-sunken/60 p-3">
                 <p
                   className={`font-body-sm text-body-sm leading-relaxed text-text-primary ${summaryExpanded ? '' : 'line-clamp-2'}`}
@@ -966,8 +1014,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                   <button
                     type="button"
                     onClick={() => {
-                      const trimmed = draft.trim();
-                      if (!busy) props.onRetry(trimmed === '' ? view.instruction : trimmed);
+                      if (!busy) props.onContinueWith('');
                     }}
                     disabled={busy}
                     className="h-8 rounded-lg border border-warning-soft bg-warning-soft/40 px-3 font-label-md text-label-md text-warning-ink transition-colors hover:bg-warning-soft disabled:opacity-50"
@@ -1024,9 +1071,12 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
   const stream = useStepEditTaskStream({ graphId: props.graphId, nodeId: props.nodeId, token: props.token });
   const [revision, setRevision] = useState<number | null>(props.baseRevision ?? null);
 
-  const resolveRevision = async (): Promise<number> => {
+  // Always read the *current* draft revision fresh from the workbench. Never cache it across a
+  // task: after the canvas is edited mid-task, a cached value would seed a new task with a
+  // stale base and cause a spurious 409. The apply path never uses this — it applies against
+  // the revision the proposal was generated from (the task's `baseRevision`).
+  const fetchCurrentRevision = async (): Promise<number> => {
     if (props.baseRevision !== undefined) return props.baseRevision;
-    if (revision !== null) return revision;
     const workbench = await getWorkbench(props.graphId);
     setRevision(workbench.revision);
     return workbench.revision;
@@ -1035,7 +1085,7 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
   useEffect(() => {
     if (!props.open) return;
     void (async () => {
-      await resolveRevision().catch(() => undefined);
+      await fetchCurrentRevision().catch(() => undefined);
       await stream.resume().catch(() => undefined);
     })();
     // Re-run only when the drawer opens for a given step.
@@ -1052,11 +1102,12 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       busy={stream.busy}
       actionError={stream.actionError}
       streamError={stream.streamError}
+      connected={stream.connected}
       conflict={stream.conflict}
       examples={props.examples}
       onStart={(instruction) => {
         void (async () => {
-          const base = await resolveRevision();
+          const base = await fetchCurrentRevision();
           await stream.start(instruction, base);
         })();
       }}
@@ -1065,7 +1116,7 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       onRetry={(instruction) => void stream.retry(instruction)}
       onRegenerate={(instruction) => {
         void (async () => {
-          const base = await resolveRevision();
+          const base = await fetchCurrentRevision();
           await stream.discard();
           await stream.start(instruction, base);
         })();
@@ -1073,8 +1124,7 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       onDiscard={() => void stream.discard()}
       onApply={() => {
         void (async () => {
-          const base = await resolveRevision();
-          const applied = await stream.apply(base);
+          const applied = await stream.apply();
           if (applied) {
             props.onApplied?.();
             props.onClose();

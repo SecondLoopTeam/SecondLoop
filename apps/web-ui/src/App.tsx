@@ -209,7 +209,6 @@ import {
   badgesFromTasks,
   capsuleStatus,
   capsuleStageLabel,
-  capsuleTaskFrom,
   useStepEditTasks,
 } from './shell/useStepEditTasks.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
@@ -1730,10 +1729,10 @@ export function App() {
         nodeLabel: node?.label ?? '步骤',
         stageLabel: capsuleStageLabel(task),
         status: capsuleStatus(task),
-        startedAt: stepEditTaskList.firstSeen.get(task.id) ?? Date.now(),
+        startedAt: task.createdAt,
       };
     });
-  }, [stepEditTaskList.tasks, stepEditTaskList.firstSeen, graph]);
+  }, [stepEditTaskList.tasks, graph]);
 
   /*
    * Skill evolution state for the draft on screen (Issue #42).
@@ -6189,6 +6188,7 @@ export function App() {
   const handleAskAgent = useCallback((instruction: string) => {
     setSelectedNodeId(null);
     setAgentPanelOpen(true);
+    setStepEditTarget(null);
     setAgentSeed({ text: instruction, nonce: Date.now() });
   }, []);
 
@@ -7521,16 +7521,6 @@ export function App() {
             onOpenSettings={() => openSettings('models')}
             onOpenAgent={(nodeId) => handleOpenStepEdit(nodeId)}
             onRuntimeSteer={(nodeId, instruction) => void handleRuntimeSteer(nodeId, instruction)}
-            onConverse={(instruction, mode) => {
-              const nodeId = selectedNode.id;
-              void submitAgent(
-                mode === 'runtime' && selectedRunId !== null
-                  ? { kind: 'node', nodeId, mode: 'runtime', runId: selectedRunId }
-                  : { kind: 'node', nodeId, mode: 'design' },
-                instruction,
-                mode,
-              );
-            }}
             onOpenReview={openReview}
             onOpenLogin={openLoginForNode}
             onOpenLiveWatch={openLiveWatchForNode}
@@ -7543,11 +7533,6 @@ export function App() {
               void handleRerun(nodeId, scope, revisionInstruction)
             }
             onRelay={handleRelayStep}
-            onSteer={(nodeId, instruction) =>
-              void withNode(nodeId, (targetRunId, targetNodeId) =>
-                steerNode(targetRunId, targetNodeId, { instruction }),
-              )
-            }
             onAbort={(nodeId) => void withNode(nodeId, abortNode)}
             onLoadPreview={(nodeId) => handleLoadPreview(nodeId)}
             onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}

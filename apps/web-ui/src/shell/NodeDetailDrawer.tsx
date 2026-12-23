@@ -131,7 +131,6 @@ export interface NodeDetailDrawerProps {
    * so it lands in the undo stack as one step. When omitted, callers fall back to `onPropose`.
    */
   onApplyDirect?(mutations: GraphMutation[], label: string): void;
-  onConverse(instruction: string, mode: 'design' | 'runtime'): void;
   onOpenReview(nodeId: string): void;
   onOpenLogin(nodeId: string): void;
   /** Opens the read-only Live Watch for a running browser step (Issue #23 WP3). */
@@ -144,7 +143,6 @@ export interface NodeDetailDrawerProps {
   onRerun(nodeId: string, scope: RerunScope, revisionInstruction?: string): void;
   /** Human relay: replace a failed step's output with operator-supplied content. */
   onRelay?(nodeId: string, payload: RelayPayload): Promise<void> | void;
-  onSteer(nodeId: string, instruction: string): void;
   /**
    * Open (or focus) the single-step AI edit drawer for this step (Issue #82 WP2B). Shown as the
    * always-visible「✨ AI 修改此步」button in the drawer header, on every tab.

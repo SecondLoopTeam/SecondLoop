@@ -4,7 +4,6 @@ import {
   badgesFromTasks,
   capsuleStageLabel,
   capsuleStatus,
-  capsuleTaskFrom,
 } from './useStepEditTasks.js';
 import type { StepEditTaskSummary } from './useStepEditTaskStream.js';
 
@@ -24,6 +23,7 @@ function task(over: Partial<StepEditTaskSummary> = {}): StepEditTaskSummary {
     baseRevision: 3,
     instruction: '把价格转人民币',
     errorCode: null,
+    createdAt: 1000,
     updatedAt: 1000,
     ...over,
   };
@@ -70,22 +70,6 @@ describe('badgesFromTasks', () => {
     ]);
     expect(map['step-1']).toMatchObject({ state: 'editing', taskId: 'a' });
     expect(map['step-2']).toMatchObject({ state: 'ready', taskId: 'b' });
-  });
-});
-
-describe('capsuleTaskFrom', () => {
-  it('follows the most recently updated running task and ignores ready/stopped', () => {
-    const chosen = capsuleTaskFrom([
-      task({ id: 'old', status: 'running', updatedAt: 100 }),
-      task({ id: 'new', status: 'running', updatedAt: 500 }),
-      task({ id: 'ready', status: 'ready', updatedAt: 900 }),
-      task({ id: 'stopped', status: 'stopped', updatedAt: 999 }),
-    ]);
-    expect(chosen?.id).toBe('new');
-  });
-
-  it('returns null when nothing is running', () => {
-    expect(capsuleTaskFrom([task({ status: 'ready' })])).toBeNull();
   });
 });
 

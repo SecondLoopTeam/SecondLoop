@@ -5,6 +5,7 @@ import type {
   StepEditDraftReadyPayload,
   StepEditFailedPayload,
   StepEditHeartbeatPayload,
+  StepEditModelNoticePayload,
   StepEditPausedPayload,
   StepEditPhase,
   StepEditReasoningDeltaPayload,
@@ -94,6 +95,9 @@ export interface StepEditView {
   fieldChanges: FieldChange[];
   diagnostics: TypeDiagnostic[];
 
+  /** Human notices that certain model slots were protected, or model-side fallback notices. */
+  modelNotices: string[];
+
   /** Plain-language failure reason, when `failed`. */
   failedMessage: string | null;
 }
@@ -142,6 +146,7 @@ export function initStepEditView(
     mutations: [],
     fieldChanges: [],
     diagnostics: [],
+    modelNotices: [],
     failedMessage: null,
   };
 }
@@ -380,7 +385,16 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       return next;
     }
 
-    case 'model_notice':
+    case 'model_notice': {
+      const payload = event.payload as StepEditModelNoticePayload;
+      const message = payload.message?.trim();
+      if (message === undefined || message === '') return next;
+      next.modelNotices = state.modelNotices.includes(message)
+        ? state.modelNotices
+        : [...state.modelNotices, message];
+      return next;
+    }
+
     case 'settled':
     default:
       return next;

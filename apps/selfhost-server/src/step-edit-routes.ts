@@ -39,6 +39,7 @@ interface StepEditTaskListView {
   baseRevision: number;
   instruction: string;
   errorCode: string | null;
+  createdAt: number;
   updatedAt: number;
 }
 
@@ -88,6 +89,7 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     // Scrub on read: the instruction is user text and must never carry a registered plaintext.
     instruction: scrubRunText(task.id, task.instruction),
     errorCode: task.errorCode,
+    createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   });
 

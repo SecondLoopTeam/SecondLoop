@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { AiEditBadge, BuildJobUiStatus } from '@secondloop/ui-canvas';
 import {
   listActiveStepEditTasks,
@@ -64,18 +64,6 @@ export function badgesFromTasks(
   return map;
 }
 
-/** The task the mini capsule follows: the most recently updated one that is genuinely running. */
-export function capsuleTaskFrom(tasks: readonly StepEditTaskSummary[]): StepEditTaskSummary | null {
-  let best: StepEditTaskSummary | null = null;
-  for (const task of tasks) {
-    if (task.status !== 'queued' && task.status !== 'running' && task.status !== 'stopping' && task.status !== 'paused_repair') {
-      continue;
-    }
-    if (best === null || task.updatedAt > best.updatedAt) best = task;
-  }
-  return best;
-}
-
 /** A few words for the capsule's single line, e.g. `修改中` / `第 2 轮修复中`. */
 export function capsuleStageLabel(task: StepEditTaskSummary): string {
   const round = Math.max(task.round, 1);
@@ -103,8 +91,6 @@ export function capsuleStatus(task: StepEditTaskSummary): BuildJobUiStatus {
 
 export interface StepEditTasksController {
   tasks: StepEditTaskSummary[];
-  /** When this shell first observed each task; seeds the capsule's local elapsed clock. */
-  firstSeen: ReadonlyMap<string, number>;
   refresh(): Promise<void>;
   stop(taskId: string): Promise<void>;
 }
@@ -118,17 +104,11 @@ export interface StepEditTasksController {
  */
 export function useStepEditTasks(graphId: string | null, enabled: boolean): StepEditTasksController {
   const [tasks, setTasks] = useState<StepEditTaskSummary[]>([]);
-  const firstSeenRef = useRef<Map<string, number>>(new Map());
 
   const refresh = useCallback(async () => {
     if (graphId === null || !enabled) return;
     try {
       const list = await listActiveStepEditTasks(graphId);
-      const now = Date.now();
-      const map = firstSeenRef.current;
-      for (const task of list) if (!map.has(task.id)) map.set(task.id, now);
-      const alive = new Set(list.map((task) => task.id));
-      for (const id of [...map.keys()]) if (!alive.has(id)) map.delete(id);
       setTasks(list);
     } catch {
       // Badges are best-effort; a transient read failure must not break the canvas.
@@ -154,5 +134,5 @@ export function useStepEditTasks(graphId: string | null, enabled: boolean): Step
     return () => clearInterval(timer);
   }, [graphId, enabled, refresh]);
 
-  return { tasks, firstSeen: firstSeenRef.current, refresh, stop };
+  return { tasks, refresh, stop };
 }
