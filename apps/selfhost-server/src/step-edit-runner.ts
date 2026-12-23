@@ -197,6 +197,15 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     return deps.stepEditEvents.append(taskId, { kind, phase, payload });
   };
 
+  // Issue #83 P1-1: a terminal `applied` event describes a save that already happened and is
+  // irreversible, so it must NOT be dropped by the abort guard above when a `/stop` raced the
+  // write. Callers only invoke this after the `applied` status transition succeeded.
+  const emitTerminal = async (
+    kind: StepEditEventKind,
+    phase: StepEditPhase,
+    payload: unknown,
+  ): Promise<number> => deps.stepEditEvents.append(taskId, { kind, phase, payload });
+
   const failTask = async (code: string, message: string): Promise<void> => {
     // Never let a late failure overwrite a task the operator already applied / abandoned / stopped.
     const settled = await deps.stepEditTasks.updateStatusIfActive(taskId, 'failed', {
@@ -408,11 +417,8 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       ...(previousDraftSummary === undefined ? {} : { previousDraftSummary }),
     });
 
-    if (heartbeat !== null) {
-      clearInterval(heartbeat);
-      heartbeat = null;
-    }
-    // Flush any residual content received after the last throttled tick (P2-2).
+    // P2-1: keep the heartbeat alive through the script-gate repair loop; the outer `finally`
+    // clears it on every terminal path. Flush any residual content from the initial round.
     await flushContentDelta();
 
     // --- Terminal handling ---
@@ -483,6 +489,7 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
             initialRound: rounds + 1,
             initialRepair: gateRepairHint(gate.failures),
           });
+          await flushContentDelta();
           if (aborted()) {
             await finalizeStopped();
             return;
@@ -634,7 +641,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
           await failTask('apply_failed', humanizeAgentError(error));
           return;
         }
-        const applied = await deps.stepEditTasks.updateStatusIf(taskId, 'applied', ['running'], {
+        // P1-1: the draft is already saved, so a concurrent `/stop` that moved the row to
+        // `stopping` must still resolve to `applied` (never `stopped` + lost applied event).
+        const applied = await deps.stepEditTasks.updateStatusIf(taskId, 'applied', ['running', 'stopping'], {
           round: rounds,
           lastValidDraft: safeMutations,
           lastValidScriptsPatches:
@@ -647,12 +656,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
           errorCode: null,
           expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
         });
-        if (!applied) {
-          if (aborted()) await finalizeStopped();
-          return;
-        }
+        if (!applied) return;
         const autoSynced = response.autoSynced ?? [];
-        await emit('applied', 'ready', {
+        await emitTerminal('applied', 'ready', {
           summary: safeSummary,
           mutations: safeMutations,
           ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
@@ -706,6 +712,8 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
         round: result.rounds,
         lastValidDraft: pausedDraft,
+        // P2-2: a new paused draft must not inherit the previous round's script patches.
+        lastValidScriptsPatches: null,
         prevDraftSummary: {
           round: result.rounds,
           summary: scrubRunText(taskId, reason),

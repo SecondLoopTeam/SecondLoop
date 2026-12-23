@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GraphIR, GraphMutation, StepNode } from '@secondloop/core';
-import { applyScriptsPatches, mergeScriptsPatch } from './linkage-scripts.js';
+import { applyScriptsPatches, mergeScriptsPatch, variantGateCandidates } from './linkage-scripts.js';
 
 function stepWithScripts(scripts: Record<string, string>): StepNode {
   return {
@@ -113,5 +113,63 @@ describe('applyScriptsPatches', () => {
     expect(() =>
       applyScriptsPatches([], [{ nodeId: 's', upsert: { 'a.mjs': 'A' } }], lightGraph),
     ).toThrow(/必须与同一批/u);
+  });
+
+  it('synthesized fork inherits the batch updateStep latest ports, not the old variant ports (P0-2)', () => {
+    const graph = graphWith(stepWithScripts({ 'a.mjs': 'A' }));
+    const newOutputs = [
+      {
+        slot: 'out',
+        label: 'Out',
+        required: true as const,
+        dataType: { media: 'json' as const, cardinality: 'single' as const, requiredFields: { 'videos[].link': 'string' as const } },
+      },
+    ];
+    const resolved = applyScriptsPatches(
+      [{ kind: 'updateStep', nodeId: 's', patch: { outputs: newOutputs } }],
+      [{ nodeId: 's', upsert: { 'a.mjs': 'A2' } }],
+      graph,
+    );
+    const fork = resolved.find(
+      (mutation): mutation is Extract<GraphMutation, { kind: 'forkSkillVariant' }> =>
+        mutation.kind === 'forkSkillVariant',
+    );
+    expect(fork?.outputs).toEqual(newOutputs);
+    expect(fork?.scripts).toEqual({ 'a.mjs': 'A2' });
+  });
+
+  it('preserves existing scripts on an updateStep.patch.variant that omits scripts when a patch exists (P0-1 safety net)', () => {
+    const graph = graphWith(stepWithScripts({ 'keep.mjs': 'K' }));
+    const variant = {
+      baseSkillId: 'scraper',
+      baseSkillVersion: '1.0.0',
+      variantId: 's-variant',
+      skillMarkdown: '# new',
+      inputs: [],
+      outputs: [],
+    };
+    const resolved = applyScriptsPatches(
+      [{ kind: 'updateStep', nodeId: 's', patch: { variant } }],
+      [{ nodeId: 's', upsert: { 'new.mjs': 'N' } }],
+      graph,
+    );
+    const update = resolved[0] as Extract<GraphMutation, { kind: 'updateStep' }>;
+    expect((update.patch.variant as { scripts?: unknown }).scripts).toEqual({
+      'keep.mjs': 'K',
+      'new.mjs': 'N',
+    });
+  });
+});
+
+describe('variantGateCandidates (P2-4 shared extractor)', () => {
+  it('includes an addStep private variant', () => {
+    const step = stepWithScripts({ 'a.mjs': 'A' });
+    const graph = graphWith(step);
+    const candidates = variantGateCandidates(graph, [
+      { kind: 'addStep', node: { ...step, id: 'new' } },
+    ]);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]?.nodeId).toBe('new');
+    expect(candidates[0]?.proposed.scripts).toEqual({ 'a.mjs': 'A' });
   });
 });

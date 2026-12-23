@@ -627,3 +627,42 @@ describe('step-edit routes — Issue #83 linkage flags', () => {
     });
   }, 30_000);
 });
+
+describe('step-edit routes — P2-5 refresh baseRevision on continue/retry', () => {
+  it('points a resumed task at the latest draft revision before rerunning', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '继续改温暖点',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'paused_repair', {
+        round: 1,
+        lastValidDraft: [],
+        prevDraftSummary: { round: 1, summary: '端口不匹配', instruction: '继续改温暖点' },
+        expiresAt: null,
+      });
+      // The canvas has moved on since the task was created.
+      (harness.deps.workbench as unknown as { load: () => Promise<unknown> }).load = async () => ({
+        graph: fixtureGraph(),
+        blackboard: EMPTY_BB,
+        positions: {},
+        revision: 2,
+      });
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/continue`, 'POST', {}),
+      );
+      expect(cont.status).toBe(202);
+      await waitFor(harness.store, task.id, (current) => current.status === 'ready');
+      const after = await harness.store.load(task.id);
+      expect(after?.baseRevision).toBe(2);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+});

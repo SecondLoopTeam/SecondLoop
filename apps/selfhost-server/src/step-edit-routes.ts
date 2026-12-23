@@ -88,6 +88,18 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     return task;
   };
 
+  /**
+   * Issue #83 P2-5: a retry/continue regenerates against the current draft, so point the task's
+   * CAS baseline at the latest revision now. Otherwise the model would run a full round and only
+   * then hit a needless 409 on the stale baseRevision. Returns the (possibly updated) task.
+   */
+  const refreshClaimBaseRevision = async (claimed: StepEditTask): Promise<StepEditTask> => {
+    const draft = await deps.workbench.load(deps.config.workspaceId, claimed.graphId).catch(() => null);
+    if (draft === null || draft.revision === claimed.baseRevision) return claimed;
+    await deps.stepEditTasks.updateStatus(claimed.id, claimed.status, { baseRevision: draft.revision });
+    return { ...claimed, baseRevision: draft.revision };
+  };
+
   const toList = (task: StepEditTask): StepEditTaskListView => ({
     id: task.id,
     graphId: task.graphId,
@@ -355,14 +367,15 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return c.json({ error: '仅可继续已就绪或已暂停的修改任务' }, 400);
     }
 
+    const claimedWithRevision = await refreshClaimBaseRevision(claimed);
     // On a paused resume, seed the first round's repair hint from the recorded pause reason.
     const initialRepair = wasPaused ? (task.prevDraftSummary?.summary ?? task.instruction) : undefined;
     void runStepEditJob({
-      task: claimed,
+      task: claimedWithRevision,
       deps,
       ...(initialRepair === undefined || initialRepair === '' ? {} : { initialRepair }),
     }).catch(() => undefined);
-    return c.json({ taskId: claimed.id }, 202);
+    return c.json({ taskId: claimedWithRevision.id }, 202);
   });
 
   api.post('/step-edit-tasks/:id/retry', async (c) => {
@@ -409,8 +422,9 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return c.json({ error: '当前任务状态不可重试' }, 400);
     }
 
-    void runStepEditJob({ task: claimed, deps }).catch(() => undefined);
-    return c.json({ taskId: claimed.id }, 202);
+    const claimedWithRevision = await refreshClaimBaseRevision(claimed);
+    void runStepEditJob({ task: claimedWithRevision, deps }).catch(() => undefined);
+    return c.json({ taskId: claimedWithRevision.id }, 202);
   });
 
   api.post('/step-edit-tasks/:id/finalize', async (c) => {

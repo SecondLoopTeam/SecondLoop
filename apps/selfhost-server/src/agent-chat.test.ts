@@ -1920,6 +1920,15 @@ describe('subtree scope — inspect + structural validation (Issue #83)', () => 
     expect(error).toMatch(/子树模式/u);
   });
 
+  it('rejects promotion verbs in a subtree proposal (P1-4)', () => {
+    const error = validateMutationStructure(
+      [{ kind: 'promoteVariantToSkill', nodeId: 's1', targetSkillId: 'public' }],
+      { kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] },
+      { graph: SUBTREE_CHAT_GRAPH },
+    );
+    expect(error).toMatch(/promoteVariantToSkill|子树模式/u);
+  });
+
   it('rejects a target outside the editable subtree (upstream or side branch)', () => {
     const error = validateMutationStructure(
       [{ kind: 'updateStep', nodeId: 's_side', patch: { label: '越权' } }],

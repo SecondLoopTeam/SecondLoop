@@ -70,6 +70,7 @@ import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
+  SUBTREE_MUTATION_KINDS,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
   STEP_PROVENANCE_RULES,
@@ -1631,6 +1632,7 @@ export function describeEditableScripts(graph: GraphIR, scope: AgentScope): stri
     const names = Object.keys(scripts);
     if (names.length === 0) continue;
     const lines = [`- step "${node.id}" (${node.label}) companion scripts:`];
+    let rendered = 0;
     for (const name of names) {
       if (used >= total) break;
       const raw = scripts[name] ?? '';
@@ -1641,10 +1643,17 @@ export function describeEditableScripts(graph: GraphIR, scope: AgentScope): stri
           ? `${scrubbed.slice(0, budget)}\n/* …已截断（原文 ${String(scrubbed.length)} 字符） */`
           : scrubbed;
       used += shown.length;
+      rendered += 1;
       lines.push(`  - file "${name}" (${String(Buffer.byteLength(raw, 'utf8'))} bytes):`);
       lines.push('    ```');
       for (const line of shown.split('\n')) lines.push(`    ${line}`);
       lines.push('    ```');
+    }
+    // P2-3: if the global budget was exhausted before this step's first file, do not emit an
+    // empty "step ... companion scripts:" heading.
+    if (rendered === 0) continue;
+    if (used >= total && rendered < names.length) {
+      lines.push('  - （其余脚本因长度上限省略）');
     }
     sections.push(lines.join('\n'));
   }
@@ -1652,7 +1661,6 @@ export function describeEditableScripts(graph: GraphIR, scope: AgentScope): stri
   return [
     'Companion scripts in the editable subtree (read them before changing a step whose requirements or output fields change):',
     ...sections,
-    SSubtreeScriptRules,
   ].join('\n');
 }
 
@@ -1662,7 +1670,7 @@ const SSubtreeScriptRules: string = [
   '- 只修改上面已经列出的、步骤原本就有的伴随脚本；原本没有脚本的步骤不要凭空创建脚本。',
   '- 脚本改动必须放在顶层 "scriptsPatches" 数组里（不是放进 mutations）：[{"nodeId":"步骤id","upsert":{"文件名":"完整源码"},"delete":["可选要删的文件名"]}]。',
   '- 只列出你真正要改或要删的文件；未提及的文件会被自动保留，绝不会因漏回传而误删。',
-  '- 需要改步骤正文/端口时仍用 forkSkillVariant / updateStep，但不要在 forkSkillVariant.scripts 或 updateStep.patch.variant.scripts 里整包回传脚本（那样会覆盖其它未提及的辅助脚本）。',
+  '- 需要改步骤正文/端口时优先且只用 forkSkillVariant（同一批会自动保留原脚本与端口）；不要用 updateStep.patch.variant 改写正文，也绝不要在 forkSkillVariant.scripts 或 updateStep.patch.variant.scripts 里整包回传脚本（那会覆盖其它未提及的辅助脚本）。',
 ].join('\n');
 
 /**
@@ -1762,14 +1770,21 @@ export function foldExplicitScriptsIntoPatches(
     ) {
       const explicit = (mutation.patch.variant as { scripts?: unknown }).scripts;
       const node = nodes.get(mutation.nodeId);
-      const hasExisting =
-        node !== undefined && isStepNode(node) && Object.keys(node.skillRef?.variant?.scripts ?? {}).length > 0;
-      if (typeof explicit === 'object' && explicit !== null && hasExisting) {
-        const map: Record<string, string> = {};
-        for (const [name, source] of Object.entries(explicit as Record<string, unknown>)) {
-          if (typeof source === 'string' && name.trim() !== '') map[name.trim()] = source;
+      const existingScripts =
+        node !== undefined && isStepNode(node) ? { ...(node.skillRef?.variant?.scripts ?? {}) } : {};
+      const hasExisting = Object.keys(existingScripts).length > 0;
+      if (hasExisting) {
+        // Issue #83 P0-1: `updateStep.patch.variant` replaces the variant WHOLESALE, so an omitted
+        // (or empty) `scripts` map would delete every existing companion script. Seed the patch
+        // with the current files first, then fold in any explicit files as upserts (never deletes).
+        addUpserts(byNode, mutation.nodeId, existingScripts);
+        if (typeof explicit === 'object' && explicit !== null) {
+          const map: Record<string, string> = {};
+          for (const [name, source] of Object.entries(explicit as Record<string, unknown>)) {
+            if (typeof source === 'string' && name.trim() !== '') map[name.trim()] = source;
+          }
+          addUpserts(byNode, mutation.nodeId, map);
         }
-        addUpserts(byNode, mutation.nodeId, map);
       }
       const variantRest = { ...mutation.patch.variant };
       delete (variantRest as { scripts?: unknown }).scripts;
@@ -1906,7 +1921,13 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '',
     ...(params.scope.kind === 'subtree' ? [SSubtreeScriptRules, ''] : []),
     'Mutation shapes you may use:',
-    ...GRAPH_MUTATION_SHAPES,
+    ...(params.scope.kind === 'subtree'
+      ? GRAPH_MUTATION_SHAPES.filter(
+          (shape) =>
+            !shape.includes('"kind":"promoteVariantToSkill"') &&
+            !shape.includes('"kind":"exportLightToSkill"'),
+        )
+      : GRAPH_MUTATION_SHAPES),
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
@@ -2105,7 +2126,7 @@ export function sanitizeMutations(
     // artifact). Both are enforced here so neither the one-shot nor the streaming path can
     // widen past the subtree or reach an upstream / unrelated branch.
     if (scope !== undefined && scope.kind === 'subtree') {
-      if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) continue;
+      if (!SUBTREE_MUTATION_KINDS.has(kind)) continue;
       const target = (mutation as { nodeId?: unknown }).nodeId;
       if (typeof target !== 'string' || subtreeEditable === undefined || !subtreeEditable.has(target)) {
         continue;

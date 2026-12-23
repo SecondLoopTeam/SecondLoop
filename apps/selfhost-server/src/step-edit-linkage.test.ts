@@ -169,6 +169,7 @@ interface Harness {
   bus: SelfhostStepEditEventBus;
   saved: SaveRecord[];
   skillsRoot: string;
+  hooks: { beforeSave?: () => Promise<void> };
   close(): Promise<void>;
 }
 
@@ -203,6 +204,7 @@ async function makeHarness(
   };
   const saved: SaveRecord[] = [];
   const history: Array<typeof current> = [];
+  const hooks: Harness['hooks'] = {};
   const workbench = {
     async load() {
       return current;
@@ -217,6 +219,7 @@ async function makeHarness(
       if (params.baseRevision !== current.revision) {
         return { ok: false as const, revision: current.revision };
       }
+      if (hooks.beforeSave !== undefined) await hooks.beforeSave();
       const record: SaveRecord = {
         graph: params.graph,
         baseRevision: params.baseRevision,
@@ -272,6 +275,7 @@ async function makeHarness(
     bus,
     saved,
     skillsRoot,
+    hooks,
     close: async () => {
       bus.closeAll();
       if (ownsSkills) await rm(skillsRoot, { recursive: true, force: true });
@@ -530,6 +534,152 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
         const events = await harness.bus.replayAfterSeq(task.id, 0);
         const draftReady = events.find((event) => event.kind === 'draft_ready');
         expect((draftReady?.payload as { scriptsPatches?: unknown }).scriptsPatches).toBeUndefined();
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+  it('does not wipe existing companion scripts on updateStep.patch.variant without scripts (P0-1)', async () => {
+    await withDb(async (db) => {
+      const harness = await makeHarness(db, {
+        invokeFastNode: async () =>
+          ({
+            outputText: JSON.stringify({
+              summary: '只改抓取步骤正文，不动脚本',
+              mutations: [
+                {
+                  kind: 'updateStep',
+                  nodeId: 's1',
+                  patch: {
+                    variant: {
+                      baseSkillId: 'scraper',
+                      baseSkillVersion: '1.0.0',
+                      variantId: 's1-variant',
+                      skillMarkdown: '# 抓取 v2',
+                      inputs: [md('in')],
+                      outputs: [json('out', { title: 'string' })],
+                    },
+                  },
+                },
+              ],
+            }),
+            usage: emptyUsage,
+          }),
+      });
+      try {
+        const task = await createTask(harness, { syncDownstream: true, autoApply: true });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(harness.saved).toHaveLength(1);
+        expect(findNode(harness.saved[0]!.graph, 's1').skillRef?.variant?.scripts).toEqual({
+          'resolve_account.mjs': 'export const resolve = () => "ok";',
+          'build_report.mjs': 'export const rows = [];',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('keeps new updateStep outputs when a script patch synthesizes the variant fork (P0-2)', async () => {
+    await withDb(async (db) => {
+      const newOutputs = [
+        {
+          ...json('out', { title: 'string', 'videos[].link': 'string' }),
+        },
+      ];
+      const harness = await makeHarness(db, {
+        invokeFastNode: async () =>
+          ({
+            outputText: JSON.stringify({
+              summary: '新增视频链接字段并更新报告脚本',
+              mutations: [{ kind: 'updateStep', nodeId: 's1', patch: { outputs: newOutputs } }],
+              scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+            }),
+            usage: emptyUsage,
+          }),
+      });
+      try {
+        const task = await createTask(harness, { syncDownstream: true, autoApply: true });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        const saved = findNode(harness.saved[0]!.graph, 's1');
+        expect(saved.outputs[0]?.dataType.requiredFields).toMatchObject({
+          title: 'string',
+          'videos[].link': 'string',
+        });
+        expect(saved.skillRef?.variant?.outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('repairs a Gate-2 sensitive script and then applies the clean script (P2-6)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(db, {
+        invokeFastNode: async () => {
+          calls += 1;
+          const source =
+            calls === 1
+              ? "const header = 'Bearer ABCDEFGHIJKLMNOPQRSTUVWX012345';"
+              : 'export const rows = [{ link: "x" }];';
+          return {
+            outputText: JSON.stringify({
+              summary: '更新报告脚本',
+              mutations: [],
+              scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': source } }],
+            }),
+            usage: emptyUsage,
+          };
+        },
+      });
+      try {
+        const task = await createTask(harness, { syncDownstream: true, autoApply: true });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(2);
+        expect(applied.status).toBe('applied');
+        expect(findNode(harness.saved[0]!.graph, 's1').skillRef?.variant?.scripts?.['build_report.mjs']).toBe(
+          'export const rows = [{ link: "x" }];',
+        );
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('settles applied (not stopped) when /stop races the auto-apply save (P1-1)', async () => {
+    await withDb(async (db) => {
+      const harness = await makeHarness(db, {
+        invokeFastNode: async () =>
+          ({
+            outputText: JSON.stringify({
+              summary: '联动',
+              mutations: [{ kind: 'updateStep', nodeId: 's2', patch: { label: 'v2' } }],
+              scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [];' } }],
+            }),
+            usage: emptyUsage,
+          }),
+      });
+      try {
+        const task = await createTask(harness, { syncDownstream: true, autoApply: true });
+        harness.hooks.beforeSave = async () => {
+          // Emulate POST /stop landing while mutateDraft's save is in flight.
+          await harness.store.updateStatusIf(task.id, 'stopping', ['running']);
+          await harness.store.requestStop(task.id);
+        };
+        await runStepEditJob({ task, deps: harness.deps });
+        const after = await waitFor(harness.store, task.id, (t) =>
+          t.status === 'applied' || t.status === 'stopped',
+        );
+        expect(after.status).toBe('applied');
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('applied');
+        expect(kinds(events)).not.toContain('stopped');
       } finally {
         await harness.close();
       }

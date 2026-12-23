@@ -1514,6 +1514,19 @@ describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
     expect(result.map((mutation) => (mutation as { nodeId?: string }).nodeId)).toEqual(['s1']);
   });
 
+  it('drops promotion verbs promoted to write skills/ from a subtree proposal (P1-4)', () => {
+    const result = sanitizeMutations(
+      [
+        { kind: 'promoteVariantToSkill', nodeId: 's1', targetSkillId: 'public' },
+        { kind: 'exportLightToSkill', nodeId: 's2', targetSkillId: 'public2' },
+        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+      ],
+      SUBTREE_GRAPH,
+      SUBTREE_SCOPE,
+    );
+    expect(result.map((mutation) => mutation.kind)).toEqual(['updateStep']);
+  });
+
   it('drops graph-level verbs under a subtree proposal', () => {
     const result = sanitizeMutations(
       [

@@ -126,6 +126,19 @@ describe('step edit schema (Issue #82)', () => {
       `;
       expect(rows[0]!.n).toBe(2);
 
+      // P2-6: the 0026 linkage columns actually exist in a fresh database with safe defaults.
+      const linkage = await sql<
+        { sync_downstream: boolean; auto_apply: boolean; last_valid_scripts_patches: unknown }[]
+      >`
+        select sync_downstream, auto_apply, last_valid_scripts_patches
+        from step_edit_tasks where id = 't3'
+      `;
+      expect(linkage[0]).toEqual({
+        sync_downstream: false,
+        auto_apply: false,
+        last_valid_scripts_patches: null,
+      });
+
       // step_edit_events composite primary key rejects a duplicate (task_id, seq).
       await sql`insert into step_edit_events (task_id, seq, ts, kind, phase, payload) values ('t3', 1, 1, 'stage', 'drafting', '{}'::jsonb)`;
       await expect(

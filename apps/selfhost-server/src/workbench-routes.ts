@@ -65,7 +65,7 @@ import {
 } from './skill-evolve-guard.js';
 import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
 import type { SkillVariantPackage } from '@secondloop/core';
-import { applyScriptsPatches, type ScriptsPatch } from './linkage-scripts.js';
+import { applyScriptsPatches, variantGateCandidates, type ScriptsPatch } from './linkage-scripts.js';
 import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import { and, asc, eq } from 'drizzle-orm';
@@ -254,54 +254,11 @@ async function assertScriptsPassStaticGates(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
 ): Promise<void> {
-  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  // P2-4: one candidate extractor shared with the step-edit runner (including the addStep
+  // variant branch), so the fast gate can never drift from what will actually be written.
   const failures: SkillEvolutionGateFailure[] = [];
-  for (const mutation of mutations) {
-    let nodeId: string;
-    let proposed: SkillVariantPackage;
-    let previousPackage: SkillVariantPackage | undefined;
-    if (mutation.kind === 'forkSkillVariant') {
-      nodeId = mutation.nodeId;
-      const node = nodes.get(nodeId);
-      const previous =
-        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
-      proposed = {
-        skillMarkdown: mutation.skillMarkdown,
-        scripts: mutation.scripts ?? previous?.scripts ?? {},
-      };
-      previousPackage =
-        previous === undefined
-          ? undefined
-          : { skillMarkdown: previous.skillMarkdown, scripts: previous.scripts ?? {} };
-    } else if (
-      mutation.kind === 'updateStep' &&
-      mutation.patch?.variant !== undefined &&
-      mutation.patch.variant !== null
-    ) {
-      nodeId = mutation.nodeId;
-      proposed = {
-        skillMarkdown: mutation.patch.variant.skillMarkdown,
-        // A supplied variant replaces scripts wholesale; an omitted map clears them.
-        scripts: mutation.patch.variant.scripts ?? {},
-      };
-      const node = nodes.get(nodeId);
-      const previous =
-        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
-      previousPackage =
-        previous === undefined
-          ? undefined
-          : { skillMarkdown: previous.skillMarkdown, scripts: previous.scripts ?? {} };
-    } else if (mutation.kind === 'addStep') {
-      // A new step may carry a private variant with its own scripts; those are written verbatim
-      // by `addStep`, so they must clear the same syntax/sensitive gate as a fork does.
-      const variant = mutation.node.skillRef?.variant;
-      if (variant === undefined) continue;
-      proposed = { skillMarkdown: variant.skillMarkdown, scripts: variant.scripts ?? {} };
-      previousPackage = undefined;
-    } else {
-      continue;
-    }
-    failures.push(...(await evaluateStaticGates(proposed, undefined, previousPackage)));
+  for (const candidate of variantGateCandidates(graph, mutations)) {
+    failures.push(...(await evaluateStaticGates(candidate.proposed, undefined, candidate.previousVariant)));
   }
   if (failures.length > 0) throw new SkillEvolutionGateError(failures);
 }
@@ -367,6 +324,17 @@ export async function mutateDraft(
     // apply rejects, and refuse a delete+recreate of the same node) so nothing can differ between
     // the preview and the real apply.
     const preGated = dropArtifactOnlyMutationsOnSteps(draft.graph, params.mutations);
+    // Issue #83 P1-4: a linkage/single-step AI batch must never promote/export a skill package:
+    // those write `skills/` after the save and undoDraft cannot roll them back.
+    const promotionVerb = preGated.find(
+      (mutation) =>
+        mutation.kind === 'promoteVariantToSkill' || mutation.kind === 'exportLightToSkill',
+    );
+    if (promotionVerb !== undefined) {
+      throw new Error(
+        'AI 修改不允许 promoteVariantToSkill / exportLightToSkill 自动写入公共技能目录；请在步骤抽屉中手动确认后再执行。',
+      );
+    }
     assertNoRemoveReaddSameNode(preGated);
     const { mutations: stripped, notices } = stripAgentModelSlots(
       draft.graph,
@@ -576,36 +544,29 @@ function projectEditedStepFieldChanges(
     }
   }
 
-  // A single-step batch can touch the same node across several mutations (e.g. updateStep then an
-  // auto-inserted forkSkillVariant), which yields several `modifiedNodes` entries for it. Project
-  // the PRE-batch node (the first modified entry's `before`) against the FINAL node in the applied
-  // graph, so the fork/variant change is not split off into a later entry we would miss.
-  let nodeId = '';
-  let beforeNode: StepNode | undefined;
-  let afterNode: StepNode | undefined;
-  for (const id of touched) {
-    const finalNode = afterGraph.nodes.find((node) => node.id === id);
+  // Issue #83 P1-3: a subtree linkage batch can touch several steps; project EVERY touched step
+  // (not just the first) so the applied drawer's fieldChanges cover the root + downstream steps.
+  const removedEdges = beforeGraph.edges.filter((edge) => diff.removedEdgeIds.includes(edge.id));
+  const changes: FieldChange[] = [];
+  for (const nodeId of touched) {
+    const finalNode = afterGraph.nodes.find((node) => node.id === nodeId);
     if (finalNode === undefined || !isStepNode(finalNode)) continue;
-    const firstModify = diff.modifiedNodes.find((entry) => entry.nodeId === id);
+    const firstModify = diff.modifiedNodes.find((entry) => entry.nodeId === nodeId);
     const before = firstModify?.before;
     if (before !== undefined && !isStepNode(before)) continue;
-    nodeId = id;
-    beforeNode = before as StepNode | undefined;
-    afterNode = finalNode;
-    break;
+    const relatedEdgeIds = afterGraph.edges
+      .filter((edge) => edge.source === nodeId || edge.target === nodeId)
+      .map((edge) => edge.id);
+    changes.push(
+      ...projectStepFieldDiff(before as StepNode | undefined, finalNode, {
+        diff,
+        removedEdges,
+        relatedEdgeIds,
+        diagnostics,
+      }),
+    );
   }
-  if (afterNode === undefined) return [];
-
-  const removedEdges = beforeGraph.edges.filter((edge) => diff.removedEdgeIds.includes(edge.id));
-  const relatedEdgeIds = afterGraph.edges
-    .filter((edge) => edge.source === nodeId || edge.target === nodeId)
-    .map((edge) => edge.id);
-  return projectStepFieldDiff(beforeNode, afterNode, {
-    diff,
-    removedEdges,
-    relatedEdgeIds,
-    diagnostics,
-  });
+  return changes;
 }
 
 export async function undoDraft(

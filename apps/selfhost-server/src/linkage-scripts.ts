@@ -56,6 +56,27 @@ function stepVariantScripts(node: StepNode): Record<string, string> {
 }
 
 /**
+ * Issue #83 P0-2: the latest explicit `updateStep` port patch for a node in the same batch.
+ *
+ * A script-only patch synthesizes a `forkSkillVariant` after the batch; if the batch also changed
+ * this step's `inputs`/`outputs` via `updateStep`, the synthesized fork must carry the NEW ports or
+ * `applyMutations` (which applies the fork afterwards) silently rolls the port edit back.
+ */
+function latestUpdateStepPorts(
+  mutations: readonly GraphMutation[],
+  nodeId: string,
+): { inputs?: StepNode['inputs']; outputs?: StepNode['outputs'] } {
+  let inputs: StepNode['inputs'] | undefined;
+  let outputs: StepNode['outputs'] | undefined;
+  for (const mutation of mutations) {
+    if (mutation.kind !== 'updateStep' || mutation.nodeId !== nodeId) continue;
+    if (mutation.patch?.inputs !== undefined) inputs = mutation.patch.inputs;
+    if (mutation.patch?.outputs !== undefined) outputs = mutation.patch.outputs;
+  }
+  return { ...(inputs === undefined ? {} : { inputs }), ...(outputs === undefined ? {} : { outputs }) };
+}
+
+/**
  * Fold `scriptsPatches` into the batch's variant writes.
  *
  * - If the node already has a variant but the batch carries no variant write for it, a
@@ -102,12 +123,13 @@ export function applyScriptsPatches(
           `脚本补丁必须与同一批的 forkSkillVariant 或 updateStep.patch.variant 一起提交（或节点已有 variant）：${nodeId}`,
         );
       }
+      const latestPorts = latestUpdateStepPorts(mutations, nodeId);
       synthesized.push({
         kind: 'forkSkillVariant',
         nodeId,
         skillMarkdown: variant.skillMarkdown,
-        inputs: variant.inputs,
-        outputs: variant.outputs,
+        inputs: latestPorts.inputs ?? variant.inputs,
+        outputs: latestPorts.outputs ?? variant.outputs,
         scripts: mergeScriptsPatch(stepVariantScripts(node), patch),
       });
       continue;
@@ -127,7 +149,27 @@ export function applyScriptsPatches(
   const attached = mutations.map((mutation) => {
     if (mutation.kind !== 'forkSkillVariant' && mutation.kind !== 'updateStep') return mutation;
     const merged = resolvedByNode.get(mutation.nodeId);
-    if (merged === undefined) return mutation;
+    if (merged === undefined) {
+      // P0-1 safety net: an `updateStep.patch.variant` that omits scripts replaces the whole
+      // variant and would clear the node's existing files. When this batch has any script
+      // patches, preserve the current scripts unless this node has its own patch.
+      if (
+        mutation.kind === 'updateStep' &&
+        mutation.patch?.variant !== undefined &&
+        mutation.patch.variant !== null &&
+        (mutation.patch.variant as { scripts?: unknown }).scripts === undefined
+      ) {
+        const node = nodes.get(mutation.nodeId);
+        const existing = node === undefined || node.nodeType !== 'step' ? {} : stepVariantScripts(node);
+        if (Object.keys(existing).length > 0) {
+          return {
+            ...mutation,
+            patch: { ...mutation.patch, variant: { ...mutation.patch.variant, scripts: { ...existing } } },
+          };
+        }
+      }
+      return mutation;
+    }
     if (mutation.kind === 'forkSkillVariant') {
       return { ...mutation, scripts: merged };
     }
@@ -164,7 +206,12 @@ export function variantGateCandidates(
   for (const mutation of mutations) {
     let nodeId: string;
     let proposed: SkillVariantPackage;
-    if (mutation.kind === 'forkSkillVariant') {
+    if (mutation.kind === 'addStep') {
+      const variant = mutation.node.skillRef?.variant;
+      if (variant === undefined) continue;
+      nodeId = mutation.node.id;
+      proposed = { skillMarkdown: variant.skillMarkdown, scripts: variant.scripts ?? {} };
+    } else if (mutation.kind === 'forkSkillVariant') {
       nodeId = mutation.nodeId;
       const node = nodes.get(nodeId);
       const previous =

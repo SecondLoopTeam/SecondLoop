@@ -111,6 +111,21 @@ export const NODE_SCOPED_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
 ]);
 
 /**
+ * Issue #83 P1-4: the verbs a *subtree linkage* proposal may use.
+ *
+ * Same as the node allow-list EXCEPT the two promotion verbs: they write a skill package to
+ * `skills/` after the save and cannot be rolled back by `undoDraft`, so a 1B auto-applied
+ * linkage must never trigger them without the operator's explicit action in the normal UI.
+ */
+export const SUBTREE_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
+  'updateStep',
+  'updateArtifactType',
+  'setApproval',
+  'setSourceInput',
+  'forkSkillVariant',
+]);
+
+/**
  * One line of JSON per legal mutation shape, matching the real TypeScript types.
  *
  * `...` marks an optional or self-evident sub-object; every field that the validator

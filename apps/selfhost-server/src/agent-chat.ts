@@ -87,6 +87,7 @@ import {
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
+  SUBTREE_MUTATION_KINDS,
   resolveStepAccountSelection,
   SET_BLACKBOARD_USAGE,
   STEP_PROVENANCE_RULES,
@@ -389,8 +390,8 @@ export function validateMutationStructure(
     // fit the node's kind. When no graph is supplied (a bare structural probe) the target
     // checks are left to `sanitizeMutations`, which always enforces them.
     if (scope.kind === 'subtree') {
-      if (!NODE_SCOPED_MUTATION_KINDS.has(kind)) {
-        return `子树模式下仅允许修改根「${scope.rootNodeId}」及其下游子图内的节点，不能提交图级的 "${kind}" 操作。允许的 kind 为：${[...NODE_SCOPED_MUTATION_KINDS].join(', ')}。`;
+      if (!SUBTREE_MUTATION_KINDS.has(kind)) {
+        return `子树模式下仅允许修改根「${scope.rootNodeId}」及其下游子图内的节点，不能提交图级的 "${kind}" 操作（联动模式也不允许 promoteVariantToSkill / exportLightToSkill 自动写公共技能目录）。允许的 kind 为：${[...SUBTREE_MUTATION_KINDS].join(', ')}。`;
       }
       const target = record['nodeId'];
       if (typeof target === 'string' && target !== '' && context.graph !== undefined) {
@@ -1772,7 +1773,13 @@ export function buildSystemPrompt(
     '不要使用 op / type / action 等字段名。',
     '',
     '合法的 mutation 结构：',
-    ...GRAPH_MUTATION_SHAPES,
+    ...(scope.kind === 'subtree'
+      ? GRAPH_MUTATION_SHAPES.filter(
+          (shape) =>
+            !shape.includes('"kind":"promoteVariantToSkill"') &&
+            !shape.includes('"kind":"exportLightToSkill"'),
+        )
+      : GRAPH_MUTATION_SHAPES),
     '',
     '节点与端口要点：',
     '- artifact 的载体是 node.dataType = { media, cardinality }；media ∈ markdown|text|json|image|audio|video|bundle，cardinality ∈ single|list。没有 artifactType 这种字段。',
