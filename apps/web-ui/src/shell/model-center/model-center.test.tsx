@@ -1418,3 +1418,105 @@ describe('保存默认模型后立即同步模型引用状态', () => {
     expect(api.deleteModel).toHaveBeenCalledWith('m1');
   });
 });
+
+describe('S级体验统一 · 供应商右侧抽屉', () => {
+  function drawerOf(container: HTMLElement): HTMLElement {
+    const drawer = container.querySelector(
+      '[role="dialog"][aria-labelledby="provider-drawer-title"]',
+    );
+    if (drawer === null) throw new Error('provider drawer not shown');
+    return drawer as HTMLElement;
+  }
+
+  async function openEditDrawer(container: HTMLElement): Promise<HTMLElement> {
+    await act(async () => {
+      buttonByText(container, '编辑').click();
+    });
+    return drawerOf(container);
+  }
+
+  it('opens the edit channel drawer on the shared shell with the 供应商渠道 badge', async () => {
+    const container = await mount();
+    const drawer = await openEditDrawer(container);
+    expect(drawer.textContent).toContain('编辑供应商渠道');
+    expect(drawer.textContent).toContain('供应商渠道');
+    // Same shell classes as the model drawer: width, full height and left border.
+    expect(drawer.className).toContain('w-[460px]');
+    expect(drawer.className).toContain('h-full');
+    expect(drawer.className).toContain('border-l');
+    expect(drawer.parentElement?.className).toContain('backdrop-blur-[1px]');
+  });
+
+  it('runs the saved-channel connectivity probe from the drawer and shows the result', async () => {
+    api.probe.mockResolvedValue({ ok: true, message: '连通成功' });
+    const container = await mount();
+    const drawer = await openEditDrawer(container);
+    await act(async () => {
+      buttonWithin(drawer, '测试连通').click();
+    });
+    await flush();
+    expect(api.probe).toHaveBeenCalledWith({ scope: 'provider', providerId: 'p1' });
+    expect(drawer.textContent).toContain('连通成功');
+  });
+
+  it('deletes a channel from the drawer through the existing reference guard, then closes', async () => {
+    api.listModels.mockResolvedValue({
+      models: [model({ enabled: false }), imageModel({ enabled: false })],
+    });
+    const container = await mount();
+    const drawer = await openEditDrawer(container);
+    await act(async () => {
+      buttonWithin(drawer, '删除渠道').click();
+    });
+    const confirm = container.querySelector('[role="alertdialog"]');
+    if (confirm === null) throw new Error('confirm dialog not shown');
+    expect(confirm.textContent).toContain('确定删除渠道「OpenAI 官方」？此操作不可撤销。');
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    expect(api.deleteProvider).toHaveBeenCalledWith('p1');
+    expect(
+      container.querySelector('[role="dialog"][aria-labelledby="provider-drawer-title"]'),
+    ).toBeNull();
+  });
+
+  it('shows the 409 blocked-delete guard from the drawer without calling DELETE', async () => {
+    const container = await mount();
+    const drawer = await openEditDrawer(container);
+    await act(async () => {
+      buttonWithin(drawer, '删除渠道').click();
+    });
+    const dialog = container.querySelector('[role="alertdialog"]');
+    if (dialog === null) throw new Error('blocked dialog not shown');
+    expect(dialog.textContent).toContain('无法删除渠道 OpenAI 官方');
+    expect(api.deleteProvider).not.toHaveBeenCalled();
+  });
+
+  it('closes the provider drawer on Escape', async () => {
+    const container = await mount();
+    await openEditDrawer(container);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(
+      container.querySelector('[role="dialog"][aria-labelledby="provider-drawer-title"]'),
+    ).toBeNull();
+  });
+
+  it('renders the model drawer on the exact same shell (zero visual drift)', async () => {
+    const container = await mount();
+    await act(async () => {
+      (container.querySelector('button[aria-label="编辑"]') as HTMLButtonElement).click();
+    });
+    const panel = container.querySelector(
+      '[role="dialog"][aria-labelledby="model-drawer-title"]',
+    ) as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.className).toContain('w-[460px]');
+    expect(panel.className).toContain('h-full');
+    expect(panel.className).toContain('border-l');
+    expect(panel.parentElement?.className).toContain('backdrop-blur-[1px]');
+    expect(panel.parentElement?.className).toContain('bg-text-primary/25');
+  });
+});

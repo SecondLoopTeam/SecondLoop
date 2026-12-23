@@ -46,3 +46,11 @@
   insert the already-applied rows into `drizzle.__drizzle_migrations`; the hashes are the
   ones a fresh `migrate` writes, so build them by migrating an empty database and copying
   its rows over.
+
+## Project Skills
+
+按需触发的项目技能在 `.agents/skills/<name>/SKILL.md`，做对应任务前先读它。
+
+| 触发场景 | 技能 |
+| --- | --- |
+| 新增/改造前端表单、抽屉或弹窗 UI 时 | `.agents/skills/web-ui-conventions/SKILL.md` |

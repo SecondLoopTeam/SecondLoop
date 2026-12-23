@@ -33,7 +33,7 @@ import type { LibraryModel, ModelTestState } from './ModelLibrary.js';
 import { ModelDrawer } from './ModelDrawer.js';
 import { ModelLibrary } from './ModelLibrary.js';
 import { ProbeImportModal, type ImportSelection, type ProbeModelOption } from './ProbeImportModal.js';
-import { ProviderFormModal, type ProviderDraft } from './ProviderFormModal.js';
+import { ProviderDrawer, type ProviderDraft } from './ProviderDrawer.js';
 import {
   ProvidersSection,
   type ProviderPullState,
@@ -685,6 +685,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
       if (!mountedRef.current) return;
       setConfirm(null);
       setDrawer(null);
+      setProviderForm(null);
     } catch (error) {
       const blocked = blockedFromError(error, confirm, models);
       if (blocked !== null) {
@@ -831,13 +832,20 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
       />
 
       {providerForm !== null ? (
-        <ProviderFormModal
+        <ProviderDrawer
           mode={providerForm.mode}
           {...(providerForm.mode === 'edit' ? { provider: providerForm.provider } : {})}
           busy={providerBusy}
           error={providerError}
           onSubmit={(draft) => void submitProvider(draft)}
           onClose={() => setProviderForm(null)}
+          {...(providerForm.mode === 'edit'
+            ? {
+                onTest: () => void testProvider(providerForm.provider),
+                testState: providerTest[providerForm.provider.id],
+                onDelete: () => requestDeleteProvider(providerForm.provider),
+              }
+            : {})}
         />
       ) : null}
 
