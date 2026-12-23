@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — AI 修改步骤工作台</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary": "#F59E0B",
+            "inverse-on-surface": "#0B0F17",
+            "surface-bright": "#1E293B",
+            "surface-container-highest": "#1E293B",
+            "on-tertiary-fixed-variant": "#FBBF24",
+            "tertiary-fixed": "#2A1F10",
+            "primary-container": "#2563EB",
+            "on-secondary-container": "#4ADE80",
+            "on-primary-fixed-variant": "#93C5FD",
+            "inverse-surface": "#F1F5F9",
+            "on-primary-container": "#FFFFFF",
+            "on-secondary": "#FFFFFF",
+            "on-primary-fixed": "#93C5FD",
+            "inverse-primary": "#3B82F6",
+            "on-tertiary": "#FFFFFF",
+            "on-tertiary-fixed": "#FBBF24",
+            "secondary": "#22C55E",
+            "tertiary-fixed-dim": "#F59E0B",
+            "on-secondary-fixed-variant": "#4ADE80",
+            "on-surface": "#F1F5F9",
+            "error-container": "#7F1D1D",
+            "on-primary": "#FFFFFF",
+            "on-tertiary-container": "#FBBF24",
+            "secondary-fixed-dim": "#22C55E",
+            "background": "#0B0F17",
+            "primary-fixed-dim": "#3B82F6",
+            "secondary-container": "#0D261A",
+            "surface-container-lowest": "#111827",
+            "primary": "#3B82F6",
+            "surface": "#0B0F17",
+            "on-background": "#F1F5F9",
+            "surface-variant": "#1E293B",
+            "surface-container-high": "#1E293B",
+            "outline": "#8A97A8",
+            "surface-tint": "#3B82F6",
+            "primary-fixed": "#172554",
+            "on-secondary-fixed": "#4ADE80",
+            "tertiary-container": "#F59E0B",
+            "secondary-fixed": "#0D261A",
+            "surface-container-low": "#0F172A",
+            "on-error-container": "#FCA5A5",
+            "on-error": "#FFFFFF",
+            "error": "#EF4444",
+            "outline-variant": "#263147",
+            "on-surface-variant": "#AEBCCD",
+            "surface-container": "#1E293B",
+            "surface-dim": "#0B0F17"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "title-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #0B0F17;
+      background-image: radial-gradient(#1E293B 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .ambient-drawer-shadow {
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    @keyframes pulse-ring {
+      0% { transform: scale(0.9); opacity: 0.8; }
+      70% { transform: scale(1.6); opacity: 0; }
+      100% { transform: scale(1.6); opacity: 0; }
+    }
+    .animate-pulse-ring {
+      animation: pulse-ring 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col bg-[#0B0F17] text-[#F1F5F9] font-body-md text-body-md antialiased selection:bg-[#172554] selection:text-[#93C5FD]">
+<!-- TopNavBar -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-[#111827] border-b border-[#263147] shrink-0">
+<!-- Left: Brand + Workflow Title + Status -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-[#2563EB] flex items-center justify-center text-[#FFFFFF]">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-[#F1F5F9] tracking-tight">SecondLoop</span>
+</div>
+<span class="text-[#263147]">/</span>
+<div class="flex items-center gap-space-sm">
+<span class="font-title-md text-title-md text-[#F1F5F9]">电商竞品监控与价格汇总</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#0D261A] text-[#4ADE80] font-label-sm text-label-sm border border-[#22C55E]/25">
+<span class="w-1.5 h-1.5 rounded-full bg-[#22C55E] animate-pulse"></span>
+          运行中
+        </span>
+</div>
+</div>
+<!-- Right: Undo/Redo + Primary Run -->
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center border border-[#263147] rounded-lg bg-[#0F172A] overflow-hidden">
+<button class="h-7 px-2 flex items-center justify-center text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] transition-colors border-r border-[#263147]" title="撤销" type="button">
+<span class="material-symbols-outlined text-[16px]">undo</span>
+</button>
+<button class="h-7 px-2 flex items-center justify-center text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] transition-colors" title="重做" type="button">
+<span class="material-symbols-outlined text-[16px]">redo</span>
+</button>
+</div>
+<button class="h-7 px-3 rounded-lg bg-[#2563EB] text-[#FFFFFF] font-label-md text-label-md flex items-center gap-1.5 hover:bg-[#3B82F6] active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- Main Workbench Area -->
+<main class="relative flex-1 w-full overflow-hidden dot-grid-canvas flex">
+<!-- Left Calm/Dimmed Workflow Canvas -->
+<div class="relative flex-1 h-full overflow-hidden select-none pointer-events-none">
+<!-- Subtle SVG Edges -->
+<svg class="absolute inset-0 w-full h-full opacity-55" xmlns="http://www.w3.org/2000/svg">
+<path d="M 160 175 C 210 175, 210 265, 260 265" fill="none" stroke="#8A97A8" stroke-width="1.5"></path>
+<path d="M 160 355 C 210 355, 210 265, 260 265" fill="none" stroke="#8A97A8" stroke-width="1.5"></path>
+<path d="M 480 265 C 530 265, 530 265, 580 265" fill="none" stroke="#3B82F6" stroke-dasharray="4 3" stroke-width="1.5"></path>
+</svg>
+<!-- Node 1: Trigger (Dimmed) -->
+<div class="absolute left-12 top-36 w-44 rounded-xl bg-[#111827]/85 border border-[#263147] p-space-md opacity-70">
+<div class="flex items-center justify-between mb-1.5">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#AEBCCD]">schedule</span>
+<span class="font-label-md text-label-md text-[#F1F5F9]">定时触发</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#4ADE80]">已完成</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#8A97A8]">每 30 分钟执行</div>
+</div>
+<!-- Node 2: Target Step (Highlighted calmly) -->
+<div class="absolute left-[260px] top-[210px] w-56 rounded-xl bg-[#111827]/95 border-2 border-[#3B82F6]/70 p-space-md opacity-90 shadow-sm">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-[#3B82F6]">travel_explore</span>
+<span class="font-title-md text-title-md text-[#F1F5F9]">抓取商品详情</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93C5FD] font-mono-sm text-mono-sm">AI 修改中</span>
+</div>
+<div class="space-y-1 font-mono-sm text-mono-sm text-[#AEBCCD]">
+<div class="flex justify-between">
+<span>OUT: price</span>
+<span class="text-[#8A97A8]">number</span>
+</div>
+<div class="flex justify-between">
+<span>TIMEOUT</span>
+<span class="text-[#8A97A8]">15s</span>
+</div>
+</div>
+</div>
+<!-- Node 3: Downstream Step (Dimmed) -->
+<div class="absolute left-12 top-[320px] w-44 rounded-xl bg-[#111827]/85 border border-[#263147] p-space-md opacity-65">
+<div class="flex items-center justify-between mb-1.5">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#AEBCCD]">list_alt</span>
+<span class="font-label-md text-label-md text-[#F1F5F9]">竞品 URL 列表</span>
+</div>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#8A97A8]">128 个 SKU</div>
+</div>
+<!-- Node 4: Downstream Aggregation (Dimmed) -->
+<div class="absolute left-[580px] top-[220px] w-48 rounded-xl bg-[#111827]/80 border border-[#263147] p-space-md opacity-60">
+<div class="flex items-center gap-1.5 mb-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#AEBCCD]">table_chart</span>
+<span class="font-label-md text-label-md text-[#F1F5F9]">清洗并汇总</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#8A97A8]">IN: price, title</div>
+</div>
+<!-- Bottom-left Canvas Zoom Controls (Calm) -->
+<div class="absolute left-4 bottom-4 flex items-center gap-1 px-2 py-1 rounded-lg bg-[#111827]/90 border border-[#263147] text-[#AEBCCD] font-mono-sm text-mono-sm">
+<span>100%</span>
+<span class="mx-1 text-[#263147]">|</span>
+<span>画布已锁定预览</span>
+</div>
+</div>
+<!-- ========================================================= -->
+<!-- STATE 1: Left Floating Preview Drawer (400px)             -->
+<!-- ========================================================= -->
+<div class="relative z-20 flex flex-col justify-center py-4 mr-5 shrink-0">
+<!-- Top Label Badge -->
+<div class="mb-2 flex items-center justify-between px-1">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#111827] border border-[#263147] text-[#F1F5F9] font-label-md text-label-md shadow-sm">
+<span class="w-2 h-2 rounded-full bg-[#3B82F6]"></span>
+          状态 1：输入态（就绪）
+        </span>
+</div>
+<!-- 400px Floating Drawer -->
+<aside class="w-[400px] h-full max-h-[804px] bg-[#111827] border border-[#263147] rounded-xl ambient-drawer-shadow flex flex-col overflow-hidden">
+<!-- Shared Drawer Header -->
+<div class="px-space-lg py-space-md border-b border-[#263147] flex items-center justify-between shrink-0 bg-[#111827]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md text-[#F1F5F9] whitespace-nowrap">✨ AI 修改步骤</span>
+<span class="px-2 py-0.5 rounded bg-[#172554] text-[#93C5FD] font-label-sm text-label-sm truncate">抓取商品详情</span>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="h-7 px-2 rounded-lg text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] font-label-sm text-label-sm transition-colors" type="button">
+              查看步骤详情
+            </button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] transition-colors" title="收起不中断" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- Drawer Body (Scrollable) -->
+<div class="flex-1 overflow-y-auto p-space-lg flex flex-col gap-space-lg">
+<!-- Scope Notice Banner -->
+<div class="p-space-md rounded-lg bg-[#0F172A] border border-[#263147] flex items-start gap-2">
+<span class="material-symbols-outlined text-[16px] text-[#3B82F6] mt-0.5 shrink-0">info</span>
+<p class="font-body-sm text-body-sm text-[#AEBCCD] leading-relaxed">
+              仅修改当前步骤；如影响下游连线将在预览中标出
+            </p>
+</div>
+<!-- Instruction Input -->
+<div class="flex flex-col gap-space-sm">
+<label class="font-label-md text-label-md text-[#F1F5F9]" for="ai-instruction-input">
+              描述你希望如何修改此步骤
+            </label>
+<div class="relative">
+<textarea class="w-full rounded-lg bg-[#0F172A] border border-[#263147] p-space-md font-body-md text-body-md text-[#F1F5F9] placeholder:text-[#8A97A8] focus:border-[#3B82F6] focus:ring-2 focus:ring-[#3B82F6]/20 focus:outline-none resize-none leading-relaxed" id="ai-instruction-input" placeholder="例如：把价格字段统一转为人民币，并增加重试与超时保护…" rows="6"></textarea>
+<div class="mt-1.5 flex items-center justify-end">
+<span class="font-mono-sm text-mono-sm text-[#8A97A8]">⌘ + Enter 提交</span>
+</div>
+</div>
+</div>
+<!-- Quick Prompt Chips -->
+<div class="flex flex-col gap-space-sm">
+<span class="font-label-sm text-label-sm text-[#AEBCCD]">快捷指令示例</span>
+<div class="flex flex-wrap gap-2">
+<button class="px-2.5 py-1.5 rounded-lg bg-[#1E293B] hover:bg-[#263147] border border-[#263147] text-[#F1F5F9] font-body-sm text-body-sm transition-colors text-left" onclick="fillPrompt('增加反爬重试与 30s 超时')" type="button">
+                增加反爬重试与 30s 超时
+              </button>
+<button class="px-2.5 py-1.5 rounded-lg bg-[#1E293B] hover:bg-[#263147] border border-[#263147] text-[#F1F5F9] font-body-sm text-body-sm transition-colors text-left" onclick="fillPrompt('补充提取商品规格与库存字段')" type="button">
+                补充提取商品规格与库存字段
+              </button>
+<button class="px-2.5 py-1.5 rounded-lg bg-[#1E293B] hover:bg-[#263147] border border-[#263147] text-[#F1F5F9] font-body-sm text-body-sm transition-colors text-left" onclick="fillPrompt('输出改用 JSON 数组并去重')" type="button">
+                输出改用 JSON 数组并去重
+              </button>
+</div>
+</div>
+</div>
+<!-- Sticky Bottom Footer -->
+<div class="p-space-lg border-t border-[#263147] bg-[#111827] shrink-0">
+<button class="w-full h-9 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-[#FFFFFF] font-label-md text-label-md flex items-center justify-center gap-1.5 active:scale-[0.99] transition-all" type="button">
+<span class="material-symbols-outlined text-[16px]">auto_awesome</span>
+<span>开始 AI 修改</span>
+</button>
+</div>
+</aside>
+</div>
+<!-- ========================================================= -->
+<!-- STATE 2: Right Docked Full-Height Drawer (400px)          -->
+<!-- ========================================================= -->
+<aside class="relative z-30 w-[400px] h-full bg-[#111827] border-l border-[#263147] flex flex-col shrink-0">
+<!-- Top State Annotation Bar -->
+<div class="px-space-lg py-1.5 bg-[#0F172A] border-b border-[#263147] flex items-center justify-between shrink-0">
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm text-[#F1F5F9]">
+<span class="w-2 h-2 rounded-full bg-[#F59E0B]"></span>
+          状态 2：四阶段真实进行态（含自动修复示意）
+        </span>
+</div>
+<!-- Shared Drawer Header -->
+<div class="px-space-lg py-space-md border-b border-[#263147] flex items-center justify-between shrink-0 bg-[#111827]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md text-[#F1F5F9] whitespace-nowrap">✨ AI 修改步骤</span>
+<span class="px-2 py-0.5 rounded bg-[#172554] text-[#93C5FD] font-label-sm text-label-sm truncate">抓取商品详情</span>
+</div>
+<div class="flex items-center gap-1 shrink-0">
+<button class="h-7 px-2 rounded-lg text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] font-label-sm text-label-sm transition-colors" type="button">
+            查看步骤详情
+          </button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-[#AEBCCD] hover:bg-[#1E293B] hover:text-[#F1F5F9] transition-colors" title="收起不中断" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- Drawer Body (Scrollable) -->
+<div class="flex-1 overflow-y-auto p-space-lg flex flex-col gap-space-lg">
+<!-- Top Status Summary Card -->
+<div class="p-space-md rounded-xl bg-[#0F172A] border border-[#263147] flex flex-col gap-2.5">
+<div class="text-body-sm font-body-sm text-[#F1F5F9] leading-relaxed">
+<span class="line-clamp-2">把抓取商品详情改成同时提取规格参数与库存，超时调到 30 秒并保留原价格字段…</span>
+<button class="text-[#93C5FD] hover:underline font-label-sm text-label-sm mt-0.5 inline-block" type="button">展开</button>
+</div>
+<div class="flex items-center justify-between pt-2 border-t border-[#263147]">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-[#F1F5F9] tabular-nums">00:18</span>
+<span class="px-2 py-0.5 rounded bg-[#0D261A] text-[#4ADE80] font-label-sm text-label-sm border border-[#22C55E]/25">
+                离开/刷新不中断
+              </span>
+</div>
+<button class="h-7 px-2.5 rounded-lg bg-[#1E293B] border border-[#263147] hover:bg-[#7F1D1D]/40 hover:border-[#EF4444]/40 hover:text-[#FCA5A5] text-[#F1F5F9] font-label-sm text-label-sm transition-colors" type="button">
+              停止修改
+            </button>
+</div>
+</div>
+<!-- Vertical 4-Stage Real Timeline -->
+<div class="relative flex flex-col">
+<!-- Stage 1: Completed -->
+<div class="relative flex gap-3 pb-5">
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]"></div>
+<div class="relative z-10 w-5 h-5 rounded-full bg-[#0D261A] flex items-center justify-center text-[#4ADE80] shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2">
+<span class="font-label-md text-label-md text-[#F1F5F9]">读取步骤上下文与可用能力</span>
+<span class="font-mono-sm text-mono-sm text-[#AEBCCD] tabular-nums shrink-0">0.3s</span>
+</div>
+<div class="mt-1.5">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-[#0F172A] border border-[#263147] font-mono-sm text-mono-sm text-[#AEBCCD]">
+                  当前步骤 + 2 个相邻节点 · 6 个技能
+                </span>
+</div>
+</div>
+</div>
+<!-- Stage 2: Active (AI Reasoning + Fallback Annotation) -->
+<div class="relative flex gap-3 pb-5">
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]"></div>
+<div class="relative z-10 w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
+<span class="absolute w-3.5 h-3.5 rounded-full bg-[#3B82F6]/30 animate-pulse-ring"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-[#3B82F6]"></span>
+</div>
+<div class="flex-1 min-w-0 flex flex-col gap-2">
+<span class="font-label-md text-label-md text-[#F1F5F9]">AI 构思与生成修改方案</span>
+<!-- Nested Collapsible AI Thinking Summary -->
+<div class="rounded-lg bg-[#0F172A] border border-[#263147] overflow-hidden">
+<div class="px-2.5 py-1.5 border-b border-[#263147] flex items-center justify-between bg-[#1E293B]/50">
+<div class="flex items-center gap-1 text-[#93C5FD] font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]">auto_awesome</span>
+<span>AI 思考摘要</span>
+</div>
+<button class="font-label-sm text-label-sm text-[#AEBCCD] hover:text-[#F1F5F9]" id="toggle-thinking-btn" onclick="toggleThinking()" type="button">
+                    收起
+                  </button>
+</div>
+<div class="p-2.5 font-mono-sm text-mono-sm text-[#AEBCCD] leading-relaxed space-y-1" id="thinking-content">
+<p>1. 检查当前步骤输出端口 price 与下游「清洗并汇总」的字段契约…</p>
+<p>2. 保持原 price 字段类型不变，新增 specs 与 stock 字段…</p>
+<p>3. 检测到步骤已手动锁定模型，保留模型配置不改动…</p>
+</div>
+</div>
+<!-- Non-thinking model fallback annotation pill -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#1E293B] border border-[#263147] font-mono-sm text-mono-sm text-[#AEBCCD] w-fit">
+<span>非思考模型回退态：</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#3B82F6] animate-pulse"></span>
+<span>正在接收修改方案 · 已接收 840 字</span>
+</div>
+</div>
+</div>
+<!-- Stage 3: Active/Repairing Example -->
+<div class="relative flex gap-3 pb-5">
+<div class="absolute left-[9px] top-5 bottom-0 w-px bg-[#263147]"></div>
+<div class="relative z-10 w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
+<span class="absolute w-3.5 h-3.5 rounded-full bg-[#F59E0B]/30 animate-pulse-ring"></span>
+<span class="w-2.5 h-2.5 rounded-full bg-[#F59E0B]"></span>
+</div>
+<div class="flex-1 min-w-0 flex flex-col gap-2">
+<span class="font-label-md text-label-md text-[#F1F5F9]">规则、契约与连线校验 · 第 1 轮自动修复</span>
+<!-- Gentle Amber Card -->
+<div class="p-2.5 rounded-lg bg-[#2A1F10] border border-[#F59E0B]/35 text-[#FBBF24] flex flex-col gap-1.5">
+<p class="font-body-sm text-body-sm leading-relaxed">
+                  检测到输出字段变更与下游步骤「清洗并汇总」不匹配，正在自动补齐字段映射
+                </p>
+<button class="text-left font-label-sm text-label-sm text-[#FBBF24] hover:underline w-fit" type="button">
+                  查看思考与轮次详情 ⌄
+                </button>
+</div>
+</div>
+</div>
+<!-- Stage 4: Pending -->
+<div class="relative flex gap-3">
+<div class="relative z-10 w-5 h-5 flex items-center justify-center shrink-0 mt-0.5">
+<span class="w-2.5 h-2.5 rounded-full border-2 border-[#263147] bg-[#111827]"></span>
+</div>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md text-[#8A97A8]">改动方案就绪</span>
+</div>
+</div>
+</div>
+</div>
+</aside>
+</main>
+<script>
+    function fillPrompt(text) {
+      const textarea = document.getElementById('ai-instruction-input');
+      if (textarea) {
+        textarea.value = text;
+        textarea.focus();
+      }
+    }
+
+    function toggleThinking() {
+      const content = document.getElementById('thinking-content');
+      const btn = document.getElementById('toggle-thinking-btn');
+      if (!content || !btn) return;
+      const isHidden = content.classList.contains('hidden');
+      if (isHidden) {
+        content.classList.remove('hidden');
+        btn.textContent = '收起';
+      } else {
+        content.classList.add('hidden');
+        btn.textContent = '展开';
+      }
+    }
+  </script>
+</body></html>
