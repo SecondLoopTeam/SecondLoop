@@ -166,7 +166,7 @@ export function FieldSyncToast(props: FieldSyncToastProps) {
         </button>
       }
     >
-      已自动将新增输出字段同步至产物「{names}」
+      已同步字段声明至产物「{names}」
     </ActionToastShell>
   );
 }

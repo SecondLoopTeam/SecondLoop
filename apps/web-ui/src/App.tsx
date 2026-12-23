@@ -209,7 +209,7 @@ import { StepEditDrawer } from './shell/StepEditDrawer.js';
 import { buildAlignmentItems, buildFieldSyncMutations } from './shell/step-edit-alignment.js';
 import type { AlignmentItem } from './shell/step-edit-alignment.js';
 import { LinkedApplyToast, FieldSyncToast } from './shell/LinkedApplyToast.js';
-import { useRerunDownstream } from './hooks/useRerunDownstream.js';
+import { useRerunDownstream, rerunFailureBanner } from './hooks/useRerunDownstream.js';
 import { definitionStaleArtifactIds as definitionStaleArtifactIdsOf } from './shell/definition-stale.js';
 import {
   badgesFromTasks,
@@ -4267,10 +4267,20 @@ export function App() {
         setRunCursor(page.nextCursor ?? null);
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return;
+        // Issue #83 UX R1 P1: a downstream rerun that hits a structural change
+        // (`step_ports_changed`) or a missing run degrades to the same plain-language banner +
+        // 「从头完整运行」 offer the applied drawer uses — not a bare red error. This is the
+        // shared path for the canvas step-card bar and the node-detail 底栏 (both go through
+        // here with runScope==='downstream'). Normal reruns are unchanged: no auto full-run.
+        const banner = rerunFailureBanner(runScope, cause);
+        if (banner !== null) {
+          setRerunFallback(banner);
+          return;
+        }
         reportError(cause);
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, reportError, runId],
+    [captureDraftScope, isDraftScopeCurrent, reportError, runId, setRerunFallback],
   );
 
   /**

@@ -1159,7 +1159,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               <div className="mb-3 flex items-start gap-2 rounded-lg border border-border/60 bg-surface-sunken p-3">
                 <Icon name="info" size={16} className="mt-0.5 shrink-0 text-accent-ink" />
                 <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
-                  默认同步联动下游；关闭后仅修改当前步骤（保持 #82 预览确认）
+                  默认同步联动下游；关闭后仅修改当前步骤（预览确认后生效）
                 </p>
               </div>
               <div className="mb-3">

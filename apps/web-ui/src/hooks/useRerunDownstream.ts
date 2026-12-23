@@ -48,6 +48,29 @@ export function classifyRerunDownstreamFailure(error: unknown): RerunDownstreamD
   };
 }
 
+/**
+ * Issue #83 UX R1: the shared degradation decision reused by both the applied drawer's
+ * {@link useRerunDownstream} and the App's `handleRerun` (which backs the canvas step-card bar
+ * and the node-detail 底栏 「重跑下游」). Returns the plain-language banner to show, or null to
+ * fall back to the generic error surface (`scope==='single'` or a non-structural failure).
+ */
+export interface RerunFallbackBanner {
+  message: string;
+  offerFullRun: boolean;
+}
+
+export function rerunFailureBanner(
+  scope: 'single' | 'downstream',
+  error: unknown,
+): RerunFallbackBanner | null {
+  if (scope !== 'downstream') return null;
+  const degrade = classifyRerunDownstreamFailure(error);
+  if (degrade.kind === 'step_ports_changed' || degrade.kind === 'not_found') {
+    return { message: degrade.message, offerFullRun: degrade.offerFullRun };
+  }
+  return null;
+}
+
 export interface RerunDownstreamDeps {
   /** The historical run to continue from; null when the canvas has no run on screen. */
   sourceRunId: string | null;

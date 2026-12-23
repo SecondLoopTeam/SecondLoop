@@ -49,4 +49,12 @@ describe('App wiring regression locks (R2b P1-1 / P1-2 / P2-9)', () => {
     expect(body).toContain('alignmentItems.length === 0');
     expect(body).toContain('setToast(');
   });
+
+  it('degrades a downstream rerun failure to the shared plain banner (UX R1 P1)', () => {
+    const body = between('const handleRerun = useCallback', 'const handleNodeAction = useCallback');
+    // The canvas step-card bar and the node-detail 底栏 both call handleRerun(..., 'downstream'),
+    // so this single shared decision keeps them consistent with the applied drawer.
+    expect(body).toContain('rerunFailureBanner(runScope, cause)');
+    expect(body).toContain('setRerunFallback(banner)');
+  });
 });

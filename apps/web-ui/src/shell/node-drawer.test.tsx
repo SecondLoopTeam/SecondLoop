@@ -1496,3 +1496,26 @@ describe('artifact drawer preview body (WP-B)', () => {
     expect(html).not.toContain('全屏审校');
   });
 });
+
+describe('底栏重跑下游 entry (Issue #83 UX R1 P1)', () => {
+  it('dispatches the footer 重跑下游 button as downstream scope (shared degradation path)', async () => {
+    const onRerun = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(step(), 'settings')} onRerun={onRerun} />,
+    );
+    // The footer pair 「单步重跑」「重跑下游」 is unique to the fixed bottom bar; locate the
+    // downstream sibling from the single-run button so we do not hit a same-labelled button
+    // elsewhere (e.g. the failed-overview recovery block).
+    const single = buttonByText(container, '单步重跑');
+    expect(single).toBeDefined();
+    const footer = single!.parentElement as HTMLElement;
+    const downstream = Array.from(footer.querySelectorAll('button')).find(
+      (candidate) => (candidate.textContent ?? '').trim() === '重跑下游',
+    ) as HTMLButtonElement | undefined;
+    expect(downstream).toBeDefined();
+    act(() => single!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    act(() => downstream!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onRerun).toHaveBeenCalledWith('step-1', 'single');
+    expect(onRerun).toHaveBeenCalledWith('step-1', 'downstream');
+  });
+});

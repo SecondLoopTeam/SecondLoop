@@ -395,7 +395,7 @@ describe('LinkedApplyToast — actions and copy', () => {
       <FieldSyncToast artifactLabels={['点赞数报告']} onUndo={() => undefined} onClose={() => undefined} />,
     );
     expect(html).toContain('data-field-sync-toast="true"');
-    expect(html).toContain('已自动将新增输出字段同步至产物「点赞数报告」');
+    expect(html).toContain('已同步字段声明至产物「点赞数报告」');
     expect(html).toContain('data-field-sync-toast-action="undo"');
   });
 
