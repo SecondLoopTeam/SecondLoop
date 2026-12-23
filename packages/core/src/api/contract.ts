@@ -19,6 +19,7 @@ import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contra
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
+import type { FieldChange } from '../graph/step-field-diff.js';
 import type {
   ModelCapabilities,
   ModelKind,
@@ -327,6 +328,12 @@ export interface MutateWorkbenchResponse {
   issues: string[];
   /** Structured form of `issues`, so the client can render plain Chinese instead of raw messages. */
   graphIssues?: GraphIssue[];
+  /**
+   * Field-level before/after projection of the changed step (Issue #82). Present only when the
+   * batch was applied with `origin: 'agent'` — the single-step AI preview/applies render this
+   * instead of a raw mutation list. Optional so every pre-#82 client keeps compiling.
+   */
+  fieldChanges?: FieldChange[];
   canUndo: boolean;
   canRedo: boolean;
 }

@@ -9,6 +9,7 @@ import { loadConfig } from './config.js';
 import { createDependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
+import { createStepEditRoutes } from './step-edit-routes.js';
 import { createModelRoutes } from './model-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
@@ -59,6 +60,33 @@ async function main(): Promise<void> {
     void deps.buildJobs.prune(Date.now()).catch(() => undefined);
   }, 60 * 60 * 1000);
   buildPruneTimer.unref?.();
+
+  // Issue #82 startup recovery: fail any single-step edit task a restart orphaned (keeping its
+  // draft + timeline for retry), then reap expired terminal tasks now and hourly. Without this a
+  // stranded `running` row would keep occupying its (graph, node) active slot forever.
+  try {
+    const reason = '服务已重启，本次 AI 修改已中断，可一键重试';
+    const recovered = await deps.stepEditTasks.recoverStale(reason, Date.now());
+    for (const taskId of recovered) {
+      await deps
+        .stepEditEvents.append(taskId, {
+          kind: 'failed',
+          phase: 'ready',
+          payload: { code: 'interrupted', message: reason },
+        })
+        .catch(() => undefined);
+    }
+    await deps.stepEditTasks.prune(Date.now());
+  } catch (error: unknown) {
+    console.error(
+      '[step-edit] startup recovery failed',
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  const stepEditPruneTimer = setInterval(() => {
+    void deps.stepEditTasks.prune(Date.now()).catch(() => undefined);
+  }, 60 * 60 * 1000);
+  stepEditPruneTimer.unref?.();
 
   // Issue #52 run retention: apply the retention policies now, then hourly. Best-effort like
   // the build sweep — a DB hiccup must not keep the server from booting, and the next tick
@@ -112,6 +140,7 @@ async function main(): Promise<void> {
 
   app.route('/api', createApiRoutes(deps));
   app.route('/api', createBuildRoutes(deps));
+  app.route('/api', createStepEditRoutes(deps));
   // The provider/model centre (Issue #62) is its own module: one registration point here,
   // injected with the same catalogue `createDependencies` already built for the runtime.
   app.route('/api', createModelRoutes(deps));

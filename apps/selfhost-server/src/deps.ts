@@ -35,6 +35,10 @@ import {
   type SelfhostSandbox,
   createSelfhostBuildJobStore,
   createSelfhostBuildEventBus,
+  createSelfhostStepEditTaskStore,
+  createSelfhostStepEditEventBus,
+  type SelfhostStepEditTaskStore,
+  type SelfhostStepEditEventBus,
   createSelfhostAuditStore,
   createSelfhostEnvironmentStore,
   createEgressRelay,
@@ -183,6 +187,10 @@ export interface Dependencies {
   buildJobs: SelfhostBuildJobStore;
   /** Postgres-backed, sequence-numbered build event log (Issue #35 SSE). */
   buildEvents: SelfhostBuildEventBus;
+  /** Postgres-backed Agent single-step edit task store (Issue #82). */
+  stepEditTasks: SelfhostStepEditTaskStore;
+  /** Postgres-backed, sequence-numbered step-edit event log (Issue #82 SSE). */
+  stepEditEvents: SelfhostStepEditEventBus;
   /** Issue #52 run-retention sweep + storage usage (local `RetentionPolicyPort` impl). */
   runMaintenance: RunMaintenance;
   /** Issue #52 run-retention policy port; the same object as `runMaintenance.retention`. */
@@ -744,6 +752,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const eventBus = createSelfhostEventBus({ db });
   const buildEvents = createSelfhostBuildEventBus({ db });
   const buildJobs = createSelfhostBuildJobStore({ db });
+  const stepEditEvents = createSelfhostStepEditEventBus({ db });
+  const stepEditTasks = createSelfhostStepEditTaskStore({ db });
   const { repository, seed } = createSelfhostRepository({ db, workspaceId: config.workspaceId });
 
   // Issue #52: run retention + storage usage. The port implementation reads/writes
@@ -1703,6 +1713,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     eventBus,
     buildJobs,
     buildEvents,
+    stepEditTasks,
+    stepEditEvents,
     runMaintenance,
     retention: runMaintenance.retention,
     repository,

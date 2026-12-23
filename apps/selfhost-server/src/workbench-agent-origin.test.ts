@@ -1,0 +1,209 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BlackboardSnapshot, FieldChange, GraphIR, MutateWorkbenchResponse, StepNode } from '@secondloop/core';
+import type { Dependencies } from './deps.js';
+import { RevisionConflict, mutateDraft } from './workbench-routes.js';
+
+/**
+ * The `origin: 'agent'` safety gate on `/workbench/mutations` (Issue #82 §2) plus the
+ * field-level diff wiring (§3). Exercised at the `mutateDraft` level with an in-memory draft so
+ * the gate is tested without a database — the protection logic is what matters here.
+ *
+ * The gate re-runs the SAME chain the proposer runs (stripAgentModelSlots + enforceStepProvenance
+ * + apply as agent), so a client posting the AI's mutations directly cannot bypass #63/#51.
+ */
+
+let skillsRoot = '';
+
+beforeAll(async () => {
+  skillsRoot = await mkdtemp(join(tmpdir(), 'sl-origin-skills-'));
+  const write = async (name: string, body: string): Promise<void> => {
+    await mkdir(join(skillsRoot, name));
+    await writeFile(join(skillsRoot, name, 'SKILL.md'), body);
+  };
+  await write(
+    'writer',
+    '---\nname: writer\ndescription: 写文案\nrole: business\nexecutionTier: agentic\ninputs: []\noutputs:\n  - slot: out\n    label: Out\n    required: true\n    dataType:\n      media: json\n      cardinality: single\nconfigSchema: []\n---\n\n# 写文案\n',
+  );
+  await write(
+    'browser-agent',
+    '---\nname: browser-agent\ndescription: 浏览器代理\nrole: base\nexecutionTier: agentic\ninputs: []\noutputs: []\nconfigSchema: []\n---\n\n# browser-agent\n',
+  );
+  await write(
+    'skill-creator',
+    '---\nname: skill-creator\ndescription: 技能作者\nrole: meta\nexecutionTier: agentic\ninputs: []\noutputs: []\nconfigSchema: []\n---\n\n# skill-creator\n',
+  );
+});
+
+afterAll(async () => {
+  if (skillsRoot !== '') await rm(skillsRoot, { recursive: true, force: true });
+});
+
+const MD = { media: 'markdown', cardinality: 'single' } as const;
+const JSON_TYPE = { media: 'json', cardinality: 'single' } as const;
+
+function step(skillId: string, overrides: Partial<StepNode> = {}): StepNode {
+  return {
+    id: 'step-1',
+    nodeType: 'step',
+    label: '步骤',
+    kind: 'skill',
+    executionTier: 'agentic',
+    skillRef: { skillId, skillVersion: '1.0.0' },
+    inputs: [{ slot: 'in', label: 'In', required: true, dataType: MD }],
+    outputs: [{ slot: 'out', label: 'Out', required: true, dataType: JSON_TYPE }],
+    config: {},
+    ...overrides,
+  };
+}
+
+function graphWith(target: StepNode): GraphIR {
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      { id: 'brief', nodeType: 'artifact', label: '简报', dataType: MD },
+      target,
+      { id: 'note', nodeType: 'artifact', label: '文案', dataType: JSON_TYPE },
+    ],
+    edges: [
+      { id: 'e-in', source: 'brief', target: target.id, direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e-out', source: target.id, target: 'note', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
+const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+
+function makeDeps(graph: GraphIR, revision = 1): {
+  deps: Dependencies;
+  savedCount: () => number;
+} {
+  let saved = 0;
+  const deps = {
+    config: {
+      workspaceId: 'ws-1',
+      actorId: 'operator',
+      signingSecret: 'secret',
+      skillsRoot,
+      llm: { baseUrl: '', apiKey: '', defaultModel: '' },
+      imageModel: '',
+    },
+    workbench: {
+      load: async () => ({ graph, blackboard: EMPTY_BB, positions: {}, revision }),
+      save: async (params: { graph: GraphIR; blackboard: BlackboardSnapshot; positions: unknown; baseRevision: number }) => {
+        saved += 1;
+        return { ok: true, revision: params.baseRevision + 1, canUndo: true, canRedo: false };
+      },
+      canUndo: async () => true,
+      canRedo: async () => false,
+    },
+  } as unknown as Dependencies;
+  return { deps, savedCount: () => saved };
+}
+
+function findStep(graph: GraphIR, id = 'step-1'): StepNode {
+  const node = graph.nodes.find((candidate) => candidate.id === id);
+  if (node === undefined || node.nodeType !== 'step') throw new Error('step missing');
+  return node;
+}
+
+describe('workbench agent-origin gate (Issue #82)', () => {
+  it('protects a user_selected model slot from an agent-origin overwrite', async () => {
+    const target = step('writer', { models: { llm: { modelId: 'm1', source: 'user_selected' } } });
+    const { deps } = makeDeps(graphWith(target));
+    const response = await mutateDraft(deps, {
+      mutations: [
+        { kind: 'updateStep', nodeId: 'step-1', patch: { label: '新名字', models: { llm: { modelId: 'm2', source: 'agent_recommended' } } } },
+      ],
+      baseRevision: 1,
+      graphId: 'g-1',
+      dryRun: true,
+      origin: 'agent',
+    });
+    // The model slot survives untouched; only the label changed.
+    expect(findStep(response.graph).models?.llm?.modelId).toBe('m1');
+    expect(findStep(response.graph).label).toBe('新名字');
+  });
+
+  it('auto-forks a base step into a draft-private variant and reports it', async () => {
+    const target = step('browser-agent');
+    const { deps } = makeDeps(graphWith(target));
+    const response = await mutateDraft(deps, {
+      mutations: [{ kind: 'updateStep', nodeId: 'step-1', patch: { config: { objective: '抓取商品' } } }],
+      baseRevision: 1,
+      graphId: 'g-1',
+      dryRun: true,
+      origin: 'agent',
+    });
+    const after = findStep(response.graph);
+    expect(after.skillRef?.variant).toBeDefined();
+    const fieldChanges = response.fieldChanges ?? [];
+    expect(fieldChanges.some((change) => change.scope === 'variantSource' && change.kind === 'add')).toBe(true);
+  });
+
+  it('rejects a meta skill binding for an agent-origin batch', async () => {
+    const target = step('skill-creator');
+    const { deps } = makeDeps(graphWith(target));
+    await expect(
+      mutateDraft(deps, {
+        mutations: [{ kind: 'updateStep', nodeId: 'step-1', patch: { label: '改个名' } }],
+        baseRevision: 1,
+        graphId: 'g-1',
+        dryRun: true,
+        origin: 'agent',
+      }),
+    ).rejects.toThrow(/元技能|meta|skill-creator/u);
+  });
+
+  it('attaches fieldChanges for an agent batch and omits them for a user batch', async () => {
+    const target = step('writer');
+    const { deps } = makeDeps(graphWith(target));
+    const agentResponse: MutateWorkbenchResponse = await mutateDraft(deps, {
+      mutations: [
+        {
+          kind: 'updateStep',
+          nodeId: 'step-1',
+          patch: {
+            label: '新名字',
+            config: { objective: '新目标' },
+            inputs: [{ slot: 'in', label: 'In', required: true, dataType: JSON_TYPE }],
+          },
+        },
+      ],
+      baseRevision: 1,
+      graphId: 'g-1',
+      dryRun: true,
+      origin: 'agent',
+    });
+    const scopes = new Set((agentResponse.fieldChanges ?? []).map((change: FieldChange) => change.scope));
+    expect(scopes.has('name')).toBe(true);
+    expect(scopes.has('config')).toBe(true);
+    expect(scopes.has('ports')).toBe(true);
+
+    const userResponse = await mutateDraft(deps, {
+      mutations: [{ kind: 'updateStep', nodeId: 'step-1', patch: { label: '人改的' } }],
+      baseRevision: 1,
+      graphId: 'g-1',
+      dryRun: true,
+    });
+    expect(userResponse.fieldChanges).toBeUndefined();
+  });
+
+  it('returns a revision conflict (and does not save) when baseRevision is stale', async () => {
+    const target = step('writer');
+    const { deps, savedCount } = makeDeps(graphWith(target), 9);
+    await expect(
+      mutateDraft(deps, {
+        mutations: [{ kind: 'updateStep', nodeId: 'step-1', patch: { label: 'x' } }],
+        baseRevision: 8,
+        graphId: 'g-1',
+        origin: 'agent',
+      }),
+    ).rejects.toBeInstanceOf(RevisionConflict);
+    expect(savedCount()).toBe(0);
+  });
+});

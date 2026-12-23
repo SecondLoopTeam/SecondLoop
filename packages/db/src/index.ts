@@ -3,3 +3,4 @@ export * from './schema.js';
 export * from './workbench.js';
 export * from './workflows.js';
 export * from './build-jobs.js';
+export * from './step-edit.js';
