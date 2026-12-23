@@ -1,0 +1,24 @@
+{
+  "targetType": "web",
+  "name": "issue83-applied-linked",
+  "description": "Issue #83 1B 联动生效验收（需真实 AI 任务）：打开 scrape『✨ AI 修改步骤』并保持『同步联动下游步骤和产物』开启，输入『要求输出每个视频的链接』后提交；AI 完成契约校验与脚本安检后自动生效，右上角出现可动作轻提示『已自动联动更新 X 个产物、Y 个下游步骤（含脚本更新）』含 [查看改动][重跑下游][一键撤销]；抽屉切至『已联动生效 · 改动明细』，顶部三 Tab『改动明细/上下游对齐/字段声明』，吸底 [重跑下游刷新产物][仅保留修改][一键撤销本组联动][继续微调]；画布受影响产物卡显示靛蓝轻标『定义已更新 · 结果待刷新』。此流程依赖真实模型调用与已连账号，供人工/动态审计执行。",
+  "url": "{{baseUrl}}/?graph=wf-issue83-e2e",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=wf-issue83-e2e" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 400 },
+    { "name": "open-ai-edit", "action": "click", "target": "[data-node-id=\"scrape\"] button:has-text(\"AI 修改\")" },
+    { "name": "input-settle", "action": "wait", "ms": 800 },
+    { "name": "toggle-on", "action": "assert", "expect": { "visible": "[data-sync-downstream-toggle=\"true\"][data-sync-downstream-value=\"on\"]" } },
+    { "name": "type-instruction", "action": "fill", "target": "[id^=\"step-edit-instruction-\"]", "value": "要求输出每个视频的链接" },
+    { "name": "submit", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button:has-text(\"开始 AI 修改\")" },
+    { "name": "wait-applied", "action": "wait", "ms": 20000 },
+    { "name": "applied-view", "action": "assert", "expect": { "visible": "[data-step-applied=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "three-tabs", "action": "assert", "expect": { "visible": "[data-step-applied-tabs=\"true\"] [data-step-applied-tab=\"diff\"]" } },
+    { "name": "applied-footer", "action": "assert", "expect": { "visible": "[data-step-applied-footer=\"true\"] [data-applied-action=\"rerun-downstream\"]" } },
+    { "name": "linked-toast", "action": "assert", "expect": { "visible": "[data-linked-apply-toast=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "stale-mark", "action": "assert", "expect": { "visible": "[data-definition-stale=\"true\"]" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

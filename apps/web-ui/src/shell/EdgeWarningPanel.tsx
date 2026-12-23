@@ -48,6 +48,11 @@ export interface EdgeWarningPanelProps {
    * handoff; the two quick repairs below are the only actions the client can perform itself.
    */
   onAskAgent(instruction: string): void;
+  /**
+   * Open the unified right-hand 「上下游联动对齐」 drawer (Issue #83 §1). This is now the main
+   * path; the quick repair buttons below remain a secondary handoff.
+   */
+  onOpenAlignment?(): void;
   onClose(): void;
 }
 
@@ -87,6 +92,17 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
       </header>
 
       <div className="flex flex-col gap-1 p-2">
+        {props.onOpenAlignment === undefined ? null : (
+          <button
+            type="button"
+            disabled={props.busy === true}
+            onClick={props.onOpenAlignment}
+            className="flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+          >
+            <Icon name="auto_fix_high" size={14} />
+            <span className="truncate">上下游联动对齐</span>
+          </button>
+        )}
         {ordered.map((action) => {
           const label = ACTION_LABEL[action.kind] ?? action.label;
           const destructive = action.kind === 'disconnect';

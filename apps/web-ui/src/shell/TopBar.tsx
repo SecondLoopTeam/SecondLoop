@@ -55,6 +55,8 @@ export interface TopBarProps {
   onRun(): void;
   onStop(): void;
   onFocusApprovals(): void;
+  /** Opens the unified right-hand 「上下游联动对齐」 drawer from the warning capsule. */
+  onOpenAlignment?(): void;
   onTidy(): void;
   /** False while a local new draft has nothing to lay out yet. */
   canTidy?: boolean;
@@ -203,7 +205,14 @@ export function TopBar(props: TopBarProps) {
       </div>
 
       <div className="flex w-full flex-wrap items-center justify-end gap-1.5 md:ml-auto md:w-auto md:flex-nowrap md:shrink-0">
-        <div className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm min-[1600px]:flex">
+        <button
+          type="button"
+          data-topbar-alignment="true"
+          onClick={() => props.onOpenAlignment?.()}
+          title="打开上下游联动对齐"
+          aria-label={`上下游联动对齐：${String(props.warnings)} 个告警、${String(props.errors)} 个错误`}
+          className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm transition-colors hover:bg-surface disabled:cursor-default min-[1600px]:flex"
+        >
           <span className="flex items-center gap-1 whitespace-nowrap text-warning">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span>{props.warnings} 告警</span>
@@ -213,7 +222,7 @@ export function TopBar(props: TopBarProps) {
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
             <span>{props.errors} 错误</span>
           </span>
-        </div>
+        </button>
 
         {props.trialSlot ?? null}
         <BarButton

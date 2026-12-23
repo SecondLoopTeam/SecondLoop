@@ -741,7 +741,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           <span
             data-definition-stale="true"
             title="新改动已保存，当前显示的还是上次运行结果"
-            className="mt-1.5 inline-flex w-fit max-w-full items-center gap-1 rounded-[4px] border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink"
+            className="mt-1.5 inline-flex w-fit max-w-full items-center gap-1 rounded-[4px] border border-stale/30 bg-stale-soft px-1.5 py-0.5 font-label-sm text-label-sm text-stale-ink"
           >
             <CardIcon name="info" size={12} className="shrink-0" />
             <span className="truncate">定义已更新 · 结果待刷新</span>

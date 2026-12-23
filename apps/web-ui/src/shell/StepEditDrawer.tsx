@@ -1,11 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FieldChange, SkillVariantSnapshot } from '@secondloop/core';
+import type {
+  FieldChange,
+  PortSpec,
+  SkillVariantSnapshot,
+  StepEditAppliedPayload,
+} from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { getWorkbench } from '../api.js';
 import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
 import { useStepEditTaskStream } from './useStepEditTaskStream.js';
-import { formatClock, formatStageDuration, isEmptyChange } from './step-edit-types.js';
+import { formatClock, formatStageDuration, initStepEditView, isEmptyChange } from './step-edit-types.js';
 import type { StepEditStage, StepEditView } from './step-edit-types.js';
+import { alignmentInstruction, alignmentItemSentence } from './step-edit-alignment.js';
+import type { AlignmentItem } from './step-edit-alignment.js';
 
 /**
  * The right-hand 「AI 修改步骤」 drawer (Issue #82 WP2A).
@@ -36,15 +43,42 @@ export interface StepEditDrawerProps {
   nodeId: string;
   nodeLabel: string;
   open: boolean;
+  /** `edit` (the #82 single-step flow) or `alignment` (the Issue #83 unified warning entry). */
+  mode?: 'edit' | 'alignment';
+  /** Prefilled instruction (alignment entries derive one automatically). */
+  initialInstruction?: string;
   /** The draft revision to generate against; fetched from the workbench when omitted. */
   baseRevision?: number;
   /** Operator token; the hook defaults to the injected page token. */
   token?: string;
   examples?: string[];
+  /** The misaligned field groups the alignment view lists (precomputed from `validateTypes`). */
+  alignmentItems?: AlignmentItem[];
+  /** The node id the alignment entry focused (from a card click); highlights one row. */
+  focusAlignmentNodeId?: string;
+  /** Node id → label, used to group the applied-diff view. */
+  nodeLabels?: Readonly<Record<string, string>>;
+  /** Node id → kind, used to group the applied-diff view into 本步 / 产物 / 下游步骤. */
+  nodeKinds?: Readonly<Record<string, string>>;
+  /** The edited step's declared ports, shown in the 「字段声明」 tab. */
+  nodeInputs?: PortSpec[];
+  nodeOutputs?: PortSpec[];
+  /** The sync toggle's initial state (defaults on). */
+  syncDownstream?: boolean;
+  /** A previously applied batch re-opened by 「查看改动」 when no live task is recoverable. */
+  appliedSnapshot?: StepEditAppliedPayload | null;
   onClose(): void;
   onOpenNodeDetail(): void;
-  /** Called after a successful canvas apply, so WP2B can highlight the node and support ⌘Z. */
+  /** Called after a manual preview apply (so WP2B can highlight the node and support ⌘Z). */
   onApplied?(): void;
+  /** Called when an auto-apply batch lands (`applied` event) so the shell reloads + toasts. */
+  onAutoApplied?(payload: StepEditAppliedPayload): void;
+  /** 「仅同步字段声明」 in alignment mode: compute + write the declaration-only mutations (0 LLM). */
+  onFieldSync?(items: AlignmentItem[]): void;
+  /** 「重跑下游刷新产物」 in the applied footer. */
+  onRerunDownstream?(): void;
+  /** 「一键撤销本组联动」 in the applied footer. */
+  onUndoLinked?(): void;
   /**
    * Called immediately whenever the task state may have changed (action success or stream
    * transition), so the canvas badge and mini capsule refresh without waiting for the poll.
@@ -56,6 +90,7 @@ export interface StepEditDrawerViewProps {
   view: StepEditView;
   nodeLabel: string;
   baseRevision: number;
+  mode?: 'edit' | 'alignment';
   busy?: boolean;
   actionError?: string | null;
   streamError?: string | null;
@@ -64,7 +99,22 @@ export interface StepEditDrawerViewProps {
   /** The last apply was refused with a 409 — show the conflict recovery, never overwrite. */
   conflict?: boolean;
   examples?: string[];
+  /** Whether 「同步联动下游步骤和产物」 is on (defaults on). */
+  syncDownstream?: boolean;
+  alignmentItems?: AlignmentItem[];
+  focusAlignmentNodeId?: string;
+  nodeLabels?: Readonly<Record<string, string>>;
+  nodeKinds?: Readonly<Record<string, string>>;
+  nodeInputs?: PortSpec[];
+  nodeOutputs?: PortSpec[];
   onStart(instruction: string): void;
+  /** Start an auto-apply subtree task from the alignment view (✨ AI 自动对齐下游). */
+  onStartAlignment?(instruction: string): void;
+  /** Write the declaration-only mutations for the given alignment items (0 LLM). */
+  onFieldSync?(items: AlignmentItem[]): void;
+  onSyncDownstreamChange?(next: boolean): void;
+  onRerunDownstream?(): void;
+  onUndoLinked?(): void;
   onStop(): void;
   onContinueWith(instruction: string): void;
   onRetry(instruction: string): void;
@@ -648,12 +698,22 @@ function PreviewBody(props: { view: StepEditView }) {
 
 // --- the drawer body ----------------------------------------------------------------------
 
-type DrawerState = 'input' | 'running' | 'preview' | 'empty' | 'stopped' | 'failed' | 'paused' | 'conflict';
+type DrawerState =
+  | 'input'
+  | 'running'
+  | 'preview'
+  | 'empty'
+  | 'stopped'
+  | 'failed'
+  | 'paused'
+  | 'conflict'
+  | 'applied';
 
 function resolveState(view: StepEditView, conflict: boolean): DrawerState {
   if (conflict) return 'conflict';
   if (view.status === 'idle') return 'input';
   if (view.status === 'running') return 'running';
+  if (view.status === 'applied') return 'applied';
   if (view.status === 'ready') return isEmptyChange(view) ? 'empty' : 'preview';
   return view.status;
 }
@@ -667,6 +727,7 @@ const STATE_LABEL: Record<DrawerState, string> = {
   failed: '已中断',
   paused: '修复暂停',
   conflict: '版本冲突',
+  applied: '已联动生效',
 };
 
 function formatFailureTone(state: DrawerState): string {
@@ -679,13 +740,322 @@ const BANNER_COPY: Partial<Record<DrawerState, string>> = {
   failed: '本次 AI 修改执行中断，已保留你的原始指令，可直接重试。',
   paused: '自动修复已暂停，已为你保留当前上下文，可继续尝试修复或调整需求后重试。',
   conflict: '你在画布上的最新改动已保存；本次 AI 修改方案基于旧版本已失效，请重新生成。',
+  applied: '已自动联动生效，整组改动作为一条撤销快照落盘。',
 };
+
+// --- Issue #83 alignment / applied building blocks ---------------------------------------
+
+/** A compact, honest 「同步联动下游」 toggle. Default on; off falls back to #82 single-step. */
+function SyncToggle(props: {
+  value: boolean;
+  onChange?: (next: boolean) => void;
+}) {
+  const { value, onChange } = props;
+  return (
+    <label
+      data-sync-downstream-toggle="true"
+      data-sync-downstream-value={value ? 'on' : 'off'}
+      className="flex cursor-pointer items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface-sunken px-3 py-2"
+    >
+      <span className="min-w-0">
+        <span className="block font-label-md text-label-md text-text-primary">同步联动下游步骤和产物</span>
+        <span className="block font-body-sm text-body-sm text-text-muted">
+          {value ? '开启：一次性自动联动更新本步、下游产物与步骤（含脚本）' : '关闭：仅修改当前步骤（#82 单步预览确认）'}
+        </span>
+      </span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={value}
+        aria-label="同步联动下游步骤和产物"
+        onClick={() => onChange?.(!value)}
+        className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${value ? 'bg-accent-solid' : 'bg-border'}`}
+      >
+        <span
+          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${value ? 'left-[18px]' : 'left-0.5'}`}
+        />
+      </button>
+    </label>
+  );
+}
+
+/** The 「上下游联动对齐」 list, grouped upstream → target, with the two one-click actions. */
+export function AlignmentListView(props: {
+  items: AlignmentItem[];
+  focusNodeId?: string;
+  busy?: boolean;
+  syncDownstream: boolean;
+  onSyncDownstreamChange?: (next: boolean) => void;
+  onStartAlignment?: (instruction: string) => void;
+  onFieldSync?: (items: AlignmentItem[]) => void;
+}) {
+  const { items, focusNodeId } = props;
+  const groups = new Map<string, AlignmentItem[]>();
+  for (const item of items) {
+    const list = groups.get(item.upstreamStepId) ?? [];
+    list.push(item);
+    groups.set(item.upstreamStepId, list);
+  }
+  const artifactItems = items.filter((item) => item.focusKind === 'artifact');
+  const canFieldSync = artifactItems.length > 0;
+
+  return (
+    <div className="flex flex-col gap-3" data-alignment-view="true">
+      <SyncToggle value={props.syncDownstream} onChange={props.onSyncDownstreamChange} />
+
+      <div className="space-y-2 rounded-xl border border-warning-soft bg-warning-soft/30 p-3">
+        <div className="flex items-center gap-1.5 font-label-md text-label-md text-warning-ink">
+          <Icon name="warning" size={16} />
+          <span>{items.length === 0 ? '上下游字段已对齐' : `发现 ${String(items.length)} 处上下游未对齐字段`}</span>
+        </div>
+        {items.length === 0 ? (
+          <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+            当前画布没有需要同步的字段缺口，无需处理。
+          </p>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {[...groups.entries()].map(([upstreamId, group]) => (
+              <div key={upstreamId} data-alignment-group={upstreamId}>
+                <div className="mb-1 font-label-sm text-label-sm text-text-secondary">
+                  上游「{group[0]?.upstreamLabel ?? upstreamId}」
+                </div>
+                <ul className="space-y-1">
+                  {group.map((item) => {
+                    const focused = item.focusNodeId === focusNodeId;
+                    return (
+                      <li
+                        key={item.key}
+                        data-alignment-item={item.key}
+                        data-alignment-focus={focused ? 'true' : undefined}
+                        className={`rounded-lg border px-2 py-1.5 ${focused ? 'border-accent/40 bg-accent-soft/40' : 'border-border/60 bg-surface'}`}
+                      >
+                        <div className="flex items-center gap-1 font-body-sm text-body-sm text-text-primary">
+                          <span className="shrink-0 text-text-muted">
+                            {item.focusKind === 'artifact' ? '→ 产物' : '→ 下游步骤'}
+                          </span>
+                          <span className="min-w-0 truncate">{item.downstreamLabel}</span>
+                        </div>
+                        <div className="mt-0.5 font-mono-sm text-mono-sm text-warning-ink">
+                          缺少 {item.missingFields.join('、')}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {items.length > 0 ? (
+        <div className="flex flex-col gap-1.5">
+          <button
+            type="button"
+            data-alignment-action="ai"
+            disabled={props.busy === true}
+            onClick={() => props.onStartAlignment?.(alignmentInstruction(items, focusNodeId))}
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent-solid font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+          >
+            <Icon name="auto_awesome" size={16} />
+            ✨ AI 自动对齐下游
+          </button>
+          <button
+            type="button"
+            data-alignment-action="field-sync"
+            disabled={props.busy === true || !canFieldSync}
+            title={canFieldSync ? '仅补齐字段声明，不触发任何模型调用' : '当前缺口需要 AI 处理（上游尚未产出这些字段）'}
+            onClick={() => props.onFieldSync?.(artifactItems)}
+            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+          >
+            仅同步字段声明
+          </button>
+          <p className="text-center font-body-sm text-body-sm text-text-muted">
+            次操作只补齐字段声明（0 模型调用、一步撤销），不会重新运行
+          </p>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function portFieldSummary(ports: PortSpec[]): Array<{ slot: string; fields: [string, string][] }> {
+  return ports.map((port) => ({
+    slot: port.slot,
+    fields: Object.entries(port.dataType.requiredFields ?? {}),
+  }));
+}
+
+/** The 「已联动生效 · 改动明细」 body: three lightweight tabs, no stacked duplication. */
+function AppliedBody(props: {
+  view: StepEditView;
+  rootNodeId: string;
+  nodeLabels: Readonly<Record<string, string>>;
+  nodeKinds: Readonly<Record<string, string>>;
+  nodeInputs: PortSpec[];
+  nodeOutputs: PortSpec[];
+  alignmentItems: AlignmentItem[];
+}) {
+  const { view } = props;
+  const applied = view.applied;
+  const [tab, setTab] = useState<'diff' | 'alignment' | 'fields'>('diff');
+  const affected = applied?.affectedNodeIds ?? [];
+  const rootLabel = props.nodeLabels[props.rootNodeId] ?? '本步骤';
+  const artifacts = affected.filter((id) => props.nodeKinds[id] === 'artifact');
+  const steps = affected.filter((id) => props.nodeKinds[id] === 'step' && id !== props.rootNodeId);
+  const hasScripts = (applied?.scriptsPatches ?? []).length > 0;
+  const TABS: Array<{ key: 'diff' | 'alignment' | 'fields'; label: string }> = [
+    { key: 'diff', label: '改动明细' },
+    { key: 'alignment', label: '上下游对齐' },
+    { key: 'fields', label: '字段声明' },
+  ];
+
+  return (
+    <div className="flex flex-col gap-3" data-step-applied="true">
+      <div className="flex items-center gap-1.5 rounded-xl border border-success-soft bg-success-soft/50 px-3 py-2">
+        <Icon name="check_circle" size={16} className="shrink-0 text-success-ink" />
+        <span className="font-label-md text-label-md text-success-ink">
+          已自动生效 · {String(1 + steps.length)} 个步骤 + {String(artifacts.length)} 个产物
+        </span>
+        {hasScripts ? (
+          <span
+            data-scripts-gate-passed="true"
+            className="ml-auto inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 font-label-sm text-label-sm text-success-ink"
+          >
+            <Icon name="verified_user" size={12} />
+            脚本安检已通过
+          </span>
+        ) : null}
+      </div>
+
+      <div role="tablist" className="flex gap-1 rounded-lg bg-surface-sunken p-0.5" data-step-applied-tabs="true">
+        {TABS.map((entry) => (
+          <button
+            key={entry.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === entry.key}
+            data-step-applied-tab={entry.key}
+            onClick={() => setTab(entry.key)}
+            className={`flex-1 rounded-md px-2 py-1 font-label-md text-label-md transition-colors ${
+              tab === entry.key ? 'bg-surface text-text-primary shadow-sm' : 'text-text-secondary hover:text-text-primary'
+            }`}
+          >
+            {entry.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'diff' ? (
+        <div className="flex flex-col gap-3" data-step-applied-panel="diff">
+          <section className="space-y-2 rounded-xl border border-border bg-surface p-3">
+            <div className="font-label-md text-label-md font-semibold text-text-primary">
+              1. 本步 · {rootLabel}
+            </div>
+            <p className="font-body-sm text-body-sm leading-relaxed text-text-primary">
+              {view.summary === '' ? '已完成本步骤的联动修改。' : view.summary}
+            </p>
+            {hasScripts ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-success-soft px-2 py-0.5 font-label-sm text-label-sm text-success-ink">
+                <Icon name="verified_user" size={12} /> 脚本安检通过
+              </span>
+            ) : null}
+          </section>
+          {view.fieldChanges.length > 0 ? <PreviewBody view={{ ...view, summary: '' }} /> : null}
+          {artifacts.length > 0 ? (
+            <section className="space-y-1 rounded-xl border border-border bg-surface p-3" data-step-applied-group="artifacts">
+              <div className="font-label-md text-label-md font-semibold text-text-primary">2. 中间产物</div>
+              <ul className="space-y-1">
+                {artifacts.map((id) => (
+                  <li key={id} className="flex items-center gap-1 font-body-sm text-body-sm text-text-primary">
+                    <Icon name="check" size={13} className="shrink-0 text-success-ink" />
+                    <span className="min-w-0 truncate">「{props.nodeLabels[id] ?? id}」字段已补齐</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {steps.length > 0 ? (
+            <section className="space-y-1 rounded-xl border border-border bg-surface p-3" data-step-applied-group="steps">
+              <div className="font-label-md text-label-md font-semibold text-text-primary">3. 下游步骤</div>
+              <ul className="space-y-1">
+                {steps.map((id) => (
+                  <li key={id} className="flex items-center gap-1 font-body-sm text-body-sm text-text-primary">
+                    <Icon name="check" size={13} className="shrink-0 text-success-ink" />
+                    <span className="min-w-0 truncate">「{props.nodeLabels[id] ?? id}」输入字段与指令已同步</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+        </div>
+      ) : null}
+
+      {tab === 'alignment' ? (
+        <div data-step-applied-panel="alignment">
+          {props.alignmentItems.length === 0 ? (
+            <p className="rounded-lg border border-border bg-surface-sunken px-3 py-2 font-body-sm text-body-sm text-text-secondary">
+              当前画布没有未对齐的字段缺口。
+            </p>
+          ) : (
+            <ul className="space-y-1.5">
+              {props.alignmentItems.map((item) => (
+                <li
+                  key={item.key}
+                  data-step-applied-alignment={item.key}
+                  className="rounded-lg border border-warning-soft bg-warning-soft/30 px-2 py-1.5 font-body-sm text-body-sm text-warning-ink"
+                >
+                  {alignmentItemSentence(item)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+
+      {tab === 'fields' ? (
+        <div className="flex flex-col gap-2" data-step-applied-panel="fields">
+          {[
+            { title: '声明输出字段', ports: props.nodeOutputs },
+            { title: '期望输入字段', ports: props.nodeInputs },
+          ].map((group) => (
+            <section key={group.title} className="rounded-xl border border-border bg-surface p-3">
+              <div className="mb-1.5 font-label-md text-label-md font-semibold text-text-primary">{group.title}</div>
+              {group.ports.length === 0 ? (
+                <p className="font-body-sm text-body-sm text-text-muted">未声明端口</p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {portFieldSummary(group.ports).map((port) => (
+                    <li key={port.slot} className="font-mono-sm text-mono-sm text-text-primary">
+                      <span className="text-text-secondary">{port.slot}: </span>
+                      {port.fields.length === 0
+                        ? '（无字段）'
+                        : port.fields.map(([key, kind]) => `${key}: ${kind}`).join('、')}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const { view, conflict = false } = props;
   const state = resolveState(view, conflict);
   const examples = props.examples ?? DEFAULT_EXAMPLES;
   const busy = props.busy === true;
+  const mode = props.mode ?? 'edit';
+  const isAlignment = mode === 'alignment';
+  const syncDownstream = props.syncDownstream ?? true;
+  const nodeLabels = props.nodeLabels ?? {};
+  const nodeKinds = props.nodeKinds ?? {};
+  const nodeInputs = props.nodeInputs ?? [];
+  const nodeOutputs = props.nodeOutputs ?? [];
+  const alignmentItems = props.alignmentItems ?? [];
 
   // A running task whose event stream dropped looks frozen but is actually retrying; say so
   // instead of leaving the operator thinking it is still progressing.
@@ -698,6 +1068,8 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const [editing, setEditing] = useState(false);
   const [followUpOpen, setFollowUpOpen] = useState(false);
   const [followUpText, setFollowUpText] = useState('');
+  const [appliedFollowUpOpen, setAppliedFollowUpOpen] = useState(false);
+  const [appliedFollowUpText, setAppliedFollowUpText] = useState('');
   const [summaryExpanded, setSummaryExpanded] = useState(false);
   const summaryRef = useRef<HTMLParagraphElement | null>(null);
   const [summaryOverflow, setSummaryOverflow] = useState(false);
@@ -735,7 +1107,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
     props.onStart(trimmed);
   };
 
-  const showInput = state === 'input' || editing;
+  const showInput = !isAlignment && (state === 'input' || editing);
 
   return (
     <aside
@@ -748,7 +1120,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="whitespace-nowrap font-title-md text-title-md text-text-primary">
-            ✨ AI 修改步骤
+            {isAlignment ? '上下游联动对齐' : '✨ AI 修改步骤'}
           </span>
           <span className="truncate rounded bg-surface-sunken px-2 py-0.5 font-label-sm text-label-sm text-text-secondary">
             {props.nodeLabel}
@@ -782,8 +1154,11 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               <div className="mb-3 flex items-start gap-2 rounded-lg border border-border/60 bg-surface-sunken p-3">
                 <Icon name="info" size={16} className="mt-0.5 shrink-0 text-accent-ink" />
                 <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
-                  仅修改当前步骤；如影响下游连线将在预览中标出
+                  默认同步联动下游；关闭后仅修改当前步骤（保持 #82 预览确认）
                 </p>
+              </div>
+              <div className="mb-3">
+                <SyncToggle value={syncDownstream} onChange={props.onSyncDownstreamChange} />
               </div>
               <label
                 className="mb-1.5 block font-label-md text-label-md text-text-primary"
@@ -836,6 +1211,27 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               </button>
             </div>
           </>
+        ) : null}
+
+        {/* ------------------------------ ALIGNMENT ENTRY (Issue #83) ------------------------------ */}
+        {isAlignment && state === 'input' ? (
+          <div className="flex-1 overflow-y-auto p-4">
+            <AlignmentListView
+              items={alignmentItems}
+              {...(props.focusAlignmentNodeId === undefined
+                ? {}
+                : { focusNodeId: props.focusAlignmentNodeId })}
+              busy={busy}
+              syncDownstream={syncDownstream}
+              {...(props.onSyncDownstreamChange === undefined
+                ? {}
+                : { onSyncDownstreamChange: props.onSyncDownstreamChange })}
+              {...(props.onStartAlignment === undefined
+                ? {}
+                : { onStartAlignment: props.onStartAlignment })}
+              {...(props.onFieldSync === undefined ? {} : { onFieldSync: props.onFieldSync })}
+            />
+          </div>
         ) : null}
 
         {/* ------------------------------ RUNNING ------------------------------ */}
@@ -967,6 +1363,100 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
           </>
         ) : null}
 
+        {/* ------------------------------ APPLIED (Issue #83 1B) ------------------------------ */}
+        {state === 'applied' ? (
+          <>
+            <div className="flex-1 overflow-y-auto p-4">
+              <AppliedBody
+                view={view}
+                rootNodeId={view.nodeId}
+                nodeLabels={nodeLabels}
+                nodeKinds={nodeKinds}
+                nodeInputs={nodeInputs}
+                nodeOutputs={nodeOutputs}
+                alignmentItems={alignmentItems}
+              />
+            </div>
+            {appliedFollowUpOpen ? (
+              <div className="shrink-0 space-y-1.5 border-t border-border bg-surface-sunken/60 px-4 py-2.5">
+                <label className="block font-label-sm text-label-sm text-text-secondary">
+                  在本轮联动基础上继续微调
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={appliedFollowUpText}
+                    onChange={(event) => setAppliedFollowUpText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && appliedFollowUpText.trim() !== '' && !busy) {
+                        event.preventDefault();
+                        props.onStart(appliedFollowUpText.trim());
+                        setAppliedFollowUpText('');
+                        setAppliedFollowUpOpen(false);
+                      }
+                    }}
+                    placeholder="例如：再补充视频作者昵称字段…"
+                    className="h-8 flex-1 rounded-lg border border-border bg-surface px-2.5 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent-solid focus:outline-none focus:ring-2 focus:ring-accent-solid/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (appliedFollowUpText.trim() === '' || busy) return;
+                      props.onStart(appliedFollowUpText.trim());
+                      setAppliedFollowUpText('');
+                      setAppliedFollowUpOpen(false);
+                    }}
+                    disabled={busy || appliedFollowUpText.trim() === ''}
+                    title="发送微调指令"
+                    aria-label="发送微调指令"
+                    className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-solid text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+                  >
+                    <Icon name="send" size={16} />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            <div data-step-applied-footer="true" className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border bg-surface px-4 py-3">
+              <button
+                type="button"
+                data-applied-action="rerun-downstream"
+                onClick={props.onRerunDownstream}
+                disabled={busy}
+                className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+              >
+                重跑下游刷新产物
+              </button>
+              <button
+                type="button"
+                data-applied-action="keep"
+                onClick={props.onClose}
+                disabled={busy}
+                className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+              >
+                仅保留修改
+              </button>
+              <button
+                type="button"
+                data-applied-action="undo"
+                onClick={props.onUndoLinked}
+                disabled={busy}
+                className="h-8 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+              >
+                一键撤销本组联动
+              </button>
+              <button
+                type="button"
+                data-applied-action="tweak"
+                onClick={() => setAppliedFollowUpOpen((value) => !value)}
+                disabled={busy}
+                className="h-8 rounded-lg border border-accent-solid bg-accent-soft/40 px-3 font-label-md text-label-md text-accent-ink transition-colors hover:bg-accent-soft disabled:opacity-50"
+              >
+                继续微调
+              </button>
+            </div>
+          </>
+        ) : null}
+
         {/* ------------------------------ EMPTY CHANGE ------------------------------ */}
         {state === 'empty' ? (
           <>
@@ -1034,15 +1524,31 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               <div
                 className={`mb-3 flex items-start gap-2 rounded-xl border p-3 ${formatFailureTone(state)}`}
                 data-step-recovery-banner={state}
+                data-pause-reason={view.pauseReasonType ?? undefined}
               >
                 <Icon
                   name={state === 'failed' ? 'error' : state === 'conflict' ? 'warning' : 'info'}
                   size={18}
                   className="mt-0.5 shrink-0"
                 />
-                <p className="font-body-sm text-body-sm leading-relaxed">
-                  {BANNER_COPY[state] ?? '本次修改未完成。'}
-                </p>
+                <div className="min-w-0 space-y-1">
+                  <p className="font-body-sm text-body-sm leading-relaxed">
+                    {view.pauseReasonType === 'revision_conflict'
+                      ? '你在画布上的最新改动已保存；本次联动基于旧版本已失效，请重新生成。'
+                      : view.pauseReasonType === 'script_gate'
+                        ? '本次联动修改的脚本未通过写前安全安检（连续多轮自动修正仍未通过），未写入任何脚本。'
+                        : (BANNER_COPY[state] ?? '本次修改未完成。')}
+                  </p>
+                  {view.gateSummary !== null && view.gateSummary.failures.length > 0 ? (
+                    <ul data-step-gate-failures="true" className="space-y-0.5">
+                      {view.gateSummary.failures.map((failure, index) => (
+                        <li key={`${failure.gate}-${String(index)}`} className="font-body-sm text-body-sm">
+                          · {failure.script ?? '脚本'}：{failure.message}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
               </div>
               <label
                 className="mb-1.5 block font-label-md text-label-md font-medium text-text-primary"
@@ -1059,14 +1565,25 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               />
             </div>
             <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-4 py-3">
-              <button
-                type="button"
-                onClick={() => setEditing(true)}
-                disabled={busy}
-                className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
-              >
-                返回编辑
-              </button>
+              {isAlignment ? (
+                <button
+                  type="button"
+                  onClick={props.onClose}
+                  disabled={busy}
+                  className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+                >
+                  关闭
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  disabled={busy}
+                  className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+                >
+                  返回编辑
+                </button>
+              )}
               <div className="flex items-center gap-2">
                 {state === 'paused' ? (
                   <button
@@ -1135,6 +1652,37 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       : { onTaskStateChange: props.onTaskStateChange }),
   });
   const [revision, setRevision] = useState<number | null>(props.baseRevision ?? null);
+  const [syncDownstream, setSyncDownstream] = useState<boolean>(props.syncDownstream ?? true);
+
+  // A closed auto-apply task cannot be resumed from `GET /step-edit-tasks` once it is applied;
+  // 「查看改动」 hands the whole batch back so the drawer can still render the applied view.
+  const snapshotView = useMemo<StepEditView | null>(() => {
+    if (props.appliedSnapshot === undefined || props.appliedSnapshot === null) return null;
+    return {
+      ...initStepEditView(props.graphId, props.nodeId),
+      status: 'applied',
+      phase: 'ready',
+      applied: props.appliedSnapshot,
+      summary: props.appliedSnapshot.summary,
+      mutations: props.appliedSnapshot.mutations,
+      fieldChanges: props.appliedSnapshot.fieldChanges ?? [],
+    };
+  }, [props.appliedSnapshot, props.graphId, props.nodeId]);
+  const viewToRender =
+    snapshotView !== null && stream.view.status === 'idle' ? snapshotView : stream.view;
+
+  // Auto-apply (1B): the moment the runner's `applied` event lands, hand the whole batch to the
+  // shell so it reloads the draft, refreshes canUndo and raises the LinkedApplyToast. Keyed by
+  // taskId + revision so a re-render cannot fire it twice, and a fresh task fires it once more.
+  const appliedNotifiedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const applied = stream.view.applied;
+    if (stream.view.status !== 'applied' || applied === null) return;
+    const key = `${stream.view.taskId ?? ''}:${String(applied.revision ?? '')}`;
+    if (appliedNotifiedRef.current === key) return;
+    appliedNotifiedRef.current = key;
+    props.onAutoApplied?.(applied);
+  }, [stream.view.status, stream.view.applied, stream.view.taskId, props]);
 
   // Always read the *current* draft revision fresh from the workbench. Never cache it across a
   // task: after the canvas is edited mid-task, a cached value would seed a new task with a
@@ -1161,21 +1709,50 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
 
   return (
     <StepEditDrawerView
-      view={stream.view}
+      view={viewToRender}
       nodeLabel={props.nodeLabel}
       baseRevision={revision ?? 0}
+      mode={props.mode ?? 'edit'}
       busy={stream.busy}
       actionError={stream.actionError}
       streamError={stream.streamError}
       connected={stream.connected}
       conflict={stream.conflict}
       examples={props.examples}
+      syncDownstream={syncDownstream}
+      onSyncDownstreamChange={setSyncDownstream}
+      {...(props.alignmentItems === undefined ? {} : { alignmentItems: props.alignmentItems })}
+      {...(props.focusAlignmentNodeId === undefined
+        ? {}
+        : { focusAlignmentNodeId: props.focusAlignmentNodeId })}
+      {...(props.nodeLabels === undefined ? {} : { nodeLabels: props.nodeLabels })}
+      {...(props.nodeKinds === undefined ? {} : { nodeKinds: props.nodeKinds })}
+      {...(props.nodeInputs === undefined ? {} : { nodeInputs: props.nodeInputs })}
+      {...(props.nodeOutputs === undefined ? {} : { nodeOutputs: props.nodeOutputs })}
       onStart={(instruction) => {
         void (async () => {
           const base = await fetchCurrentRevision();
-          await stream.start(instruction, base);
+          // With the sync toggle on, the task edits the subtree and auto-applies as one undo
+          // (1B); off keeps the #82 single-step preview flow.
+          await stream.start(instruction, base, {
+            syncDownstream,
+            autoApply: syncDownstream,
+          });
         })();
       }}
+      onStartAlignment={(instruction) => {
+        void (async () => {
+          const base = await fetchCurrentRevision();
+          await stream.start(instruction, base, { syncDownstream: true, autoApply: true });
+        })();
+      }}
+      {...(props.onFieldSync === undefined
+        ? {}
+        : { onFieldSync: (items: AlignmentItem[]) => props.onFieldSync?.(items) })}
+      {...(props.onRerunDownstream === undefined
+        ? {}
+        : { onRerunDownstream: props.onRerunDownstream })}
+      {...(props.onUndoLinked === undefined ? {} : { onUndoLinked: props.onUndoLinked })}
       onStop={() => void stream.stop()}
       onContinueWith={(instruction) => void stream.continueWith(instruction)}
       onRetry={(instruction) => void stream.retry(instruction)}
@@ -1183,7 +1760,10 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
         void (async () => {
           const base = await fetchCurrentRevision();
           await stream.discard();
-          await stream.start(instruction, base);
+          await stream.start(instruction, base, {
+            syncDownstream,
+            autoApply: syncDownstream,
+          });
         })();
       }}
       onDiscard={() => void stream.discard()}

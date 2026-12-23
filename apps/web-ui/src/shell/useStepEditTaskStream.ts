@@ -59,7 +59,11 @@ export interface StepEditController {
   actionError: string | null;
   /** The last apply was refused with a 409 revision conflict — never overwrite the canvas. */
   conflict: boolean;
-  start(instruction: string, baseRevision: number): Promise<void>;
+  start(
+    instruction: string,
+    baseRevision: number,
+    options?: { syncDownstream?: boolean; autoApply?: boolean },
+  ): Promise<void>;
   stop(): Promise<void>;
   continueWith(instruction: string): Promise<void>;
   retry(instruction?: string): Promise<void>;
@@ -133,6 +137,10 @@ export interface CreateStepEditTaskParams {
   nodeId: string;
   instruction: string;
   baseRevision: number;
+  /** Issue #83 1B: edit the current step + its downstream subtree (server-computed). */
+  syncDownstream?: boolean;
+  /** Issue #83 1B: apply the validated batch automatically (single undo) instead of previewing. */
+  autoApply?: boolean;
 }
 
 export function createStepEditTask(
@@ -370,7 +378,11 @@ export function useStepEditTaskStream(
   }, []);
 
   const start = useCallback(
-    async (instruction: string, baseRevision: number) => {
+    async (
+      instruction: string,
+      baseRevision: number,
+      options?: { syncDownstream?: boolean; autoApply?: boolean },
+    ) => {
       setBusy(true);
       setActionError(null);
       setConflict(false);
@@ -379,7 +391,16 @@ export function useStepEditTaskStream(
       baseRevisionRef.current = baseRevision;
       try {
         const { taskId: created } = await createStepEditTask(
-          { graphId, nodeId, instruction, baseRevision },
+          {
+            graphId,
+            nodeId,
+            instruction,
+            baseRevision,
+            ...(options?.syncDownstream === undefined
+              ? {}
+              : { syncDownstream: options.syncDownstream }),
+            ...(options?.autoApply === undefined ? {} : { autoApply: options.autoApply }),
+          },
           basePath,
           token,
         );

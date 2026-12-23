@@ -16,7 +16,7 @@ import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
  * - a step's field-gap strip and an artifact's 「告警」 badge both route to `onOpenAlignment`,
  *   with the old callbacks kept as a fallback for shells that have not wired the drawer yet;
  * - the field-gap copy names every missing field, never truncated;
- * - a stale artifact shows the gentle 3A mark on the accent token.
+ * - a stale artifact shows the gentle 3A mark on the indigo stale token.
  */
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -225,12 +225,13 @@ describe('artifact card warning entries → onOpenAlignment', () => {
 });
 
 describe('artifact card 3A definition-stale mark', () => {
-  it('renders the gentle mark on the accent token only when stale', () => {
+  it('renders the gentle mark on the indigo stale token only when stale', () => {
     const stale = renderStatic(runtime(), artifactEl(artifactData({ definitionStale: true })));
     expect(stale).toContain('data-definition-stale="true"');
     expect(stale).toContain('定义已更新 · 结果待刷新');
-    expect(stale).toContain('bg-accent-soft');
-    expect(stale).toContain('text-accent-ink');
+    // Issue #83 3A: indigo `--sl-stale-*`, kept distinct from the accent primary action.
+    expect(stale).toContain('bg-stale-soft');
+    expect(stale).toContain('text-stale-ink');
     // It is not a type warning, so the card stays valid and draws no warning badge.
     expect(stale).not.toContain('>告警<');
 

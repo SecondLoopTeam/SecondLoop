@@ -1,0 +1,26 @@
+{
+  "targetType": "web",
+  "name": "issue83-alignment-entries",
+  "description": "Issue #83 阶段2 前端验收：①四入口收口统一右侧全高抽屉 alignment 视图（顶栏告警胶囊 / 步骤告警条 / 产物告警按钮 / 连线告警），列表按上游→产物/下游分组列出全部缺口字段，提供『✨ AI 自动对齐下游』与『仅同步字段声明』两档；②『同步联动下游步骤和产物』开关默认开启，在 edit 输入态与 alignment 视图均可见；③节点抽屉『设置与指令』补齐对称的『声明输出字段』编辑器。前置：graphId=wf-issue83-e2e（step scrape『抓取主页视频点赞数』输出新增 videos[].link，下游产物 report『点赞数报告』未同步，形成 fields 警告）。扫码/右键类入口 ux-audit 无法执行，另见报告。",
+  "url": "{{baseUrl}}/?graph=wf-issue83-e2e",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=wf-issue83-e2e" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "step-gap-entry-visible", "action": "assert", "expect": { "visible": "[data-field-gap-warning=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "open-alignment-from-step", "action": "click", "target": "[data-field-gap-warning=\"true\"]" },
+    { "name": "drawer-settle", "action": "wait", "ms": 800 },
+    { "name": "alignment-view", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"input\"] [data-alignment-view=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "two-actions", "action": "assert", "expect": { "visible": "[data-alignment-action=\"ai\"]" } },
+    { "name": "field-sync-action", "action": "assert", "expect": { "visible": "[data-alignment-action=\"field-sync\"]" } },
+    { "name": "sync-toggle-on", "action": "assert", "expect": { "visible": "[data-sync-downstream-toggle=\"true\"][data-sync-downstream-value=\"on\"]" } },
+    { "name": "close-drawer", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button[aria-label=\"收起不中断\"]" },
+    { "name": "close-settle", "action": "wait", "ms": 500 },
+    { "name": "open-node-detail", "action": "click", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "detail-settle", "action": "wait", "ms": 800 },
+    { "name": "to-settings-tab", "action": "click", "target": "设置与指令" },
+    { "name": "settings-settle", "action": "wait", "ms": 600 },
+    { "name": "output-editor", "action": "assert", "expect": { "visible": "[data-port-fields-editor=\"true\"][aria-label=\"声明输出字段\"]" }, "screenshot": "viewport" },
+    { "name": "input-editor-symmetric", "action": "assert", "expect": { "visible": "[data-port-fields-editor=\"true\"][aria-label=\"期望输入字段\"]" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}
