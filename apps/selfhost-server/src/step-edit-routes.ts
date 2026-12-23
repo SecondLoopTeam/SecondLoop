@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { StepEditStreamEvent, StepEditTask } from '@secondloop/core';
 import { scrubRunText } from '@secondloop/adapters-selfhost';
-import { STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
+import { STEP_EDIT_ACTIVE_STATUSES, STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { runStepEditJob } from './step-edit-runner.js';
 
@@ -21,7 +21,13 @@ interface CreateStepEditTaskBody {
   baseRevision?: unknown;
 }
 
-const TERMINAL_STATUSES = ['ready', 'stopped', 'failed', 'applied', 'abandoned', 'expired'];
+/**
+ * The statuses `POST /stop` cannot (and must not) change — already permanently settled. Any other
+ * status (including `ready`, `paused_repair`, `queued`, `stopping`) is stoppable. `ready` used to be
+ * listed here, which made stopping a preview a silent no-op that leaked the `(graph, node)` slot
+ * (P1-1).
+ */
+const UNSTOPPABLE_STATUSES: readonly string[] = ['stopped', 'failed', 'applied', 'abandoned', 'expired'];
 
 /** A lite row for the badge / mini-capsule / refresh-recovery list — no draft payload. */
 interface StepEditTaskListView {
@@ -54,6 +60,15 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return { identity: null, response: context.json({ error: 'unauthorized' }, 401) };
     }
     return { identity, response: null };
+  };
+
+  /** Postgres unique-violation code, whether drizzle wraps the driver error or not. */
+  const isUniqueViolation = (error: unknown): boolean => {
+    if (typeof error !== 'object' || error === null) return false;
+    const direct = (error as { code?: unknown }).code;
+    if (direct === '23505') return true;
+    const cause = (error as { cause?: { code?: unknown } }).cause;
+    return cause !== undefined && cause !== null && cause.code === '23505';
   };
 
   /** Load a task enforcing this deployment's workspace boundary. */
@@ -99,7 +114,11 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     if (!Number.isInteger(baseRevision)) return c.json({ error: 'baseRevision required' }, 400);
 
     // Idempotent focus (never a 409): one active task per (graph, node) — reuse the running one.
-    const existing = await deps.stepEditTasks.loadActiveByNode(graphId, nodeId);
+    const existing = await deps.stepEditTasks.loadActiveByNode(
+      deps.config.workspaceId,
+      graphId,
+      nodeId,
+    );
     if (existing !== null) return c.json({ taskId: existing.id, status: existing.status }, 202);
 
     let task: StepEditTask;
@@ -113,9 +132,12 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       });
     } catch (error: unknown) {
       // A concurrent create won the partial-unique-index race: focus its task instead of erroring.
-      const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-      if (code === '23505') {
-        const racer = await deps.stepEditTasks.loadActiveByNode(graphId, nodeId);
+      if (isUniqueViolation(error)) {
+        const racer = await deps.stepEditTasks.loadActiveByNode(
+          deps.config.workspaceId,
+          graphId,
+          nodeId,
+        );
         if (racer !== null) return c.json({ taskId: racer.id, status: racer.status }, 202);
       }
       throw error;
@@ -138,7 +160,7 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
     const graphId = (c.req.query('graphId') ?? '').trim();
     if (graphId === '') return c.json({ error: 'graphId required' }, 400);
-    const tasks = await deps.stepEditTasks.listActiveByGraph(graphId);
+    const tasks = await deps.stepEditTasks.listActiveByGraph(deps.config.workspaceId, graphId);
     return c.json(tasks.map(toList));
   });
 
@@ -241,23 +263,40 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     const task = await loadTask(c.req.param('id'));
     if (task === null) return c.json({ error: 'not found' }, 404);
 
+    // Already permanently settled: report the REAL status instead of lying `stopped` (P1-1).
+    if (UNSTOPPABLE_STATUSES.includes(task.status)) {
+      return c.json({ ok: true, status: task.status });
+    }
+
     // Abort the live upstream call (if any); the runner turns that into a `stopped` event.
     await deps.stepEditTasks.requestStop(task.id);
+
     if (deps.stepEditTasks.hasActiveController(task.id)) {
-      await deps.stepEditTasks.updateStatus(task.id, 'stopping', {});
-      return c.json({ ok: true, status: 'stopping' });
+      // A live runner owns the terminal transition, so we only move it to `stopping` from an
+      // in-flight state. If it already settled between the check and this write, the conditional
+      // update is a no-op and we return the real status rather than resurrecting it (P0-2).
+      const moved = await deps.stepEditTasks.updateStatusIf(task.id, 'stopping', ['queued', 'running']);
+      const current = moved ? null : await deps.stepEditTasks.load(task.id);
+      return c.json({ ok: true, status: moved ? 'stopping' : (current?.status ?? task.status) });
     }
-    // No live runner (a `ready` preview, or a queued task whose runner never started):
-    // settle it directly so nothing is left hanging.
-    if (!TERMINAL_STATUSES.includes(task.status)) {
+
+    // No live runner (a `ready` preview, a `paused_repair`, or a queued task whose runner never
+    // started): settle it directly and release the single-active slot. Conditional so an already
+    // terminal row is never rewritten.
+    const settled = await deps.stepEditTasks.updateStatusIf(
+      task.id,
+      'stopped',
+      STEP_EDIT_ACTIVE_STATUSES,
+      { expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS },
+    );
+    if (settled) {
       await deps.stepEditEvents
-        .append(task.id, { kind: 'stopped', phase: 'ready', payload: {} })
+        .append(task.id, { kind: 'stopped', phase: 'stopped', payload: {} })
         .catch(() => undefined);
-      await deps.stepEditTasks.updateStatus(task.id, 'stopped', {
-        expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
-      });
+      return c.json({ ok: true, status: 'stopped' });
     }
-    return c.json({ ok: true, status: 'stopped' });
+    const current = await deps.stepEditTasks.load(task.id);
+    return c.json({ ok: true, status: current?.status ?? task.status });
   });
 
   api.post('/step-edit-tasks/:id/continue', async (c) => {
@@ -268,19 +307,37 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
 
     const body = (await c.req.json().catch(() => ({}))) as { instruction?: unknown };
     const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
-    if (instruction === '') return c.json({ error: 'instruction required' }, 400);
+    // A `paused_repair` task may be resumed with no new instruction (just "try to repair again")
+    // using the recorded pause reason as the initial repair hint; a `ready` continue still needs
+    // the next round's instruction (P1-2).
+    const wasPaused = task.status === 'paused_repair';
+    if (instruction === '' && !wasPaused) return c.json({ error: 'instruction required' }, 400);
 
-    // Atomic claim: two concurrent continues cannot both start a runner.
-    const claimed = await deps.stepEditTasks.claimForContinue(task.id, instruction);
+    // Atomic claim: two concurrent continues cannot both start a runner. For a `ready` continue the
+    // claim APPENDS the new instruction to the persisted one so the first round's request survives;
+    // for a paused resume with no new instruction it keeps the existing accumulated instruction.
+    const claimed = await deps.stepEditTasks.claimForContinue(
+      task.id,
+      instruction === '' ? undefined : instruction,
+    );
     if (claimed === null) {
       const current = await deps.stepEditTasks.load(task.id);
-      if (current !== null && (current.status === 'running' || current.status === 'queued' || current.status === 'stopping')) {
+      if (
+        current !== null &&
+        (current.status === 'running' || current.status === 'queued' || current.status === 'stopping')
+      ) {
         return c.json({ error: '任务正在进行中' }, 409);
       }
-      return c.json({ error: '仅可继续已就绪的修改任务' }, 400);
+      return c.json({ error: '仅可继续已就绪或已暂停的修改任务' }, 400);
     }
 
-    void runStepEditJob({ task: claimed, deps }).catch(() => undefined);
+    // On a paused resume, seed the first round's repair hint from the recorded pause reason.
+    const initialRepair = wasPaused ? (task.prevDraftSummary?.summary ?? task.instruction) : undefined;
+    void runStepEditJob({
+      task: claimed,
+      deps,
+      ...(initialRepair === undefined || initialRepair === '' ? {} : { initialRepair }),
+    }).catch(() => undefined);
     return c.json({ taskId: claimed.id }, 202);
   });
 
@@ -297,11 +354,32 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
         : undefined;
 
     // Atomic claim: retry resets round 0 with a cleared draft so a stale graph cannot bias the
-    // model; a concurrent retry cannot start a second runner.
-    const claimed = await deps.stepEditTasks.claimForRetry(task.id, instruction);
+    // model; a concurrent retry cannot start a second runner. If another task already occupies
+    // this (graph, node) active slot the partial unique index throws 23505 — surface it as a 409
+    // with the live task id instead of an uncaught 500 (P1-3).
+    let claimed: StepEditTask | null;
+    try {
+      claimed = await deps.stepEditTasks.claimForRetry(task.id, instruction);
+    } catch (error: unknown) {
+      if (isUniqueViolation(error)) {
+        const active = await deps.stepEditTasks.loadActiveByNode(
+          deps.config.workspaceId,
+          task.graphId,
+          task.nodeId,
+        );
+        return c.json(
+          { error: '该步骤已有进行中的修改任务，无法重试', ...(active === null ? {} : { taskId: active.id }) },
+          409,
+        );
+      }
+      throw error;
+    }
     if (claimed === null) {
       const current = await deps.stepEditTasks.load(task.id);
-      if (current !== null && (current.status === 'running' || current.status === 'queued' || current.status === 'stopping')) {
+      if (
+        current !== null &&
+        (current.status === 'running' || current.status === 'queued' || current.status === 'stopping')
+      ) {
         return c.json({ error: '任务正在进行中，无法重试' }, 409);
       }
       return c.json({ error: '当前任务状态不可重试' }, 400);
@@ -325,16 +403,25 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     // `applied` / `abandoned` are BOTH outside the partial-unique-index statuses, so either one
     // releases the (graph, node) active slot — a refresh can no longer resurrect the old preview.
     if (body.outcome === 'applied') {
-      await deps.stepEditTasks.updateStatus(task.id, 'applied', {
+      // Only a `ready` preview may be applied; a concurrent stop/discard/resume must not be
+      // overwritten. Conditional so a terminal row is never resurrected (P0-3).
+      const applied = await deps.stepEditTasks.updateStatusIf(task.id, 'applied', ['ready'], {
         expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
       });
+      if (!applied) {
+        const current = await deps.stepEditTasks.load(task.id);
+        return c.json({ error: '仅可从已就绪的预览应用', status: current?.status ?? task.status }, 409);
+      }
       await deps.stepEditEvents
         .append(task.id, { kind: 'settled', phase: 'ready', payload: { reason: 'applied' } })
         .catch(() => undefined);
       return c.json({ ok: true, status: 'applied' });
     }
 
-    await deps.stepEditTasks.updateStatus(task.id, 'abandoned', {
+    // `discard` MUST abort any in-flight run first, otherwise the runner keeps streaming and its
+    // late callbacks would resurrect the abandoned task or collide with the unique index (P0-3).
+    await deps.stepEditTasks.requestStop(task.id);
+    await deps.stepEditTasks.updateStatusIf(task.id, 'abandoned', STEP_EDIT_ACTIVE_STATUSES, {
       expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
     });
     return c.json({ ok: true, status: 'abandoned' });

@@ -15,14 +15,23 @@ import type { GraphMutation } from './mutation.js';
  *   + 相邻节点」这一小范围上下文，而不是整张图。
  */
 
-/** 单步修改任务的整体阶段（只反映真实后端事件，绝不伪造百分比/ETA）。 */
+/**
+ * 单步修改任务的整体阶段（只反映真实后端事件，绝不伪造百分比/ETA）。
+ *
+ * 除了进行中的阶段，`failed` / `stopped` / `paused_repair` 也是真实存在的阶段：终态事件必须
+ * 带上准确阶段，而不是统统一律发 `ready`，否则前端的阶段条会把「已失败/已停止/已暂停」渲染成
+ * 「已就绪」，误导操作者。
+ */
 export type StepEditPhase =
   | 'loading_capabilities'
   | 'drafting'
   | 'validating'
   | 'repairing'
   | 'finalizing'
-  | 'ready';
+  | 'ready'
+  | 'failed'
+  | 'stopped'
+  | 'paused_repair';
 
 /**
  * 单步修改事件种类，对齐 #35 `BuildEvent` 的取词，并补充 `model_notice`。
@@ -100,6 +109,10 @@ export interface StepEditDraftReadyPayload {
 export interface StepEditValidationPayload {
   ok: boolean;
   issues: string[];
+  /** 本轮为零基/一基轮次计数（runner 实际发出，供前端对齐轮次条）。 */
+  round?: number;
+  /** 本轮失败的具体原因（人话），通过时为 `undefined`。 */
+  reason?: string;
 }
 
 export interface StepEditRepairRoundPayload {
@@ -134,6 +147,8 @@ export interface StepEditPausedPayload {
 export interface StepEditSettledPayload {
   durationMs?: number;
   repairRounds?: number;
+  /** 收尾原因（如 `applied`），让前端区分「成功应用」与普通结束。 */
+  reason?: string;
 }
 
 /**

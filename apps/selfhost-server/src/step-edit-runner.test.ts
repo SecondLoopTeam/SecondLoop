@@ -268,8 +268,104 @@ describe('step-edit runner — real event stream (Seam 1)', () => {
       expect(stopped.status).toBe('stopped');
       const events = await harness.bus.replayAfterSeq(task.id, 0);
       expect(kinds(events)).toContain('stopped');
+      // P2-3: the terminal `stopped` event carries the accurate phase, not a misleading `ready`.
+      expect(events.find((event) => event.kind === 'stopped')?.phase).toBe('stopped');
       // No draft_ready for an aborted run.
       expect(kinds(events)).not.toContain('draft_ready');
+      harness.deps.stepEditEvents.closeAll();
+    });
+  }, 30_000);
+
+  it('reports a failed run with an accurate `failed` phase (P2-3)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        // Empty upstream output is an outright failure, not a repairable draft.
+        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 'write-note',
+        instruction: '随便改改',
+        baseRevision: 1,
+      });
+      await runStepEditJob({ task, deps: harness.deps });
+      await waitFor(harness.store, task.id, (t) => t.status === 'failed');
+      const events = await harness.bus.replayAfterSeq(task.id, 0);
+      const failed = events.find((event) => event.kind === 'failed');
+      expect(failed?.phase).toBe('failed');
+      harness.deps.stepEditEvents.closeAll();
+    });
+  }, 30_000);
+
+  it('throttles content deltas instead of inserting one event per token (P2-2)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async (params: any) => {
+          // 100 rapid single-char deltas inside one round (all within the 200ms window).
+          for (let i = 0; i < 100; i += 1) await params.onDelta?.('x');
+          return { outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage };
+        },
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 'write-note',
+        instruction: '写长一点',
+        baseRevision: 1,
+      });
+      await runStepEditJob({ task, deps: harness.deps });
+      await waitFor(harness.store, task.id, (t) => t.status === 'ready');
+
+      const events = await harness.bus.replayAfterSeq(task.id, 0);
+      const deltas = events.filter((event) => event.kind === 'content_delta');
+      // Far fewer INSERTs than tokens, but the received characters are all still accounted for.
+      expect(deltas.length).toBeLessThan(100);
+      const totalChars = deltas.reduce(
+        (sum, event) => sum + ((event.payload as { chars: number }).chars ?? 0),
+        0,
+      );
+      expect(totalChars).toBe(100);
+      harness.deps.stepEditEvents.closeAll();
+    });
+  }, 30_000);
+
+  it('persists only the gated draft on a paused_repair, never the raw finalMutations (P1-5)', async () => {
+    await withDb(async (db) => {
+      // The model keeps proposing the same invalid batch (outputs removed → dangling edge) that also
+      // writes a model slot claiming `user_selected`. The gated draft rewrites that source to
+      // `agent_recommended`; the raw `result.finalMutations` would keep `user_selected`. Two identical
+      // failing rounds trigger `paused_duplicate`.
+      const reply = {
+        summary: '试图改坏输出端口',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'write-note',
+            patch: { outputs: [], models: { llm: { modelId: 'model-2', source: 'user_selected' } } },
+          },
+        ],
+      };
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(reply), usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 'write-note',
+        instruction: '试试',
+        baseRevision: 1,
+      });
+      await runStepEditJob({ task, deps: harness.deps });
+      const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+      const draft = (paused.lastValidDraft ?? []) as Array<{
+        kind: string;
+        patch?: { models?: { llm?: { source?: string } } };
+      }>;
+      const first = draft[0];
+      expect(first?.kind).toBe('updateStep');
+      // `agent_recommended` proves the persisted draft is the gated one, not the raw `user_selected`.
+      expect(first?.patch?.models?.llm?.source).toBe('agent_recommended');
       harness.deps.stepEditEvents.closeAll();
     });
   }, 30_000);

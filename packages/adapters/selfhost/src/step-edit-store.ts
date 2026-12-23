@@ -17,6 +17,8 @@ import {
   listActiveStepEditTasks,
   pruneStepEditTasks,
   updateStepEditTask,
+  updateStepEditTaskIfActive,
+  updateStepEditTaskStatusIf,
 } from '@secondloop/db';
 
 /**
@@ -42,6 +44,27 @@ export interface SelfhostStepEditTaskStore extends StepEditTaskStore {
   releaseAbortController(taskId: string, controller: AbortController): void;
   /** Fail every in-flight task a process restart orphaned; returns the affected ids. */
   recoverStale(reason: string, nowMs: number): Promise<string[]>;
+  /**
+   * Guarded progress transition: only fires while the task is not already terminal. Returns whether
+   * the row was actually written. Used by the runner so a late callback cannot resurrect a task a
+   * concurrent `finalize(discard)`/`stop` already settled (Issue #82 P0-3).
+   */
+  updateStatusIfActive(
+    taskId: string,
+    status: StepEditTaskStatus,
+    patch?: StepEditTaskPatch,
+  ): Promise<boolean>;
+  /**
+   * Guarded status transition: only fires while the task's current status is one of `fromStatuses`.
+   * Returns whether the row was actually written. Used by `POST /stop` so it never overwrites a
+   * terminal row (Issue #82 P0-2).
+   */
+  updateStatusIf(
+    taskId: string,
+    status: StepEditTaskStatus,
+    fromStatuses: readonly StepEditTaskStatus[],
+    patch?: StepEditTaskPatch,
+  ): Promise<boolean>;
 }
 
 export interface SelfhostStepEditTaskStoreOptions {
@@ -64,15 +87,19 @@ export function createSelfhostStepEditTaskStore(
       return await getStepEditTask(db, taskId);
     },
 
-    async loadActiveByNode(graphId: string, nodeId: string): Promise<StepEditTask | null> {
-      return await findActiveStepEditTaskByNode(db, graphId, nodeId);
+    async loadActiveByNode(
+      workspaceId: string,
+      graphId: string,
+      nodeId: string,
+    ): Promise<StepEditTask | null> {
+      return await findActiveStepEditTaskByNode(db, workspaceId, graphId, nodeId);
     },
 
-    async listActiveByGraph(graphId: string): Promise<StepEditTask[]> {
-      return await listActiveStepEditTasks(db, graphId);
+    async listActiveByGraph(workspaceId: string, graphId: string): Promise<StepEditTask[]> {
+      return await listActiveStepEditTasks(db, workspaceId, graphId);
     },
 
-    async claimForContinue(taskId: string, instruction: string): Promise<StepEditTask | null> {
+    async claimForContinue(taskId: string, instruction?: string): Promise<StepEditTask | null> {
       const claimed = await claimStepEditTaskForContinue(db, taskId, instruction, Date.now());
       if (claimed !== null) {
         // A fresh cycle: drop any stale stop intent/controller so the new runner is not
@@ -98,6 +125,23 @@ export function createSelfhostStepEditTaskStore(
       patch?: StepEditTaskPatch,
     ): Promise<void> {
       await updateStepEditTask(db, taskId, status, patch, Date.now());
+    },
+
+    async updateStatusIfActive(
+      taskId: string,
+      status: StepEditTaskStatus,
+      patch?: StepEditTaskPatch,
+    ): Promise<boolean> {
+      return await updateStepEditTaskIfActive(db, taskId, status, patch, Date.now());
+    },
+
+    async updateStatusIf(
+      taskId: string,
+      status: StepEditTaskStatus,
+      fromStatuses: readonly StepEditTaskStatus[],
+      patch?: StepEditTaskPatch,
+    ): Promise<boolean> {
+      return await updateStepEditTaskStatusIf(db, taskId, status, fromStatuses, patch, Date.now());
     },
 
     async requestStop(taskId: string): Promise<void> {

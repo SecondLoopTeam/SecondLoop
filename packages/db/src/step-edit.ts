@@ -98,9 +98,10 @@ export async function getStepEditTask(db: StepEditDb, id: string): Promise<StepE
   return row === undefined ? null : toRecord(row);
 }
 
-/** The single live task for a `(graph, node)` (partial-unique-index invariant), or null. */
+/** The single live task for a `(graph, node)` within one workspace (partial-unique-index invariant), or null. */
 export async function findActiveStepEditTaskByNode(
   db: StepEditDb,
+  workspaceId: string,
   graphId: string,
   nodeId: string,
 ): Promise<StepEditTask | null> {
@@ -109,6 +110,7 @@ export async function findActiveStepEditTaskByNode(
     .from(stepEditTasks)
     .where(
       and(
+        eq(stepEditTasks.workspaceId, workspaceId),
         eq(stepEditTasks.graphId, graphId),
         eq(stepEditTasks.nodeId, nodeId),
         inArray(stepEditTasks.status, [...STEP_EDIT_ACTIVE_STATUSES]),
@@ -127,6 +129,7 @@ export async function findActiveStepEditTaskByNode(
  */
 export async function listActiveStepEditTasks(
   db: StepEditDb,
+  workspaceId: string,
   graphId: string,
 ): Promise<StepEditTask[]> {
   const now = Date.now();
@@ -135,6 +138,7 @@ export async function listActiveStepEditTasks(
     .from(stepEditTasks)
     .where(
       and(
+        eq(stepEditTasks.workspaceId, workspaceId),
         eq(stepEditTasks.graphId, graphId),
         notInArray(stepEditTasks.status, [...TERMINAL_HIDDEN_STATUSES]),
         or(isNull(stepEditTasks.expiresAt), gt(stepEditTasks.expiresAt, now)),
@@ -144,14 +148,12 @@ export async function listActiveStepEditTasks(
   return rows.map(toRecord);
 }
 
-/** Apply a status transition plus the narrow counter/pointer patch that rides with it. */
-export async function updateStepEditTask(
-  db: StepEditDb,
-  id: string,
+/** Build the `SET` fields a status transition writes, shared by the unconditional and guarded updates. */
+function stepEditTaskSet(
   status: StepEditTaskStatus,
   patch: StepEditTaskPatch | undefined,
   nowMs: number,
-): Promise<void> {
+): Record<string, unknown> {
   const set: Record<string, unknown> = { status, updatedAt: nowMs };
   if (patch?.round !== undefined) set['round'] = patch.round;
   if (patch?.instruction !== undefined) set['instruction'] = patch.instruction;
@@ -167,24 +169,122 @@ export async function updateStepEditTask(
   if (patch !== undefined && 'expiresAt' in patch) {
     set['expiresAt'] = patch.expiresAt ?? null;
   }
-  await db.update(stepEditTasks).set(set).where(eq(stepEditTasks.id, id));
+  return set;
+}
+
+/** Apply a status transition plus the narrow counter/pointer patch that rides with it. */
+export async function updateStepEditTask(
+  db: StepEditDb,
+  id: string,
+  status: StepEditTaskStatus,
+  patch: StepEditTaskPatch | undefined,
+  nowMs: number,
+): Promise<void> {
+  await db
+    .update(stepEditTasks)
+    .set(stepEditTaskSet(status, patch, nowMs))
+    .where(eq(stepEditTasks.id, id));
 }
 
 /**
- * Atomically claim a `ready` task to continue (round++ handled by the runner via `initialRound`).
- * A conditional `WHERE status = 'ready' RETURNING` stops two concurrent continues from launching
- * two runners. Returns the claimed row, or null when another caller already took it.
+ * Guarded status transition: only fires while the row's current status is one of `fromStatuses`.
+ *
+ * This is the concurrency primitive behind the stop/finalize race fixes (P0-2/P0-3): an operator
+ * `stop` that lands after the runner already settled to a terminal state must never overwrite that
+ * terminal row (which would strand the task in `stopping` and lock the single-active slot forever).
+ * Returns `true` when the row was actually updated.
+ */
+export async function updateStepEditTaskStatusIf(
+  db: StepEditDb,
+  id: string,
+  status: StepEditTaskStatus,
+  fromStatuses: readonly StepEditTaskStatus[],
+  patch: StepEditTaskPatch | undefined,
+  nowMs: number,
+): Promise<boolean> {
+  const rows = await db
+    .update(stepEditTasks)
+    .set(stepEditTaskSet(status, patch, nowMs))
+    .where(and(eq(stepEditTasks.id, id), inArray(stepEditTasks.status, [...fromStatuses])))
+    .returning({ id: stepEditTasks.id });
+  return rows.length > 0;
+}
+
+/**
+ * Guarded progress transition: never resurrects a task that already reached a terminal state.
+ *
+ * Every runner status advance (running → round bump → ready/paused/failed) goes through this so a
+ * late callback after a `finalize(discard)`/`stop` cannot flip a stopped/applied/abandoned/expired
+ * task back to an active one (P0-3). Returns `true` when the row was actually updated.
+ */
+export async function updateStepEditTaskIfActive(
+  db: StepEditDb,
+  id: string,
+  status: StepEditTaskStatus,
+  patch: StepEditTaskPatch | undefined,
+  nowMs: number,
+): Promise<boolean> {
+  const rows = await db
+    .update(stepEditTasks)
+    .set(stepEditTaskSet(status, patch, nowMs))
+    .where(
+      and(
+        eq(stepEditTasks.id, id),
+        notInArray(stepEditTasks.status, [...STEP_EDIT_TERMINAL_GUARD_STATUSES]),
+      ),
+    )
+    .returning({ id: stepEditTasks.id });
+  return rows.length > 0;
+}
+
+/**
+ * Terminal statuses a runner must never overwrite (P0-3). `failed` is included because a failed
+ * task is settled too — a late `running`/`ready` write must not revive it.
+ */
+const STEP_EDIT_TERMINAL_GUARD_STATUSES: readonly StepEditTaskStatus[] = [
+  'stopped',
+  'failed',
+  'applied',
+  'abandoned',
+  'expired',
+];
+
+/**
+ * Atomically claim a `ready` or `paused_repair` task to continue (round++ handled by the runner via
+ * `initialRound`). A conditional `WHERE status IN (...)` RETURNING stops two concurrent continues
+ * from launching two runners. Returns the claimed row, or null when another caller already took it.
+ *
+ * Instruction handling (P1-2):
+ * - a `ready` continue **accumulates** the new instruction onto the persisted one, so a second round
+ *   that starts from the original draft does not lose the first round's request;
+ * - a `paused_repair` continue may omit the instruction (`undefined`), in which case the previous
+ *   accumulated instruction is kept and the caller supplies the pause reason as `initialRepair`.
  */
 export async function claimStepEditTaskForContinue(
   db: StepEditDb,
   id: string,
-  instruction: string,
+  instruction: string | undefined,
   nowMs: number,
 ): Promise<StepEditTask | null> {
+  const set: Record<string, unknown> = {
+    status: 'running',
+    errorCode: null,
+    expiresAt: null,
+    updatedAt: nowMs,
+  };
+  if (instruction !== undefined && instruction !== '') {
+    // Append to the accumulated instruction rather than replacing it (first round's context).
+    set['instruction'] = sql`CASE WHEN ${stepEditTasks.instruction} = '' THEN ${instruction} ELSE ${stepEditTasks.instruction} || chr(10) || ${instruction} END`;
+  }
   const rows = await db
     .update(stepEditTasks)
-    .set({ status: 'running', instruction, errorCode: null, expiresAt: null, updatedAt: nowMs })
-    .where(and(eq(stepEditTasks.id, id), eq(stepEditTasks.status, 'ready')))
+    .set(set)
+    .where(
+      and(
+        eq(stepEditTasks.id, id),
+        inArray(stepEditTasks.status, ['ready', 'paused_repair']),
+      ),
+    )
     .returning();
   const row = rows[0];
   return row === undefined ? null : toRecord(row);

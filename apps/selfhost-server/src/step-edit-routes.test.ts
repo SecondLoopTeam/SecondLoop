@@ -315,4 +315,211 @@ describe('step-edit routes (Seam 3)', () => {
       harness.bus.closeAll();
     });
   }, 30_000);
+
+  it('does not move an already-stopped task back to stopping when a stale controller lingers (P0-2)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: '', usage: emptyUsage }),
+      });
+      // Create directly (no runner), settle it stopped, then leave a controller registered to
+      // emulate the runner having settled a moment before /stop looked.
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '停一下',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'stopped', { expiresAt: Date.now() + 60_000 });
+      const controller = new AbortController();
+      harness.store.registerAbortController(task.id, controller);
+
+      const response = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/stop`, 'POST', {}),
+      );
+      expect(response.status).toBe(200);
+      // The conditional update must NOT clobber the terminal row back to `stopping`.
+      expect(((await response.json()) as { status: string }).status).toBe('stopped');
+      const after = await harness.store.load(task.id);
+      expect(after?.status).toBe('stopped');
+      harness.store.releaseAbortController(task.id, controller);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('stops a ready preview, releases the slot, and the runner never resurrects it (P1-1)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const createBody = { graphId: 'g-1', nodeId: NODE_ID, instruction: '改温暖点', baseRevision: 1 };
+      const created = await harness.app.request(request('/step-edit-tasks', 'POST', createBody));
+      const { taskId } = (await created.json()) as { taskId: string };
+      await waitFor(harness.store, taskId, (task) => task.status === 'ready');
+
+      const stopped = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/stop`, 'POST', {}),
+      );
+      expect(stopped.status).toBe(200);
+      expect(((await stopped.json()) as { status: string }).status).toBe('stopped');
+      await waitFor(harness.store, taskId, (task) => task.status === 'stopped');
+
+      // The single-active slot is released: a fresh create is a NEW task, not the stopped one.
+      const again = await harness.app.request(request('/step-edit-tasks', 'POST', createBody));
+      expect(again.status).toBe(202);
+      expect(((await again.json()) as { taskId: string }).taskId).not.toBe(taskId);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('aborts a running task on finalize(discard) and never revives it (P0-3)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: (params: any) =>
+          new Promise((_resolve, reject) => {
+            const onAbort = (): void =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            if (params.signal?.aborted === true) {
+              onAbort();
+              return;
+            }
+            params.signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+      });
+      const created = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: '长期运行',
+          baseRevision: 1,
+        }),
+      );
+      const { taskId } = (await created.json()) as { taskId: string };
+      const start = Date.now();
+      while (!harness.store.hasActiveController(taskId)) {
+        if (Date.now() - start > 3000) throw new Error('runner never registered a controller');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      const discarded = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/finalize`, 'POST', { outcome: 'discard' }),
+      );
+      expect(discarded.status).toBe(200);
+      expect(((await discarded.json()) as { status: string }).status).toBe('abandoned');
+      // Give the aborted runner a moment to run its catch; it must not flip the task back.
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const after = await harness.store.load(taskId);
+      expect(after?.status).toBe('abandoned');
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('continues a paused_repair task with no new instruction, keeping the accumulated one (P1-2)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      // Create directly so no runner is kicked; then put it in paused_repair with a recorded reason.
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '原始指令：把语气改温暖',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'paused_repair', {
+        round: 1,
+        lastValidDraft: [{ kind: 'updateStep', nodeId: NODE_ID, patch: { config: { tone: 'warm' } } }] as never,
+        prevDraftSummary: { round: 1, summary: '端口类型不匹配，请先补齐输入端口', instruction: '原始指令：把语气改温暖' },
+        expiresAt: null,
+      });
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/continue`, 'POST', {}),
+      );
+      expect(cont.status).toBe(202);
+      const ready = await waitFor(harness.store, task.id, (t) => t.status === 'ready');
+      // The paused resume with no new instruction kept the accumulated original instruction.
+      expect(ready.instruction).toBe('原始指令：把语气改温暖');
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('accumulates the instruction when continuing a ready task (P1-2)', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const created = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: '第一轮：改温暖点',
+          baseRevision: 1,
+        }),
+      );
+      const { taskId } = (await created.json()) as { taskId: string };
+      await waitFor(harness.store, taskId, (task) => task.status === 'ready' && task.round === 1);
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/continue`, 'POST', { instruction: '第二轮：再加一句行动号召' }),
+      );
+      expect(cont.status).toBe(202);
+      const ready2 = await waitFor(
+        harness.store,
+        taskId,
+        (task) => task.status === 'ready' && task.round === 2,
+      );
+      // Both rounds' requests survive (the first is not overwritten by the second).
+      expect(ready2.instruction).toContain('第一轮');
+      expect(ready2.instruction).toContain('第二轮');
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+
+  it('returns 409 (not 500) when retry collides with the (graph,node) active slot (P1-3)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => {
+          calls += 1;
+          return calls === 1
+            ? { outputText: '', usage: emptyUsage }
+            : { outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage };
+        },
+      });
+      // task1 fails (empty reply).
+      const first = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: '会失败',
+          baseRevision: 1,
+        }),
+      );
+      const task1 = ((await first.json()) as { taskId: string }).taskId;
+      await waitFor(harness.store, task1, (task) => task.status === 'failed');
+
+      // task2 takes the same (graph,node) slot and becomes ready.
+      const second = await harness.app.request(
+        request('/step-edit-tasks', 'POST', {
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction: '会成功',
+          baseRevision: 1,
+        }),
+      );
+      const task2 = ((await second.json()) as { taskId: string }).taskId;
+      await waitFor(harness.store, task2, (task) => task.status === 'ready');
+
+      // Retrying task1 tries to move it back to an active status, colliding with task2's slot.
+      const retried = await harness.app.request(
+        request(`/step-edit-tasks/${task1}/retry`, 'POST', {}),
+      );
+      expect(retried.status).toBe(409);
+      const body = (await retried.json()) as { error: string; taskId?: string };
+      expect(body.taskId).toBe(task2);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
 });

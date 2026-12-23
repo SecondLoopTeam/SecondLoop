@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { BlackboardSnapshot, FieldChange, GraphIR, MutateWorkbenchResponse, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { RevisionConflict, mutateDraft } from './workbench-routes.js';
+import { createApiRoutes } from './routes.js';
 
 /**
  * The `origin: 'agent'` safety gate on `/workbench/mutations` (Issue #82 §2) plus the
@@ -205,5 +206,68 @@ describe('workbench agent-origin gate (Issue #82)', () => {
       }),
     ).rejects.toBeInstanceOf(RevisionConflict);
     expect(savedCount()).toBe(0);
+  });
+
+  it('refuses removeNode + addStep of the same id so it cannot bypass user_selected (P0-1)', async () => {
+    const target = step('writer', { models: { llm: { modelId: 'm1', source: 'user_selected' } } });
+    const { deps, savedCount } = makeDeps(graphWith(target));
+    const recreated = step('writer', { models: { llm: { modelId: 'm2', source: 'agent_recommended' } } });
+    await expect(
+      mutateDraft(deps, {
+        mutations: [
+          { kind: 'removeNode', nodeId: 'step-1' },
+          { kind: 'addStep', node: recreated },
+        ],
+        baseRevision: 1,
+        graphId: 'g-1',
+        dryRun: true,
+        origin: 'agent',
+      }),
+    ).rejects.toThrow(/删除并重建|同一节点|手选模型/u);
+    // The bypass never gets to persist or preview: nothing was saved.
+    expect(savedCount()).toBe(0);
+  });
+
+  it('returns modelNotices when an agent batch tried to overwrite a protected slot (P1-4)', async () => {
+    const target = step('writer', { models: { llm: { modelId: 'm1', source: 'user_selected' } } });
+    const { deps } = makeDeps(graphWith(target));
+    const response = await mutateDraft(deps, {
+      mutations: [
+        { kind: 'updateStep', nodeId: 'step-1', patch: { models: { llm: { modelId: 'm2', source: 'agent_recommended' } } } },
+      ],
+      baseRevision: 1,
+      graphId: 'g-1',
+      dryRun: true,
+      origin: 'agent',
+    });
+    // The slot is untouched and a notice tells the drawer why nothing changed.
+    expect(findStep(response.graph).models?.llm?.modelId).toBe('m1');
+    expect(response.modelNotices ?? []).toEqual(
+      expect.arrayContaining([expect.stringContaining('手动指定')]),
+    );
+  });
+
+  it('rejects an invalid origin enum with a 400 at the route boundary (P2-1)', async () => {
+    const { deps } = makeDeps(graphWith(step('writer')));
+    const auth = {
+      verifyRequest: async (req: Request) =>
+        req.headers.get('authorization') === 'Bearer test'
+          ? { actorId: 'operator', workspaceId: 'ws-1', role: 'operator' }
+          : null,
+    };
+    const app = createApiRoutes({ ...deps, auth } as unknown as Dependencies);
+    const response = await app.request(
+      new Request('http://127.0.0.1/workbench/mutations', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test' },
+        body: JSON.stringify({
+          mutations: [{ kind: 'updateStep', nodeId: 'step-1', patch: { label: 'x' } }],
+          baseRevision: 1,
+          // A typo must be a 400, never a silent fall-through to the 'user' channel.
+          origin: 'Agent',
+        }),
+      }),
+    );
+    expect(response.status).toBe(400);
   });
 });

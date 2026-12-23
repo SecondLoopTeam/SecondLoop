@@ -445,6 +445,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
 
     const body = (await c.req.json()) as MutateWorkbenchRequest;
     if (!Array.isArray(body.mutations)) return c.json({ error: 'mutations required' }, 400);
+    // P2-1: validate the origin enum at the boundary. A typo like 'Agent'/'ai' must be a 400, not a
+    // silent fall-through to the 'user' channel that skips the §2 agent-origin safety gate.
+    if (
+      body.origin !== undefined &&
+      body.origin !== 'agent' &&
+      body.origin !== 'user'
+    ) {
+      return c.json({ error: "origin must be 'agent' or 'user'" }, 400);
+    }
 
     try {
       const result: MutateWorkbenchResponse = await mutateDraft(deps, {

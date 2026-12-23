@@ -31,7 +31,9 @@ import {
   ProvenanceError,
   SKILL_EVOLUTION_ROUTES,
   applyMutations,
+  assertNoRemoveReaddSameNode,
   canRun,
+  dropArtifactOnlyMutationsOnSteps,
   enforceStepProvenance,
   isStepNode,
   mergeSharedSettings,
@@ -288,10 +290,20 @@ export async function mutateDraft(
   // preview is exactly a landable batch.
   let modelIndex: StepModelIndex | undefined;
   let workingMutations = params.mutations;
+  let modelNotices: string[] | undefined;
   if (origin === 'agent') {
     const modelContext = await loadAgentModelContext(deps.catalog);
     modelIndex = modelContext.index;
-    const { mutations: stripped } = stripAgentModelSlots(draft.graph, params.mutations, modelIndex);
+    // P1-5/P0-1: apply the SAME pre-gates the proposer runs (drop artifact-only verbs that strict
+    // apply rejects, and refuse a delete+recreate of the same node) so nothing can differ between
+    // the preview and the real apply.
+    const preGated = dropArtifactOnlyMutationsOnSteps(draft.graph, params.mutations);
+    assertNoRemoveReaddSameNode(preGated);
+    const { mutations: stripped, notices } = stripAgentModelSlots(
+      draft.graph,
+      preGated,
+      modelIndex,
+    );
     let gated = stripped;
     try {
       const { provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
@@ -305,6 +317,9 @@ export async function mutateDraft(
       throw error;
     }
     workingMutations = gated;
+    // P1-4: surface which `user_selected` slots were protected so the drawer can render the
+    // 「已保护你的手动指定模型」 notice instead of silently showing no change.
+    if (notices.length > 0) modelNotices = notices;
   }
 
   const applied = applyMutations(
@@ -389,6 +404,7 @@ export async function mutateDraft(
       issues,
       graphIssues,
       ...(fieldChanges === undefined ? {} : { fieldChanges }),
+      ...(modelNotices === undefined ? {} : { modelNotices }),
       canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
       // A preview is not an edit, so the redo cursor cannot have moved: reporting the
       // stored value keeps the button's state honest without a second round trip.
@@ -428,6 +444,7 @@ export async function mutateDraft(
     issues,
     graphIssues,
     ...(fieldChanges === undefined ? {} : { fieldChanges }),
+    ...(modelNotices === undefined ? {} : { modelNotices }),
     canUndo: saved.canUndo,
     // A new edit deletes everything past the cursor, so this is false unless the batch
     // itself was a no-op save.
@@ -452,7 +469,12 @@ function projectEditedStepFieldChanges(
 ): FieldChange[] {
   const touched = new Set<string>();
   for (const mutation of mutations) {
-    if (mutation.kind === 'updateStep' || mutation.kind === 'forkSkillVariant') {
+    if (
+      mutation.kind === 'updateStep' ||
+      mutation.kind === 'forkSkillVariant' ||
+      mutation.kind === 'promoteVariantToSkill' ||
+      mutation.kind === 'exportLightToSkill'
+    ) {
       touched.add(mutation.nodeId);
     } else if (mutation.kind === 'addStep') {
       touched.add(mutation.node.id);

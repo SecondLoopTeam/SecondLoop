@@ -32,11 +32,19 @@ import type { Dependencies } from './deps.js';
 
 const TERMINAL_STATUSES = ['ready', 'stopped', 'failed', 'applied', 'abandoned', 'expired'];
 
+/** Active statuses a runner may settle a stop from (never overwrite a terminal row — P0-3). */
+const RUNNING_STATUSES = ['queued', 'running', 'paused_repair', 'stopping'] as const;
+
 export interface RunStepEditJobParams {
   task: StepEditTask;
   deps: Dependencies;
   /** Caller-owned cancellation (tests may force-abort); the runner also owns its own controller. */
   signal?: AbortSignal;
+  /**
+   * Seed the first round's repair hint (P1-2). Set when resuming a `paused_repair` task so the model
+   * is asked to fix the recorded failure instead of starting blind.
+   */
+  initialRepair?: string;
 }
 
 /** The number of nodes directly connected to `nodeId` (either direction) — the "相邻节点" count. */
@@ -99,37 +107,30 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
 
   const failTask = async (code: string, message: string): Promise<void> => {
     // Never let a late failure overwrite a task the operator already applied / abandoned / stopped.
-    const current = await deps.stepEditTasks.load(taskId).catch(() => null);
-    if (current === null || ['applied', 'abandoned', 'expired', 'stopped'].includes(current.status)) {
-      return;
-    }
-    await emit('failed', 'ready', { code, message: scrubRunText(taskId, message) }).catch(
-      () => undefined,
-    );
-    await deps.stepEditTasks.updateStatus(taskId, 'failed', {
+    const settled = await deps.stepEditTasks.updateStatusIfActive(taskId, 'failed', {
       round: task.round,
       errorCode: code,
       expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
     });
+    if (!settled) return;
+    await emit('failed', 'failed', { code, message: scrubRunText(taskId, message) }).catch(
+      () => undefined,
+    );
   };
 
   // Settle a stopped task exactly once: publish the terminal `stopped` and mark it stopped with a
   // TTL. Used by the early-abort path (a stop that lands before the first round) and by the
   // post-run / catch abort paths, so no abort leaves a task stuck `queued`/`running`.
   const finalizeStopped = async (): Promise<void> => {
-    const current = await deps.stepEditTasks.load(taskId).catch(() => null);
-    if (
-      current !== null &&
-      ['stopped', 'applied', 'abandoned', 'expired'].includes(current.status)
-    ) {
-      return;
-    }
-    await emit('stopped', 'ready', {}).catch(() => undefined);
-    await deps.stepEditTasks.updateStatus(taskId, 'stopped', {
+    // Guarded: a concurrent `finalize(discard)` may already have set `abandoned`, or the operator
+    // may already have stopped it — do not overwrite a terminal row (P0-3).
+    const settled = await deps.stepEditTasks.updateStatusIf(taskId, 'stopped', RUNNING_STATUSES, {
       round: task.round,
       errorCode: null,
       expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
     });
+    if (!settled) return;
+    await emit('stopped', 'stopped', {}).catch(() => undefined);
   };
 
   let contentChars = 0;
@@ -137,6 +138,18 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
   let lastActivityAt = Date.now();
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   const startedAt = Date.now();
+  // P2-2: content deltas are accumulated and flushed at most every ~200ms (mirroring
+  // build-runner) instead of one INSERT per token. Heartbeat counters stay exact.
+  let pendingContentChars = 0;
+  let lastContentEmitAt = Date.now();
+  const flushContentDelta = async (): Promise<void> => {
+    if (pendingContentChars <= 0) return;
+    const chars = pendingContentChars;
+    pendingContentChars = 0;
+    lastContentEmitAt = Date.now();
+    if (aborted()) return;
+    await emit('content_delta', 'drafting', { chars });
+  };
 
   try {
     if (aborted()) {
@@ -155,7 +168,10 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       return;
     }
 
-    await deps.stepEditTasks.updateStatus(taskId, 'running', { errorCode: null, expiresAt: null });
+    await deps.stepEditTasks.updateStatusIfActive(taskId, 'running', {
+      errorCode: null,
+      expiresAt: null,
+    });
 
     // --- Phase 1: read context + available capabilities (honest counts) ---
     await emit('stage', 'loading_capabilities', { status: 'started' });
@@ -198,7 +214,10 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     }
 
     const initialRound = task.round + 1;
-    const previousDraftSummary = task.prevDraftSummary?.summary;
+    const initialRepair = params.initialRepair;
+    // On a paused resume the stored summary is the pause reason (fed via `initialRepair`), so do
+    // not also inject it as the "previous draft summary" — otherwise the model anchors on the error.
+    const previousDraftSummary = initialRepair === undefined ? task.prevDraftSummary?.summary : undefined;
     let latestDraftMutations: GraphMutation[] = [];
 
     const result = await runBuildAgent({
@@ -216,12 +235,18 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       modelContext: agentModels,
       signal: controller.signal,
       initialRound,
+      // Issue #82 P1-5: the single-step runner enforces the same `allowMeta: false` the apply path
+      // (`mutateDraft`) does, so a proposal that merely mentions authoring never diverges from apply.
+      allowMeta: false,
+      ...(initialRepair === undefined || initialRepair === ''
+        ? {}
+        : { initialRepair: scrubRunText(taskId, initialRepair) }),
       ...(previousDraftSummary === undefined || previousDraftSummary === ''
         ? {}
         : { previousDraftSummary: scrubRunText(taskId, previousDraftSummary) }),
       onRoundStarted: async (round) => {
         if (aborted()) return;
-        await deps.stepEditTasks.updateStatus(taskId, 'running', { round });
+        await deps.stepEditTasks.updateStatusIfActive(taskId, 'running', { round });
         await emit('round_started', 'drafting', { round });
       },
       onStage: async (phase, status, detail, durationMs) => {
@@ -241,8 +266,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       onDelta: async (chars) => {
         if (aborted()) return;
         contentChars += chars;
+        pendingContentChars += chars;
         lastActivityAt = Date.now();
-        await emit('content_delta', 'drafting', { chars });
+        if (Date.now() - lastContentEmitAt >= 200) await flushContentDelta();
       },
       onDraft: async (mutations, round) => {
         if (aborted()) return;
@@ -253,6 +279,7 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       },
       onValidation: async (round, ok, conflicts, reason) => {
         if (aborted()) return;
+        await flushContentDelta();
         await emit('validation', 'validating', {
           ok,
           issues: conflicts.map((conflict) => scrubRunText(taskId, conflict)),
@@ -274,6 +301,8 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       clearInterval(heartbeat);
       heartbeat = null;
     }
+    // Flush any residual content received after the last throttled tick (P2-2).
+    await flushContentDelta();
 
     // --- Terminal handling ---
     if (aborted()) {
@@ -312,13 +341,13 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         (reasonType === 'duplicate'
           ? '检测到相邻轮次重复的修复方案，已暂停以免空耗轮次；可继续尝试修复或调整需求后重试。'
           : '连续多轮自动修复仍未通过校验，已暂停；可继续尝试修复或调整需求后重试。');
-      const pausedDraft = scrubRunValue(taskId, result.finalMutations ?? latestDraftMutations);
-      await emit('paused', 'repairing', {
-        round: result.rounds,
-        reasonType,
-        reason: scrubRunText(taskId, reason),
-      });
-      await deps.stepEditTasks.updateStatus(taskId, 'paused_repair', {
+      // P1-5: only ever persist the ALREADY-GATED draft (`latestDraftMutations`, set from
+      // `onDraft` after `enforceStepProvenance` + `resolveAgentModelMutations`).
+      // `result.finalMutations` on a duplicate pause is the raw `sanitized` batch that never went
+      // through those gates, so writing it would poison `last_valid_draft`.
+      const pausedDraft = scrubRunValue(taskId, latestDraftMutations) as GraphMutation[];
+      // Guarded: do not resurrect a task a concurrent stop/discard already settled (P0-3).
+      const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
         round: result.rounds,
         lastValidDraft: pausedDraft,
         prevDraftSummary: {
@@ -328,6 +357,12 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         },
         errorCode: null,
         expiresAt: null,
+      });
+      if (!paused) return;
+      await emit('paused', 'paused_repair', {
+        round: result.rounds,
+        reasonType,
+        reason: scrubRunText(taskId, reason),
       });
       return;
     }
@@ -370,24 +405,29 @@ async function finishReady(
   },
 ): Promise<void> {
   // A `finalize`/stop that landed while the model was finishing must win: never resurrect a
-  // preview for a task the operator already applied / abandoned / stopped.
+  // preview for a task the operator already applied / abandoned / stopped. The guarded update is
+  // the atomic form of that check (P0-3).
   const current = await deps.stepEditTasks.load(taskId).catch(() => null);
-  if (current === null || ['applied', 'abandoned', 'expired', 'stopped'].includes(current.status)) {
+  if (
+    current === null ||
+    ['applied', 'abandoned', 'expired', 'stopped', 'failed'].includes(current.status)
+  ) {
     return;
   }
   const safeMutations = scrubRunValue(taskId, outcome.mutations) as GraphMutation[];
   const summary = scrubRunText(taskId, outcome.summary);
-  await deps.stepEditEvents.append(taskId, {
-    kind: 'draft_ready',
-    phase: 'ready',
-    payload: { mutations: safeMutations, summary },
-  });
-  await deps.stepEditTasks.updateStatus(taskId, 'ready', {
+  const ready = await deps.stepEditTasks.updateStatusIfActive(taskId, 'ready', {
     round: outcome.round,
     lastValidDraft: safeMutations,
     prevDraftSummary: { round: outcome.round, summary, instruction: outcome.instruction },
     errorCode: null,
     // `ready` keeps NO TTL: it is a recoverable pending preview (refresh must resurrect it).
     expiresAt: null,
+  });
+  if (!ready) return;
+  await deps.stepEditEvents.append(taskId, {
+    kind: 'draft_ready',
+    phase: 'ready',
+    payload: { mutations: safeMutations, summary },
   });
 }

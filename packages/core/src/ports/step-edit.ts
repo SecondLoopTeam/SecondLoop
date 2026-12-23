@@ -51,12 +51,12 @@ export interface StepEditTaskPatch {
 export interface StepEditTaskStore {
   create(params: CreateStepEditTaskParams): Promise<StepEditTask>;
   load(taskId: string): Promise<StepEditTask | null>;
-  /** 该步骤当前的活动任务（单活语义，供入口幂等聚焦与徽章恢复）。 */
-  loadActiveByNode(graphId: string, nodeId: string): Promise<StepEditTask | null>;
-  /** 该图中所有活动任务（刷新恢复、徽章、迷你胶囊真源）。 */
-  listActiveByGraph(graphId: string): Promise<StepEditTask[]>;
-  /** `ready → running(round+1)`：携新一轮指令原子领取，返回更新后的任务或 `null`。 */
-  claimForContinue(taskId: string, instruction: string): Promise<StepEditTask | null>;
+  /** 该步骤当前的活动任务（单活语义，供入口幂等聚焦与徽章恢复）。按 workspace 隔离（#81 边界）。 */
+  loadActiveByNode(workspaceId: string, graphId: string, nodeId: string): Promise<StepEditTask | null>;
+  /** 该图中所有活动任务（刷新恢复、徽章、迷你胶囊真源）。按 workspace 隔离（#81 边界）。 */
+  listActiveByGraph(workspaceId: string, graphId: string): Promise<StepEditTask[]>;
+  /** `ready` / `paused_repair → running`：携新一轮指令原子领取（ready 时累加），返回更新后的任务或 `null`。 */
+  claimForContinue(taskId: string, instruction?: string): Promise<StepEditTask | null>;
   /** `stopped/failed/paused_repair → running/queued`：原样或改指令重试，返回更新后的任务或 `null`。 */
   claimForRetry(taskId: string, instruction?: string): Promise<StepEditTask | null>;
   updateStatus(taskId: string, status: StepEditTaskStatus, patch?: StepEditTaskPatch): Promise<void>;

@@ -334,6 +334,13 @@ export interface MutateWorkbenchResponse {
    * instead of a raw mutation list. Optional so every pre-#82 client keeps compiling.
    */
   fieldChanges?: FieldChange[];
+  /**
+   * Human-readable notices for model slots that were protected (P1-4). Present when an
+   * `origin: 'agent'` batch tried to change a slot the operator had marked `user_selected`: the
+   * slot was left untouched and each notice explains which one, so the drawer can render
+   * 「已保护你的手动指定模型」 instead of showing nothing changed.
+   */
+  modelNotices?: string[];
   canUndo: boolean;
   canRedo: boolean;
 }
