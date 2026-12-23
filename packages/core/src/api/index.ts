@@ -30,7 +30,6 @@ export type {
   ListWorkflowsResponse,
   MutateWorkbenchRequest,
   MutateWorkbenchResponse,
-  ScriptsPatch,
   ModelsResponse,
   ModelDefaultsResponse,
   NodeItemsResponse,

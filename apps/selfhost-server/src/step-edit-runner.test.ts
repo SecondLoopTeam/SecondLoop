@@ -35,9 +35,14 @@ function testDatabaseUrl(): string {
 }
 
 async function loadStepEditDdl(): Promise<string[]> {
-  const url = new URL('../../../packages/db/migrations/0025_step_edit_tasks.sql', import.meta.url);
-  const raw = await readFile(url, 'utf8');
-  return raw
+  const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql'];
+  const chunks = await Promise.all(
+    files.map((file) =>
+      readFile(new URL(`../../../packages/db/migrations/${file}`, import.meta.url), 'utf8'),
+    ),
+  );
+  return chunks
+    .join('\n--> statement-breakpoint\n')
     .split(/\n\s*-->\s*statement-breakpoint\s*\n/u)
     .map((statement) => statement.trim())
     .filter((statement) => statement !== '');

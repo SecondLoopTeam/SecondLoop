@@ -1,4 +1,5 @@
 import type {
+  ScriptsPatch,
   StepEditDraftSummary,
   StepEditEvent,
   StepEditStreamEvent,
@@ -24,6 +25,10 @@ export interface CreateStepEditTaskParams {
   instruction: string;
   /** 生成时对照的草稿 revision。 */
   baseRevision: number;
+  /** Issue #83 1B: subtree linkage edit rooted at `nodeId` (default false = #82 single node). */
+  syncDownstream?: boolean;
+  /** Issue #83 1B: auto-apply a clean proposal as one undo batch (default false = #82 preview). */
+  autoApply?: boolean;
 }
 
 /**
@@ -35,7 +40,13 @@ export interface CreateStepEditTaskParams {
 export interface StepEditTaskPatch {
   round?: number;
   instruction?: string;
+  /**
+   * Issue #83 1B: on a CAS conflict the recoverable task records the current draft revision so
+   * a later continue/retry regenerates against the latest canvas instead of the stale one.
+   */
+  baseRevision?: number;
   lastValidDraft?: GraphMutation[] | null;
+  lastValidScriptsPatches?: ScriptsPatch[] | null;
   prevDraftSummary?: StepEditDraftSummary | null;
   errorCode?: string | null;
   /** 终态 TTL（墙钟毫秒）；`null` 清除 TTL（任务仍活动）。 */

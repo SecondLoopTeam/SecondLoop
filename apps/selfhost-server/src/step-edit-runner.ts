@@ -2,19 +2,30 @@ import type {
   BuildPhase,
   GraphIR,
   GraphMutation,
+  ScriptsPatch,
   StepEditEventKind,
+  StepEditGateSummary,
   StepEditPhase,
+  StepEditScriptGateFailure,
   StepEditTask,
 } from '@secondloop/core';
 import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
 import { STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
 import { humanizeAgentError } from './agent-chat.js';
 import { loadAgentModelContext, runBuildAgent } from './agent.js';
+import { applyScriptsPatches, variantGateCandidates } from './linkage-scripts.js';
 import { listSkillCatalog } from './skills.js';
 import {
+  evaluateStaticGates,
+  SkillEvolutionGateError,
+} from './skill-evolve-guard.js';
+import {
+  RevisionConflict,
   loadEnvironmentAndAccountSummaries,
+  mutateDraft,
   readBrowserProfiles,
 } from './workbench-routes.js';
+import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
 import type { Dependencies } from './deps.js';
 
 /**
@@ -31,6 +42,87 @@ import type { Dependencies } from './deps.js';
  */
 
 const TERMINAL_STATUSES = ['ready', 'stopped', 'failed', 'applied', 'abandoned', 'expired'];
+
+/**
+ * Issue #83 2A: the runner's OWN hard cap on targeted script-gate repair rounds. Deliberately
+ * independent of the evolution engine's cross-attempt `repair_brake`: a linkage edit may repair
+ * its scripts at most twice, then it must stop rather than spend more model calls.
+ */
+const MAX_SCRIPT_REPAIR_ROUNDS = 2;
+/** Undo-stack label for a 1B auto-applied linkage batch (one snapshot the operator can revert). */
+const AUTO_APPLY_UNDO_LABEL = 'AI 联动修改';
+
+function formatGateFailure(failure: StepEditScriptGateFailure): string {
+  return failure.script === undefined ? failure.message : `${failure.script}：${failure.message}`;
+}
+
+/** Plain-language reason for a script-gate failure, exact enough for the model to repair. */
+function gateReason(failures: readonly StepEditScriptGateFailure[]): string {
+  return `脚本安检未通过：${failures.map(formatGateFailure).join('；')}`;
+}
+
+/** The targeted repair hint fed back as `initialRepair` on the next model round. */
+function gateRepairHint(failures: readonly StepEditScriptGateFailure[]): string {
+  return [
+    '上一轮联动方案里的伴随脚本没有通过写前静态安检（语法 / 敏感信息）。',
+    ...failures.map((failure) => `- ${formatGateFailure(failure)}`),
+    '请只修复这些脚本问题，返回完整替换的 mutations 与 scriptsPatches；未提及的脚本文件必须保持原样，不要删除，也不要把脚本整包塞进 forkSkillVariant.scripts。',
+  ].join('\n');
+}
+
+function toGateFailures(failures: readonly SkillEvolutionGateFailure[]): StepEditScriptGateFailure[] {
+  return failures.map((failure) => ({
+    gate: failure.gate,
+    ...(failure.script === undefined ? {} : { script: failure.script }),
+    message: failure.message,
+  }));
+}
+
+/**
+ * Run Gate 1 (syntax) + Gate 2 (sensitive) over every variant-touching mutation and script
+ * patch in a linkage candidate. Gate 3 (container self-test) is intentionally not run here.
+ */
+async function evaluateCandidateScriptGate(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  scriptsPatches: readonly ScriptsPatch[],
+): Promise<{ effectiveMutations: GraphMutation[]; failures: StepEditScriptGateFailure[] }> {
+  let effectiveMutations: GraphMutation[];
+  try {
+    effectiveMutations = applyScriptsPatches(mutations, scriptsPatches, graph);
+  } catch (error) {
+    return {
+      effectiveMutations: [...mutations],
+      failures: [
+        {
+          gate: 'structure',
+          message: error instanceof Error ? error.message : String(error),
+        },
+      ],
+    };
+  }
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const candidate of variantGateCandidates(graph, effectiveMutations)) {
+    failures.push(...(await evaluateStaticGates(candidate.proposed, undefined, candidate.previousVariant)));
+  }
+  return { effectiveMutations, failures: toGateFailures(failures) };
+}
+
+/** Every node a 1B batch touched, for the drawer's "受影响节点" list. */
+function affectedNodeIds(
+  mutations: readonly GraphMutation[],
+  scriptsPatches: readonly ScriptsPatch[],
+  autoSynced: readonly { artifactId: string }[],
+): string[] {
+  const ids = new Set<string>();
+  for (const mutation of mutations) {
+    if (mutation.kind === 'addStep' || mutation.kind === 'addArtifact') ids.add(mutation.node.id);
+    else if ('nodeId' in mutation && typeof mutation.nodeId === 'string') ids.add(mutation.nodeId);
+  }
+  for (const patch of scriptsPatches) ids.add(patch.nodeId);
+  for (const synced of autoSynced) ids.add(synced.artifactId);
+  return [...ids].sort();
+}
 
 /** Active statuses a runner may settle a stop from (never overwrite a terminal row — P0-3). */
 const RUNNING_STATUSES = ['queued', 'running', 'paused_repair', 'stopping'] as const;
@@ -219,82 +311,101 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     // not also inject it as the "previous draft summary" — otherwise the model anchors on the error.
     const previousDraftSummary = initialRepair === undefined ? task.prevDraftSummary?.summary : undefined;
     let latestDraftMutations: GraphMutation[] = [];
+    let latestDraftScriptsPatches: ScriptsPatch[] = [];
 
-    const result = await runBuildAgent({
-      llmGateway: deps.llmGateway,
-      config: deps.config,
-      graph: draft.graph,
-      blackboard: draft.blackboard,
-      skills,
-      provenanceSkills,
-      instruction: task.instruction,
-      scope: { kind: 'node', nodeId: task.nodeId, mode: 'design' },
-      browserProfiles: profiles,
-      ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
-      ...(envAccount.accounts === undefined ? {} : { accounts: envAccount.accounts }),
-      modelContext: agentModels,
-      signal: controller.signal,
+    // Issue #83 1B: `syncDownstream` widens the scope to the root + server-computed downstream
+    // subtree; every other task keeps #82's single-node design scope unchanged.
+    const scope: import('@secondloop/core').AgentScope = task.syncDownstream
+      ? { kind: 'subtree', rootNodeId: task.nodeId, editableNodeIds: [] }
+      : { kind: 'node', nodeId: task.nodeId, mode: 'design' };
+
+    const runAgent = (extra: {
+      initialRound: number;
+      initialRepair?: string;
+      previousDraftSummary?: string;
+    }) =>
+      runBuildAgent({
+        llmGateway: deps.llmGateway,
+        config: deps.config,
+        graph: draft.graph,
+        blackboard: draft.blackboard,
+        skills,
+        provenanceSkills,
+        instruction: task.instruction,
+        scope,
+        browserProfiles: profiles,
+        ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
+        ...(envAccount.accounts === undefined ? {} : { accounts: envAccount.accounts }),
+        modelContext: agentModels,
+        signal: controller.signal,
+        initialRound: extra.initialRound,
+        // Issue #82 P1-5: the single-step runner enforces the same `allowMeta: false` the apply path
+        // (`mutateDraft`) does, so a proposal that merely mentions authoring never diverges from apply.
+        allowMeta: false,
+        ...(extra.initialRepair === undefined || extra.initialRepair === ''
+          ? {}
+          : { initialRepair: scrubRunText(taskId, extra.initialRepair) }),
+        ...(extra.previousDraftSummary === undefined || extra.previousDraftSummary === ''
+          ? {}
+          : { previousDraftSummary: scrubRunText(taskId, extra.previousDraftSummary) }),
+        onRoundStarted: async (round) => {
+          if (aborted()) return;
+          await deps.stepEditTasks.updateStatusIfActive(taskId, 'running', { round });
+          await emit('round_started', 'drafting', { round });
+        },
+        onStage: async (phase, status, detail, durationMs) => {
+          if (aborted()) return;
+          await emit('stage', phaseForStage(phase), {
+            status,
+            ...(detail === undefined ? {} : { detail: scrubRunText(taskId, detail) }),
+            ...(durationMs === undefined ? {} : { durationMs }),
+          });
+        },
+        onReasoning: async (text) => {
+          if (aborted()) return;
+          reasoningChars += text.length;
+          lastActivityAt = Date.now();
+          await emit('reasoning_delta', 'drafting', { text: scrubRunText(taskId, text) });
+        },
+        onDelta: async (chars) => {
+          if (aborted()) return;
+          contentChars += chars;
+          pendingContentChars += chars;
+          lastActivityAt = Date.now();
+          if (Date.now() - lastContentEmitAt >= 200) await flushContentDelta();
+        },
+        onDraft: async (mutations, round, scriptsPatches) => {
+          if (aborted()) return;
+          // Keep the (already model-slot-cleaned + provenance-gated) batch; the terminal
+          // `draft_ready` / `applied` publishes it once validation and any script gate pass.
+          latestDraftMutations = mutations;
+          latestDraftScriptsPatches = scriptsPatches;
+          void round;
+        },
+        onValidation: async (round, ok, conflicts, reason) => {
+          if (aborted()) return;
+          await flushContentDelta();
+          await emit('validation', 'validating', {
+            ok,
+            issues: conflicts.map((conflict) => scrubRunText(taskId, conflict)),
+            ...(reason === undefined ? {} : { reason: scrubRunText(taskId, reason) }),
+            round,
+          });
+        },
+        onRepairRound: async (round, reason) => {
+          if (aborted()) return;
+          await emit('repair_round', 'repairing', { round, reason: scrubRunText(taskId, reason) });
+        },
+        onModelNotice: async (notice) => {
+          if (aborted()) return;
+          await emit('model_notice', 'drafting', { message: scrubRunText(taskId, notice) });
+        },
+      });
+
+    const result = await runAgent({
       initialRound,
-      // Issue #82 P1-5: the single-step runner enforces the same `allowMeta: false` the apply path
-      // (`mutateDraft`) does, so a proposal that merely mentions authoring never diverges from apply.
-      allowMeta: false,
-      ...(initialRepair === undefined || initialRepair === ''
-        ? {}
-        : { initialRepair: scrubRunText(taskId, initialRepair) }),
-      ...(previousDraftSummary === undefined || previousDraftSummary === ''
-        ? {}
-        : { previousDraftSummary: scrubRunText(taskId, previousDraftSummary) }),
-      onRoundStarted: async (round) => {
-        if (aborted()) return;
-        await deps.stepEditTasks.updateStatusIfActive(taskId, 'running', { round });
-        await emit('round_started', 'drafting', { round });
-      },
-      onStage: async (phase, status, detail, durationMs) => {
-        if (aborted()) return;
-        await emit('stage', phaseForStage(phase), {
-          status,
-          ...(detail === undefined ? {} : { detail: scrubRunText(taskId, detail) }),
-          ...(durationMs === undefined ? {} : { durationMs }),
-        });
-      },
-      onReasoning: async (text) => {
-        if (aborted()) return;
-        reasoningChars += text.length;
-        lastActivityAt = Date.now();
-        await emit('reasoning_delta', 'drafting', { text: scrubRunText(taskId, text) });
-      },
-      onDelta: async (chars) => {
-        if (aborted()) return;
-        contentChars += chars;
-        pendingContentChars += chars;
-        lastActivityAt = Date.now();
-        if (Date.now() - lastContentEmitAt >= 200) await flushContentDelta();
-      },
-      onDraft: async (mutations, round) => {
-        if (aborted()) return;
-        // Keep the (already model-slot-cleaned + provenance-gated) batch; the terminal
-        // `draft_ready` publishes it once validation has actually passed.
-        latestDraftMutations = mutations;
-        void round;
-      },
-      onValidation: async (round, ok, conflicts, reason) => {
-        if (aborted()) return;
-        await flushContentDelta();
-        await emit('validation', 'validating', {
-          ok,
-          issues: conflicts.map((conflict) => scrubRunText(taskId, conflict)),
-          ...(reason === undefined ? {} : { reason: scrubRunText(taskId, reason) }),
-          round,
-        });
-      },
-      onRepairRound: async (round, reason) => {
-        if (aborted()) return;
-        await emit('repair_round', 'repairing', { round, reason: scrubRunText(taskId, reason) });
-      },
-      onModelNotice: async (notice) => {
-        if (aborted()) return;
-        await emit('model_notice', 'drafting', { message: scrubRunText(taskId, notice) });
-      },
+      ...(initialRepair === undefined ? {} : { initialRepair }),
+      ...(previousDraftSummary === undefined ? {} : { previousDraftSummary }),
     });
 
     if (heartbeat !== null) {
@@ -311,12 +422,257 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     }
 
     if (result.status === 'completed') {
-      const mutations = result.finalMutations ?? latestDraftMutations;
-      const summary = result.summary ?? '';
+      let mutations = result.finalMutations ?? latestDraftMutations;
+      let scriptsPatches = result.scriptsPatches ?? latestDraftScriptsPatches;
+      let summary = result.summary ?? '';
+      let rounds = result.rounds;
+
+      // Issue #83 2A: pre-write static gate (Gate 1 syntax + Gate 2 sensitive) over every
+      // variant-touching mutation and script patch, with an explicit 2-round targeted repair cap.
+      const gateApplies = task.syncDownstream || task.autoApply || scriptsPatches.length > 0;
+      if (gateApplies) {
+        let gate = await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches);
+        let repairRounds = 0;
+        while (gate.failures.length > 0) {
+          if (aborted()) {
+            await finalizeStopped();
+            return;
+          }
+          const reason = gateReason(gate.failures);
+          const gateSummary: StepEditGateSummary = { failures: gate.failures };
+          await emit('validation', 'validating', {
+            ok: false,
+            issues: gate.failures
+              .map(formatGateFailure)
+              .map((issue) => scrubRunText(taskId, issue)),
+            reason: scrubRunText(taskId, reason),
+            round: rounds,
+            gateSummary,
+          });
+          if (repairRounds >= MAX_SCRIPT_REPAIR_ROUNDS) {
+            // Hard stop: never write a damaged script. Keep the operator's original instruction
+            // and leave the task continuable/retryable.
+            const pausedDraft = scrubRunValue(taskId, mutations) as GraphMutation[];
+            const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+              round: rounds,
+              lastValidDraft: pausedDraft,
+              lastValidScriptsPatches: null,
+              prevDraftSummary: {
+                round: rounds,
+                summary: scrubRunText(taskId, reason),
+                instruction: task.instruction,
+              },
+              errorCode: 'script_gate_failed',
+              expiresAt: null,
+            });
+            if (!paused) return;
+            await emit('paused', 'paused_repair', {
+              round: rounds,
+              reasonType: 'script_gate',
+              reason: scrubRunText(taskId, reason),
+              gateSummary,
+            });
+            return;
+          }
+          repairRounds += 1;
+          await emit('repair_round', 'repairing', {
+            round: rounds,
+            reason: scrubRunText(taskId, reason),
+          });
+          const repaired = await runAgent({
+            initialRound: rounds + 1,
+            initialRepair: gateRepairHint(gate.failures),
+          });
+          if (aborted()) {
+            await finalizeStopped();
+            return;
+          }
+          if (repaired.status !== 'completed') {
+            // The repair round itself did not produce a draft. Keep the original instruction and
+            // settle honestly instead of pretending the linkage succeeded.
+            if (repaired.status === 'paused_duplicate' || repaired.status === 'paused_max_rounds') {
+              const reasonType = repaired.status === 'paused_duplicate' ? 'duplicate' : 'max_rounds';
+              const pauseReason =
+                repaired.failureReason ?? '脚本定向自修未收敛，已暂停；可继续尝试或调整需求后重试。';
+              const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+                round: repaired.rounds,
+                lastValidDraft: scrubRunValue(taskId, latestDraftMutations) as GraphMutation[],
+                lastValidScriptsPatches: null,
+                prevDraftSummary: {
+                  round: repaired.rounds,
+                  summary: scrubRunText(taskId, pauseReason),
+                  instruction: task.instruction,
+                },
+                errorCode: 'script_gate_failed',
+                expiresAt: null,
+              });
+              if (!paused) return;
+              await emit('paused', 'paused_repair', {
+                round: repaired.rounds,
+                reasonType,
+                reason: scrubRunText(taskId, pauseReason),
+                gateSummary,
+              });
+              return;
+            }
+            await failTask(
+              repaired.failureKind ?? 'failed',
+              repaired.failureReason ?? '脚本定向自修失败，请调整需求后重试。',
+            );
+            return;
+          }
+          mutations = repaired.finalMutations ?? [];
+          scriptsPatches = repaired.scriptsPatches ?? [];
+          summary = repaired.summary ?? summary;
+          rounds = repaired.rounds;
+          gate = await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches);
+        }
+      }
+
+      const safeMutations = scrubRunValue(taskId, mutations) as GraphMutation[];
+      const safeScriptsPatches = scrubRunValue(taskId, scriptsPatches) as ScriptsPatch[];
+      const safeSummary = scrubRunText(taskId, summary);
+
+      if (task.autoApply) {
+        // Issue #83 1B: apply the whole validated batch atomically against the task's own
+        // `baseRevision` (CAS), as one `origin:'agent'` save => exactly one undo snapshot.
+        if (aborted()) {
+          await finalizeStopped();
+          return;
+        }
+        if (safeMutations.length === 0 && safeScriptsPatches.length === 0) {
+          const applied = await deps.stepEditTasks.updateStatusIf(taskId, 'applied', ['running'], {
+            round: rounds,
+            lastValidDraft: [],
+            lastValidScriptsPatches: null,
+            prevDraftSummary: {
+              round: rounds,
+              summary: safeSummary,
+              instruction: task.instruction,
+            },
+            errorCode: null,
+            expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
+          });
+          if (!applied) {
+            if (aborted()) await finalizeStopped();
+            return;
+          }
+          await emit('applied', 'ready', {
+            summary: safeSummary,
+            mutations: [],
+            affectedNodeIds: [],
+            singleUndo: false,
+          });
+          return;
+        }
+        let response;
+        try {
+          response = await mutateDraft(deps, {
+            graphId: task.graphId,
+            baseRevision: task.baseRevision,
+            mutations: safeMutations,
+            origin: 'agent',
+            label: AUTO_APPLY_UNDO_LABEL,
+            ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
+          });
+        } catch (error: unknown) {
+          if (aborted()) {
+            const current = await deps.stepEditTasks.load(taskId).catch(() => null);
+            if (current === null || current.status !== 'abandoned') await finalizeStopped();
+            return;
+          }
+          if (error instanceof RevisionConflict) {
+            const reason =
+              '画布上已有新的手动修改（版本冲突），本次联动没有自动写入，你的原始指令已保留；请查看最新画布后重试或继续微调。';
+            const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+              round: rounds,
+              // Regenerate against the current canvas on a later continue/retry; applying this
+              // stale candidate onto the newer draft would silently overwrite the operator's edit.
+              baseRevision: error.revision,
+              lastValidDraft: safeMutations,
+              lastValidScriptsPatches: safeScriptsPatches,
+              prevDraftSummary: {
+                round: rounds,
+                summary: scrubRunText(taskId, reason),
+                instruction: task.instruction,
+              },
+              errorCode: 'revision_conflict',
+              expiresAt: null,
+            });
+            if (!paused) return;
+            await emit('paused', 'paused_repair', {
+              round: rounds,
+              reasonType: 'revision_conflict',
+              reason,
+            });
+            return;
+          }
+          if (error instanceof SkillEvolutionGateError) {
+            const failures = toGateFailures(error.failures);
+            const reason = gateReason(failures);
+            const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+              round: rounds,
+              lastValidDraft: safeMutations,
+              lastValidScriptsPatches: null,
+              prevDraftSummary: {
+                round: rounds,
+                summary: scrubRunText(taskId, reason),
+                instruction: task.instruction,
+              },
+              errorCode: 'script_gate_failed',
+              expiresAt: null,
+            });
+            if (!paused) return;
+            await emit('paused', 'paused_repair', {
+              round: rounds,
+              reasonType: 'script_gate',
+              reason: scrubRunText(taskId, reason),
+              gateSummary: { failures },
+            });
+            return;
+          }
+          await failTask('apply_failed', humanizeAgentError(error));
+          return;
+        }
+        const applied = await deps.stepEditTasks.updateStatusIf(taskId, 'applied', ['running'], {
+          round: rounds,
+          lastValidDraft: safeMutations,
+          lastValidScriptsPatches:
+            safeScriptsPatches.length === 0 ? null : safeScriptsPatches,
+          prevDraftSummary: {
+            round: rounds,
+            summary: safeSummary,
+            instruction: task.instruction,
+          },
+          errorCode: null,
+          expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
+        });
+        if (!applied) {
+          if (aborted()) await finalizeStopped();
+          return;
+        }
+        const autoSynced = response.autoSynced ?? [];
+        await emit('applied', 'ready', {
+          summary: safeSummary,
+          mutations: safeMutations,
+          ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
+          diff: response.diff,
+          ...(response.fieldChanges === undefined ? {} : { fieldChanges: response.fieldChanges }),
+          ...(response.revision === undefined ? {} : { revision: response.revision }),
+          affectedNodeIds: affectedNodeIds(safeMutations, safeScriptsPatches, autoSynced),
+          ...(autoSynced.length === 0 ? {} : { autoSynced }),
+          singleUndo: true,
+          undoLabel: AUTO_APPLY_UNDO_LABEL,
+          ...(response.modelNotices === undefined ? {} : { modelNotices: response.modelNotices }),
+        });
+        return;
+      }
+
       await finishReady(deps, taskId, {
-        mutations,
-        summary,
-        round: result.rounds,
+        mutations: safeMutations,
+        scriptsPatches: safeScriptsPatches,
+        summary: safeSummary,
+        round: rounds,
         instruction: task.instruction,
       });
       return;
@@ -399,6 +755,7 @@ async function finishReady(
   taskId: string,
   outcome: {
     mutations: GraphMutation[];
+    scriptsPatches?: ScriptsPatch[];
     summary: string;
     round: number;
     instruction: string;
@@ -415,10 +772,16 @@ async function finishReady(
     return;
   }
   const safeMutations = scrubRunValue(taskId, outcome.mutations) as GraphMutation[];
+  const safeScriptsPatches = scrubRunValue(
+    taskId,
+    outcome.scriptsPatches ?? [],
+  ) as ScriptsPatch[];
   const summary = scrubRunText(taskId, outcome.summary);
   const ready = await deps.stepEditTasks.updateStatusIfActive(taskId, 'ready', {
     round: outcome.round,
     lastValidDraft: safeMutations,
+    lastValidScriptsPatches:
+      safeScriptsPatches.length === 0 ? null : safeScriptsPatches,
     prevDraftSummary: { round: outcome.round, summary, instruction: outcome.instruction },
     errorCode: null,
     // `ready` keeps NO TTL: it is a recoverable pending preview (refresh must resurrect it).
@@ -428,6 +791,10 @@ async function finishReady(
   await deps.stepEditEvents.append(taskId, {
     kind: 'draft_ready',
     phase: 'ready',
-    payload: { mutations: safeMutations, summary },
+    payload: {
+      mutations: safeMutations,
+      summary,
+      ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
+    },
   });
 }

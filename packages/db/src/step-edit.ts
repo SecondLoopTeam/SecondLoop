@@ -1,5 +1,6 @@
 import type {
   CreateStepEditTaskParams,
+  ScriptsPatch,
   StepEditDraftSummary,
   StepEditTask,
   StepEditTaskPatch,
@@ -54,7 +55,10 @@ function toRecord(row: StepEditTaskRow): StepEditTask {
     round: row.round,
     baseRevision: row.baseRevision,
     instruction: row.instruction,
+    syncDownstream: row.syncDownstream,
+    autoApply: row.autoApply,
     lastValidDraft: (row.lastValidDraft ?? null) as GraphMutation[] | null,
+    lastValidScriptsPatches: (row.lastValidScriptsPatches ?? null) as ScriptsPatch[] | null,
     prevDraftSummary: (row.prevDraftSummary ?? null) as StepEditDraftSummary | null,
     errorCode: row.errorCode ?? null,
     expiresAt: row.expiresAt ?? null,
@@ -79,7 +83,10 @@ export async function insertStepEditTask(
     round: 0,
     baseRevision: params.baseRevision,
     instruction: params.instruction,
+    syncDownstream: params.syncDownstream ?? false,
+    autoApply: params.autoApply ?? false,
     lastValidDraft: null,
+    lastValidScriptsPatches: null,
     prevDraftSummary: null,
     errorCode: null,
     createdAt: nowMs,
@@ -157,8 +164,12 @@ function stepEditTaskSet(
   const set: Record<string, unknown> = { status, updatedAt: nowMs };
   if (patch?.round !== undefined) set['round'] = patch.round;
   if (patch?.instruction !== undefined) set['instruction'] = patch.instruction;
+  if (patch?.baseRevision !== undefined) set['baseRevision'] = patch.baseRevision;
   if (patch !== undefined && 'lastValidDraft' in patch) {
     set['lastValidDraft'] = patch.lastValidDraft ?? null;
+  }
+  if (patch !== undefined && 'lastValidScriptsPatches' in patch) {
+    set['lastValidScriptsPatches'] = patch.lastValidScriptsPatches ?? null;
   }
   if (patch !== undefined && 'prevDraftSummary' in patch) {
     set['prevDraftSummary'] = patch.prevDraftSummary ?? null;
@@ -305,6 +316,7 @@ export async function claimStepEditTaskForRetry(
     status: 'queued',
     round: 0,
     lastValidDraft: null,
+    lastValidScriptsPatches: null,
     prevDraftSummary: null,
     errorCode: null,
     expiresAt: null,

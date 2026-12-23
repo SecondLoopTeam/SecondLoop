@@ -1,4 +1,10 @@
-import type { GraphIR, GraphMutation, ScriptsPatch, StepNode } from '@secondloop/core';
+import type {
+  GraphIR,
+  GraphMutation,
+  ScriptsPatch,
+  SkillVariantPackage,
+  StepNode,
+} from '@secondloop/core';
 
 /**
  * Issue #83 2A: filename-scoped script patches.
@@ -131,4 +137,68 @@ export function applyScriptsPatches(
     return mutation;
   });
   return [...attached, ...synthesized];
+}
+
+/** One variant-touching mutation reduced to the package the static gate must evaluate. */
+export interface VariantGateCandidate {
+  nodeId: string;
+  proposed: SkillVariantPackage;
+  /** The node's current package, so Gate 2 can exempt values the script already had. */
+  previousVariant?: SkillVariantPackage;
+}
+
+/**
+ * Issue #83 2A: reduce every variant-touching mutation in a batch to the effective package the
+ * static gate should evaluate. Mirrors exactly what `applyMutations` would write:
+ * - `forkSkillVariant` inherits the current scripts when it omits them;
+ * - `updateStep.patch.variant` replaces the package wholesale, so an omitted scripts map is `{}`.
+ *
+ * `scriptsPatches` must already be folded into `mutations` (via {@link applyScriptsPatches}).
+ */
+export function variantGateCandidates(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+): VariantGateCandidate[] {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const candidates: VariantGateCandidate[] = [];
+  for (const mutation of mutations) {
+    let nodeId: string;
+    let proposed: SkillVariantPackage;
+    if (mutation.kind === 'forkSkillVariant') {
+      nodeId = mutation.nodeId;
+      const node = nodes.get(nodeId);
+      const previous =
+        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+      proposed = {
+        skillMarkdown: mutation.skillMarkdown,
+        scripts: mutation.scripts ?? previous?.scripts ?? {},
+      };
+    } else if (
+      mutation.kind === 'updateStep' &&
+      mutation.patch?.variant !== undefined &&
+      mutation.patch.variant !== null
+    ) {
+      nodeId = mutation.nodeId;
+      proposed = {
+        skillMarkdown: mutation.patch.variant.skillMarkdown,
+        // A supplied variant replaces scripts wholesale; an omitted map clears them.
+        scripts: mutation.patch.variant.scripts ?? {},
+      };
+    } else {
+      continue;
+    }
+    const node = nodes.get(nodeId);
+    const previousVariant =
+      node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+    const previousPackage: SkillVariantPackage | undefined =
+      previousVariant === undefined
+        ? undefined
+        : { skillMarkdown: previousVariant.skillMarkdown, scripts: previousVariant.scripts ?? {} };
+    candidates.push({
+      nodeId,
+      proposed,
+      ...(previousPackage === undefined ? {} : { previousVariant: previousPackage }),
+    });
+  }
+  return candidates;
 }

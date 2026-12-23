@@ -20,6 +20,7 @@ import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/muta
 import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
 import type { FieldChange } from '../graph/step-field-diff.js';
+import type { ScriptsPatch } from '../contracts/step-edit.js';
 import type {
   ModelCapabilities,
   ModelKind,
@@ -287,22 +288,6 @@ export interface SaveWorkbenchResponse {
   revision: number;
   blackboard: BlackboardSnapshot;
   canRedo: boolean;
-}
-
-/**
- * Issue #83 2A: a filename-scoped patch of one step's companion scripts.
- *
- * Scripts travel as a whole map on the graph, which risks deleting a file the caller forgot
- * to echo back. A patch names only the files to create/overwrite and delete; the server merges
- * it onto the node's current variant map, so an unmentioned file is preserved.
- */
-export interface ScriptsPatch {
-  /** The step node whose variant scripts are being patched. */
-  nodeId: string;
-  /** Files to create or overwrite, keyed by filename. */
-  upsert?: Record<string, string>;
-  /** Filenames to remove explicitly. */
-  delete?: string[];
 }
 
 /**

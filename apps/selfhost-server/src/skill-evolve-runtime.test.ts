@@ -25,6 +25,7 @@ import {
   toSkillEvolutionAttemptView,
 } from './skill-evolve-runtime.js';
 import { skillEvolutionAttempts, skillEvolutionProposals } from '@secondloop/db/schema';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 
 /**
  * Issue #52 stage B (WP-B4): the runtime side of hot inheritance — the ordered variant
@@ -473,6 +474,47 @@ describe('definition-fingerprint pending supersede and attempts records (Issue #
       expect(rows.find((row) => row.id === 'sep-same')?.status).toBe('pending');
       expect(rows.find((row) => row.id === 'sep-old')?.status).toBe('superseded');
       expect(rows.find((row) => row.id === 'sep-null')?.status).toBe('superseded');
+    });
+  });
+
+  it('supersedes an old pending once a linkage script/output change moves the definition fingerprint (Issue #83)', async () => {
+    await withDb(async (db) => {
+      const beforeGraph = graphWith('# v1');
+      const beforeNode = beforeGraph.nodes.find((node) => node.id === 's-1');
+      if (beforeNode === undefined || beforeNode.nodeType !== 'step') throw new Error('step missing');
+      const oldFingerprint = computeStepDefinitionFingerprint(beforeNode);
+
+      const afterGraph = structuredClone(beforeGraph);
+      const afterNode = afterGraph.nodes.find((node) => node.id === 's-1');
+      if (afterNode === undefined || afterNode.nodeType !== 'step' || afterNode.skillRef?.variant === undefined) {
+        throw new Error('step variant missing');
+      }
+      afterNode.skillRef.variant.scripts = { 'build_report.mjs': 'export const rows = [{ link: "x" }];' };
+      afterNode.skillRef.variant.outputs[0]!.dataType.requiredFields = { 'videos[].link': 'string' };
+      const newFingerprint = computeStepDefinitionFingerprint(afterNode);
+      expect(newFingerprint).not.toBe(oldFingerprint);
+
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-linkage-old',
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: { skillMarkdown: 'v1', scripts: {} },
+        proposedVariant: { skillMarkdown: 'v2', scripts: {} },
+        summary: 'x',
+        status: 'pending',
+        definitionFingerprint: oldFingerprint,
+      });
+      await supersedeStalePendingProposals(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        currentFingerprint: newFingerprint,
+      });
+      const rows = await db.select().from(skillEvolutionProposals);
+      expect(rows.find((row) => row.id === 'sep-linkage-old')?.status).toBe('superseded');
     });
   });
 

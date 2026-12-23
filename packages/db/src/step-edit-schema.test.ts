@@ -16,10 +16,10 @@ import { testDatabaseUrl } from './test-support.js';
  * task per (graph, node)" and lets a fresh task be created once the previous one settles.
  */
 
-const migrationSql = readFileSync(
-  new URL('../migrations/0025_step_edit_tasks.sql', import.meta.url),
-  'utf8',
-);
+const migrationSql = [
+  readFileSync(new URL('../migrations/0025_step_edit_tasks.sql', import.meta.url), 'utf8'),
+  readFileSync(new URL('../migrations/0026_step_edit_linkage.sql', import.meta.url), 'utf8'),
+].join('\n');
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -41,7 +41,10 @@ describe('step edit schema (Issue #82)', () => {
         'round',
         'base_revision',
         'instruction',
+        'sync_downstream',
+        'auto_apply',
         'last_valid_draft',
+        'last_valid_scripts_patches',
         'prev_draft_summary',
         'error_code',
         'created_at',
@@ -66,17 +69,26 @@ describe('step edit schema (Issue #82)', () => {
     );
   });
 
-  it('registers 0025 in the drizzle journal with when strictly after 0024', () => {
+  it('registers 0025 and 0026 in the drizzle journal with strictly increasing when', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string; when: number }> };
     const entry = journal.entries.find((candidate) => candidate.tag === '0025_step_edit_tasks');
     const prev = journal.entries.find((candidate) => candidate.tag === '0024_run_model_snapshot');
+    const linkage = journal.entries.find((candidate) => candidate.tag === '0026_step_edit_linkage');
     expect(entry).toMatchObject({ idx: 25, tag: '0025_step_edit_tasks' });
     expect(entry!.when).toBeGreaterThan(prev!.when);
+    expect(linkage).toMatchObject({ idx: 26, tag: '0026_step_edit_linkage' });
+    expect(linkage!.when).toBeGreaterThan(entry!.when);
     expect(journal.entries.map((candidate) => candidate.idx)).toEqual(
       journal.entries.map((_, index) => index),
     );
+  });
+
+  it('adds the Issue #83 linkage columns with safe defaults', () => {
+    expect(migrationSql).toContain('"sync_downstream" boolean DEFAULT false NOT NULL');
+    expect(migrationSql).toContain('"auto_apply" boolean DEFAULT false NOT NULL');
+    expect(migrationSql).toContain('"last_valid_scripts_patches" jsonb');
   });
 
   it('migrates a brand-new database through 0025 and enforces the single-active-task index', async () => {

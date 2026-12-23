@@ -1,4 +1,21 @@
-import type { GraphMutation } from './mutation.js';
+import type { GraphDiff, GraphMutation } from './mutation.js';
+import type { FieldChange } from '../graph/step-field-diff.js';
+
+/**
+ * Issue #83 2A: a filename-scoped patch of one step's companion scripts.
+ *
+ * Scripts travel as a whole map on the graph, which risks deleting a file the caller forgot
+ * to echo back. A patch names only the files to create/overwrite and delete; the server merges
+ * it onto the node's current variant map, so an unmentioned file is preserved.
+ */
+export interface ScriptsPatch {
+  /** The step node whose variant scripts are being patched. */
+  nodeId: string;
+  /** Files to create or overwrite, keyed by filename. */
+  upsert?: Record<string, string>;
+  /** Filenames to remove explicitly. */
+  delete?: string[];
+}
 
 /**
  * Agent 单步修改（Issue #82）的纯类型契约。
@@ -53,6 +70,7 @@ export type StepEditEventKind =
   | 'stopped'
   | 'failed'
   | 'paused'
+  | 'applied'
   | 'settled';
 
 /** `stage`：一个粗阶段开始/结束/出错，`durationMs` 只在结束时诚实上报。 */
@@ -104,6 +122,22 @@ export interface StepEditHeartbeatPayload {
 export interface StepEditDraftReadyPayload {
   mutations: GraphMutation[];
   summary: string;
+  /**
+   * Issue #83 2A: filename-scoped companion script patches for this candidate. Optional and
+   * only present when the model touched scripts, so every #82 payload shape stays valid.
+   */
+  scriptsPatches?: ScriptsPatch[];
+}
+
+/** Issue #83 2A: one static-gate failure, shaped for the drawer's plain-language reason. */
+export interface StepEditScriptGateFailure {
+  gate: string;
+  script?: string;
+  message: string;
+}
+
+export interface StepEditGateSummary {
+  failures: StepEditScriptGateFailure[];
 }
 
 export interface StepEditValidationPayload {
@@ -113,6 +147,8 @@ export interface StepEditValidationPayload {
   round?: number;
   /** 本轮失败的具体原因（人话），通过时为 `undefined`。 */
   reason?: string;
+  /** Issue #83 2A: structured script-gate failures when the failure came from the static gate. */
+  gateSummary?: StepEditGateSummary;
 }
 
 export interface StepEditRepairRoundPayload {
@@ -134,13 +170,39 @@ export interface StepEditStoppedPayload {}
 export interface StepEditFailedPayload {
   code?: string;
   message: string;
+  /** Issue #83 2A: present when a script-gate failure ended the task as failed. */
+  gateSummary?: StepEditGateSummary;
 }
 
 /** `paused`：自动修复超限或重复无进展而暂停（保留 `lastValidDraft`）。 */
 export interface StepEditPausedPayload {
   round: number;
-  reasonType: 'duplicate' | 'max_rounds';
+  /**
+   * Why the task paused. `script_gate` / `revision_conflict` are Issue #83 2A/1B additions:
+   * both preserve the operator's original instruction and stay retryable/continuable.
+   */
+  reasonType: 'duplicate' | 'max_rounds' | 'script_gate' | 'revision_conflict';
   reason: string;
+  /** Issue #83 2A: exact failures when `reasonType === 'script_gate'`. */
+  gateSummary?: StepEditGateSummary;
+}
+
+/** Issue #83 1B: terminal event for an auto-applied linkage batch. */
+export interface StepEditAppliedPayload {
+  summary: string;
+  mutations: GraphMutation[];
+  scriptsPatches?: ScriptsPatch[];
+  /** Applied graph diff, so the drawer can render before/after without another request. */
+  diff?: GraphDiff;
+  fieldChanges?: FieldChange[];
+  revision?: number;
+  /** Every node touched by the batch (mutations + script patches + auto-synced artifacts). */
+  affectedNodeIds: string[];
+  autoSynced?: Array<{ artifactId: string; fields: string[] }>;
+  /** True when the whole batch landed as exactly one undo snapshot. */
+  singleUndo: boolean;
+  undoLabel?: string;
+  modelNotices?: string[];
 }
 
 /** `settled`：任务收尾（成功/失败/停止后的汇总），不会再追加事件。 */
@@ -228,7 +290,13 @@ export interface StepEditTask {
   /** 生成时对照的草稿 revision，用于应用期 CAS 冲突检测（409）。 */
   baseRevision: number;
   instruction: string;
+  /** Issue #83 1B: when true the runner edits the root + downstream subtree (server-computed). */
+  syncDownstream: boolean;
+  /** Issue #83 1B: when true a validated batch is applied automatically (single undo). */
+  autoApply: boolean;
   lastValidDraft: GraphMutation[] | null;
+  /** Issue #83 2A: filename-scoped script patches accompanying `lastValidDraft`. */
+  lastValidScriptsPatches: ScriptsPatch[] | null;
   prevDraftSummary: StepEditDraftSummary | null;
   errorCode: string | null;
   /** 终态 TTL（墙钟毫秒）；活动态为 `null`。 */
