@@ -109,7 +109,7 @@ describe('Skill evolution shell wiring (Issue #42 WP7)', () => {
   it('wires PortFieldsEditor into the drawer settings tab (Issue #68 D5)', () => {
     expect(drawer).toContain("import { PortFieldsEditor } from './PortFieldsEditor.js'");
     expect(drawer).toContain('<PortFieldsEditor');
-    expect(drawer).toContain('node.inputs.length > 0');
+    expect(drawer).toContain('inputPorts.length > 0');
     expect(drawer).toContain("kind: 'updateStep'");
     expect(drawer).toContain('更新期望输入字段');
     expect(portFieldsEditor).toContain('PortFieldsEditorProps');

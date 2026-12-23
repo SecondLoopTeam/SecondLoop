@@ -10,6 +10,10 @@ import type { FieldFocus } from '@secondloop/core';
 export function fieldGapMessage(focus: FieldFocus): string {
   const fields = focus.missingFields.join('、');
   const count = focus.missingFields.length;
-  const target = focus.focusKind === 'artifact' ? '产物' : '下游步骤';
-  return `上游「${focus.upstreamLabel}」新增了 ${fields} 共 ${count} 个字段，${target}「${focus.downstreamLabel}」尚未同步 · 点击处理`;
+  if (focus.focusKind === 'artifact') {
+    // step → artifact: the upstream step declared new fields; the adjacent product must mirror them.
+    return `上游「${focus.upstreamLabel}」新增了 ${fields} 共 ${count} 个字段，产物「${focus.downstreamLabel}」尚未同步 · 点击处理`;
+  }
+  // artifact → step: the downstream step's input needs fields the upstream product does not declare.
+  return `下游「${focus.downstreamLabel}」需要 ${fields} 共 ${count} 个字段，上游「${focus.upstreamLabel}」的产物未声明 · 点击处理`;
 }

@@ -4200,6 +4200,12 @@ export function App() {
    */
   const handleOpenAlignment = useCallback(
     (nodeId?: string) => {
+      // R2b P2-9: never open an empty alignment drawer. If there is no fields-layer gap to
+      // align (e.g. only an incompatible/media warning), say so gently instead.
+      if (alignmentItems.length === 0) {
+        setToast('当前没有需要同步的上下游字段对齐项');
+        return;
+      }
       const focusedItem =
         nodeId === undefined ? undefined : alignmentItems.find((item) => item.focusNodeId === nodeId);
       const focusedStep =
@@ -6418,6 +6424,11 @@ export function App() {
       }
       setStepEditAppliedNode(rootNodeId);
       void stepEditTaskList.refresh();
+      // Issue #83 3A/R2b P1-1: the draft just moved, but `definitionStale` is computed by the
+      // read-only run view from the run snapshot vs the *current* draft. Draft changes fire no
+      // run-stream event, so re-fetch the run or the stale mark never appears until something
+      // else refreshes it.
+      void refreshRun();
       let artifactCount = 0;
       let stepCount = 0;
       for (const id of payload.affectedNodeIds ?? []) {
@@ -6433,7 +6444,7 @@ export function App() {
         applied: payload,
       });
     },
-    [captureDraftScope, isDraftScopeCurrent, workbench, dispatch, reportError, stepEditTaskList, nodeKindMap],
+    [captureDraftScope, isDraftScopeCurrent, workbench, dispatch, reportError, stepEditTaskList, nodeKindMap, refreshRun],
   );
 
   /** Issue #83 §1: 「仅同步字段声明」 — the deterministic 0-LLM declaration completion. */
@@ -6447,11 +6458,13 @@ export function App() {
       }
       void (async () => {
         await applyMutationsDirect(mutations, '同步字段声明');
+        // R2b P1-1: re-pull the run view so the 3A stale mark reflects the just-synced fields.
+        void refreshRun();
         const labels = syncedArtifactIds.map((id) => nodeLabelMap[id] ?? id);
         setFieldSyncToast({ artifactLabels: labels });
       })();
     },
-    [graph, applyMutationsDirect, nodeLabelMap],
+    [graph, applyMutationsDirect, nodeLabelMap, refreshRun],
   );
 
   /** Issue #83 1B: 「一键撤销本组联动」 — one undo snapshot already backs the whole batch. */

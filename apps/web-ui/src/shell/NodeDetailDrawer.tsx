@@ -1084,26 +1084,60 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
       '更新声明输出字段',
     );
   };
+  // R2b P2-6: the input side must be variant-safe too, or editing an input field on a variant
+  // step drifts `variant.inputs` (read by step-source identity/hash) from `node.inputs`.
+  const saveInputs = (next: PortSpec[]): void => {
+    const variant = node.skillRef?.variant;
+    if (variant !== undefined) {
+      applySetting(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: node.id,
+            patch: {
+              variant: {
+                baseSkillId: variant.baseSkillId,
+                baseSkillVersion: variant.baseSkillVersion,
+                variantId: variant.variantId,
+                skillMarkdown: variant.skillMarkdown,
+                scripts: variant.scripts,
+                inputs: next,
+                outputs: variant.outputs,
+              },
+            },
+          },
+        ],
+        '更新期望输入字段',
+      );
+      return;
+    }
+    applySetting(
+      [{ kind: 'updateStep', nodeId: node.id, patch: { inputs: next } }],
+      '更新期望输入字段',
+    );
+  };
+  // The effective (runtime) ports: a private variant's inputs are authoritative, so the editor
+  // renders them — writing `patch.inputs` on a variant step would only touch `node.inputs` and
+  // leave `variant.inputs` (which step-source identity/hash reads) drifted.
+  const inputPorts = node.skillRef?.variant?.inputs ?? node.inputs;
+  const outputPorts = node.outputs;
   const portFields =
-    node.inputs.length > 0 || node.outputs.length > 0 ? (
+    inputPorts.length > 0 || outputPorts.length > 0 ? (
       <div className="space-y-space-lg">
-        {node.inputs.length > 0 ? (
+        {inputPorts.length > 0 ? (
           <PortFieldsEditor
-            ports={node.inputs}
+            ports={inputPorts}
             disabled={props.readOnly === true}
             title="期望输入字段"
             ariaLabel="期望输入字段"
             onChange={(next) => {
-              applySetting(
-                [{ kind: 'updateStep', nodeId: node.id, patch: { inputs: next } }],
-                '更新期望输入字段',
-              );
+              saveInputs(next);
             }}
           />
         ) : null}
-        {node.outputs.length > 0 ? (
+        {outputPorts.length > 0 ? (
           <PortFieldsEditor
-            ports={node.outputs}
+            ports={outputPorts}
             disabled={props.readOnly === true}
             title="声明输出字段"
             ariaLabel="声明输出字段"

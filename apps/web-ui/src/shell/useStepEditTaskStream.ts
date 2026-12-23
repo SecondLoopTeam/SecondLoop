@@ -334,7 +334,8 @@ export function useStepEditTaskStream(
   useEffect(() => {
     if (baseView.status !== 'ready' || preview.loaded) return;
     const mutations = baseView.mutations;
-    if (mutations.length === 0) {
+    const scriptsPatches = baseView.scriptsPatches;
+    if (mutations.length === 0 && scriptsPatches.length === 0) {
       setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: true });
       return;
     }
@@ -348,6 +349,7 @@ export function useStepEditTaskStream(
           graphId,
           dryRun: true,
           origin: 'agent',
+          ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
         });
         if (cancelled) return;
         setPreview({
@@ -371,7 +373,7 @@ export function useStepEditTaskStream(
     return () => {
       cancelled = true;
     };
-  }, [baseView.status, baseView.mutations, preview.loaded, graphId]);
+  }, [baseView.status, baseView.mutations, baseView.scriptsPatches, preview.loaded, graphId]);
 
   const resetPreview = useCallback(() => {
     setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
@@ -519,6 +521,7 @@ export function useStepEditTaskStream(
     async (): Promise<boolean> => {
       if (taskId === null) return false;
       const mutations = baseView.mutations;
+      const scriptsPatches = baseView.scriptsPatches;
       setBusy(true);
       setActionError(null);
       setConflict(false);
@@ -530,6 +533,7 @@ export function useStepEditTaskStream(
           dryRun: false,
           origin: 'agent',
           label: 'AI 修改步骤',
+          ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
         });
         // Release the active slot so a refresh cannot resurrect the applied preview.
         await requestVoid(
@@ -551,7 +555,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, baseView.mutations, graphId, basePath, token, notifyTaskStateChange],
+    [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange],
   );
 
   const resume = useCallback(async (): Promise<boolean> => {

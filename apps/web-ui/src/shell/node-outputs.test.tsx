@@ -188,4 +188,74 @@ describe('声明输出字段 editor (Issue #83 §1)', () => {
     ).not.toBeNull();
     await unmount();
   });
+
+  it('routes an input-field edit on a variant step through updateStep.patch.variant (no variant.inputs drift)', async () => {
+    const onApplyDirect = vi.fn();
+    const node = stepNode({
+      inputs: [
+        {
+          slot: 'in',
+          label: '输入',
+          required: true,
+          dataType: { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } },
+        },
+      ],
+      outputs: [],
+      skillRef: {
+        skillId: 'research',
+        skillVersion: '1',
+        variant: {
+          baseSkillId: 'research',
+          baseSkillVersion: '1',
+          variantId: 'v1',
+          skillMarkdown: '# custom',
+          scripts: { 'resolve_account.mjs': 'x' },
+          inputs: [
+            {
+              slot: 'in',
+              label: '输入',
+              required: true,
+              dataType: { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } },
+            },
+          ],
+          outputs: [],
+        },
+      },
+    });
+    const { container, unmount } = await mount(drawerProps(node, { onApplyDirect }));
+    const editor = container.querySelector(
+      '[data-port-fields-editor="true"][aria-label="期望输入字段"]',
+    );
+    expect(editor).not.toBeNull();
+    const keyInput = editor!.querySelector<HTMLInputElement>('[data-field-input="key"]');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(keyInput, 'videos[].link');
+      keyInput?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const add = editor!.querySelector<HTMLButtonElement>('[data-field-action="add"]');
+    await act(async () => {
+      add?.click();
+    });
+    expect(onApplyDirect).toHaveBeenCalledTimes(1);
+    const [mutations, label] = onApplyDirect.mock.calls[0] as [
+      Array<{ kind: string; patch?: { variant?: Record<string, unknown>; inputs?: unknown } }>,
+      string,
+    ];
+    expect(label).toBe('更新期望输入字段');
+    expect(mutations[0]?.kind).toBe('updateStep');
+    expect(mutations[0]?.patch?.inputs).toBeUndefined();
+    const variant = mutations[0]?.patch?.variant as {
+      variantId: string;
+      scripts: Record<string, string>;
+      inputs: Array<{ dataType: { requiredFields: Record<string, string> } }>;
+    };
+    expect(variant.variantId).toBe('v1');
+    expect(variant.scripts).toEqual({ 'resolve_account.mjs': 'x' });
+    expect(variant.inputs[0]?.dataType.requiredFields).toEqual({
+      title: 'string',
+      'videos[].link': 'string',
+    });
+    await unmount();
+  });
 });

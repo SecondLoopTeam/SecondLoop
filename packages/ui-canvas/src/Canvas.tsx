@@ -57,7 +57,7 @@ import type { NodeRuntime } from './run-state.js';
 import { NodeCreatorPopover } from './NodeCreatorPopover.js';
 import { NodeContextMenu } from './NodeContextMenu.js';
 import { NodeRenameEditor } from './NodeRenameEditor.js';
-import { RuntimeEdge, EdgeDisconnectContext } from './RuntimeEdge.js';
+import { RuntimeEdge, EdgeDisconnectContext, EdgeWarningContext } from './RuntimeEdge.js';
 import type { NodeAction, NodeMenuNode } from './node-actions-types.js';
 import { ARTIFACT_NODE_SIZE, STEP_NODE_SIZE, dropNodePosition, directionFromSourceNodeType } from './node-creation.js';
 import type { NodeCreationChoice, NodeCreationDirection } from './node-creation.js';
@@ -1020,6 +1020,16 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       <div ref={flowWrapRef} className="relative h-full w-full">
       <div className="relative z-10 h-full w-full">
       <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
+      <EdgeWarningContext.Provider
+        value={
+          readOnly === true
+            ? null
+            : {
+                ...(onOpenAlignment === undefined ? {} : { onOpenAlignment }),
+                ...(onOpenEdgeWarning === undefined ? {} : { onOpenEdgeWarning }),
+              }
+        }
+      >
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -1081,6 +1091,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
          */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
+      </EdgeWarningContext.Provider>
       </EdgeDisconnectContext.Provider>
       </div>
       <ConcurrencyOverlay

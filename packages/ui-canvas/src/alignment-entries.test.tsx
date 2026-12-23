@@ -167,7 +167,8 @@ describe('step card field-gap entry → onOpenAlignment', () => {
     const bar = container.querySelector('[data-field-gap-warning="true"]') as HTMLButtonElement;
     expect(bar).not.toBeNull();
     expect(bar.textContent ?? '').toContain('videos[].link');
-    expect(bar.textContent ?? '').toContain('下游步骤「生成 Markdown」尚未同步');
+    expect(bar.textContent ?? '').toContain('下游「生成 Markdown」需要');
+    expect(bar.textContent ?? '').toContain('上游「抓取主页」的产物未声明');
     act(() => bar.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(onOpenAlignment).toHaveBeenCalledWith('s1');
   });

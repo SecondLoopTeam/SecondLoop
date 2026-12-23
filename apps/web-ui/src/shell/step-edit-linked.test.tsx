@@ -166,7 +166,7 @@ describe('step-edit-alignment — pure projection', () => {
     expect(mutation.nodeId).toBe('report');
     expect(mutation.dataType.requiredFields).toEqual({
       'videos[].link': 'string',
-      'videos[].likes': 'string',
+      'videos[].likes': 'number',
       title: 'string',
     });
   });
@@ -205,6 +205,13 @@ describe('step-edit-alignment — pure projection', () => {
     expect(items.some((item) => item.focusKind === 'step')).toBe(true);
     const { mutations } = buildFieldSyncMutations(graph, items);
     expect(mutations).toEqual([]);
+    // R2b P2-1: the artifact→step direction must say 「下游需要 X，上游产物未声明」, not the
+    // reversed 「上游新增，下游未同步」.
+    const stepItem = items.find((item) => item.focusKind === 'step')!;
+    const sentence = alignmentItemSentence(stepItem);
+    expect(sentence).toContain('下游步骤「down」需要');
+    expect(sentence).toContain('上游「产物」的产物未声明');
+    expect(sentence).not.toContain('尚未同步');
   });
 
   it('derives an AI instruction from the focused item', () => {
@@ -253,7 +260,10 @@ describe('StepEditDrawerView — alignment & applied (Issue #83)', () => {
     expect(html).toContain('✨ AI 自动对齐下游');
     expect(html).toContain('仅同步字段声明');
     expect(html).toContain('videos[].link');
-    expect(html).toContain('data-sync-downstream-toggle="true"');
+    // R2b P2-3: the actions live in a fixed footer, outside the scroll area.
+    expect(html).toContain('data-alignment-footer="true"');
+    // R2b P2-4: the alignment view no longer exposes the (ineffective) sync toggle.
+    expect(html).not.toContain('data-sync-downstream-toggle');
   });
 
   it('renders the applied view with three tabs and the four-item sticky footer', () => {

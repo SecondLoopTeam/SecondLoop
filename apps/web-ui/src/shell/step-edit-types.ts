@@ -464,5 +464,5 @@ export function formatStageDuration(durationMs: number | undefined): string | nu
 
 /** A true when the terminal preview carries no substantive change (the gentle info card). */
 export function isEmptyChange(view: StepEditView): boolean {
-  return view.status === 'ready' && view.mutations.length === 0;
+  return view.status === 'ready' && view.mutations.length === 0 && view.scriptsPatches.length === 0;
 }

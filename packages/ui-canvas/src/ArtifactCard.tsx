@@ -710,9 +710,18 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 }
                 onClick={() => {
                   if (readOnly) return;
-                  // Every warning entry converges on the unified alignment drawer (Issue #83 §1/§3).
-                  if (runtime.onOpenAlignment !== undefined) runtime.onOpenAlignment(id);
-                  else runtime.onOpenEdgeWarning?.(id);
+                  // Issue #83 §1 / R2b P1-2: only a fields-layer gap (the card carries a
+                  // `fieldFocus`) has an alignment entry. An incompatible / media / cardinality
+                  // problem must keep the edge-warning repair path (`sync_neighbour_type`),
+                  // otherwise it would open an empty alignment drawer with no action.
+                  if (data.fieldFocus !== undefined) {
+                    if (runtime.onOpenAlignment !== undefined) runtime.onOpenAlignment(id);
+                    else runtime.onOpenEdgeWarning?.(id);
+                  } else if (runtime.onOpenEdgeWarning !== undefined) {
+                    runtime.onOpenEdgeWarning(id);
+                  } else {
+                    runtime.onOpenAlignment?.(id);
+                  }
                 }}
               >
                 <CardIcon name="warning" size={13} />

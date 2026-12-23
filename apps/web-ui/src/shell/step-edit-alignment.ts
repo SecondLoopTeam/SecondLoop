@@ -1,5 +1,5 @@
 import { fieldFocusForDiagnostic, validateTypes } from '@secondloop/core';
-import type { GraphIR, GraphMutation, PortSpec } from '@secondloop/core';
+import type { FieldKind, GraphIR, GraphMutation, PortSpec } from '@secondloop/core';
 
 /**
  * Issue #83 §1: the pure projection behind the unified right-hand 「上下游联动对齐」 view.
@@ -51,11 +51,13 @@ export function buildAlignmentItems(graph: GraphIR): AlignmentItem[] {
   return items;
 }
 
-/** A short, honest one-line phrase for an alignment row, e.g. `上游「A」新增 2 个字段 · 产物「B」未同步`. */
+/** A short, honest one-line phrase for an alignment row, branch on direction (Issue #83 R2b P2-1). */
 export function alignmentItemSentence(item: AlignmentItem): string {
-  const target = item.focusKind === 'artifact' ? '产物' : '下游步骤';
   const n = item.missingFields.length;
-  return `上游「${item.upstreamLabel}」新增 ${String(n)} 个字段（${item.missingFields.join('、')}），${target}「${item.downstreamLabel}」尚未同步`;
+  if (item.focusKind === 'artifact') {
+    return `上游「${item.upstreamLabel}」新增 ${String(n)} 个字段（${item.missingFields.join('、')}），产物「${item.downstreamLabel}」尚未同步`;
+  }
+  return `下游步骤「${item.downstreamLabel}」需要 ${item.missingFields.join('、')}，上游「${item.upstreamLabel}」的产物未声明`;
 }
 
 /** Build a plain-Chinese AI instruction from the alignment items (all, or the focused one). */
@@ -73,16 +75,34 @@ export function alignmentInstruction(
   return `请按上下游联动对齐以下字段缺口：${parts.join('；')}。同步更新受影响的产物与下游步骤的输入字段、指令，以及已有自动化脚本，确保新字段被真实采集产出；不要改动上游与无关分支。`;
 }
 
-function withRequiredFields(port: PortSpec, fields: string[]): PortSpec {
+function withRequiredFields(
+  port: PortSpec,
+  fields: string[],
+  kindOf: (field: string) => FieldKind | undefined,
+): PortSpec {
   const existing = port.dataType.requiredFields ?? {};
   const next = { ...existing };
   for (const field of fields) {
-    if (next[field] === undefined) next[field] = 'string';
+    if (next[field] === undefined) next[field] = kindOf(field) ?? 'string';
   }
   return {
     ...port,
     dataType: { ...port.dataType, requiredFields: next },
   };
+}
+
+/** The upstream step's effective output ports (its private variant's when it has one). */
+function effectiveOutputs(
+  graph: GraphIR,
+  stepId: string,
+): readonly PortSpec[] {
+  const step = graph.nodes.find((node) => node.id === stepId);
+  if (step === undefined || step.nodeType !== 'step') return [];
+  return step.skillRef?.variant?.outputs ?? step.outputs;
+}
+
+function normalizeFieldKey(key: string): string {
+  return key.trim().toLowerCase();
 }
 
 /**
@@ -102,20 +122,33 @@ export function buildFieldSyncMutations(
   items: readonly AlignmentItem[],
 ): { mutations: GraphMutation[]; syncedArtifactIds: string[] } {
   const fieldsByArtifact = new Map<string, Set<string>>();
+  const kindByArtifact = new Map<string, Map<string, FieldKind>>();
   for (const item of items) {
     if (item.focusKind !== 'artifact') continue;
     const set = fieldsByArtifact.get(item.focusNodeId) ?? new Set<string>();
     for (const field of item.missingFields) set.add(field);
     fieldsByArtifact.set(item.focusNodeId, set);
+    // R2b P2-2: recover the real FieldKind from the upstream step's declared output port
+    // instead of stamping every new field as `string` (e.g. `videos[].likes` is a number).
+    const kinds = kindByArtifact.get(item.focusNodeId) ?? new Map<string, FieldKind>();
+    for (const port of effectiveOutputs(graph, item.upstreamStepId)) {
+      for (const [field, kind] of Object.entries(port.dataType.requiredFields ?? {})) {
+        const key = normalizeFieldKey(field);
+        if (!kinds.has(key)) kinds.set(key, kind);
+      }
+    }
+    kindByArtifact.set(item.focusNodeId, kinds);
   }
   const mutations: GraphMutation[] = [];
   const syncedArtifactIds: string[] = [];
   for (const [artifactId, fields] of fieldsByArtifact) {
     const node = graph.nodes.find((candidate) => candidate.id === artifactId);
     if (node === undefined || node.nodeType !== 'artifact') continue;
+    const kinds = kindByArtifact.get(artifactId);
     const nextDataType = withRequiredFields(
       { slot: 'out', label: '', required: false, dataType: node.dataType },
       [...fields],
+      (field) => kinds?.get(normalizeFieldKey(field)),
     ).dataType;
     mutations.push({ kind: 'updateArtifactType', nodeId: artifactId, dataType: nextDataType });
     syncedArtifactIds.push(artifactId);

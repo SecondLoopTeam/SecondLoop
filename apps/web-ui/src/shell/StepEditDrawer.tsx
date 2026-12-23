@@ -780,15 +780,8 @@ function SyncToggle(props: {
 }
 
 /** The 「上下游联动对齐」 list, grouped upstream → target, with the two one-click actions. */
-export function AlignmentListView(props: {
-  items: AlignmentItem[];
-  focusNodeId?: string;
-  busy?: boolean;
-  syncDownstream: boolean;
-  onSyncDownstreamChange?: (next: boolean) => void;
-  onStartAlignment?: (instruction: string) => void;
-  onFieldSync?: (items: AlignmentItem[]) => void;
-}) {
+/** The 「上下游联动对齐」 list, grouped upstream → target. Actions live in the fixed footer. */
+export function AlignmentListView(props: { items: AlignmentItem[]; focusNodeId?: string }) {
   const { items, focusNodeId } = props;
   const groups = new Map<string, AlignmentItem[]>();
   for (const item of items) {
@@ -796,13 +789,9 @@ export function AlignmentListView(props: {
     list.push(item);
     groups.set(item.upstreamStepId, list);
   }
-  const artifactItems = items.filter((item) => item.focusKind === 'artifact');
-  const canFieldSync = artifactItems.length > 0;
 
   return (
     <div className="flex flex-col gap-3" data-alignment-view="true">
-      <SyncToggle value={props.syncDownstream} onChange={props.onSyncDownstreamChange} />
-
       <div className="space-y-2 rounded-xl border border-warning-soft bg-warning-soft/30 p-3">
         <div className="flex items-center gap-1.5 font-label-md text-label-md text-warning-ink">
           <Icon name="warning" size={16} />
@@ -847,34 +836,50 @@ export function AlignmentListView(props: {
           </div>
         )}
       </div>
+    </div>
+  );
+}
 
-      {items.length > 0 ? (
-        <div className="flex flex-col gap-1.5">
-          <button
-            type="button"
-            data-alignment-action="ai"
-            disabled={props.busy === true}
-            onClick={() => props.onStartAlignment?.(alignmentInstruction(items, focusNodeId))}
-            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent-solid font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
-          >
-            <Icon name="auto_awesome" size={16} />
-            ✨ AI 自动对齐下游
-          </button>
-          <button
-            type="button"
-            data-alignment-action="field-sync"
-            disabled={props.busy === true || !canFieldSync}
-            title={canFieldSync ? '仅补齐字段声明，不触发任何模型调用' : '当前缺口需要 AI 处理（上游尚未产出这些字段）'}
-            onClick={() => props.onFieldSync?.(artifactItems)}
-            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
-          >
-            仅同步字段声明
-          </button>
-          <p className="text-center font-body-sm text-body-sm text-text-muted">
-            次操作只补齐字段声明（0 模型调用、一步撤销），不会重新运行
-          </p>
-        </div>
-      ) : null}
+/**
+ * The two alignment actions, rendered in the drawer's fixed sticky footer (R2b P2-3) — never
+ * inside the scroll area, so a long gap list cannot scroll the one-click fixes out of view.
+ */
+export function AlignmentActions(props: {
+  items: AlignmentItem[];
+  focusNodeId?: string;
+  busy?: boolean;
+  onStartAlignment?: (instruction: string) => void;
+  onFieldSync?: (items: AlignmentItem[]) => void;
+}) {
+  const { items, focusNodeId } = props;
+  const artifactItems = items.filter((item) => item.focusKind === 'artifact');
+  const canFieldSync = artifactItems.length > 0;
+  if (items.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1.5" data-alignment-actions="true">
+      <button
+        type="button"
+        data-alignment-action="ai"
+        disabled={props.busy === true}
+        onClick={() => props.onStartAlignment?.(alignmentInstruction(items, focusNodeId))}
+        className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent-solid font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+      >
+        <Icon name="auto_awesome" size={16} />
+        ✨ AI 自动对齐下游
+      </button>
+      <button
+        type="button"
+        data-alignment-action="field-sync"
+        disabled={props.busy === true || !canFieldSync}
+        title={canFieldSync ? '仅补齐字段声明，不触发任何模型调用' : '当前缺口需要 AI 处理（上游尚未产出这些字段）'}
+        onClick={() => props.onFieldSync?.(artifactItems)}
+        className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-border bg-surface font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+      >
+        仅同步字段声明
+      </button>
+      <p className="text-center font-body-sm text-body-sm text-text-muted">
+        对齐视图始终联动下游；次操作只补齐字段声明（0 模型调用、一步撤销），不会重新运行
+      </p>
     </div>
   );
 }
@@ -1215,23 +1220,34 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
 
         {/* ------------------------------ ALIGNMENT ENTRY (Issue #83) ------------------------------ */}
         {isAlignment && state === 'input' ? (
-          <div className="flex-1 overflow-y-auto p-4">
-            <AlignmentListView
-              items={alignmentItems}
-              {...(props.focusAlignmentNodeId === undefined
-                ? {}
-                : { focusNodeId: props.focusAlignmentNodeId })}
-              busy={busy}
-              syncDownstream={syncDownstream}
-              {...(props.onSyncDownstreamChange === undefined
-                ? {}
-                : { onSyncDownstreamChange: props.onSyncDownstreamChange })}
-              {...(props.onStartAlignment === undefined
-                ? {}
-                : { onStartAlignment: props.onStartAlignment })}
-              {...(props.onFieldSync === undefined ? {} : { onFieldSync: props.onFieldSync })}
-            />
-          </div>
+          <>
+            <div className="flex-1 overflow-y-auto p-4">
+              <AlignmentListView
+                items={alignmentItems}
+                {...(props.focusAlignmentNodeId === undefined
+                  ? {}
+                  : { focusNodeId: props.focusAlignmentNodeId })}
+              />
+            </div>
+            {alignmentItems.length > 0 ? (
+              <div
+                data-alignment-footer="true"
+                className="shrink-0 border-t border-border bg-surface p-4"
+              >
+                <AlignmentActions
+                  items={alignmentItems}
+                  {...(props.focusAlignmentNodeId === undefined
+                    ? {}
+                    : { focusNodeId: props.focusAlignmentNodeId })}
+                  busy={busy}
+                  {...(props.onStartAlignment === undefined
+                    ? {}
+                    : { onStartAlignment: props.onStartAlignment })}
+                  {...(props.onFieldSync === undefined ? {} : { onFieldSync: props.onFieldSync })}
+                />
+              </div>
+            ) : null}
+          </>
         ) : null}
 
         {/* ------------------------------ RUNNING ------------------------------ */}

@@ -211,7 +211,7 @@ export function TopBar(props: TopBarProps) {
           onClick={() => props.onOpenAlignment?.()}
           title="打开上下游联动对齐"
           aria-label={`上下游联动对齐：${String(props.warnings)} 个告警、${String(props.errors)} 个错误`}
-          className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm transition-colors hover:bg-surface disabled:cursor-default min-[1600px]:flex"
+          className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm transition-colors hover:bg-surface disabled:cursor-default min-[1280px]:flex"
         >
           <span className="flex items-center gap-1 whitespace-nowrap text-warning">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
