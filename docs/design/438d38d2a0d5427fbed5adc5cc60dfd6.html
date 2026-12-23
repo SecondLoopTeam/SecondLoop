@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 抖音主页近20条视频点赞采集</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed-variant": "#6e3900",
+            "error-container": "#ffdad6",
+            "on-tertiary": "#ffffff",
+            "inverse-on-surface": "#eef0ff",
+            "on-secondary-fixed": "#002109",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary-fixed": "#2f1500",
+            "on-primary-container": "#eeefff",
+            "tertiary-fixed": "#ffdcc3",
+            "on-primary-fixed": "#00174b",
+            "surface-container": "#eaedff",
+            "on-secondary-container": "#007230",
+            "on-primary": "#ffffff",
+            "surface-container-lowest": "#ffffff",
+            "surface-bright": "#faf8ff",
+            "surface-container-high": "#e2e7ff",
+            "outline-variant": "#c3c6d7",
+            "on-background": "#131b2e",
+            "tertiary-fixed-dim": "#ffb77d",
+            "secondary-fixed": "#7ffc97",
+            "on-surface-variant": "#434655",
+            "on-secondary": "#ffffff",
+            "on-error-container": "#93000a",
+            "inverse-primary": "#b4c5ff",
+            "surface-dim": "#d2d9f4",
+            "primary": "#004ac6",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-tint": "#0053db",
+            "secondary": "#006e2d",
+            "secondary-fixed-dim": "#62df7d",
+            "error": "#ba1a1a",
+            "surface": "#faf8ff",
+            "surface-variant": "#dae2fd",
+            "primary-container": "#2563eb",
+            "on-surface": "#131b2e",
+            "on-error": "#ffffff",
+            "outline": "#737686",
+            "surface-container-low": "#f2f3ff",
+            "on-secondary-fixed-variant": "#005320",
+            "background": "#faf8ff",
+            "on-tertiary-container": "#ffede1",
+            "primary-fixed": "#dbe1ff",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "tertiary-container": "#a65900",
+            "surface-container-highest": "#dae2fd",
+            "secondary-container": "#7cf994"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      user-select: none;
+    }
+    .step-card {
+      background-color: #132038;
+      border: 1px solid #2a436e;
+    }
+    .artifact-card {
+      background-color: #151c2c;
+      border: 1px solid #263147;
+    }
+    .artifact-footer {
+      background-color: #111827;
+      border-top: 1px solid #263147;
+    }
+    .badge-3a {
+      background-color: #1e293b;
+      border: 1px solid #334155;
+      color: #a5b4fc;
+    }
+    .badge-aligned {
+      background-color: #172554;
+      border: 1px solid #1e3a8a;
+      color: #93c5fd;
+    }
+    .badge-updated {
+      background-color: #0d261a;
+      border: 1px solid #14532d;
+      color: #4ade80;
+    }
+    .badge-amber {
+      background-color: #2a1f10;
+      border: 1px solid #f59e0b;
+      color: #fbbf24;
+    }
+    .toast-shadow {
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+      border: 1px solid #334155;
+    }
+    .port-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 9999px;
+      background-color: #0b0f17;
+      border: 1.5px solid #475569;
+    }
+    .port-dot-active {
+      border-color: #2563eb;
+    }
+  </style>
+</head>
+<body class="flex flex-col h-screen w-screen bg-[#0b0f17] text-[#f1f5f9] select-none">
+<!-- TopNavBar (48px height, single row, no complex sidebar) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-[#111827] border-b border-[#263147] shrink-0">
+<!-- Left: Brand + Divider + Workflow Title -->
+<div class="flex items-center gap-3 min-w-0">
+<div class="flex items-center gap-2 shrink-0">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[16px]" data-icon="all_inclusive">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<span class="h-4 w-px bg-[#263147] shrink-0"></span>
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md text-[#f1f5f9] truncate">抖音主页近20条视频点赞采集</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#aebccd] font-mono-sm text-mono-sm border border-[#334155] shrink-0">v2.4</span>
+</div>
+</div>
+<!-- Right: Compact Primary Button + Theme Toggle + Settings -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-3 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-md text-label-md flex items-center gap-1.5 transition-all duration-150 active:scale-95" id="run-workflow-btn">
+<span class="material-symbols-outlined text-[15px]" data-icon="play_arrow" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行工作流</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-all duration-150 active:scale-95" title="切换主题">
+<span class="material-symbols-outlined text-[18px]" data-icon="dark_mode">dark_mode</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-all duration-150 active:scale-95" title="工作流设置">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Infinite Dot-Grid Canvas -->
+<main class="relative flex-1 w-full dot-grid-canvas overflow-hidden flex flex-col justify-between p-4">
+<!-- Top-Right Non-Blocking Presence Toast -->
+<div class="flex justify-end w-full z-30 pointer-events-none">
+<div class="pointer-events-auto bg-[#1e293b] rounded-xl toast-shadow px-3.5 py-2.5 flex items-center gap-3 max-w-[660px]" id="presence-toast">
+<div class="flex items-center gap-2 font-body-sm text-body-sm text-[#f1f5f9]">
+<span>✨ 已自动联动更新 <strong class="font-semibold">1 个产物</strong>、<strong class="font-semibold">1 个下游步骤</strong>（含脚本安检通过）</span>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="h-6 px-2.5 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-sm text-label-sm transition-all duration-150 active:scale-95">
+            查看改动
+          </button>
+<button class="h-6 px-2.5 rounded-lg bg-[#151c2c] border border-[#334155] hover:bg-[#263147] text-[#f1f5f9] font-label-sm text-label-sm transition-all duration-150 active:scale-95">
+            重跑下游
+          </button>
+<button class="h-6 px-2 rounded-lg border border-transparent hover:border-[#334155] hover:bg-[#263147] text-[#aebccd] font-label-sm text-label-sm transition-all duration-150 active:scale-95" onclick="document.getElementById('presence-toast').style.opacity='0.45'">
+            一键撤销
+          </button>
+</div>
+</div>
+</div>
+<!-- Center 5-Node Horizontal Pipeline -->
+<div class="relative w-full flex-1 flex items-center justify-center my-2">
+<div class="relative w-[1224px] h-[270px] flex items-center justify-between">
+<!-- SVG Bezier Connectors Layer (Behind Cards) -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none z-0" fill="none" viewbox="0 0 1224 270" xmlns="http://www.w3.org/2000/svg">
+<!-- Node 1 (x=184) -> Node 2 (x=224) -->
+<path d="M 184 135 C 204 135, 204 135, 224 135" stroke="#475569" stroke-width="1.5"></path>
+<polygon fill="#475569" points="220,131 226,135 220,139"></polygon>
+<!-- Node 2 (x=444) -> Node 3 (x=484) -->
+<path d="M 444 135 C 464 135, 464 135, 484 135" stroke="#2563eb" stroke-width="1.5"></path>
+<polygon fill="#2563eb" points="480,131 486,135 480,139"></polygon>
+<!-- Node 3 (x=734) -> Node 4 (x=774) -->
+<path d="M 734 135 C 754 135, 754 135, 774 135" stroke="#2563eb" stroke-width="1.5"></path>
+<polygon fill="#2563eb" points="770,131 776,135 770,139"></polygon>
+<!-- Node 4 (x=974) -> Node 5 (x=1014) -->
+<path d="M 974 135 C 994 135, 994 135, 1014 135" stroke="#475569" stroke-width="1.5"></path>
+<polygon fill="#475569" points="1010,131 1016,135 1010,139"></polygon>
+</svg>
+<!-- Node 1: 入口 · 抖音账号 (Width: 184px) -->
+<div class="relative z-10 w-[184px] rounded-xl artifact-card flex flex-col shadow-md">
+<!-- Right Output Port -->
+<div class="port-dot absolute -right-1 top-1/2 -translate-y-1/2"></div>
+<div class="px-3 py-2 border-b border-[#263147] flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-[#aebccd]" data-icon="input">input</span>
+<span class="font-title-md text-title-md text-[#f1f5f9] truncate">入口 · 抖音账号</span>
+</div>
+<div class="p-3 flex flex-col gap-1.5">
+<div class="px-2 py-1.5 rounded-lg bg-[#0f172a] border border-[#263147] font-mono-md text-mono-md text-[#f1f5f9] truncate">
+              @tech_daily_cn
+            </div>
+<span class="font-body-sm text-body-sm text-[#aebccd]">近 20 条公开视频</span>
+</div>
+</div>
+<!-- Node 2: 步骤 1 · 抓取主页视频点赞数 (Width: 220px) -->
+<div class="relative z-10 w-[220px] rounded-xl step-card flex flex-col shadow-md">
+<!-- Left Input Port / Right Output Port -->
+<div class="port-dot port-dot-active absolute -left-1 top-1/2 -translate-y-1/2"></div>
+<div class="port-dot port-dot-active absolute -right-1 top-1/2 -translate-y-1/2"></div>
+<!-- Top Badge -->
+<div class="px-3 pt-2.5 flex items-center justify-between">
+<span class="badge-updated px-2 py-0.5 rounded font-label-sm text-label-sm inline-flex items-center gap-1">
+              ✨ 已更新
+            </span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">STEP 01</span>
+</div>
+<!-- Icon + Title -->
+<div class="px-3 py-2.5 flex items-start gap-2.5">
+<div class="w-9 h-9 rounded-full bg-[#15803d] text-white flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]" data-icon="travel_explore">travel_explore</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug">抓取主页视频点赞数</div>
+<p class="font-body-sm text-body-sm text-[#aebccd] mt-1">抓取标题 / 点赞数 / 视频链接</p>
+</div>
+</div>
+<!-- Footer -->
+<div class="px-3 py-1.5 border-t border-[#2a436e] flex items-center justify-between bg-[#111827]/80 rounded-b-xl">
+<span class="inline-flex items-center gap-1 font-label-sm text-label-sm text-[#4ade80]">
+<span class="material-symbols-outlined text-[14px]" data-icon="verified_user">verified_user</span>
+              脚本安检通过
+            </span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">Python</span>
+</div>
+</div>
+<!-- Node 3: 交付物白卡 1 · 点赞数报告 · JSON (Width: 250px) -->
+<div class="relative z-10 w-[250px] rounded-xl artifact-card flex flex-col shadow-md">
+<div class="port-dot port-dot-active absolute -left-1 top-1/2 -translate-y-1/2"></div>
+<div class="port-dot port-dot-active absolute -right-1 top-1/2 -translate-y-1/2"></div>
+<!-- Header -->
+<div class="px-3 pt-2.5 pb-2 border-b border-[#263147] flex flex-col gap-1.5">
+<div class="flex items-center justify-between gap-1">
+<span class="font-title-md text-title-md text-[#f1f5f9] truncate">点赞数报告 · JSON</span>
+<span class="material-symbols-outlined text-[15px] text-[#aebccd] shrink-0" data-icon="data_object">data_object</span>
+</div>
+<div>
+<span class="badge-3a px-1.5 py-0.5 rounded font-label-sm text-label-sm inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="schedule">schedule</span>
+                定义已更新 · 结果待刷新
+              </span>
+</div>
+</div>
+<!-- Preserved Old JSON Preview -->
+<div class="p-2.5">
+<pre class="p-2 rounded-lg bg-[#0f172a] border border-[#263147] font-mono-sm text-mono-sm text-[#aebccd] whitespace-pre-wrap break-all leading-relaxed">{"count": 20, "videos": [{"title": "AI工作流实战...", "likes": 12480}]}</pre>
+</div>
+<!-- Footer -->
+<div class="px-3 py-1.5 artifact-footer rounded-b-xl flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-[#8a97a8]">上次运行结果 · 14:20</span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">2.4 KB</span>
+</div>
+</div>
+<!-- Node 4: 步骤 2 · 生成Markdown表格 (Width: 200px) -->
+<div class="relative z-10 w-[200px] rounded-xl step-card flex flex-col shadow-md">
+<div class="port-dot port-dot-active absolute -left-1 top-1/2 -translate-y-1/2"></div>
+<div class="port-dot absolute -right-1 top-1/2 -translate-y-1/2"></div>
+<!-- Top Badge -->
+<div class="px-3 pt-2.5 flex items-center justify-between">
+<span class="badge-aligned px-2 py-0.5 rounded font-label-sm text-label-sm inline-flex items-center gap-1">
+              ✨ 已联动对齐
+            </span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">STEP 02</span>
+</div>
+<!-- Icon + Title -->
+<div class="px-3 py-3 flex items-start gap-2.5">
+<div class="w-9 h-9 rounded-full bg-[#2563eb] text-white flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]" data-icon="table_chart">table_chart</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug">生成Markdown表格</div>
+<p class="font-body-sm text-body-sm text-[#aebccd] mt-1">按点赞倒序输出含链接列 Markdown 表</p>
+</div>
+</div>
+</div>
+<!-- Node 5: 交付物白卡 2 · 点赞数Markdown表格 (Width: 210px) -->
+<div class="relative z-10 w-[210px] rounded-xl artifact-card flex flex-col shadow-md">
+<div class="port-dot absolute -left-1 top-1/2 -translate-y-1/2"></div>
+<!-- Header -->
+<div class="px-3 pt-2.5 pb-2 border-b border-[#263147] flex flex-col gap-1.5">
+<div class="flex items-center justify-between gap-1">
+<span class="font-title-md text-title-md text-[#f1f5f9] truncate">点赞数Markdown表格</span>
+<span class="material-symbols-outlined text-[15px] text-[#aebccd] shrink-0" data-icon="description">description</span>
+</div>
+<div>
+<span class="badge-3a px-1.5 py-0.5 rounded font-label-sm text-label-sm inline-flex items-center gap-1">
+<span class="material-symbols-outlined text-[12px]" data-icon="schedule">schedule</span>
+                定义已更新 · 结果待刷新
+              </span>
+</div>
+</div>
+<!-- Preserved Old Markdown Table Preview -->
+<div class="p-2.5">
+<div class="rounded-lg border border-[#263147] overflow-hidden font-mono-sm text-mono-sm">
+<div class="grid grid-cols-12 bg-[#1e293b] px-2 py-1 border-b border-[#263147] text-[#f1f5f9] font-medium">
+<span class="col-span-7 truncate">标题</span>
+<span class="col-span-5 text-right">点赞数</span>
+</div>
+<div class="grid grid-cols-12 px-2 py-1 border-b border-[#263147] text-[#aebccd] bg-[#0f172a]">
+<span class="col-span-7 truncate">AI工作流实战...</span>
+<span class="col-span-5 text-right">12,480</span>
+</div>
+<div class="grid grid-cols-12 px-2 py-1 text-[#aebccd] bg-[#0f172a]">
+<span class="col-span-7 truncate">桌面自动化对比</span>
+<span class="col-span-5 text-right">8,920</span>
+</div>
+</div>
+</div>
+<!-- Footer -->
+<div class="px-3 py-1.5 artifact-footer rounded-b-xl flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-[#8a97a8]">上次运行结果 · 14:20</span>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">.md</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Compact "Single-Source Focused Alert Reference Bar" -->
+<div class="w-full flex justify-center z-20">
+<div class="bg-[#1e293b] border border-[#334155] rounded-xl px-4 py-2.5 flex items-center gap-5 shadow-lg">
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="info">info</span>
+<span class="font-label-md text-label-md text-[#aebccd]">单源聚焦告警态示范（未开启自动联动时）</span>
+</div>
+<span class="h-4 w-px bg-[#334155] shrink-0"></span>
+<!-- Mini Horizontal Diagram -->
+<div class="flex items-center gap-2">
+<!-- Left Mini Card -->
+<div class="px-2.5 py-1 rounded-lg artifact-card font-label-md text-label-md text-[#f1f5f9] flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px] text-[#aebccd]" data-icon="data_object">data_object</span>
+<span>点赞数报告 · JSON</span>
+</div>
+<!-- Connector + Midpoint Amber Alert Pill -->
+<div class="flex items-center">
+<div class="w-4 h-px bg-[#475569]"></div>
+<button class="badge-amber px-2.5 py-0.5 rounded-full font-label-sm text-label-sm flex items-center gap-1 hover:opacity-90 transition-opacity cursor-pointer">
+<span>⚠ 缺少 1 个字段: <span class="font-mono-sm">videos[].link</span> · 点击对齐</span>
+</button>
+<div class="w-4 h-px bg-[#475569]"></div>
+<span class="material-symbols-outlined text-[14px] text-[#475569] -ml-1.5" data-icon="chevron_right">chevron_right</span>
+</div>
+<!-- Right Mini Card -->
+<div class="px-2.5 py-1 rounded-lg artifact-card font-label-md text-label-md text-[#f1f5f9] flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px] text-[#60a5fa]" data-icon="table_chart">table_chart</span>
+<span>生成Markdown表格</span>
+</div>
+</div>
+</div>
+</div>
+</main>
+</body></html>

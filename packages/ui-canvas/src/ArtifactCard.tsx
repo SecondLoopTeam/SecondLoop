@@ -19,6 +19,7 @@ import type { LodTier } from './lod.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
+import { fieldGapMessage } from './field-focus-copy.js';
 import { stopControlClick } from './card-events.js';
 import { ArtifactPreview } from './ArtifactPreview.js';
 import { CardIcon } from './icons.js';
@@ -708,7 +709,10 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                       : '字段需核对，查看差异'
                 }
                 onClick={() => {
-                  if (!readOnly) runtime.onOpenEdgeWarning?.(id);
+                  if (readOnly) return;
+                  // Every warning entry converges on the unified alignment drawer (Issue #83 §1/§3).
+                  if (runtime.onOpenAlignment !== undefined) runtime.onOpenAlignment(id);
+                  else runtime.onOpenEdgeWarning?.(id);
                 }}
               >
                 <CardIcon name="warning" size={13} />
@@ -719,7 +723,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         ) : null}
 
         <h3
-          className={`${showHeader ? 'mt-1.5 ' : ''}break-words font-title-md text-title-md leading-snug text-text-primary ${
+          className={`${showHeader ? 'mt-1.5 ' : ''}min-w-0 break-words font-title-md text-title-md leading-snug text-text-primary ${
             lod === 'overview' ? 'line-clamp-1' : 'line-clamp-2'
           }`}
           title={data.label}
@@ -727,7 +731,46 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           {data.label}
         </h3>
 
-        {data.typeState === 'valid' || lod === 'overview' ? null : (
+        {/*
+         * 3A gentle stale mark (Issue #83 §5): the definition changed after this result was
+         * produced. It is a quiet info chip on the accent token — never a type warning badge
+         * and never the skip reason — and it keeps the old content readable for comparison
+         * (nothing below is cleared).
+         */}
+        {data.definitionStale === true && !data.ghost ? (
+          <span
+            data-definition-stale="true"
+            title="新改动已保存，当前显示的还是上次运行结果"
+            className="mt-1.5 inline-flex w-fit max-w-full items-center gap-1 rounded-[4px] border border-accent/30 bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink"
+          >
+            <CardIcon name="info" size={12} className="shrink-0" />
+            <span className="truncate">定义已更新 · 结果待刷新</span>
+          </span>
+        ) : null}
+
+        {data.typeState === 'valid' || lod === 'overview' ? null : data.fieldFocus !== undefined &&
+          data.fieldFocus.focusKind === 'artifact' ? (
+          <button
+            type="button"
+            data-field-gap-warning="true"
+            title={fieldGapMessage(data.fieldFocus)}
+            className="nodrag nopan mt-1.5 flex w-full min-w-0 flex-row items-start gap-1.5 rounded-[4px] border border-warning/40 bg-warning-soft px-2 py-1 text-left font-body-sm text-body-sm text-warning-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            onClick={() => {
+              if (readOnly) return;
+              if (runtime.onOpenAlignment !== undefined) runtime.onOpenAlignment(id);
+              else runtime.onOpenEdgeWarning?.(id);
+            }}
+          >
+            <CardIcon name="warning" size={13} className="mt-0.5 shrink-0" />
+            <span
+              aria-hidden="true"
+              className="mt-0.5 shrink-0 font-mono-sm text-mono-sm text-warning-ink"
+            >
+              →
+            </span>
+            <span className="min-w-0 flex-1 break-words">{fieldGapMessage(data.fieldFocus)}</span>
+          </button>
+        ) : (
           <p
             className={`mt-1.5 font-body-sm text-body-sm leading-snug ${
               data.typeState === 'incompatible' ? 'text-danger-ink' : 'text-warning-ink'
