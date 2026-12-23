@@ -45,6 +45,7 @@ import {
   startSandboxStep,
   stepPath,
 } from './executors.js';
+import { executeMcpStep } from './mcp-step.js';
 import { loadApprovalDecision } from './approvals.js';
 import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
@@ -222,6 +223,21 @@ export function createRunFunction(deps: Dependencies) {
 
       const graph = row.graph as GraphIR;
 
+      // Issue #89: an MCP step with `noCache` must re-execute and write a fresh artifact every
+      // run (live external data). Reusing the #68 D1 forced-execution mechanism — union the
+      // no-cache MCP node ids into `forceExecuteNodeIds` — folds a fresh per-run token into its
+      // input hash and bypasses any cross-run cache row, without a new interpreter branch.
+      const mcpNoCacheNodeIds = graph.nodes
+        .filter((node) => node.nodeType === 'step' && node.kind === 'mcp' && node.mcp?.noCache === true)
+        .map((node) => node.id);
+      const effectiveForceExecuteNodeIds =
+        mcpNoCacheNodeIds.length === 0 && forceExecuteNodeIds === undefined
+          ? undefined
+          : new Set<string>([
+              ...(forceExecuteNodeIds === undefined ? [] : [...forceExecuteNodeIds]),
+              ...mcpNoCacheNodeIds,
+            ]);
+
       // Everything a durable replay needs to re-enter the item pipeline without losing the
       // attempt or the rejection correction (review P0-1). Read inline, never in a step: these
       // are rows this same run keeps writing.
@@ -281,6 +297,20 @@ export function createRunFunction(deps: Dependencies) {
             // The attempt is part of the step id (review P0-1): a rejection re-runs this node as
             // attempt 2, and without it the retry replayed attempt 1's memoized step — returning
             // its old artifact instead of recording the retried one.
+            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
+              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
+            });
+          }
+          return outcome;
+        }
+
+        if (path === 'mcp') {
+          // A deterministic MCP step runs in-process (zero model tokens, no container). Its
+          // artifact is recorded exactly like a builtin transform so the cache lookup and the
+          // downstream fan-in see the same row shape; a failure returns `failed` and lands on
+          // `node_failed` with the adapter's Chinese message (single-step retry reuses it).
+          const outcome = await executeMcpStep(deps, context);
+          if (outcome.status === 'succeeded') {
             await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
               await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
             });
@@ -705,7 +735,9 @@ export function createRunFunction(deps: Dependencies) {
           ? {}
           : { resolveVariantOverride: deps.resolveRunNodeVariantOverride }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
-        ...(forceExecuteNodeIds === undefined ? {} : { forceExecuteNodeIds }),
+        ...(effectiveForceExecuteNodeIds === undefined
+          ? {}
+          : { forceExecuteNodeIds: effectiveForceExecuteNodeIds }),
         // `single` keeps the walk at the seeded nodes; their dependants come back as
         // `stale` skips, which is how the canvas knows to show them out of date without
         // this run having paid to recompute them.

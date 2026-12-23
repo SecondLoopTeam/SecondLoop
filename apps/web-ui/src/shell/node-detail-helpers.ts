@@ -175,6 +175,9 @@ export const DEFAULT_TRANSFORM_OP: LightTransformOp = 'format_transform';
  * Chinese fallback — never a raw enum or an empty box.
  */
 export function stepPurpose(node: StepNode, skill: SkillSummary | undefined): string {
+  if (node.kind === 'mcp') {
+    return '这一步会直接调用所选 MCP 服务器的工具并输出结果，不消耗大模型 Token。';
+  }
   if (node.kind === 'light') {
     const prompt = node.lightSpec?.prompt?.trim();
     if (prompt !== undefined && prompt !== '') return prompt;

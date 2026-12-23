@@ -2,6 +2,7 @@ import type {
   ExecutionTier,
   GraphMutation,
   GraphNode,
+  McpStepBinding,
   PortSpec,
   SkillRole,
   SkillVariantOverride,
@@ -78,12 +79,14 @@ type UpdateStepMutation = Extract<GraphMutation, { kind: 'updateStep' }>;
 
 interface StepState {
   id: string;
-  kind: 'skill' | 'light';
+  kind: 'skill' | 'light' | 'mcp';
   label: string;
   description?: string;
   skillId?: string;
   skillVersion?: string;
   variant?: SkillVariantOverride;
+  /** Issue #89: deterministic MCP binding (only when `kind === 'mcp'`). */
+  mcp?: McpStepBinding;
   inputs: PortSpec[];
   outputs: PortSpec[];
   executionTier: ExecutionTier;
@@ -183,10 +186,28 @@ export function enforceStepProvenance(
           out.push({ kind: 'addStep', node: normalizedStepNode(node, nextState) });
           break;
         }
+        if (rawNode['kind'] === 'mcp') {
+          const binding = rawNode['mcp'];
+          if (
+            !isRecord(binding) ||
+            !nonEmptyString(binding['serverId']) ||
+            !nonEmptyString(binding['toolName'])
+          ) {
+            throw new ProvenanceError(
+              nodeId,
+              `kind='mcp' 但缺少 mcp.serverId / mcp.toolName`,
+              availability,
+            );
+          }
+          nextState.kind = 'mcp';
+          nextState.mcp = binding as unknown as McpStepBinding;
+          out.push({ kind: 'addStep', node: normalizedStepNode(node, nextState) });
+          break;
+        }
         if (rawNode['kind'] !== 'skill') {
           throw new ProvenanceError(
             nodeId,
-            'node.kind 必须是 "skill" 或 "light"',
+            'node.kind 必须是 "skill"、"light" 或 "mcp"',
             availability,
           );
         }
@@ -509,10 +530,17 @@ function stateFromNode(node: StepNode, fallbackId = 'unknown'): StepState {
   const description = raw['description'];
   const label = typeof raw['label'] === 'string' ? raw['label'] : id;
   const config = isRecord(raw['config']) ? raw['config'] : {};
-  const kind = raw['kind'] === 'light' ? 'light' : 'skill';
+  const rawKind = raw['kind'];
+  const kind: StepState['kind'] =
+    rawKind === 'light' ? 'light' : rawKind === 'mcp' ? 'mcp' : 'skill';
+  const mcp = isRecord(raw['mcp']) ? (raw['mcp'] as unknown as McpStepBinding) : undefined;
   const rawTier = raw['executionTier'];
   const executionTier: ExecutionTier =
-    rawTier === 'fast' || rawTier === 'agentic' ? rawTier : kind === 'light' ? 'fast' : 'agentic';
+    rawTier === 'fast' || rawTier === 'agentic'
+      ? rawTier
+      : kind === 'light' || kind === 'mcp'
+        ? 'fast'
+        : 'agentic';
   return {
     id,
     kind,
@@ -521,6 +549,7 @@ function stateFromNode(node: StepNode, fallbackId = 'unknown'): StepState {
     ...(skillId === undefined ? {} : { skillId }),
     ...(skillVersion === undefined ? {} : { skillVersion }),
     ...(variant === undefined ? {} : { variant }),
+    ...(mcp === undefined ? {} : { mcp }),
     inputs: asPorts(raw['inputs']),
     outputs: asPorts(raw['outputs']),
     executionTier,
@@ -537,6 +566,21 @@ function normalizedStepNode(node: StepNode, state: StepState): StepNode {
       label: state.label,
       kind: 'light',
       executionTier: state.executionTier,
+      inputs: state.inputs,
+      outputs: state.outputs,
+      config: state.config,
+    };
+  }
+  if (state.kind === 'mcp') {
+    const binding =
+      state.mcp ?? (isRecord(raw['mcp']) ? (raw['mcp'] as unknown as McpStepBinding) : undefined);
+    return {
+      ...node,
+      id: state.id,
+      label: state.label,
+      kind: 'mcp',
+      executionTier: state.executionTier,
+      ...(binding === undefined ? {} : { mcp: binding }),
       inputs: state.inputs,
       outputs: state.outputs,
       config: state.config,

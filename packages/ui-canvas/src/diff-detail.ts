@@ -102,6 +102,9 @@ function describeNodeChanges(before: GraphNode, after: GraphNode): string[] {
       }
     }
     if (changed(before.config, after.config)) parts.push('步骤配置已调整');
+    // Issue #89: a deterministic MCP step's binding lives on the top-level `mcp` field, so a
+    // tool switch or an argument edit must show up as a real change here.
+    if (changed(before.mcp, after.mcp)) parts.push('MCP 工具与参数已调整');
     if (changed(before.inputs, after.inputs)) parts.push('输入端口已调整');
     if (changed(before.outputs, after.outputs)) parts.push('输出端口已调整');
     if (changed(before.budget, after.budget)) parts.push('运行预算已调整');

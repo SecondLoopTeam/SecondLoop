@@ -213,6 +213,11 @@ export interface CanvasProps extends CanvasActions {
    * renders the light mark and never clears the old content.
    */
   definitionStaleArtifactIds?: ReadonlySet<string>;
+  /**
+   * Display names for MCP servers by id (Issue #89). The shell resolves them from the settings
+   * catalogue so an MCP card prints the readable name; absent, the card falls back to the id.
+   */
+  mcpServerNames?: Readonly<Record<string, string>>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -329,6 +334,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     stepModelBadges,
     aiEditByNode,
     definitionStaleArtifactIds,
+    mcpServerNames,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -355,6 +361,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         ...(skillAvailability === undefined ? {} : { skillAvailability }),
         ...(stepModelBadges === undefined ? {} : { stepModelBadges }),
         ...(definitionStaleArtifactIds === undefined ? {} : { definitionStaleArtifactIds }),
+        ...(mcpServerNames === undefined ? {} : { mcpServerNames }),
         ...(dragSourceId === null
           ? {}
           : { portHints: deriveDragPortHints(graph, dragSourceId) }),
@@ -370,6 +377,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       skillAvailability,
       stepModelBadges,
       definitionStaleArtifactIds,
+      mcpServerNames,
     ],
   );
   // The rendered edge list: the derived lines plus the one selection, recomputed from the id

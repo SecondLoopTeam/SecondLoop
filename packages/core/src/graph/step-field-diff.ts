@@ -108,12 +108,20 @@ function scriptsOf(node: StepNode | undefined): Record<string, string> {
   return node?.skillRef?.variant?.scripts ?? {};
 }
 
-/** 把 light 步骤的 transform 参数折进 config 视图，让「参数变化」在一处比较。 */
+/** 把 light 步骤的 transform 参数与 mcp 步骤的绑定折进 config 视图，让「参数变化」在一处比较。 */
 function configView(node: StepNode | undefined): Record<string, unknown> {
   const base: Record<string, unknown> = { ...(node?.config ?? {}) };
   if (node?.kind === 'light' && node.lightSpec?.mode === 'builtin_transform') {
     base['transformOp'] = node.lightSpec.transformOp;
     base['transformConfig'] = node.lightSpec.transformConfig;
+  }
+  // Issue #89: fold the MCP binding into the config dimension so #83 downstream linkage and
+  // the field-level diff see a server/tool/arguments/noCache edit as a real change.
+  if (node?.kind === 'mcp' && node.mcp !== undefined) {
+    base['mcp.serverId'] = node.mcp.serverId;
+    base['mcp.toolName'] = node.mcp.toolName;
+    base['mcp.arguments'] = node.mcp.arguments;
+    base['mcp.noCache'] = node.mcp.noCache === true;
   }
   return base;
 }

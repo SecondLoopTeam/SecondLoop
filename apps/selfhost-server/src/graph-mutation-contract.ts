@@ -138,8 +138,9 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{}}}',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"mcp","executionTier":"fast","mcp":{"serverId","toolName","arguments":{},"noCache"?},"inputs":[],"outputs":[],"config":{}}} // 确定性 MCP 步骤：绑定只能写在顶层 mcp（serverId 来自 list_mcp_servers，参数结构先 get_mcp_tool_schema）；严禁写 config.mcp，参数值可用 {{param:key}}/{{asset:name}}/{{env:KEY}} 插值',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
-  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
+  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?,"mcp"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}} // 必须传完整 dataType；可用 requiredFields 给产物补齐/新增字段声明',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
@@ -228,6 +229,59 @@ export const STEP_PROVENANCE_RULES: readonly string[] = [
 ];
 
 /**
+/**
+ * The compact L1 view of one enabled MCP server (Issue #89 §6). This is the *only* thing both
+ * build prompts carry by default: name, one-line purpose, status and an enabled-tool count. It
+ * deliberately carries no tool schema, URL, command or credential. Shared verbatim by the
+ * streaming chat agent (`agent-chat.ts`) and the one-shot builder (`agent.ts`) so the two cannot
+ * drift.
+ */
+export interface McpDirectoryServer {
+  id: string;
+  name: string;
+  description?: string;
+  status: 'ready' | 'needs-auth' | 'disabled';
+  enabledToolCount: number;
+  /** Optional server instructions, truncated to ≤2KB before it ever reaches a prompt. */
+  instructions?: string;
+}
+
+/** The most server `instructions` may contribute to a prompt, in characters (≤2KB). */
+export const MCP_INSTRUCTIONS_MAX_CHARS = 2048;
+
+/** Truncate server-supplied instructions so one verbose server cannot bloat every prompt. */
+export function truncateMcpInstructions(text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  const trimmed = text.trim();
+  if (trimmed === '') return undefined;
+  return trimmed.length <= MCP_INSTRUCTIONS_MAX_CHARS
+    ? trimmed
+    : `${trimmed.slice(0, MCP_INSTRUCTIONS_MAX_CHARS - 1)}…`;
+}
+
+/** Render the injected L1 directory block (name + purpose + status + enabled-tool count only). */
+export function describeMcpDirectoryForAgent(
+  servers: readonly McpDirectoryServer[] | undefined,
+): string {
+  if (servers === undefined) return '';
+  if (servers.length === 0) {
+    return '当前没有已启用的 MCP 服务器。';
+  }
+  const statusLabel = (status: McpDirectoryServer['status']): string =>
+    status === 'ready' ? '已就绪' : status === 'needs-auth' ? '授权已过期' : '已停用';
+  const lines = servers.map((server) => {
+    const purpose = server.description === undefined ? '' : `：${server.description}`;
+    return `- ${server.name}（${statusLabel(server.status)}，已启用 ${String(server.enabledToolCount)} 个工具）${purpose}`;
+  });
+  return [
+    '## 可用 MCP 服务器总目录（仅名称 / 用途 / 状态 / 已启用工具数，不含任何参数结构）',
+    ...lines,
+    '',
+    '当用户提到外部系统 / 外部工具诉求时，先判断上方是否已有匹配的 MCP 服务器；需要具体工具时逐级探查（查服务器 → 检索/列工具 → 仅对最终要编排的 1~3 个工具加载完整参数结构），不要一次性索取全部工具定义。',
+    '要新建确定性 MCP 步骤时，用 addStep 传 kind:"mcp" 与顶层 node.mcp = { serverId, toolName, arguments, noCache? }；参数值可用 {{param:key}} / {{asset:name}} / {{env:KEY}} 插值。切勿把 MCP 配置写进 node.config。',
+  ].join('\n');
+}
+
 /**
  * How `setBlackboard` is meant to be used, shared verbatim by both prompts.
  *

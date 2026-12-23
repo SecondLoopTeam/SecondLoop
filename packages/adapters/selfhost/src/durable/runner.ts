@@ -11,6 +11,12 @@ import {
   type RunModelSnapshotV1,
   type SendSandboxResultParams,
   type TriggerRunParams,
+  mcpToolListHash,
+  mcpToolSchemaSignature,
+  type McpCatalogPort,
+  type McpServerStorePort,
+  type RunMcpSnapshotServer,
+  type RunMcpSnapshotV1,
 } from '@secondloop/core';
 import { approvals, runs, sandboxResults } from '@secondloop/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
@@ -54,6 +60,13 @@ export interface SelfhostDurableRunnerOptions {
    * the event payload keep working; production `deps.ts` always wires it.
    */
   catalog?: ModelCatalogPort & Pick<ModelResolutionPort, 'ready'>;
+  /**
+   * Issue #89: MCP server store + tool catalogue used to freeze `runs.mcp_snapshot` in the same
+   * insert as `graph_snapshot`. Optional so historical unit doubles that only test the event
+   * payload keep working; production `deps.ts` always wires both.
+   */
+  mcpStore?: McpServerStorePort;
+  mcpCatalog?: McpCatalogPort;
 }
 
 /**
@@ -74,7 +87,7 @@ export interface SelfhostDurableRunner {
 export function createSelfhostDurableRunner(
   options: SelfhostDurableRunnerOptions,
 ): SelfhostDurableRunner {
-  const { db, inngest, catalog } = options;
+  const { db, inngest, catalog, mcpStore, mcpCatalog } = options;
 
   /**
    * `onConflictDoNothing()` with no explicit target catches *any* unique violation,
@@ -133,6 +146,19 @@ export function createSelfhostDurableRunner(
         imageStepIds,
       });
 
+      // Issue #89: freeze the MCP server/tool configuration the referenced steps will call, in
+      // the same INSERT. A rerun/resume inherits the base run's snapshot verbatim. The frozen
+      // graph is annotated with each step's server configVersion + tool schema hash so the
+      // planner folds a tool upgrade or config change into the step's inputHash.
+      const mcpSnapshot = await snapshotMcpForTrigger({
+        db,
+        ...(mcpStore === undefined ? {} : { mcpStore }),
+        ...(mcpCatalog === undefined ? {} : { mcpCatalog }),
+        graphSnapshot,
+        baseRunId,
+      });
+      const frozenGraph = withMcpBindings(graphSnapshot, mcpSnapshot);
+
       const inserted = await insertOnce(() =>
         db
           .insert(runs)
@@ -141,9 +167,9 @@ export function createSelfhostDurableRunner(
             // A run's workspace is fixed at trigger time; the graph snapshot is the
             // only record of what the run was asked to do, so it is frozen here.
             workspaceId,
-            graphId: graphSnapshot.graphId,
-            graphVersion: graphSnapshot.version,
-            graphSnapshot,
+            graphId: frozenGraph.graphId,
+            graphVersion: frozenGraph.version,
+            graphSnapshot: frozenGraph,
             blackboardSnapshot,
             // Frozen here as well as sent on the event: a replay reads the row, and the
             // event is gone by then. Without this a rerun's start set was lost the moment
@@ -157,6 +183,7 @@ export function createSelfhostDurableRunner(
             ...(frozenLists === undefined ? {} : { frozenLists }),
             // Same row insert as graph_snapshot: both columns commit or roll back together.
             modelSnapshot,
+            mcpSnapshot,
             status: 'queued',
           })
           .onConflictDoNothing()
@@ -457,3 +484,115 @@ function workspaceIdFor(_graph: GraphIR): string {
 
 /** Re-exported so callers do not need to reach into `@secondloop/db` for the types. */
 export type { BlackboardSnapshot, GraphIR };
+
+/**
+ * Build (or inherit) the `runs.mcp_snapshot` frozen alongside `graph_snapshot` (Issue #89).
+ *
+ * - No referenced MCP step ⇒ `null`, so every pre-#89 graph writes null and is unaffected.
+ * - A rerun/resume continues `baseRunId`, so it copies that run's snapshot verbatim instead of
+ *   re-reading the live server (which is exactly what makes drift detectable against it).
+ * - Otherwise freeze, per referenced server, its name/transport/`version` and, per referenced
+ *   tool, its `schemaHash`/`requiredParamsHash`. Credentials are structurally absent — only
+ *   these hashes are copied, never a `credentialRefs` value.
+ */
+async function snapshotMcpForTrigger(params: {
+  db: RepositoryDb;
+  mcpStore?: McpServerStorePort;
+  mcpCatalog?: McpCatalogPort;
+  graphSnapshot: GraphIR;
+  baseRunId: string | undefined;
+}): Promise<RunMcpSnapshotV1 | null> {
+  const { db, mcpStore, mcpCatalog, graphSnapshot, baseRunId } = params;
+  if (mcpStore === undefined || mcpCatalog === undefined) return null;
+
+  const refs = new Map<string, Set<string>>();
+  for (const node of graphSnapshot.nodes) {
+    if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) continue;
+    const toolNames = refs.get(node.mcp.serverId) ?? new Set<string>();
+    toolNames.add(node.mcp.toolName);
+    refs.set(node.mcp.serverId, toolNames);
+  }
+  if (refs.size === 0) return null;
+
+  const workspaceId = workspaceIdFor(graphSnapshot);
+
+  if (baseRunId !== undefined) {
+    const rows = await db
+      .select({ mcpSnapshot: runs.mcpSnapshot })
+      .from(runs)
+      .where(and(eq(runs.id, baseRunId), eq(runs.workspaceId, workspaceId)))
+      .limit(1);
+    const inherited = normalizeMcpSnapshot(rows[0]?.mcpSnapshot);
+    if (inherited !== null) return inherited;
+  }
+
+  const servers: RunMcpSnapshotServer[] = [];
+  for (const [serverId, toolNames] of [...refs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const server = await mcpStore.describe(workspaceId, serverId).catch(() => null);
+    const tools: RunMcpSnapshotServer['tools'] = [];
+    for (const toolName of [...toolNames].sort()) {
+      const schema = await mcpCatalog
+        .getToolSchema(workspaceId, serverId, toolName)
+        .catch(() => null);
+      if (schema === null) continue;
+      const signature = mcpToolSchemaSignature(schema.inputSchema);
+      tools.push({
+        name: toolName,
+        schemaHash: signature.schemaHash,
+        requiredParamsHash: signature.requiredParamsHash,
+      });
+    }
+    servers.push({
+      serverId,
+      name: server?.name ?? serverId,
+      transport: server?.config.transport ?? 'stdio',
+      configVersion: server?.version ?? 0,
+      toolListHash: mcpToolListHash(tools),
+      tools,
+    });
+  }
+
+  return { version: 1, servers };
+}
+
+/** Only a structurally valid v1 MCP snapshot is reused; a null/legacy row builds fresh. */
+function normalizeMcpSnapshot(value: unknown): RunMcpSnapshotV1 | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const candidate = value as Partial<RunMcpSnapshotV1>;
+  if (candidate.version !== 1) return null;
+  if (!Array.isArray(candidate.servers)) return null;
+  return candidate as RunMcpSnapshotV1;
+}
+
+/**
+ * Annotate each referenced MCP step on the frozen graph with its server config version and the
+ * referenced tool's schema hash (from the just-built snapshot). The planner reads this private
+ * annotation and folds it into the step's `inputHash` (`mcpBinding`), so a tool upgrade or a
+ * server config bump invalidates that step's cache across runs.
+ *
+ * Returns the SAME graph object when there is nothing to annotate, so a non-MCP (or MCP-less)
+ * graph's frozen snapshot stays byte- and identity-identical to before Issue #89.
+ */
+function withMcpBindings(graph: GraphIR, snapshot: RunMcpSnapshotV1 | null): GraphIR {
+  if (snapshot === null) return graph;
+  const hasMcp = graph.nodes.some(
+    (node) => node.nodeType === 'step' && node.kind === 'mcp' && node.mcp !== undefined,
+  );
+  if (!hasMcp) return graph;
+  const serverById = new Map(snapshot.servers.map((server) => [server.serverId, server] as const));
+  return {
+    ...graph,
+    nodes: graph.nodes.map((node) => {
+      if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) return node;
+      const server = serverById.get(node.mcp.serverId);
+      const tool = server?.tools.find((entry) => entry.name === node.mcp?.toolName);
+      const mcpBinding = {
+        serverId: node.mcp.serverId,
+        toolName: node.mcp.toolName,
+        ...(server === undefined ? {} : { configVersion: server.configVersion }),
+        ...(tool === undefined ? {} : { toolSchemaHash: tool.schemaHash }),
+      };
+      return { ...node, mcpBinding };
+    }),
+  };
+}

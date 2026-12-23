@@ -1,0 +1,159 @@
+import { describe, expect, it } from 'vitest';
+import type { ArtifactEnvelope, GraphIR, PortSpec, StepNode } from '../contracts/graph.js';
+import { computeInputHash, stepSourceIdentity } from './input-hash.js';
+import { planExecution } from './plan.js';
+
+/**
+ * Issue #89 WP2: `stepSourceIdentity` + `mcpBinding` cache-invalidation coverage, plus the
+ * regression that a graph without MCP steps keeps a byte-identical hash.
+ */
+
+function mcpStep(id: string, overrides: Partial<StepNode> = {}, mcpBinding?: unknown): StepNode {
+  const inputs: PortSpec[] = [
+    { slot: 'in', label: 'In', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ];
+  const outputs: PortSpec[] = [
+    { slot: 'out', label: 'Out', required: true, dataType: { media: 'json', cardinality: 'single' } },
+  ];
+  const step: StepNode = {
+    id,
+    nodeType: 'step',
+    label: id,
+    kind: 'mcp',
+    executionTier: 'fast',
+    inputs,
+    outputs,
+    config: {},
+    mcp: { serverId: 'srv', toolName: 'list', arguments: { q: 'x' } },
+    ...overrides,
+  };
+  if (mcpBinding !== undefined) {
+    (step as StepNode & { mcpBinding?: unknown }).mcpBinding = mcpBinding;
+  }
+  return step;
+}
+
+function artifact(id: string) {
+  return {
+    id,
+    nodeType: 'artifact' as const,
+    label: id,
+    dataType: { media: 'json' as const, cardinality: 'single' as const },
+  };
+}
+
+function envelope(nodeId: string): ArtifactEnvelope {
+  return {
+    artifactId: `artifact-${nodeId}`,
+    runId: 'run-1',
+    nodeId,
+    attempt: 1,
+    inputHash: `up-${nodeId}`,
+    type: 'json',
+    summary: nodeId,
+    storageUri: `sl://local/${nodeId}`,
+    sizeBytes: 1,
+  };
+}
+
+function graphWithStep(step: StepNode): GraphIR {
+  return {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 2,
+    nodes: [artifact('a1'), step, artifact('a2')],
+    edges: [
+      { id: 'e1', source: 'a1', target: step.id, direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      { id: 'e2', source: step.id, target: 'a2', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
+function hashOf(step: StepNode): string | undefined {
+  const plan = planExecution({
+    graph: graphWithStep(step),
+    blackboardContentHash: 'bb',
+    artifactsByNode: new Map([['a1', envelope('a1')]]),
+  });
+  return plan.waves.flatMap((wave) => wave.steps).find((planned) => planned.node.id === step.id)
+    ?.inputHash;
+}
+
+describe('stepSourceIdentity — mcp branch', () => {
+  it('folds server id, tool name and a stable hash of the arguments', () => {
+    const base = stepSourceIdentity(mcpStep('s1'));
+    expect(base.startsWith('mcp:srv:list:')).toBe(true);
+    expect(stepSourceIdentity(mcpStep('s1'))).toBe(base);
+    // a different tool, server or argument shape all change the identity
+    expect(stepSourceIdentity(mcpStep('s1', { mcp: { serverId: 'srv', toolName: 'get', arguments: { q: 'x' } } }))).not.toBe(base);
+    expect(stepSourceIdentity(mcpStep('s1', { mcp: { serverId: 'srv2', toolName: 'list', arguments: { q: 'x' } } }))).not.toBe(base);
+    expect(stepSourceIdentity(mcpStep('s1', { mcp: { serverId: 'srv', toolName: 'list', arguments: { q: 'y' } } }))).not.toBe(base);
+  });
+
+  it('a step without a binding is a distinct identity (never collides with a real step)', () => {
+    expect(stepSourceIdentity(mcpStep('s1', { mcp: undefined }))).toBe('mcp:missing');
+  });
+});
+
+describe('computeInputHash — mcpBinding component', () => {
+  const base = {
+    upstreamArtifactHashes: ['u1'],
+    sourceIdentity: 'src',
+    nodeConfig: {},
+    blackboardContentHash: 'bb',
+    humanRevisionInstructions: [],
+    loopIteration: 0,
+  };
+
+  it('a graph without mcp binding hashes byte-identically (mcpBinding omitted === undefined)', () => {
+    expect(computeInputHash({ ...base, mcpBinding: undefined })).toBe(computeInputHash(base));
+  });
+
+  it('a distinct mcpBinding changes the hash', () => {
+    const a = computeInputHash({ ...base, mcpBinding: { serverId: 'srv', configVersion: 1, toolSchemaHash: 'h1' } });
+    const b = computeInputHash({ ...base, mcpBinding: { serverId: 'srv', configVersion: 2, toolSchemaHash: 'h1' } });
+    const c = computeInputHash({ ...base, mcpBinding: { serverId: 'srv', configVersion: 1, toolSchemaHash: 'h2' } });
+    expect(a).not.toBe(b);
+    expect(a).not.toBe(c);
+  });
+});
+
+describe('planExecution folds the frozen mcp binding into the hash', () => {
+  it('a tool-schema upgrade on the frozen annotation invalidates the step cache', () => {
+    const v1 = hashOf(mcpStep('s1', {}, { serverId: 'srv', toolName: 'list', configVersion: 1, toolSchemaHash: 'h1' }));
+    const v2 = hashOf(mcpStep('s1', {}, { serverId: 'srv', toolName: 'list', configVersion: 1, toolSchemaHash: 'h2' }));
+    expect(v1).toBeDefined();
+    expect(v1).not.toBe(v2);
+  });
+
+  it('a server config-version bump invalidates the step cache', () => {
+    const v1 = hashOf(mcpStep('s1', {}, { serverId: 'srv', toolName: 'list', configVersion: 1, toolSchemaHash: 'h1' }));
+    const v2 = hashOf(mcpStep('s1', {}, { serverId: 'srv', toolName: 'list', configVersion: 2, toolSchemaHash: 'h1' }));
+    expect(v1).not.toBe(v2);
+  });
+
+  it('arguments/no annotation still produce a stable hash', () => {
+    expect(hashOf(mcpStep('s1'))).toBe(hashOf(mcpStep('s1')));
+  });
+});
+
+describe('planExecution forced token (the noCache mechanism reuses #68 D1)', () => {
+  function forcedHash(force: boolean, token: string): string | undefined {
+    const plan = planExecution({
+      graph: graphWithStep(mcpStep('s1')),
+      blackboardContentHash: 'bb',
+      artifactsByNode: new Map([['a1', envelope('a1')]]),
+      ...(force ? { forceExecuteNodeIds: new Set(['s1']), forcedRerunToken: token } : {}),
+    });
+    return plan.waves.flatMap((wave) => wave.steps).find((step) => step.node.id === 's1')
+      ?.inputHash;
+  }
+
+  it('a forced step folds a fresh per-run token, so noCache never hits an old cache row', () => {
+    const noForce = forcedHash(false, '');
+    const run1 = forcedHash(true, 'run-1');
+    const run2 = forcedHash(true, 'run-2');
+    expect(noForce).not.toBe(run1);
+    expect(run1).not.toBe(run2);
+  });
+});

@@ -90,6 +90,8 @@ export interface StepEditDrawerViewProps {
   view: StepEditView;
   nodeLabel: string;
   baseRevision: number;
+  /** Prefilled instruction for the input state (e.g. an MCP drift re-adapt hint). */
+  initialInstruction?: string;
   mode?: 'edit' | 'alignment';
   busy?: boolean;
   actionError?: string | null;
@@ -1069,7 +1071,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
       ? (props.streamError ?? '事件流已断开，正在重连…')
       : null;
 
-  const [draft, setDraft] = useState(view.instruction);
+  const [draft, setDraft] = useState(() => props.initialInstruction ?? view.instruction);
   const [editing, setEditing] = useState(false);
   const [followUpOpen, setFollowUpOpen] = useState(false);
   const [followUpText, setFollowUpText] = useState('');
@@ -1080,8 +1082,10 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const [summaryOverflow, setSummaryOverflow] = useState(false);
 
   useEffect(() => {
-    setDraft(view.instruction);
-  }, [view.instruction]);
+    // A task's own instruction always wins once it exists; before a task starts, keep the
+    // prefill the entry point handed in (MCP drift re-adapt / alignment entries).
+    setDraft(view.instruction === '' && props.initialInstruction !== undefined ? props.initialInstruction : view.instruction);
+  }, [view.instruction, props.initialInstruction]);
 
   // Only offer 展开/收起 when the instruction summary actually overflows two lines. Measured
   // from the rendered element (never inferred from a character count); while expanded the
@@ -1730,6 +1734,9 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       view={viewToRender}
       nodeLabel={props.nodeLabel}
       baseRevision={revision ?? 0}
+      {...(props.initialInstruction === undefined
+        ? {}
+        : { initialInstruction: props.initialInstruction })}
       mode={props.mode ?? 'edit'}
       busy={stream.busy}
       actionError={stream.actionError}

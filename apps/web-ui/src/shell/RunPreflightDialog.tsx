@@ -36,6 +36,12 @@ export interface RunPreflightDialogProps {
   onGoFill?(): void;
   /** Confirm the model replacements and start the run (or write them back when checked). */
   onConfirmModelReplacements?(decision: ModelReplacementDecision): void;
+  /** Issue #89: jump to the MCP settings section (optionally focused on one server). */
+  onOpenMcp?(item: PreflightItem, serverId?: string): void;
+  /** Issue #89: launch the #82 single-step AI re-adapt flow with a prefilled drift hint. */
+  onAdaptMcpStep?(item: PreflightItem, nodeId: string, prefill: string): void;
+  /** Issue #89: locate the drifting step's drawer so the operator can adjust by hand. */
+  onManualFixMcp?(item: PreflightItem, nodeId: string): void;
   starting?: boolean;
   /** A server rejection (e.g. a 422 after an alternative was just disabled) to show in-dialog. */
   error?: string | null;
@@ -49,19 +55,69 @@ const ACTION_LABELS: Record<PreflightAction['kind'], string> = {
   'open-accounts': '去登录',
   'open-proxy': '去配代理',
   'retry-skills': '重新检查',
+  'open-mcp': '去设置中心修复',
+  'adapt-mcp-step': '让 AI 一键适配此步骤',
 };
 
 interface PreflightGroupProps {
   tone: 'block' | 'suggest';
   title: string;
+  groupKey?: string;
   items: readonly PreflightItem[];
   onAction?(item: PreflightItem, action: PreflightAction): void;
+  /** MCP availability block: jump straight to the MCP settings section / the affected server. */
+  onOpenMcp?(item: PreflightItem, serverId?: string): void;
+  /** MCP destructive drift: launch the #82 single-step AI re-adapt flow with a prefilled hint. */
+  onAdaptMcpStep?(item: PreflightItem, nodeId: string, prefill: string): void;
+  /** MCP destructive drift: locate the step's drawer so the operator can adjust by hand. */
+  onManualFixMcp?(item: PreflightItem, nodeId: string): void;
+}
+
+/**
+ * Merge a server-side 409 `mcp_preflight_failed` item list into the current preflight report.
+ *
+ * Appends only new ids, so re-clicking 运行 after a partial fix updates rather than duplicates
+ * the same block. Works from `null` too, which is the normal case (the client preflight passed
+ * but the server probe caught an unreachable server).
+ */
+export function mergeMcpPreflightFailure(
+  current: PreflightReport | null,
+  items: readonly PreflightItem[],
+): PreflightReport {
+  const base: PreflightReport = current ?? { blocks: [], suggestions: [], blockedEdgeIds: [] };
+  const seen = new Set(
+    [...base.blocks, ...base.suggestions].map((entry) => entry.id),
+  );
+  const nextBlocks = [...base.blocks];
+  const nextSuggestions = [...base.suggestions];
+  for (const item of items) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    if (item.severity === 'suggest') nextSuggestions.push(item);
+    else nextBlocks.push(item);
+  }
+  return {
+    ...base,
+    blocks: nextBlocks,
+    suggestions: nextSuggestions,
+  };
+}
+
+/** A prefill instruction for the AI re-adapt flow, built from the drift finding. */
+export function buildMcpAdaptPrefill(item: PreflightItem): string {
+  return [
+    `外部 MCP 工具结构已变化：${item.title}。`,
+    item.message,
+    '请让这一步重新适配参数映射：保留仍然存在的已映射字段，补齐新增的必填参数，并与当前工具的 inputSchema 对齐；不确定的字段标注清楚。',
+  ]
+    .filter((part) => part.trim() !== '')
+    .join('\n');
 }
 
 function PreflightGroup(props: PreflightGroupProps): JSX.Element {
   const block = props.tone === 'block';
   return (
-    <section>
+    <section {...(props.groupKey === undefined ? {} : { 'data-preflight-group': props.groupKey })}>
       <div className="mb-space-sm flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <span
@@ -85,6 +141,99 @@ function PreflightGroup(props: PreflightGroupProps): JSX.Element {
       <ul className="space-y-space-sm">
         {props.items.map((item) => {
           const action = item.action;
+          // Issue #89: MCP items get their own S3 layout — an availability block jumps to the
+          // settings centre, a destructive-drift block offers AI re-adapt + manual adjust.
+          if (action?.kind === 'adapt-mcp-step' && item.category === 'mcp') {
+            return (
+              <li
+                key={item.id}
+                data-mcp-preflight-item="adapt"
+                className={`flex flex-col gap-3 rounded-xl border-l-[3px] px-space-md py-2.5 ${
+                  block ? 'border-danger bg-danger-soft/30' : 'border-warning bg-warning-soft/30'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="break-words font-label-md text-label-md font-semibold text-text-primary">
+                      {item.title}
+                    </span>
+                    <span className="rounded bg-danger-soft px-1.5 py-0.5 font-label-sm text-label-sm text-danger-ink">
+                      破坏性变更
+                    </span>
+                  </div>
+                  <div className="mt-0.5 break-words font-body-sm text-body-sm text-text-secondary">
+                    {item.message}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    data-mcp-preflight-manual="true"
+                    onClick={() => {
+                      if (props.onManualFixMcp !== undefined) {
+                        props.onManualFixMcp(item, action.nodeId);
+                        return;
+                      }
+                      props.onAction?.(item, { kind: 'focus', nodeId: action.nodeId, edgeIds: [] });
+                    }}
+                    className="h-8 shrink-0 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                  >
+                    手动调整
+                  </button>
+                  <button
+                    type="button"
+                    data-mcp-preflight-adapt="true"
+                    onClick={() => {
+                      if (props.onAdaptMcpStep !== undefined) {
+                        props.onAdaptMcpStep(item, action.nodeId, buildMcpAdaptPrefill(item));
+                        return;
+                      }
+                      props.onAction?.(item, action);
+                    }}
+                    className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+                  >
+                    <Icon name="auto_fix_high" size={15} />
+                    让 AI 一键适配此步骤
+                  </button>
+                </div>
+              </li>
+            );
+          }
+          if (action?.kind === 'open-mcp' && item.category === 'mcp') {
+            const labels = buildMcpOpenLabel(item);
+            return (
+              <li
+                key={item.id}
+                data-mcp-preflight-item="open"
+                className={`flex items-center justify-between gap-space-md rounded-xl border-l-[3px] px-space-md py-2.5 ${
+                  block ? 'border-danger bg-danger-soft/30' : 'border-warning bg-warning-soft/30'
+                }`}
+              >
+                <div className="min-w-0">
+                  <div className="break-words font-label-md text-label-md font-semibold text-text-primary">
+                    {item.title}
+                  </div>
+                  <div className="mt-0.5 break-words font-body-sm text-body-sm text-text-secondary">
+                    {item.message}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-mcp-preflight-open="true"
+                  onClick={() => {
+                    if (props.onOpenMcp !== undefined) {
+                      props.onOpenMcp(item, action.serverId);
+                      return;
+                    }
+                    props.onAction?.(item, action);
+                  }}
+                  className="h-7 shrink-0 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                >
+                  {labels}
+                </button>
+              </li>
+            );
+          }
           return (
             <li
               key={item.id}
@@ -119,6 +268,13 @@ function PreflightGroup(props: PreflightGroupProps): JSX.Element {
   );
 }
 
+/** The MCP availability button reads "重新授权" for an OAuth-expired block, else "修复". */
+function buildMcpOpenLabel(item: PreflightItem): string {
+  return /授权|OAuth|过期/iu.test(`${item.title} ${item.message}`)
+    ? '去设置中心重新授权'
+    : '去设置中心修复';
+}
+
 function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(dialogRef);
@@ -148,6 +304,8 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
   const suggestions = props.report.suggestions;
   const modelBlocks = blocks.filter(isModelReplaceBlock);
   const genericBlocks = blocks.filter((item) => !isModelReplaceBlock(item));
+  const mcpBlocks = genericBlocks.filter((item) => item.category === 'mcp');
+  const otherGenericBlocks = genericBlocks.filter((item) => item.category !== 'mcp');
   const modelSteps = collectModelAffectedSteps(modelBlocks);
   const resolvedModelIds: Record<string, string> = {};
   let modelChoicesComplete = modelSteps.length > 0;
@@ -235,12 +393,28 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
               disabled={props.starting === true}
             />
           ) : null}
-          {genericBlocks.length > 0 ? (
+          {otherGenericBlocks.length > 0 ? (
             <PreflightGroup
               tone="block"
               title="必须解决（阻断运行）"
-              items={genericBlocks}
+              groupKey="generic"
+              items={otherGenericBlocks}
               onAction={props.onAction}
+              {...(props.onOpenMcp === undefined ? {} : { onOpenMcp: props.onOpenMcp })}
+              {...(props.onAdaptMcpStep === undefined ? {} : { onAdaptMcpStep: props.onAdaptMcpStep })}
+              {...(props.onManualFixMcp === undefined ? {} : { onManualFixMcp: props.onManualFixMcp })}
+            />
+          ) : null}
+          {mcpBlocks.length > 0 ? (
+            <PreflightGroup
+              tone="block"
+              title="MCP 服务器（阻断运行）"
+              groupKey="mcp"
+              items={mcpBlocks}
+              onAction={props.onAction}
+              {...(props.onOpenMcp === undefined ? {} : { onOpenMcp: props.onOpenMcp })}
+              {...(props.onAdaptMcpStep === undefined ? {} : { onAdaptMcpStep: props.onAdaptMcpStep })}
+              {...(props.onManualFixMcp === undefined ? {} : { onManualFixMcp: props.onManualFixMcp })}
             />
           ) : null}
           {suggestions.length > 0 ? (
@@ -249,6 +423,9 @@ function RunPreflightDialogContent(props: RunPreflightDialogProps): JSX.Element 
               title="建议检查（不阻断）"
               items={suggestions}
               onAction={props.onAction}
+              {...(props.onOpenMcp === undefined ? {} : { onOpenMcp: props.onOpenMcp })}
+              {...(props.onAdaptMcpStep === undefined ? {} : { onAdaptMcpStep: props.onAdaptMcpStep })}
+              {...(props.onManualFixMcp === undefined ? {} : { onManualFixMcp: props.onManualFixMcp })}
             />
           ) : null}
         </div>

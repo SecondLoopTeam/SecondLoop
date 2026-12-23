@@ -1,0 +1,120 @@
+{
+  "targetType": "web",
+  "name": "issue89-mcp-referenced-delete-guard",
+  "description": "Issue #89 独立验收：删除被工作流引用的 MCP 服务器「验证示例 MCP」时，服务端 409 引用保护居中阻断弹窗（列出受影响工作流「MCP 步骤演示」、无强制删除、Esc/知道了关闭），且服务器未被删除。只读式，不删除任何数据。",
+  "url": "{{baseUrl}}/?graph=mcp-demo-graph",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "open-workbench",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=mcp-demo-graph"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "go-mcp",
+      "action": "click",
+      "target": "MCP 服务器"
+    },
+    {
+      "name": "mcp-settle",
+      "action": "wait",
+      "ms": 1000
+    },
+    {
+      "name": "click-delete",
+      "action": "click",
+      "target": "删除 验证示例 MCP"
+    },
+    {
+      "name": "confirm-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "confirm-title",
+      "action": "assert",
+      "expect": {
+        "text": "确认删除 MCP 服务器"
+      }
+    },
+    {
+      "name": "confirm-delete",
+      "action": "click",
+      "target": "div[aria-modal=\"true\"] button:last-of-type"
+    },
+    {
+      "name": "blocked-settle",
+      "action": "wait",
+      "ms": 1600
+    },
+    {
+      "name": "blocked-title",
+      "action": "assert",
+      "expect": {
+        "text": "无法删除 MCP 服务器"
+      }
+    },
+    {
+      "name": "blocked-heading",
+      "action": "assert",
+      "expect": {
+        "text": "受影响的工作流"
+      }
+    },
+    {
+      "name": "blocked-workflow",
+      "action": "assert",
+      "expect": {
+        "text": "MCP 步骤演示"
+      }
+    },
+    {
+      "name": "probe-blocked",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "contrast",
+        "overlap"
+      ]
+    },
+    {
+      "name": "acknowledge",
+      "action": "click",
+      "target": "知道了"
+    },
+    {
+      "name": "ack-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "server-still-there",
+      "action": "assert",
+      "expect": {
+        "text": "验证示例 MCP"
+      }
+    }
+  ]
+}

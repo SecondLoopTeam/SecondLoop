@@ -24,7 +24,7 @@ import type {
  * work while the step keeps running the public body.
  */
 
-export type StepSource = 'public' | 'variant' | 'light' | 'unavailable';
+export type StepSource = 'public' | 'variant' | 'light' | 'unavailable' | 'mcp';
 
 /**
  * Whether the public skill list is authoritative enough to flag a missing skill.
@@ -56,6 +56,7 @@ export function isSkillUnavailable(
 
 export function stepSource(node: StepNode, availability?: SkillAvailability): StepSource {
   if (node.kind === 'light') return 'light';
+  if (node.kind === 'mcp') return 'mcp';
   if (node.skillRef?.variant !== undefined) return 'variant';
   if (isSkillUnavailable(node, availability)) return 'unavailable';
   return 'public';
@@ -63,11 +64,12 @@ export function stepSource(node: StepNode, availability?: SkillAvailability): St
 
 /** The same classification from the read-only fields a canvas card carries. */
 export function sourceOf(
-  kind: 'skill' | 'light',
+  kind: 'skill' | 'light' | 'mcp',
   hasVariant: boolean,
   unavailable = false,
 ): StepSource {
   if (kind === 'light') return 'light';
+  if (kind === 'mcp') return 'mcp';
   if (hasVariant) return 'variant';
   return unavailable ? 'unavailable' : 'public';
 }
@@ -85,6 +87,7 @@ export const SOURCE_LABEL: Record<StepSource, string> = {
   variant: '本图技能',
   light: '轻量步骤',
   unavailable: '技能不可用',
+  mcp: 'MCP 步骤',
 };
 
 /**
@@ -99,6 +102,7 @@ export const SOURCE_BADGE: Record<StepSource, string> = {
   variant: '定制',
   light: '轻量',
   unavailable: '技能不可用',
+  mcp: 'MCP',
 };
 
 export interface StepEditDraft {

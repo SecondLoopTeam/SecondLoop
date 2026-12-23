@@ -58,6 +58,8 @@ import type {
   LocalAccessGrant,
   ImportWorkflowRequest,
   ImportWorkflowResult,
+  PreflightAction,
+  PreflightItem,
   ModelDefaultsResponse,
   ModelPreflightAffectedStep,
   ModelReadiness,
@@ -184,6 +186,65 @@ export function modelPreflightFailureSteps(
   const steps = (details as { steps?: unknown }).steps;
   if (!Array.isArray(steps) || steps.length === 0) return null;
   return steps as ModelPreflightAffectedStep[];
+}
+
+/**
+ * The MCP preflight blocks carried by a 409 `mcp_preflight_failed` response.
+ *
+ * `null` for every other failure (including `model_preflight_failed`) so callers never route a
+ * model rejection through the MCP path or vice versa. Parses the server's `details.items`
+ * verbatim; a response that carried no usable items still yields one synthetic block so the
+ * operator sees the server's Chinese message in the dialog instead of a bare error banner.
+ */
+export function mcpPreflightFailureItems(error: unknown): PreflightItem[] | null {
+  if (!(error instanceof ApiRequestError) || error.status !== 409) return null;
+  if (requestFailureCode(error) !== 'mcp_preflight_failed') return null;
+  const details = requestFailureDetails(error);
+  const rawItems =
+    typeof details === 'object' && details !== null
+      ? (details as { items?: unknown }).items
+      : undefined;
+  const items: PreflightItem[] = [];
+  if (Array.isArray(rawItems)) {
+    for (const entry of rawItems) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      if (
+        typeof record['id'] !== 'string' ||
+        typeof record['title'] !== 'string' ||
+        typeof record['message'] !== 'string'
+      ) {
+        continue;
+      }
+      const severity = record['severity'] === 'suggest' ? 'suggest' : 'block';
+      const category =
+        typeof record['category'] === 'string'
+          ? (record['category'] as PreflightItem['category'])
+          : 'mcp';
+      const action = record['action'];
+      items.push({
+        id: record['id'],
+        severity,
+        category,
+        title: record['title'],
+        message: record['message'],
+        ...(typeof action === 'object' && action !== null && !Array.isArray(action)
+          ? { action: action as PreflightAction }
+          : {}),
+      });
+    }
+  }
+  if (items.length > 0) return items;
+  return [
+    {
+      id: 'block:mcp:preflight-failed',
+      severity: 'block',
+      category: 'mcp',
+      title: 'MCP 运行前检查未通过',
+      message: error.message || 'MCP 服务器检查未通过，请到设置中心修复后再运行',
+      action: { kind: 'open-mcp' },
+    },
+  ];
 }
 
 /** A Chinese, operator-readable line for a failure body that carries no message of its own. */

@@ -71,6 +71,9 @@ function statusOf(state: string): Status {
 function actionIconOf(data: StepFlowNode['data']): CardIconName {
   if (data.lightMode === 'builtin_transform') return 'tune';
   if (data.kind === 'light') return 'bolt';
+  // Issue #89: a deterministic MCP step reaches an external service, so it reads as a
+  // network/explore verb rather than an AI spark.
+  if (data.kind === 'mcp') return 'travel_explore';
   return 'auto_awesome';
 }
 
@@ -626,6 +629,17 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
             )}
           </div>
+          {data.kind === 'mcp' && data.mcpToolName !== undefined ? (
+            <span
+              data-mcp-binding="true"
+              data-mcp-server={data.mcpServerId}
+              data-mcp-tool={data.mcpToolName}
+              title={`${data.mcpServerName ?? data.mcpServerId ?? ''} · ${data.mcpToolName}`}
+              className="mt-1 min-w-0 truncate font-mono-sm text-mono-sm text-text-secondary"
+            >
+              {data.mcpServerName ?? data.mcpServerId} · {data.mcpToolName}
+            </span>
+          ) : null}
           {fromCache ? (
             <span
               data-cache-pill="true"

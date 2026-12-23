@@ -523,3 +523,14 @@ describe('theme-token red lines', () => {
     expect(source).not.toContain('预计剩余');
   });
 });
+
+describe('StepEditDrawerView — initial instruction prefill (Issue #89)', () => {
+  it('prefills the instruction box from initialInstruction while idle', () => {
+    const html = render({
+      view: initStepEditView('graph-1', 'node-1', ''),
+      initialInstruction: '外部 MCP 工具结构已变化，请重新适配参数映射',
+    });
+    expect(html).toContain('外部 MCP 工具结构已变化，请重新适配参数映射');
+    expect(html).toMatch(/<textarea[^>]*>外部 MCP 工具结构已变化，请重新适配参数映射<\/textarea>/u);
+  });
+});

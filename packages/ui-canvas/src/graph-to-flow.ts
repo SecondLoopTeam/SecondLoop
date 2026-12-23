@@ -100,7 +100,7 @@ export type StepFlowData = {
   nodeType: 'step';
   label: string;
   typeState: TypeMatchState;
-  kind: 'skill' | 'light';
+  kind: 'skill' | 'light' | 'mcp';
   executionTier: ExecutionTier;
   skillId?: string;
   skillVersion?: string;
@@ -109,6 +109,14 @@ export type StepFlowData = {
   variantId?: string;
   lightMode?: 'inline_prompt' | 'builtin_transform';
   transformOp?: LightTransformOp;
+  /**
+   * The deterministic MCP binding shown on the card (Issue #89). Present only for `kind: 'mcp'`
+   * steps; the server id is the source of truth, the display name is resolved by the shell when
+   * it has a catalogue (falls back to the id). No credential / URL ever rides here.
+   */
+  mcpServerId?: string;
+  mcpServerName?: string;
+  mcpToolName?: string;
   budget?: NodeBudget;
   inputPorts: readonly PortSpec[];
   outputPorts: readonly PortSpec[];
@@ -453,6 +461,7 @@ function stepData(
   skillAvailability?: SkillAvailability,
   modelBadge?: StepModelBadge,
   fieldFocus?: FieldFocus,
+  serverNames?: Readonly<Record<string, string>>,
 ): StepFlowData {
   return {
     nodeType: 'step',
@@ -469,6 +478,15 @@ function stepData(
     ...(node.lightSpec?.transformOp === undefined
       ? {}
       : { transformOp: node.lightSpec.transformOp }),
+    ...(node.mcp === undefined
+      ? {}
+      : {
+          mcpServerId: node.mcp.serverId,
+          ...(node.mcp.serverId === undefined
+            ? {}
+            : { mcpServerName: serverNames?.[node.mcp.serverId] ?? node.mcp.serverId }),
+          mcpToolName: node.mcp.toolName,
+        }),
     ...(node.budget === undefined ? {} : { budget: node.budget }),
     inputPorts: node.inputs,
     outputPorts: node.outputs,
@@ -587,6 +605,12 @@ export interface GraphToFlowOptions {
    */
   stepModelBadges?: Readonly<Record<string, StepModelBadge>>;
   /**
+   * Display names for MCP servers by id (Issue #89). The shell resolves them from the settings
+   * catalogue so a card can print the readable server name; absent, the card falls back to the
+   * raw server id. Never carries credentials or a URL.
+   */
+  mcpServerNames?: Readonly<Record<string, string>>;
+  /**
    * Artifact node ids whose stored result predates the current definition (Issue #83 3A).
    *
    * Derived read-only by the shell from the run's graph snapshot vs the current draft; the
@@ -698,6 +722,7 @@ export function graphToFlow(
       options.skillAvailability,
       options.stepModelBadges?.[node.id],
       fieldFocus,
+      options.mcpServerNames,
     );
     const flow: StepFlowNode = {
       id: node.id,
@@ -747,6 +772,9 @@ export function graphToFlow(
           fork.outputs.get(node.id) ?? [],
           undefined,
           options.skillAvailability,
+          undefined,
+          undefined,
+          options.mcpServerNames,
         ),
         className: 'slc-node--added',
         draggable: false,
@@ -783,7 +811,7 @@ export function graphToFlow(
             id: node.id,
             type: STEP_NODE_TYPE,
             position,
-            data: stepData(node, 'valid', true, [], undefined, options.skillAvailability),
+            data: stepData(node, 'valid', true, [], undefined, options.skillAvailability, undefined, undefined, options.mcpServerNames),
             className: 'slc-node--removed',
             draggable: false,
             selectable: false,

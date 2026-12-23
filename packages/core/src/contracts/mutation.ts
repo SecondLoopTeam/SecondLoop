@@ -4,6 +4,7 @@ import type {
   ExecutionTier,
   GraphNode,
   LightTransformOp,
+  McpStepBinding,
   MediaKind,
   PortSpec,
   SharedAssetMeta,
@@ -89,6 +90,13 @@ export interface UpdateStepPatch {
    * slot.
    */
   models?: StepModelBinding | null;
+  /**
+   * Deterministic MCP binding (Issue #89). Supplying an object converts the step to
+   * `kind: 'mcp'` and writes `mcp` onto the top-level `StepNode.mcp` field — never into
+   * `config.mcp` (a batch that tries to double-write there is rejected). Omit it to leave the
+   * binding untouched.
+   */
+  mcp?: McpStepBinding;
 }
 
 export type GraphMutationKind =

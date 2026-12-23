@@ -19,6 +19,9 @@ import type {
   EnvStatus,
   GraphIR,
   GraphMutation,
+  McpCatalogPort,
+  McpToolSchema,
+  McpToolSummary,
   ModelDescriptor,
   ProvenanceSkill,
   SkillRole,
@@ -79,6 +82,7 @@ import {
   summarizeEnvironmentVariables,
 } from './agent.js';
 import {
+  describeMcpDirectoryForAgent,
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
@@ -93,12 +97,13 @@ import {
   SET_BLACKBOARD_USAGE,
   STEP_PROVENANCE_RULES,
   renderGraphMutationExample,
+  truncateMcpInstructions,
   validateEnvBindingKinds,
   validateProposalAccountBindings,
   validateSetBlackboardShape,
   validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
-import type { AccountSelectionResolution } from './graph-mutation-contract.js';
+import type { AccountSelectionResolution, McpDirectoryServer } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
@@ -115,6 +120,12 @@ import { readBrowserProfiles, resolveGraphId } from './workbench-routes.js';
  * and the operator previews and applies through the existing `/mutations` machine.
  */
 
+/**
+ * The compact L1 view of one enabled MCP server (Issue #89 §6) lives in the shared mutation
+ * contract so the streaming agent and the one-shot builder render the exact same directory.
+ */
+
+/** Default enabled-MCP directory shown in the build agent's system prompt. */
 export interface ChatSnapshot {
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
@@ -138,6 +149,12 @@ export interface ChatSnapshot {
   models?: readonly ModelDescriptor[];
   /** The mutation layer's model index, so a `models` patch is checked against real models. */
   modelIndex?: StepModelIndex;
+  /**
+   * The compact enabled-MCP-server directory (Issue #89 L1). Only name / description / status /
+   * enabled-tool count — never a tool schema, credential, URL or command. Absent when the caller
+   * never wired an MCP catalogue.
+   */
+  mcpServers?: readonly McpDirectoryServer[];
 }
 
 /** The `inspect_workflow` tool body, also used directly by tests. */
@@ -429,8 +446,8 @@ export function validateMutationStructure(
       }
       if (kind === 'addStep') {
         const stepKind = nodeRecord['kind'];
-        if (stepKind !== 'skill' && stepKind !== 'light') {
-          return `第 ${position} 条 addStep 的 node.kind 必须是 "skill" 或 "light"（当前为 ${JSON.stringify(stepKind ?? null)}）。`;
+        if (stepKind !== 'skill' && stepKind !== 'light' && stepKind !== 'mcp') {
+          return `第 ${position} 条 addStep 的 node.kind 必须是 "skill" 或 "light"（或 "mcp"）（当前为 ${JSON.stringify(stepKind ?? null)}）。`;
         }
         for (const side of ['inputs', 'outputs'] as const) {
           const ports = nodeRecord[side];
@@ -445,6 +462,16 @@ export function validateMutationStructure(
         }
         if (nodeRecord['budget'] !== undefined && !isValidBudget(nodeRecord['budget'])) {
           return `第 ${position} 条 addStep 的 node.budget 若提供，maxTokens 必须是非负有限数字（budget 可省略）。`;
+        }
+        if (
+          isPlainRecord(nodeRecord['config']) &&
+          Object.prototype.hasOwnProperty.call(nodeRecord['config'], 'mcp')
+        ) {
+          return `第 ${position} 条 addStep 禁止把 MCP 配置写进 node.config，请改用顶层 node.mcp。`;
+        }
+        if (stepKind === 'mcp') {
+          const mcpError = validateMcpBindingShape(nodeRecord['mcp']);
+          if (mcpError !== null) return `第 ${position} 条 ${mcpError}`;
         }
         const addConfigError = validateStepConfigForAgent(nodeRecord['config']);
         if (addConfigError !== null) {
@@ -479,10 +506,20 @@ export function validateMutationStructure(
       }
       const patchRecord = patch as Record<string, unknown>;
       if (patchRecord['config'] !== undefined) {
+        if (
+          isPlainRecord(patchRecord['config']) &&
+          Object.prototype.hasOwnProperty.call(patchRecord['config'], 'mcp')
+        ) {
+          return `第 ${position} 条 updateStep 禁止把 MCP 配置写进 patch.config，请改用 patch.mcp。`;
+        }
         const patchConfigError = validateStepConfigForAgent(patchRecord['config']);
         if (patchConfigError !== null) {
           return `第 ${position} 条 updateStep 的 patch.config 不合法：${patchConfigError}`;
         }
+      }
+      if (patchRecord['mcp'] !== undefined) {
+        const mcpError = validateMcpBindingShape(patchRecord['mcp']);
+        if (mcpError !== null) return `第 ${position} 条 ${mcpError}`;
       }
     }
     if (kind === 'setApproval' && typeof record['requiresApproval'] !== 'boolean') {
@@ -758,6 +795,8 @@ export interface WorkflowAgentToolContext {
   environment?: EnvironmentStorePort;
   audit?: AccessAuditPort;
   browserAccount?: BrowserAccountEnvironmentPort;
+  /** Issue #89: the cached MCP tool catalogue backing the L1/L2/L3 directory tools. */
+  mcpCatalog?: McpCatalogPort;
 }
 
 /** A tool context plus the current draft snapshot (needed by `bind_step_environment`). */
@@ -802,6 +841,35 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
+}
+
+/** A plain (non-array, non-null) object, for structural checks. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Shape-check an MCP step binding submitted by the agent (Issue #89). Returns an actionable
+ * Chinese message or `null`. The mutation layer normalises/validates again on apply; this is
+ * the friendly early check so the model fixes the shape on the same round.
+ */
+function validateMcpBindingShape(binding: unknown): string | null {
+  if (!isPlainRecord(binding)) {
+    return 'MCP 步骤必须提供 mcp = { serverId, toolName, arguments, noCache? }。';
+  }
+  if (typeof binding['serverId'] !== 'string' || binding['serverId'].trim() === '') {
+    return 'MCP 绑定的 mcp.serverId 必须是非空字符串（来自 list_mcp_servers）。';
+  }
+  if (typeof binding['toolName'] !== 'string' || binding['toolName'].trim() === '') {
+    return 'MCP 绑定的 mcp.toolName 必须是非空字符串（来自 list_mcp_tools / search_mcp_tools）。';
+  }
+  if (binding['arguments'] !== undefined && !isPlainRecord(binding['arguments'])) {
+    return 'MCP 绑定的 mcp.arguments 必须是对象。';
+  }
+  if (binding['noCache'] !== undefined && typeof binding['noCache'] !== 'boolean') {
+    return 'MCP 绑定的 mcp.noCache 必须是布尔值。';
+  }
+  return null;
 }
 
 function resolveToolMode(runtime: WorkflowAgentToolRuntime): WorkflowAgentMode {
@@ -1474,6 +1542,357 @@ function createEnvironmentToolSet(runtime: WorkflowAgentToolRuntime): ToolSet {
   };
 }
 
+/* ------------------------------------------------------------------------------------------
+ * Issue #89 — progressive-disclosure MCP directory for the build agent
+ *
+ * The main build agent never sees the full MCP tool catalogue: the system prompt carries only
+ * the tiny L1 server directory, and the model drills down through three read-only tools —
+ *   L1 list_mcp_servers            → name + one-line purpose + status + enabled-tool count
+ *   L2 search_mcp_tools / list_mcp_tools → tool name + one-line description + risk, no schema
+ *   L3 get_mcp_tool_schema         → the full inputSchema for the 1–3 tools it will orchestrate
+ * All of this is plain, provider-agnostic TypeScript (the L2 search is an in-process BM25), so
+ * every model behaves the same and no vendor tool-retrieval API is required.
+ * ---------------------------------------------------------------------------------------- */
+
+/** Runtime shape of the L2 tool summary the search/list tools return (no schema). */
+export interface McpSearchTool {
+  serverId: string;
+  serverName: string;
+  name: string;
+  title?: string;
+  description?: string;
+  readOnlyHint?: boolean;
+  dangerousHint?: boolean;
+}
+
+/** A minimal view of the selfhost catalogue that can count enabled tools without a probe. */
+interface McpDetailedCatalog {
+  listToolsDetailed?(
+    workspaceId: string,
+    serverId: string,
+  ): Promise<Array<{ enabled: boolean }>>;
+}
+
+/**
+ * Load the compact L1 server directory (Issue #89 §6).
+ *
+ * Deliberately does *not* call `listTools` for the count where a cheaper `listToolsDetailed`
+ * exists, so building the per-turn prompt never fires a live probe against every server. A
+ * catalogue failure degrades to `[]` (empty directory) rather than failing the whole chat turn.
+ */
+export async function loadMcpDirectory(
+  catalog: McpCatalogPort | undefined,
+  workspaceId: string,
+): Promise<McpDirectoryServer[] | undefined> {
+  if (catalog === undefined) return undefined;
+  try {
+    const servers = await catalog.listServers(workspaceId);
+    const detailed = catalog as unknown as McpDetailedCatalog;
+    const out: McpDirectoryServer[] = [];
+    for (const server of servers) {
+      let enabledToolCount = 0;
+      try {
+        if (typeof detailed.listToolsDetailed === 'function') {
+          const tools = await detailed.listToolsDetailed(workspaceId, server.id);
+          enabledToolCount = tools.filter((tool) => tool.enabled).length;
+        } else {
+          enabledToolCount = (await catalog.listTools(workspaceId, server.id)).length;
+        }
+      } catch {
+        enabledToolCount = 0;
+      }
+      const rawRecord = server as unknown as Record<string, unknown>;
+      const instructions = truncateMcpInstructions(
+        typeof rawRecord['instructions'] === 'string' ? rawRecord['instructions'] : undefined,
+      );
+      out.push({
+        id: server.id,
+        name: server.name,
+        ...(server.description === undefined || server.description === ''
+          ? {}
+          : { description: server.description }),
+        status: server.enabled ? 'ready' : 'disabled',
+        enabledToolCount,
+        ...(instructions === undefined ? {} : { instructions }),
+      });
+    }
+    // Deterministic order keeps the injected prompt (and its cache prefix) stable across turns.
+    out.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** Render the injected L1 directory block (name + purpose + status + enabled-tool count only). */
+const CJK = /[\u4e00-\u9fff]/u;
+
+/** Tokenise a tool's text for the BM25 index: latin words lowercased, CJK as single characters. */
+function tokenizeMcp(text: string): string[] {
+  const tokens: string[] = [];
+  const lower = text.toLowerCase();
+  for (const chunk of lower.match(/[a-z0-9]+|[\u4e00-\u9fff]/gu) ?? []) {
+    tokens.push(chunk);
+  }
+  return tokens;
+}
+
+function byServerTool(a: McpSearchTool, b: McpSearchTool): number {
+  return (
+    a.serverName.localeCompare(b.serverName) ||
+    a.serverId.localeCompare(b.serverId) ||
+    a.name.localeCompare(b.name)
+  );
+}
+
+/**
+ * In-process BM25 keyword search over the L2 tool summaries (Issue #89 §6). Pure and
+ * deterministic: identical inputs always yield the same ranked list, and ties fall back to the
+ * `(serverName, toolName)` order that also orders the full catalogue.
+ */
+export function searchMcpTools(
+  tools: readonly McpSearchTool[],
+  query: string,
+  limit = 20,
+): McpSearchTool[] {
+  const terms = tokenizeMcp(query);
+  if (terms.length === 0) return [...tools].sort(byServerTool).slice(0, limit);
+  const docs = tools.map((tool) => ({
+    tool,
+    tokens: tokenizeMcp(`${tool.name} ${tool.title ?? ''} ${tool.description ?? ''}`),
+  }));
+  const total = docs.length;
+  const avgLen =
+    docs.reduce((sum, doc) => sum + doc.tokens.length, 0) / Math.max(total, 1);
+  const df = new Map<string, number>();
+  for (const doc of docs) {
+    for (const term of new Set(doc.tokens)) df.set(term, (df.get(term) ?? 0) + 1);
+  }
+  const k1 = 1.5;
+  const b = 0.75;
+  const scored = docs.map((doc) => {
+    const tf = new Map<string, number>();
+    for (const token of doc.tokens) tf.set(token, (tf.get(token) ?? 0) + 1);
+    let score = 0;
+    for (const term of terms) {
+      const freq = tf.get(term) ?? 0;
+      if (freq === 0) continue;
+      const n = df.get(term) ?? 0;
+      const idf = Math.log(1 + (total - n + 0.5) / (n + 0.5));
+      const denom = freq + k1 * (1 - b + (b * doc.tokens.length) / Math.max(avgLen, 1e-9));
+      score += (idf * (freq * (k1 + 1))) / denom;
+    }
+    return { tool: doc.tool, score };
+  });
+  return scored
+    .filter((entry) => entry.score > 0)
+    .sort((a, b2) => b2.score - a.score || byServerTool(a.tool, b2.tool))
+    .slice(0, limit)
+    .map((entry) => entry.tool);
+}
+
+function toSearchTool(serverName: string, serverId: string, tool: McpToolSummary): McpSearchTool {
+  return {
+    serverId,
+    serverName,
+    name: tool.name,
+    ...(tool.title === undefined ? {} : { title: tool.title }),
+    ...(tool.description === undefined ? {} : { description: tool.description }),
+    ...(tool.readOnlyHint === undefined ? {} : { readOnlyHint: tool.readOnlyHint }),
+    ...(tool.dangerousHint === undefined ? {} : { dangerousHint: tool.dangerousHint }),
+  };
+}
+
+/** `list_mcp_servers` (L1): enabled servers only, no tool schemas. */
+export async function listMcpServersForAgent(
+  runtime: WorkflowAgentToolRuntime,
+): Promise<EnvironmentToolResult> {
+  const catalog = runtime.mcpCatalog;
+  if (catalog === undefined) {
+    return { ok: false, code: 'mcp_unavailable', error: 'MCP 服务尚未配置，暂时无法查询。', servers: [] };
+  }
+  try {
+    const directory = (await loadMcpDirectory(catalog, runtime.workspaceId ?? '')) ?? [];
+    return {
+      ok: true,
+      servers: directory.map((server) => ({
+        serverId: server.id,
+        name: server.name,
+        ...(server.description === undefined ? {} : { description: server.description }),
+        status: server.status,
+        enabledToolCount: server.enabledToolCount,
+        ...(server.instructions === undefined ? {} : { instructions: server.instructions }),
+      })),
+    };
+  } catch (error) {
+    return { ok: false, code: 'mcp_unavailable', error: softMcpError(error), servers: [] };
+  }
+}
+
+/** `list_mcp_tools` (L2): one server's tool summaries, no schema. */
+export async function listMcpToolsForAgent(
+  runtime: WorkflowAgentToolRuntime,
+  serverId: string,
+): Promise<EnvironmentToolResult> {
+  const catalog = runtime.mcpCatalog;
+  if (catalog === undefined) {
+    return { ok: false, code: 'mcp_unavailable', error: 'MCP 服务尚未配置，暂时无法查询。', tools: [] };
+  }
+  if (serverId.trim() === '') {
+    return { ok: false, code: 'invalid_input', error: 'serverId 必须是非空字符串。', tools: [] };
+  }
+  try {
+    const server = await describeMcpServerName(catalog, runtime.workspaceId ?? '', serverId);
+    const summaries = await catalog.listTools(runtime.workspaceId ?? '', serverId);
+    const tools = summaries
+      .map((tool) => toSearchTool(server.name, serverId, tool))
+      .sort(byServerTool);
+    return { ok: true, serverId, serverName: server.name, tools };
+  } catch (error) {
+    return { ok: false, code: 'mcp_unavailable', error: softMcpError(error), tools: [] };
+  }
+}
+
+/** `search_mcp_tools` (L2): BM25 keyword search across every enabled server, no schema. */
+export async function searchMcpToolsForAgent(
+  runtime: WorkflowAgentToolRuntime,
+  query: string,
+  limit = 20,
+): Promise<EnvironmentToolResult> {
+  const catalog = runtime.mcpCatalog;
+  if (catalog === undefined) {
+    return { ok: false, code: 'mcp_unavailable', error: 'MCP 服务尚未配置，暂时无法检索。', tools: [] };
+  }
+  try {
+    const directory = (await loadMcpDirectory(catalog, runtime.workspaceId ?? '')) ?? [];
+    const all: McpSearchTool[] = [];
+    for (const server of directory) {
+      try {
+        const summaries = await catalog.listTools(runtime.workspaceId ?? '', server.id);
+        for (const summary of summaries) all.push(toSearchTool(server.name, server.id, summary));
+      } catch {
+        // One failing server must not sink the whole search; it is simply absent from results.
+      }
+    }
+    const ranked = searchMcpTools(all, query, Math.max(1, Math.min(limit, 50)));
+    return { ok: true, query, tools: ranked };
+  } catch (error) {
+    return { ok: false, code: 'mcp_unavailable', error: softMcpError(error), tools: [] };
+  }
+}
+
+/** `get_mcp_tool_schema` (L3): the single tool's full input schema, and nothing else. */
+export async function getMcpToolSchemaForAgent(
+  runtime: WorkflowAgentToolRuntime,
+  serverId: string,
+  toolName: string,
+): Promise<EnvironmentToolResult> {
+  const catalog = runtime.mcpCatalog;
+  if (catalog === undefined) {
+    return { ok: false, code: 'mcp_unavailable', error: 'MCP 服务尚未配置，暂时无法读取工具结构。' };
+  }
+  if (serverId.trim() === '' || toolName.trim() === '') {
+    return { ok: false, code: 'invalid_input', error: 'serverId 与 toolName 都必须是非空字符串。' };
+  }
+  try {
+    const schema = await catalog.getToolSchema(runtime.workspaceId ?? '', serverId, toolName);
+    if (schema === null) {
+      return {
+        ok: false,
+        code: 'mcp_tool_not_found',
+        error: `服务器 ${serverId} 上已找不到工具「${toolName}」，可能已被删除或禁用，请重新检索。`,
+      };
+    }
+    return {
+      ok: true,
+      serverId,
+      toolName: schema.name,
+      inputSchema: schema.inputSchema,
+      ...(schema.outputSchema === undefined ? {} : { outputSchema: schema.outputSchema }),
+    };
+  } catch (error) {
+    return { ok: false, code: 'mcp_unavailable', error: softMcpError(error) };
+  }
+}
+
+/** Resolve one server's display name, falling back to the id when it is not in the catalogue. */
+async function describeMcpServerName(
+  catalog: McpCatalogPort,
+  workspaceId: string,
+  serverId: string,
+): Promise<{ name: string }> {
+  try {
+    const servers = await catalog.listServers(workspaceId);
+    const match = servers.find((server) => server.id === serverId);
+    if (match !== undefined) return { name: match.name };
+  } catch {
+    // fall through to the id
+  }
+  return { name: serverId };
+}
+
+/** A readable, soft failure for a catalogue call (never throws to the model). */
+function softMcpError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `MCP 目录暂时不可用：${message}`;
+}
+
+function createMcpToolSet(runtime: WorkflowAgentToolRuntime): ToolSet {
+  return {
+    list_mcp_servers: tool({
+      description:
+        '列出已启用的 MCP 服务器（仅名称、一句话用途、状态、已启用工具数）。不返回任何工具参数结构。当用户提到外部系统/工具需求时先调用它判断是否已有匹配的 MCP。',
+      inputSchema: z.object({}).passthrough(),
+      execute: async () => listMcpServersForAgent(runtime),
+    }),
+    search_mcp_tools: tool({
+      description:
+        '按关键词检索已启用 MCP 服务器上的工具（进程内 BM25）。返回工具名、一句话说明与读写风险标签，不含参数结构。',
+      inputSchema: z
+        .object({
+          query: z.string().describe('检索关键词，例如「创建页面」「read database」。'),
+          limit: z.number().optional().describe('最多返回多少个工具，默认 20，上限 50。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => {
+        const raw = asRecord(input);
+        const query = typeof raw['query'] === 'string' ? raw['query'] : '';
+        const limit = typeof raw['limit'] === 'number' ? raw['limit'] : 20;
+        return searchMcpToolsForAgent(runtime, query, limit);
+      },
+    }),
+    list_mcp_tools: tool({
+      description:
+        '列出一台 MCP 服务器的全部可用工具（工具名、一句话说明、读写风险标签），不含参数结构。',
+      inputSchema: z
+        .object({ serverId: z.string().describe('MCP 服务器 id（来自 list_mcp_servers）。') })
+        .passthrough(),
+      execute: async (input: unknown) => {
+        const raw = asRecord(input);
+        return listMcpToolsForAgent(runtime, typeof raw['serverId'] === 'string' ? raw['serverId'] : '');
+      },
+    }),
+    get_mcp_tool_schema: tool({
+      description:
+        '读取单个 MCP 工具的完整 inputSchema。只对最终要编排的 1~3 个工具调用，避免全量工具定义撑爆上下文。',
+      inputSchema: z
+        .object({
+          serverId: z.string().describe('MCP 服务器 id。'),
+          toolName: z.string().describe('工具名。'),
+        })
+        .passthrough(),
+      execute: async (input: unknown) => {
+        const raw = asRecord(input);
+        return getMcpToolSchemaForAgent(
+          runtime,
+          typeof raw['serverId'] === 'string' ? raw['serverId'] : '',
+          typeof raw['toolName'] === 'string' ? raw['toolName'] : '',
+        );
+      },
+    }),
+  };
+}
+
 export function createWorkflowAgentTools(
   snapshot: ChatSnapshot,
   context: WorkflowAgentToolContext = {},
@@ -1487,6 +1906,7 @@ export function createWorkflowAgentTools(
 
   const runtime: WorkflowAgentToolRuntime = { snapshot, ...context };
   const envTools = createEnvironmentToolSet(runtime);
+  const mcpTools = createMcpToolSet(runtime);
   const tools: ToolSet = {
     inspect_workflow: tool({
       description:
@@ -1571,6 +1991,11 @@ export function createWorkflowAgentTools(
   };
   for (const name of permittedEnvironmentTools(resolveToolMode(runtime))) {
     const candidate = envTools[name];
+    if (candidate !== undefined) tools[name] = candidate;
+  }
+  // Issue #89: the L1/L2/L3 MCP directory tools are read-only and available in every mode, so a
+  // runtime-context agent can also recognise an MCP-backed step it must steer.
+  for (const [name, candidate] of Object.entries(mcpTools)) {
     if (candidate !== undefined) tools[name] = candidate;
   }
   return tools;
@@ -1726,6 +2151,7 @@ export function buildSystemPrompt(
   environment: readonly EnvironmentVariableSummary[] = [],
   accounts: readonly BrowserAccountSummary[] = [],
   models?: readonly ModelDescriptor[],
+  mcpServers?: readonly McpDirectoryServer[],
 ): string {
   const scopeLine =
     scope.kind === 'node'
@@ -1737,6 +2163,7 @@ export function buildSystemPrompt(
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
     '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、list_models（查可用模型清单，可选 kind 过滤）、propose_workflow_changes（提交修改方案）。',
+    'MCP 渐进式探查工具（按需逐级调用，全模型一致可用）：list_mcp_servers（已启用服务器总览，无参数结构）、search_mcp_tools（按关键词检索工具）、list_mcp_tools（列一台服务器的工具）、get_mcp_tool_schema（仅加载最终要编排的 1~3 个工具的完整参数结构）。切勿一次性索取全部工具定义。',
     '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
     '修改流程：先 inspect_workflow 了解现状；规划步骤前必须先调用 list_skills 检索当前可用的公共步骤（可用 query/role 过滤，系统元技能默认不返回，仅当用户明确要求创建/编辑技能包时放行），再按下方「步骤来源三态分流」规则确定每个步骤是直接复用公共步骤、微调为定制还是新建轻量步骤；最后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
     '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
@@ -1758,6 +2185,7 @@ export function buildSystemPrompt(
           describeModelsForAgent(models),
           '',
         ]),
+    ...(mcpServers === undefined ? [] : [describeMcpDirectoryForAgent(mcpServers), '']),
     '## 共享设定感知与主动规划（setBlackboard）',
     ...(sharedContext === undefined
       ? []
@@ -1958,12 +2386,14 @@ export async function streamAgentChat(
   const { skills, provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
   const connections = summarizeBrowserProfiles(await readBrowserProfiles(deps));
   const environmentPorts = resolveEnvironmentAgentPorts(deps);
-  const [environmentSummaries, accountSummaries, agentModels] = await Promise.all([
+  const [environmentSummaries, accountSummaries, agentModels, mcpDirectory] = await Promise.all([
     loadEnvironmentVariableSummaries(environmentPorts),
     loadBrowserAccountSummaries(environmentPorts),
     // Issue #63: the model list rides the same one-round-trip gather as the other metadata, so
     // the prompt, the `list_models` tool and the mutation index all see the same snapshot.
     loadAgentModelContext(deps.catalog),
+    // Issue #89: the compact enabled-MCP directory (name/purpose/status/tool count only).
+    loadMcpDirectory(deps.mcpCatalog, deps.config.workspaceId),
   ]);
   const snapshot: ChatSnapshot = {
     graph: draft.graph,
@@ -1978,6 +2408,7 @@ export async function streamAgentChat(
     ...(accountSummaries === undefined ? {} : { accounts: accountSummaries }),
     models: agentModels.descriptors,
     ...(agentModels.index === undefined ? {} : { modelIndex: agentModels.index }),
+    ...(mcpDirectory === undefined ? {} : { mcpServers: mcpDirectory }),
   };
   const toolMode: WorkflowAgentMode =
     // A subtree scope (#83) is a design builder edit, never runtime; only a node runtime
@@ -1993,6 +2424,7 @@ export async function streamAgentChat(
     ...(environmentPorts.browserAccount === undefined
       ? {}
       : { browserAccount: environmentPorts.browserAccount }),
+    ...(deps.mcpCatalog === undefined ? {} : { mcpCatalog: deps.mcpCatalog }),
   };
 
   const systemPrompt = buildSystemPrompt(
@@ -2002,6 +2434,7 @@ export async function streamAgentChat(
     environmentSummaries ?? [],
     accountSummaries ?? [],
     agentModels.descriptors,
+    mcpDirectory,
   );
   // Every protocol now goes through the same transport: reasoning maps to its own wire field (or
   // is omitted), and Anthropic always gets a `max_tokens` above its thinking budget.

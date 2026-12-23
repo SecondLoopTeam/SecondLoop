@@ -37,6 +37,11 @@ import type {
   TrialScope,
   VisionState,
   RunModelSnapshotV1,
+  McpCredentialSlot,
+  McpServerConfig,
+  McpServerScope,
+  McpTransportKind,
+  RunMcpSnapshotV1,
 } from '@secondloop/core';
 
 export const workspaces = pgTable('workspaces', {
@@ -91,6 +96,12 @@ export const runs = pgTable(
      * API key or endpoint — only the resolved model metadata and effective thinking params.
      */
     modelSnapshot: jsonb('model_snapshot').$type<RunModelSnapshotV1 | null>(),
+    /**
+     * Frozen MCP snapshot (Issue #89), shape `RunMcpSnapshotV1`. Nullable: runs with no MCP
+     * step, and runs created before 0027, have none. Never carries a plaintext credential —
+     * only config versions and per-tool schema/required-param hashes.
+     */
+    mcpSnapshot: jsonb('mcp_snapshot').$type<RunMcpSnapshotV1 | null>(),
     status: text('status').notNull(),
     /**
      * Operator bookmark (Issue #52 milestone 1). A favourite run is never pruned by the
@@ -1497,3 +1508,93 @@ export const workspaceModelDefaults = pgTable('workspace_model_defaults', {
   videoModelId: uuid('video_model_id').references(() => models.id, { onDelete: 'set null' }),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+/**
+ * One workspace-level MCP server (Issue #89, migration 0027).
+ *
+ * `config` holds only non-sensitive connection detail (`command`/`args`/`cwd` for `stdio`,
+ * `url`/`headersRefs`/`oauthConnectionId` for remote); every secret is a pointer in
+ * `credential_refs` (mirrored from `mcp_server_credentials`). `version` is the CAS token bumped
+ * on every write and frozen into `runs.mcp_snapshot.config_version`. `(workspace_id, name)` is
+ * unique so a JSON import can detect a same-name collision. No foreign keys, matching the rest
+ * of this schema.
+ */
+export const mcpServers = pgTable(
+  'mcp_servers',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    scope: text('scope').$type<McpServerScope>().notNull().default('workspace'),
+    name: text('name').notNull(),
+    description: text('description'),
+    transport: text('transport').$type<McpTransportKind>().notNull(),
+    /** Non-sensitive connection detail only — never a plaintext credential. */
+    config: jsonb('config').$type<McpServerConfig>().notNull(),
+    /** Credential pointers (`env:NAME` / `header:Name` / `oauth:*` slots), never plaintext. */
+    credentialRefs: jsonb('credential_refs')
+      .$type<McpCredentialSlot[]>()
+      .notNull()
+      .default([] as McpCredentialSlot[]),
+    enabled: boolean('enabled').notNull().default(true),
+    version: integer('version').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('mcp_servers_workspace_name_idx').on(table.workspaceId, table.name)],
+);
+
+/**
+ * One credential slot of an MCP server (Issue #89, migration 0027).
+ *
+ * PK `(workspace_id, server_id, slot)`. `kind === 'vault'` points at an encrypted
+ * `shared_secret_vault` row (`vault_id` shaped `mcp.<uuid>`); `kind === 'env'` reads the process
+ * env var named by the slot. No `value` column: a plaintext credential never lands here.
+ */
+export const mcpServerCredentials = pgTable(
+  'mcp_server_credentials',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    serverId: text('server_id').notNull(),
+    /** `env:NAME` | `header:Name` | `oauth:access` | `oauth:refresh` | `oauth:client_secret`. */
+    slot: text('slot').notNull(),
+    kind: text('kind').$type<'vault' | 'env'>().notNull(),
+    /** Source workspace env key when an `env:<TARGET>` slot aliases a differently named key. */
+    envKey: text('env_key'),
+    /** Pointer into `shared_secret_vault` (`mcp.<uuid>`); null for a `kind === 'env'` slot. */
+    vaultId: text('vault_id'),
+    version: integer('version').notNull().default(1),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.serverId, table.slot] })],
+);
+
+/**
+ * The cached tool catalogue of one MCP server (Issue #89, migration 0027).
+ *
+ * PK `(workspace_id, server_id, tool_name)`. Refreshed by a `tools/list` probe and invalidated
+ * on `notifications/tools/list_changed`. `schema_hash`/`server_version` let the preflight fold a
+ * stable drift signature without re-reading the live schema; `enabled` is the per-tool "允许 AI
+ * 使用" switch; `last_error` keeps the last probe failure for the settings card.
+ */
+export const mcpTools = pgTable(
+  'mcp_tools',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    serverId: text('server_id').notNull(),
+    toolName: text('tool_name').notNull(),
+    title: text('title'),
+    description: text('description'),
+    inputSchema: jsonb('input_schema')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({} as Record<string, unknown>),
+    outputSchema: jsonb('output_schema').$type<Record<string, unknown> | null>(),
+    annotations: jsonb('annotations').$type<Record<string, unknown> | null>(),
+    schemaHash: text('schema_hash'),
+    serverVersion: integer('server_version'),
+    enabled: boolean('enabled').notNull().default(true),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+    lastError: text('last_error'),
+  },
+  (table) => [primaryKey({ columns: [table.workspaceId, table.serverId, table.toolName] })],
+);

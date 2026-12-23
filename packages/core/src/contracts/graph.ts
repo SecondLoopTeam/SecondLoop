@@ -287,18 +287,34 @@ export interface StepModelBinding {
 }
 
 /**
+ * The binding of a deterministic MCP step (Issue #89).
+ *
+ * The single canonical field (locked): a MCP step stores its configuration only here, on the
+ * top-level `StepNode.mcp` — never in `config.mcp` / `effectiveConfig` — so the server URL or a
+ * local command can never leak into a model prompt. `arguments` values may reuse the existing
+ * interpolation syntax (`{{param:key}}` / `{{asset:name}}` / `{{env:KEY}}`); `noCache` forces a
+ * live call every run (reusing the #68 `forcedRerunToken` mechanism).
+ */
+export interface McpStepBinding {
+  serverId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  noCache?: boolean;
+}
+
+/**
  * A step: the only executable node kind.
  *
  * `kind: 'skill'` binds a public skill or a draft-private variant of one.
  * `kind: 'light'` is the directory-free glue form — one inline prompt, or one of three
- * deterministic data actions. There is deliberately no third form: arbitrary scripts and
- * general control-flow operators are out of scope for this milestone.
+ * deterministic data actions. `kind: 'mcp'` is a deterministic MCP tool call (Issue #89) whose
+ * binding lives in {@link StepNode.mcp} and consumes zero model tokens.
  */
 export interface StepNode {
   id: string;
   nodeType: 'step';
   label: string;
-  kind: 'skill' | 'light';
+  kind: 'skill' | 'light' | 'mcp';
   /** Derived from the execution source; the canvas shows it and never edits it. */
   executionTier: ExecutionTier;
   skillRef?: {
@@ -326,6 +342,11 @@ export interface StepNode {
    * Only `llm`/`image` are honoured this cycle; the remaining keys are reserved for 2A.
    */
   models?: StepModelBinding;
+  /**
+   * Deterministic MCP binding (Issue #89). Present only when `kind === 'mcp'`; the single
+   * canonical home for a MCP step's server/tool/arguments (see {@link McpStepBinding}).
+   */
+  mcp?: McpStepBinding;
   /** Optional; legacy graphs may omit it and the runtime falls back to defaults. */
   budget?: NodeBudget;
 }

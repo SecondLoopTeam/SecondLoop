@@ -44,6 +44,7 @@ const DDL = [
     "retry_item_keys" jsonb,
     "frozen_lists" jsonb,
     "model_snapshot" jsonb,
+    "mcp_snapshot" jsonb,
     "status" text NOT NULL,
     "favorite" boolean DEFAULT false NOT NULL,
     "locked_at" timestamp with time zone,

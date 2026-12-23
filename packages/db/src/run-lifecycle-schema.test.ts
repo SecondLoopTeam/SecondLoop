@@ -99,5 +99,10 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
     expect(journal.entries.find((entry) => entry.tag === '0021_provider_catalog')).toMatchObject({
       idx: 21,
     });
+    // Issue #89: 0027_mcp_servers is registered after 0026 and keeps the journal contiguous.
+    expect(journal.entries.find((entry) => entry.tag === '0027_mcp_servers')).toMatchObject({
+      idx: 27,
+      tag: '0027_mcp_servers',
+    });
   });
 });

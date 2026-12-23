@@ -5,6 +5,7 @@ import type {
   GraphIR,
   GraphNode,
   LightTransformOp,
+  McpStepBinding,
   PortSpec,
   SkillVariantOverride,
   SourceAttachment,
@@ -328,6 +329,60 @@ function normalizedModels(
   return merged.models;
 }
 
+/**
+ * Validate and normalise an MCP step binding supplied by a mutation (Issue #89).
+ *
+ * The binding lives on the top-level `StepNode.mcp` field — never in `config.mcp` (the caller
+ * rejects that double-write separately). Field names mirror `McpStepBinding` byte for byte; a
+ * malformed binding is a hard reject so an unexecutable step can never be saved.
+ */
+function normalizeMcpBinding(
+  mutation: GraphMutation,
+  binding: unknown,
+): McpStepBinding {
+  if (typeof binding !== 'object' || binding === null || Array.isArray(binding)) {
+    throw new MutationError(mutation, 'MCP 步骤必须提供 mcp 绑定对象（serverId / toolName / arguments）。');
+  }
+  const record = binding as Record<string, unknown>;
+  const serverId = typeof record['serverId'] === 'string' ? record['serverId'].trim() : '';
+  const toolName = typeof record['toolName'] === 'string' ? record['toolName'].trim() : '';
+  if (serverId === '') {
+    throw new MutationError(mutation, 'MCP 步骤的 mcp.serverId 必须是非空字符串。');
+  }
+  if (toolName === '') {
+    throw new MutationError(mutation, 'MCP 步骤的 mcp.toolName 必须是非空字符串。');
+  }
+  const rawArguments = record['arguments'];
+  if (
+    rawArguments !== undefined &&
+    (typeof rawArguments !== 'object' || rawArguments === null || Array.isArray(rawArguments))
+  ) {
+    throw new MutationError(mutation, 'MCP 步骤的 mcp.arguments 必须是对象。');
+  }
+  const argumentsObject = (rawArguments ?? {}) as Record<string, unknown>;
+  const noCacheRaw = record['noCache'];
+  if (noCacheRaw !== undefined && typeof noCacheRaw !== 'boolean') {
+    throw new MutationError(mutation, 'MCP 步骤的 mcp.noCache 必须是布尔值。');
+  }
+  return {
+    serverId,
+    toolName,
+    arguments: { ...argumentsObject },
+    ...(noCacheRaw === true ? { noCache: true } : {}),
+  };
+}
+
+/** Reject a `config.mcp` double-write: the only canonical home is `StepNode.mcp`. */
+function rejectConfigMcp(mutation: GraphMutation, config: unknown): void {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) return;
+  if (Object.prototype.hasOwnProperty.call(config, 'mcp')) {
+    throw new MutationError(
+      mutation,
+      'MCP 配置只能写在步骤顶层的 mcp 字段（StepNode.mcp），禁止写入 config.mcp。',
+    );
+  }
+}
+
 function mutationContext(options: ApplyMutationsOptions): MutationContext {
   return {
     origin: options.origin ?? 'user',
@@ -366,6 +421,19 @@ function applyOne(
           context,
         );
         node = assignModels({ ...node }, models);
+        // Issue #89: an MCP step's binding is canonical on the top-level `mcp` field.
+        rejectConfigMcp(mutation, node.config);
+        if (node.kind === 'mcp') {
+          const binding = normalizeMcpBinding(mutation, node.mcp);
+          node = { ...node, mcp: binding, config: node.config ?? {} };
+          const { skillRef: _droppedSkill, lightSpec: _droppedLight, ...rest } = node;
+          node = rest;
+        } else if (node.mcp !== undefined) {
+          throw new MutationError(
+            mutation,
+            `step "${node.id}" 带有 mcp 绑定但 kind 不是 "mcp"`,
+          );
+        }
       }
       return {
         nodes: [...nodes, node],
@@ -417,7 +485,10 @@ function applyOne(
       let after: StepNode = { ...node };
 
       if (patch.label !== undefined) after = { ...after, label: patch.label };
-      if (patch.config !== undefined) after = { ...after, config: patch.config };
+      if (patch.config !== undefined) {
+        rejectConfigMcp(mutation, patch.config);
+        after = { ...after, config: patch.config };
+      }
       if (patch.inputs !== undefined) after = { ...after, inputs: patch.inputs };
       if (patch.outputs !== undefined) after = { ...after, outputs: patch.outputs };
       if (patch.executionTier !== undefined) {
@@ -483,6 +554,16 @@ function applyOne(
           },
         };
         const { skillRef: _dropped, ...rest } = after;
+        after = rest;
+      }
+
+      if (patch.mcp !== undefined) {
+        // Issue #89: a supplied binding converts the step to `kind: 'mcp'`. Its configuration
+        // lives only on the top-level `mcp` field; skill/light definitions are dropped so the
+        // runtime cannot mistake it for a skill step.
+        const binding = normalizeMcpBinding(mutation, patch.mcp);
+        after = { ...after, kind: 'mcp', executionTier: 'fast', mcp: binding };
+        const { skillRef: _droppedSkill, lightSpec: _droppedLight, ...rest } = after;
         after = rest;
       }
 
@@ -991,6 +1072,39 @@ export function newLightStep(params: {
             ? {}
             : { transformConfig: params.transformConfig }),
         },
+    inputs: params.inputs ?? [],
+    outputs: params.outputs ?? [],
+    config: {},
+    budget: { ...DEFAULT_STEP_BUDGET },
+  };
+}
+
+/**
+ * A fresh deterministic MCP step (Issue #89).
+ *
+ * The binding goes on the top-level `mcp` field only; `config` stays empty so no server URL or
+ * command can leak into a prompt, and `executionTier` is `fast` because an MCP call consumes
+ * zero model tokens.
+ */
+export function newMcpStep(params: {
+  id: string;
+  label: string;
+  mcp: McpStepBinding;
+  inputs?: PortSpec[];
+  outputs?: PortSpec[];
+}): StepNode {
+  return {
+    id: params.id,
+    nodeType: 'step',
+    label: params.label,
+    kind: 'mcp',
+    executionTier: 'fast',
+    mcp: {
+      serverId: params.mcp.serverId,
+      toolName: params.mcp.toolName,
+      arguments: { ...params.mcp.arguments },
+      ...(params.mcp.noCache === true ? { noCache: true } : {}),
+    },
     inputs: params.inputs ?? [],
     outputs: params.outputs ?? [],
     config: {},

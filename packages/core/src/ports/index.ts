@@ -638,3 +638,4 @@ export * from './audit.js';
 export * from './proxy.js';
 export * from './proxy-rules.js';
 export * from './catalog.js';
+export * from './mcp.js';

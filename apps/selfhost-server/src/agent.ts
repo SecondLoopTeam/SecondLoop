@@ -66,6 +66,7 @@ import { listProvenanceSkills, provenanceSkillsFromSummaries } from './skills.js
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
+  describeMcpDirectoryForAgent,
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   graphMutationShapesForScope,
@@ -80,6 +81,7 @@ import {
   validateProposalAccountBindings,
   validateSetBlackboardShape,
 } from './graph-mutation-contract.js';
+import type { McpDirectoryServer } from './graph-mutation-contract.js';
 import type { LlmGatewayPort } from '@secondloop/core';
 
 /**
@@ -119,6 +121,10 @@ export interface ProposeParams {
    * mutation layer validates `models` patches against. Absent on hand-built test deps.
    */
   modelContext?: AgentModelContext;
+  /** Issue #89: the compact enabled-MCP server directory injected into the prompt. */
+  mcpServers?: readonly McpDirectoryServer[];
+  /** Issue #89: the MCP tool the edited step already binds, with its full schema. */
+  mcpBoundTool?: AgentMcpBoundTool;
   /** Request cancellation boundary (client disconnect / operator stop), threaded upstream. */
   signal?: AbortSignal;
 }
@@ -147,8 +153,24 @@ export interface PromptInput {
   accounts?: readonly BrowserAccountSummary[];
   /** The model centre view (Issue #63): the prompt list and the mutation-layer index. */
   models?: readonly ModelDescriptor[];
+  /** Issue #89: the compact enabled-MCP server directory (name/purpose/status/tool count only). */
+  mcpServers?: readonly McpDirectoryServer[];
+  /** Issue #89: the MCP tool the edited/target step already binds, with its full schema. */
+  mcpBoundTool?: AgentMcpBoundTool;
   /** A scrubbed summary of the last valid draft, so a `continue` can repair the actual graph. */
   previousDraftSummary?: string;
+}
+
+/**
+ * The MCP tool a single-step edit is tuning (Issue #89). The full `inputSchema` is injected so a
+ * natural-language tweak can rename / retarget arguments or switch tools without guessing the
+ * parameter shape. Never carries a credential, URL or command.
+ */
+export interface AgentMcpBoundTool {
+  serverId: string;
+  serverName?: string;
+  toolName: string;
+  inputSchema: Record<string, unknown>;
 }
 
 /** One repair round's outcome, handed to the build orchestrator for persistence. */
@@ -191,6 +213,10 @@ export interface RunBuildAgentParams {
    * mutation layer validates `models` patches against. Absent on hand-built test deps.
    */
   modelContext?: AgentModelContext;
+  /** Issue #89: the compact enabled-MCP server directory injected into the prompt. */
+  mcpServers?: readonly McpDirectoryServer[];
+  /** Issue #89: the MCP tool the edited step already binds, with its full schema. */
+  mcpBoundTool?: AgentMcpBoundTool;
   /** Caller-owned cancellation threaded all the way to the upstream fetch. */
   signal?: AbortSignal;
   /** Continue: keep round numbering (1-based) and seed the first repair hint from the last pause. */
@@ -279,6 +305,8 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     ...(params.environment === undefined ? {} : { environment: params.environment }),
     ...(params.accounts === undefined ? {} : { accounts: params.accounts }),
     ...(params.modelContext === undefined ? {} : { models: params.modelContext.descriptors }),
+    ...(params.mcpServers === undefined ? {} : { mcpServers: params.mcpServers }),
+    ...(params.mcpBoundTool === undefined ? {} : { mcpBoundTool: params.mcpBoundTool }),
     ...(params.previousDraftSummary === undefined
       ? {}
       : { previousDraftSummary: params.previousDraftSummary }),
@@ -840,9 +868,11 @@ export function describeNode(node: StepNode | ArtifactNode): string {
       ? `light:${node.lightSpec?.mode ?? 'unknown'}${
           node.lightSpec?.transformOp === undefined ? '' : `/${node.lightSpec.transformOp}`
         }`
-      : node.skillRef?.variant === undefined
-        ? `skill:${node.skillRef?.skillId ?? '?'}@${node.skillRef?.skillVersion ?? '?'}`
-        : `variant of ${node.skillRef.variant.baseSkillId}`;
+      : node.kind === 'mcp'
+        ? `mcp:${node.mcp?.serverId ?? '?'}/${node.mcp?.toolName ?? '?'}`
+        : node.skillRef?.variant === undefined
+          ? `skill:${node.skillRef?.skillId ?? '?'}@${node.skillRef?.skillVersion ?? '?'}`
+          : `variant of ${node.skillRef.variant.baseSkillId}`;
   const formatPort = (port: StepNode['inputs'][number]): string => {
     const fields = port.dataType.requiredFields;
     const fieldPart =
@@ -1289,6 +1319,28 @@ export function describeStepModelBindings(graph: GraphIR): string {
   }
   if (!any) lines.push('- （暂无步骤单独绑定模型）');
   return lines.join('\n');
+}
+
+/**
+ * The MCP context a single-step edit prompt injects (Issue #89): the compact enabled-server
+ * directory plus the full schema of the tool the edited step already binds. Exported so its
+ * units are easy to assert without running the whole build loop.
+ */
+export function describeMcpForStepEdit(
+  mcpServers: readonly McpDirectoryServer[] | undefined,
+  mcpBoundTool: AgentMcpBoundTool | undefined,
+): string[] {
+  const blocks: string[] = [];
+  if (mcpServers !== undefined) blocks.push('', describeMcpDirectoryForAgent(mcpServers));
+  if (mcpBoundTool !== undefined) {
+    blocks.push(
+      '',
+      `当前步骤已绑定的 MCP 工具：服务器 ${mcpBoundTool.serverName ?? mcpBoundTool.serverId} · 工具 ${mcpBoundTool.toolName}。完整参数结构如下（供自然语言微调参数或切换工具）：`,
+      JSON.stringify(mcpBoundTool.inputSchema),
+      '需要切换成其他工具时，先从可用目录确认目标工具，再用 updateStep 的 patch.mcp 写回 { serverId, toolName, arguments, noCache? }；切勿写入 config.mcp。',
+    );
+  }
+  return blocks;
 }
 
 /** The `list_models` tool body: the allow-list, optionally filtered to one kind. */
@@ -1924,6 +1976,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
           '',
           describeStepModelBindings(params.graph),
         ]),
+    ...describeMcpForStepEdit(params.mcpServers, params.mcpBoundTool),
     neighbours,
     '',
     palette,

@@ -29,6 +29,10 @@ export function computeStepDefinitionFingerprint(node: StepNode): string {
       outputs: node.outputs ?? [],
       skillId: node.skillRef?.skillId ?? null,
       lightSpec: node.lightSpec ?? null,
+      // Issue #89: a deterministic MCP step's binding is part of what defines it, so editing
+      // the server/tool/arguments/noCache unlocks an evolution and marks its artifacts stale.
+      // Only folded for an MCP node, so every non-MCP fingerprint stays byte-identical.
+      ...(node.mcp === undefined ? {} : { mcp: node.mcp }),
       ...(variant === undefined
         ? {}
         : {

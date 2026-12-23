@@ -11,6 +11,7 @@ import {
   downstreamArtifactsOf,
   formatDurationZh,
   producerStepOf,
+  stepPurpose,
   stepStatusKey,
   translateToolDetail,
   upstreamArtifactsOf,
@@ -85,6 +86,27 @@ describe('graph links', () => {
     const g = graph();
     expect(producerStepOf(g, 'art-1')?.id).toBe('step-1');
     expect(consumerStepsOf(g, 'art-1').map((n) => n.id)).toEqual(['step-2']);
+  });
+});
+
+describe('stepPurpose', () => {
+  it('describes an MCP step as a direct tool call with no model tokens, not a skill package', () => {
+    const text = stepPurpose(
+      {
+        id: 'mcp-1',
+        nodeType: 'step',
+        label: '检索知识库（MCP）',
+        kind: 'mcp',
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcp: { serverId: 'srv-1', toolName: 'search_docs', arguments: {} },
+      },
+      undefined,
+    );
+    expect(text).toBe('这一步会直接调用所选 MCP 服务器的工具并输出结果，不消耗大模型 Token。');
+    expect(text).not.toContain('技能包');
   });
 });
 

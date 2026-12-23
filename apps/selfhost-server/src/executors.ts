@@ -59,6 +59,7 @@ import {
 } from '@secondloop/core';
 import type { TransformInput } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { executeMcpStep } from './mcp-step.js';
 import { ensureRunSkillScriptAllowed } from './skill-allowed-tools.js';
 
 /**
@@ -76,7 +77,7 @@ import { ensureRunSkillScriptAllowed } from './skill-allowed-tools.js';
 // finishes or the operator stops them, and the model/harness decides its own output budget.
 export const DEFAULT_BUDGET: NodeBudget = {};
 
-export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
+export type StepPath = 'fast' | 'builtin_transform' | 'agentic' | 'mcp';
 
 /**
  * Which path a step runs on.
@@ -85,6 +86,7 @@ export type StepPath = 'fast' | 'builtin_transform' | 'agentic';
  * declared `executionTier` does. The canvas shows the result read-only for the same reason.
  */
 export function stepPath(step: StepNode): StepPath {
+  if (step.kind === 'mcp') return 'mcp';
   if (step.kind === 'light') {
     return step.lightSpec?.mode === 'builtin_transform' ? 'builtin_transform' : 'fast';
   }
@@ -550,7 +552,7 @@ function plainEntryValue(entry: unknown): string | undefined {
  * or `config.envBindings` pins it. Every decrypted secret is registered in the run registry
  * so the downstream scrub boundaries redact it everywhere.
  */
-async function resolveStepEnvironment(
+export async function resolveStepEnvironment(
   deps: Dependencies,
   context: NodeExecutionContext,
   params: {
@@ -781,7 +783,7 @@ function buildEnvironmentSection(resolution: StepEnvironmentResolution): string[
 }
 
 /** Annotate the resolved layers on the run event stream without ever including a value. */
-async function emitEnvironmentSources(
+export async function emitEnvironmentSources(
   context: NodeExecutionContext,
   resolution: StepEnvironmentResolution,
 ): Promise<void> {
@@ -818,7 +820,7 @@ function assetExtension(asset: SharedAssetMeta): string {
 }
 
 /** A human description of a shared asset; never a fabricated local path in the fast tier. */
-function describeAsset(asset: SharedAssetMeta): string {
+export function describeAsset(asset: SharedAssetMeta): string {
   const meta: string[] = [];
   if (asset.mimeType !== undefined) meta.push(asset.mimeType);
   if (asset.sizeBytes !== undefined) meta.push(`${String(asset.sizeBytes)} bytes`);
@@ -837,7 +839,7 @@ function describeAsset(asset: SharedAssetMeta): string {
  * now stay literal instead of being expanded into a second value. A missing/empty
  * param/asset leaves the token literal and records a warning, matching `interpolate`.
  */
-function interpolateFastTemplate(
+export function interpolateFastTemplate(
   text: string,
   envValues: ReadonlyMap<string, string>,
   params: ReadonlyMap<string, string>,
@@ -909,7 +911,7 @@ function interpolateFastTemplate(
  * nothing secret is ever placed into a prompt merely because it exists. Decrypted values are
  * also returned in `knownSecrets` so the caller can scrub every output/error.
  */
-async function resolveExplicitParams(
+export async function resolveExplicitParams(
   deps: Dependencies,
   context: NodeExecutionContext,
   normalized: BlackboardSnapshotV2,
@@ -1032,7 +1034,7 @@ async function buildSharedSections(
 }
 
 /** Surface interpolation warnings as gentle operator events; never throw on a missing value. */
-async function emitInterpolationWarnings(
+export async function emitInterpolationWarnings(
   context: NodeExecutionContext,
   warnings: readonly InterpolateWarning[],
 ): Promise<void> {
@@ -1192,7 +1194,7 @@ function classifyFastOutput(
  * downstream sandbox step receives its inputs as downloadable URLs, and an in-memory
  * artifact would make it fail with "object not found" only once the *next* step starts.
  */
-async function persistArtifact(
+export async function persistArtifact(
   deps: Dependencies,
   context: NodeExecutionContext,
   params: { text: string; media: MediaKind },
@@ -2161,6 +2163,8 @@ export async function executeStep(
       return executeBuiltinTransform(deps, context);
     case 'fast':
       return executeFastStep(deps, context);
+    case 'mcp':
+      return executeMcpStep(deps, context);
     case 'agentic':
       // Dispatch is not the whole story: the caller owns the durable wait, so this path is
       // reached only by the run function, never by `executeStep`.

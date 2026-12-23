@@ -14,8 +14,9 @@ import type {
 import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
 import { applyMutationsLenient, buildAlignmentItems } from '@secondloop/core';
 import { STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
-import { humanizeAgentError } from './agent-chat.js';
+import { humanizeAgentError, loadMcpDirectory } from './agent-chat.js';
 import { loadAgentModelContext, runBuildAgent, subtreeEditableNodeIds } from './agent.js';
+import type { AgentMcpBoundTool } from './agent.js';
 import { applyScriptsPatches, variantGateCandidates } from './linkage-scripts.js';
 import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { listSkillCatalog } from './skills.js';
@@ -531,12 +532,40 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     // --- Phase 1: read context + available capabilities (honest counts) ---
     await emit('stage', 'loading_capabilities', { status: 'started' });
     const capStart = Date.now();
-    const [catalog, profiles, envAccount, agentModels] = await Promise.all([
+    const [catalog, profiles, envAccount, agentModels, mcpDirectory] = await Promise.all([
       listSkillCatalog(deps.config.skillsRoot),
       readBrowserProfiles(deps),
       loadEnvironmentAndAccountSummaries(deps),
       loadAgentModelContext(deps.catalog),
+      // Issue #89: compact enabled-MCP directory + the target step's bound tool schema.
+      loadMcpDirectory(deps.mcpCatalog, deps.config.workspaceId),
     ]);
+    // The step's own bound MCP tool (when it is an MCP step) gets its full schema injected so a
+    // natural-language tweak can retarget arguments or switch tools without guessing shapes.
+    let mcpBoundTool: AgentMcpBoundTool | undefined;
+    if (
+      targetNode.nodeType === 'step' &&
+      targetNode.kind === 'mcp' &&
+      targetNode.mcp !== undefined &&
+      deps.mcpCatalog !== undefined
+    ) {
+      try {
+        const schema = await deps.mcpCatalog.getToolSchema(
+          deps.config.workspaceId,
+          targetNode.mcp.serverId,
+          targetNode.mcp.toolName,
+        );
+        if (schema !== null) {
+          mcpBoundTool = {
+            serverId: targetNode.mcp.serverId,
+            toolName: targetNode.mcp.toolName,
+            inputSchema: schema.inputSchema,
+          };
+        }
+      } catch {
+        mcpBoundTool = undefined;
+      }
+    }
     const { skills, provenanceSkills } = catalog;
     const capDuration = Date.now() - capStart;
     await emit('ability_loaded', 'loading_capabilities', {
@@ -600,6 +629,8 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
         ...(envAccount.accounts === undefined ? {} : { accounts: envAccount.accounts }),
         modelContext: agentModels,
+        ...(mcpDirectory === undefined ? {} : { mcpServers: mcpDirectory }),
+        ...(mcpBoundTool === undefined ? {} : { mcpBoundTool }),
         signal: controller.signal,
         initialRound: extra.initialRound,
         // Issue #82 P1-5: the single-step runner enforces the same `allowMeta: false` the apply path
