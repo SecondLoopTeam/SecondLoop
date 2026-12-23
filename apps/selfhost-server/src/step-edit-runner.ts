@@ -1,5 +1,6 @@
 import type {
   BuildPhase,
+  FieldKind,
   GraphIR,
   GraphMutation,
   ScriptsPatch,
@@ -187,16 +188,92 @@ export function isAlignmentInstruction(instruction: string): boolean {
   );
 }
 
+interface DeclaredFieldEntry {
+  rawKey: string;
+  kind: FieldKind;
+}
+
+/** Every declared `requiredFields` channel (artifact / step port / variant port) inside the editable set. */
+function requiredFieldsSnapshot(
+  graph: GraphIR,
+  editable: ReadonlySet<string>,
+): Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }> {
+  const channels = new Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }>();
+  const put = (
+    key: string,
+    label: string,
+    fields: Record<string, FieldKind> | undefined,
+  ): void => {
+    if (fields === undefined) return;
+    const map = channels.get(key)?.fields ?? new Map<string, DeclaredFieldEntry>();
+    for (const [rawKey, kind] of Object.entries(fields)) {
+      map.set(normalizeAlignmentField(rawKey), { rawKey, kind });
+    }
+    if (map.size > 0) channels.set(key, { label, fields: map });
+  };
+  for (const node of graph.nodes) {
+    if (!editable.has(node.id)) continue;
+    if (node.nodeType === 'artifact') {
+      put(`artifact:${node.id}`, `产物「${node.id}」`, node.dataType.requiredFields);
+      continue;
+    }
+    for (const port of node.inputs ?? []) {
+      put(`step:${node.id}:in:${port.slot}`, `步骤「${node.id}」输入端口「${port.slot}」`, port.dataType.requiredFields);
+    }
+    for (const port of node.outputs ?? []) {
+      put(`step:${node.id}:out:${port.slot}`, `步骤「${node.id}」输出端口「${port.slot}」`, port.dataType.requiredFields);
+    }
+    const variant = node.skillRef?.variant;
+    if (variant !== undefined) {
+      for (const port of variant.inputs ?? []) {
+        put(`variant:${node.id}:in:${port.slot}`, `步骤「${node.id}」私有输入端口「${port.slot}」`, port.dataType.requiredFields);
+      }
+      for (const port of variant.outputs ?? []) {
+        put(`variant:${node.id}:out:${port.slot}`, `步骤「${node.id}」私有输出端口「${port.slot}」`, port.dataType.requiredFields);
+      }
+    }
+  }
+  return channels;
+}
+
 /**
- * Deterministic 1B field-alignment gate (Issue #83 regression).
+ * Issue #83 alignment bypass guard: an alignment edit may ADD field declarations but may not
+ * DELETE (or re-type) any pre-existing `requiredFields` key inside the editable subtree —
+ * otherwise deleting an upstream step's output declarations or a downstream input's fields
+ * would make the gap count drop to 0 without actually补齐 anything. Case-insensitive on keys.
+ */
+function checkRequiredFieldsPreserved(
+  beforeGraph: GraphIR,
+  candidateGraph: GraphIR,
+  editable: ReadonlySet<string>,
+): string[] {
+  const before = requiredFieldsSnapshot(beforeGraph, editable);
+  const after = requiredFieldsSnapshot(candidateGraph, editable);
+  const violations: string[] = [];
+  for (const [channelKey, channel] of before) {
+    const next = after.get(channelKey)?.fields;
+    for (const [normalized, entry] of channel.fields) {
+      if (next === undefined || !next.has(normalized)) {
+        violations.push(`${channel.label} 原有字段 ${entry.rawKey} 被删除`);
+      } else if (next.get(normalized)?.kind !== entry.kind) {
+        violations.push(`${channel.label} 原有字段 ${entry.rawKey} 的类型被改动`);
+      }
+    }
+  }
+  return violations;
+}
+
+/**
+ * Deterministic field-alignment gate (Issue #83 regression).
  *
  * Compares the editable-subtree field gaps before vs after the candidate mutations:
  * - the new graph may NEVER add a field warning (per-gap edge key + missing field, not a count);
- *   this is always-on for every subtree linkage edit;
- * - only when the task is an *alignment* task (`requireReduction`, derived from the operator's
- *   instruction) must the edit strictly reduce the existing target gaps. A plain single-step
- *   edit on a canvas that already happens to carry an unrelated field warning must still pass,
- *   otherwise a normal edit gets falsely paused after two repair rounds.
+ *   this is always-on for every step-edit task;
+ * - only when the task is an *alignment* task (`requireReduction`) must the edit strictly
+ *   reduce the existing target gaps AND preserve every pre-existing `requiredFields` key
+ *   (so a gap cannot be "fixed" by deleting declarations);
+ * - a plain single-step edit on a canvas that already happens to carry an unrelated field
+ *   warning still passes, otherwise a normal edit gets falsely paused after two repair rounds.
  * A failure is a repairable Chinese reason, never a silent pass.
  */
 function evaluateFieldAlignmentGate(
@@ -232,6 +309,16 @@ function evaluateFieldAlignmentGate(
       issues: added,
     };
   }
+  if (requireReduction) {
+    const removedFields = checkRequiredFieldsPreserved(beforeGraph, candidateGraph, editable);
+    if (removedFields.length > 0) {
+      return {
+        ok: false,
+        reason: `上下游字段对齐未通过：不得通过删除已有字段声明来消除缺口（${removedFields.join('；')}），必须真实补齐产物/下游输入字段（原有 requiredFields 键与类型须保留）。`,
+        issues: removedFields,
+      };
+    }
+  }
   if (requireReduction && beforeTotal > 0 && afterTotal >= beforeTotal) {
     const remaining = [...after.values()]
       .map((gap) => `${gap.focusNodeId} 仍缺 ${gap.missingFields.join('、')}`)
@@ -250,7 +337,7 @@ function alignmentRepairHint(gate: FieldAlignmentGate): string {
   return [
     '上一轮上下游联动方案没有通过字段对齐校验：',
     ...gate.issues.map((issue) => `- ${issue}`),
-    '请保持上游与无关分支不变：用 updateArtifactType 给产物补完整 dataType（含 requiredFields），用 updateStep 给下游步骤输入端口补 inputs[].dataType.requiredFields，并同步更新已有自动化脚本；不要新增任何字段告警，并至少消除一个目标缺口。返回完整替换的 mutations 与 scriptsPatches，未提及的脚本文件保持原样。',
+    '请保持上游与无关分支不变：用 updateArtifactType 给产物补完整 dataType（含 requiredFields），用 updateStep 给下游步骤输入端口补 inputs[].dataType.requiredFields，并同步更新已有自动化脚本；不要新增任何字段告警，不要删除或改动任何已有 requiredFields 声明，并至少消除一个目标缺口。返回完整替换的 mutations 与 scriptsPatches，未提及的脚本文件保持原样。',
   ].join('\n');
 }
 
@@ -622,7 +709,7 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         );
       };
 
-      if (gateApplies) {
+      {
         let scriptRepairRounds = 0;
         let alignmentRepairRounds = 0;
         for (;;) {
@@ -632,7 +719,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
           }
 
           // --- Gate 1/2: script static gate over every variant-touching mutation + patch ---
-          const gate = await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches);
+          const gate = gateApplies
+            ? await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches)
+            : { effectiveMutations: [...mutations], failures: [] as StepEditScriptGateFailure[] };
           if (gate.failures.length > 0) {
             const reason = gateReason(gate.failures);
             const gateSummary: StepEditGateSummary = { failures: gate.failures };
@@ -695,13 +784,13 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
             continue;
           }
 
-          // --- Issue #83 1B field-alignment gate (subtree linkage only) ---
-          if (task.syncDownstream) {
+          // --- Issue #83 field-alignment gate (always-on no-new-gap; strict reduce only alignment) ---
+          {
             let alignment: FieldAlignmentGate;
             try {
               const candidateGraph = buildApproxAppliedGraph(draft.graph, mutations, scriptsPatches);
               alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId, {
-                requireReduction: isAlignmentInstruction(task.instruction),
+                requireReduction: task.syncDownstream && isAlignmentInstruction(task.instruction),
               });
             } catch (error) {
               alignment = {

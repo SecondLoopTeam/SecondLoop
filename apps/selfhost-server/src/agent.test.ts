@@ -16,7 +16,7 @@ import {
 } from '@secondloop/core';
 import {
   describeNode,
-  detectSubtreeVerbViolation,
+  detectSubtreeScopeViolation,
   proposeMutations,
   runBuildAgent,
   sanitizeMutations,
@@ -1528,33 +1528,114 @@ describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
     expect(result.map((mutation) => mutation.kind)).toEqual(['updateStep']);
   });
 
-  it('reports graph-level verbs under a subtree proposal instead of silently dropping them', () => {
+  it('reports verb / out-of-subtree violations instead of silently dropping them', () => {
     const rawMutations: GraphMutation[] = [
       { kind: 'setBlackboard', entries: { topic: 'x' } },
       {
         kind: 'addArtifact',
         node: { id: 'new', nodeType: 'artifact', label: 'n', dataType: { media: 'json', cardinality: 'single' } },
       },
+      { kind: 'updateStep', nodeId: 's_side', patch: { label: '越权' } },
       { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
     ];
-    // Issue #83 1B: the forbidden structural verbs become this round's validation failure (a
-    // repairable reason), not a silent drop that leaves a half-applied batch behind.
-    const violation = detectSubtreeVerbViolation(rawMutations, SUBTREE_SCOPE);
+    // Issue #83 1B: the forbidden structural verbs and out-of-subtree targets become this
+    // round's validation failure (a repairable reason), not a silent drop leaving a half-batch.
+    const violation = detectSubtreeScopeViolation(rawMutations, SUBTREE_SCOPE, { graph: SUBTREE_GRAPH });
     expect(violation).not.toBeNull();
     expect(violation).toContain('setBlackboard');
     expect(violation).toContain('addArtifact');
-    expect(violation).toContain('原地更新');
+    expect(violation).toContain('越权修改子树外节点');
+    expect(violation).toContain('s_side');
+    // Out-of-subtree script patches are flagged too.
+    const patchViolation = detectSubtreeScopeViolation([], SUBTREE_SCOPE, {
+      graph: SUBTREE_GRAPH,
+      rawScriptsPatches: [{ nodeId: 'entry', upsert: { 'x.mjs': 'export const x = 1;' } }],
+    });
+    expect(patchViolation).not.toBeNull();
+    expect(patchViolation).toContain('越权修改子树外脚本');
+    expect(patchViolation).toContain('entry');
     // The sanitizer still filters them out for safety; the round-level gate above is what fails.
     const result = sanitizeMutations(rawMutations, SUBTREE_GRAPH, SUBTREE_SCOPE);
-    expect(result).toHaveLength(1);
-    expect(result[0]?.kind).toBe('updateStep');
+    expect(result.map((mutation) => (mutation as { nodeId?: string }).nodeId)).toEqual(['s1']);
     // A clean in-place-only batch is not flagged.
     expect(
-      detectSubtreeVerbViolation(
+      detectSubtreeScopeViolation(
         [{ kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } }],
         SUBTREE_SCOPE,
+        { graph: SUBTREE_GRAPH },
       ),
     ).toBeNull();
+    // Node/graph scope behaviour is unchanged (returns null).
+    expect(
+      detectSubtreeScopeViolation(
+        [{ kind: 'updateStep', nodeId: 's_side', patch: { label: 'ok' } }],
+        { kind: 'node', nodeId: 's1', mode: 'design' },
+        { graph: SUBTREE_GRAPH },
+      ),
+    ).toBeNull();
+  });
+
+  it('runBuildAgent rejects a subtree mixed structural batch with a repairable reason', async () => {
+    const reasons: string[] = [];
+    const mixed = [
+      { kind: 'removeNode', nodeId: 's2' },
+      { kind: 'addArtifact', node: { id: 'new', nodeType: 'artifact', label: 'n', dataType: { media: 'json', cardinality: 'single' } } },
+      { kind: 'disconnect', edgeId: 'e4' },
+      { kind: 'connect', edge: { source: 's1', target: 'new', slot: 'out' } },
+      { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+    ];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: JSON.stringify({ summary: '重建下游', mutations: mixed }),
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: SUBTREE_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: SUBTREE_SCOPE,
+      instruction: '对齐字段',
+      onValidation: (_round, ok, _conflicts, reason) => {
+        if (!ok && reason !== undefined) reasons.push(reason);
+      },
+    });
+    expect(result.status).toBe('paused_duplicate');
+    expect(reasons.length).toBeGreaterThanOrEqual(1);
+    expect(reasons[0]).toContain('禁止的图级结构改动');
+    expect(reasons[0]).toContain('removeNode');
+    expect(reasons[0]).toContain('addArtifact');
+  });
+
+  it('runBuildAgent rejects an out-of-subtree in-place verb and out-of-subtree scriptsPatches', async () => {
+    const reasons: string[] = [];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: JSON.stringify({
+            summary: '越权改上游',
+            mutations: [{ kind: 'updateStep', nodeId: 'entry', patch: { label: '越权' } }],
+            scriptsPatches: [{ nodeId: 's_side', upsert: { 'x.mjs': 'export const x = 1;' } }],
+          }),
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: SUBTREE_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: SUBTREE_SCOPE,
+      instruction: '对齐字段',
+      onValidation: (_round, ok, _conflicts, reason) => {
+        if (!ok && reason !== undefined) reasons.push(reason);
+      },
+    });
+    expect(result.status).toBe('paused_duplicate');
+    expect(reasons[0]).toContain('越权修改子树外节点');
+    expect(reasons[0]).toContain('entry');
+    expect(reasons[0]).toContain('越权修改子树外脚本');
+    expect(reasons[0]).toContain('s_side');
   });
 
   it('drops a mutation whose verb does not fit the target node kind', () => {

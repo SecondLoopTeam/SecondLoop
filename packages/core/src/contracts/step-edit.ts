@@ -178,10 +178,13 @@ export interface StepEditFailedPayload {
 export interface StepEditPausedPayload {
   round: number;
   /**
-   * Why the task paused. `script_gate` / `revision_conflict` are Issue #83 2A/1B additions:
-   * both preserve the operator's original instruction and stay retryable/continuable.
+   * Why the task paused. `script_gate` / `revision_conflict` / `alignment_gate` are Issue #83
+   * 2A/1B additions: all preserve the operator's original instruction and stay
+   * retryable/continuable. `alignment_gate` means the deterministic field-alignment gate
+   * rejected the proposal (a new field gap appeared, a target gap was not reduced, or an
+   * existing `requiredFields` declaration was deleted).
    */
-  reasonType: 'duplicate' | 'max_rounds' | 'script_gate' | 'revision_conflict';
+  reasonType: 'duplicate' | 'max_rounds' | 'script_gate' | 'revision_conflict' | 'alignment_gate';
   reason: string;
   /** Issue #83 2A: exact failures when `reasonType === 'script_gate'`. */
   gateSummary?: StepEditGateSummary;
