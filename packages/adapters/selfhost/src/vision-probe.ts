@@ -108,7 +108,7 @@ export async function probeVision(
           ],
         },
       ],
-      reasoningEffort: lowestTier(target.capabilities),
+      reasoningEffort: lowestTier(target.capabilities.reasoning),
       timeoutMs: VISION_PROBE_TIMEOUT_MS,
     })) {
       if (frame.type === 'text' && frame.delta.trim() !== '') answered = true;

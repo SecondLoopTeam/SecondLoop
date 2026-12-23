@@ -35,7 +35,7 @@ import {
  */
 
 const SIGNING_SECRET = 'test-signing-secret';
-const FULL_TIERS: Exclude<ReasoningEffort, 'default'>[] = ['off', 'low', 'medium', 'high'];
+const FULL_TIERS: Exclude<ReasoningEffort, 'default'>[] = ['none', 'low', 'medium', 'high'];
 
 interface RecordedRequest {
   method: string;
@@ -546,7 +546,7 @@ async function tokenFor(
 // --- fast path -------------------------------------------------------------------------------
 
 describe('fast 步骤的单步模型绑定（Issue #63）', () => {
-  it('绑定的模型、思考档位与温度真的进了上游请求体', async () => {
+  it('绑定的模型与思考档位进了上游请求体（思考态省略 temperature）', async () => {
     const models = fixtureModels();
     const catalog = createCatalog(models);
     const gateway = gatewayWith(catalog);
@@ -575,7 +575,9 @@ describe('fast 步骤的单步模型绑定（Issue #63）', () => {
     expect(request?.path).toBe('/v1/chat/completions');
     expect(request?.body['model']).toBe('strong-wire');
     expect(request?.body['reasoning_effort']).toBe('medium');
-    expect(request?.body['temperature']).toBe(0.2);
+    // Issue #78: OpenAI reasoning models carry `omitsTemperature: when-thinking`, so a thinking
+    // turn drops the sampling temperature even though the step binding carried one.
+    expect(request?.body['temperature']).toBeUndefined();
   });
 
   it('没有显式模型时仍走轻量通道（主 Agent 默认模型的最底档、无温度）', async () => {
@@ -588,9 +590,9 @@ describe('fast 步骤的单步模型绑定（Issue #63）', () => {
     const request = upstream.requests[0];
     expect(request?.path).toBe('/v1/chat/completions');
     expect(request?.body['model']).toBe('default-wire');
-    // lowestTier of a fully capable model is `off`, which the OpenAI plan expresses by sending
-    // nothing — "最低档/缺省" on the wire.
-    expect(request?.body['reasoning_effort']).toBeUndefined();
+    // Issue #78: a model that can disable thinking gets `none` as its lowest tier, and the wire
+    // actually sends the thinking-off payload rather than omitting the field.
+    expect(request?.body['reasoning_effort']).toBe('none');
     expect(request?.body['temperature']).toBeUndefined();
   });
 
@@ -613,11 +615,11 @@ describe('fast 步骤的单步模型绑定（Issue #63）', () => {
     const request = upstream.requests[0];
     expect(request?.path).toBe('/v1/chat/completions');
     // Resolved through `default:llm`, i.e. the same model the step would have used — but at the
-    // strength the operator picked. `temperature` is the half that proves the *agent* channel was
-    // used: the light channel omits it by construction.
+    // strength the operator picked. `high` (not the light channel's `none`) proves the agent
+    // channel was used; Issue #78's `when-thinking` policy omits temperature on the wire.
     expect(request?.body['model']).toBe('default-wire');
     expect(request?.body['reasoning_effort']).toBe('high');
-    expect(request?.body['temperature']).toBe(0.2);
+    expect(request?.body['temperature']).toBeUndefined();
   });
 
   it('绑定的模型被停用 → 回落轻量通道并在步骤事件里留下中文 warning', async () => {
@@ -779,7 +781,9 @@ describe('沙盒智能体步骤的单步模型 claims（Issue #63）', () => {
     expect(request?.path).toBe('/v1/chat/completions');
     expect(request?.body['model']).toBe('default-wire');
     expect(request?.body['reasoning_effort']).toBe('high');
-    expect(request?.body['temperature']).toBe(0.25);
+    // The claims still carry the step's temperature, but an OpenAI thinking turn omits it on the
+    // wire per the registry's `when-thinking` policy.
+    expect(request?.body['temperature']).toBeUndefined();
   });
 
   it('跟随默认 + high，默认模型在 Anthropic 渠道：16384 thinking / 24576 max_tokens', async () => {
@@ -993,7 +997,7 @@ describe('claims 不可被沙盒伪造（Issue #63）', () => {
       unknown
     >;
     const forgedPayload = Buffer.from(
-      JSON.stringify({ ...claims, modelId: 'model-strong', reasoningEffort: 'off' }),
+      JSON.stringify({ ...claims, modelId: 'model-strong', reasoningEffort: 'none' }),
       'utf8',
     ).toString('base64url');
     expect(forgedPayload).not.toBe(payload);

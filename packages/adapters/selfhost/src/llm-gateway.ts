@@ -11,6 +11,7 @@ import {
   type ReasoningEffort,
   type UsageReport,
   lightProfile,
+  normalizeReasoningEffort,
   scrubKnownSecrets,
 } from '@secondloop/core';
 import type { LlmConfig } from './config.js';
@@ -213,15 +214,9 @@ function claimString(value: unknown): string | undefined {
   return trimmed === '' ? undefined : trimmed;
 }
 
-/** A claimed tier, ignored unless it is one of the frozen vocabulary's values. */
+/** A claimed tier, normalised to the eight canonical values (legacy `off` -> `none`). */
 function claimedReasoningEffort(value: unknown): ReasoningEffort | undefined {
-  return value === 'off' ||
-    value === 'low' ||
-    value === 'medium' ||
-    value === 'high' ||
-    value === 'default'
-    ? value
-    : undefined;
+  return normalizeReasoningEffort(value);
 }
 
 /** A claimed protocol, ignored unless it is one of the frozen wire protocols. */

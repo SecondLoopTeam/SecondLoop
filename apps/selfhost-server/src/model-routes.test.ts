@@ -52,7 +52,7 @@ function modelView(overrides: Partial<ModelView> = {}): ModelView {
     capabilities: {
       vision: 'unknown',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       inputModalities: ['text'],
       outputModalities: ['text'],
     },
@@ -68,7 +68,7 @@ function modelView(overrides: Partial<ModelView> = {}): ModelView {
 const capabilities = {
   vision: 'unknown' as const,
   toolCall: true,
-  reasoning: { supported: false, tiers: [] as ('off' | 'low' | 'medium' | 'high')[] },
+  reasoning: { supported: false, tiers: [] as ('none' | 'low' | 'medium' | 'high')[] },
   inputModalities: ['text' as const],
   outputModalities: ['text' as const],
 };

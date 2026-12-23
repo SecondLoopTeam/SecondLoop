@@ -1,0 +1,1116 @@
+{
+  "targetType": "web",
+  "name": "issue78-reasoning-visual",
+  "description": "Issue #78 明暗双主题视觉与探针验收补充：模型抽屉 claude-opus-5-6 不可关+温度省略、gpt-4o 非推理隐藏态、步骤抽屉向下夹逼内联提示与 gpt-4o 提示、运行数据面板极限/超高，1280/1440 × 明暗 + overflow/truncation/overlap/contrast/console 全探针；只填不保存，不修改模型库。",
+  "url": "{{baseUrl}}/?new=1",
+  "steps": [
+    {
+      "name": "viewport-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "open-new-draft",
+      "action": "goto",
+      "url": "{{baseUrl}}/?new=1"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "workbench-ready",
+      "action": "assert",
+      "expect": {
+        "text": "运行"
+      }
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "library-heading",
+      "action": "assert",
+      "expect": {
+        "text": "模型库"
+      }
+    },
+    {
+      "name": "open-add-model",
+      "action": "click",
+      "target": "添加模型"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "drawer-title",
+      "action": "assert",
+      "expect": {
+        "text": "添加语言模型"
+      }
+    },
+    {
+      "name": "override-protocol",
+      "action": "click",
+      "target": "单独覆盖"
+    },
+    {
+      "name": "override-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "select-openai",
+      "action": "select",
+      "target": "select[aria-label=\"覆盖接口格式\"]",
+      "value": "OpenAI 兼容"
+    },
+    {
+      "name": "fill-gpt56",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "gpt-5.6-sol"
+    },
+    {
+      "name": "gpt56-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "gpt56-default",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"default\"]"
+      }
+    },
+    {
+      "name": "gpt56-none",
+      "action": "assert",
+      "expect": {
+        "text": "关闭"
+      }
+    },
+    {
+      "name": "gpt56-low",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"low\"]"
+      }
+    },
+    {
+      "name": "gpt56-medium",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"medium\"]"
+      }
+    },
+    {
+      "name": "gpt56-high",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"high\"]"
+      }
+    },
+    {
+      "name": "gpt56-xhigh",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"xhigh\"]"
+      }
+    },
+    {
+      "name": "gpt56-max",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"max\"]"
+      }
+    },
+    {
+      "name": "gpt56-select-max",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"max\"]"
+    },
+    {
+      "name": "gpt56-temp-hint",
+      "action": "assert",
+      "expect": {
+        "text": "当前思考档位下将自动省略温度参数"
+      }
+    },
+    {
+      "name": "probe-gpt56-1280-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt56-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "gpt56-1440-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-gpt56-1440-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt56-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "gpt56-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-gpt56-1440-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt56-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "gpt56-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-gpt56-1280-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "back-light",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "back-light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "back-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "back-1440-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "select-anthropic",
+      "action": "select",
+      "target": "select[aria-label=\"覆盖接口格式\"]",
+      "value": "Anthropic"
+    },
+    {
+      "name": "fill-opus56",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "claude-opus-5-6"
+    },
+    {
+      "name": "opus56-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "opus56-note",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持完全关闭思考，最低为低"
+      }
+    },
+    {
+      "name": "opus56-max",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"max\"]"
+      }
+    },
+    {
+      "name": "opus56-select-max",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"max\"]"
+    },
+    {
+      "name": "opus56-temp-always",
+      "action": "assert",
+      "expect": {
+        "text": "当前思考档位下将自动省略温度参数"
+      }
+    },
+    {
+      "name": "probe-opus56-1440-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "opus56-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "opus56-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-opus56-1440-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "opus56-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "opus56-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-opus56-1280-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "opus56-light-1280",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "opus56-light-1280-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-opus56-1280-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "fill-opus45",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "claude-opus-4-5"
+    },
+    {
+      "name": "opus45-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "opus45-clamp-notice",
+      "action": "assert",
+      "expect": {
+        "text": "所选模型不支持「极限」，已调整为「高」"
+      }
+    },
+    {
+      "name": "opus45-high-pressed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"high\"][aria-pressed=\"true\"]"
+      }
+    },
+    {
+      "name": "opus45-none",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"none\"]"
+      }
+    },
+    {
+      "name": "probe-opus45-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "select-gemini",
+      "action": "select",
+      "target": "select[aria-label=\"覆盖接口格式\"]",
+      "value": "Gemini"
+    },
+    {
+      "name": "fill-flash",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "gemini-2.5-flash"
+    },
+    {
+      "name": "flash-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "flash-none",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"none\"]"
+      }
+    },
+    {
+      "name": "flash-select-none",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"none\"]"
+    },
+    {
+      "name": "fill-gemini4",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "gemini-4-neon"
+    },
+    {
+      "name": "gemini4-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "gemini4-note",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持完全关闭思考，最低为低"
+      }
+    },
+    {
+      "name": "gemini4-clamp-notice",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持完全关闭思考，已调整为「低」"
+      }
+    },
+    {
+      "name": "gemini4-low-pressed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"low\"][aria-pressed=\"true\"]"
+      }
+    },
+    {
+      "name": "gemini4-xhigh",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"xhigh\"]"
+      }
+    },
+    {
+      "name": "probe-gemini4-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "select-openai-again",
+      "action": "select",
+      "target": "select[aria-label=\"覆盖接口格式\"]",
+      "value": "OpenAI 兼容"
+    },
+    {
+      "name": "fill-gpt4o",
+      "action": "fill",
+      "target": "#model-key",
+      "value": "gpt-4o"
+    },
+    {
+      "name": "gpt4o-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "gpt4o-note",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持思考强度调节"
+      }
+    },
+    {
+      "name": "gpt4o-note-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-note=\"true\"]"
+      }
+    },
+    {
+      "name": "probe-gpt4o-1280-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt4o-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "gpt4o-1440-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-gpt4o-1440-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt4o-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "gpt4o-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-gpt4o-1440-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "gpt4o-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "gpt4o-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-gpt4o-1280-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "close-model-drawer",
+      "action": "click",
+      "target": "button[aria-label=\"关闭\"]"
+    },
+    {
+      "name": "close-model-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "back-to-workbench",
+      "action": "click",
+      "target": "返回工作台"
+    },
+    {
+      "name": "workbench-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "open-graph",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=issue78-reasoning"
+    },
+    {
+      "name": "graph-settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "light-for-step",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "light-step-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "step-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "step-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "open-step",
+      "action": "click",
+      "target": "[data-node-id=\"step-clamp\"]"
+    },
+    {
+      "name": "step-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "open-settings-tab",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "open-llm-select",
+      "action": "click",
+      "target": "button[data-model-select=\"llm\"]"
+    },
+    {
+      "name": "select-settle-1",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "pick-max-model",
+      "action": "click",
+      "target": "button[data-model-option]:not([data-model-option=\"\"]):has-text(\"极限模型\")"
+    },
+    {
+      "name": "pick-settle-1",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "choose-max",
+      "action": "click",
+      "target": "[data-model-effort=\"max\"]"
+    },
+    {
+      "name": "max-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "max-pressed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-effort=\"max\"][aria-pressed=\"true\"]"
+      }
+    },
+    {
+      "name": "open-llm-select-2",
+      "action": "click",
+      "target": "button[data-model-select=\"llm\"]"
+    },
+    {
+      "name": "select-settle-2",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "pick-high-model",
+      "action": "click",
+      "target": "button[data-model-option]:not([data-model-option=\"\"]):has-text(\"高档模型\")"
+    },
+    {
+      "name": "pick-settle-2",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "clamp-notice",
+      "action": "assert",
+      "expect": {
+        "text": "所选模型不支持「极限」，已调整为「高」"
+      }
+    },
+    {
+      "name": "clamp-notice-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-effort-clamp=\"true\"]"
+      }
+    },
+    {
+      "name": "high-pressed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-effort=\"high\"][aria-pressed=\"true\"]"
+      }
+    },
+    {
+      "name": "probe-step-clamp-1280-light",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "step-1440-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-step-clamp-1440-light",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "step-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-step-clamp-1440-dark",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "step-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-step-clamp-1280-dark",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-light-again",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "step-light-again-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "open-llm-select-3",
+      "action": "click",
+      "target": "button[data-model-select=\"llm\"]"
+    },
+    {
+      "name": "select-settle-3",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "pick-gpt4o",
+      "action": "click",
+      "target": "button[data-model-option]:not([data-model-option=\"\"]):has-text(\"GPT-4o\")"
+    },
+    {
+      "name": "pick-settle-3",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "step-gpt4o-note",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持思考强度调节"
+      }
+    },
+    {
+      "name": "step-gpt4o-note-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-effort-note=\"true\"]"
+      }
+    },
+    {
+      "name": "probe-step-gpt4o-light",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-gpt4o-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "step-gpt4o-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-step-gpt4o-dark",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "step-light-final",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "step-light-final-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "close-step-drawer",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "close-step-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "open-run-data",
+      "action": "click",
+      "target": "运行数据"
+    },
+    {
+      "name": "run-panel-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "run-usage-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-run-model-usage=\"true\"]"
+      }
+    },
+    {
+      "name": "run-usage-max",
+      "action": "assert",
+      "expect": {
+        "text": "（极限）"
+      }
+    },
+    {
+      "name": "run-usage-xhigh",
+      "action": "assert",
+      "expect": {
+        "text": "（超高）"
+      }
+    },
+    {
+      "name": "probe-run-1280-light",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "run-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "run-1440-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-run-1440-light",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "run-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "run-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-run-1440-dark",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "run-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "run-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-run-1280-dark",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "restore-light",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "restore-light-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "restore-open-step",
+      "action": "click",
+      "target": "[data-node-id=\"step-clamp\"]"
+    },
+    {
+      "name": "restore-open-step-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "restore-settings-tab",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "restore-settings-tab-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "restore-open-llm",
+      "action": "click",
+      "target": "button[data-model-select=\"llm\"]"
+    },
+    {
+      "name": "restore-open-llm-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "restore-pick-max-model",
+      "action": "click",
+      "target": "button[data-model-option]:not([data-model-option=\"\"]):has-text(\"极限模型\")"
+    },
+    {
+      "name": "restore-pick-max-settle",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "restore-choose-max",
+      "action": "click",
+      "target": "[data-model-effort=\"max\"]"
+    },
+    {
+      "name": "restore-choose-max-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "restore-max-pressed",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-effort=\"max\"][aria-pressed=\"true\"]"
+      }
+    },
+    {
+      "name": "restore-close-drawer",
+      "action": "click",
+      "target": "button[aria-label=\"关闭抽屉\"]"
+    },
+    {
+      "name": "restore-close-settle",
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

@@ -1,4 +1,10 @@
-import type { RunStepModelSnapshot, StepModelSnapshot } from '@secondloop/core';
+import {
+  REASONING_TIER_LABEL,
+  normalizeReasoningEffort,
+  type ReasoningEffort,
+  type RunStepModelSnapshot,
+  type StepModelSnapshot,
+} from '@secondloop/core';
 
 /**
  * Format one run step's frozen model usage for run details and history lists.
@@ -8,18 +14,20 @@ import type { RunStepModelSnapshot, StepModelSnapshot } from '@secondloop/core';
  * even if an older server or a test fixture put one on the object.
  */
 
-const REASONING_LABEL: Record<string, string> = {
-  default: '默认',
-  off: '关闭',
-  low: '低',
-  medium: '中',
-  high: '高',
+const REASONING_LABEL: Record<ReasoningEffort, string> = {
+  default: '模型默认',
+  ...REASONING_TIER_LABEL,
 };
+
+function reasoningLabel(effort: string): string {
+  // Historical snapshots may still carry the retired `off` spelling.
+  const normalized = normalizeReasoningEffort(effort);
+  return normalized === undefined ? effort : REASONING_LABEL[normalized];
+}
 
 function reasoningSuffix(effort: string | undefined): string {
   if (effort === undefined || effort.trim() === '') return '';
-  const label = REASONING_LABEL[effort] ?? effort;
-  return `（${label}）`;
+  return `（${reasoningLabel(effort)}）`;
 }
 
 /** One slot's `<渠道名> · <模型显示名>（思考档）`. */

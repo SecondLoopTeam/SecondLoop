@@ -37,6 +37,7 @@ import {
   enforceStepProvenance,
   EnvironmentForbiddenError,
   normalizeBlackboard,
+  normalizeReasoningEffort,
   MutationError,
   ProvenanceError,
   secretParamKeys,
@@ -1539,7 +1540,9 @@ export function safeAdvancedParams(advanced: Record<string, unknown>): Record<st
     safe['temperature'] = advanced['temperature'];
   }
   if (typeof advanced['reasoningEffort'] === 'string') {
-    safe['reasoning_effort'] = advanced['reasoningEffort'];
+    // Issue #78: the legacy `off` tier is now `none`; unknown values are dropped.
+    const effort = normalizeReasoningEffort(advanced['reasoningEffort']);
+    if (effort !== undefined) safe['reasoning_effort'] = effort;
   }
   return safe;
 }

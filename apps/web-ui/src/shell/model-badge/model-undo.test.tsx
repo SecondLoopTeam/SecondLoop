@@ -72,7 +72,7 @@ function model(over: Partial<ModelView> = {}): ModelView {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       contextWindow: 200_000,
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],

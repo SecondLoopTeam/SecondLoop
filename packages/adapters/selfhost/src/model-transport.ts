@@ -12,12 +12,17 @@ import {
 } from 'ai';
 import {
   anthropicMaxTokens,
+  clampReasoningEffort,
   lowestTier,
-  planReasoning,
+  normalizeReasoningEffort,
+  resolveModelReasoning,
+  type ConcreteReasoningEffort,
+  type ModelReasoningSpec,
   type ModelTarget,
   type ProbeResult,
   type ProviderProtocol,
   type ReasoningEffort,
+  type ReasoningWireMode,
 } from '@secondloop/core';
 
 /**
@@ -177,8 +182,53 @@ function latchKey(providerId: string, modelKey: string, paramKind: string): stri
   return `${providerId}\u0000${modelKey}\u0000${paramKind}`;
 }
 
-/** A 400/422 body only counts as "this relay rejects the reasoning field" when it names it. */
-const REASONING_REJECTION = /reasoning[\s_-]?effort|\breasoning\b|\bthinking\b/iu;
+/**
+ * A 400/422 body only counts as "this relay rejects the reasoning field" when it names one of
+ * the three protocols' real reasoning fields.
+ */
+const REASONING_REJECTION =
+  /reasoning[\s_.-]?effort|\breasoning\b|\bthinking\b|thinking[\s_.-]?(?:config|level|budget|type)|\boutput[\s_.-]?config\b|\beffort\b|budget[\s_.-]?tokens?/iu;
+
+/** Reusable reasoning-field token for the parameter-vs-value classification regexes. */
+const REASONING_FIELD_TOKEN =
+  '(?:reasoning[\\s_.-]?effort|\\breasoning\\b|thinking(?:[\\s_.-]?(?:config|level|budget|type))?|output[\\s_.-]?config(?:[\\s_.-]?effort)?|\\beffort\\b|budget[\\s_.-]?tokens?)';
+
+/** The relay names the parameter itself as unknown/unrecognised (a parameter-level rejection). */
+const UNKNOWN_REASONING_PARAM =
+  /\b(?:unknown|unrecognized|unexpected|no\s+such)\b[\s\w-]{0,30}\b(?:field|param(?:eter)?|argument|property|key)\b/iu;
+
+const PARAMETER_NOUN = '(?:parameter|param|field|property|argument|key)';
+const PARAMETER_REJECTION_WORD =
+  '(?:unknown|unrecognized|unexpected|unsupported|not\\s+supported|does\\s+not\\s+support|doesn\'t\\s+support|no\\s+such)';
+
+/** `parameter reasoning_effort is not supported` / `unsupported field thinkingConfig`. */
+const PARAMETER_LEVEL_REJECTION = new RegExp(
+  `\\b${PARAMETER_REJECTION_WORD}\\b[\\s\\w_.\\-]{0,30}\\b${PARAMETER_NOUN}\\b|\\b${PARAMETER_NOUN}\\b[\\s\\w_.\\-]{0,30}\\b${PARAMETER_REJECTION_WORD}\\b`,
+  'iu',
+);
+
+/** `reasoning_effort is not supported` / `thinkingLevel unsupported` (but not `unsupported value`). */
+const FIELD_LEVEL_REJECTION = new RegExp(
+  `${REASONING_FIELD_TOKEN}[\\s\`'"()\\[\\]:.,-]{0,8}(?:\\bis\\s+not\\s+supported\\b|\\bare\\s+not\\s+supported\\b|\\bis\\s+unsupported\\b|\\bare\\s+unsupported\\b|\\bnot\\s+supported\\b(?!\\s+(?:value|values|tier|tiers|level|levels|effort))|\\bunsupported\\b(?!\\s+(?:value|values|tier|tiers|level|levels|effort)))`,
+  'iu',
+);
+
+/** The relay recognises the parameter but rejects the requested value/tier explicitly. */
+const UNSUPPORTED_REASONING_VALUE =
+  /unsupported[_\s-]?value|invalid[_\s-]?(?:value|effort|tier|level)|invalid\s+(?:reasoning[\s_.-]?)?(?:effort|tier|level|value)|must\s+be\s+one\s+of|allowed\s+values?\b|supported\s+values?\b|not\s+one\s+of/iu;
+
+/** An adaptive-mode Anthropic model rejecting the adaptive/thinking encoding. */
+function rejectsAdaptiveMode(text: string): boolean {
+  return (
+    /budget[_\s-]?tokens?|budgetTokens|\badaptive\b|thinking[._\s-]?type/iu.test(text) ||
+    (/\benabled\b/iu.test(text) && /\bthinking\b/iu.test(text))
+  );
+}
+
+/** A budget-mode Anthropic model rejecting the enabled/budget encoding in favour of adaptive. */
+function rejectsBudgetMode(text: string): boolean {
+  return /\badaptive\b|\beffort\b|output_config/iu.test(text);
+}
 
 function stripTrailingSlashes(url: string): string {
   return url.replace(/\/+$/u, '');
@@ -340,7 +390,9 @@ export function buildLanguageModel(
     }
     case 'openai': {
       const provider = createOpenAICompatible({
-        name: 'secondloop-agent',
+        // The namespace must be `openaiCompatible` so the SDK both parses `reasoningEffort` and
+        // spreads unknown toggle fields (`thinking`, `enable_thinking`) onto the request body.
+        name: 'openaiCompatible',
         baseURL,
         apiKey: secret.apiKey,
         includeUsage: true,
@@ -360,63 +412,211 @@ export interface ModelCallSettings {
   effectiveReasoning: ReasoningEffort;
 }
 
+/** Optional overrides used by the transport's fault-tolerance retry state machine. */
+export interface ModelCallSettingsOptions {
+  /** Force the Anthropic wire encoding (`adaptive` ↔ `budget`) after a relay rejection. */
+  modeOverride?: ReasoningWireMode;
+}
+
+const ALL_CONCRETE_TIERS: readonly ConcreteReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/** Tiers each wire mode can physically express; unknown-default tiers are narrowed to these. */
+const TIERS_BY_MODE: Record<ReasoningWireMode, readonly ConcreteReasoningEffort[]> = {
+  none: [],
+  'openai-effort': ALL_CONCRETE_TIERS,
+  'openai-toggle-effort': ALL_CONCRETE_TIERS,
+  'anthropic-adaptive': ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+  'anthropic-budget': ['none', 'low', 'medium', 'high'],
+  'gemini-level': ['minimal', 'low', 'medium', 'high', 'xhigh'],
+  'gemini-budget': ['none', 'minimal', 'low', 'medium', 'high'],
+};
+
+const ANTHROPIC_BUDGET_FALLBACK: Partial<Record<ConcreteReasoningEffort, number>> = {
+  low: 1024,
+  medium: 4096,
+  high: 16384,
+};
+
+const GEMINI_BUDGET_FALLBACK: Partial<Record<ConcreteReasoningEffort, number>> = {
+  none: 0,
+  minimal: 128,
+  low: 1024,
+  medium: 4096,
+  high: 16384,
+  xhigh: 16384,
+  max: 16384,
+};
+
+interface ResolvedReasoningCall {
+  spec: ModelReasoningSpec;
+  mode: ReasoningWireMode;
+  tiers: ConcreteReasoningEffort[];
+  effort: ReasoningEffort;
+}
+
+/** Resolve registry spec + wire mode + clamped concrete tier for one call. */
+function resolveReasoningCall(
+  target: ModelTarget,
+  requested: ReasoningEffort,
+  options?: ModelCallSettingsOptions,
+): ResolvedReasoningCall {
+  const spec = resolveModelReasoning({ protocol: target.protocol, modelKey: target.modelKey });
+  const mode = options?.modeOverride ?? spec.mode;
+  const allowed = TIERS_BY_MODE[mode];
+  const tiers = spec.tiers.filter((tier) => allowed.includes(tier));
+  const normalized = normalizeReasoningEffort(requested) ?? 'default';
+  const clamp = clampReasoningEffort({ tiers }, normalized);
+  return { spec, mode, tiers, effort: clamp.effort };
+}
+
+const TIER_RANK: Record<ConcreteReasoningEffort, number> = {
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+};
+
+/** Next lower non-`none` concrete tier present in `tiers`, or undefined when none exists. */
+function nextLowerThinkingTier(
+  tiers: readonly ConcreteReasoningEffort[],
+  current: ReasoningEffort,
+): ConcreteReasoningEffort | undefined {
+  if (current === 'default' || current === 'none') return undefined;
+  const currentRank = TIER_RANK[current];
+  let best: ConcreteReasoningEffort | undefined;
+  for (const tier of tiers) {
+    if (tier === 'none') continue;
+    if (TIER_RANK[tier] >= currentRank) continue;
+    if (best === undefined || TIER_RANK[tier] > TIER_RANK[best]) best = tier;
+  }
+  return best;
+}
+
 /**
  * Turn a requested tier into per-protocol options.
  *
  * Shared by the transport and `agent-chat.ts` so the main agent and every other caller apply
  * exactly the same mapping, and so the Anthropic `max_tokens` floor lives in one place
- * (`anthropicMaxTokens`, frozen in `packages/core`).
+ * (`anthropicMaxTokens`, frozen in `packages/core`). The reasoning registry is authoritative:
+ * the target's stored capability blob never decides the wire shape.
  */
 export function modelCallSettings(
   target: ModelTarget,
   requested: ReasoningEffort,
   temperature: number | undefined,
+  options?: ModelCallSettingsOptions,
 ): ModelCallSettings {
-  const plan = planReasoning(target.capabilities, requested, target.protocol);
-  const omitTemperature = plan.mode === 'anthropic';
+  const { spec, mode, tiers, effort } = resolveReasoningCall(target, requested, options);
+  const omitTemperature =
+    spec.omitsTemperature === 'always' ||
+    (spec.omitsTemperature === 'when-thinking' && effort !== 'default' && effort !== 'none');
+  const temperatureField = (): { temperature?: number } =>
+    omitTemperature || temperature === undefined ? {} : { temperature };
 
-  switch (plan.mode) {
-    case 'omit': {
+  switch (mode) {
+    case 'none':
       return {
-        effectiveReasoning: plan.effective,
-        ...(omitTemperature ? {} : temperature === undefined ? {} : { temperature }),
-        // Anthropic still requires `max_tokens`; the floor keeps an "off" request valid.
-        ...(target.protocol === 'anthropic'
-          ? { maxOutputTokens: anthropicMaxTokens(0) }
-          : {}),
+        effectiveReasoning: 'default',
+        ...temperatureField(),
+        ...(target.protocol === 'anthropic' ? { maxOutputTokens: anthropicMaxTokens(0) } : {}),
+      };
+    case 'openai-effort':
+      if (effort === 'default') {
+        return { effectiveReasoning: 'default', ...temperatureField() };
+      }
+      return {
+        providerOptions: { openaiCompatible: { reasoningEffort: effort } },
+        effectiveReasoning: effort,
+        ...temperatureField(),
+      };
+    case 'openai-toggle-effort': {
+      if (effort === 'default') {
+        return { effectiveReasoning: 'default', ...temperatureField() };
+      }
+      const openaiCompatible: Record<string, unknown> = { reasoningEffort: effort };
+      if (spec.family === 'qwen' || spec.toggle === 'enable-thinking') {
+        openaiCompatible['enable_thinking'] = effort !== 'none';
+      } else {
+        openaiCompatible['thinking'] = { type: effort === 'none' ? 'disabled' : 'enabled' };
+      }
+      return {
+        providerOptions: { openaiCompatible },
+        effectiveReasoning: effort,
+        ...temperatureField(),
       };
     }
-    case 'openai': {
+    case 'anthropic-adaptive': {
+      if (effort === 'default') {
+        return {
+          effectiveReasoning: 'default',
+          maxOutputTokens: anthropicMaxTokens(0),
+          ...temperatureField(),
+        };
+      }
+      const anthropic: Record<string, unknown> =
+        effort === 'none'
+          ? { thinking: { type: 'disabled' } }
+          : { thinking: { type: 'adaptive' }, effort };
       return {
-        providerOptions: {
-          openaiCompatible: { reasoningEffort: plan.reasoningEffort },
-        },
-        effectiveReasoning: plan.effective,
-        ...(temperature === undefined ? {} : { temperature }),
+        providerOptions: { anthropic },
+        maxOutputTokens: anthropicMaxTokens(0),
+        effectiveReasoning: effort,
+        ...temperatureField(),
       };
     }
-    case 'anthropic': {
+    case 'anthropic-budget': {
+      if (effort === 'default') {
+        return {
+          effectiveReasoning: 'default',
+          maxOutputTokens: anthropicMaxTokens(0),
+          ...temperatureField(),
+        };
+      }
+      if (effort === 'none') {
+        return {
+          providerOptions: { anthropic: { thinking: { type: 'disabled' } } },
+          maxOutputTokens: anthropicMaxTokens(0),
+          effectiveReasoning: 'none',
+          ...temperatureField(),
+        };
+      }
       // @ai-sdk/anthropic writes `max_tokens = maxOutputTokens + thinkingBudget` (its
       // `maxOutputTokens` means "answer tokens, thinking excluded"). The frozen contract is the
       // *wire* value `anthropicMaxTokens(budget)`, so the non-thinking part is that value minus
-      // the budget. The 8192 floor keeps an `off` request valid.
-      //
-      // The SDK also clamps `max_tokens` to the model's known output ceiling. If our wire value
-      // exceeds `capabilities.maxOutput`, the clamp would leave `max_tokens <= budget` and the
-      // request 400s, so the budget is stepped down to the highest tier that still fits; when
-      // none does, thinking is dropped entirely (a plain 8192 request always fits).
-      let budgetTokens = plan.budgetTokens;
-      let effective = plan.effective;
+      // the budget.
+      let budgetTokens =
+        spec.budgetByTier?.[effort] ?? ANTHROPIC_BUDGET_FALLBACK[effort] ?? 16384;
+      let effective: ReasoningEffort = effort;
       const maxOutput = target.capabilities.maxOutput;
-      if (typeof maxOutput === 'number' && maxOutput > 0 && anthropicMaxTokens(budgetTokens) > maxOutput) {
-        const candidates: Array<{ tier: 'low' | 'medium' | 'high'; budget: number }> = [
-          { tier: 'high', budget: 16384 },
-          { tier: 'medium', budget: 4096 },
-          { tier: 'low', budget: 1024 },
+      if (
+        typeof maxOutput === 'number' &&
+        maxOutput > 0 &&
+        anthropicMaxTokens(budgetTokens) > maxOutput
+      ) {
+        const allCandidates: Array<{ tier: 'low' | 'medium' | 'high'; budget: number }> = [
+          { tier: 'high', budget: spec.budgetByTier?.high ?? 16384 },
+          { tier: 'medium', budget: spec.budgetByTier?.medium ?? 4096 },
+          { tier: 'low', budget: spec.budgetByTier?.low ?? 1024 },
         ];
+        const candidates = allCandidates.filter((candidate) => tiers.includes(candidate.tier));
         const fit = candidates.find((candidate) => anthropicMaxTokens(candidate.budget) <= maxOutput);
         if (fit === undefined) {
-          return { effectiveReasoning: 'off', maxOutputTokens: anthropicMaxTokens(0) };
+          return {
+            effectiveReasoning: 'default',
+            maxOutputTokens: anthropicMaxTokens(0),
+            ...temperatureField(),
+          };
         }
         budgetTokens = fit.budget;
         effective = fit.tier;
@@ -430,13 +630,29 @@ export function modelCallSettings(
         effectiveReasoning: effective,
       };
     }
-    case 'gemini': {
+    case 'gemini-level': {
+      if (effort === 'default') {
+        return { effectiveReasoning: 'default', ...temperatureField() };
+      }
+      const thinkingLevel = effort as 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
       return {
-        providerOptions: {
-          google: { thinkingConfig: { thinkingBudget: plan.thinkingBudget } },
-        },
-        effectiveReasoning: plan.effective,
-        ...(temperature === undefined ? {} : { temperature }),
+        providerOptions: { google: { thinkingConfig: { thinkingLevel } } },
+        effectiveReasoning: effort,
+        ...temperatureField(),
+      };
+    }
+    case 'gemini-budget': {
+      if (effort === 'default') {
+        return { effectiveReasoning: 'default', ...temperatureField() };
+      }
+      const thinkingBudget =
+        effort === 'none'
+          ? (spec.budgetByTier?.none ?? 0)
+          : (spec.budgetByTier?.[effort] ?? GEMINI_BUDGET_FALLBACK[effort] ?? 4096);
+      return {
+        providerOptions: { google: { thinkingConfig: { thinkingBudget } } },
+        effectiveReasoning: effort,
+        ...temperatureField(),
       };
     }
   }
@@ -789,7 +1005,8 @@ function errorCodeForStatus(status: number | undefined): ProbeResult['errorCode'
 
 export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransport {
   const retryBaseDelayMs = deps.retryDelayMs ?? 250;
-  const MAX_UPSTREAM_RETRIES = 2;
+  /** Hard cap on attempts for one call (initial + at most four parameter-degradation retries). */
+  const MAX_TRANSPORT_ATTEMPTS = 5;
 
   const fetchImpl = (
     input: Parameters<typeof fetch>[0],
@@ -826,9 +1043,15 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
     tools: unknown[] | undefined;
     temperature: number | undefined;
     reasoning: ReasoningEffort;
+    modeOverride: ReasoningWireMode | undefined;
     signal: AbortSignal | undefined;
   }): AsyncGenerator<TransportFrame, void, undefined> {
-    const settings = modelCallSettings(params.target, params.reasoning, params.temperature);
+    const settings = modelCallSettings(
+      params.target,
+      params.reasoning,
+      params.temperature,
+      params.modeOverride === undefined ? undefined : { modeOverride: params.modeOverride },
+    );
     const toolSet = toToolSet(params.tools);
     const prompt = toPrompt(params.messages);
     const result = streamText({
@@ -923,7 +1146,10 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
       req: StreamRequest,
     ): AsyncIterable<TransportFrame> {
       const signal = combineSignals(req.signal, req.timeoutMs);
-      const requested = req.reasoningEffort ?? target.defaults.reasoningEffort ?? 'default';
+      const requested =
+        normalizeReasoningEffort(
+          req.reasoningEffort ?? target.defaults.reasoningEffort ?? 'default',
+        ) ?? 'default';
       const temperature =
         req.omitTemperature === true ? undefined : (req.temperature ?? target.defaults.temperature);
       // A latched pair never sends the parameter again: retrying the rejection on every call
@@ -936,10 +1162,14 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
       )
         ? 'default'
         : requested;
+      let modeOverride: ReasoningWireMode | undefined;
+      let switchedAnthropicMode = false;
+      let downgrades = 0;
+      let stripped = false;
       const tools = req.tools;
       let emitted = 0;
 
-      for (let attempt = 0; ; attempt += 1) {
+      for (let attempt = 0; attempt < MAX_TRANSPORT_ATTEMPTS; attempt += 1) {
         try {
           for await (const frame of runOnce({
             target,
@@ -948,6 +1178,7 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
             tools,
             temperature,
             reasoning,
+            modeOverride,
             signal,
           })) {
             emitted += 1;
@@ -968,28 +1199,71 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
           // relayed would duplicate it, so only a clean attempt may be degraded. Only the
           // reasoning parameter is retried: the Issue asks for thinking-parameter stripping,
           // and silently dropping tool declarations would hide a real failure (P2-5).
-          if (emitted === 0 && attempt === 0) {
-            const rejectedReasoning =
-              (info.statusCode === 400 || info.statusCode === 422) &&
-              REASONING_REJECTION.test(info.text);
-            const hasReasoning =
-              reasoning !== 'default' &&
-              !isTransportParamLatched(target.providerId, target.modelKey, 'reasoning');
-            if (
-              rejectedReasoning &&
-              hasReasoning &&
-              planReasoning(target.capabilities, reasoning, target.protocol).mode !== 'omit'
-            ) {
-              // The relay cannot express this reasoning parameter: retry without it, and only
-              // latch the pair once the parameterless retry succeeds.
-              pendingLatch = latchKey(target.providerId, target.modelKey, 'reasoning');
-              reasoning = 'default';
-              continue;
+          const status = info.statusCode;
+          if (
+            emitted === 0 &&
+            attempt < MAX_TRANSPORT_ATTEMPTS - 1 &&
+            (status === 400 || status === 422)
+          ) {
+            const rejectedReasoning = REASONING_REJECTION.test(info.text);
+            const current = resolveReasoningCall(
+              target,
+              reasoning,
+              modeOverride === undefined ? undefined : { modeOverride },
+            );
+            const willSendThinking =
+              current.mode !== 'none' && current.effort !== 'default';
+            const latched = isTransportParamLatched(
+              target.providerId,
+              target.modelKey,
+              'reasoning',
+            );
+            const hasReasoning = reasoning !== 'default' && willSendThinking && !latched;
+
+            // Anthropic adaptive ↔ budget misjudgement: allow one cross-mode retry.
+            if (target.protocol === 'anthropic' && !switchedAnthropicMode && willSendThinking) {
+              if (current.mode === 'anthropic-adaptive' && rejectsAdaptiveMode(info.text)) {
+                modeOverride = 'anthropic-budget';
+                switchedAnthropicMode = true;
+                continue;
+              }
+              if (current.mode === 'anthropic-budget' && rejectsBudgetMode(info.text)) {
+                modeOverride = 'anthropic-adaptive';
+                switchedAnthropicMode = true;
+                continue;
+              }
+            }
+
+            if (rejectedReasoning && hasReasoning) {
+              const parameterUnsupported =
+                UNKNOWN_REASONING_PARAM.test(info.text) ||
+                PARAMETER_LEVEL_REJECTION.test(info.text) ||
+                FIELD_LEVEL_REJECTION.test(info.text);
+              const unsupportedValue =
+                !parameterUnsupported && UNSUPPORTED_REASONING_VALUE.test(info.text);
+              if (unsupportedValue) {
+                const nextTier = nextLowerThinkingTier(current.tiers, current.effort);
+                if (nextTier !== undefined && downgrades < 2) {
+                  reasoning = nextTier;
+                  downgrades += 1;
+                  continue;
+                }
+              }
+              // Parameter rejected, or no lower thinking tier remains: drop the reasoning
+              // parameter once and only latch the pair when that retry succeeds.
+              if (!stripped) {
+                pendingLatch = latchKey(target.providerId, target.modelKey, 'reasoning');
+                reasoning = 'default';
+                modeOverride = undefined;
+                stripped = true;
+                continue;
+              }
             }
           }
           throw error;
         }
       }
+      throw new ModelTransportError('upstream', 'upstream retry budget exhausted');
     },
 
     async generateImage(
@@ -1172,7 +1446,7 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
         let sawText = false;
         for await (const frame of this.stream(target, secret, {
           messages: [{ role: 'user', content: 'ping' }],
-          reasoningEffort: lowestTier(target.capabilities),
+          reasoningEffort: lowestTier(target.capabilities.reasoning),
           timeoutMs: PROBE_TIMEOUT_MS,
         })) {
           if (frame.type === 'text' || frame.type === 'finish') sawText = true;

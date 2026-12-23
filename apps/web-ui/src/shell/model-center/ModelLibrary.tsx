@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { ModelKind, ModelView, ModelsResponse, ProviderView } from '@secondloop/core';
+import { normalizeReasoningEffort, type ModelKind, type ModelView, type ModelsResponse, type ProviderView } from '@secondloop/core';
 import { Icon } from '../../icons/Icon.js';
 import { SearchIcon } from '../env-icons.js';
 import {
@@ -275,8 +275,8 @@ function ModelRow({
   const context = formatContext(model.capabilities.contextWindow);
   const multimodal = model.capabilities.vision === 'true';
   const overrideProtocol = model.protocolInherited ? undefined : PROTOCOL_LABEL[model.protocol];
-  const reasoning =
-    model.kind === 'llm' ? REASONING_LABEL[model.defaults.reasoningEffort ?? 'default'] : undefined;
+  const reasoningTier = normalizeReasoningEffort(model.defaults.reasoningEffort ?? 'default') ?? 'default';
+  const reasoning = model.kind === 'llm' ? REASONING_LABEL[reasoningTier] : undefined;
   const references = model.references;
   const referenceCount = references?.count ?? 0;
   const defaultRoles = references?.defaultRoles ?? [];
@@ -325,7 +325,10 @@ function ModelRow({
               </span>
             )}
             {reasoning === undefined ? null : (
-              <span className="rounded bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
+              <span
+                data-model-reasoning={reasoningTier}
+                className="rounded bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary"
+              >
                 思考: {reasoning}
               </span>
             )}

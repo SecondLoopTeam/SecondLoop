@@ -1,4 +1,11 @@
-import type { ModelKind, StepModelSource, VisionState } from '@secondloop/core';
+import {
+  REASONING_TIER_LABEL,
+  type ModelKind,
+  type ProviderProtocol,
+  type ReasoningEffort,
+  type StepModelSource,
+  type VisionState,
+} from '@secondloop/core';
 
 /**
  * The model catalogue the node drawer's 「使用模型」 section and the canvas badge read
@@ -18,6 +25,8 @@ export interface ModelCatalogEntry {
   providerId: string;
   providerName: string;
   kind: ModelKind;
+  /** The resolved wire protocol, needed to resolve this model's reasoning spec. */
+  protocol: ProviderProtocol;
   enabled: boolean;
   /** The operator's/probe's verdict. `unknown` is the absence of one, never a negative. */
   visionState: VisionState;
@@ -56,10 +65,7 @@ export const MODEL_SOURCE_LABEL: Record<StepModelSource, string> = {
 };
 
 /** The single-step thinking override, in the order the segmented control draws it. */
-export const EFFORT_LABEL: Record<'default' | 'off' | 'low' | 'medium' | 'high', string> = {
+export const EFFORT_LABEL: Record<ReasoningEffort, string> = {
   default: '继承模型默认',
-  off: '关闭',
-  low: '低',
-  medium: '中',
-  high: '高',
+  ...REASONING_TIER_LABEL,
 };

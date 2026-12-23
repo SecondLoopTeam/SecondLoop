@@ -7,6 +7,7 @@ import type {
   ModelCapabilities,
   ModelReadiness,
   PortSpec,
+  ReasoningEffort,
   RunModelCatalog,
   RunModelCatalogEntry,
   RunModelSnapshotV1,
@@ -589,10 +590,11 @@ describe('buildModelSnapshotV1', () => {
       displayName: 'Gemini Image',
       temperature: null,
     });
-    // Follow-default step inherits the model's own defaults (low / 0.7).
+    // Follow-default step inherits temperature 0.7; its unsupported `low` on the
+    // non-reasoning gpt-4.1 clamps to `default` before freezing.
     expect(snapshot.steps['s-final']?.llm).toMatchObject({
       modelId: 'm-default',
-      reasoningEffort: 'low',
+      reasoningEffort: 'default',
       temperature: 0.7,
     });
     expect(snapshot.steps['s-transform']).toEqual({});
@@ -614,6 +616,92 @@ describe('buildModelSnapshotV1', () => {
     for (const forbidden of ['apiKey', 'api_key', 'baseUrl', 'base_url']) {
       expect(keys.has(forbidden)).toBe(false);
     }
+  });
+
+  function snapshotFor(
+    entry: RunModelCatalogEntry,
+    options: { override?: ReasoningEffort; defaultEffort?: ReasoningEffort } = {},
+  ): StepModelSnapshot | undefined {
+    const entryWithDefaults: RunModelCatalogEntry = {
+      ...entry,
+      ...(options.defaultEffort === undefined
+        ? {}
+        : { defaults: { ...(entry.defaults ?? {}), reasoningEffort: options.defaultEffort } }),
+    };
+    const node = step({
+      id: 's-clamp',
+      label: '夹逼',
+      models: {
+        llm: {
+          modelId: entry.modelId,
+          source: 'user_selected',
+          ...(options.override === undefined ? {} : { reasoningEffort: options.override }),
+        },
+      },
+    });
+    const g = stepGraph(node);
+    const catalog: RunModelCatalog = {
+      models: [entryWithDefaults],
+      defaults: { llm: entry.modelId },
+    };
+    const resolved = resolveRunModels(
+      g,
+      catalog,
+      readySet([{ ref: entry.modelId, ok: true }]),
+    );
+    const snapshot = buildModelSnapshotV1(
+      g,
+      resolved,
+      { defaults: catalog.defaults },
+      new Date('2026-06-01T00:00:00.000Z'),
+    );
+    return snapshot.steps['s-clamp']?.llm;
+  }
+
+  it('normalises a legacy off reasoning default to none in the snapshot', () => {
+    const entry = catalogEntry({
+      modelId: 'm-gpt56',
+      modelKey: 'gpt-5.6-sol',
+      protocol: 'openai',
+    });
+    const slot = snapshotFor(entry, { defaultEffort: 'off' as unknown as ReasoningEffort });
+    expect(slot?.reasoningEffort).toBe('none');
+  });
+
+  it('clamps xhigh to high on a model whose ceiling is high', () => {
+    const entry = catalogEntry({ modelId: 'm-o3', modelKey: 'o3', protocol: 'openai' });
+    expect(snapshotFor(entry, { override: 'xhigh' })?.reasoningEffort).toBe('high');
+  });
+
+  it('never clamps a non-none request down to none', () => {
+    const entry = catalogEntry({
+      modelId: 'm-deepseek',
+      modelKey: 'deepseek-v4',
+      protocol: 'openai',
+    });
+    expect(snapshotFor(entry, { override: 'medium' })?.reasoningEffort).toBe('low');
+    expect(snapshotFor(entry, { override: 'max' })?.reasoningEffort).toBe('max');
+  });
+
+  it('omits reasoningEffort when neither the step nor the model specifies one', () => {
+    const entry = catalogEntry({
+      modelId: 'm-mini-clamp',
+      modelKey: 'gpt-4o-mini',
+      protocol: 'openai',
+    });
+    const slot = snapshotFor(entry);
+    expect(slot).toBeDefined();
+    expect(slot !== undefined && 'reasoningEffort' in slot).toBe(false);
+  });
+
+  it('keeps default as default and clamps model defaults too', () => {
+    const entry = catalogEntry({
+      modelId: 'm-gpt54',
+      modelKey: 'gpt-5.4',
+      protocol: 'openai',
+    });
+    expect(snapshotFor(entry, { override: 'default' })?.reasoningEffort).toBe('default');
+    expect(snapshotFor(entry, { defaultEffort: 'max' })?.reasoningEffort).toBe('xhigh');
   });
 });
 

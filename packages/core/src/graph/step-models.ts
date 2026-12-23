@@ -23,6 +23,7 @@ import type {
   StepNode,
 } from '../contracts/graph.js';
 import type { ModelCapabilities, ModelKind, ReasoningEffort } from '../models/types.js';
+import { normalizeReasoningEffort } from '../models/types.js';
 
 /** The five slots the binding shape reserves. Only `llm`/`image` are live this cycle. */
 export type StepModelSlot = 'llm' | 'image' | 'tts' | 'asr' | 'video';
@@ -362,10 +363,9 @@ function strengthOf(binding: StepLlmSlotBinding | undefined): {
   reasoningEffort?: ReasoningEffort;
   temperature?: number;
 } {
+  const reasoningEffort = normalizeReasoningEffort(binding?.reasoningEffort);
   return {
-    ...(binding?.reasoningEffort === undefined
-      ? {}
-      : { reasoningEffort: binding.reasoningEffort }),
+    ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     ...(binding?.temperature === undefined ? {} : { temperature: binding.temperature }),
   };
 }
@@ -375,8 +375,9 @@ function llmOverrideOf(
   binding: StepLlmSlotBinding | undefined,
 ): ResolvedLlmOverride | undefined {
   if (binding === undefined) return undefined;
-  if (binding.reasoningEffort === undefined && binding.temperature === undefined) return undefined;
-  return { source: normalizedSource(binding.source), ...strengthOf(binding) };
+  const strength = strengthOf(binding);
+  if (strength.reasoningEffort === undefined && strength.temperature === undefined) return undefined;
+  return { source: normalizedSource(binding.source), ...strength };
 }
 
 function kindMismatchIssue(
@@ -615,18 +616,11 @@ function normalizedSlotBinding(
   const binding: LooseSlotBinding = { source };
   if (modelId !== undefined) binding.modelId = modelId;
   if (slot === 'llm') {
-    if (isReasoningEffort(incoming.reasoningEffort)) {
-      binding.reasoningEffort = incoming.reasoningEffort;
-    }
+    const reasoningEffort = normalizeReasoningEffort(incoming.reasoningEffort);
+    if (reasoningEffort !== undefined) binding.reasoningEffort = reasoningEffort;
     if (typeof incoming.temperature === 'number' && Number.isFinite(incoming.temperature)) {
       binding.temperature = incoming.temperature;
     }
   }
   return binding;
-}
-
-function isReasoningEffort(value: unknown): value is ReasoningEffort {
-  return (
-    value === 'off' || value === 'low' || value === 'medium' || value === 'high' || value === 'default'
-  );
 }

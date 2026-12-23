@@ -214,6 +214,26 @@ describe('resolveStepModels', () => {
     });
   });
 
+  it('normalises a legacy graph reasoningEffort off to none on read', () => {
+    const legacy = graphWithModels({
+      llm: { modelId: 'm-sonnet', source: 'user_selected', reasoningEffort: 'off' as never },
+    });
+    const resolved = resolveStepModels(legacy, INDEX).byStepId['s-draft'];
+    expect(resolved?.llm?.reasoningEffort).toBe('none');
+  });
+
+  it('normalises a legacy default-model override off to none on read', () => {
+    const legacy = graphWithModels({
+      llm: { source: 'user_selected', reasoningEffort: 'off' as never },
+    });
+    const resolved = resolveStepModels(legacy, INDEX).byStepId['s-draft'];
+    expect(resolved?.llm).toBeUndefined();
+    expect(resolved?.llmOverride).toEqual({
+      source: 'user_selected',
+      reasoningEffort: 'none',
+    });
+  });
+
   it('reports a kind mismatch instead of resolving a media model into the language slot', () => {
     const graph = graphWithModels({ llm: { modelId: 'm-image', source: 'user_selected' } });
     const resolved = resolveStepModels(graph, INDEX).byStepId['s-draft'];
@@ -659,6 +679,18 @@ describe('updateStep models patch', () => {
       llm: { modelId: 'm-sonnet', source: 'user_selected', reasoningEffort: 'medium', temperature: 0.2 },
       image: { modelId: 'm-image', source: 'user_selected' },
     });
+  });
+
+  it('normalises a legacy off reasoningEffort to none when writing back', () => {
+    const after = updateModels(pipelineGraph(), {
+      llm: {
+        modelId: 'm-sonnet',
+        source: 'user_selected',
+        reasoningEffort: 'off' as never,
+      },
+    });
+
+    expect(draftStep(after).models?.llm?.reasoningEffort).toBe('none');
   });
 
   it('skips the existence check when no model index is supplied', () => {

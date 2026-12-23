@@ -61,6 +61,26 @@ describe('run step model snapshot display', () => {
     expect(text).not.toContain('private-relay');
   });
 
+  it('renders all eight Chinese reasoning labels and legacy off as 关闭', () => {
+    const cases: Array<[string, string]> = [
+      ['default', '模型默认'],
+      ['none', '关闭'],
+      ['off', '关闭'],
+      ['minimal', '极低'],
+      ['low', '低'],
+      ['medium', '中'],
+      ['high', '高'],
+      ['xhigh', '超高'],
+      ['max', '极限'],
+    ];
+    for (const [effort, label] of cases) {
+      const text = formatStepModelUsage({
+        llm: slot({ reasoningEffort: effort as StepModelSnapshot['reasoningEffort'] }),
+      });
+      expect(text).toBe(`本次使用：OpenAI 官方 · GPT-4.1（${label}）`);
+    }
+  });
+
   it('renders the usage line in the history list component', () => {
     const markup = renderToStaticMarkup(
       <RunStepModelUsage snapshot={{ llm: slot({ reasoningEffort: 'low' }) }} />,

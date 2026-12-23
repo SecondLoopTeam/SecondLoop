@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import {
-  normalizeReasoningCapabilities,
+  deriveReasoningCapabilities,
+  normalizeReasoningEffort,
   type AdvancedParams,
   type ModelTarget,
   type ModelView,
@@ -157,12 +158,8 @@ async function readSettings(catalog: SelfhostModelCatalog | undefined): Promise<
 
 type TestDraft = NonNullable<TestSettingsRequest['draft']>;
 
-const REASONING_TIERS: readonly ReasoningEffort[] = ['off', 'low', 'medium', 'high', 'default'];
-
 function coerceReasoning(value: string | undefined): ReasoningEffort | undefined {
-  return typeof value === 'string' && (REASONING_TIERS as readonly string[]).includes(value)
-    ? (value as ReasoningEffort)
-    : undefined;
+  return normalizeReasoningEffort(value);
 }
 
 /**
@@ -200,8 +197,9 @@ function parseTestDraft(value: unknown): TestDraft | undefined {
  * The draft's `advancedParams` become the target's own defaults, so the transport folds them
  * into the wire request exactly as a real call would — this is the fix for the old bug where
  * `advancedParams` was spread straight into the JSON body (`reasoningEffort` went out in
- * camelCase and was ignored). When a reasoning tier is present the model is treated as
- * reasoning-capable so the parameter is actually exercised; otherwise no reasoning is sent.
+ * camelCase and was ignored). The model's reasoning capabilities come from the registry
+ * ({@link deriveReasoningCapabilities}), so the probe exercises the same tier the saved model
+ * would; a classic non-reasoning model has no tiers and the probe omits thinking entirely.
  */
 function probeTarget(draft: TestDraft): ModelTarget {
   const advanced = draft.advancedParams ?? {};
@@ -210,10 +208,10 @@ function probeTarget(draft: TestDraft): ModelTarget {
     typeof advanced.temperature === 'number' && Number.isFinite(advanced.temperature)
       ? advanced.temperature
       : undefined;
-  const reasoning =
-    reasoningEffort !== undefined && reasoningEffort !== 'default'
-      ? normalizeReasoningCapabilities({ supported: true })
-      : { supported: false, tiers: [] as Exclude<ReasoningEffort, 'default'>[] };
+  const reasoning = deriveReasoningCapabilities({
+    protocol: draft.protocol,
+    modelKey: draft.defaultModel,
+  });
   return {
     modelId: `settings-test:${draft.defaultModel}`,
     providerId: 'settings-test',

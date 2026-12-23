@@ -659,7 +659,7 @@ export type ProviderRole = 'agent' | 'fast_text' | 'image';
 
 /** The folded advanced block. Every field is optional; an empty field is not sent upstream. */
 export interface AdvancedParams {
-  reasoningEffort?: string;
+  reasoningEffort?: ReasoningEffort;
   temperature?: number;
 }
 

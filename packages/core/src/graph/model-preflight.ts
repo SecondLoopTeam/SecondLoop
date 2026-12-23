@@ -32,6 +32,9 @@ import type {
   ReasoningEffort,
   VisionState,
 } from '../models/types.js';
+import { normalizeReasoningEffort } from '../models/types.js';
+import { resolveModelReasoning } from '../models/reasoning-registry.js';
+import { clampReasoningEffort } from '../models/reasoning-policy.js';
 import type { ModelReadiness } from '../ports/catalog.js';
 import type { StepModelIndex, StepModelIndexEntry, ResolvedStepModels } from './step-models.js';
 import { resolveStepModels } from './step-models.js';
@@ -665,10 +668,23 @@ export function modelCapabilitiesFingerprint(capabilities: ModelCapabilities): s
   return sha256Hex(canonicalJson(capabilities));
 }
 
+/** Clamp the effective reasoning effort against the model's registry spec before freezing. */
+function snapshotReasoningEffort(
+  slot: RunModelResolution,
+  model: RunModelCatalogEntry,
+): ReasoningEffort | undefined {
+  const normalized = normalizeReasoningEffort(
+    slot.reasoningEffort ?? model.defaults?.reasoningEffort,
+  );
+  if (normalized === undefined) return undefined;
+  const spec = resolveModelReasoning({ protocol: model.protocol, modelKey: model.modelKey });
+  return clampReasoningEffort(spec, normalized).effort;
+}
+
 function snapshotSlot(slot: RunModelResolution | undefined): StepModelSnapshot | undefined {
   if (slot?.model === undefined) return undefined;
   const model = slot.model;
-  const reasoningEffort = slot.reasoningEffort ?? model.defaults?.reasoningEffort;
+  const reasoningEffort = snapshotReasoningEffort(slot, model);
   const temperature = slot.temperature ?? model.defaults?.temperature ?? null;
   return {
     modelId: model.modelId,

@@ -6,6 +6,7 @@
  * contain no `apiKey`, `baseUrl` or `http` — the structural separation from credentials is the
  * whole point of a projection rather than passing the raw {@link ModelTarget}.
  */
+import { REASONING_TIER_LABEL } from './reasoning-registry.js';
 import type { ModelDescriptor, ModelKind, ModelTarget, VisionState } from './types.js';
 
 /** Which models are the workspace defaults, for the "default" markers in the rendered text. */
@@ -64,7 +65,7 @@ function describeOne(
     `工具调用 ${yesNo(caps.toolCall)}`,
   ];
   if (caps.reasoning.supported && caps.reasoning.tiers.length > 0) {
-    parts.push(`思考档位 ${caps.reasoning.tiers.join('/')}`);
+    parts.push(`思考档位 ${caps.reasoning.tiers.map((tier) => REASONING_TIER_LABEL[tier]).join('/')}`);
   } else {
     parts.push('无思考档位');
   }

@@ -472,7 +472,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
             : {
                 vision: 'unknown',
                 toolCall: true,
-                reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+                reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
                 ...(item.inputTokenLimit === undefined ? {} : { contextWindow: item.inputTokenLimit }),
                 ...(item.outputTokenLimit === undefined ? {} : { maxOutput: item.outputTokenLimit }),
                 inputModalities: ['text'],

@@ -55,7 +55,7 @@ function model(over: Partial<ModelView> = {}): ModelView {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       contextWindow: 200_000,
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],
@@ -162,6 +162,11 @@ describe('model catalogue projection', () => {
     expect(catalog.byKey['claude-sonnet-4-5']?.modelId).toBe('m1');
     expect(catalog.byKey['gpt-image-1']?.modelId).toBe('img1');
     expect(catalog.byKey['never-existed']).toBeUndefined();
+  });
+
+  it('projects the resolved protocol so reasoning specs can be resolved from the entry', () => {
+    expect(catalog.byId.m1?.protocol).toBe('anthropic');
+    expect(catalog.byId.m2?.protocol).toBe('anthropic');
   });
 
   it('reads capability chips from the entry, not from the model-centre view', () => {

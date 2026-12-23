@@ -4,7 +4,11 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
-import { planReasoning } from '@secondloop/core';
+import {
+  clampReasoningEffort,
+  normalizeReasoningCapabilities,
+  resolveModelReasoning,
+} from '@secondloop/core';
 import { models, providers, workspaceModelDefaults } from './schema.js';
 import { testDatabaseUrl } from './test-support.js';
 
@@ -518,12 +522,21 @@ describe('provider catalogue migration hardening', () => {
         where workspace_id = 'ws-r' and model_key = 'gpt-5'
       `;
       expect(caps[0]?.defaults_json).toEqual({ reasoningEffort: 'high' });
-      const plan = planReasoning(
-        caps[0]?.capabilities_json as Parameters<typeof planReasoning>[0],
-        'high',
-        'openai',
+      // Legacy capability JSONB still carries `off`; normalisation maps it to `none` while
+      // preserving the tiers that make the migrated `high` default effective.
+      const reasoning = normalizeReasoningCapabilities(
+        (caps[0]?.capabilities_json as { reasoning?: unknown } | undefined)?.reasoning,
       );
-      expect(plan).toMatchObject({ mode: 'openai', reasoningEffort: 'high' });
+      expect(reasoning).toEqual({
+        supported: true,
+        tiers: ['none', 'low', 'medium', 'high'],
+      });
+      expect(clampReasoningEffort({ tiers: reasoning.tiers }, 'high')).toEqual({
+        effort: 'high',
+      });
+      const spec = resolveModelReasoning({ protocol: 'openai', modelKey: 'gpt-5' });
+      expect(spec.mode).toBe('openai-effort');
+      expect(clampReasoningEffort(spec, 'high')).toEqual({ effort: 'high' });
     });
   }, 90_000);
 

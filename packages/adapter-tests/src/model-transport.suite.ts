@@ -208,14 +208,14 @@ function makeTarget(params: {
     kind: params.kind,
     protocol: params.protocol,
     capabilities: capabilitiesFor(
-      params.reasoning ?? { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      params.reasoning ?? { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
     ),
     defaults: params.defaults ?? {},
     enabled: true,
   };
 }
 
-const REASONING_TIERS: Exclude<ReasoningEffort, 'default'>[] = ['off', 'low', 'medium', 'high'];
+const REASONING_TIERS: Exclude<ReasoningEffort, 'default'>[] = ['none', 'low', 'medium', 'high'];
 
 const OPENAI_SSE = [
   { choices: [{ delta: { content: 'Hello' } }] },

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import type {
-  CreateModelRequest,
-  ModelCapabilities,
-  ModelKind,
-  ModelView,
-  ProviderProtocol,
-  ProviderView,
-  ReasoningEffort,
-  VisionState,
+import {
+  clampReasoningEffort,
+  normalizeReasoningEffort,
+  resolveModelReasoning,
+  type CreateModelRequest,
+  type ModelCapabilities,
+  type ModelKind,
+  type ModelView,
+  type ProviderProtocol,
+  type ProviderView,
+  type ReasoningEffort,
+  type VisionState,
 } from '@secondloop/core';
 import { Icon } from '../../icons/Icon.js';
 import { isTopEscapeScope, pushEscapeScope } from '../modal-escape-scope.js';
@@ -18,9 +21,7 @@ import {
   PROTOCOL_LABEL,
   PROTOCOL_OPTIONS,
   REASONING_LABEL,
-  REASONING_TIERS,
   VISION_LABEL,
-  describeFloorNote,
 } from './labels.js';
 import { Badge, FIELD_CLASS, Field, Toggle } from './primitives.js';
 
@@ -80,7 +81,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
     props.model?.defaults.temperature === undefined ? '' : `${props.model.defaults.temperature}`,
   );
   const [reasoning, setReasoning] = useState<ReasoningEffort>(
-    props.model?.defaults.reasoningEffort ?? 'default',
+    normalizeReasoningEffort(props.model?.defaults.reasoningEffort) ?? 'default',
   );
   const [purposeNote, setPurposeNote] = useState(props.model?.purposeNote ?? '');
   const [enabled, setEnabled] = useState(props.model?.enabled ?? true);
@@ -90,15 +91,20 @@ export function ModelDrawer(props: ModelDrawerProps) {
   const provider = props.providers.find((entry) => entry.id === providerId);
   const providerProtocol = provider?.protocol ?? 'openai';
   const effectiveProtocol = override ? protocolOverride : providerProtocol;
-  const reasoningCapabilities = props.model?.capabilities.reasoning;
-  const floorNote = reasoningCapabilities?.floorNote;
-  const floorNoteText = floorNote === undefined ? undefined : describeFloorNote(floorNote);
-  const offDisabled = reasoningCapabilities !== undefined && !reasoningCapabilities.tiers.includes('off');
-  // A model that cannot reach a true zero still needs the real floor explained; a `tiers` that
-  // omits `off` without a marker gets the generic line rather than a silent grey button.
-  const reasoningNote = offDisabled
-    ? (floorNoteText ?? '该模型不支持完全关闭思考，最低档位仍会保留思考')
-    : floorNoteText;
+  // The reasoning capabilities are derived from the registry on every render, so typing a
+  // model id or switching protocol updates the offered tiers immediately — both for a new
+  // model and while editing an existing one.
+  const reasoningSpec = resolveModelReasoning({ protocol: effectiveProtocol, modelKey });
+  const clamp = clampReasoningEffort(reasoningSpec, reasoning);
+  const effectiveReasoning = clamp.effort;
+  const reasoningOptions: ReasoningEffort[] = ['default', ...reasoningSpec.tiers];
+  const clampNotice =
+    reasoningSpec.tiers.length === 0 || clamp.clampedFrom === undefined
+      ? undefined
+      : clamp.reason === 'cannot-disable'
+        ? `该模型不支持完全关闭思考，已调整为「${REASONING_LABEL[clamp.effort]}」`
+        : `所选模型不支持「${REASONING_LABEL[clamp.clampedFrom]}」，已调整为「${REASONING_LABEL[clamp.effort]}」`;
+  const reasoningNote = reasoningSpec.note;
 
   const drawerRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(drawerRef);
@@ -158,9 +164,9 @@ export function ModelDrawer(props: ModelDrawerProps) {
       ...(existing ?? {}),
       vision: visionState,
       toolCall: existing?.toolCall ?? true,
-      reasoning: existing?.reasoning ?? {
-        supported: true,
-        tiers: ['off', 'low', 'medium', 'high'],
+      reasoning: {
+        supported: reasoningSpec.tiers.length > 0,
+        tiers: [...reasoningSpec.tiers],
       },
       ...(parsedContext === undefined
         ? { contextWindow: undefined }
@@ -174,7 +180,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
     const parsedTemperature = parseOptionalNumber(temperature);
     const defaults = isLlm
       ? {
-          ...(reasoning === 'default' ? {} : { reasoningEffort: reasoning }),
+          ...(effectiveReasoning === 'default' ? {} : { reasoningEffort: effectiveReasoning }),
           ...(parsedTemperature === undefined ? {} : { temperature: parsedTemperature }),
         }
       : {};
@@ -221,7 +227,12 @@ export function ModelDrawer(props: ModelDrawerProps) {
     }
   };
 
-  const showTemperatureHint = isLlm && reasoning !== 'default' && reasoning !== 'off';
+  const showTemperatureHint =
+    isLlm &&
+    (reasoningSpec.omitsTemperature === 'always' ||
+      (reasoningSpec.omitsTemperature === 'when-thinking' &&
+        effectiveReasoning !== 'default' &&
+        effectiveReasoning !== 'none'));
 
   return (
     <div className="fixed inset-0 z-[60] flex justify-end bg-text-primary/25 backdrop-blur-[1px]">
@@ -434,7 +445,7 @@ export function ModelDrawer(props: ModelDrawerProps) {
                 <Field
                   id="model-temperature"
                   label="温度 (Temperature)"
-                  hint={showTemperatureHint ? '该思考档位下协议层会自动省略温度参数' : undefined}
+                  hint={showTemperatureHint ? '当前思考档位下将自动省略温度参数' : undefined}
                 >
                   <input
                     id="model-temperature"
@@ -452,37 +463,59 @@ export function ModelDrawer(props: ModelDrawerProps) {
 
               <div className="flex flex-col gap-1.5 border-t border-border/50 pt-1">
                 <span className="font-label-md text-label-md text-text-primary">默认思考强度</span>
-                <div className="grid grid-cols-5 rounded-lg border border-border bg-surface-sunken p-0.5">
-                  {REASONING_TIERS.map((tier) => {
-                    const tierDisabled = tier === 'off' && offDisabled;
-                    return (
-                      <button
-                        key={tier}
-                        type="button"
-                        aria-pressed={reasoning === tier}
-                        disabled={tierDisabled}
-                        title={tierDisabled ? '该模型不支持关闭思考' : undefined}
-                        onClick={() => {
-                          if (!tierDisabled) setReasoning(tier);
-                        }}
-                        className={
-                          reasoning === tier
-                            ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
-                            : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-text-secondary'
-                        }
-                      >
-                        {REASONING_LABEL[tier]}
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="font-body-sm text-body-sm text-text-muted">
-                  单步未指定思考强度时采用此默认值
-                </p>
-                {reasoningNote === undefined ? null : (
-                  <p className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink">
-                    {reasoningNote}
+                {reasoningSpec.tiers.length === 0 ? (
+                  <p
+                    data-reasoning-note="true"
+                    className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                  >
+                    {reasoningNote ?? '该模型不支持思考强度调节'}
                   </p>
+                ) : (
+                  <>
+                    <div
+                      role="group"
+                      aria-label="默认思考强度"
+                      data-reasoning-tiers="true"
+                      className="flex flex-wrap gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
+                    >
+                      {reasoningOptions.map((tier) => (
+                        <button
+                          key={tier}
+                          type="button"
+                          data-reasoning-tier={tier}
+                          aria-pressed={effectiveReasoning === tier}
+                          onClick={() => setReasoning(tier)}
+                          className={
+                            effectiveReasoning === tier
+                              ? 'h-7 min-w-[44px] flex-1 basis-[48px] rounded-md bg-surface px-1 font-label-md text-label-md whitespace-nowrap text-accent shadow-sm'
+                              : 'h-7 min-w-[44px] flex-1 basis-[48px] rounded-md px-1 font-label-md text-label-md whitespace-nowrap text-text-secondary hover:text-text-primary'
+                          }
+                        >
+                          {REASONING_LABEL[tier]}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="font-body-sm text-body-sm text-text-muted">
+                      单步未指定思考强度时采用此默认值
+                    </p>
+                    {clampNotice === undefined ? null : (
+                      <p
+                        role="status"
+                        data-reasoning-clamp-notice="true"
+                        className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                      >
+                        {clampNotice}
+                      </p>
+                    )}
+                    {reasoningNote === undefined ? null : (
+                      <p
+                        data-reasoning-note="true"
+                        className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                      >
+                        {reasoningNote}
+                      </p>
+                    )}
+                  </>
                 )}
               </div>
             </>
