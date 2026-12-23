@@ -48,9 +48,11 @@ import {
   ProposalNotFound,
   ProposalNotPending,
   ProposalReviewError,
+  SkillEvolutionGateError,
   bindSkillEvolutionDeps,
   buildSkillVariantOverride,
   computeSkillEvolutionState,
+  evaluateStaticGates,
   evaluateSyntaxGate,
   getSkillEvolutionRecord,
   latestAppliedSkillEvolutionProposal,
@@ -61,6 +63,10 @@ import {
   setSkillEvolutionProposalStatus,
   toSkillEvolutionProposalView,
 } from './skill-evolve-guard.js';
+import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
+import type { SkillVariantPackage } from '@secondloop/core';
+import { applyScriptsPatches, type ScriptsPatch } from './linkage-scripts.js';
+import { planDeterministicFieldSyncDetailed } from './linkage-sync.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
@@ -240,6 +246,55 @@ export async function reconcileSecretFilled(
 }
 
 /**
+ * Issue #83 2A: run the synchronous static gate (Gate 1 syntax + Gate 2 sensitive) over every
+ * variant-touching mutation in a batch. Gate 3 (a container self-test) is intentionally NOT run
+ * here — this is the fast pre-write check, not the evolution self-test.
+ */
+async function assertScriptsPassStaticGates(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+): Promise<void> {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const mutation of mutations) {
+    let nodeId: string;
+    let proposed: SkillVariantPackage;
+    if (mutation.kind === 'forkSkillVariant') {
+      nodeId = mutation.nodeId;
+      const node = nodes.get(nodeId);
+      const previous =
+        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+      proposed = {
+        skillMarkdown: mutation.skillMarkdown,
+        scripts: mutation.scripts ?? previous?.scripts ?? {},
+      };
+    } else if (
+      mutation.kind === 'updateStep' &&
+      mutation.patch?.variant !== undefined &&
+      mutation.patch.variant !== null
+    ) {
+      nodeId = mutation.nodeId;
+      proposed = {
+        skillMarkdown: mutation.patch.variant.skillMarkdown,
+        // A supplied variant replaces scripts wholesale; an omitted map clears them.
+        scripts: mutation.patch.variant.scripts ?? {},
+      };
+    } else {
+      continue;
+    }
+    const node = nodes.get(nodeId);
+    const previousVariant =
+      node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+    const previousPackage: SkillVariantPackage | undefined =
+      previousVariant === undefined
+        ? undefined
+        : { skillMarkdown: previousVariant.skillMarkdown, scripts: previousVariant.scripts ?? {} };
+    failures.push(...(await evaluateStaticGates(proposed, undefined, previousPackage)));
+  }
+  if (failures.length > 0) throw new SkillEvolutionGateError(failures);
+}
+
+/**
  * Apply a batch, optionally as a dry run.
  *
  * A dry run computes the same diff and the same diagnostics and then throws the result
@@ -256,6 +311,8 @@ export async function mutateDraft(
     graphId?: string;
     /** `'agent'` marks a single-step AI proposal; `'user'` (default) is the operator's own edit. */
     origin?: 'agent' | 'user';
+    /** Issue #83 2A: filename-scoped script patches merged into the batch's variant writes. */
+    scriptsPatches?: ScriptsPatch[];
   },
 ): Promise<MutateWorkbenchResponse> {
   const graphId = await resolveGraphId(deps, params.graphId);
@@ -289,7 +346,7 @@ export async function mutateDraft(
   // meta), then apply as `origin: 'agent'`. Preview and apply share this one gate, so a clean
   // preview is exactly a landable batch.
   let modelIndex: StepModelIndex | undefined;
-  let workingMutations = params.mutations;
+  let agentGatedMutations = params.mutations;
   let modelNotices: string[] | undefined;
   if (origin === 'agent') {
     const modelContext = await loadAgentModelContext(deps.catalog);
@@ -316,19 +373,37 @@ export async function mutateDraft(
       if (error instanceof ProvenanceError) throw new Error(error.message);
       throw error;
     }
-    workingMutations = gated;
+    agentGatedMutations = gated;
     // P1-4: surface which `user_selected` slots were protected so the drawer can render the
     // 「已保护你的手动指定模型」 notice instead of silently showing no change.
     if (notices.length > 0) modelNotices = notices;
   }
 
-  const applied = applyMutations(
+  // Issue #83 2A: merge each filename patch onto the node's current variant scripts (so a file
+  // nobody names is preserved), then gate the effective package before anything is applied.
+  const workingMutations = applyScriptsPatches(
+    agentGatedMutations,
+    params.scriptsPatches,
     draft.graph,
-    workingMutations,
-    origin === 'agent'
-      ? { origin: 'agent', ...(modelIndex === undefined ? {} : { modelIndex }) }
-      : undefined,
   );
+  await assertScriptsPassStaticGates(draft.graph, workingMutations);
+
+  const applyOptions =
+    origin === 'agent'
+      ? { origin: 'agent' as const, ...(modelIndex === undefined ? {} : { modelIndex }) }
+      : undefined;
+  const applied = applyMutations(draft.graph, workingMutations, applyOptions);
+
+  // Issue #83 §2: fold purely-additive output-field syncs into the same batch. The planner is
+  // conservative — a removal, rename, media/cardinality change or broken downstream dependency
+  // yields no extra mutation, leaving the mismatch for the AI linkage path instead of faking it.
+  const fieldSync = planDeterministicFieldSyncDetailed(applied.graph, workingMutations);
+  const combinedMutations =
+    fieldSync.mutations.length === 0 ? workingMutations : [...workingMutations, ...fieldSync.mutations];
+  const finalApply =
+    fieldSync.mutations.length === 0
+      ? applied
+      : applyMutations(draft.graph, combinedMutations, applyOptions);
 
   // `setBlackboard` is the one mutation whose payload lives outside the graph, so
   // `applyMutations` can only flag it (`diff.blackboardChanged`) and the values have to be
@@ -347,10 +422,12 @@ export async function mutateDraft(
     (mutation) => mutation.kind === 'promoteVariantToSkill' || mutation.kind === 'exportLightToSkill',
   );
 
-  const diagnostics = validateTypes(applied.graph);
-  const run = canRun(applied.graph);
-  const graphIssues = validateGraph(applied.graph);
+  const diagnostics = validateTypes(finalApply.graph);
+  const run = canRun(finalApply.graph);
+  const graphIssues = validateGraph(finalApply.graph);
   const issues = graphIssues.map((issue) => issue.message);
+  const autoSynced =
+    fieldSync.autoSynced.length === 0 ? undefined : fieldSync.autoSynced;
 
   // Issue #82: for an agent-originated batch, attach the field-level before/after projection
   // that the single-step drawer renders. The operator's own edits keep the raw diff only.
@@ -358,10 +435,10 @@ export async function mutateDraft(
     origin === 'agent'
       ? projectEditedStepFieldChanges(
           draft.graph,
-          applied.graph,
-          applied.diff,
+          finalApply.graph,
+          finalApply.diff,
           diagnostics,
-          workingMutations,
+          combinedMutations,
         )
       : undefined;
 
@@ -397,9 +474,9 @@ export async function mutateDraft(
 
   if (params.dryRun === true) {
     return {
-      graph: applied.graph,
+      graph: finalApply.graph,
       blackboard,
-      diff: applied.diff,
+      diff: finalApply.diff,
       diagnostics,
       issues,
       graphIssues,
@@ -409,13 +486,14 @@ export async function mutateDraft(
       // A preview is not an edit, so the redo cursor cannot have moved: reporting the
       // stored value keeps the button's state honest without a second round trip.
       canRedo: await deps.workbench.canRedo(deps.config.workspaceId, graphId),
+      ...(autoSynced === undefined ? {} : { autoSynced }),
     };
   }
 
   const saved = await deps.workbench.save({
     workspaceId: deps.config.workspaceId,
     graphId,
-    graph: applied.graph,
+    graph: finalApply.graph,
     blackboard,
     positions: draft.positions,
     baseRevision: params.baseRevision,
@@ -430,16 +508,16 @@ export async function mutateDraft(
     if (mutation.kind !== 'promoteVariantToSkill' && mutation.kind !== 'exportLightToSkill') {
       continue;
     }
-    await deps.writeSkillPackage(mutation.nodeId, mutation.targetSkillId, applied.graph);
+    await deps.writeSkillPackage(mutation.nodeId, mutation.targetSkillId, finalApply.graph);
   }
 
   return {
     revision: saved.revision,
-    graph: applied.graph,
+    graph: finalApply.graph,
     // The merged blackboard, not the pre-apply `draft.blackboard`: returning the old value
     // made the UI snap back to the stale state after a successful save.
     blackboard,
-    diff: applied.diff,
+    diff: finalApply.diff,
     diagnostics,
     issues,
     graphIssues,
@@ -449,6 +527,7 @@ export async function mutateDraft(
     // A new edit deletes everything past the cursor, so this is false unless the batch
     // itself was a no-op save.
     canRedo: saved.canRedo,
+    ...(autoSynced === undefined ? {} : { autoSynced }),
   };
 }
 

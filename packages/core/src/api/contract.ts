@@ -147,6 +147,12 @@ export interface RunNodeView {
   inputArtifactNodeIds?: string[];
   /** artifact 节点：其上游步骤 id（用于展示「由…生成」）；入口产物缺省。 */
   producerStepId?: string;
+  /**
+   * artifact 节点：Issue #83 3A 过期轻标。当本次运行快照中该产物上游生产链的某个 step
+   * 定义指纹与当前草稿同 step 不同时为 true，表示「定义已更新，结果待刷新」。
+   * 纯只读派生，绝不写草稿；未过期或非产物节点缺省。
+   */
+  definitionStale?: boolean;
   /** 入口产物节点：运行快照里的 sourceInput（用于历史重放取样）。 */
   entrySourceInput?: SourceInput;
   /** 该节点若当前生效行是 manual，指向其不可变 AI 原稿行的 artifactId。 */
@@ -343,6 +349,12 @@ export interface MutateWorkbenchResponse {
   modelNotices?: string[];
   canUndo: boolean;
   canRedo: boolean;
+  /**
+   * Issue #83 WP-DETERM: artifacts whose `requiredFields` were filled in deterministically
+   * from a step's newly added output fields in this same batch (one undo restores them).
+   * Only present when at least one artifact was auto-aligned.
+   */
+  autoSynced?: Array<{ artifactId: string; fields: string[] }>;
 }
 
 export interface UndoWorkbenchRequest {

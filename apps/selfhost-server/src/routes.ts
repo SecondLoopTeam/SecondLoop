@@ -108,6 +108,9 @@ import {
   undoDraft,
   validateBlackboardForStore,
 } from './workbench-routes.js';
+import { SkillEvolutionGateError } from './skill-evolve-guard.js';
+import type { ScriptsPatch } from './linkage-scripts.js';
+import { computeArtifactDefinitionStale } from './linkage-stale.js';
 import {
   findForbiddenAgentPayload,
   validateEnvBindingKinds,
@@ -443,7 +446,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
 
-    const body = (await c.req.json()) as MutateWorkbenchRequest;
+    const body = (await c.req.json()) as MutateWorkbenchRequest & {
+      scriptsPatches?: ScriptsPatch[];
+    };
     if (!Array.isArray(body.mutations)) return c.json({ error: 'mutations required' }, 400);
     // P2-1: validate the origin enum at the boundary. A typo like 'Agent'/'ai' must be a 400, not a
     // silent fall-through to the 'user' channel that skips the §2 agent-origin safety gate.
@@ -454,6 +459,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     ) {
       return c.json({ error: "origin must be 'agent' or 'user'" }, 400);
     }
+    // Issue #83 2A: filename-scoped script patches ride alongside the batch (not inside it).
+    if (body.scriptsPatches !== undefined && !Array.isArray(body.scriptsPatches)) {
+      return c.json({ error: 'scriptsPatches required array' }, 400);
+    }
 
     try {
       const result: MutateWorkbenchResponse = await mutateDraft(deps, {
@@ -463,12 +472,25 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ...(body.label === undefined ? {} : { label: body.label }),
         ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
         ...(body.origin === undefined ? {} : { origin: body.origin }),
+        ...(body.scriptsPatches === undefined ? {} : { scriptsPatches: body.scriptsPatches }),
       });
       return c.json(result);
     } catch (error) {
       if (error instanceof DraftMissing) return c.json({ error: 'no draft' }, 404);
       if (error instanceof RevisionConflict) {
         return c.json({ error: 'revision_conflict', revision: error.revision }, 409);
+      }
+      // Issue #83 2A: a failed script gate is a 400 carrying the structural failures, so the
+      // drawer can show which file/line failed instead of a generic save error.
+      if (error instanceof SkillEvolutionGateError) {
+        return c.json(
+          {
+            error: 'script_gate_failed',
+            message: error.message,
+            gateSummary: { failures: error.failures },
+          },
+          400,
+        );
       }
       // A structurally invalid batch is the operator's mistake, not a server fault: 400
       // with the reason, so the drawer can show it against the field they just changed.
@@ -3222,6 +3244,14 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   if (row === undefined) return null;
 
   const graph = row.graphSnapshot as GraphIR;
+  // Issue #83 3A: derive read-only `definitionStale` for artifacts by comparing each step's
+  // snapshot definition fingerprint with the live draft. No draft (or no workbench wired)
+  // means nothing can be proven stale, so leave every artifact unmarked.
+  let staleArtifactIds = new Set<string>();
+  if (deps.workbench !== undefined) {
+    const draft = await deps.workbench.load(row.workspaceId, row.graphId).catch(() => null);
+    if (draft !== null) staleArtifactIds = computeArtifactDefinitionStale(graph, draft.graph);
+  }
   const executions = await deps.db
     .select()
     .from(nodeExecutions)
@@ -3638,6 +3668,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(durationMs === undefined ? {} : { durationMs }),
       ...(inputArtifactNodeIds === undefined ? {} : { inputArtifactNodeIds }),
       ...(producerStepId === undefined ? {} : { producerStepId }),
+      ...(isArtifactNode(node) && staleArtifactIds.has(node.id) ? { definitionStale: true } : {}),
       ...(entrySourceInput === undefined ? {} : { entrySourceInput }),
       ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
       ...(nodeToolResultSummary === undefined
@@ -5006,6 +5037,14 @@ export async function resolveRerunGraph(
   }
 
   const draftNodes = new Map(draft.graph.nodes.map((node) => [node.id, node]));
+  // Issue #83 3A: artifacts inside the seed's downstream closure also take their same-id
+  // `dataType` from the current draft (fields/contract drift), while nodes and edges stay
+  // byte-identical. Only dataType is synced; a changed port shape is still refused below.
+  const artifactReplaceIds = new Set<string>();
+  for (const id of affectedSubtree(snapshot, [seedId])) {
+    const node = snapshot.nodes.find((candidate) => candidate.id === id);
+    if (node?.nodeType === 'artifact') artifactReplaceIds.add(id);
+  }
   const sameSlots = (
     left: readonly { slot: string }[],
     right: readonly { slot: string }[],
@@ -5019,6 +5058,12 @@ export async function resolveRerunGraph(
   };
   let stepPortsChanged = false;
   const nodes = snapshot.nodes.map((node) => {
+    if (node.nodeType === 'artifact') {
+      if (!artifactReplaceIds.has(node.id)) return node;
+      const draftNode = draftNodes.get(node.id);
+      if (draftNode === undefined || draftNode.nodeType !== 'artifact') return node;
+      return { ...node, dataType: draftNode.dataType };
+    }
     if (node.nodeType !== 'step' || !replaceIds.has(node.id)) return node;
     const draftNode = draftNodes.get(node.id);
     if (draftNode === undefined || draftNode.nodeType !== 'step') return node;

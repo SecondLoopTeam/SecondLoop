@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { GraphInterpreter } from '@secondloop/core';
 import type {
   ArtifactEnvelope,
+  ArtifactNode,
   CanvasStreamEvent,
   GraphIR,
   ModelDefaultsView,
@@ -850,6 +851,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       executions?: Array<{ nodeId: string; state: string; attempt?: number }>;
       graph?: unknown;
       artifacts?: unknown[];
+      workbench?: unknown;
     } = {},
   ) {
     const runRow = {
@@ -903,6 +905,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
       eventBus: { replayAfterSeq: async () => events },
       storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+      ...(over.workbench === undefined ? {} : { workbench: over.workbench }),
     } as unknown as Dependencies;
 
     return createApiRoutes(deps);
@@ -954,6 +957,29 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(artifact?.['durationMs']).toBe(5000);
     // An artifact node never carries the step-only upstream list.
     expect(artifact?.['inputArtifactNodeIds']).toBeUndefined();
+  });
+
+  it('marks a downstream artifact definitionStale when its upstream step changed in the draft', async () => {
+    const snapshot = graph() as GraphIR;
+    const draftGraph: GraphIR = {
+      ...snapshot,
+      nodes: snapshot.nodes.map((node) =>
+        node.id === 'step-1' ? { ...node, config: { objective: 'changed' } } : node,
+      ),
+    };
+    const nodes = await fetchNodes(undefined, {
+      workbench: { load: async () => ({ graph: draftGraph }) },
+    });
+    // step-1 changed -> its produced artifact art-1 is stale; the upstream entry is not.
+    expect(nodes.get('art-1')?.['definitionStale']).toBe(true);
+    expect(nodes.get('entry')?.['definitionStale']).toBeUndefined();
+  });
+
+  it('leaves artifacts unmarked when the draft step definition is unchanged', async () => {
+    const nodes = await fetchNodes(undefined, {
+      workbench: { load: async () => ({ graph: graph() }) },
+    });
+    expect(nodes.get('art-1')?.['definitionStale']).toBeUndefined();
   });
 
   it('derives cacheSourceRunId from the cached artifact row for a cache hit', async () => {
@@ -2424,6 +2450,28 @@ describe('POST /runs/:runId/nodes/:nodeId/rerun revisionInstruction', () => {
       (runRow.graphSnapshot as GraphIR).nodes.find((node) => node.id === 'a-topic'),
     );
     expect(call['forceExecuteNodeIds']).toEqual(['s-draft']);
+  });
+
+  it('syncs the same-id downstream artifact dataType from the draft (Issue #83 3A)', async () => {
+    const draft = graph() as GraphIR;
+    const draftNodes = draft.nodes.map((node) =>
+      node.id === 'a-draft' && node.nodeType === 'artifact'
+        ? { ...node, dataType: { ...node.dataType, requiredFields: { title: 'string' as const } } }
+        : node,
+    );
+    const { app, triggerRun } = harness({ draft: { ...draft, nodes: draftNodes }, revision: 9 });
+    const response = await app.request(rerunRequest({}));
+    expect(response.status).toBe(201);
+    const call = triggerRun.mock.calls[0]![0] as Record<string, unknown>;
+    const graphSnapshot = call['graphSnapshot'] as GraphIR;
+    const artifact = graphSnapshot.nodes.find(
+      (node): node is ArtifactNode => node.id === 'a-draft' && node.nodeType === 'artifact',
+    );
+    expect(artifact?.dataType.requiredFields).toEqual({ title: 'string' });
+    // No node added or removed — only the artifact's dataType was synced.
+    expect(graphSnapshot.nodes.map((node) => node.id).sort()).toEqual(
+      (graph() as GraphIR).nodes.map((node) => node.id).sort(),
+    );
   });
 
   it('forces the seeded step on a plain rerun too', async () => {
