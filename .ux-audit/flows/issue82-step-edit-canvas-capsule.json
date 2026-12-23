@@ -1,0 +1,29 @@
+{
+  "targetType": "web",
+  "name": "issue82-step-edit-canvas-capsule",
+  "description": "Issue #82 单步 AI 修改『画布联动 + 断点续看』验收：修改进行中画布目标卡片显示『✨ AI 修改中』徽章；抽屉展开并聚焦该步骤时左下角迷你胶囊隐藏（不重复），收起抽屉后左下角出现单行迷你进度胶囊（状态点 + 步骤名·阶段 + 计时 + 停止），停止按钮文案为『停止修改』；点胶囊可回到抽屉；点胶囊『停止修改』直接中止，卡片徽章转『✨ 修改未完成』。前置：graphId=wf-issue82-e2e，**mock 流式耗时需 ≥8000ms**（默认 4s mock 太短，收起后触及 ready 会使胶囊消失，故本剧本要求长耗时 mock）。",
+  "url": "{{baseUrl}}/?graph=wf-issue82-e2e",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=wf-issue82-e2e" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 400 },
+    { "name": "open-drawer", "action": "click", "target": "[data-node-id=\"scrape\"] button:has-text(\"AI 修改\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "fill-instruction", "action": "fill", "target": "[data-step-edit-drawer=\"true\"] textarea", "value": "把商品详情整理得更温暖，记录色调参数" },
+    { "name": "start", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button:has-text(\"开始 AI 修改\")" },
+    { "name": "run-settle", "action": "wait", "ms": 3600 },
+    { "name": "badge-editing", "action": "assert", "expect": { "visible": "[data-node-id=\"scrape\"] [data-ai-edit-badge]" }, "screenshot": "viewport" },
+    { "name": "collapse", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button[aria-label=\"收起不中断\"]" },
+    { "name": "collapse-settle", "action": "wait", "ms": 800 },
+    { "name": "capsule-visible", "action": "assert", "expect": { "visible": "[data-step-edit-capsule-host=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "reopen-capsule", "action": "click", "target": "[data-step-edit-capsule-host=\"true\"] [role=\"button\"]" },
+    { "name": "reopen-settle", "action": "wait", "ms": 800 },
+    { "name": "reopened-running", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"running\"]" }, "screenshot": "viewport" },
+    { "name": "collapse-2", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button[aria-label=\"收起不中断\"]" },
+    { "name": "collapse-settle-2", "action": "wait", "ms": 500 },
+    { "name": "stop-via-capsule", "action": "click", "target": "[data-step-edit-capsule-host=\"true\"] button[aria-label=\"停止修改\"]" },
+    { "name": "stop-settle", "action": "wait", "ms": 1400, "screenshot": "viewport" }
+  ]
+}
