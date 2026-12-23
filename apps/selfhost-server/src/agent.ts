@@ -1773,21 +1773,29 @@ export function foldExplicitScriptsIntoPatches(
       const existingScripts =
         node !== undefined && isStepNode(node) ? { ...(node.skillRef?.variant?.scripts ?? {}) } : {};
       const hasExisting = Object.keys(existingScripts).length > 0;
-      if (hasExisting) {
-        // Issue #83 P0-1: `updateStep.patch.variant` replaces the variant WHOLESALE, so an omitted
-        // (or empty) `scripts` map would delete every existing companion script. Seed the patch
-        // with the current files first, then fold in any explicit files as upserts (never deletes).
-        addUpserts(byNode, mutation.nodeId, existingScripts);
-        if (typeof explicit === 'object' && explicit !== null) {
-          const map: Record<string, string> = {};
-          for (const [name, source] of Object.entries(explicit as Record<string, unknown>)) {
-            if (typeof source === 'string' && name.trim() !== '') map[name.trim()] = source;
-          }
-          addUpserts(byNode, mutation.nodeId, map);
+      const explicitUpserts: Record<string, string> = {};
+      if (hasExisting && typeof explicit === 'object' && explicit !== null) {
+        for (const [name, source] of Object.entries(explicit as Record<string, unknown>)) {
+          if (typeof source === 'string' && name.trim() !== '') explicitUpserts[name.trim()] = source;
         }
       }
       const variantRest = { ...mutation.patch.variant };
-      delete (variantRest as { scripts?: unknown }).scripts;
+      if (hasExisting && !byNode.has(mutation.nodeId) && Object.keys(explicitUpserts).length === 0) {
+        // Issue #83 P0-1: `updateStep.patch.variant` replaces the variant WHOLESALE, so an omitted
+        // (or empty) scripts map would delete every existing companion script. There is no script
+        // patch for this node, so write the current files straight back onto the variant. We do
+        // NOT inject a synthetic scriptsPatch: that would make the applied event claim a script
+        // update that never happened.
+        variantRest.scripts = { ...existingScripts };
+      } else {
+        // R3-P1-1: if the model already submitted a scriptsPatch for this node (or folded explicit
+        // upserts), never merge the OLD files into it — that would overwrite the new source and
+        // cancel an explicit delete. Let applyScriptsPatches merge onto the current map instead.
+        if (Object.keys(explicitUpserts).length > 0) {
+          addUpserts(byNode, mutation.nodeId, explicitUpserts);
+        }
+        delete (variantRest as { scripts?: unknown }).scripts;
+      }
       next.push({ ...mutation, patch: { ...mutation.patch, variant: variantRest } });
       continue;
     }

@@ -91,6 +91,11 @@ export function applyScriptsPatches(
   patches: readonly ScriptsPatch[] | undefined,
   graph: GraphIR,
 ): GraphMutation[] {
+  // R3-P2-2: this early return is the explicit boundary. A direct `POST /workbench/mutations`
+  // without `scriptsPatches` keeps the original contract — `updateStep.patch.variant` may replace
+  // the variant wholesale (including scripts). The P0-1 safety net below only applies once a
+  // script patch exists in the batch, and subtree linkage is covered upstream by
+  // `foldExplicitScriptsIntoPatches`, so this is intentional, not an uncovered hole.
   if (patches === undefined || patches.length === 0) return [...mutations];
 
   const byNode = new Map<string, ScriptsPatch>();

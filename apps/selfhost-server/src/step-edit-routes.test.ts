@@ -666,3 +666,44 @@ describe('step-edit routes — P2-5 refresh baseRevision on continue/retry', () 
     });
   }, 30_000);
 });
+
+describe('step-edit routes — R3-P2-1 guarded baseRevision refresh', () => {
+  it('does not revive a task that became terminal while the draft was being loaded', async () => {
+    await withDb(async (db) => {
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const task = await harness.store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: '继续改',
+        baseRevision: 1,
+      });
+      await harness.store.updateStatus(task.id, 'paused_repair', {
+        round: 1,
+        lastValidDraft: [],
+        prevDraftSummary: { round: 1, summary: '暂停', instruction: '继续改' },
+        expiresAt: null,
+      });
+      let first = true;
+      (harness.deps.workbench as unknown as { load: () => Promise<unknown> }).load = async () => {
+        if (first) {
+          first = false;
+          // Emulate /stop or finalize(discard) landing in the load gap.
+          await harness.store.updateStatus(task.id, 'stopped', { expiresAt: Date.now() + 60_000 });
+        }
+        return { graph: fixtureGraph(), blackboard: EMPTY_BB, positions: {}, revision: 2 };
+      };
+
+      const cont = await harness.app.request(
+        request(`/step-edit-tasks/${task.id}/continue`, 'POST', {}),
+      );
+      expect(cont.status).toBe(409);
+      const after = await harness.store.load(task.id);
+      expect(after?.status).toBe('stopped');
+      expect(after?.baseRevision).toBe(1);
+      harness.bus.closeAll();
+    });
+  }, 30_000);
+});

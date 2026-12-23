@@ -93,10 +93,16 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
    * CAS baseline at the latest revision now. Otherwise the model would run a full round and only
    * then hit a needless 409 on the stale baseRevision. Returns the (possibly updated) task.
    */
-  const refreshClaimBaseRevision = async (claimed: StepEditTask): Promise<StepEditTask> => {
+  const refreshClaimBaseRevision = async (claimed: StepEditTask): Promise<StepEditTask | null> => {
     const draft = await deps.workbench.load(deps.config.workspaceId, claimed.graphId).catch(() => null);
     if (draft === null || draft.revision === claimed.baseRevision) return claimed;
-    await deps.stepEditTasks.updateStatus(claimed.id, claimed.status, { baseRevision: draft.revision });
+    // R3-P2-1: guarded by the claimed status. A concurrent `/stop` or `/finalize(discard)` that
+    // moved the row while we loaded the draft must win — never resurrect a terminal task just to
+    // update its CAS baseline.
+    const updated = await deps.stepEditTasks.updateStatusIf(claimed.id, claimed.status, [claimed.status], {
+      baseRevision: draft.revision,
+    });
+    if (!updated) return null;
     return { ...claimed, baseRevision: draft.revision };
   };
 
@@ -368,6 +374,9 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     }
 
     const claimedWithRevision = await refreshClaimBaseRevision(claimed);
+    if (claimedWithRevision === null) {
+      return c.json({ error: '任务状态已变化，请刷新后重试' }, 409);
+    }
     // On a paused resume, seed the first round's repair hint from the recorded pause reason.
     const initialRepair = wasPaused ? (task.prevDraftSummary?.summary ?? task.instruction) : undefined;
     void runStepEditJob({
@@ -423,6 +432,9 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     }
 
     const claimedWithRevision = await refreshClaimBaseRevision(claimed);
+    if (claimedWithRevision === null) {
+      return c.json({ error: '任务状态已变化，请刷新后重试' }, 409);
+    }
     void runStepEditJob({ task: claimedWithRevision, deps }).catch(() => undefined);
     return c.json({ taskId: claimedWithRevision.id }, 202);
   });

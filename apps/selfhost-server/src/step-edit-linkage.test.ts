@@ -685,4 +685,55 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
       }
     });
   }, 30_000);
+  it('keeps a same-node scriptsPatch upsert/delete when updateStep.patch.variant also omits scripts (R3-P1-1)', async () => {
+    await withDb(async (db) => {
+      const harness = await makeHarness(db, {
+        invokeFastNode: async () =>
+          ({
+            outputText: JSON.stringify({
+              summary: '改正文并替换报告脚本、删除旧脚本',
+              mutations: [
+                {
+                  kind: 'updateStep',
+                  nodeId: 's1',
+                  patch: {
+                    variant: {
+                      baseSkillId: 'scraper',
+                      baseSkillVersion: '1.0.0',
+                      variantId: 's1-variant',
+                      skillMarkdown: '# 抓取 v3',
+                      inputs: [md('in')],
+                      outputs: [json('out', { title: 'string' })],
+                    },
+                  },
+                },
+              ],
+              scriptsPatches: [
+                { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "new" }];' }, delete: ['resolve_account.mjs'] },
+              ],
+            }),
+            usage: emptyUsage,
+          }),
+      });
+      try {
+        const task = await createTask(harness, { syncDownstream: true, autoApply: true });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(findNode(harness.saved[0]!.graph, 's1').skillRef?.variant?.scripts).toEqual({
+          'build_report.mjs': 'export const rows = [{ link: "new" }];',
+        });
+        // No synthetic “write back all old scripts” upsert may leak into the applied payload.
+        expect(applied.lastValidScriptsPatches).toEqual([
+          { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "new" }];' }, delete: ['resolve_account.mjs'] },
+        ]);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const appliedEvent = events.find((event) => event.kind === 'applied');
+        expect((appliedEvent?.payload as { scriptsPatches?: unknown }).scriptsPatches).toEqual([
+          { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "new" }];' }, delete: ['resolve_account.mjs'] },
+        ]);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
 });
