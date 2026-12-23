@@ -1,0 +1,336 @@
+{
+  "targetType": "web",
+  "name": "issue78-library-chips",
+  "description": "Issue #78 模型编辑抽屉（已有模型）实时裁剪 + 设置中心模型库行内 8 态中文 chip（思考: 极限 / 思考: 超高）明暗双主题验收；流程末尾自动把两个模型默认思考强度还原为「模型默认」。",
+  "url": "{{baseUrl}}/?new=1",
+  "steps": [
+    {
+      "name": "viewport-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "open-new-draft",
+      "action": "goto",
+      "url": "{{baseUrl}}/?new=1"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "设置"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "library-heading",
+      "action": "assert",
+      "expect": {
+        "text": "模型库"
+      }
+    },
+    {
+      "name": "edit-max-model",
+      "action": "click",
+      "target": "div.rounded-xl:has(code:text-is(\"gpt-5.6-sol\")) button[aria-label=\"编辑\"]"
+    },
+    {
+      "name": "edit-settle-1",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "edit-title-1",
+      "action": "assert",
+      "expect": {
+        "text": "编辑语言模型"
+      }
+    },
+    {
+      "name": "edit-gpt56-max",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-reasoning-tier=\"max\"]"
+      }
+    },
+    {
+      "name": "edit-gpt56-select-max",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"max\"]"
+    },
+    {
+      "name": "edit-gpt56-temp-hint",
+      "action": "assert",
+      "expect": {
+        "text": "当前思考档位下将自动省略温度参数"
+      }
+    },
+    {
+      "name": "probe-edit-max-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "save-max",
+      "action": "click",
+      "target": "保存修改"
+    },
+    {
+      "name": "save-max-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "chip-max",
+      "action": "assert",
+      "expect": {
+        "text": "思考: 极限"
+      }
+    },
+    {
+      "name": "chip-max-attr",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-reasoning=\"max\"]"
+      }
+    },
+    {
+      "name": "edit-opus56-model",
+      "action": "click",
+      "target": "div.rounded-xl:has(code:text-is(\"claude-opus-5-6\")) button[aria-label=\"编辑\"]"
+    },
+    {
+      "name": "edit-settle-2",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "edit-title-2",
+      "action": "assert",
+      "expect": {
+        "text": "编辑语言模型"
+      }
+    },
+    {
+      "name": "edit-opus56-note",
+      "action": "assert",
+      "expect": {
+        "text": "该模型不支持完全关闭思考，最低为低"
+      }
+    },
+    {
+      "name": "edit-opus56-xhigh",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"xhigh\"]"
+    },
+    {
+      "name": "edit-opus56-temp",
+      "action": "assert",
+      "expect": {
+        "text": "当前思考档位下将自动省略温度参数"
+      }
+    },
+    {
+      "name": "save-xhigh",
+      "action": "click",
+      "target": "保存修改"
+    },
+    {
+      "name": "save-xhigh-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "chip-xhigh",
+      "action": "assert",
+      "expect": {
+        "text": "思考: 超高"
+      }
+    },
+    {
+      "name": "chip-xhigh-attr",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-model-reasoning=\"xhigh\"]"
+      }
+    },
+    {
+      "name": "scroll-library",
+      "action": "scroll",
+      "direction": "down",
+      "amount": 360
+    },
+    {
+      "name": "scroll-library-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-library-1440-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "library-dark",
+      "action": "colorScheme",
+      "colorScheme": "dark"
+    },
+    {
+      "name": "library-dark-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "chip-max-dark",
+      "action": "assert",
+      "expect": {
+        "text": "思考: 极限"
+      }
+    },
+    {
+      "name": "chip-xhigh-dark",
+      "action": "assert",
+      "expect": {
+        "text": "思考: 超高"
+      }
+    },
+    {
+      "name": "probe-library-1440-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "library-dark-1280",
+      "action": "viewport",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      }
+    },
+    {
+      "name": "library-dark-1280-settle",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "probe-library-1280-dark",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "library-light-1280",
+      "action": "colorScheme",
+      "colorScheme": "light"
+    },
+    {
+      "name": "library-light-1280-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "probe-library-1280-light",
+      "action": "assert",
+      "probe": [
+        "overflow",
+        "truncation",
+        "overlap",
+        "contrast",
+        "console"
+      ]
+    },
+    {
+      "name": "restore-max-model",
+      "action": "click",
+      "target": "div.rounded-xl:has(code:text-is(\"gpt-5.6-sol\")) button[aria-label=\"编辑\"]"
+    },
+    {
+      "name": "restore-max-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "restore-max-default",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"default\"]"
+    },
+    {
+      "name": "restore-max-default-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "restore-max-save",
+      "action": "click",
+      "target": "保存修改"
+    },
+    {
+      "name": "restore-max-save-settle",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "restore-opus56-model",
+      "action": "click",
+      "target": "div.rounded-xl:has(code:text-is(\"claude-opus-5-6\")) button[aria-label=\"编辑\"]"
+    },
+    {
+      "name": "restore-opus56-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "restore-opus56-default",
+      "action": "click",
+      "target": "[data-reasoning-tier=\"default\"]"
+    },
+    {
+      "name": "restore-opus56-default-settle",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "restore-opus56-save",
+      "action": "click",
+      "target": "保存修改"
+    },
+    {
+      "name": "restore-opus56-save-settle",
+      "action": "wait",
+      "ms": 900
+    }
+  ]
+}

@@ -1,16 +1,25 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ModelTarget, ProviderProtocol, SourceAttachment } from '@secondloop/core';
+import {
+  deriveReasoningCapabilities,
+  type ModelTarget,
+  type ProviderProtocol,
+  type SourceAttachment,
+} from '@secondloop/core';
 import { clearModelTransportLatches } from '@secondloop/adapters-selfhost';
 import { runNamingTask, namingReasoningFor, type NamingTaskDeps } from './naming-task.js';
 
 /**
- * Issue #41 WP1 / Issue #62 4B: the async naming call.
+ * Issue #41 WP1 / Issue #62 4B / Issue #78: the async naming call.
  *
  * These pin the wire the naming request puts on the network (which reasoning effort, no token
  * cap, what is NOT inherited) and the failure containment that keeps naming from ever hurting a
  * build: a relay that rejects the reasoning parameter is retried once without it and then
- * latched, and an abort / empty answer / non-2xx simply yields no name. Naming now goes through
- * the shared transport, so the assertions observe the provider's actual request bytes.
+ * latched, and an abort / empty answer / non-2xx simply yields no name. Naming goes through the
+ * shared transport, so the assertions observe the provider's actual request bytes.
+ *
+ * The reasoning tier now comes only from the model's registry-derived capabilities; the old
+ * family-heuristic table (`reasoning.ts`) is gone.
  */
 
 interface CapturedRequest {
@@ -19,28 +28,34 @@ interface CapturedRequest {
   body: Record<string, unknown>;
 }
 
-/** A model the catalogue would resolve. `reasoning.supported: false` means "no metadata". */
+/**
+ * A model the catalogue would resolve. Unless a test overrides `reasoning`, the capabilities
+ * are derived from the registry exactly as the catalogue does on save/read.
+ */
 function modelTarget(overrides: {
   modelKey?: string;
   protocol?: ProviderProtocol;
   reasoning?: ModelTarget['capabilities']['reasoning'];
+  defaults?: ModelTarget['defaults'];
 } = {}): ModelTarget {
+  const protocol = overrides.protocol ?? 'openai';
+  const modelKey = overrides.modelKey ?? 'gpt-4o';
   return {
     modelId: 'naming-model',
     providerId: 'naming-provider',
     providerName: 'Naming channel',
-    modelKey: overrides.modelKey ?? 'gpt-4o',
+    modelKey,
     displayName: 'Naming model',
     kind: 'llm',
-    protocol: overrides.protocol ?? 'openai',
+    protocol,
     capabilities: {
       vision: 'unknown',
       toolCall: false,
-      reasoning: overrides.reasoning ?? { supported: false, tiers: [] },
+      reasoning: overrides.reasoning ?? deriveReasoningCapabilities({ protocol, modelKey }),
       inputModalities: ['text'],
       outputModalities: ['text'],
     },
-    defaults: {},
+    defaults: overrides.defaults ?? {},
     enabled: true,
   };
 }
@@ -118,23 +133,61 @@ function captureFetch(
 
 const attachments: SourceAttachment[] = [{ assetUri: 'sl://x/a.png', name: 'spec.docx' }];
 
+describe('naming reasoning source of truth', () => {
+  it('no longer ships the standalone family-heuristic table', () => {
+    const dir = new URL('./', import.meta.url);
+    expect(existsSync(new URL('./reasoning.ts', dir))).toBe(false);
+    const namingSource = readFileSync(new URL('./naming-task.ts', dir), 'utf8');
+    expect(namingSource).not.toContain('reasoning.js');
+    expect(namingSource).not.toContain('resolveNamingReasoning');
+    expect(namingSource).not.toContain('floorNote');
+    const indexSource = readFileSync(new URL('./index.ts', dir), 'utf8');
+    expect(indexSource).not.toContain('reasoning.js');
+  });
+});
+
 describe('namingReasoningFor', () => {
-  it('uses the lowest physical tier when the model has reasoning metadata', () => {
+  it('asks for none on models that can stop thinking', () => {
+    for (const [modelKey, protocol] of [
+      ['gpt-5.4', 'openai'],
+      ['gpt-5.6-sol', 'openai'],
+      ['gemini-2.5-flash', 'gemini'],
+    ] as const) {
+      expect(namingReasoningFor(modelTarget({ modelKey, protocol })).reasoningEffort).toBe('none');
+    }
+  });
+
+  it('uses the real lowest tier for models that cannot stop thinking', () => {
+    for (const [modelKey, protocol] of [
+      ['gpt-6.3-astra', 'openai'],
+      ['gemini-4-neon', 'gemini'],
+      ['claude-opus-5-6', 'anthropic'],
+    ] as const) {
+      expect(namingReasoningFor(modelTarget({ modelKey, protocol })).reasoningEffort).toBe('low');
+    }
+    expect(
+      namingReasoningFor(modelTarget({ modelKey: 'gemini-2.5-pro', protocol: 'gemini' }))
+        .reasoningEffort,
+    ).toBe('minimal');
+  });
+
+  it('omits thinking for classic non-reasoning models', () => {
+    expect(namingReasoningFor(modelTarget({ modelKey: 'gpt-4o' })).reasoningEffort).toBe('default');
+  });
+
+  it('falls back to the registry unknown default (none) for unrecognised relay models', () => {
+    expect(namingReasoningFor(modelTarget({ modelKey: 'my-relay-model' })).reasoningEffort).toBe(
+      'none',
+    );
+  });
+
+  it('trusts the target capabilities instead of re-deriving a family heuristic', () => {
     const target = modelTarget({
+      modelKey: 'gpt-5.4',
       reasoning: { supported: true, tiers: ['low', 'medium', 'high'] },
     });
     expect(namingReasoningFor(target).reasoningEffort).toBe('low');
-    // A non-reasoning model with metadata switches thinking off entirely.
-    const noThinking = modelTarget({ reasoning: { supported: true, tiers: ['off', 'high'] } });
-    expect(namingReasoningFor(noThinking).reasoningEffort).toBe('off');
-  });
-
-  it('falls back to the family heuristic when the model has no metadata', () => {
-    expect(namingReasoningFor(modelTarget({ modelKey: 'gpt-5' })).reasoningEffort).toBe('low');
-    expect(namingReasoningFor(modelTarget({ modelKey: 'o3' })).reasoningEffort).toBe('low');
-    expect(namingReasoningFor(modelTarget({ modelKey: 'deepseek-r1' })).reasoningEffort).toBe(
-      'default',
-    );
+    expect(namingReasoningFor(target).capabilities).toEqual(target.capabilities);
   });
 });
 
@@ -162,31 +215,37 @@ describe('runNamingTask', () => {
     expect(calls[0]?.body['stream']).toBe(true);
   });
 
-  it('sends the reasoning effort decided by the model family (minimal / low)', async () => {
-    const cases: Array<[string, string | undefined, string]> = [
-      ['gpt-5', 'minimal', 'https://relay-min.example/v1'],
-      ['o3', 'low', 'https://relay-low.example/v1'],
-      // gpt-5.x wants thinking off; the frozen policy expresses `off` as "omit" on OpenAI.
-      ['gpt-5.1', undefined, 'https://relay-none.example/v1'],
+  it('sends the reasoning effort decided by the registry in a single stream call', async () => {
+    const cases: Array<[string, string | undefined]> = [
+      ['gpt-5.4', 'none'],
+      ['gpt-5.6-sol', 'none'],
+      ['gpt-6.3-astra', 'low'],
+      ['o3', 'low'],
+      // Classic non-reasoning model: omit the reasoning field entirely.
+      ['gpt-4o', undefined],
+      // Unknown relay model: registry default lowest tier (`none`), sent and latched on 400.
+      ['my-relay-model', 'none'],
     ];
-    for (const [modelKey, effort, baseUrl] of cases) {
+    for (const [modelKey, effort] of cases) {
       const { calls } = captureFetch(() => sseResponse('标题'));
       const result = await runNamingTask(
-        depsFor(modelTarget({ modelKey }), baseUrl),
+        depsFor(modelTarget({ modelKey }), `https://relay-${modelKey}.example/v1`),
         '生成标题',
         [],
         new AbortController().signal,
       );
       expect(result).toBe('标题');
+      expect(calls).toHaveLength(1);
       expect(calls[0]?.body['reasoning_effort']).toBe(effort);
+      expect(calls[0]?.body).not.toHaveProperty('max_tokens');
       vi.unstubAllGlobals();
     }
   });
 
-  it('does not send reasoning_effort for omitted models', async () => {
+  it('does not send reasoning_effort for classic non-reasoning models', async () => {
     const { calls } = captureFetch(() => sseResponse('标题'));
     await runNamingTask(
-      depsFor(modelTarget({ modelKey: 'deepseek-r1' }), 'https://relay-omit.example/v1'),
+      depsFor(modelTarget({ modelKey: 'gpt-4o' }), 'https://relay-omit.example/v1'),
       '生成标题',
       [],
       new AbortController().signal,
@@ -194,9 +253,12 @@ describe('runNamingTask', () => {
     expect(calls[0]?.body).not.toHaveProperty('reasoning_effort');
   });
 
-  it('does not inherit the model default temperature', async () => {
+  it('does not inherit the model default temperature or reasoning tier', async () => {
     const { calls } = captureFetch(() => sseResponse('标题'));
-    const target = { ...modelTarget({ modelKey: 'gpt-4o' }), defaults: { temperature: 0.9 } };
+    const target = modelTarget({
+      modelKey: 'gpt-5.4',
+      defaults: { temperature: 0.9, reasoningEffort: 'high' },
+    });
     await runNamingTask(
       depsFor(target, 'https://relay-noadv.example/v1'),
       '生成标题',
@@ -204,10 +266,12 @@ describe('runNamingTask', () => {
       new AbortController().signal,
     );
     expect(calls[0]?.body).not.toHaveProperty('temperature');
+    // `gpt-5.4` can stop thinking, so naming still asks for `none` rather than `high`.
+    expect(calls[0]?.body['reasoning_effort']).toBe('none');
   });
 
   it('sends no token cap at all, letting the provider/model decide', async () => {
-    for (const modelKey of ['o3', 'gpt-5', 'gpt-4o', 'deepseek-r1']) {
+    for (const modelKey of ['o3', 'gpt-5.4', 'gpt-4o', 'my-relay-model']) {
       const { calls } = captureFetch(() => sseResponse('标题'));
       await runNamingTask(
         depsFor(modelTarget({ modelKey }), `https://relay-budget-${modelKey}.example/v1`),
@@ -231,7 +295,7 @@ describe('runNamingTask', () => {
       return sseResponse('重试成功名');
     });
 
-    // `o3` is the family whose heuristic asks for a reasoning tier, so the field is sent first.
+    // `o3` cannot disable thinking, so the field is sent first.
     const first = await runNamingTask(
       depsFor(modelTarget({ modelKey: 'o3' }), baseUrl),
       '生成标题',
@@ -287,7 +351,6 @@ describe('runNamingTask', () => {
         modelTarget({
           protocol: 'anthropic',
           modelKey: 'claude-sonnet-4-5',
-          reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
         }),
         'https://relay-anthropic.example/v1',
       ),

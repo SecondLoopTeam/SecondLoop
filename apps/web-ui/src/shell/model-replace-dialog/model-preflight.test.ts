@@ -22,7 +22,7 @@ function caps(over: Partial<ModelView['capabilities']> = {}): ModelView['capabil
   return {
     vision: 'unknown',
     toolCall: true,
-    reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+    reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
     contextWindow: 128_000,
     inputModalities: ['text'],
     outputModalities: ['text'],

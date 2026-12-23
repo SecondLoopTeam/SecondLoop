@@ -596,6 +596,14 @@ describe('safeAdvancedParams', () => {
   it('drops values of the wrong type', () => {
     expect(safeAdvancedParams({ temperature: 'hot', reasoningEffort: 5 })).toEqual({});
   });
+
+  it('normalises the legacy off tier to none and drops unknown strings', () => {
+    expect(safeAdvancedParams({ reasoningEffort: 'off' })).toEqual({ reasoning_effort: 'none' });
+    expect(safeAdvancedParams({ reasoningEffort: 'minimal' })).toEqual({
+      reasoning_effort: 'minimal',
+    });
+    expect(safeAdvancedParams({ reasoningEffort: 'turbo' })).toEqual({});
+  });
 });
 
 describe('parseAgentScope', () => {
@@ -776,7 +784,7 @@ function anthropicCatalog(baseUrl: string): SelfhostModelCatalog {
     capabilities: {
       vision: 'unknown',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       inputModalities: ['text'],
       outputModalities: ['text'],
     },
@@ -1048,7 +1056,7 @@ describe('POST /workbench/agent/chat', () => {
       capabilities: {
         vision: 'unknown',
         toolCall: true,
-        reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+        reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
         inputModalities: ['text'],
         outputModalities: ['text'],
       },
@@ -1087,7 +1095,9 @@ describe('POST /workbench/agent/chat', () => {
       reasoning_effort?: string;
       tools?: unknown[];
     };
-    expect(sent.temperature).toBe(0.25);
+    // The registry marks this OpenAI reasoning call `omitsTemperature: when-thinking`, so a
+    // thinking turn carries the model's reasoning tier and drops its sampling temperature.
+    expect(sent.temperature).toBeUndefined();
     expect(sent.reasoning_effort).toBe('high');
     // The transport's own fields are untouched by any stored blob.
     expect(sent.stream).toBe(true);

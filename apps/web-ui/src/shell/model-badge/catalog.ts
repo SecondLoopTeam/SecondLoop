@@ -62,6 +62,7 @@ function toEntry(model: ModelView): ModelCatalogEntry {
     providerId: model.providerId,
     providerName: model.providerName,
     kind: model.kind,
+    protocol: model.protocol,
     enabled: model.enabled,
     visionState: model.visionState,
     capabilitiesVision: model.capabilities.vision,

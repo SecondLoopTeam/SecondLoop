@@ -11,11 +11,11 @@ import {
   type TransportSecret,
 } from '@secondloop/adapters-selfhost';
 import { buildNamingPrompt, type NamingPromptAttachment } from './prompt.js';
-import { resolveNamingReasoning } from './reasoning.js';
 import { cleanNamingOutput } from './clean.js';
 
 /**
- * The async naming call for workflow creation (Issue #41 WP1, reworked for Issue #62 / 4B).
+ * The async naming call for workflow creation (Issue #41 WP1, reworked for Issue #62 / 4B and
+ * Issue #78).
  *
  * Names a workflow with one cheap turn on the workspace's default language model, run at its
  * **lowest** reasoning tier through the same three-protocol transport as every other call. The
@@ -27,11 +27,12 @@ import { cleanNamingOutput } from './clean.js';
  * not the main build. No `max_tokens` cap is sent either — the provider/model decides, same as
  * every other agent flow.
  *
- * A model with capability metadata uses {@link lowestTier} (`off` for a non-reasoning model,
- * its real floor for a model that cannot stop thinking). A model without metadata — the
- * environment fallback, a hand-added relay model — falls back to the family heuristic in
- * `reasoning.ts`, and a relay that rejects the resulting reasoning parameter is handled by the
- * transport's own strip-retry + process-level latch.
+ * The reasoning tier comes solely from the model's registry-derived capabilities
+ * ({@link lowestTier}): `none` for models that can stop thinking, the real floor for a model
+ * that cannot, and `default` (send nothing) for classic non-reasoning models. A model the
+ * registry does not recognise gets its default unknown-model capabilities (`none`), and a relay
+ * that rejects the resulting reasoning parameter is handled by the transport's own strip-retry
+ * + process-level latch.
  */
 
 /** The narrow slice of {@link Dependencies} the naming call needs. */
@@ -65,46 +66,17 @@ function toPromptAttachments(
 /**
  * The tier a naming call asks for.
  *
- * A model with real capability metadata answers this question itself; a model without it (the
- * env fallback, an unknown relay model) reuses the family heuristic, expressed as a one-tier
- * capability block so the policy — not this file — still decides the wire value.
+ * The model's own registry-derived capability metadata answers this question; the frozen
+ * `lowestTier` policy decides the tier (`default` for a non-reasoning model, the real floor for
+ * one that cannot stop thinking, `none` for one that can).
  */
 export function namingReasoningFor(target: ModelTarget): {
   capabilities: ModelCapabilities;
   reasoningEffort: ReasoningEffort;
 } {
-  const reasoning = target.capabilities.reasoning;
-  if (reasoning.supported && reasoning.tiers.length > 0) {
-    return {
-      capabilities: target.capabilities,
-      reasoningEffort: lowestTier(target.capabilities),
-    };
-  }
-  const plan = resolveNamingReasoning(target.protocol, target.modelKey);
-  if (plan.mode === 'omit') {
-    return { capabilities: target.capabilities, reasoningEffort: 'default' };
-  }
-  if (plan.reasoningEffort === 'none') {
-    // `off` maps to "send nothing" on the protocols this repo speaks; for a relay that rejects
-    // the parameter the transport strips it and latches the pair.
-    return {
-      capabilities: {
-        ...target.capabilities,
-        reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
-      },
-      reasoningEffort: 'off',
-    };
-  }
   return {
-    capabilities: {
-      ...target.capabilities,
-      reasoning: {
-        supported: true,
-        tiers: ['low', 'medium', 'high'],
-        ...(plan.reasoningEffort === 'minimal' ? { floorNote: 'gpt-5-minimal' } : {}),
-      },
-    },
-    reasoningEffort: 'low',
+    capabilities: target.capabilities,
+    reasoningEffort: lowestTier(target.capabilities.reasoning),
   };
 }
 
@@ -127,14 +99,11 @@ export async function runNamingTask(
     if (secret === null || secret === undefined) return null;
 
     const { system, user } = buildNamingPrompt(instruction, toPromptAttachments(attachments));
-    const { capabilities, reasoningEffort } = namingReasoningFor(target);
-    // The plan is computed against the tier the policy will apply; only its *request* differs
-    // from the model's defaults, everything else (temperature, tools) stays off.
-    const planningTarget: ModelTarget = { ...target, capabilities };
+    const { reasoningEffort } = namingReasoningFor(target);
     const transport = deps.transport ?? createModelTransport();
 
     const pieces: string[] = [];
-    for await (const frame of transport.stream(planningTarget, secret, {
+    for await (const frame of transport.stream(target, secret, {
       messages: [
         { role: 'system', content: system },
         { role: 'user', content: user },

@@ -12,6 +12,7 @@ import type {
   ModelCapabilities,
   ModelKind,
   ProviderProtocol,
+  ReasoningEffort,
   VisionState,
 } from '../models/types.js';
 
@@ -41,7 +42,7 @@ export interface StepModelSnapshot {
   providerName: string;
   protocol: ProviderProtocol;
   /** Effective reasoning tier (step override or model default), when one applies. */
-  reasoningEffort?: string;
+  reasoningEffort?: ReasoningEffort;
   /** Effective temperature, or `null` when none is sent. */
   temperature?: number | null;
   /** Deterministic fingerprint of the model's capabilities at freeze time. */

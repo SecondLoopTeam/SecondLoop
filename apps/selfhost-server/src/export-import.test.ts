@@ -26,7 +26,7 @@ const DEMO_CREDENTIAL = ['demo','credential','42'].join('');
 const CAPABILITIES = {
   vision: 'unknown' as const,
   toolCall: true,
-  reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] as ('off' | 'low' | 'medium' | 'high')[] },
+  reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] as ('none' | 'low' | 'medium' | 'high')[] },
   inputModalities: ['text' as const],
   outputModalities: ['text' as const],
 };

@@ -25,7 +25,7 @@ vi.mock('./api.js', async (importOriginal) => {
 
 import { ModelCenterPanel } from './ModelCenterPanel.js';
 import { ModelHttpError, describeModelError } from './api.js';
-import { describeFloorNote, formatContext } from './labels.js';
+import { formatContext } from './labels.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -101,7 +101,7 @@ function model(over: Partial<ModelFixture> = {}): ModelFixture {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       contextWindow: 128000,
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],
@@ -654,18 +654,16 @@ describe('S1B 模型抽屉', () => {
     expect(container.textContent).toContain('该渠道下已存在相同的模型 ID');
   });
 
-  it('shows the reasoning floor note instead of pretending off works', async () => {
+  it('hides the reasoning selector for a classic non-reasoning model and explains why', async () => {
     api.listModels.mockResolvedValue({
       models: [
         model({
+          modelKey: 'gpt-4o',
+          displayName: 'GPT-4o',
           capabilities: {
             vision: 'unknown',
             toolCall: true,
-            reasoning: {
-              supported: true,
-              tiers: ['low', 'medium', 'high'],
-              floorNote: '该模型最低可到 128 tokens 思考，无法完全关闭',
-            },
+            reasoning: { supported: false, tiers: [] },
             inputModalities: ['text'],
             outputModalities: ['text'],
           },
@@ -677,7 +675,8 @@ describe('S1B 模型抽屉', () => {
     await act(async () => {
       edit.click();
     });
-    expect(container.textContent).toContain('该模型最低可到 128 tokens 思考，无法完全关闭');
+    expect(container.textContent).toContain('该模型不支持思考强度调节');
+    expect(container.querySelector('[data-reasoning-tiers="true"]')).toBeNull();
   });
 });
 
@@ -942,18 +941,18 @@ describe('R2 fixes', () => {
     ).toBe('');
   });
 
-  it('maps internal floorNote markers to Chinese and disables 关闭 (P1-9)', async () => {
+  it('derives non-disable reasoning tiers from the registry and explains the floor', async () => {
     api.listModels.mockResolvedValue({
       models: [
         model({
+          modelKey: 'claude-opus-5-6',
+          displayName: 'Claude Opus 5.6',
+          protocol: 'anthropic',
+          protocolInherited: false,
           capabilities: {
             vision: 'unknown',
             toolCall: true,
-            reasoning: {
-              supported: true,
-              tiers: ['low', 'medium', 'high'],
-              floorNote: 'gemini-pro-min-128',
-            },
+            reasoning: { supported: true, tiers: ['low', 'medium', 'high'] },
             inputModalities: ['text'],
             outputModalities: ['text'],
           },
@@ -966,27 +965,28 @@ describe('R2 fixes', () => {
       edit.click();
     });
     const drawer = drawerOf(container);
-    expect(drawer.textContent).toContain('该模型最低需 128 tokens 思考，无法完全关闭');
-    expect(drawer.textContent).not.toContain('gemini-pro-min-128');
-    const off = Array.from(drawer.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === '关闭',
-    ) as HTMLButtonElement;
-    expect(off.disabled).toBe(true);
+    expect(drawer.textContent).toContain('该模型不支持完全关闭思考，最低为低');
+    const labels = Array.from(drawer.querySelectorAll('[data-reasoning-tier]')).map((button) =>
+      button.textContent?.trim(),
+    );
+    expect(labels).toEqual(['模型默认', '低', '中', '高', '超高', '极限']);
+    expect(labels).not.toContain('关闭');
   });
 
-  it('round-trips reasoning capabilities unchanged on save (P1-9)', async () => {
-    const reasoning = {
-      supported: true,
-      tiers: ['low', 'medium', 'high'] as Array<'off' | 'low' | 'medium' | 'high'>,
-      floorNote: 'gpt-5-minimal',
-    };
+  it('derives the saved reasoning capabilities from the registry on save', async () => {
     api.listModels.mockResolvedValue({
       models: [
         model({
+          modelKey: 'gpt-5.2',
+          displayName: 'GPT-5.2',
           capabilities: {
             vision: 'unknown',
             toolCall: true,
-            reasoning,
+            reasoning: {
+              supported: true,
+              tiers: ['low', 'medium', 'high'],
+              floorNote: 'gpt-5-minimal',
+            },
             inputModalities: ['text'],
             outputModalities: ['text'],
           },
@@ -1004,7 +1004,10 @@ describe('R2 fixes', () => {
     });
     await flush();
     const payload = api.updateModel.mock.calls[0]?.[1] as Record<string, any>;
-    expect(payload.capabilities.reasoning).toEqual(reasoning);
+    expect(payload.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high', 'xhigh'],
+    });
   });
 
   it('maps the new error codes to Chinese (P2-3)', () => {
@@ -1027,8 +1030,6 @@ describe('R2 fixes', () => {
     expect(describeModelError(new ModelHttpError(410, 'gone', 'x'))).toBe(
       '该接口已停用，请刷新页面后重试',
     );
-    expect(describeFloorNote('gpt-5-minimal')).toBe('该模型不支持关闭思考，最低为 minimal 档');
-    expect(describeFloorNote('some-new-marker')).toBe('some-new-marker');
   });
 });
 

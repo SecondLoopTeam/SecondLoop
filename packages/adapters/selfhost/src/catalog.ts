@@ -3,6 +3,7 @@ import type { PgDatabase } from 'drizzle-orm/pg-core';
 import {
   deriveReasoningCapabilities,
   normalizeReasoningCapabilities,
+  normalizeReasoningEffort,
   scrubKnownSecrets,
   type CreateModelParams,
   type CreateProviderParams,
@@ -300,7 +301,7 @@ function envCapabilities(entry: EnvEntry): ModelCapabilities {
   return {
     vision: 'unknown',
     toolCall: entry.kind === 'llm',
-    reasoning: { supported: false, tiers: [] },
+    reasoning: deriveReasoningCapabilities({ protocol: 'openai', modelKey: entry.modelKey }),
     inputModalities: ['text'],
     outputModalities: entry.kind === 'image' ? ['image'] : ['text'],
   };
@@ -338,25 +339,7 @@ export function capabilitiesOf(model: ModelRow): ModelCapabilities {
     typeof model.capabilitiesJson === 'object' && model.capabilitiesJson !== null
       ? (model.capabilitiesJson as Partial<ModelCapabilities>)
       : {};
-  const reasoningRaw = raw.reasoning;
-  const reasoning =
-    typeof reasoningRaw === 'object' &&
-    reasoningRaw !== null &&
-    typeof reasoningRaw.supported === 'boolean' &&
-    Array.isArray(reasoningRaw.tiers)
-      ? {
-          supported: reasoningRaw.supported,
-          tiers: reasoningRaw.tiers.filter(
-            (tier): tier is 'off' | 'low' | 'medium' | 'high' =>
-              tier === 'off' || tier === 'low' || tier === 'medium' || tier === 'high',
-          ),
-          ...(typeof reasoningRaw.floorNote === 'string'
-            ? { floorNote: reasoningRaw.floorNote }
-            : {}),
-        }
-      : normalizeReasoningCapabilities({
-          supported: typeof reasoningRaw?.supported === 'boolean' ? reasoningRaw.supported : false,
-        });
+  const reasoning = normalizeReasoningCapabilities(raw.reasoning);
   const modalities = (value: unknown): ('text' | 'image' | 'audio' | 'video')[] =>
     Array.isArray(value)
       ? value.filter(
@@ -378,31 +361,40 @@ export function capabilitiesOf(model: ModelRow): ModelCapabilities {
   };
 }
 
-function defaultsOf(model: ModelRow): ModelDefaults {
+function normalizeDefaults(input: unknown): ModelDefaults {
   const raw =
-    typeof model.defaultsJson === 'object' && model.defaultsJson !== null
-      ? model.defaultsJson
+    typeof input === 'object' && input !== null
+      ? (input as { reasoningEffort?: unknown; temperature?: unknown })
       : {};
   const out: ModelDefaults = {};
-  const effort = (raw as { reasoningEffort?: unknown }).reasoningEffort;
-  if (
-    effort === 'off' ||
-    effort === 'low' ||
-    effort === 'medium' ||
-    effort === 'high' ||
-    effort === 'default'
-  ) {
-    out.reasoningEffort = effort;
-  }
-  const temperature = (raw as { temperature?: unknown }).temperature;
-  if (typeof temperature === 'number' && Number.isFinite(temperature)) {
-    out.temperature = temperature;
+  const effort = normalizeReasoningEffort(raw.reasoningEffort);
+  if (effort !== undefined) out.reasoningEffort = effort;
+  if (typeof raw.temperature === 'number' && Number.isFinite(raw.temperature)) {
+    out.temperature = raw.temperature;
   }
   return out;
 }
 
+function defaultsOf(model: ModelRow): ModelDefaults {
+  return normalizeDefaults(model.defaultsJson);
+}
+
 function protocolOf(model: ModelRow, provider: ProviderRow): ProviderProtocol {
   return model.protocolOverride ?? provider.protocol;
+}
+
+/**
+ * Capabilities projected out of a stored row, with the reasoning block re-derived from the
+ * registry. Historical rows keep whatever was persisted; readers always see today's answer.
+ */
+function capabilitiesForModel(model: ModelRow, provider: ProviderRow): ModelCapabilities {
+  return {
+    ...capabilitiesOf(model),
+    reasoning: deriveReasoningCapabilities({
+      protocol: protocolOf(model, provider),
+      modelKey: model.modelKey,
+    }),
+  };
 }
 
 function providerView(
@@ -438,7 +430,7 @@ function modelView(model: ModelRow, provider: ProviderRow): ModelView {
     kind: model.kind,
     protocol: protocolOf(model, provider),
     protocolInherited: model.protocolOverride === null,
-    capabilities: capabilitiesOf(model),
+    capabilities: capabilitiesForModel(model, provider),
     defaults: defaultsOf(model),
     ...(model.purposeNote === null ? {} : { purposeNote: model.purposeNote }),
     visionState: model.visionState,
@@ -478,7 +470,7 @@ function targetOf(
     displayName: model.displayName,
     kind: model.kind,
     protocol: protocolOf(model, provider),
-    capabilities: capabilitiesOf(model),
+    capabilities: capabilitiesForModel(model, provider),
     defaults: defaultsOf(model),
     enabled: model.enabled && provider.enabled,
   };
@@ -536,7 +528,10 @@ function syntheticTarget(params: {
       params.capabilities ?? {
         vision: 'unknown',
         toolCall: params.kind === 'llm',
-        reasoning: { supported: false, tiers: [] },
+        reasoning: deriveReasoningCapabilities({
+          protocol: params.protocol,
+          modelKey: params.modelKey,
+        }),
         inputModalities: ['text'],
         outputModalities: params.kind === 'image' ? ['image'] : ['text'],
       },
@@ -546,25 +541,19 @@ function syntheticTarget(params: {
 }
 
 /**
- * Fold the product-path reasoning knowledge (Gemini Pro floor, gpt-5 minimal, o-series
- * no-off) into a submitted capability blob.
+ * Replace the submitted reasoning block with the registry's derived capabilities.
  *
- * An explicit `floorNote` from the UI is the operator's own statement about this model and is
- * never overwritten; everything else is left exactly as submitted except for the models
- * {@link deriveReasoningCapabilities} recognises.
+ * The registry is authoritative (Issue #78): any tiers/floorNote the UI or an old client sent
+ * are ignored, so create and update always persist the registry's answer for the model key.
  */
 function withDerivedReasoning(
   protocol: ProviderProtocol,
   modelKey: string,
   capabilities: ModelCapabilities,
 ): ModelCapabilities {
-  const incoming = capabilities.reasoning;
-  if (incoming !== undefined && incoming !== null && typeof incoming.floorNote === 'string' && incoming.floorNote !== '') {
-    return { ...capabilities, reasoning: incoming };
-  }
   return {
     ...capabilities,
-    reasoning: deriveReasoningCapabilities({ protocol, modelKey, requestedDefault: incoming }),
+    reasoning: deriveReasoningCapabilities({ protocol, modelKey }),
   };
 }
 
@@ -901,7 +890,7 @@ export function createSelfhostModelCatalog(
               withDerivedReasoning(protocol, m.modelKey.trim(), m.capabilities),
               visionState,
             ),
-            defaultsJson: m.defaults ?? {},
+            defaultsJson: normalizeDefaults(m.defaults),
             purposeNote: m.purposeNote ?? null,
             visionState,
             enabled: m.enabled ?? true,
@@ -974,26 +963,22 @@ export function createSelfhostModelCatalog(
             });
       if (visionState !== undefined) values.visionState = visionState;
 
-      if (patch.capabilities !== undefined) {
-        const nextModelKey =
-          patch.modelKey !== undefined && patch.modelKey.trim() !== ''
-            ? patch.modelKey.trim()
-            : row.modelKey;
-        values.capabilitiesJson = withVision(
-          withDerivedReasoning(
-            nextOverride ?? provider.protocol,
-            nextModelKey,
-            patch.capabilities,
-          ),
-          // The blob mirrors the column, so the two can never disagree on read.
-          visionState ?? row.visionState,
-        );
-      } else if (visionState !== undefined) {
-        // Only the verdict moved this time: keep every other capability as stored, but make the
-        // mirror agree with the column instead of leaving the previous value behind.
-        values.capabilitiesJson = withVision(capabilitiesOf(row), visionState);
-      }
-      if (patch.defaults !== undefined) values.defaultsJson = patch.defaults;
+      // Always re-derive the reasoning block for the resulting (protocol, modelKey): a model-key
+      // or protocol change moves the family, and an unrelated edit normalises old stored JSON.
+      const nextModelKey =
+        patch.modelKey !== undefined && patch.modelKey.trim() !== ''
+          ? patch.modelKey.trim()
+          : row.modelKey;
+      values.capabilitiesJson = withVision(
+        withDerivedReasoning(
+          nextOverride ?? provider.protocol,
+          nextModelKey,
+          patch.capabilities ?? capabilitiesOf(row),
+        ),
+        // The blob mirrors the column, so the two can never disagree on read.
+        visionState ?? row.visionState,
+      );
+      if (patch.defaults !== undefined) values.defaultsJson = normalizeDefaults(patch.defaults);
       if (patch.purposeNote !== undefined) values.purposeNote = patch.purposeNote;
       if (patch.enabled !== undefined) values.enabled = patch.enabled;
       if (patch.sortOrder !== undefined) values.sortOrder = patch.sortOrder;
@@ -1318,8 +1303,8 @@ export function createSelfhostModelCatalog(
     async capabilities(modelId: string): Promise<ModelCapabilities | null> {
       const resolved = await resolveModel(modelId);
       if (resolved.env !== null) return envCapabilities(resolved.env);
-      if (resolved.model === null) return null;
-      return capabilitiesOf(resolved.model);
+      if (resolved.model === null || resolved.provider === null) return null;
+      return capabilitiesForModel(resolved.model, resolved.provider);
     },
 
     async ready(

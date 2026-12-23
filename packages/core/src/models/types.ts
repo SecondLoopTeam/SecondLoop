@@ -23,8 +23,48 @@ export type ProviderProtocol = 'openai' | 'anthropic' | 'gemini';
  */
 export type ModelKind = 'llm' | 'image' | 'tts' | 'asr' | 'video';
 
-/** A selectable reasoning strength. `default` means "let the model decide" (send nothing). */
-export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high' | 'default';
+/**
+ * A selectable reasoning strength (Issue #78). `default` means "let the model decide" (send
+ * nothing); the seven concrete tiers are ranked `none < minimal < low < medium < high < xhigh < max`.
+ */
+export type ReasoningEffort =
+  | 'default'
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max';
+
+/** The seven concrete tiers, excluding the sentinel `default`. */
+export type ConcreteReasoningEffort = Exclude<ReasoningEffort, 'default'>;
+
+const REASONING_EFFORT_VALUES: readonly ReasoningEffort[] = [
+  'default',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/**
+ * Normalise a persisted or user-supplied reasoning effort.
+ *
+ * Accepts the eight canonical values (trimmed, case-insensitive) and the legacy `'off'`,
+ * which maps to `'none'`. Anything else is rejected as `undefined`.
+ */
+export function normalizeReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'off') return 'none';
+  return (REASONING_EFFORT_VALUES as readonly string[]).includes(normalized)
+    ? (normalized as ReasoningEffort)
+    : undefined;
+}
 
 /**
  * Three-state vision verdict (Issue #25 Cap1).
@@ -40,14 +80,14 @@ export interface ModelReasoningCapabilities {
   /**
    * The tiers this model can physically express, ascending. Empty for a non-reasoning model.
    *
-   * `off` appearing here means the model can be told to stop thinking entirely; a model whose
-   * lowest real tier is `low` simply omits `off`. {@link ReasoningPolicy} is the only consumer
-   * that interprets the order.
+   * `none` appearing here means the model can be told to stop thinking entirely; a model whose
+   * lowest real tier is `low` simply omits `none`.
    */
-  tiers: Exclude<ReasoningEffort, 'default'>[];
+  tiers: ConcreteReasoningEffort[];
   /**
-   * A readable marker for a model that cannot reach a true zero (e.g. `gemini-pro-min-128`),
-   * so the UI can show the tier that actually takes effect instead of pretending `off` works.
+   * Legacy marker retained only so older persisted capability JSON still reads back. New code
+   * derives behaviour from `tiers` (and {@link ModelReasoningSpec.note}); this field is never
+   * read to decide a clamp.
    */
   floorNote?: string;
 }

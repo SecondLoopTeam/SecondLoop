@@ -1,17 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
-import type {
-  AdvancedParams,
-  BrowserProfileSummary,
-  ProviderProtocol,
-  ProviderRole,
-  ProviderSettingsView,
-  SettingsResponse,
+import {
+  normalizeReasoningEffort,
+  type AdvancedParams,
+  type BrowserProfileSummary,
+  type ProviderProtocol,
+  type ProviderRole,
+  type ProviderSettingsView,
+  type ReasoningEffort,
+  type SettingsResponse,
 } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import type { ThemePreference } from '../theme.js';
 import { BrowserProfilesTab } from './BrowserProfilesTab.js';
 import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
+import { REASONING_LABEL } from './model-center/labels.js';
+
+/** The legacy advanced-params select offers all seven concrete reasoning tiers. */
+const LEGACY_REASONING_OPTIONS: readonly ReasoningEffort[] = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
 
 /**
  * The credentials panel.
@@ -444,7 +458,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
               <span>
                 高级参数（温度：
                 {draft.advancedParams.temperature === undefined ? '留空不传' : draft.advancedParams.temperature}
-                {' · '}推理强度：{draft.advancedParams.reasoningEffort ?? '模型默认'}）
+                {' · '}推理强度：
+                {REASONING_LABEL[
+                  normalizeReasoningEffort(draft.advancedParams.reasoningEffort) ?? 'default'
+                ]}
+                ）
               </span>
               <span className="text-text-muted">{advancedOpen[role] ? '▾' : '▸'}</span>
             </button>
@@ -474,21 +492,22 @@ export function SettingsDialog(props: SettingsDialogProps) {
                   <label className="font-label-sm text-label-sm text-text-primary">推理强度</label>
                   <select
                     className={FIELD_CLASS}
-                    value={draft.advancedParams.reasoningEffort ?? ''}
+                    value={normalizeReasoningEffort(draft.advancedParams.reasoningEffort) ?? ''}
                     onChange={(event) =>
                       patch(role, {
                         advancedParams: {
                           ...draft.advancedParams,
-                          reasoningEffort:
-                            event.target.value === '' ? undefined : event.target.value,
+                          reasoningEffort: normalizeReasoningEffort(event.target.value),
                         },
                       })
                     }
                   >
-                    <option value="">模型默认</option>
-                    <option value="low">低</option>
-                    <option value="medium">中</option>
-                    <option value="high">高</option>
+                    <option value="">{REASONING_LABEL.default}</option>
+                    {LEGACY_REASONING_OPTIONS.map((option) => (
+                      <option key={option} value={option}>
+                        {REASONING_LABEL[option]}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>

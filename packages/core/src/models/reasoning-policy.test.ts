@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   anthropicMaxTokens,
+  clampReasoningEffort,
   deriveReasoningCapabilities,
   lightProfile,
   lowestTier,
   normalizeReasoningCapabilities,
-  planReasoning,
 } from './reasoning-policy.js';
+import { normalizeReasoningEffort } from './types.js';
 import type { ModelCapabilities, ModelTarget } from './types.js';
 
 function caps(reasoning: ModelCapabilities['reasoning']): ModelCapabilities {
@@ -20,19 +21,9 @@ function caps(reasoning: ModelCapabilities['reasoning']): ModelCapabilities {
 }
 
 /** A fully reasoning-capable model that can also be switched off. */
-const FULL = caps({ supported: true, tiers: ['off', 'low', 'medium', 'high'] });
+const FULL = caps({ supported: true, tiers: ['none', 'low', 'medium', 'high'] });
 const NON_REASONING = caps({ supported: false, tiers: [] });
 const FLOOR_ONLY = caps({ supported: true, tiers: ['low', 'medium', 'high'] });
-const GEMINI_PRO = caps({
-  supported: true,
-  tiers: ['off', 'low', 'medium', 'high'],
-  floorNote: 'gemini-pro-min-128',
-});
-const GPT5_BARE = caps({
-  supported: true,
-  tiers: ['off', 'low', 'medium', 'high'],
-  floorNote: 'gpt-5-minimal',
-});
 
 function target(overrides: Partial<ModelTarget> = {}): ModelTarget {
   return {
@@ -50,242 +41,327 @@ function target(overrides: Partial<ModelTarget> = {}): ModelTarget {
   };
 }
 
-describe('lowestTier', () => {
-  it('returns off for a non-reasoning model', () => {
-    expect(lowestTier(NON_REASONING)).toBe('off');
+describe('normalizeReasoningEffort', () => {
+  it('maps legacy off to none', () => {
+    expect(normalizeReasoningEffort('off')).toBe('none');
+    expect(normalizeReasoningEffort(' OFF ')).toBe('none');
   });
 
-  it('returns off for an empty tier list', () => {
-    expect(lowestTier(caps({ supported: true, tiers: [] }))).toBe('off');
+  it('accepts all eight canonical values', () => {
+    for (const value of [
+      'default',
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ] as const) {
+      expect(normalizeReasoningEffort(value)).toBe(value);
+    }
   });
 
-  it('returns the lowest physical tier when off is unavailable', () => {
-    expect(lowestTier(FLOOR_ONLY)).toBe('low');
+  it('trims and lowercases', () => {
+    expect(normalizeReasoningEffort('  XHIGH ')).toBe('xhigh');
+    expect(normalizeReasoningEffort('Default')).toBe('default');
   });
 
-  it('returns off when the model can disable thinking', () => {
-    expect(lowestTier(FULL)).toBe('off');
-  });
-
-  it('does not trust array order', () => {
-    expect(lowestTier(caps({ supported: true, tiers: ['high', 'low', 'medium'] }))).toBe('low');
-  });
-});
-
-describe('planReasoning — OpenAI', () => {
-  it('omits off and default', () => {
-    expect(planReasoning(FULL, 'off', 'openai')).toEqual({ mode: 'omit', effective: 'off' });
-    expect(planReasoning(FULL, 'default', 'openai')).toEqual({
-      mode: 'omit',
-      effective: 'default',
-    });
-  });
-
-  it('maps low/medium/high to the wire effort', () => {
-    expect(planReasoning(FULL, 'low', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'low',
-      effective: 'low',
-    });
-    expect(planReasoning(FULL, 'medium', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'medium',
-      effective: 'medium',
-    });
-    expect(planReasoning(FULL, 'high', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'high',
-      effective: 'high',
-    });
-  });
-
-  it('uses minimal for a bare gpt-5 at low', () => {
-    expect(planReasoning(GPT5_BARE, 'low', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'minimal',
-      effective: 'low',
-    });
-  });
-
-  it('falls back to the capability floor when off cannot be disabled', () => {
-    expect(planReasoning(FLOOR_ONLY, 'off', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'low',
-      effective: 'low',
-    });
-  });
-});
-
-describe('planReasoning — Anthropic', () => {
-  it('omits thinking for off and default', () => {
-    expect(planReasoning(FULL, 'off', 'anthropic')).toEqual({ mode: 'omit', effective: 'off' });
-    expect(planReasoning(FULL, 'default', 'anthropic')).toEqual({
-      mode: 'omit',
-      effective: 'default',
-    });
-  });
-
-  it('maps low/medium/high to budget tokens', () => {
-    expect(planReasoning(FULL, 'low', 'anthropic')).toEqual({
-      mode: 'anthropic',
-      budgetTokens: 1024,
-      effective: 'low',
-    });
-    expect(planReasoning(FULL, 'medium', 'anthropic')).toEqual({
-      mode: 'anthropic',
-      budgetTokens: 4096,
-      effective: 'medium',
-    });
-    expect(planReasoning(FULL, 'high', 'anthropic')).toEqual({
-      mode: 'anthropic',
-      budgetTokens: 16384,
-      effective: 'high',
-    });
-  });
-
-  it('honours a floor note on the plan', () => {
-    expect(planReasoning(GEMINI_PRO, 'high', 'anthropic')).toMatchObject({
-      mode: 'anthropic',
-      budgetTokens: 16384,
-      floorNote: 'gemini-pro-min-128',
-    });
-  });
-});
-
-describe('planReasoning — Gemini', () => {
-  it('maps off to a zero thinking budget', () => {
-    expect(planReasoning(FULL, 'off', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 0,
-      effective: 'off',
-    });
-  });
-
-  it('maps low/medium/high to the same budget tokens', () => {
-    expect(planReasoning(FULL, 'low', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 1024,
-      effective: 'low',
-    });
-    expect(planReasoning(FULL, 'medium', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 4096,
-      effective: 'medium',
-    });
-    expect(planReasoning(FULL, 'high', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 16384,
-      effective: 'high',
-    });
-  });
-
-  it('floors a Gemini 2.5 Pro off request to 128', () => {
-    expect(planReasoning(GEMINI_PRO, 'off', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 128,
-      effective: 'off',
-      floorNote: 'gemini-pro-min-128',
-    });
-  });
-
-  it('omits default', () => {
-    expect(planReasoning(FULL, 'default', 'gemini')).toEqual({
-      mode: 'omit',
-      effective: 'default',
-    });
-  });
-});
-
-describe('planReasoning — non-reasoning models', () => {
-  it('always omits regardless of protocol or request', () => {
-    for (const protocol of ['openai', 'anthropic', 'gemini'] as const) {
-      for (const requested of ['off', 'low', 'medium', 'high', 'default'] as const) {
-        expect(planReasoning(NON_REASONING, requested, protocol)).toEqual({
-          mode: 'omit',
-          effective: 'off',
-        });
-      }
+  it('rejects unknown and non-string values', () => {
+    for (const value of ['ultra', '', 'high-ish', null, undefined, 3, {}]) {
+      expect(normalizeReasoningEffort(value)).toBeUndefined();
     }
   });
 });
 
-describe('anthropicMaxTokens', () => {
-  it('keeps a strictly-larger max_tokens than the thinking budget', () => {
-    expect(anthropicMaxTokens(0)).toBe(8192);
-    expect(anthropicMaxTokens(1024)).toBe(9216);
-    expect(anthropicMaxTokens(4096)).toBe(12288);
-    expect(anthropicMaxTokens(16384)).toBe(24576);
+describe('clampReasoningEffort', () => {
+  const fullSpec = { tiers: ['none', 'low', 'medium', 'high'] as const };
+
+  it('passes default through untouched', () => {
+    expect(clampReasoningEffort(fullSpec, 'default')).toEqual({ effort: 'default' });
+    expect(clampReasoningEffort({ tiers: [] }, 'default')).toEqual({ effort: 'default' });
+  });
+
+  it('returns a supported tier as-is', () => {
+    expect(clampReasoningEffort(fullSpec, 'low')).toEqual({ effort: 'low' });
+    expect(clampReasoningEffort(fullSpec, 'high')).toEqual({ effort: 'high' });
+    expect(clampReasoningEffort(fullSpec, 'none')).toEqual({ effort: 'none' });
+  });
+
+  it('clamps xhigh down to high when xhigh is unsupported', () => {
+    expect(clampReasoningEffort(fullSpec, 'xhigh')).toEqual({
+      effort: 'high',
+      clampedFrom: 'xhigh',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('clamps max down to xhigh, and to high when xhigh is absent', () => {
+    expect(
+      clampReasoningEffort(
+        { tiers: ['none', 'low', 'medium', 'high', 'xhigh'] },
+        'max',
+      ),
+    ).toEqual({ effort: 'xhigh', clampedFrom: 'max', reason: 'unsupported-tier' });
+    expect(clampReasoningEffort(fullSpec, 'max')).toEqual({
+      effort: 'high',
+      clampedFrom: 'max',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('clamps unsupported minimal to low rather than none', () => {
+    expect(clampReasoningEffort(fullSpec, 'minimal')).toEqual({
+      effort: 'low',
+      clampedFrom: 'minimal',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('clamps none on a cannot-disable model to its lowest tier with cannot-disable', () => {
+    expect(
+      clampReasoningEffort({ tiers: ['low', 'medium', 'high', 'xhigh', 'max'] }, 'none'),
+    ).toEqual({ effort: 'low', clampedFrom: 'none', reason: 'cannot-disable' });
+    expect(
+      clampReasoningEffort({ tiers: ['minimal', 'low', 'medium', 'high', 'xhigh'] }, 'none'),
+    ).toEqual({ effort: 'minimal', clampedFrom: 'none', reason: 'cannot-disable' });
+  });
+
+  it('never returns none for a non-none request', () => {
+    for (const requested of [
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ] as const) {
+      const result = clampReasoningEffort(
+        { tiers: ['none', 'low', 'high', 'max'] },
+        requested,
+      );
+      expect(result.effort).not.toBe('none');
+    }
+  });
+
+  it('clamps a below-floor non-none request up to the lowest non-none tier', () => {
+    expect(clampReasoningEffort({ tiers: ['low', 'medium', 'high'] }, 'minimal')).toEqual({
+      effort: 'low',
+      clampedFrom: 'minimal',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('clamps an above-ceiling request to the highest supported tier', () => {
+    expect(clampReasoningEffort({ tiers: ['low', 'medium'] }, 'max')).toEqual({
+      effort: 'medium',
+      clampedFrom: 'max',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('returns default when the only tier is none and a non-none tier is requested', () => {
+    expect(clampReasoningEffort({ tiers: ['none'] }, 'low')).toEqual({
+      effort: 'default',
+      clampedFrom: 'low',
+      reason: 'unsupported-tier',
+    });
+  });
+
+  it('returns default for a non-reasoning model with any concrete request', () => {
+    for (const requested of [
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ] as const) {
+      expect(clampReasoningEffort({ tiers: [] }, requested)).toEqual({
+        effort: 'default',
+        clampedFrom: requested,
+        reason: 'unsupported-tier',
+      });
+    }
+  });
+});
+
+describe('lowestTier', () => {
+  it('returns default for a non-reasoning model', () => {
+    expect(lowestTier({ supported: false, tiers: [] })).toBe('default');
+    expect(lowestTier(NON_REASONING.reasoning)).toBe('default');
+  });
+
+  it('returns default for an empty tier list even when supported', () => {
+    expect(lowestTier({ supported: true, tiers: [] })).toBe('default');
+  });
+
+  it('returns none when the model can disable thinking', () => {
+    expect(lowestTier(FULL.reasoning)).toBe('none');
+    expect(lowestTier({ tiers: ['none', 'low', 'high'] })).toBe('none');
+  });
+
+  it('returns the lowest real tier when none is unavailable', () => {
+    expect(lowestTier(FLOOR_ONLY.reasoning)).toBe('low');
+    expect(lowestTier({ tiers: ['minimal', 'low', 'medium'] })).toBe('minimal');
+  });
+
+  it('does not trust array order', () => {
+    expect(lowestTier({ supported: true, tiers: ['high', 'low', 'medium'] })).toBe('low');
+  });
+
+  it('derives Gemini 2.5 Pro as minimal and gpt-6.3-astra as low', () => {
+    expect(
+      lowestTier(
+        deriveReasoningCapabilities({ protocol: 'gemini', modelKey: 'gemini-2.5-pro' }),
+      ),
+    ).toBe('minimal');
+    expect(
+      lowestTier(
+        deriveReasoningCapabilities({ protocol: 'openai', modelKey: 'gpt-6.3-astra' }),
+      ),
+    ).toBe('low');
   });
 });
 
 describe('deriveReasoningCapabilities', () => {
-  it('gives a Gemini 2.5 Pro the 128 floor while keeping off reachable', () => {
+  it('derives Gemini 2.5 Pro without old floor markers', () => {
     const derived = deriveReasoningCapabilities({
       protocol: 'gemini',
       modelKey: 'gemini-2.5-pro-preview-06-05',
-      requestedDefault: FULL.reasoning,
     });
     expect(derived).toEqual({
       supported: true,
-      tiers: ['off', 'low', 'medium', 'high'],
-      floorNote: 'gemini-pro-min-128',
+      tiers: ['minimal', 'low', 'medium', 'high'],
     });
-    expect(planReasoning(caps(derived), 'off', 'gemini')).toEqual({
-      mode: 'gemini',
-      thinkingBudget: 128,
-      effective: 'off',
-      floorNote: 'gemini-pro-min-128',
-    });
+    expect(derived.floorNote).toBeUndefined();
   });
 
-  it('gives a bare gpt-5 the minimal floor so off degrades to minimal', () => {
-    const derived = deriveReasoningCapabilities({
-      protocol: 'openai',
-      modelKey: 'gpt-5',
-      requestedDefault: FULL.reasoning,
-    });
-    expect(derived.floorNote).toBe('gpt-5-minimal');
-    expect(planReasoning(caps(derived), 'off', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'minimal',
-      effective: 'off',
-    });
-    expect(planReasoning(caps(derived), 'low', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'minimal',
-      effective: 'low',
-    });
-  });
-
-  it('drops off from the o-series so off falls to low', () => {
-    const derived = deriveReasoningCapabilities({
-      protocol: 'openai',
-      modelKey: 'o3',
-      requestedDefault: FULL.reasoning,
-    });
-    expect(derived).toEqual({ supported: true, tiers: ['low', 'medium', 'high'] });
-    expect(planReasoning(caps(derived), 'off', 'openai')).toEqual({
-      mode: 'openai',
-      reasoningEffort: 'low',
-      effective: 'low',
-    });
-  });
-
-  it('leaves an unrecognised model exactly as the UI declared it', () => {
+  it('derives gpt-5.6-sol without minimal', () => {
     expect(
-      deriveReasoningCapabilities({
-        protocol: 'openai',
-        modelKey: 'gpt-4o-mini',
-        requestedDefault: FULL.reasoning,
+      deriveReasoningCapabilities({ protocol: 'openai', modelKey: 'gpt-5.6-sol' }),
+    ).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+  });
+
+  it('derives claude-opus-5-6 as cannot-disable', () => {
+    expect(
+      deriveReasoningCapabilities({ protocol: 'anthropic', modelKey: 'claude-opus-5-6' }),
+    ).toEqual({
+      supported: true,
+      tiers: ['low', 'medium', 'high', 'xhigh', 'max'],
+    });
+  });
+
+  it('derives a non-reasoning model with the explanatory note kept in legacy floorNote', () => {
+    expect(deriveReasoningCapabilities({ protocol: 'openai', modelKey: 'gpt-4o' })).toEqual({
+      supported: false,
+      tiers: [],
+      floorNote: '该模型不支持思考强度调节',
+    });
+  });
+
+  it.each([
+    ['openai', ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']],
+    ['anthropic', ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
+    ['gemini', ['minimal', 'low', 'medium', 'high', 'xhigh']],
+  ] as const)(
+    'derives an unknown %s model with protocol-expressible tiers',
+    (protocol, expectedTiers) => {
+      expect(
+        deriveReasoningCapabilities({ protocol, modelKey: 'custom-relay-model' }),
+      ).toEqual({
+        supported: true,
+        tiers: expectedTiers,
+      });
+    },
+  );
+});
+
+describe('normalizeReasoningCapabilities', () => {
+  it('returns an empty tier list when supported is not true', () => {
+    expect(normalizeReasoningCapabilities({ supported: false })).toEqual({
+      supported: false,
+      tiers: [],
+    });
+    expect(normalizeReasoningCapabilities({ supported: 'yes', tiers: ['low'] })).toEqual({
+      supported: false,
+      tiers: [],
+    });
+    expect(normalizeReasoningCapabilities(null)).toEqual({ supported: false, tiers: [] });
+    expect(normalizeReasoningCapabilities('legacy')).toEqual({ supported: false, tiers: [] });
+  });
+
+  it('maps legacy off to none and keeps ascending order', () => {
+    expect(
+      normalizeReasoningCapabilities({
+        supported: true,
+        tiers: ['off', 'low', 'medium', 'high'],
       }),
-    ).toEqual(FULL.reasoning);
+    ).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high'],
+    });
+  });
+
+  it('deduplicates, sorts and filters default/invalid tiers', () => {
+    expect(
+      normalizeReasoningCapabilities({
+        supported: true,
+        tiers: ['max', 'high', 'off', 'default', 'bogus', 'medium', 'low', 'minimal', 'xhigh', 'high'],
+      }),
+    ).toEqual({
+      supported: true,
+      tiers: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+  });
+
+  it('collapses an empty normalised tier list to supported: false', () => {
+    expect(
+      normalizeReasoningCapabilities({ supported: true, tiers: ['default', 'bogus'] }),
+    ).toEqual({ supported: false, tiers: [] });
+    expect(normalizeReasoningCapabilities({ supported: true })).toEqual({
+      supported: false,
+      tiers: [],
+    });
+  });
+
+  it('preserves a string floorNote for old data compatibility', () => {
+    expect(
+      normalizeReasoningCapabilities({
+        supported: true,
+        tiers: ['off', 'low'],
+        floorNote: 'custom-floor',
+      }),
+    ).toEqual({
+      supported: true,
+      tiers: ['none', 'low'],
+      floorNote: 'custom-floor',
+    });
+    expect(
+      normalizeReasoningCapabilities({
+        supported: true,
+        tiers: ['low', 'medium', 'high'],
+        floorNote: 'gemini-pro-min-128',
+      }),
+    ).toEqual({
+      supported: true,
+      tiers: ['low', 'medium', 'high'],
+      floorNote: 'gemini-pro-min-128',
+    });
+    expect(
+      normalizeReasoningCapabilities({ supported: true, tiers: ['low'], floorNote: 42 }),
+    ).toEqual({ supported: true, tiers: ['low'] });
   });
 });
 
 describe('lightProfile', () => {
   it('pins the lowest tier and ignores the configured default', () => {
     const profile = lightProfile(target({ defaults: { reasoningEffort: 'high', temperature: 0.5 } }));
-    expect(profile.reasoningEffort).toBe('off');
+    expect(profile.reasoningEffort).toBe('none');
     expect(profile.omitTemperature).toBe(true);
     expect(profile.target.modelId).toBe('m1');
   });
@@ -295,38 +371,21 @@ describe('lightProfile', () => {
     expect(profile.reasoningEffort).toBe('low');
   });
 
-  it('returns off for a non-reasoning model even with a high default', () => {
-    const profile = lightProfile(target({ capabilities: NON_REASONING, defaults: { reasoningEffort: 'high' } }));
-    expect(profile.reasoningEffort).toBe('off');
+  it('returns default for a non-reasoning model even with a high default', () => {
+    const profile = lightProfile(
+      target({ capabilities: NON_REASONING, defaults: { reasoningEffort: 'high' } }),
+    );
+    expect(profile.reasoningEffort).toBe('default');
+    expect(profile.omitTemperature).toBe(true);
   });
 });
 
-describe('normalizeReasoningCapabilities', () => {
-  it('returns an empty tier list for a non-reasoning model', () => {
-    expect(normalizeReasoningCapabilities({ supported: false })).toEqual({
-      supported: false,
-      tiers: [],
-    });
-  });
-
-  it('includes off when the model can disable thinking', () => {
-    expect(normalizeReasoningCapabilities({ supported: true })).toEqual({
-      supported: true,
-      tiers: ['off', 'low', 'medium', 'high'],
-    });
-  });
-
-  it('omits off and passes the floor note through when it cannot disable', () => {
-    expect(
-      normalizeReasoningCapabilities({
-        supported: true,
-        canDisable: false,
-        floorNote: 'gemini-pro-min-128',
-      }),
-    ).toEqual({
-      supported: true,
-      tiers: ['low', 'medium', 'high'],
-      floorNote: 'gemini-pro-min-128',
-    });
+describe('anthropicMaxTokens', () => {
+  it('keeps a strictly-larger max_tokens than the thinking budget', () => {
+    expect(anthropicMaxTokens(0)).toBe(8192);
+    expect(anthropicMaxTokens(-10)).toBe(8192);
+    expect(anthropicMaxTokens(1024)).toBe(9216);
+    expect(anthropicMaxTokens(4096)).toBe(12288);
+    expect(anthropicMaxTokens(16384)).toBe(24576);
   });
 });

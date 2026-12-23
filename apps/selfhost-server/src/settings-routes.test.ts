@@ -51,7 +51,7 @@ function model(overrides: Partial<ModelView> = {}): ModelView {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],
     },
@@ -77,7 +77,7 @@ function target(overrides: Partial<ModelTarget> = {}): ModelTarget {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],
     },
@@ -339,12 +339,107 @@ describe('POST /settings/test', () => {
     expect(chat?.authorization).toBe('Bearer typed-key');
     // The fix: the draft's plain sampling knobs reach the body under their wire names rather
     // than as the raw `advancedParams` object. A connectivity probe deliberately runs at the
-    // model's lowest reasoning tier (P2-2), so the draft's `high` is not exercised here; the
-    // snake_case reasoning_effort mapping itself is pinned in the transport contract suite.
+    // model's lowest reasoning tier (P2-2): the unknown relay model gets the registry default
+    // (`none`), sent snake_case; the draft's `high` is not exercised here.
     expect(chat?.body['temperature']).toBe(0.3);
-    expect('reasoning_effort' in (chat?.body ?? {})).toBe(false);
+    expect(chat?.body['reasoning_effort']).toBe('none');
     expect('reasoningEffort' in (chat?.body ?? {})).toBe(false);
     expect('advancedParams' in (chat?.body ?? {})).toBe(false);
+  });
+
+  it('normalises the legacy draft reasoningEffort off to none on the probe', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      postTest({
+        role: 'agent',
+        draft: {
+          protocol: 'openai',
+          baseUrl: 'https://typed-off.example/v1',
+          defaultModel: 'gpt-5.4',
+          apiKey: 'typed-key',
+          advancedParams: { reasoningEffort: 'off', temperature: 0.3 },
+        },
+      }),
+    );
+    expect(((await response.json()) as { ok: boolean }).ok).toBe(true);
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat?.body['reasoning_effort']).toBe('none');
+    expect(chat?.body).not.toHaveProperty('reasoningEffort');
+    expect(chat?.body['temperature']).toBe(0.3);
+  });
+
+  it('accepts all eight reasoning states in a draft probe', async () => {
+    const app = appWith(fakeCatalog());
+    for (const effort of [
+      'default',
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]) {
+      const calls = recordFetch();
+      const response = await app.request(
+        postTest({
+          role: 'agent',
+          draft: {
+            protocol: 'openai',
+            baseUrl: `https://typed-${effort}.example/v1`,
+            defaultModel: 'gpt-5.4',
+            apiKey: 'typed-key',
+            advancedParams: { reasoningEffort: effort },
+          },
+        }),
+      );
+      expect(((await response.json()) as { ok: boolean }).ok).toBe(true);
+      const chat = calls.find((call) => call.url.includes('/chat/completions'));
+      expect(chat?.body['reasoning_effort']).toBe('none');
+      expect(chat?.body).not.toHaveProperty('reasoningEffort');
+    }
+  });
+
+  it('omits the thinking field for a classic non-reasoning model even when a draft tier is set', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      postTest({
+        role: 'agent',
+        draft: {
+          protocol: 'openai',
+          baseUrl: 'https://typed-classic.example/v1',
+          defaultModel: 'gpt-4o',
+          apiKey: 'typed-key',
+          advancedParams: { reasoningEffort: 'high', temperature: 0.2 },
+        },
+      }),
+    );
+    expect(((await response.json()) as { ok: boolean }).ok).toBe(true);
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat?.body).not.toHaveProperty('reasoning_effort');
+    expect(chat?.body['temperature']).toBe(0.2);
+  });
+
+  it('uses the registry floor for a draft model that cannot disable thinking', async () => {
+    const calls = recordFetch();
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      postTest({
+        role: 'agent',
+        draft: {
+          protocol: 'openai',
+          baseUrl: 'https://typed-floor.example/v1',
+          defaultModel: 'gpt-6.3-astra',
+          apiKey: 'typed-key',
+          advancedParams: { reasoningEffort: 'off' },
+        },
+      }),
+    );
+    expect(((await response.json()) as { ok: boolean }).ok).toBe(true);
+    const chat = calls.find((call) => call.url.includes('/chat/completions'));
+    expect(chat?.body['reasoning_effort']).toBe('low');
   });
 
   it('reuses the stored key when the draft leaves the key blank', async () => {

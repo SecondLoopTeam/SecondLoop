@@ -14,7 +14,7 @@ function target(overrides: Partial<ModelTarget> = {}): ModelTarget {
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
       contextWindow: 128000,
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],
@@ -48,7 +48,29 @@ describe('describeModelCatalog', () => {
     expect(text).toContain('语言模型');
     expect(text).toContain('OpenAI 官方');
     expect(text).toContain('128000');
-    expect(text).toContain('off/low/medium/high');
+    expect(text).toContain('关闭/低/中/高');
+  });
+
+  it('renders all seven tier labels and a clear message for non-reasoning models', () => {
+    const full = target({
+      capabilities: {
+        ...target().capabilities,
+        reasoning: {
+          supported: true,
+          tiers: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+        },
+      },
+    });
+    const text = describeModelCatalog([full]);
+    expect(text).toContain('关闭/极低/低/中/高/超高/极限');
+
+    const noReasoning = target({
+      capabilities: {
+        ...target().capabilities,
+        reasoning: { supported: false, tiers: [] },
+      },
+    });
+    expect(describeModelCatalog([noReasoning])).toContain('无思考档位');
   });
 
   it('renders a default marker only for the default model', () => {

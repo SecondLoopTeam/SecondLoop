@@ -191,7 +191,7 @@ function gatewayWithTarget(params: {
   baseUrl: string;
   protocol?: 'openai' | 'anthropic' | 'gemini';
   capabilities?: ModelCapabilities;
-  defaults?: { reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | 'default'; temperature?: number };
+  defaults?: { reasoningEffort?: ModelTarget['defaults']['reasoningEffort']; temperature?: number };
   kind?: 'llm' | 'image';
   modelKey?: string;
 }): SelfhostLlmGateway {
@@ -339,14 +339,15 @@ describe('profile routing and the 4B light channel', () => {
     try {
       const gateway = gatewayWithTarget({
         baseUrl: upstream.baseUrl,
+        modelKey: 'gpt-5.6-sol',
         capabilities: {
           vision: 'unknown',
           toolCall: true,
-          reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+          reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
           inputModalities: ['text'],
           outputModalities: ['text'],
         },
-        defaults: { reasoningEffort: 'high', temperature: 0.9 },
+        defaults: { reasoningEffort: 'none', temperature: 0.9 },
       });
 
       await gateway.invokeFastNode({
@@ -359,7 +360,7 @@ describe('profile routing and the 4B light channel', () => {
       });
 
       const sent = upstream.requests[0];
-      expect(sent?.body['reasoning_effort']).toBe('high');
+      expect(sent?.body['reasoning_effort']).toBe('none');
       expect(sent?.body['temperature']).toBe(0.9);
     } finally {
       await upstream.close();

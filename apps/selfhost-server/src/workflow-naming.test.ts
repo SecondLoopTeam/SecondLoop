@@ -1,102 +1,26 @@
 import { describe, expect, it } from 'vitest';
+import * as namingExports from './workflow-naming/index.js';
 import {
   buildNamingPrompt,
   cleanNamingOutput,
   detectPrimaryLanguage,
-  latchKey,
-  resolveNamingReasoning,
   truncateToCellWidth,
 } from './workflow-naming/index.js';
 
 /**
- * Issue #41: async auto-naming for workflows created from natural language.
+ * Issue #41 / Issue #78: async auto-naming for workflows created from natural language.
  *
- * Naming calls an OpenAI-compatible `/chat/completions` endpoint directly. These tests pin the
- * pure decision layer: which reasoning effort to ask for (or omit), how to clean the model's
- * raw text, how to truncate by visual cell width without splitting graphemes, and what prompt
- * to build.
+ * Naming's reasoning decision now lives entirely in the core registry (see
+ * `workflow-naming/naming-task.test.ts` for the model matrix); the old standalone family-heuristic
+ * table (`reasoning.ts` with `resolveNamingReasoning` / `latchKey`) has been removed. These tests
+ * pin that removal plus the pure helpers: cleaning, visual-cell truncation, language detection
+ * and prompt building.
  */
 
-describe('resolveNamingReasoning', () => {
-  it('turns thinking off for GPT-5.x variants', () => {
-    for (const modelId of ['gpt-5.1', 'gpt-5.2', 'gpt-5.3', 'gpt-5.4']) {
-      expect(resolveNamingReasoning('openai', modelId)).toEqual({
-        mode: 'none',
-        reasoningEffort: 'none',
-      });
-    }
-    expect(resolveNamingReasoning('openai', 'openai/GPT-5.1-chat-latest')).toEqual({
-      mode: 'none',
-      reasoningEffort: 'none',
-    });
-  });
-
-  it('turns thinking off for Gemini 2.5 Flash including flash-lite', () => {
-    expect(resolveNamingReasoning('openai', 'gemini-2.5-flash')).toEqual({
-      mode: 'none',
-      reasoningEffort: 'none',
-    });
-    expect(resolveNamingReasoning('openai', 'google/gemini-2.5-flash-lite')).toEqual({
-      mode: 'none',
-      reasoningEffort: 'none',
-    });
-  });
-
-  it('uses minimal for the original bare gpt-5', () => {
-    expect(resolveNamingReasoning('openai', 'gpt-5')).toEqual({
-      mode: 'minimal',
-      reasoningEffort: 'minimal',
-    });
-    expect(resolveNamingReasoning('openai', 'openai/gpt-5-mini')).toEqual({
-      mode: 'minimal',
-      reasoningEffort: 'minimal',
-    });
-  });
-
-  it('checks gpt-5.x before bare gpt-5 so 5.x is never eaten by the gpt-5 rule', () => {
-    expect(resolveNamingReasoning('openai', 'gpt-5.4').mode).toBe('none');
-    expect(resolveNamingReasoning('openai', 'gpt-5').mode).toBe('minimal');
-  });
-
-  it('uses low for o-series and Gemini 2.5 Pro', () => {
-    for (const modelId of ['o1', 'o1-mini', 'o3', 'o3-mini', 'o4-mini', 'gemini-2.5-pro']) {
-      expect(resolveNamingReasoning('openai', modelId)).toEqual({
-        mode: 'low',
-        reasoningEffort: 'low',
-      });
-    }
-  });
-
-  it('omits reasoning parameters for reasoners that reject reasoning_effort', () => {
-    for (const modelId of ['deepseek-r1', 'deepseek-r1-distill-qwen-32b', 'my-reasoner-v1']) {
-      expect(resolveNamingReasoning('openai', modelId)).toEqual({ mode: 'omit' });
-    }
-  });
-
-  it('omits reasoning parameters for non-thinking, unknown and custom relay models', () => {
-    for (const modelId of ['gpt-4o', 'claude-3-7-sonnet', 'qwen2.5-72b', '', 'my-relay-model']) {
-      expect(resolveNamingReasoning('openai', modelId)).toEqual({ mode: 'omit' });
-    }
-  });
-
-  it('does not misclassify unrelated models that merely contain an o-series or gpt-5 substring', () => {
-    for (const modelId of ['video1', 'studio3', 'proto1', 'myo4-mini-widget', 'mygpt-5']) {
-      expect(resolveNamingReasoning('openai', modelId)).toEqual({ mode: 'omit' });
-    }
-  });
-});
-
-describe('latchKey', () => {
-  it('contains both baseUrl and modelId', () => {
-    const key = latchKey('https://relay.example/v1', 'gpt-5.1');
-    expect(key).toContain('https://relay.example/v1');
-    expect(key).toContain('gpt-5.1');
-  });
-
-  it('is stable and differs when either endpoint or model differs', () => {
-    expect(latchKey('https://a.example/v1', 'm')).toBe(latchKey('https://a.example/v1', 'm'));
-    expect(latchKey('https://a.example/v1', 'm')).not.toBe(latchKey('https://b.example/v1', 'm'));
-    expect(latchKey('https://a.example/v1', 'm')).not.toBe(latchKey('https://a.example/v1', 'n'));
+describe('naming reasoning surface', () => {
+  it('no longer exports the retired family-heuristic helpers', () => {
+    expect('resolveNamingReasoning' in namingExports).toBe(false);
+    expect('latchKey' in namingExports).toBe(false);
   });
 });
 

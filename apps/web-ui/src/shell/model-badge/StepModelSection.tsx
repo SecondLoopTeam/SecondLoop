@@ -1,13 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import type {
-  GraphMutation,
-  ReasoningEffort,
-  SkillSummary,
-  StepLlmSlotBinding,
-  StepModelBinding,
-  StepModelSource,
-  StepNode,
+import {
+  clampReasoningEffort,
+  normalizeReasoningEffort,
+  resolveModelReasoning,
+  type GraphMutation,
+  type ModelReasoningSpec,
+  type ReasoningClampResult,
+  type ReasoningEffort,
+  type SkillSummary,
+  type StepLlmSlotBinding,
+  type StepModelBinding,
+  type StepModelSource,
+  type StepNode,
 } from '@secondloop/core';
 import { Icon } from '../../icons/Icon.js';
 import {
@@ -56,19 +61,46 @@ export interface StepModelSectionProps {
   onApply(mutations: GraphMutation[], label: string): void;
 }
 
-const EFFORTS: readonly ReasoningEffort[] = ['default', 'off', 'low', 'medium', 'high'];
+/** The reasoning spec for a catalogue entry; an unknown model falls back to the full 7 tiers. */
+function reasoningSpecFor(entry: ModelCatalogEntry | undefined): ModelReasoningSpec {
+  return resolveModelReasoning({
+    protocol: entry?.protocol ?? 'openai',
+    modelKey: entry?.modelKey ?? '',
+  });
+}
+
+/** The Chinese explanation shown when a requested tier had to be clamped. */
+function effortLabel(effort: ReasoningEffort): string {
+  return EFFORT_LABEL[normalizeReasoningEffort(effort) ?? 'default'];
+}
+
+function clampNoticeFor(
+  spec: ModelReasoningSpec,
+  clamp: ReasoningClampResult,
+): string | undefined {
+  if (spec.tiers.length === 0 || clamp.clampedFrom === undefined) return undefined;
+  return clamp.reason === 'cannot-disable'
+    ? `该模型不支持完全关闭思考，已调整为「${effortLabel(clamp.effort)}」`
+    : `所选模型不支持「${effortLabel(clamp.clampedFrom)}」，已调整为「${effortLabel(clamp.effort)}」`;
+}
 
 export function StepModelSection(props: StepModelSectionProps) {
   const { node, catalog, skill } = props;
 
   const llmBinding = node.models?.llm;
   const imageBinding = node.models?.image;
+  // Historical graph jsonb may still carry the retired `off` spelling; normalize it at every
+  // read boundary so display, clamping and write-back comparisons all speak the 8-state enum.
+  const bindingEffort = normalizeReasoningEffort(llmBinding?.reasoningEffort) ?? 'default';
 
   const [llmDraft, setLlmDraft] = useState<string>(llmBinding?.modelId ?? '');
-  const [effortDraft, setEffortDraft] = useState<ReasoningEffort>(
-    llmBinding?.reasoningEffort ?? 'default',
-  );
+  const [effortDraft, setEffortDraft] = useState<ReasoningEffort>(bindingEffort);
   const [imageDraft, setImageDraft] = useState<string>(imageBinding?.modelId ?? '');
+  // A model switch clamps the effort and writes the clamped value back, so the clamp result
+  // is remembered against that draft pair to keep the explanation visible after the write.
+  const [clampNotice, setClampNotice] = useState<{ key: string; text: string } | undefined>(
+    undefined,
+  );
 
   /*
    * Same rule the 技能参数 inputs follow: every *clean* control tracks the graph, so an
@@ -80,7 +112,7 @@ export function StepModelSection(props: StepModelSectionProps) {
   const externalKey = [
     node.id,
     llmBinding?.modelId ?? '',
-    llmBinding?.reasoningEffort ?? 'default',
+    bindingEffort,
     imageBinding?.modelId ?? '',
   ].join('\u0001');
   const firstRunRef = useRef(true);
@@ -90,7 +122,7 @@ export function StepModelSection(props: StepModelSectionProps) {
       return;
     }
     setLlmDraft(llmBinding?.modelId ?? '');
-    setEffortDraft(llmBinding?.reasoningEffort ?? 'default');
+    setEffortDraft(bindingEffort);
     setImageDraft(imageBinding?.modelId ?? '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalKey]);
@@ -102,6 +134,12 @@ export function StepModelSection(props: StepModelSectionProps) {
   const apply = (mutations: GraphMutation[], label: string): void => {
     if (props.readOnly) return;
     props.onApply(mutations, label);
+  };
+
+  const llmEntryFor = (modelId: string): ModelCatalogEntry | undefined => {
+    if (catalog === null) return undefined;
+    const resolvedId = modelId === '' ? catalog.defaults.llmModelId : modelId;
+    return resolvedId === undefined ? undefined : catalog.byId[resolvedId];
   };
 
   /**
@@ -154,8 +192,7 @@ export function StepModelSection(props: StepModelSectionProps) {
     // A pick that changes nothing still has one job when a legacy pin exists: clearing the
     // shadow. Otherwise it would spend an undo entry on a no-op.
     const unchanged =
-      modelId === (llmBinding?.modelId ?? '') &&
-      effort === (llmBinding?.reasoningEffort ?? 'default');
+      modelId === (llmBinding?.modelId ?? '') && effort === bindingEffort;
     if (unchanged && configWithoutLegacy === undefined) return;
     const slot: StepLlmSlotBinding = {
       source: llmSource(modelId),
@@ -190,6 +227,7 @@ export function StepModelSection(props: StepModelSectionProps) {
    * chosen model, so leaving it behind would pin a step the operator just un-pinned.
    */
   const resetModels = (): void => {
+    setClampNotice(undefined);
     apply(modelsPatch(null), '恢复默认模型');
   };
 
@@ -219,6 +257,7 @@ export function StepModelSection(props: StepModelSectionProps) {
       ],
       '切换到模型库',
     );
+    setClampNotice(undefined);
     setLlmDraft(matched?.modelId ?? '');
     setEffortDraft('default');
   };
@@ -250,6 +289,20 @@ export function StepModelSection(props: StepModelSectionProps) {
   const effective = effectiveLlmEntry(node, catalog);
   const visionHint =
     catalog !== null && stepDependsOnVision(node, skill) && modelLacksVision(effective);
+
+  // The thinking selector follows the currently resolved model (draft pick, else default) and
+  // clamps any unsupported tier for display. The runtime applies the same clamp server-side.
+  const reasoningSpec = reasoningSpecFor(llmEntryFor(llmDraft));
+  const effortClamp = clampReasoningEffort(reasoningSpec, effortDraft);
+  const effectiveEffort = effortClamp.effort;
+  const effortOptions: ReasoningEffort[] = ['default', ...reasoningSpec.tiers];
+  const derivedClampNotice = clampNoticeFor(reasoningSpec, effortClamp);
+  const effortClampNotice =
+    derivedClampNotice ??
+    (clampNotice?.key === `${node.id}\u0001${llmDraft}\u0001${effortDraft}`
+      ? clampNotice.text
+      : undefined);
+  const reasoningNote = reasoningSpec.note;
 
   /**
    * The image slot's three answers: the step calls `generate_image`, it does not, or its tool
@@ -332,9 +385,21 @@ export function StepModelSection(props: StepModelSectionProps) {
             triggerText={llmTriggerText}
             groups={llmGroups(catalog)}
             disabled={props.readOnly}
-            onChange={(modelId) =>
-              writeLlm(modelId, effortDraft, modelId === '' ? '恢复默认模型' : '指定本步模型')
-            }
+            onChange={(modelId) => {
+              const nextSpec = reasoningSpecFor(llmEntryFor(modelId));
+              const nextClamp = clampReasoningEffort(nextSpec, effortDraft);
+              const notice = clampNoticeFor(nextSpec, nextClamp);
+              setClampNotice(
+                notice === undefined
+                  ? undefined
+                  : { key: `${node.id}\u0001${modelId}\u0001${nextClamp.effort}`, text: notice },
+              );
+              writeLlm(
+                modelId,
+                nextClamp.effort,
+                modelId === '' ? '恢复默认模型' : '指定本步模型',
+              );
+            }}
           />
         )}
 
@@ -386,32 +451,65 @@ export function StepModelSection(props: StepModelSectionProps) {
           <label className="block font-label-sm text-label-sm text-text-secondary">
             思考强度
           </label>
-          <div
-            role="group"
-            aria-label="单步思考强度"
-            data-model-effort-group="true"
-            className="grid grid-cols-5 rounded-lg border border-border bg-surface-sunken p-0.5"
-          >
-            {EFFORTS.map((effort) => (
-              <button
-                key={effort}
-                type="button"
-                aria-pressed={effortDraft === effort}
-                data-model-effort={effort}
-                disabled={props.readOnly}
-                onClick={() =>
-                  writeLlm(llmDraft, effort, effort === 'default' ? '继承模型默认思考强度' : '修改思考强度')
-                }
-                className={
-                  effortDraft === effort
-                    ? 'h-7 rounded-md border border-border/70 bg-surface-raised font-label-sm text-label-sm font-semibold text-accent-ink shadow-sm'
-                    : 'h-7 rounded-md font-label-sm text-label-sm text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50'
-                }
+          {reasoningSpec.tiers.length === 0 ? (
+            <p
+              data-model-effort-note="true"
+              className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+            >
+              {reasoningNote ?? '该模型不支持思考强度调节'}
+            </p>
+          ) : (
+            <>
+              <div
+                role="group"
+                aria-label="单步思考强度"
+                data-model-effort-group="true"
+                className="flex flex-wrap gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
               >
-                {EFFORT_LABEL[effort]}
-              </button>
-            ))}
-          </div>
+                {effortOptions.map((effort) => (
+                  <button
+                    key={effort}
+                    type="button"
+                    aria-pressed={effectiveEffort === effort}
+                    data-model-effort={effort}
+                    disabled={props.readOnly}
+                    onClick={() => {
+                      setClampNotice(undefined);
+                      writeLlm(
+                        llmDraft,
+                        effort,
+                        effort === 'default' ? '继承模型默认思考强度' : '修改思考强度',
+                      );
+                    }}
+                    className={
+                      effectiveEffort === effort
+                        ? 'h-7 min-w-[40px] flex-1 basis-[44px] rounded-md border border-border/70 bg-surface-raised px-1 font-label-sm text-label-sm font-semibold whitespace-nowrap text-accent-ink shadow-sm'
+                        : 'h-7 min-w-[40px] flex-1 basis-[44px] rounded-md px-1 font-label-sm text-label-sm whitespace-nowrap text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50'
+                    }
+                  >
+                    {EFFORT_LABEL[effort]}
+                  </button>
+                ))}
+              </div>
+              {effortClampNotice === undefined ? null : (
+                <p
+                  role="status"
+                  data-model-effort-clamp="true"
+                  className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                >
+                  {effortClampNotice}
+                </p>
+              )}
+              {reasoningNote === undefined ? null : (
+                <p
+                  data-model-effort-note="true"
+                  className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                >
+                  {reasoningNote}
+                </p>
+              )}
+            </>
+          )}
         </div>
       </div>
 

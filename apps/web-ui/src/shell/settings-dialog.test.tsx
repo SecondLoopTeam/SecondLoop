@@ -180,3 +180,67 @@ describe('SettingsDialog vision badge (Issue #25 Cap1)', () => {
     },
   );
 });
+
+describe('SettingsDialog advanced reasoning options (Issue #78)', () => {
+  it('offers all seven concrete tiers with shared Chinese labels', async () => {
+    const container = await mount();
+    const agentSection = container.querySelector('section');
+    if (agentSection === null) throw new Error('agent section not found');
+    const advanced = Array.from(agentSection.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('高级参数'),
+    );
+    if (advanced === undefined) throw new Error('advanced toggle not found');
+    await act(async () => {
+      advanced.click();
+    });
+    const selects = Array.from(agentSection.querySelectorAll('select'));
+    const reasoningSelect = selects[selects.length - 1] as HTMLSelectElement | undefined;
+    if (reasoningSelect === undefined) throw new Error('reasoning select not found');
+    const options = Array.from(reasoningSelect.querySelectorAll('option')).map((option) => [
+      option.value,
+      option.textContent,
+    ]);
+    expect(options).toEqual([
+      ['', '模型默认'],
+      ['none', '关闭'],
+      ['minimal', '极低'],
+      ['low', '低'],
+      ['medium', '中'],
+      ['high', '高'],
+      ['xhigh', '超高'],
+      ['max', '极限'],
+    ]);
+  });
+
+  it('shows shared Chinese labels for a legacy off value and lets the operator pick max', async () => {
+    const container = await mount(undefined, {
+      ...settings,
+      agent: view({
+        defaultModel: 'gpt-4.1',
+        advancedParams: { reasoningEffort: 'off' as never },
+      }),
+    });
+    expect(container.textContent).toContain('推理强度：关闭');
+
+    const agentSection = container.querySelector('section');
+    if (agentSection === null) throw new Error('agent section not found');
+    const advanced = Array.from(agentSection.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('高级参数'),
+    );
+    if (advanced === undefined) throw new Error('advanced toggle not found');
+    await act(async () => {
+      advanced.click();
+    });
+    const selects = Array.from(agentSection.querySelectorAll('select'));
+    const reasoningSelect = selects[selects.length - 1] as HTMLSelectElement | undefined;
+    if (reasoningSelect === undefined) throw new Error('reasoning select not found');
+    expect(reasoningSelect.value).toBe('none');
+
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(reasoningSelect, 'max');
+      reasoningSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.textContent).toContain('推理强度：极限');
+  });
+});

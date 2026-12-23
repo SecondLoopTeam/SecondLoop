@@ -85,7 +85,7 @@ const DESCRIPTORS: ModelDescriptor[] = [
     capabilities: {
       vision: 'true',
       toolCall: true,
-      reasoning: { supported: true, tiers: ['off', 'low', 'high'] },
+      reasoning: { supported: true, tiers: ['none', 'low', 'high'] },
       contextWindow: 200000,
       inputModalities: ['text', 'image'],
       outputModalities: ['text'],

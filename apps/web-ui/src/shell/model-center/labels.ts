@@ -1,8 +1,9 @@
-import type {
-  ModelKind,
-  ProviderProtocol,
-  ReasoningEffort,
-  VisionState,
+import {
+  REASONING_TIER_LABEL,
+  type ModelKind,
+  type ProviderProtocol,
+  type ReasoningEffort,
+  type VisionState,
 } from '@secondloop/core';
 
 /**
@@ -33,14 +34,20 @@ export const KIND_LABEL: Record<ModelKind, string> = {
 
 export const REASONING_LABEL: Record<ReasoningEffort, string> = {
   default: '模型默认',
-  off: '关闭',
-  low: '低',
-  medium: '中',
-  high: '高',
+  ...REASONING_TIER_LABEL,
 };
 
-/** The order the S1B segmented control draws the tiers in. */
-export const REASONING_TIERS: ReasoningEffort[] = ['default', 'off', 'low', 'medium', 'high'];
+/** The canonical order the reasoning controls draw the eight states in. */
+export const REASONING_TIERS: ReasoningEffort[] = [
+  'default',
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
 
 /** The common context-length presets the drawer offers beside a free-typed number. */
 export const CONTEXT_PRESETS: Array<{ label: string; value: number }> = [
@@ -66,19 +73,6 @@ export const VISION_LABEL: Record<VisionState, string> = {
   false: '不支持图片',
   unknown: '识图待确认',
 };
-
-/**
- * Render a model's internal `reasoning.floorNote` marker as plain Chinese.
- *
- * The catalogue stores a compact token (`gemini-pro-min-128`, `gpt-5-minimal`) rather than a
- * sentence, so the drawer must not echo it verbatim. Unknown values are shown as-is so a new
- * marker still reaches the operator instead of disappearing.
- */
-export function describeFloorNote(note: string): string {
-  if (note === 'gemini-pro-min-128') return '该模型最低需 128 tokens 思考，无法完全关闭';
-  if (note === 'gpt-5-minimal') return '该模型不支持关闭思考，最低为 minimal 档';
-  return note;
-}
 
 export interface ProviderPreset {
   id: string;

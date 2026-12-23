@@ -36,7 +36,7 @@ function capabilities(): ModelCapabilities {
   return {
     vision: 'unknown',
     toolCall: true,
-    reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+    reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
     inputModalities: ['text'],
     outputModalities: ['text'],
   };

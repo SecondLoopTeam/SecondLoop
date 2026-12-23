@@ -23,7 +23,7 @@ function capabilities(overrides: Partial<ModelCapabilities> = {}): ModelCapabili
   return {
     vision: 'unknown',
     toolCall: true,
-    reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'] },
+    reasoning: { supported: true, tiers: ['none', 'low', 'medium', 'high'] },
     inputModalities: ['text'],
     outputModalities: ['text'],
     ...overrides,
@@ -95,7 +95,7 @@ describe('provider and model CRUD', () => {
     expect(secret?.baseUrl).toBe('https://api.openai.com/v1');
   });
 
-  it('defaults a missing reasoning block instead of throwing (Issue #64)', async () => {
+  it('derives reasoning from the registry even when a client omits it (Issue #64)', async () => {
     const { catalog } = catalogFor();
     const provider = await catalog.createProvider({
       name: 'No reasoning',
@@ -111,7 +111,11 @@ describe('provider and model CRUD', () => {
       // Capabilities posted without `reasoning` (an older client / direct API call).
       capabilities: { vision: 'false', toolCall: true, inputModalities: ['text'], outputModalities: ['text'] } as never,
     });
-    expect(model.capabilities.reasoning).toEqual({ supported: false, tiers: [] });
+    // Unknown OpenAI models use the registry's unknown default (all seven tiers).
+    expect(model.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
   });
 
   it('keeps the stored key when an update omits apiKey', async () => {
@@ -242,7 +246,7 @@ describe('provider and model CRUD', () => {
     expect((await catalog.resolve(inherited.id))?.protocol).toBe('openai');
   });
 
-  it('derives the reasoning floor for Gemini Pro, bare gpt-5 and the o-series', async () => {
+  it('derives reasoning tiers from the registry for Gemini Pro, gpt-5.4 and the o-series', async () => {
     const { catalog } = catalogFor();
     const provider = await catalog.createProvider({
       name: 'Reasoning',
@@ -263,18 +267,20 @@ describe('provider and model CRUD', () => {
     });
     expect(geminiPro.capabilities.reasoning).toEqual({
       supported: true,
-      tiers: ['off', 'low', 'medium', 'high'],
-      floorNote: 'gemini-pro-min-128',
+      tiers: ['minimal', 'low', 'medium', 'high'],
     });
 
-    const gpt5 = await catalog.createModel({
+    const gpt54 = await catalog.createModel({
       providerId: provider.id,
-      modelKey: 'gpt-5',
-      displayName: 'GPT-5',
+      modelKey: 'gpt-5.4',
+      displayName: 'GPT-5.4',
       kind: 'llm',
       capabilities: capabilities(),
     });
-    expect(gpt5.capabilities.reasoning.floorNote).toBe('gpt-5-minimal');
+    expect(gpt54.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high', 'xhigh'],
+    });
 
     const o3 = await catalog.createModel({
       providerId: provider.id,
@@ -288,17 +294,144 @@ describe('provider and model CRUD', () => {
       tiers: ['low', 'medium', 'high'],
     });
 
-    // An explicit floor from the UI is never overwritten.
+    // Old UI-submitted tiers/floorNote are ignored: the registry is authoritative.
     const explicit = await catalog.createModel({
-      providerId: provider.id,
-      modelKey: 'gemini-2.5-pro',
+      providerId: geminiProvider.id,
+      modelKey: 'gemini-2.5-flash',
       displayName: 'Custom',
       kind: 'llm',
       capabilities: capabilities({
-        reasoning: { supported: true, tiers: ['off', 'low'], floorNote: 'custom-floor' },
+        reasoning: { supported: true, tiers: ['none', 'low'], floorNote: 'custom-floor' },
       }),
     });
-    expect(explicit.capabilities.reasoning.floorNote).toBe('custom-floor');
+    expect(explicit.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high'],
+    });
+  });
+
+  it('re-derives reasoning on update when modelKey or protocol changes', async () => {
+    const { catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Re-derive',
+      protocol: 'openai',
+      baseUrl: 'https://rederive.example/v1',
+    });
+    const model = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'gpt-4o',
+      displayName: 'Classic',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    expect(model.capabilities.reasoning).toEqual({
+      supported: false,
+      tiers: [],
+      floorNote: '该模型不支持思考强度调节',
+    });
+
+    const renamed = await catalog.updateModel(model.id, { modelKey: 'gpt-5.6-sol' });
+    expect(renamed.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
+
+    const reprotocolled = await catalog.updateModel(model.id, {
+      modelKey: 'gemini-4-neon',
+      protocolOverride: 'gemini',
+    });
+    expect(reprotocolled.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['low', 'medium', 'high', 'xhigh'],
+    });
+  });
+
+  it('normalises legacy off defaults on create and update before storing', async () => {
+    const { catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Defaults write',
+      protocol: 'openai',
+      baseUrl: 'https://defaults-write.example/v1',
+    });
+    const created = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'gpt-5.6-sol',
+      displayName: 'GPT 5.6',
+      kind: 'llm',
+      capabilities: capabilities(),
+      defaults: { reasoningEffort: 'off' as never, temperature: 0.4 },
+    });
+    expect(created.defaults).toEqual({ reasoningEffort: 'none', temperature: 0.4 });
+    const createdRows = await database.db
+      .select({ defaultsJson: models.defaultsJson })
+      .from(models)
+      .where(eq(models.id, created.id));
+    expect(createdRows[0]?.defaultsJson).toEqual({ reasoningEffort: 'none', temperature: 0.4 });
+
+    const updated = await catalog.updateModel(created.id, {
+      defaults: { reasoningEffort: 'off' as never, temperature: 0.2 },
+    });
+    expect(updated.defaults).toEqual({ reasoningEffort: 'none', temperature: 0.2 });
+    const updatedRows = await database.db
+      .select({ defaultsJson: models.defaultsJson })
+      .from(models)
+      .where(eq(models.id, created.id));
+    expect(updatedRows[0]?.defaultsJson).toEqual({ reasoningEffort: 'none', temperature: 0.2 });
+
+    const invalid = await catalog.updateModel(created.id, {
+      defaults: { reasoningEffort: 'ultra' as never, temperature: 0.1 },
+    });
+    expect(invalid.defaults).toEqual({ temperature: 0.1 });
+  });
+
+  it('reads historical legacy JSONB through the registry and normalises defaults off -> none', async () => {
+    const { catalog, workspaceId } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Legacy',
+      protocol: 'anthropic',
+      baseUrl: 'https://legacy.example/v1',
+    });
+    const inserted = (await database.db
+      .insert(models)
+      .values({
+        workspaceId,
+        providerId: provider.id,
+        modelKey: 'claude-opus-4-5',
+        displayName: 'Legacy Claude',
+        kind: 'llm',
+        protocolOverride: null,
+        // Raw historical JSON written before Issue #78's vocabulary change.
+        capabilitiesJson: {
+          vision: 'unknown',
+          toolCall: true,
+          reasoning: { supported: true, tiers: ['off', 'low', 'medium', 'high'], floorNote: 'legacy-floor' },
+          inputModalities: ['text'],
+          outputModalities: ['text'],
+        } as never,
+        defaultsJson: { reasoningEffort: 'off', temperature: 0.4 } as never,
+        enabled: true,
+        sortOrder: 0,
+      })
+      .returning()) as Array<{ id: string }>;
+    const id = inserted[0]!.id;
+
+    const views = await catalog.listModels();
+    const view = views.find((candidate) => candidate.id === id);
+    expect(view?.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'low', 'medium', 'high'],
+    });
+    expect(view?.capabilities.reasoning.floorNote).toBeUndefined();
+    expect(view?.defaults.reasoningEffort).toBe('none');
+
+    const resolved = await catalog.resolve(id);
+    expect(resolved?.capabilities.reasoning.tiers).toEqual(['none', 'low', 'medium', 'high']);
+    expect((await catalog.capabilities(id))?.reasoning.tiers).toEqual([
+      'none',
+      'low',
+      'medium',
+      'high',
+    ]);
   });
 
   it('resets the vision verdict when the model identity changes', async () => {    const { catalog } = catalogFor();
@@ -526,6 +659,11 @@ describe('env fallback synthesis', () => {
     expect(models.map((model) => model.id)).toEqual(['env:llm', 'env:image']);
     expect(models.every((model) => model.source === 'env')).toBe(true);
     expect(models[0]?.capabilities.vision).toBe('unknown');
+    // Env fallback reasoning is registry-derived from the env model name (unknown OpenAI).
+    expect(models[0]?.capabilities.reasoning).toEqual({
+      supported: true,
+      tiers: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    });
 
     expect(await catalog.readDefaults()).toEqual({
       llmModelId: 'env:llm',
@@ -807,6 +945,45 @@ describe('probe', () => {
     expect(chat?.authorization).toBe('Bearer draft-key');
     // A new-state probe has nothing to persist.
     expect(await catalog.listModels()).toEqual([]);
+  });
+
+  it('derives probe reasoning from the registry (gpt-6.3-astra -> low, gpt-4o -> omitted)', async () => {
+    const { catalog } = catalogFor();
+    const provider = await catalog.createProvider({
+      name: 'Probe reasoning host',
+      protocol: 'openai',
+      baseUrl,
+      apiKey: 'k',
+    });
+
+    const astra = await catalog.probe({
+      kind: 'model',
+      providerId: provider.id,
+      draft: {
+        protocol: 'openai',
+        baseUrl,
+        apiKey: 'k',
+        modelKey: 'gpt-6.3-astra',
+      },
+    });
+    expect(astra.ok).toBe(true);
+    const astraChat = requests.find((request) => request.url === '/v1/chat/completions');
+    expect(JSON.parse(astraChat?.body ?? '{}')['reasoning_effort']).toBe('low');
+
+    requests.length = 0;
+    const gpt4o = await catalog.probe({
+      kind: 'model',
+      providerId: provider.id,
+      draft: {
+        protocol: 'openai',
+        baseUrl,
+        apiKey: 'k',
+        modelKey: 'gpt-4o',
+      },
+    });
+    expect(gpt4o.ok).toBe(true);
+    const gpt4oChat = requests.find((request) => request.url === '/v1/chat/completions');
+    expect(JSON.parse(gpt4oChat?.body ?? '{}')).not.toHaveProperty('reasoning_effort');
   });
 
   it('probes a new (unsaved) image model through the image endpoint', async () => {
