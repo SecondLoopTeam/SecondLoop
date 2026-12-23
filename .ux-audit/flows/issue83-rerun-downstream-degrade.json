@@ -1,0 +1,19 @@
+{
+  "targetType": "web",
+  "name": "issue83-rerun-downstream-degrade",
+  "description": "Issue #83 场景 C「重跑下游」结构变更降级：端口变更演示图（graph 83ab0000，历史 run 83ab0001）在步骤『抓取主页视频点赞数』点『重跑下游』命中 400 step_ports_changed 后，前端呈现大白话横幅（data-rerun-fallback）『本次修改调整了步骤的数据口结构…需要从头完整运行一次才能生效』+ 一键『从头完整运行』按钮（data-rerun-fallback-action=full-run），不再是旧裸红条『步骤端口已变化，请先保存并重跑整图』。画布步骤卡悬浮条与节点详情抽屉底栏两入口共用同一 handleRerun('downstream') 降级路径；本剧本覆盖画布步骤卡入口（抽屉底栏入口已在 R3 动态等价验证）。注意：本剧本不点『从头完整运行』，不触发真实重跑。",
+  "url": "{{baseUrl}}/?graph=83ab0000-0000-4000-8000-0000000000c3&run=83ab0001-0000-4000-8000-0000000000c3",
+  "viewport": { "width": 1280, "height": 800 },
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=83ab0000-0000-4000-8000-0000000000c3&run=83ab0001-0000-4000-8000-0000000000c3" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"fetch-likes\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 500 },
+    { "name": "click-rerun-downstream", "action": "click", "target": "[data-node-id=\"fetch-likes\"] button:has-text(\"重跑下游\")" },
+    { "name": "degrade-settle", "action": "wait", "ms": 1300 },
+    { "name": "degrade-banner-msg", "action": "assert", "expect": { "text": "本次修改调整了步骤的数据口结构" } },
+    { "name": "degrade-full-run-hint", "action": "assert", "expect": { "text": "需要从头完整运行一次才能生效" } },
+    { "name": "full-run-button-visible", "action": "assert", "expect": { "visible": "[data-rerun-fallback-action=\"full-run\"]" }, "screenshot": "viewport" }
+  ]
+}

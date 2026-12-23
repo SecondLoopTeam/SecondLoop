@@ -1,0 +1,15 @@
+{
+  "targetType": "web",
+  "name": "issue83-stale-mark",
+  "description": "Issue #83 §3A 过期产物轻标（靛蓝信息态）：主图 A 切到历史运行『第 9 次』(run 46300b72)，『点赞数报告』与『点赞数Markdown表格』两张产物卡显示靛蓝『定义已更新 · 结果待刷新』(data-definition-stale=true) 轻标，与红色错误/黄色告警区隔，且完整保留旧产物预览内容不清空。",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996&run=46300b72-0ad7-46e7-b252-b1271120353f",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996&run=46300b72-0ad7-46e7-b252-b1271120353f" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "stale-mark-visible", "action": "assert", "expect": { "visible": "[data-definition-stale=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "stale-mark-text", "action": "assert", "expect": { "text": "定义已更新 · 结果待刷新" } },
+    { "name": "old-preview-retained", "action": "assert", "expect": { "text": "马斯克摊牌" } },
+    { "name": "probe", "action": "assert", "probe": ["overlap"] }
+  ]
+}

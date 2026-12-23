@@ -1,0 +1,18 @@
+{
+  "targetType": "web",
+  "name": "issue83-output-fields-editor",
+  "description": "Issue #83 §2『声明输出字段』对称编辑区：主图 A 点步骤『抓取主页视频点赞数』打开节点详情抽屉 →『设置与指令』Tab，存在与『期望输入字段』对称的『声明输出字段』可视化编辑区（data-port-fields-editor=true aria-label=声明输出字段），列出 report 端口字段 videos/account/videos[].link/videos[].likes/videos[].title 均可删除、可新增。",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "open-node-detail", "action": "click", "target": "[data-node-id=\"fetch-likes\"]" },
+    { "name": "detail-settle", "action": "wait", "ms": 800 },
+    { "name": "to-settings-tab", "action": "click", "target": "设置与指令" },
+    { "name": "settings-settle", "action": "wait", "ms": 700 },
+    { "name": "output-fields-editor-visible", "action": "assert", "expect": { "visible": "[data-port-fields-editor=\"true\"][aria-label=\"声明输出字段\"]" }, "screenshot": "viewport" },
+    { "name": "input-fields-editor-visible", "action": "assert", "expect": { "visible": "[data-port-fields-editor=\"true\"][aria-label=\"期望输入字段\"]" } },
+    { "name": "lists-existing-field", "action": "assert", "expect": { "text": "videos[].title" } }
+  ]
+}

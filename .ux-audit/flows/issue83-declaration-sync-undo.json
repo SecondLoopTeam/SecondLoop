@@ -1,0 +1,21 @@
+{
+  "targetType": "web",
+  "name": "issue83-declaration-sync-undo",
+  "description": "Issue #83 §2『仅同步字段声明』确定性秒级对齐 + 一步撤销：主图 A 上打开对齐抽屉点『仅同步字段声明』(data-alignment-action=field-sync)，缺口告警立刻清零（顶栏『0 告警』、抽屉显示『上下游字段已对齐』），点顶栏『撤销上一次修改工作流』一步还原回告警态（『1 告警』）。自清理，运行后草稿回到缺口态。",
+  "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=6bda2c76-b1bc-4e3f-8738-ab44667f7996" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "one-warning-before", "action": "assert", "expect": { "text": "1 告警" } },
+    { "name": "open-alignment-drawer", "action": "click", "target": "[data-topbar-alignment=\"true\"]" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "click-field-sync", "action": "click", "target": "[data-alignment-actions=\"true\"] [data-alignment-action=\"field-sync\"]" },
+    { "name": "sync-settle", "action": "wait", "ms": 1500 },
+    { "name": "zero-warning-after", "action": "assert", "expect": { "text": "0 告警" }, "screenshot": "viewport" },
+    { "name": "aligned-state-text", "action": "assert", "expect": { "text": "上下游字段已对齐" } },
+    { "name": "undo-sync", "action": "click", "target": "button[title=\"撤销上一次修改工作流\"]" },
+    { "name": "undo-settle", "action": "wait", "ms": 1100 },
+    { "name": "one-warning-restored", "action": "assert", "expect": { "text": "1 告警" }, "screenshot": "viewport" }
+  ]
+}

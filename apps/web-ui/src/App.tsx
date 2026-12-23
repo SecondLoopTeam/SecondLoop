@@ -7277,7 +7277,7 @@ export function App() {
           )}
 
           {rerunFallback === null ? null : (
-            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning shadow-lg">
+            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/95 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
               <Icon name="info" size={15} className="mt-0.5 shrink-0" />
               <span className="min-w-0 break-words">{rerunFallback.message}</span>
               <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
