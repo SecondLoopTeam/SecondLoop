@@ -43,6 +43,7 @@ import {
 import type { FlowEdge, FlowHighlight, FlowNode, StepModelBadge } from './graph-to-flow.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasActions } from './canvas-context.js';
+import type { AiEditBadge } from './canvas-context.js';
 import { ArtifactCard } from './ArtifactCard.js';
 import { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
 import type { FlowBox } from './ConcurrencyOverlay.js';
@@ -200,6 +201,12 @@ export interface CanvasProps extends CanvasActions {
    * every card badge-free, which is the state before the model centre existed.
    */
   stepModelBadges?: Readonly<Record<string, StepModelBadge>>;
+  /**
+   * Per-step AI single-step edit badges (Issue #82 WP2B), keyed by step node id. The shell
+   * derives them from `GET /step-edit-tasks?graphId=` so a refresh restores the badge without
+   * the drawer open. Omitted keeps every card badge-free.
+   */
+  aiEditByNode?: Readonly<Record<string, AiEditBadge>>;
 }
 
 interface CanvasSurfaceProps extends CanvasProps {
@@ -275,6 +282,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onRerun,
     onAbort,
     onSteer,
+    onRuntimeSteer,
     onDecision,
     onOpenTrace,
     onOpenAgent,
@@ -312,6 +320,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onFreezeList,
     frozenListIds,
     stepModelBadges,
+    aiEditByNode,
   } = props;
 
   // The node an in-flight connection was dragged from, so every candidate card can report
@@ -900,6 +909,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onRerun,
       onAbort,
       onSteer,
+      onRuntimeSteer,
       onDecision,
       onOpenTrace,
       onOpenAgent,
@@ -929,6 +939,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       // badges do, so a step card and its ×N badge can never disagree.
       ...(nodeItems === undefined ? {} : { nodeItems }),
       ...(frozenListIds === undefined ? {} : { frozenListIds }),
+      ...(aiEditByNode === undefined ? {} : { aiEditByNode }),
       runId: run?.runId ?? null,
       runStatus: run?.status,
       lod,
@@ -947,6 +958,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onRerun,
       onAbort,
       onSteer,
+      onRuntimeSteer,
       onDecision,
       onOpenTrace,
       onOpenAgent,
@@ -986,6 +998,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       nodeItems,
       frozenListIds,
       onFreezeList,
+      aiEditByNode,
+      onRuntimeSteer,
     ],
   );
 

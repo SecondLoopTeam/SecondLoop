@@ -37,6 +37,24 @@ export interface DecisionOptions {
 /** How much of the graph a re-run covers. */
 export type RerunScope = 'single' | 'downstream';
 
+/**
+ * The four AI single-step edit badge states (Issue #82 WP2B / 2A).
+ *
+ * Kept separate from the run status: a card can be running a step *and* carrying an AI edit
+ * task, and the two must never be rendered through the same slot (the badge never touches the
+ * card's ring/border/ground, which stay the run state's). `ready` is the clickable「修改待确认」
+ * state; the rest are informational.
+ */
+export type AiEditBadgeState = 'editing' | 'repairing' | 'ready' | 'incomplete';
+
+export interface AiEditBadge {
+  state: AiEditBadgeState;
+  /** Repair round, only meaningful for `repairing` (第 N 轮). */
+  round: number;
+  /** The task this badge points at, so a click can focus the exact task. */
+  taskId: string;
+}
+
 export interface CanvasActions {
   /**
    * Re-run one node. `single` recomputes just that node and marks downstream dirty without
@@ -51,6 +69,14 @@ export interface CanvasActions {
   /** Opens the step's config drawer. */
   /** Opens the node-scoped agent panel. */
   onOpenAgent(nodeId: string): void;
+  /**
+   * Send a temporary, run-scoped correction to one node (「只改本次结果」).
+   *
+   * Distinct from `onSteer`: this rides the `/workbench/agent` runtime short route, which does
+   * not require an active job, so it works while the run is `queued` or `waiting_approval` too.
+   * Optional so a shell that has not wired it still renders the entry as unavailable.
+   */
+  onRuntimeSteer?(nodeId: string, instruction: string): void;
   /** Opens the full-screen review modal for an artifact awaiting a decision. */
   onOpenReview(nodeId: string): void;
   /** Opens the Live View login drawer for a step parked on a `browser_login` checkpoint. */
@@ -183,6 +209,12 @@ export interface CanvasRuntimeValue extends CanvasActions {
   nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
   /** Frozen list ids by artifact node id, for the 「已冻结」 card badge. */
   frozenListIds?: Readonly<Record<string, string>>;
+  /**
+   * Per-node AI single-step edit badge state (Issue #82 WP2B), keyed by step node id. Only the
+   * running/ready AI tasks appear here; a card draws the badge in its subtitle/corner without
+   * ever touching the run-state ring/border/ground.
+   */
+  aiEditByNode?: Readonly<Record<string, AiEditBadge>>;
   /** Diagnostics of the last applied mutation batch, shown under the canvas. */
   diagnostics: readonly TypeDiagnostic[];
 }

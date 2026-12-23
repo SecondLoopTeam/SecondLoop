@@ -145,6 +145,17 @@ export interface NodeDetailDrawerProps {
   /** Human relay: replace a failed step's output with operator-supplied content. */
   onRelay?(nodeId: string, payload: RelayPayload): Promise<void> | void;
   onSteer(nodeId: string, instruction: string): void;
+  /**
+   * Open (or focus) the single-step AI edit drawer for this step (Issue #82 WP2B). Shown as the
+   * always-visible「✨ AI 修改此步」button in the drawer header, on every tab.
+   */
+  onOpenAgent?(nodeId: string): void;
+  /**
+   * Send a temporary, run-scoped correction (「只改本次结果」) through the `/workbench/agent`
+   * runtime short route, so it works while queued/running/waiting_approval. Distinct from
+   * `onSteer`, which requires an active job.
+   */
+  onRuntimeSteer?(nodeId: string, instruction: string): void;
   onAbort(nodeId: string): void;
   onLoadPreview(nodeId: string): void;
   onReplaceArtifact(nodeId: string, file: File): void;
@@ -454,7 +465,15 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
 
   return (
     <>
-      <StepHeader node={node} source={source} status={status} onClose={props.onClose} onPropose={props.onPropose} />
+      <StepHeader
+        node={node}
+        source={source}
+        status={status}
+        onClose={props.onClose}
+        onPropose={props.onPropose}
+        onOpenAgent={props.onOpenAgent}
+        readOnly={props.readOnly}
+      />
       {skillUnavailable ? (
         <div
           data-skill-unavailable-notice="true"
@@ -534,6 +553,8 @@ function StepHeader(props: {
   status: StepStatusKey;
   onClose(): void;
   onPropose(mutations: GraphMutation[], label: string): void;
+  onOpenAgent?(nodeId: string): void;
+  readOnly?: boolean;
 }) {
   const { node, onPropose } = props;
   const [name, setName] = useState(node.label);
@@ -587,6 +608,18 @@ function StepHeader(props: {
             <StatusPill status={props.status} />
           </div>
         </div>
+        {props.onOpenAgent === undefined || props.readOnly === true ? null : (
+          <button
+            type="button"
+            data-node-header-agent="true"
+            title="用 AI 修改此步骤"
+            onClick={() => props.onOpenAgent?.(node.id)}
+            className="flex h-7 shrink-0 items-center gap-1 rounded-lg border border-accent-solid bg-accent-solid px-2 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover"
+          >
+            <Icon name="auto_awesome" size={14} />
+            AI 修改此步
+          </button>
+        )}
         <CloseButton onClose={props.onClose} />
       </div>
     </div>
@@ -646,9 +679,21 @@ function StepOverview(
   const sendSteer = (): void => {
     const text = steer.trim();
     if (text === '') return;
-    props.onSteer(node.id, text);
+    // Runtime short route — works for queued/running/waiting_approval, unlike /steer.
+    props.onRuntimeSteer?.(node.id, text);
     setSteer('');
   };
+
+  // 「只改本次结果」is offered whenever a run is active (queued/running/waiting_approval), the
+  // same window the old ConverseBlock used, but delivered through /workbench/agent so the
+  // queued/waiting_approval cases work instead of 409ing on the active-job /steer route.
+  const runStatusForSteer = props.run?.status;
+  const runtimeSteerAvailable =
+    props.readOnly !== true &&
+    props.onRuntimeSteer !== undefined &&
+    (runStatusForSteer === 'queued' ||
+      runStatusForSteer === 'running' ||
+      runStatusForSteer === 'waiting_approval');
 
   const concurrencyLane = laneForStep(graph, node.id);
   const itemsResponse = props.itemsByNode?.[node.id];
@@ -825,23 +870,46 @@ function StepOverview(
           >
             {streamText !== '' ? streamText : '正在执行…'}
           </div>
-          <form
-            className="flex items-center gap-1.5 border-t border-border bg-surface px-space-md py-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              sendSteer();
-            }}
-          >
+        </div>
+      ) : null}
+
+      {runtimeSteerAvailable ? (
+        <div
+          className="space-y-1.5 rounded-xl border border-border bg-surface-raised p-space-md"
+          data-runtime-steer="true"
+        >
+          <div className="font-label-md text-label-md text-text-primary">向本次运行发送临时纠偏</div>
+          <p className="font-label-sm text-label-sm text-text-muted" data-runtime-steer-hint="true">
+            {runStatusForSteer === 'waiting_approval'
+              ? '该步骤待审批，已发送的纠偏将在其继续执行时生效'
+              : '仅影响本次运行，不修改流程模板'}
+          </p>
+          <div className="flex items-center gap-1.5">
             <input
               value={steer}
               onChange={(event) => setSteer(event.target.value)}
-              placeholder="插话纠偏：告诉这一步要改什么"
+              placeholder="告诉这一步本次要怎么调整"
               className={INPUT_CLASS}
             />
-            <button type="submit" className={PRIMARY_BTN} disabled={steer.trim() === ''}>
-              纠偏
+            <button
+              type="button"
+              className={PRIMARY_BTN}
+              disabled={steer.trim() === ''}
+              onClick={sendSteer}
+            >
+              发送纠偏
             </button>
-          </form>
+          </div>
+          {props.error === null || props.error === undefined ? null : (
+            <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+              {props.error}
+            </p>
+          )}
+          {props.notice === null || props.notice === undefined ? null : (
+            <p className="rounded-lg bg-success-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-success-ink">
+              {props.notice}
+            </p>
+          )}
         </div>
       ) : null}
 
@@ -1116,8 +1184,6 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
           <SecretReferenceHint texts={[prompt]} secretKeys={props.secretParamKeys ?? []} />
         </section>
       )}
-
-      <ConverseBlock {...props} node={node} />
     </div>
   );
 }
@@ -1621,8 +1687,6 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           ) : null}
         </section>
       ) : null}
-
-      <ConverseBlock {...props} node={node} />
     </div>
   );
 }
@@ -1651,105 +1715,6 @@ function profileStatusLabel(status: string): string {
   if (status === 'expired') return '已过期';
   if (status === 'revoked') return '需重新登录';
   return '未登录';
-}
-
-const ACTIVE_RUN_STATUSES: readonly RunView['status'][] = [
-  'queued',
-  'running',
-  'waiting_approval',
-];
-
-function ConverseBlock(props: NodeDetailDrawerProps & { node: StepNode }) {
-  const { node } = props;
-  const [instruction, setInstruction] = useState('');
-  const [mode, setMode] = useState<'design' | 'runtime'>('design');
-  const runActive = props.run !== null && ACTIVE_RUN_STATUSES.includes(props.run.status);
-  const activeMode: 'design' | 'runtime' = runActive ? mode : 'design';
-  const placeholder =
-    activeMode === 'runtime'
-      ? '描述本次运行想怎么调整这一步…'
-      : '描述你想如何修改这一步…';
-  const send = (): void => {
-    const text = instruction.trim();
-    if (text === '' || props.busy === true) return;
-    props.onConverse(text, activeMode);
-    setInstruction('');
-  };
-  return (
-    <section className="space-y-1.5 border-t border-border/60 pt-space-md">
-      <label className="block font-label-md text-label-md text-text-primary">让助手微调此步骤</label>
-      <div
-        role="group"
-        aria-label="微调范围"
-        data-converse-mode="true"
-        className="grid grid-cols-2 rounded-lg border border-border bg-surface-sunken p-0.5"
-      >
-        <button
-          type="button"
-          aria-pressed={activeMode === 'design'}
-          data-converse-mode-button="design"
-          onClick={() => setMode('design')}
-          className={
-            activeMode === 'design'
-              ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
-              : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary'
-          }
-        >
-          改流程模板
-        </button>
-        <button
-          type="button"
-          aria-pressed={activeMode === 'runtime'}
-          aria-disabled={!runActive}
-          disabled={!runActive}
-          data-converse-mode-button="runtime"
-          onClick={() => {
-            if (runActive) setMode('runtime');
-          }}
-          className={
-            activeMode === 'runtime'
-              ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
-              : 'h-7 rounded-md font-label-md text-label-md text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:text-text-secondary'
-          }
-        >
-          只改本次结果
-        </button>
-      </div>
-      {runActive ? null : (
-        <p className="font-label-sm text-label-sm text-text-muted" data-converse-runtime-hint="true">
-          当前没有正在进行的运行，启动运行后可只改本次结果
-        </p>
-      )}
-      <textarea
-        rows={2}
-        value={instruction}
-        onChange={(event) => setInstruction(event.target.value)}
-        placeholder={placeholder}
-        data-converse-input="true"
-        className={TEXTAREA_CLASS}
-      />
-      {props.error === undefined || props.error === null ? null : (
-        <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
-          {props.error}
-        </p>
-      )}
-      {props.notice === undefined || props.notice === null ? null : (
-        <p className="rounded-lg bg-success-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-success-ink">
-          {props.notice}
-        </p>
-      )}
-      <div className="flex items-center justify-end">
-        <button
-          type="button"
-          className={PRIMARY_BTN}
-          disabled={props.busy === true || instruction.trim() === ''}
-          onClick={send}
-        >
-          {props.busy === true ? '发送中…' : '发送'}
-        </button>
-      </div>
-    </section>
-  );
 }
 
 function StepHistory(props: {

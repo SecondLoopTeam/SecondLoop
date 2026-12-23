@@ -16,7 +16,9 @@ export type NodeAction =
   | { kind: 'copy'; nodeId: string }
   | { kind: 'delete'; nodeId: string }
   | { kind: 'toggleApproval'; nodeId: string; next: boolean }
-  | { kind: 'toggleDeliverable'; nodeId: string; next: boolean };
+  | { kind: 'toggleDeliverable'; nodeId: string; next: boolean }
+  /** Open (or focus) the single-step AI edit drawer for this step (Issue #82). */
+  | { kind: 'openAgent'; nodeId: string };
 
 /**
  * The slice of a graph node the menu needs to decide which items to show.

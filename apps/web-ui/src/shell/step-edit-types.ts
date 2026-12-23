@@ -158,6 +158,13 @@ function stageKeyForPhase(phase: StepEditPhase): StepEditStageKey {
     case 'finalizing':
     case 'ready':
       return 'ready';
+    // Terminal/stop phases (the backend tags the terminal event with them, P2-3). A `stage`
+    // event never carries these — they arrive as `failed`/`stopped`/`paused` kinds — but the
+    // switch must stay exhaustive over `StepEditPhase`, so map them to the validating row.
+    case 'failed':
+    case 'stopped':
+    case 'paused_repair':
+      return 'validating';
   }
 }
 

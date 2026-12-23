@@ -159,6 +159,21 @@ export function loadStepEditTask(
   );
 }
 
+/** Stop a task from outside the drawer (the canvas mini capsule's own stop button). */
+export function stopStepEditTask(
+  taskId: string,
+  basePath = DEFAULT_BASE_PATH,
+  token = operatorToken(),
+): Promise<void> {
+  return requestVoid(
+    basePath,
+    token,
+    `/step-edit-tasks/${encodeURIComponent(taskId)}/stop`,
+    'POST',
+    {},
+  );
+}
+
 function isStepEditStreamEvent(value: unknown): value is StepEditStreamEvent {
   if (typeof value !== 'object' || value === null) return false;
   const candidate = value as Record<string, unknown>;

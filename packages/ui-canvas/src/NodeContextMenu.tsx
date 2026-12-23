@@ -56,6 +56,11 @@ export function menuItemsForNode(
   if (node.nodeType === 'step') {
     items.push(
       {
+        key: 'open-agent',
+        label: '✨ 用 AI 修改此步骤',
+        run: () => emit({ kind: 'openAgent', nodeId: node.id }),
+      },
+      {
         key: 'run',
         label: '单步运行',
         shortcut: SHORTCUT_ENTER,

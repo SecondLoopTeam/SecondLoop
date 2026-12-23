@@ -309,8 +309,11 @@ export { useWorkbench } from './useWorkbench.js';
 export type { WorkbenchApi, WorkbenchDraftState } from './useWorkbench.js';
 
 export { CanvasRuntimeContext } from './canvas-context.js';
+export { AiEditBadgeChip, aiEditBadgeClass, aiEditBadgeLabel } from './ai-edit-badge.js';
 export { ReactFlowProvider } from '@xyflow/react';
 export type {
+  AiEditBadge,
+  AiEditBadgeState,
   CanvasActions,
   CanvasRuntimeValue,
   DecisionOptions,

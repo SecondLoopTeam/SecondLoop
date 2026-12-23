@@ -8,6 +8,7 @@ import { describeSkipReason, formatCost, formatDuration, toolActionSummary } fro
 import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
+import { AiEditBadgeChip } from './ai-edit-badge.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import {
@@ -233,6 +234,20 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     else runtime.onSelectNode(id);
   };
   const fieldGap = data.typeState === 'warning';
+  // The AI single-step edit badge for this node (Issue #82 WP2B). It rides the subtitle/corner
+  // and never the card's ring/border/ground, which stay the run state's — so「AI 修改中」can
+  // never be mistaken for「运行中」.
+  const aiEdit = runtime.aiEditByNode?.[id];
+  const runStatus = runtime.runStatus;
+  const runtimeSteerVisible =
+    lod !== 'overview' &&
+    runtime.readOnly !== true &&
+    runtime.onRuntimeSteer !== undefined &&
+    (runStatus === 'queued' || runStatus === 'running' || runStatus === 'waiting_approval');
+  const runtimeSteerHint =
+    runStatus === 'waiting_approval'
+      ? '该步骤待审批，纠偏将在其继续执行时生效'
+      : '仅影响本次运行，不修改流程模板';
   const missingField = (data.inputPorts ?? [])
     .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))
     .find((key) => key.trim() !== '');
@@ -314,7 +329,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const submitSteer = useCallback(() => {
     const text = instruction.trim();
     if (text.length === 0) return;
-    runtime.onSteer(id, text);
+    // Runtime short route — works for queued/running/waiting_approval, unlike /steer.
+    runtime.onRuntimeSteer?.(id, text);
     setInstruction('');
     setSteering(false);
   }, [id, instruction, runtime]);
@@ -531,6 +547,16 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               label="查看详情"
               onClick={() => runtime.onSelectNode(id)}
             />
+            {runtime.readOnly === true ? null : (
+              <>
+                <FloatingDivider />
+                <FloatingAction
+                  icon="auto_awesome"
+                  label="AI 修改"
+                  onClick={() => runtime.onOpenAgent(id)}
+                />
+              </>
+            )}
             {browserLogin ? (
               <>
                 <FloatingDivider />
@@ -585,6 +611,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
               <ModelBadgeChip badge={data.modelBadge} />
             ) : null}
+            {aiEdit === undefined ? null : (
+              <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
+            )}
           </div>
           {fromCache ? (
             <span
@@ -665,45 +694,12 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             <div className="nodrag nopan flex items-center gap-2 pt-0.5">
               <button
                 type="button"
-                className="h-7 flex-1 rounded-[6px] border border-border-step bg-card-artifact font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
-                onClick={() => setSteering((open) => !open)}
-              >
-                软纠偏
-              </button>
-              <button
-                type="button"
-                className="h-7 flex-1 rounded-[6px] border border-step-fail-border bg-danger-soft font-label-md text-label-md text-danger-ink hover:bg-danger-solid hover:text-white"
+                className="h-7 w-full rounded-[6px] border border-step-fail-border bg-danger-soft font-label-md text-label-md text-danger-ink hover:bg-danger-solid hover:text-white"
                 onClick={() => runtime.onAbort(id)}
               >
                 中止
               </button>
             </div>
-          ) : null}
-          {detailed && steering ? (
-            <form
-              className="nodrag nopan nowheel flex items-center gap-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                submitSteer();
-              }}
-            >
-              <ChatTextarea
-                value={instruction}
-                onChange={setInstruction}
-                onSubmit={submitSteer}
-                placeholder="软纠偏指令"
-                ariaLabel="软纠偏指令"
-                maxHeight={72}
-                className="min-h-7 min-w-0 flex-1 resize-none rounded-[4px] border border-border-step bg-card-artifact px-1.5 py-0.5 font-label-sm text-label-sm"
-              />
-              <button
-                type="submit"
-                disabled={instruction.trim() === ''}
-                className="h-7 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
-              >
-                发送
-              </button>
-            </form>
           ) : null}
         </div>
       ) : status === 'bad' ? (
@@ -779,6 +775,52 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         <p className="line-clamp-3 rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
           {errorText}
         </p>
+      ) : null}
+
+      {/* 「只改本次结果」— a run-scoped temporary correction, distinct from the AI template edit.
+          Rides /workbench/agent so it works while queued / running / waiting_approval. */}
+      {runtimeSteerVisible ? (
+        <div className="nodrag nopan flex flex-col gap-1" data-runtime-steer="true">
+          {steering ? (
+            <form
+              className="flex items-center gap-1"
+              onSubmit={(event) => {
+                event.preventDefault();
+                submitSteer();
+              }}
+            >
+              <ChatTextarea
+                value={instruction}
+                onChange={setInstruction}
+                onSubmit={submitSteer}
+                placeholder="只改本次结果：告诉这一步本次要怎么调整"
+                ariaLabel="临时纠偏指令"
+                maxHeight={72}
+                className="min-h-7 min-w-0 flex-1 resize-none rounded-[4px] border border-border-step bg-card-artifact px-1.5 py-0.5 font-label-sm text-label-sm"
+              />
+              <button
+                type="submit"
+                disabled={instruction.trim() === ''}
+                className="h-7 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
+              >
+                发送纠偏
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              data-runtime-steer-open="true"
+              className="flex h-6 w-fit items-center gap-1 rounded-[6px] border border-border-step bg-card-artifact px-2 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
+              onClick={() => setSteering(true)}
+            >
+              <CardIcon name="bolt" size={12} />
+              只改本次结果（临时纠偏）
+            </button>
+          )}
+          <p className="font-label-sm text-label-sm text-text-muted" data-runtime-steer-hint="true">
+            {runtimeSteerHint}
+          </p>
+        </div>
       ) : null}
 
       {browserLogin ? (
