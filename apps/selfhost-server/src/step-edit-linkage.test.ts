@@ -895,6 +895,83 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
     return { ...graph, nodes };
   }
 
+  /**
+   * Baseline whose only gap is an element-fanout contract: the list artifact's
+   * `elementType.requiredFields` omits `likes`, while the consuming step's input element type
+   * requires it. Root is the list artifact so both the artifact and the downstream step are
+   * editable (both a legit artifact补齐 and a delete-the-downstream-requirement bypass are in scope).
+   */
+  function elementGapGraph(): GraphIR {
+    return {
+      graphId: 'g-element',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'videos-list',
+          nodeType: 'artifact',
+          label: '视频列表',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single', requiredFields: { link: 'string' } },
+          },
+          sourceInput: { value: 'x' },
+        },
+        {
+          id: 'consume',
+          nodeType: 'step',
+          label: '消费视频',
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+          inputs: [
+            {
+              slot: 'item',
+              label: 'item',
+              required: true,
+              dataType: {
+                media: 'json',
+                cardinality: 'single',
+                elementType: {
+                  media: 'json',
+                  cardinality: 'single',
+                  requiredFields: { link: 'string', likes: 'number' },
+                },
+              },
+            },
+          ],
+          outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+          config: {},
+        },
+        { id: 'result', nodeType: 'artifact', label: '结果', dataType: { media: 'json', cardinality: 'single' } },
+      ],
+      edges: [
+        { id: 'ee1', source: 'videos-list', target: 'consume', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+        { id: 'ee2', source: 'consume', target: 'result', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      ],
+    };
+  }
+
+  /** Issue graph with a deliberate node.outputs / variant.outputs drift to exercise planStepOutputSync. */
+  function driftGraph(): GraphIR {
+    const base = issueGraph();
+    const nodes = base.nodes.map((node) => {
+      if (node.id !== 'fetch-likes' || node.nodeType !== 'step') return node;
+      const outputs = [
+        {
+          ...videosOut,
+          dataType: {
+            ...videosOut.dataType,
+            requiredFields: { ...videosOut.dataType.requiredFields, 'videos[].id': 'string' as const },
+          },
+        },
+      ];
+      return { ...node, outputs };
+    });
+    return { ...base, nodes };
+  }
+
   function artifactOf(graph: GraphIR, id: string) {
     const node = graph.nodes.find((candidate) => candidate.id === id);
     if (node === undefined || node.nodeType !== 'artifact') throw new Error(`artifact ${id} missing`);
@@ -1371,6 +1448,322 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
         expect(calls).toBe(1);
         expect(harness.saved).toHaveLength(1);
         expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('blocks an alignment bypass that deletes elementType.requiredFields (P2-1 element fanout)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const DROP_ELEMENT = {
+        summary: '删掉下游元素类型字段声明来消除缺口',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'consume',
+            patch: {
+              inputs: [
+                { slot: 'item', label: 'item', required: true, dataType: { media: 'json', cardinality: 'single' } },
+              ],
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(DROP_ELEMENT), usage: emptyUsage };
+          },
+        },
+        { graph: elementGapGraph() },
+      );
+      try {
+        expect(fieldWarningCount(elementGapGraph())).toBe(1);
+        const task = await createTask(harness, {
+          nodeId: 'videos-list',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(String((pausedEvent?.payload as { reason?: string }).reason)).toContain('不得通过删除已有字段声明来消除缺口');
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('applies a legit elementType real补齐 that preserves existing elementType declarations', async () => {
+    await withDb(async (db) => {
+      const GOOD_ELEMENT = {
+        summary: '真实补齐元素类型字段',
+        mutations: [
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'videos-list',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              elementType: {
+                media: 'json',
+                cardinality: 'single',
+                requiredFields: { link: 'string', likes: 'number' },
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(GOOD_ELEMENT), usage: emptyUsage }),
+        },
+        { graph: elementGapGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'videos-list',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(harness.saved).toHaveLength(1);
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        // The artifact's elementType now declares `likes` too, and the step input is untouched.
+        expect(artifactOf(harness.saved[0]!.graph, 'videos-list').dataType.elementType?.requiredFields).toEqual({
+          link: 'string',
+          likes: 'number',
+        });
+        expect(findNode(harness.saved[0]!.graph, 'consume').inputs[0]?.dataType.elementType?.requiredFields).toEqual({
+          link: 'string',
+          likes: 'number',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit forkSkillVariant fix (dual-channel snapshot)', async () => {
+    await withDb(async (db) => {
+      const FORK_FIX = {
+        summary: 'fork 保留字段并补产物',
+        mutations: [
+          {
+            kind: 'forkSkillVariant',
+            nodeId: 'fetch-likes',
+            skillMarkdown: '# scraper v2',
+            inputs: [md('in')],
+            outputs: [videosOut],
+          },
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(FORK_FIX), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        expect(findNode(harness.saved[0]!.graph, 'fetch-likes').skillRef?.variant?.outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit updateStep.patch.variant fix through planStepOutputSync', async () => {
+    await withDb(async (db) => {
+      const VARIANT_FIX = {
+        summary: '改 variant 正文并补产物',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'fetch-likes',
+            patch: {
+              variant: {
+                baseSkillId: 'scraper',
+                baseSkillVersion: '1.0.0',
+                variantId: 'fetch-likes-variant',
+                skillMarkdown: '# scraper v3',
+                inputs: [md('in')],
+                outputs: [videosOut],
+                scripts: { 'build_report.mjs': 'export const rows = [];' },
+              },
+            },
+          },
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(VARIANT_FIX), usage: emptyUsage }),
+        },
+        { graph: driftGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit scriptsPatches-only step change alongside an artifact补齐', async () => {
+    await withDb(async (db) => {
+      const SCRIPTS_FIX = {
+        summary: '只在脚本上改上游，产物真实补齐',
+        mutations: [
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+        scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(SCRIPTS_FIX), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        // The synthesized fork preserved the step's declared ports.
+        expect(findNode(harness.saved[0]!.graph, 'fetch-likes').skillRef?.variant?.outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('repairs an in-subtree node-kind mismatch instead of silently dropping it (P2-2)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const MISMATCH_THEN_CLEAN = () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            summary: '错误地把 updateArtifactType 指向 step',
+            mutations: [
+              { kind: 'updateArtifactType', nodeId: 'to-markdown-table', dataType: { media: 'json', cardinality: 'single' } },
+              { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } },
+            ],
+          };
+        }
+        return { summary: '正确原地改标签', mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }] };
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(MISMATCH_THEN_CLEAN()), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '把表格步骤名字改成生成表格 v2',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(2);
+        expect(applied.status).toBe('applied');
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('repair_round');
+        const appliedEvent = events.find((event) => event.kind === 'applied');
+        const appliedMutations = (appliedEvent?.payload as { mutations?: Array<{ kind: string; nodeId?: string }> }).mutations ?? [];
+        expect(appliedMutations.some((mutation) => mutation.kind === 'updateArtifactType')).toBe(false);
       } finally {
         await harness.close();
       }

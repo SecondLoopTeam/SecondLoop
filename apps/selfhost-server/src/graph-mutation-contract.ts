@@ -152,6 +152,24 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
 ];
 
 /**
+ * The mutation-shape lines a prompt should show for one scope.
+ *
+ * A subtree linkage edit may only use `SUBTREE_MUTATION_KINDS`, so showing it the
+ * add/remove/connect/setBlackboard/promote shapes contradicts `SUBTREE_LINKAGE_RULES` and
+ * tempts the model into verbs that will be rejected. Filter by the shape's own `kind` so the
+ * prompt and the validator agree; graph/node scopes keep the full list.
+ */
+export function graphMutationShapesForScope(
+  scopeKind: 'graph' | 'node' | 'subtree',
+): readonly string[] {
+  if (scopeKind !== 'subtree') return GRAPH_MUTATION_SHAPES;
+  return GRAPH_MUTATION_SHAPES.filter((shape) => {
+    const match = /"kind":"([a-zA-Z]+)"/u.exec(shape);
+    return match !== null && SUBTREE_MUTATION_KINDS.has(match[1] ?? '');
+  });
+}
+
+/**
  * The invariants a proposal must satisfy; shared verbatim by both prompts.
  *
  * Deliberately unordered (`-`) and free of any streaming-only tool name: `agent.ts` is a

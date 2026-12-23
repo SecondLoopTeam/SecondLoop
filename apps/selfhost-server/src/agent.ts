@@ -68,7 +68,7 @@ import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
-  GRAPH_MUTATION_SHAPES,
+  graphMutationShapesForScope,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
   SUBTREE_LINKAGE_RULES,
@@ -1940,13 +1940,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     ...(params.scope.kind === 'subtree' ? [SSubtreeScriptRules, ''] : []),
     ...(params.scope.kind === 'subtree' ? ['Subtree linkage rules:', ...SUBTREE_LINKAGE_RULES, ''] : []),
     'Mutation shapes you may use:',
-    ...(params.scope.kind === 'subtree'
-      ? GRAPH_MUTATION_SHAPES.filter(
-          (shape) =>
-            !shape.includes('"kind":"promoteVariantToSkill"') &&
-            !shape.includes('"kind":"exportLightToSkill"'),
-        )
-      : GRAPH_MUTATION_SHAPES),
+    ...graphMutationShapesForScope(params.scope.kind),
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
@@ -1966,9 +1960,13 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '- Wire each link as: entry artifact → step (artifact→step, slot = the step input port) → output artifact (step→artifact, slot = the step output port).',
     '- Browser steps: do NOT write a "no login" / "must not log in" prohibition into a step\'s `objective` unless the operator explicitly demands it. At runtime a login wall pauses the step for a human to log in and then continues; baking in that prohibition only deadlocks the step at the wall.',
     '',
-    'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
-    renderGraphMutationExample(),
-    '',
+    ...(params.scope.kind === 'subtree'
+      ? []
+      : [
+          'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
+          renderGraphMutationExample(),
+          '',
+        ]),
     ...(repair === undefined
       ? []
       : [
@@ -2122,6 +2120,7 @@ export function detectSubtreeScopeViolation(
       : subtreeEditableNodeIds(options.graph, scope.rootNodeId);
   const forbidden: string[] = [];
   const outOfScopeTargets: string[] = [];
+  const kindMismatches: string[] = [];
   for (const mutation of mutations) {
     if (typeof mutation !== 'object' || mutation === null) continue;
     const kind = (mutation as { kind?: unknown }).kind;
@@ -2135,6 +2134,16 @@ export function detectSubtreeScopeViolation(
     if (typeof target !== 'string' || target.trim() === '' || !editable.has(target)) {
       const label = typeof target === 'string' && target.trim() !== '' ? `「${target}」` : '（缺少 nodeId）';
       outOfScopeTargets.push(`${kind}${label}`);
+      continue;
+    }
+    // In-subtree but the verb does not fit the target's node kind (e.g. updateArtifactType on a
+    // step, updateStep on an artifact). `sanitizeMutations` would silently drop it; instead this
+    // is a repair-worthy shape error so the model does not keep a half-applied batch.
+    if (options.graph !== undefined && !mutationFitsNodeType(options.graph, target, kind)) {
+      const required = mutationTargetNodeType(kind);
+      kindMismatches.push(
+        `${kind} 目标「${target}」类型不匹配（该操作只能作用于${required === 'step' ? '步骤' : '产物'}节点）`,
+      );
     }
   }
   const outOfScopeScripts: string[] = [];
@@ -2146,13 +2155,19 @@ export function detectSubtreeScopeViolation(
       if (!editable.has(nodeId.trim())) outOfScopeScripts.push(nodeId.trim());
     }
   }
-  if (forbidden.length === 0 && outOfScopeTargets.length === 0 && outOfScopeScripts.length === 0) {
+  if (
+    forbidden.length === 0 &&
+    outOfScopeTargets.length === 0 &&
+    outOfScopeScripts.length === 0 &&
+    kindMismatches.length === 0
+  ) {
     return null;
   }
   const parts: string[] = [];
   if (forbidden.length > 0) parts.push(`禁止的图级结构改动：${forbidden.join('、')}`);
   if (outOfScopeTargets.length > 0) parts.push(`越权修改子树外节点：${outOfScopeTargets.join('、')}`);
   if (outOfScopeScripts.length > 0) parts.push(`越权修改子树外脚本：${outOfScopeScripts.join('、')}`);
+  if (kindMismatches.length > 0) parts.push(`动词与节点类型不匹配：${kindMismatches.join('、')}`);
   return `子树对齐只允许原地更新根「${scope.rootNodeId}」及其下游子图内的已有节点（updateStep / updateArtifactType / forkSkillVariant / setApproval / setSourceInput），不得改动上游或无关旁路节点，也不得新增/删除节点、改连线或改黑板。本轮提交存在：${parts.join('；')}。请只在该子树内原地更新：用 updateArtifactType 给产物补 requiredFields、用 updateStep 补下游 inputs，并同步更新已有自动化脚本。`;
 }
 

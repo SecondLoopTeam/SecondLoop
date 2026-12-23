@@ -2009,4 +2009,15 @@ describe('buildSystemPrompt — subtree scope line (Issue #83)', () => {
     expect(prompt).toContain('下游子图');
     expect(prompt).toContain('严禁修改上游');
   });
+
+  it('lists only the allowed in-place mutation shapes for a subtree scope', () => {
+    const prompt = buildSystemPrompt({ kind: 'subtree', rootNodeId: 's1', editableNodeIds: [] });
+    expect(prompt).toContain('"kind":"updateStep"');
+    expect(prompt).toContain('"kind":"updateArtifactType"');
+    expect(prompt).toContain('"kind":"forkSkillVariant"');
+    for (const forbidden of ['"kind":"addArtifact"', '"kind":"addStep"', '"kind":"connect"', '"kind":"disconnect"', '"kind":"removeNode"', '"kind":"setBlackboard"']) {
+      expect(prompt).not.toContain(forbidden);
+    }
+    expect(prompt).not.toContain('端到端最小示例');
+  });
 });

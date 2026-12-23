@@ -1554,6 +1554,20 @@ describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
     expect(patchViolation).not.toBeNull();
     expect(patchViolation).toContain('越权修改子树外脚本');
     expect(patchViolation).toContain('entry');
+    // In-subtree verb that does not fit the target node kind is a repair-worthy shape error too.
+    const kindMismatch = detectSubtreeScopeViolation(
+      [
+        { kind: 'updateArtifactType', nodeId: 's2', dataType: { media: 'json', cardinality: 'single' } },
+        { kind: 'updateStep', nodeId: 'a1', patch: { label: 'x' } },
+        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+      ],
+      SUBTREE_SCOPE,
+      { graph: SUBTREE_GRAPH },
+    );
+    expect(kindMismatch).not.toBeNull();
+    expect(kindMismatch).toContain('动词与节点类型不匹配');
+    expect(kindMismatch).toContain('updateArtifactType');
+    expect(kindMismatch).toContain('updateStep');
     // The sanitizer still filters them out for safety; the round-level gate above is what fails.
     const result = sanitizeMutations(rawMutations, SUBTREE_GRAPH, SUBTREE_SCOPE);
     expect(result.map((mutation) => (mutation as { nodeId?: string }).nodeId)).toEqual(['s1']);
@@ -1636,6 +1650,36 @@ describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
     expect(reasons[0]).toContain('entry');
     expect(reasons[0]).toContain('越权修改子树外脚本');
     expect(reasons[0]).toContain('s_side');
+  });
+
+  it('runBuildAgent rejects an in-subtree node-kind mismatch instead of silently dropping it', async () => {
+    const reasons: string[] = [];
+    const result = await runBuildAgent({
+      llmGateway: {
+        invokeFastNode: async () => ({
+          outputText: JSON.stringify({
+            summary: '类型不匹配',
+            mutations: [
+              { kind: 'updateArtifactType', nodeId: 's2', dataType: { media: 'json', cardinality: 'single' } },
+              { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+            ],
+          }),
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 0, modelCalls: 1 },
+        }),
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: SUBTREE_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: SUBTREE_SCOPE,
+      instruction: '对齐字段',
+      onValidation: (_round, ok, _conflicts, reason) => {
+        if (!ok && reason !== undefined) reasons.push(reason);
+      },
+    });
+    expect(result.status).toBe('paused_duplicate');
+    expect(reasons[0]).toContain('动词与节点类型不匹配');
+    expect(reasons[0]).toContain('updateArtifactType');
   });
 
   it('drops a mutation whose verb does not fit the target node kind', () => {
@@ -1769,6 +1813,44 @@ describe('buildPrompt — validateTypes diagnostics injection (Issue #83)', () =
     });
     expect(captured).toContain('Current diagnostics');
     expect(captured).toMatch(/\[incompatible\//u);
+  });
+
+  it('subtree prompt lists only the allowed in-place mutation shapes (no structural verbs / example)', async () => {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: SUBTREE_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: SUBTREE_SCOPE,
+      instruction: '请按上下游联动对齐以下字段缺口：上游「s1」新增字段 title 需同步到下游「s2」。',
+    });
+    // Allowed in-place shapes are shown…
+    expect(captured).toContain('"kind":"updateStep"');
+    expect(captured).toContain('"kind":"updateArtifactType"');
+    expect(captured).toContain('"kind":"forkSkillVariant"');
+    expect(captured).toContain('"kind":"setApproval"');
+    expect(captured).toContain('"kind":"setSourceInput"');
+    // …but every structural-verb shape (and the from-scratch example) is filtered out.
+    for (const forbidden of [
+      '"kind":"addArtifact"',
+      '"kind":"addStep"',
+      '"kind":"connect"',
+      '"kind":"disconnect"',
+      '"kind":"removeNode"',
+      '"kind":"setBlackboard"',
+      '"kind":"promoteVariantToSkill"',
+      '"kind":"exportLightToSkill"',
+    ]) {
+      expect(captured).not.toContain(forbidden);
+    }
+    expect(captured).not.toContain('Minimal end-to-end example');
   });
 });
 

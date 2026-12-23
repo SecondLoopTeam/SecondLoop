@@ -82,7 +82,7 @@ import {
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
-  GRAPH_MUTATION_SHAPES,
+  graphMutationShapesForScope,
   isBrowserStepNode,
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
@@ -1777,13 +1777,7 @@ export function buildSystemPrompt(
     ...(scope.kind === 'subtree'
       ? ['子树联动规则：', ...SUBTREE_LINKAGE_RULES, '']
       : []),
-    ...(scope.kind === 'subtree'
-      ? GRAPH_MUTATION_SHAPES.filter(
-          (shape) =>
-            !shape.includes('"kind":"promoteVariantToSkill"') &&
-            !shape.includes('"kind":"exportLightToSkill"'),
-        )
-      : GRAPH_MUTATION_SHAPES),
+    ...graphMutationShapesForScope(scope.kind),
     '',
     '节点与端口要点：',
     '- artifact 的载体是 node.dataType = { media, cardinality }；media ∈ markdown|text|json|image|audio|video|bundle，cardinality ∈ single|list。没有 artifactType 这种字段。',
@@ -1796,9 +1790,9 @@ export function buildSystemPrompt(
     '- 需要跨步骤共享上下文时可用 setBlackboard 写黑板条目；但黑板不能代替连线，每个 step 仍然要有输入端口与入边。',
     '- 单节点模式下只能用 updateStep / updateArtifactType / setApproval / setSourceInput 等单节点修改，不能新增/删除节点或改连线。',
     '',
-    '端到端最小示例（一条完整合法方案，可直接套用）：',
-    renderGraphMutationExample(),
-    '',
+    ...(scope.kind === 'subtree'
+      ? []
+      : ['端到端最小示例（一条完整合法方案，可直接套用）：', renderGraphMutationExample(), '']),
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
     '',

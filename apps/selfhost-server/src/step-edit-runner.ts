@@ -1,5 +1,6 @@
 import type {
   BuildPhase,
+  DataTypeSpec,
   FieldKind,
   GraphIR,
   GraphMutation,
@@ -152,23 +153,31 @@ function alignmentGapSnapshot(
 }
 
 /**
- * Rebuild the graph the apply path would actually save: script patches folded in, then the
- * deterministic additive output-field sync and step-output sync that `mutateDraft` folds into
- * the same batch. Comparing against this (not the raw mutation apply) avoids false rejects when
- * a legitimate step→artifact fix is completed by that deterministic sync.
+ * Rebuild the graphs the apply path works with.
+ *
+ * - `modelGraph`: the graph after ONLY the model's mutations (+ folded script patches). This is
+ *   the right base for the "existing `requiredFields` may not be deleted" check, because it
+ *   isolates what the model actually removed from the server's own corrective sync below.
+ * - `candidateGraph`: the graph `mutateDraft` actually saves — `modelGraph` plus the deterministic
+ *   additive output-field sync and step-output sync it folds into the same batch. This is the
+ *   right graph for the field-gap check, so a legitimate step→artifact fix completed by that
+ *   deterministic sync is not falsely rejected.
  */
-function buildApproxAppliedGraph(
+function buildAppliedGraphs(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
   scriptsPatches: readonly ScriptsPatch[],
-): GraphIR {
+): { modelGraph: GraphIR; candidateGraph: GraphIR } {
   const workingMutations = applyScriptsPatches(mutations, scriptsPatches, graph);
-  const applied = applyMutationsLenient(graph, workingMutations, { validate: false });
-  const fieldSync = planDeterministicFieldSyncDetailed(graph, applied.graph, workingMutations);
-  const outputSync = planStepOutputSync(applied.graph, workingMutations);
+  const modelGraph = applyMutationsLenient(graph, workingMutations, { validate: false }).graph;
+  const fieldSync = planDeterministicFieldSyncDetailed(graph, modelGraph, workingMutations);
+  const outputSync = planStepOutputSync(modelGraph, workingMutations);
   const extra = [...outputSync, ...fieldSync.mutations];
-  if (extra.length === 0) return applied.graph;
-  return applyMutationsLenient(graph, [...workingMutations, ...extra], { validate: false }).graph;
+  const candidateGraph =
+    extra.length === 0
+      ? modelGraph
+      : applyMutationsLenient(graph, [...workingMutations, ...extra], { validate: false }).graph;
+  return { modelGraph, candidateGraph };
 }
 
 /**
@@ -193,43 +202,51 @@ interface DeclaredFieldEntry {
   kind: FieldKind;
 }
 
-/** Every declared `requiredFields` channel (artifact / step port / variant port) inside the editable set. */
+/**
+ * Every declared `requiredFields` channel (artifact / step port / variant port) inside the
+ * editable set — including nested `elementType.requiredFields` (element-fanout contracts).
+ *
+ * `elementType` is itself a `DataTypeSpec`, so it can carry its own `requiredFields` and nest
+ * further; an element-fanout gap is declared there and must be protected from deletion too.
+ */
 function requiredFieldsSnapshot(
   graph: GraphIR,
   editable: ReadonlySet<string>,
 ): Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }> {
   const channels = new Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }>();
-  const put = (
-    key: string,
-    label: string,
-    fields: Record<string, FieldKind> | undefined,
-  ): void => {
-    if (fields === undefined) return;
-    const map = channels.get(key)?.fields ?? new Map<string, DeclaredFieldEntry>();
-    for (const [rawKey, kind] of Object.entries(fields)) {
-      map.set(normalizeAlignmentField(rawKey), { rawKey, kind });
+  const visit = (key: string, label: string, spec: DataTypeSpec | undefined): void => {
+    if (spec === undefined) return;
+    const fields = spec.requiredFields;
+    if (fields !== undefined && Object.keys(fields).length > 0) {
+      const map = channels.get(key)?.fields ?? new Map<string, DeclaredFieldEntry>();
+      for (const [rawKey, kind] of Object.entries(fields)) {
+        map.set(normalizeAlignmentField(rawKey), { rawKey, kind });
+      }
+      channels.set(key, { label, fields: map });
     }
-    if (map.size > 0) channels.set(key, { label, fields: map });
+    if (spec.elementType !== undefined) {
+      visit(`${key}:element`, `${label} 的元素`, spec.elementType);
+    }
   };
   for (const node of graph.nodes) {
     if (!editable.has(node.id)) continue;
     if (node.nodeType === 'artifact') {
-      put(`artifact:${node.id}`, `产物「${node.id}」`, node.dataType.requiredFields);
+      visit(`artifact:${node.id}`, `产物「${node.id}」`, node.dataType);
       continue;
     }
     for (const port of node.inputs ?? []) {
-      put(`step:${node.id}:in:${port.slot}`, `步骤「${node.id}」输入端口「${port.slot}」`, port.dataType.requiredFields);
+      visit(`step:${node.id}:in:${port.slot}`, `步骤「${node.id}」输入端口「${port.slot}」`, port.dataType);
     }
     for (const port of node.outputs ?? []) {
-      put(`step:${node.id}:out:${port.slot}`, `步骤「${node.id}」输出端口「${port.slot}」`, port.dataType.requiredFields);
+      visit(`step:${node.id}:out:${port.slot}`, `步骤「${node.id}」输出端口「${port.slot}」`, port.dataType);
     }
     const variant = node.skillRef?.variant;
     if (variant !== undefined) {
       for (const port of variant.inputs ?? []) {
-        put(`variant:${node.id}:in:${port.slot}`, `步骤「${node.id}」私有输入端口「${port.slot}」`, port.dataType.requiredFields);
+        visit(`variant:${node.id}:in:${port.slot}`, `步骤「${node.id}」私有输入端口「${port.slot}」`, port.dataType);
       }
       for (const port of variant.outputs ?? []) {
-        put(`variant:${node.id}:out:${port.slot}`, `步骤「${node.id}」私有输出端口「${port.slot}」`, port.dataType.requiredFields);
+        visit(`variant:${node.id}:out:${port.slot}`, `步骤「${node.id}」私有输出端口「${port.slot}」`, port.dataType);
       }
     }
   }
@@ -270,8 +287,11 @@ function checkRequiredFieldsPreserved(
  * - the new graph may NEVER add a field warning (per-gap edge key + missing field, not a count);
  *   this is always-on for every step-edit task;
  * - only when the task is an *alignment* task (`requireReduction`) must the edit strictly
- *   reduce the existing target gaps AND preserve every pre-existing `requiredFields` key
- *   (so a gap cannot be "fixed" by deleting declarations);
+ *   reduce the existing target gaps AND preserve every pre-existing `requiredFields` key on
+ *   both the step ports and their variant ports, including nested `elementType.requiredFields`
+ *   (so a gap cannot be "fixed" by deleting declarations). The retention check compares
+ *   against `modelGraph` (the model's own edits before the server's corrective syncs), so a
+ *   server-side `planStepOutputSync` never reads as a model deletion;
  * - a plain single-step edit on a canvas that already happens to carry an unrelated field
  *   warning still passes, otherwise a normal edit gets falsely paused after two repair rounds.
  * A failure is a repairable Chinese reason, never a silent pass.
@@ -280,9 +300,10 @@ function evaluateFieldAlignmentGate(
   beforeGraph: GraphIR,
   candidateGraph: GraphIR,
   rootNodeId: string,
-  options: { requireReduction?: boolean } = {},
+  options: { requireReduction?: boolean; modelGraph?: GraphIR } = {},
 ): FieldAlignmentGate {
   const requireReduction = options.requireReduction ?? false;
+  const retentionGraph = options.modelGraph ?? candidateGraph;
   const editable = subtreeEditableNodeIds(beforeGraph, rootNodeId);
   const before = alignmentGapSnapshot(beforeGraph, editable);
   const after = alignmentGapSnapshot(candidateGraph, editable);
@@ -310,7 +331,7 @@ function evaluateFieldAlignmentGate(
     };
   }
   if (requireReduction) {
-    const removedFields = checkRequiredFieldsPreserved(beforeGraph, candidateGraph, editable);
+    const removedFields = checkRequiredFieldsPreserved(beforeGraph, retentionGraph, editable);
     if (removedFields.length > 0) {
       return {
         ok: false,
@@ -788,9 +809,14 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
           {
             let alignment: FieldAlignmentGate;
             try {
-              const candidateGraph = buildApproxAppliedGraph(draft.graph, mutations, scriptsPatches);
+              const { modelGraph, candidateGraph } = buildAppliedGraphs(
+                draft.graph,
+                mutations,
+                scriptsPatches,
+              );
               alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId, {
                 requireReduction: task.syncDownstream && isAlignmentInstruction(task.instruction),
+                modelGraph,
               });
             } catch (error) {
               alignment = {
