@@ -64,6 +64,9 @@ export { cardinalityMatches, compareDataTypes, elementTypeOf, mediaMatches, wors
 export type { FieldFocus } from './field-focus.js';
 export { fieldFocusForDiagnostic } from './field-focus.js';
 
+export type { AlignmentItem } from './alignment.js';
+export { buildAlignmentItems } from './alignment.js';
+
 export type {
   ExecutionWave,
   GraphIssue,

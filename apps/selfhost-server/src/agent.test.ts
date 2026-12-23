@@ -16,6 +16,7 @@ import {
 } from '@secondloop/core';
 import {
   describeNode,
+  detectSubtreeVerbViolation,
   proposeMutations,
   runBuildAgent,
   sanitizeMutations,
@@ -1527,21 +1528,33 @@ describe('subtree scope — server-recomputed editable set (Issue #83)', () => {
     expect(result.map((mutation) => mutation.kind)).toEqual(['updateStep']);
   });
 
-  it('drops graph-level verbs under a subtree proposal', () => {
-    const result = sanitizeMutations(
-      [
-        { kind: 'setBlackboard', entries: { topic: 'x' } },
-        {
-          kind: 'addArtifact',
-          node: { id: 'new', nodeType: 'artifact', label: 'n', dataType: { media: 'json', cardinality: 'single' } },
-        },
-        { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
-      ],
-      SUBTREE_GRAPH,
-      SUBTREE_SCOPE,
-    );
+  it('reports graph-level verbs under a subtree proposal instead of silently dropping them', () => {
+    const rawMutations: GraphMutation[] = [
+      { kind: 'setBlackboard', entries: { topic: 'x' } },
+      {
+        kind: 'addArtifact',
+        node: { id: 'new', nodeType: 'artifact', label: 'n', dataType: { media: 'json', cardinality: 'single' } },
+      },
+      { kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } },
+    ];
+    // Issue #83 1B: the forbidden structural verbs become this round's validation failure (a
+    // repairable reason), not a silent drop that leaves a half-applied batch behind.
+    const violation = detectSubtreeVerbViolation(rawMutations, SUBTREE_SCOPE);
+    expect(violation).not.toBeNull();
+    expect(violation).toContain('setBlackboard');
+    expect(violation).toContain('addArtifact');
+    expect(violation).toContain('原地更新');
+    // The sanitizer still filters them out for safety; the round-level gate above is what fails.
+    const result = sanitizeMutations(rawMutations, SUBTREE_GRAPH, SUBTREE_SCOPE);
     expect(result).toHaveLength(1);
     expect(result[0]?.kind).toBe('updateStep');
+    // A clean in-place-only batch is not flagged.
+    expect(
+      detectSubtreeVerbViolation(
+        [{ kind: 'updateStep', nodeId: 's1', patch: { label: 'ok' } }],
+        SUBTREE_SCOPE,
+      ),
+    ).toBeNull();
   });
 
   it('drops a mutation whose verb does not fit the target node kind', () => {

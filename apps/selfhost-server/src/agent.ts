@@ -71,6 +71,7 @@ import {
   GRAPH_MUTATION_SHAPES,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
+  SUBTREE_LINKAGE_RULES,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
   STEP_PROVENANCE_RULES,
@@ -371,6 +372,12 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
         rounds: round,
       };
     }
+    // Issue #83 1B: a subtree linkage proposal may only update existing nodes in place. A
+    // forbidden structural verb (addStep/addArtifact/removeNode/connect/disconnect/... ) must
+    // NOT be silently dropped and then let a half-applied batch through; it becomes this
+    // round's validation failure and repair reason. Computed from the raw reply, before
+    // `sanitizeMutations` would filter those verbs away.
+    const subtreeVerbViolation = detectSubtreeVerbViolation(parsed.mutations, scope);
     const sanitizedMutations = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
     let sanitizedScriptsPatches = sanitizeScriptsPatches(parsed.scriptsPatches, params.graph, scope);
     let sanitized = sanitizedMutations;
@@ -385,7 +392,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       sanitized = folded.mutations;
       sanitizedScriptsPatches = folded.patches;
     }
-    if (sanitized.length === 0 && sanitizedScriptsPatches.length === 0) {
+    if (sanitized.length === 0 && sanitizedScriptsPatches.length === 0 && subtreeVerbViolation === null) {
       // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
       // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
       const failureReason = '模型没有生成有效工作流，请重试或换一个模型。';
@@ -407,7 +414,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     // would have skipped, and refuse a delete+recreate of the same node (the #63 model-slot
     // bypass). Both are done before anything is published so a later apply cannot disagree.
     let mutations = dropArtifactOnlyMutationsOnSteps(params.graph, sanitized);
-    let provenanceError: string | null = null;
+    let provenanceError: string | null = subtreeVerbViolation;
     try {
       assertNoRemoveReaddSameNode(mutations);
     } catch (error) {
@@ -1928,6 +1935,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '}',
     '',
     ...(params.scope.kind === 'subtree' ? [SSubtreeScriptRules, ''] : []),
+    ...(params.scope.kind === 'subtree' ? ['Subtree linkage rules:', ...SUBTREE_LINKAGE_RULES, ''] : []),
     'Mutation shapes you may use:',
     ...(params.scope.kind === 'subtree'
       ? GRAPH_MUTATION_SHAPES.filter(
@@ -2084,6 +2092,34 @@ export function mutationFitsNodeType(graph: GraphIR, nodeId: string, kind: strin
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   if (node === undefined) return false;
   return node.nodeType === required;
+}
+
+/**
+ * Issue #83 1B: report a forbidden structural verb in a subtree linkage proposal.
+ *
+ * Under `scope.kind === 'subtree'` the model may only update existing nodes in place
+ * (`SUBTREE_MUTATION_KINDS`). `sanitizeMutations` still filters those verbs out for safety,
+ * but a round that asked for `removeNode` + `addArtifact` + rewire must not quietly continue
+ * with the leftover `updateStep`s — that is exactly how a 1-warning graph became 2 warnings
+ * while still reporting `validation ok`. This function turns such a batch into a repairable
+ * Chinese reason so the model is told the correct in-place shape instead.
+ *
+ * Returns `null` for every other scope, so node/graph behaviour is untouched.
+ */
+export function detectSubtreeVerbViolation(
+  mutations: readonly GraphMutation[],
+  scope: AgentScope,
+): string | null {
+  if (scope.kind !== 'subtree') return null;
+  const forbidden: string[] = [];
+  for (const mutation of mutations) {
+    if (typeof mutation !== 'object' || mutation === null) continue;
+    const kind = (mutation as { kind?: unknown }).kind;
+    if (typeof kind !== 'string') continue;
+    if (!SUBTREE_MUTATION_KINDS.has(kind) && !forbidden.includes(kind)) forbidden.push(kind);
+  }
+  if (forbidden.length === 0) return null;
+  return `子树对齐只允许原地更新已有节点（updateStep / updateArtifactType / forkSkillVariant / setApproval / setSourceInput），本轮提交了被禁止的图级结构改动：${forbidden.join('、')}。请不要删除/新增节点或改动连线，改为原地更新下游步骤与产物：用 updateArtifactType 给产物补 requiredFields、用 updateStep 补下游 inputs，并同步更新已有自动化脚本。`;
 }
 
 /**

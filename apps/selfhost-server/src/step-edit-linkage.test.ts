@@ -13,6 +13,7 @@ import type {
   StepEditTask,
   StepNode,
 } from '@secondloop/core';
+import { validateTypes } from '@secondloop/core';
 import {
   createSelfhostStepEditEventBus,
   createSelfhostStepEditTaskStore,
@@ -176,7 +177,7 @@ interface Harness {
 async function makeHarness(
   db: PgDatabase<any>,
   gateway: { invokeFastNode: (params: any) => Promise<any> },
-  options: { initialRevision?: number; skillsRoot?: string } = {},
+  options: { initialRevision?: number; skillsRoot?: string; graph?: GraphIR } = {},
 ): Promise<Harness> {
   let skillsRoot = options.skillsRoot;
   let ownsSkills = false;
@@ -195,7 +196,7 @@ async function makeHarness(
   }
   const store = createSelfhostStepEditTaskStore({ db: db as never });
   const bus = createSelfhostStepEditEventBus({ db: db as never });
-  const graph = linkageGraph();
+  const graph = options.graph ?? linkageGraph();
   let current = {
     graph,
     blackboard: EMPTY_BB,
@@ -585,7 +586,9 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
     await withDb(async (db) => {
       const newOutputs = [
         {
-          ...json('out', { title: 'string', 'videos[].link': 'string' }),
+          // A pure additive field set with its parent declared, so the deterministic output
+          // sync can mirror it onto a1 (P0-2 intent: new ports survive the synthesized fork).
+          ...json('out', { title: 'string', videos: 'array', 'videos[].link': 'string' }),
         },
       ];
       const harness = await makeHarness(db, {
@@ -731,6 +734,307 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
         expect((appliedEvent?.payload as { scriptsPatches?: unknown }).scriptsPatches).toEqual([
           { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "new" }];' }, delete: ['resolve_account.mjs'] },
         ]);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+});
+
+/**
+ * Issue #83 regression: the real production graph (step_edit_tasks c52b9fff) — fetch-likes
+ * declares videos[].link/likes/title, likes-report only videos/account (1 field warning), and
+ * to-markdown-table's input declares nothing. The model tried to fix it with a mixed batch of
+ * removeNode + addArtifact + disconnect/connect + updateStep. The old code silently dropped the
+ * structural verbs, kept only the updateSteps and applied a graph with 2 warnings. These tests
+ * pin the new behaviour: forbidden verbs fail the round and repair; the deterministic field gate
+ * refuses any batch that adds a field warning or fails to reduce a target gap; and the correct
+ * in-place fix (updateArtifactType + updateStep + scriptsPatches) applies in one pass.
+ */
+describe('step-edit linkage runner — field-alignment closure (Issue #83 regression)', () => {
+  const videosOut = {
+    slot: 'videos',
+    label: 'videos',
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'list' as const,
+      requiredFields: {
+        'videos[].link': 'string' as const,
+        'videos[].likes': 'number' as const,
+        'videos[].title': 'string' as const,
+      },
+    },
+  };
+  const jsonSingle = (slot: string, fields?: Record<string, 'string' | 'number' | 'array' | 'object' | 'boolean'>) => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'single' as const,
+      ...(fields === undefined ? {} : { requiredFields: fields }),
+    },
+  });
+
+  const jsonList = (slot: string, fields?: Record<string, 'string' | 'number' | 'array' | 'object' | 'boolean'>) => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'list' as const,
+      ...(fields === undefined ? {} : { requiredFields: fields }),
+    },
+  });
+
+  /** entry → fetch-likes → likes-report(1 gap) → to-markdown-table → table. */
+  function issueGraph(): GraphIR {
+    return {
+      graphId: 'g-issue83',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'markdown', cardinality: 'single' }, sourceInput: { value: 'x' } },
+        {
+          id: 'fetch-likes',
+          nodeType: 'step',
+          label: '抓取点赞',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: {
+            skillId: 'scraper',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'scraper',
+              baseSkillVersion: '1.0.0',
+              variantId: 'fetch-likes-variant',
+              skillMarkdown: '# scraper',
+              scripts: { 'build_report.mjs': 'export const rows = [];' },
+              inputs: [md('in')],
+              outputs: [videosOut],
+            },
+          },
+          inputs: [md('in')],
+          outputs: [videosOut],
+          config: {},
+        },
+        {
+          id: 'likes-report',
+          nodeType: 'artifact',
+          label: '点赞报告',
+          dataType: { media: 'json', cardinality: 'list', requiredFields: { videos: 'array', account: 'string' } },
+        },
+        {
+          id: 'to-markdown-table',
+          nodeType: 'step',
+          label: '生成表格',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: {
+            skillId: 'formatter',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'formatter',
+              baseSkillVersion: '1.0.0',
+              variantId: 'to-markdown-table-variant',
+              skillMarkdown: '# formatter',
+              inputs: [jsonList('videos')],
+              outputs: [jsonSingle('table')],
+            },
+          },
+          inputs: [jsonList('videos')],
+          outputs: [jsonSingle('table')],
+          config: {},
+        },
+        { id: 'table', nodeType: 'artifact', label: '表格', dataType: { media: 'json', cardinality: 'single' } },
+      ],
+      edges: [
+        { id: 'ie1', source: 'entry', target: 'fetch-likes', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'ie2', source: 'fetch-likes', target: 'likes-report', direction: 'step_to_artifact', slot: 'videos', kind: 'data' },
+        { id: 'ie3', source: 'likes-report', target: 'to-markdown-table', direction: 'artifact_to_step', slot: 'videos', kind: 'data' },
+        { id: 'ie4', source: 'to-markdown-table', target: 'table', direction: 'step_to_artifact', slot: 'table', kind: 'data' },
+      ],
+    };
+  }
+
+  function artifactOf(graph: GraphIR, id: string) {
+    const node = graph.nodes.find((candidate) => candidate.id === id);
+    if (node === undefined || node.nodeType !== 'artifact') throw new Error(`artifact ${id} missing`);
+    return node;
+  }
+
+  function fieldWarningCount(graph: GraphIR): number {
+    return validateTypes(graph).filter(
+      (diagnostic) => diagnostic.layer === 'fields' && diagnostic.state === 'warning',
+    ).length;
+  }
+
+  const BAD_MIXED = {
+    summary: '删除重建报告并对齐下游表格',
+    mutations: [
+      { kind: 'removeNode', nodeId: 'likes-report' },
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'likes-report',
+          nodeType: 'artifact',
+          label: '点赞报告',
+          dataType: { media: 'json', cardinality: 'list', requiredFields: { videos: 'array', account: 'string' } },
+        },
+      },
+      { kind: 'disconnect', edgeId: 'ie2' },
+      { kind: 'connect', edge: { source: 'fetch-likes', target: 'likes-report', slot: 'videos' } },
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+    scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+  };
+
+  const GOOD_IN_PLACE = {
+    summary: '用产物补字段并同步下游表格输入与报告脚本',
+    mutations: [
+      {
+        kind: 'updateArtifactType',
+        nodeId: 'likes-report',
+        dataType: {
+          media: 'json',
+          cardinality: 'list',
+          requiredFields: {
+            videos: 'array',
+            account: 'string',
+            'videos[].link': 'string',
+            'videos[].likes': 'number',
+            'videos[].title': 'string',
+          },
+        },
+      },
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+    scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+  };
+
+  const WORSENING = {
+    summary: '只补下游输入',
+    mutations: [
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+  };
+
+  it('intercepts a mixed structural batch, repairs, and applies the 0-new-warning fix', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            const payload = calls === 1 ? BAD_MIXED : GOOD_IN_PLACE;
+            return { outputText: JSON.stringify(payload), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const baselineWarnings = fieldWarningCount(issueGraph());
+        expect(baselineWarnings).toBe(1);
+
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '按上下游联动对齐字段缺口',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+
+        // The bad mixed batch was repaired, not applied on its own.
+        expect(calls).toBe(2);
+        expect(harness.saved).toHaveLength(1);
+        const savedGraph = harness.saved[0]!.graph;
+        // The artifact now declares every upstream field, and the resulting graph has no field
+        // warnings (baseline 1 → 0), rather than the old 1 → 2 regression.
+        expect(artifactOf(savedGraph, 'likes-report').dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+        expect(fieldWarningCount(savedGraph)).toBe(0);
+        expect(applied.status).toBe('applied');
+
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        // A repair round really happened and the mixed batch never reached `applied`.
+        expect(kinds(events)).toContain('repair_round');
+        const appliedEvent = events.find((event) => event.kind === 'applied');
+        const appliedMutations = (appliedEvent?.payload as { mutations?: Array<{ kind: string }> }).mutations ?? [];
+        expect(appliedMutations.some((mutation) => mutation.kind === 'removeNode')).toBe(false);
+        expect(appliedMutations.some((mutation) => mutation.kind === 'addArtifact')).toBe(false);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('applies the correct in-place fix in one pass (no repair)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(GOOD_IN_PLACE), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '按上下游联动对齐字段缺口',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(1);
+        expect(harness.saved).toHaveLength(1);
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('pauses (never auto-applies) when a batch adds a field warning and never repairs', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(WORSENING), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '按上下游联动对齐字段缺口',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        // initial + exactly two alignment repair rounds, then a hard pause.
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(pausedEvent?.payload).toMatchObject({ reasonType: 'alignment_gate' });
+        expect(String((pausedEvent?.payload as { reason?: string }).reason)).toContain('字段对齐');
       } finally {
         await harness.close();
       }

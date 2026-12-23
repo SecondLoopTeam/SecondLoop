@@ -88,6 +88,7 @@ import {
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
+  SUBTREE_LINKAGE_RULES,
   resolveStepAccountSelection,
   SET_BLACKBOARD_USAGE,
   STEP_PROVENANCE_RULES,
@@ -1773,6 +1774,9 @@ export function buildSystemPrompt(
     '不要使用 op / type / action 等字段名。',
     '',
     '合法的 mutation 结构：',
+    ...(scope.kind === 'subtree'
+      ? ['子树联动规则：', ...SUBTREE_LINKAGE_RULES, '']
+      : []),
     ...(scope.kind === 'subtree'
       ? GRAPH_MUTATION_SHAPES.filter(
           (shape) =>

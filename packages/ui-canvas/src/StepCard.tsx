@@ -387,7 +387,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    */
   const itemProgress = aggregateItemProgress(runtime.nodeItems?.[id]);
   const showItemProgress = itemProgress.total > 0;
-  const stacked = expandedCard || showItemProgress;
+  // Issue #83 regression: a field-gap warning is a full-width row under the head, so an
+  // otherwise-idle/completed step must switch to the vertical card layout. Left in the
+  // horizontal `items-center` row it was squeezed into a one-character-wide column and blew
+  // the card height past 700px.
+  const stacked = expandedCard || showItemProgress || fieldGap;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
