@@ -242,12 +242,10 @@ function baseProps(node: StepNode | ArtifactNode, initialTab?: DrawerTab): NodeD
     onClose: noop,
     onSelectNode: noop,
     onPropose: noop,
-    onConverse: noop,
     onOpenReview: noop,
     onOpenLogin: noop,
     onCreateProfile: noop,
     onRerun: noop,
-    onSteer: noop,
     onAbort: noop,
     onLoadPreview: noop,
     onReplaceArtifact: noop,
@@ -537,53 +535,74 @@ function runWithNodes(
   return { ...runView(), status, nodes };
 }
 
-describe('converse block dual mode', () => {
-  it('shows both modes, disables runtime without an active run and explains why', () => {
+describe('single-step AI edit entries & runtime 临时纠偏 (Issue #82 WP2B)', () => {
+  it('no longer renders the old ConverseBlock dual-mode form anywhere', () => {
     const html = render(lightStep(), 'settings');
-    expect(html).toContain('改流程模板');
-    expect(html).toContain('只改本次结果');
-    expect(html).toContain('当前没有正在进行的运行，启动运行后可只改本次结果');
-    expect(html).toContain('描述你想如何修改这一步…');
-    expect(html).not.toContain('描述本次运行想怎么调整这一步…');
+    expect(html).not.toContain('让助手微调此步骤');
+    expect(html).not.toContain('改流程模板');
+    expect(html).not.toContain('data-converse-mode');
   });
 
-  it('keeps runtime unavailable in the DOM when the run has ended', async () => {
-    const container = await mount(<NodeDetailDrawer {...baseProps(lightStep(), 'settings')} />);
-    const runtime = buttonByText(container, '只改本次结果') as HTMLButtonElement;
-    expect(runtime.disabled).toBe(true);
-    expect(runtime.getAttribute('aria-disabled')).toBe('true');
-    expect(container.textContent).toContain('当前没有正在进行的运行');
-  });
-
-  it('sends design-mode instructions by default', async () => {
-    const onConverse = vi.fn();
+  it('shows the header 「AI 修改此步」 button that opens the step-edit drawer', async () => {
+    const onOpenAgent = vi.fn();
     const container = await mount(
-      <NodeDetailDrawer {...baseProps(lightStep(), 'settings')} onConverse={onConverse} />,
+      <NodeDetailDrawer {...baseProps(step(), 'overview')} onOpenAgent={onOpenAgent} />,
     );
-    const textarea = container.querySelector('textarea[data-converse-input="true"]') as HTMLTextAreaElement;
-    setTextareaValue(textarea, '把提示词改得更口语化');
-    clickButton(container, '发送');
-    expect(onConverse).toHaveBeenCalledWith('把提示词改得更口语化', 'design');
+    const btn = buttonByText(container, 'AI 修改此步');
+    expect(btn).toBeDefined();
+    act(() => btn?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onOpenAgent).toHaveBeenCalledWith('step-1');
   });
 
-  it('allows switching to runtime and sends the runtime mode while a run is active', async () => {
-    const onConverse = vi.fn();
-    const activeRun: RunView = { ...runView(), status: 'running' };
-    const container = await mount(
+  it('hides the header entry and the runtime steer entry in a read-only snapshot', () => {
+    const html = renderToStaticMarkup(
       <NodeDetailDrawer
-        {...baseProps(lightStep(), 'settings')}
-        run={activeRun}
-        onConverse={onConverse}
+        {...baseProps(step(), 'overview')}
+        readOnly
+        onOpenAgent={() => undefined}
+        onRuntimeSteer={() => undefined}
       />,
     );
-    const runtime = buttonByText(container, '只改本次结果') as HTMLButtonElement;
-    expect(runtime.disabled).toBe(false);
-    clickButton(container, '只改本次结果');
-    const textarea = container.querySelector('textarea[data-converse-input="true"]') as HTMLTextAreaElement;
-    expect(textarea.placeholder).toBe('描述本次运行想怎么调整这一步…');
-    setTextareaValue(textarea, '这次只把语气调轻松');
-    clickButton(container, '发送');
-    expect(onConverse).toHaveBeenCalledWith('这次只把语气调轻松', 'runtime');
+    expect(html).not.toContain('AI 修改此步');
+    expect(html).not.toContain('向本次运行发送临时纠偏');
+  });
+
+  it('shows the temporary steering entry only while run is queued/running/waiting_approval', () => {
+    for (const status of ['queued', 'running', 'waiting_approval'] as const) {
+      const html = renderToStaticMarkup(
+        <NodeDetailDrawer
+          {...baseProps(step(), 'overview')}
+          run={{ ...runView(), status }}
+          onRuntimeSteer={() => undefined}
+        />,
+      );
+      expect(html).toContain('向本次运行发送临时纠偏');
+    }
+    const ended = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(step(), 'overview')}
+        run={{ ...runView(), status: 'succeeded' }}
+        onRuntimeSteer={() => undefined}
+      />,
+    );
+    expect(ended).not.toContain('向本次运行发送临时纠偏');
+  });
+
+  it('sends a temporary correction through onRuntimeSteer with the honest waiting_approval hint', async () => {
+    const onRuntimeSteer = vi.fn();
+    const activeRun: RunView = { ...runView(), status: 'waiting_approval' };
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(step(), 'overview')}
+        run={activeRun}
+        onRuntimeSteer={onRuntimeSteer}
+      />,
+    );
+    expect(container.textContent).toContain('该步骤待审批');
+    const input = container.querySelector('[data-runtime-steer="true"] input') as HTMLInputElement;
+    setInputValue(input, '这次只把语气调轻松');
+    clickButton(container, '发送纠偏');
+    expect(onRuntimeSteer).toHaveBeenCalledWith('step-1', '这次只把语气调轻松');
   });
 });
 

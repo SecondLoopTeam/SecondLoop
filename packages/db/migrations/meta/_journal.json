@@ -176,6 +176,13 @@
 			"when": 1796289200000,
 			"tag": "0024_run_model_snapshot",
 			"breakpoints": true
+		},
+		{
+			"idx": 25,
+			"version": "7",
+			"when": 1796292800000,
+			"tag": "0025_step_edit_tasks",
+			"breakpoints": true
 		}
 	]
 }

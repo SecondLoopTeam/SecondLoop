@@ -216,6 +216,15 @@ export {
 } from './step-models.js';
 
 export type {
+  FieldChange,
+  StepFieldDiffContext,
+  StepFieldDiffInput,
+  StepFieldDiffKind,
+  StepFieldDiffScope,
+} from './step-field-diff.js';
+export { projectStepFieldDiff } from './step-field-diff.js';
+
+export type {
   ModelPreflightBlockItem,
   ModelPreflightInput,
   ModelPreflightReport,

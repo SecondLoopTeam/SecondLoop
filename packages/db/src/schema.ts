@@ -11,6 +11,7 @@ import {
   uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import type {
   ArtifactItem,
   ModelCapabilities,
@@ -765,6 +766,80 @@ export const buildEvents = pgTable(
     payload: jsonb('payload').notNull(),
   },
   (table) => [primaryKey({ columns: [table.creationId, table.seq] })],
+);
+
+/**
+ * One Agent single-step edit task (Issue #82).
+ *
+ * Deliberately parallel to {@link buildJobs} but a separate table (isolated from #35's
+ * build tables, zero interaction). A task runs independently of any HTTP request, so closing
+ * the drawer or refreshing the page cannot orphan it. Its proposed mutations live in
+ * `last_valid_draft`, NOT in `workbench_drafts`/`workflows`, so an unfinished edit never leaves
+ * a half-applied workflow behind. `expires_at` is the post-terminal TTL a `prune()` sweep removes on.
+ *
+ * A partial unique index (`step_edit_tasks_active_node_idx`) enforces "one active task per
+ * (graph, node)" — only the statuses a task can legitimately occupy while still alive are
+ * indexed, so a new task can be created again once the previous one settles.
+ *
+ * No foreign keys, matching the rest of this schema.
+ */
+export const stepEditTasks = pgTable(
+  'step_edit_tasks',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    /** queued|running|ready|stopping|stopped|failed|paused_repair|applied|abandoned|expired */
+    status: text('status').notNull().default('queued'),
+    round: integer('round').notNull().default(0),
+    /** The draft revision the edit was computed against (apply-time CAS). */
+    baseRevision: integer('base_revision').notNull(),
+    /** The operator's original natural-language edit instruction. */
+    instruction: text('instruction').notNull(),
+    /** Last validated candidate mutations (GraphMutation[]); empty array = no-op change. */
+    lastValidDraft: jsonb('last_valid_draft'),
+    /** A one-line summary of the previous draft, carried into `continue`. */
+    prevDraftSummary: jsonb('prev_draft_summary'),
+    errorCode: text('error_code'),
+    /** Epoch milliseconds. */
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+    /** Post-terminal TTL as epoch ms; null while the task is active. */
+    expiresAt: bigint('expires_at', { mode: 'number' }),
+  },
+  (table) => [
+    // One active task per (graph, node). Only live statuses are indexed, so once a task
+    // settles (applied/abandoned/stopped/failed/expired) a fresh task may be created again.
+    uniqueIndex('step_edit_tasks_active_node_idx')
+      .on(table.graphId, table.nodeId)
+      .where(sql`${table.status} IN ('queued','running','paused_repair','stopping','ready')`),
+    index('step_edit_tasks_graph_idx').on(table.graphId, table.status, table.updatedAt),
+    index('step_edit_tasks_expires_idx').on(table.expiresAt),
+  ],
+);
+
+/**
+ * The append-only, sequence-numbered event log for {@link stepEditTasks}.
+ *
+ * Kept in its own table (not `build_events` / `canvas_events`) so a single-step edit's stream
+ * never collides with a build job or a live run. `payload` is the desensitized event body;
+ * `phase` is the coarse overall phase at emit time. Composite primary key `(task_id, seq)`.
+ */
+export const stepEditEvents = pgTable(
+  'step_edit_events',
+  {
+    taskId: text('task_id').notNull(),
+    seq: bigint('seq', { mode: 'number' }).notNull(),
+    /** Epoch milliseconds. */
+    ts: bigint('ts', { mode: 'number' }).notNull(),
+    kind: text('kind').notNull(),
+    /** loading_capabilities|drafting|validating|repairing|finalizing|ready */
+    phase: text('phase').notNull(),
+    /** Desensitized event body. */
+    payload: jsonb('payload').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.taskId, table.seq] })],
 );
 
 /**

@@ -1,0 +1,27 @@
+{
+  "targetType": "web",
+  "name": "issue82-step-edit-stop-recovery",
+  "description": "Issue #82 单步 AI 修改『停止/恢复态』验收：进行中点『停止修改』可真实中止；恢复态清晰展示『已停止本次修改』横幅与紧凑时间轴，完整保留用户原输入指令（可直接编辑重试），提供『返回编辑 / 原样重试 / 按修改后需求重试』；严禁残留设计稿注释文字（如『手动停止态同理展示…』）。前置：graphId=wf-issue82-e2e，mock 流式耗时 ≥2500ms 以便在完成前点击停止。",
+  "url": "{{baseUrl}}/?graph=wf-issue82-e2e",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=wf-issue82-e2e" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 400 },
+    { "name": "open-drawer", "action": "click", "target": "[data-node-id=\"scrape\"] button:has-text(\"AI 修改\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 700 },
+    { "name": "fill-instruction", "action": "fill", "target": "[data-step-edit-drawer=\"true\"] textarea", "value": "把商品详情整理得更温暖，记录色调参数" },
+    { "name": "start", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button:has-text(\"开始 AI 修改\")" },
+    { "name": "mid-run", "action": "wait", "ms": 1500 },
+    { "name": "stop", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button:has-text(\"停止修改\")" },
+    { "name": "stop-settle", "action": "wait", "ms": 1100 },
+    { "name": "stopped-state", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"stopped\"]" }, "screenshot": "viewport" },
+    { "name": "stopped-banner", "action": "assert", "expect": { "visible": "[data-step-recovery-banner=\"stopped\"]" } },
+    { "name": "stopped-banner-text", "action": "assert", "expect": { "text": "已停止本次修改" } },
+    { "name": "instruction-field", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"] textarea[id^=\"step-edit-recovery-instruction\"]" } },
+    { "name": "retry-btn", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"] button:has-text(\"按修改后需求重试\")" } },
+    { "name": "halted-dot-static", "action": "assert", "expect": { "visible": "[data-stage-dot-halted=\"true\"]" } },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

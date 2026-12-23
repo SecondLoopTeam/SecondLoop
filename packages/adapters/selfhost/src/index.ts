@@ -32,6 +32,18 @@ export {
 } from './build-event-bus.js';
 
 export {
+  createSelfhostStepEditTaskStore,
+  type SelfhostStepEditTaskStore,
+  type SelfhostStepEditTaskStoreOptions,
+} from './step-edit-store.js';
+
+export {
+  createSelfhostStepEditEventBus,
+  type SelfhostStepEditEventBus,
+  type SelfhostStepEditEventBusOptions,
+} from './step-edit-event-bus.js';
+
+export {
   createSelfhostLlmGateway,
   type SandboxProxyTokenClaims,
   type SelfhostLlmGateway,

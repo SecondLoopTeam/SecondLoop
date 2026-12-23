@@ -1,4 +1,7 @@
+import { useEffect, useState } from 'react';
+import type { BuildJobUiStatus } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
+import { BuildMiniCapsule } from './BuildMiniCapsule.js';
 
 /**
  * The floating pieces over the canvas.
@@ -69,6 +72,90 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
       >
         <Icon name="auto_fix_high" size={15} />
       </button>
+    </div>
+  );
+}
+
+export interface StepEditCapsuleItem {
+  taskId: string;
+  nodeId: string;
+  nodeLabel: string;
+  /** A few words for the current stage, e.g. `AI 正在修改` / `第 2 轮修复中`. */
+  stageLabel: string;
+  status: BuildJobUiStatus;
+  /** When the shell first observed the task; seeds the local elapsed clock. */
+  startedAt: number;
+}
+
+/**
+ * The single-step AI edit mini capsule (Issue #82 WP2B / 2A).
+ *
+ * Visually the same family as the #35 build capsule (reuses `BuildMiniCapsule`): a breathing
+ * dot, `<步骤名> · <阶段短文案>`, a monospace `mm:ss`, an expand/list toggle and an independent
+ * stop. It only appears while a task is actually running — a task that is waiting to be
+ * confirmed lives on the card badge, not here. Clicking it (or a list row) focuses that step's
+ * drawer, which is the way back after the drawer was closed.
+ */
+export function StepEditMiniCapsule(props: {
+  items: readonly StepEditCapsuleItem[];
+  onOpenTask(nodeId: string): void;
+  onStopTask(taskId: string): void;
+}) {
+  const latest = props.items[0];
+  const [expanded, setExpanded] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (props.items.length === 0) return;
+    const timer = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [props.items.length]);
+
+  if (latest === undefined) return null;
+  const elapsedMs = Math.max(0, nowTick - latest.startedAt);
+
+  return (
+    <div className="flex flex-col items-start gap-1.5" data-step-edit-capsule-host="true">
+      {expanded && props.items.length > 1 ? (
+        <ul className="w-[300px] overflow-hidden rounded-lg border border-border bg-surface shadow-[0_4px_12px_rgba(15,23,42,0.06)]">
+          {props.items.map((item) => (
+            <li key={item.taskId}>
+              <button
+                type="button"
+                onClick={() => props.onOpenTask(item.nodeId)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-body-sm text-body-sm text-text-primary transition-colors hover:bg-surface-sunken"
+              >
+                <span className="min-w-0 truncate">{item.nodeLabel}</span>
+                <span className="shrink-0 font-label-sm text-label-sm text-text-secondary">
+                  {item.stageLabel}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <div
+        onClick={() => props.onOpenTask(latest.nodeId)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            props.onOpenTask(latest.nodeId);
+          }
+        }}
+      >
+        <BuildMiniCapsule
+          status={latest.status}
+          stageLabel={`${latest.nodeLabel} · ${latest.stageLabel}`}
+          elapsedMs={elapsedMs}
+          stopLabel="停止修改"
+          onExpand={() =>
+            props.items.length > 1 ? setExpanded((value) => !value) : props.onOpenTask(latest.nodeId)
+          }
+          onStop={() => props.onStopTask(latest.taskId)}
+        />
+      </div>
     </div>
   );
 }

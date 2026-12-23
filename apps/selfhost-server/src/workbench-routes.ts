@@ -7,8 +7,10 @@ import type {
   BlackboardSnapshot,
   BlackboardSnapshotV2,
   BrowserProfileSummary,
+  FieldChange,
   GetSkillEvolutionStateResponse,
   GraphIR,
+  GraphDiff,
   GraphMutation,
   MutateWorkbenchResponse,
   RejectSkillEvolutionProposalResponse,
@@ -16,7 +18,9 @@ import type {
   RestoreSkillEvolutionResponse,
   SecretRef,
   SkillSummary,
+  StepModelIndex,
   StepNode,
+  TypeDiagnostic,
   UndoWorkbenchResponse,
   WorkbenchState,
 } from '@secondloop/core';
@@ -24,11 +28,17 @@ import type { MediaKind } from '@secondloop/core';
 import {
   MEDIA_MIME_TYPES,
   MutationError,
+  ProvenanceError,
   SKILL_EVOLUTION_ROUTES,
   applyMutations,
+  assertNoRemoveReaddSameNode,
   canRun,
+  dropArtifactOnlyMutationsOnSteps,
+  enforceStepProvenance,
+  isStepNode,
   mergeSharedSettings,
   normalizeBlackboard,
+  projectStepFieldDiff,
   validateGraph,
   validateTypes,
 } from '@secondloop/core';
@@ -58,6 +68,7 @@ import { listSkillCatalog, listSkills } from './skills.js';
 import {
   loadAgentModelContext,
   proposeMutations,
+  stripAgentModelSlots,
   summarizeBrowserAccounts,
   summarizeEnvironmentVariables,
 } from './agent.js';
@@ -243,6 +254,8 @@ export async function mutateDraft(
     dryRun?: boolean;
     label?: string;
     graphId?: string;
+    /** `'agent'` marks a single-step AI proposal; `'user'` (default) is the operator's own edit. */
+    origin?: 'agent' | 'user';
   },
 ): Promise<MutateWorkbenchResponse> {
   const graphId = await resolveGraphId(deps, params.graphId);
@@ -268,7 +281,54 @@ export async function mutateDraft(
     }
   }
 
-  const applied = applyMutations(draft.graph, params.mutations);
+  const origin = params.origin ?? 'user';
+  // Issue #82 §2: when the caller marks the batch agent-originated, re-run the SAME protection
+  // chain the proposer ran, so a client posting the AI's mutations straight to
+  // `/workbench/mutations` cannot bypass it: drop unwritable model slot writes
+  // (`user_selected` / invalid), enforce public-step provenance (auto-fork base steps, reject
+  // meta), then apply as `origin: 'agent'`. Preview and apply share this one gate, so a clean
+  // preview is exactly a landable batch.
+  let modelIndex: StepModelIndex | undefined;
+  let workingMutations = params.mutations;
+  let modelNotices: string[] | undefined;
+  if (origin === 'agent') {
+    const modelContext = await loadAgentModelContext(deps.catalog);
+    modelIndex = modelContext.index;
+    // P1-5/P0-1: apply the SAME pre-gates the proposer runs (drop artifact-only verbs that strict
+    // apply rejects, and refuse a delete+recreate of the same node) so nothing can differ between
+    // the preview and the real apply.
+    const preGated = dropArtifactOnlyMutationsOnSteps(draft.graph, params.mutations);
+    assertNoRemoveReaddSameNode(preGated);
+    const { mutations: stripped, notices } = stripAgentModelSlots(
+      draft.graph,
+      preGated,
+      modelIndex,
+    );
+    let gated = stripped;
+    try {
+      const { provenanceSkills } = await listSkillCatalog(deps.config.skillsRoot);
+      gated = enforceStepProvenance(stripped, {
+        skills: provenanceSkills,
+        allowMeta: false,
+        graph: draft.graph,
+      }).mutations;
+    } catch (error: unknown) {
+      if (error instanceof ProvenanceError) throw new Error(error.message);
+      throw error;
+    }
+    workingMutations = gated;
+    // P1-4: surface which `user_selected` slots were protected so the drawer can render the
+    // 「已保护你的手动指定模型」 notice instead of silently showing no change.
+    if (notices.length > 0) modelNotices = notices;
+  }
+
+  const applied = applyMutations(
+    draft.graph,
+    workingMutations,
+    origin === 'agent'
+      ? { origin: 'agent', ...(modelIndex === undefined ? {} : { modelIndex }) }
+      : undefined,
+  );
 
   // `setBlackboard` is the one mutation whose payload lives outside the graph, so
   // `applyMutations` can only flag it (`diff.blackboardChanged`) and the values have to be
@@ -278,12 +338,12 @@ export async function mutateDraft(
   // `{"error":"no topic"}` against a blackboard the UI said had one.
   const baseBlackboard = normalizeBlackboard(draft.blackboard);
   const blackboard = applied.diff.blackboardChanged
-    ? mergeBlackboard(baseBlackboard, params.mutations)
+    ? mergeBlackboard(baseBlackboard, workingMutations)
     : baseBlackboard;
 
   // Promotion and export write a skill package. They are part of the same batch so a
   // preview can show "this will create skill X" before anything touches disk.
-  const promotions = params.mutations.filter(
+  const promotions = workingMutations.filter(
     (mutation) => mutation.kind === 'promoteVariantToSkill' || mutation.kind === 'exportLightToSkill',
   );
 
@@ -292,23 +352,36 @@ export async function mutateDraft(
   const graphIssues = validateGraph(applied.graph);
   const issues = graphIssues.map((issue) => issue.message);
 
+  // Issue #82: for an agent-originated batch, attach the field-level before/after projection
+  // that the single-step drawer renders. The operator's own edits keep the raw diff only.
+  const fieldChanges =
+    origin === 'agent'
+      ? projectEditedStepFieldChanges(
+          draft.graph,
+          applied.graph,
+          applied.diff,
+          diagnostics,
+          workingMutations,
+        )
+      : undefined;
+
   // 3A direct-submit gate (Issue #47 WP-INT): a client that posts mutations straight to
   // `/workbench/mutations` bypasses the agent's own proposal check, so enforce the same
   // "never leave a browser step unbound on a multi-account site" rule here. Only step-touching
   // batches need the account metadata, so an edge/artifact-only edit skips the extra reads.
-  const touchesStep = params.mutations.some(
+  const touchesStep = workingMutations.some(
     (mutation) => mutation.kind === 'addStep' || mutation.kind === 'updateStep',
   );
   if (touchesStep) {
     const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
     // P0-1 #3: a step binding may not relabel a real secret as plain.
-    const envKindError = validateEnvBindingKinds(params.mutations, environment);
+    const envKindError = validateEnvBindingKinds(workingMutations, environment);
     if (envKindError !== null) throw new Error(envKindError);
     if (accounts !== undefined && accounts.length > 0) {
       const skills = await listSkills(deps.config.skillsRoot);
       const violations = validateProposalAccountBindings({
         graph: draft.graph,
-        mutations: params.mutations,
+        mutations: workingMutations,
         accounts,
         skills,
       });
@@ -330,6 +403,8 @@ export async function mutateDraft(
       diagnostics,
       issues,
       graphIssues,
+      ...(fieldChanges === undefined ? {} : { fieldChanges }),
+      ...(modelNotices === undefined ? {} : { modelNotices }),
       canUndo: await deps.workbench.canUndo(deps.config.workspaceId, graphId),
       // A preview is not an edit, so the redo cursor cannot have moved: reporting the
       // stored value keeps the button's state honest without a second round trip.
@@ -368,11 +443,74 @@ export async function mutateDraft(
     diagnostics,
     issues,
     graphIssues,
+    ...(fieldChanges === undefined ? {} : { fieldChanges }),
+    ...(modelNotices === undefined ? {} : { modelNotices }),
     canUndo: saved.canUndo,
     // A new edit deletes everything past the cursor, so this is false unless the batch
     // itself was a no-op save.
     canRedo: saved.canRedo,
   };
+}
+
+/**
+ * Project a batch's diff into the single edited step's field-level changes (Issue #82).
+ *
+ * A single-step AI edit touches exactly one step, so pick the modified step node the batch
+ * mutated (updateStep / forkSkillVariant / addStep) and hand it — with the diff edges, the
+ * removed edges reconstructed from the pre-apply graph, the touched edge ids and the resulting
+ * type diagnostics — to the pure {@link projectStepFieldDiff} projector.
+ */
+function projectEditedStepFieldChanges(
+  beforeGraph: GraphIR,
+  afterGraph: GraphIR,
+  diff: GraphDiff,
+  diagnostics: TypeDiagnostic[],
+  mutations: readonly GraphMutation[],
+): FieldChange[] {
+  const touched = new Set<string>();
+  for (const mutation of mutations) {
+    if (
+      mutation.kind === 'updateStep' ||
+      mutation.kind === 'forkSkillVariant' ||
+      mutation.kind === 'promoteVariantToSkill' ||
+      mutation.kind === 'exportLightToSkill'
+    ) {
+      touched.add(mutation.nodeId);
+    } else if (mutation.kind === 'addStep') {
+      touched.add(mutation.node.id);
+    }
+  }
+
+  // A single-step batch can touch the same node across several mutations (e.g. updateStep then an
+  // auto-inserted forkSkillVariant), which yields several `modifiedNodes` entries for it. Project
+  // the PRE-batch node (the first modified entry's `before`) against the FINAL node in the applied
+  // graph, so the fork/variant change is not split off into a later entry we would miss.
+  let nodeId = '';
+  let beforeNode: StepNode | undefined;
+  let afterNode: StepNode | undefined;
+  for (const id of touched) {
+    const finalNode = afterGraph.nodes.find((node) => node.id === id);
+    if (finalNode === undefined || !isStepNode(finalNode)) continue;
+    const firstModify = diff.modifiedNodes.find((entry) => entry.nodeId === id);
+    const before = firstModify?.before;
+    if (before !== undefined && !isStepNode(before)) continue;
+    nodeId = id;
+    beforeNode = before as StepNode | undefined;
+    afterNode = finalNode;
+    break;
+  }
+  if (afterNode === undefined) return [];
+
+  const removedEdges = beforeGraph.edges.filter((edge) => diff.removedEdgeIds.includes(edge.id));
+  const relatedEdgeIds = afterGraph.edges
+    .filter((edge) => edge.source === nodeId || edge.target === nodeId)
+    .map((edge) => edge.id);
+  return projectStepFieldDiff(beforeNode, afterNode, {
+    diff,
+    removedEdges,
+    relatedEdgeIds,
+    diagnostics,
+  });
 }
 
 export async function undoDraft(

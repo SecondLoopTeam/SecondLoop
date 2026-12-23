@@ -64,6 +64,9 @@ const MIGRATIONS = [
   '0023_skill_evolution_attempts_ack.sql',
   // Issue #64 T3-0: runs.model_snapshot (nullable jsonb) added by migration 0024.
   '0024_run_model_snapshot.sql',
+  // Issue #82 WP0: step_edit_tasks + step_edit_events (Agent single-step edit). Registered here
+  // so every adapter suite bootstrapping this shared schema gets the tables.
+  '0025_step_edit_tasks.sql',
 ];
 
 export interface TestDatabase {
@@ -188,6 +191,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   },
   // 0024 only adds `runs.model_snapshot`; guard on the column so a re-run is a no-op.
   '0024_run_model_snapshot.sql': { table: 'runs', column: 'model_snapshot' },
+  // 0025 creates `step_edit_tasks` and `step_edit_events`; guard on the first table so a re-run
+  // of the whole file (every statement is IF NOT EXISTS) is a no-op.
+  '0025_step_edit_tasks.sql': 'step_edit_tasks',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

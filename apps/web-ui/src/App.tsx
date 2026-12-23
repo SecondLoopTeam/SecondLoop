@@ -202,6 +202,16 @@ import {
 import { SharedSettingsRail, withRenamedSecret } from './shell/SharedSettingsRail.js';
 import type { SharedAssetUploadOptions } from './shell/SharedSettingsRail.js';
 import { ZoomCluster } from './shell/CanvasFloating.js';
+import { StepEditMiniCapsule } from './shell/CanvasFloating.js';
+import type { StepEditCapsuleItem } from './shell/CanvasFloating.js';
+import { StepEditDrawer } from './shell/StepEditDrawer.js';
+import {
+  badgesFromTasks,
+  capsuleStatus,
+  capsuleStageLabel,
+  useStepEditTasks,
+  visibleCapsuleTasks,
+} from './shell/useStepEditTasks.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
@@ -1291,6 +1301,14 @@ export function App() {
    */
   const [edgeWarningNodeId, setEdgeWarningNodeId] = useState<string | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
+  /**
+   * The single-step AI edit drawer's target (Issue #82 WP2B). Non-null means it is open and
+   * locked to that step; `nodeId` is the only payload because the drawer reads the rest from the
+   * graph and the active-task list. It is one of the four mutually-exclusive right-hand drawers.
+   */
+  const [stepEditTarget, setStepEditTarget] = useState<{ nodeId: string } | null>(null);
+  /** A step just received an applied AI edit; it pulses briefly and a top toast announces it. */
+  const [stepEditAppliedNode, setStepEditAppliedNode] = useState<string | null>(null);
   // The canvas is a flex sibling of the docked panel, so its width shrinks when the panel
   // opens and grows when it closes. Refit on the next frame so the graph is never left
   // clipped under the panel (a fix for the 1440px "apply with panel open" clipping).
@@ -1687,6 +1705,37 @@ export function App() {
   // Every draft-write handler consults this ref; keep it in lockstep with the derived flag.
   viewingSnapshotRef.current = viewingSnapshot;
 
+  // --- Single-step AI edit tasks: badge / mini capsule / refresh recovery (Issue #82 WP2B) ---
+  // The list is the single source of truth the canvas restores from after a reload; polling it
+  // (instead of only reacting to drawer events) is what keeps a background task visible after
+  // the drawer is closed. Disabled on a snapshot, where every 「AI 修改」 entry is hidden anyway.
+  const stepEditTaskList = useStepEditTasks(graph?.graphId ?? null, graph !== null && !viewingSnapshot);
+  const aiEditByNode = useMemo(() => badgesFromTasks(stepEditTaskList.tasks), [stepEditTaskList.tasks]);
+  const stepEditCapsuleItems = useMemo<StepEditCapsuleItem[]>(() => {
+    const running = visibleCapsuleTasks(
+      stepEditTaskList.tasks.filter(
+        (task) =>
+          task.status === 'queued' ||
+          task.status === 'running' ||
+          task.status === 'stopping' ||
+          task.status === 'paused_repair',
+      ),
+      stepEditTarget?.nodeId ?? null,
+    ).sort((a, b) => b.updatedAt - a.updatedAt);
+    if (running.length === 0) return [];
+    return running.map((task) => {
+      const node = graph?.nodes.find((candidate) => candidate.id === task.nodeId);
+      return {
+        taskId: task.id,
+        nodeId: task.nodeId,
+        nodeLabel: node?.label ?? '步骤',
+        stageLabel: capsuleStageLabel(task),
+        status: capsuleStatus(task),
+        startedAt: task.createdAt,
+      };
+    });
+  }, [stepEditTaskList.tasks, graph, stepEditTarget?.nodeId]);
+
   /*
    * Skill evolution state for the draft on screen (Issue #42).
    *
@@ -1779,6 +1828,7 @@ export function App() {
       setSelectedNodeId(null);
       setDrawerTab(null);
       setAgentPanelOpen(false);
+      setStepEditTarget(null);
     },
     [],
   );
@@ -4060,6 +4110,22 @@ export function App() {
   );
 
   /**
+   * Open the single-step AI edit drawer (Issue #82 WP2B).
+   *
+   * Rewrites the old `onOpenAgent` semantics: it no longer opens the whole-graph agent panel or
+   * clears the selection; it locks the drawer to one step. It is the shared entry for the card
+   * floating bar, the context menu, the drawer header and a card badge click. The four right-
+   * hand drawers are mutually exclusive, so the other three are closed here.
+   */
+  const handleOpenStepEdit = useCallback((nodeId: string) => {
+    setSelectedNodeId(null);
+    setDrawerTab(null);
+    setAgentPanelOpen(false);
+    setEvolutionDrawerOpen(false);
+    setStepEditTarget({ nodeId });
+  }, []);
+
+  /**
    * Re-run one node, at the scope the operator asked for.
    *
    * `single` and `downstream` are separate intents, so they are separate calls: the card's
@@ -4115,6 +4181,9 @@ export function App() {
       const node = graph.nodes.find((candidate) => candidate.id === action.nodeId);
       if (node === undefined) return;
       switch (action.kind) {
+        case 'openAgent':
+          handleOpenStepEdit(action.nodeId);
+          return;
         case 'runNode':
         case 'rerunDownstream': {
           const stepId =
@@ -4165,7 +4234,7 @@ export function App() {
           return;
       }
     },
-    [graph, selectedRunId, handleStartRun, handleRerun, applyMutationsDirect, workbench.positions],
+    [graph, selectedRunId, handleStartRun, handleRerun, applyMutationsDirect, workbench.positions, handleOpenStepEdit],
   );
 
   /** Break one edge; the canvas reports the edge id from a selected connection. */
@@ -6121,6 +6190,7 @@ export function App() {
   const handleAskAgent = useCallback((instruction: string) => {
     setSelectedNodeId(null);
     setAgentPanelOpen(true);
+    setStepEditTarget(null);
     setAgentSeed({ text: instruction, nonce: Date.now() });
   }, []);
 
@@ -6178,6 +6248,55 @@ export function App() {
   );
 
   /**
+   * 「只改本次结果」— send a run-scoped temporary correction through `/workbench/agent`.
+   *
+   * Unlike `onSteer` (which needs an active job), this works while the run is `queued` or
+   * `waiting_approval`. `submitAgent` already routes a runtime-scope reply into the steering
+   * confirmation; for `waiting_approval` the copy is made honest — the correction takes effect
+   * only when that step continues.
+   */
+  const handleRuntimeSteer = useCallback(
+    async (nodeId: string, instruction: string) => {
+      if (selectedRunId === null) return;
+      const waiting = run?.status === 'waiting_approval';
+      await submitAgent(
+        { kind: 'node', nodeId, mode: 'runtime', runId: selectedRunId },
+        instruction,
+        'runtime',
+      );
+      if (waiting) setAgentNotice('已发送临时纠偏，将在该步骤继续执行时生效');
+    },
+    [submitAgent, selectedRunId, run?.status],
+  );
+
+  /**
+   * After a step edit is applied to the canvas: reload the draft so the write is visible,
+   * pulse the target node and show a light top toast. The apply already went through
+   * `/workbench/mutations`, so it is on the server undo stack and `⌘Z` reverts it.
+   */
+  const handleStepEditApplied = useCallback(
+    async (nodeId: string) => {
+      const scope = captureDraftScope();
+      try {
+        const state = await workbench.reload();
+        if (scope !== null && !isDraftScopeCurrent(scope)) return;
+        dispatch({
+          type: 'reset',
+          revision: state.revision,
+          canUndo: state.canUndo,
+          canRedo: state.canRedo,
+        });
+      } catch (cause) {
+        reportError(cause);
+      }
+      setStepEditAppliedNode(nodeId);
+      setToast('已应用到画布，可用 ⌘Z 撤销');
+      void stepEditTaskList.refresh();
+    },
+    [captureDraftScope, isDraftScopeCurrent, workbench, reportError, stepEditTaskList],
+  );
+
+  /**
    * Blackboard edits arrive once per keystroke, so they are debounced into one save.
    *
    * These are manual shared-settings edits, not AI proposals: they are written straight
@@ -6209,9 +6328,21 @@ export function App() {
     // new proposal replaces it: two diffs on screen at once would describe states that never
     // coexisted.
     const diff = preview.preview?.diff ?? preview.lastDiff;
-    if (diff === null || graph === null) return emptyHighlight();
-    return highlightFromDiff(diff, graph);
-  }, [preview.preview, preview.lastDiff, graph]);
+    const base = diff === null || graph === null ? emptyHighlight() : highlightFromDiff(diff, graph);
+    // A just-applied single-step AI edit pulses its node for a beat, independent of any diff.
+    if (stepEditAppliedNode === null) return base;
+    return {
+      ...base,
+      modifiedNodeIds: [...new Set([...base.modifiedNodeIds, stepEditAppliedNode])],
+    };
+  }, [preview.preview, preview.lastDiff, graph, stepEditAppliedNode]);
+
+  // Clear the applied-node pulse after a short beat so it never lingers as a selection.
+  useEffect(() => {
+    if (stepEditAppliedNode === null) return;
+    const timer = setTimeout(() => setStepEditAppliedNode(null), 2600);
+    return () => clearTimeout(timer);
+  }, [stepEditAppliedNode]);
 
   const previewDiagnostics = preview.preview?.diagnostics ?? [];
 
@@ -6226,6 +6357,12 @@ export function App() {
     (displayGraph ?? graph) === null || selectedNodeId === null
       ? undefined
       : (displayGraph ?? graph)!.nodes.find((node) => node.id === selectedNodeId);
+
+  /** The step the single-step AI edit drawer is locked to (Issue #82 WP2B). */
+  const stepEditNode =
+    stepEditTarget === null || graph === null
+      ? undefined
+      : graph.nodes.find((node) => node.id === stepEditTarget.nodeId);
 
   /* ---- derived values the shell's chrome reads ---- */
 
@@ -7074,6 +7211,7 @@ export function App() {
                 skills={skillOptions(skills)}
                 skillAvailability={skillAvailability}
                 stepModelBadges={stepModelBadges}
+                aiEditByNode={aiEditByNode}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
                   // Selecting a node clears any connection selection: one gesture, one target.
@@ -7086,6 +7224,7 @@ export function App() {
                   // evolution records drawer; opening one must not leave the others showing.
                   if (nodeId !== null) setAgentPanelOpen(false);
                   if (nodeId !== null) setEvolutionDrawerOpen(false);
+                  if (nodeId !== null) setStepEditTarget(null);
                 }}
                 onRerun={(nodeId, scope) => void handleRerun(nodeId, scope)}
                 onAbort={(nodeId) => void withNode(nodeId, abortNode)}
@@ -7094,6 +7233,7 @@ export function App() {
                     steerNode(targetRunId, targetNodeId, { instruction }),
                   )
                 }
+                onRuntimeSteer={(nodeId, instruction) => void handleRuntimeSteer(nodeId, instruction)}
                 onDecision={handleCardDecision}
                 onOpenTrace={(nodeId) => {
                   // The trace now lives in the step drawer's "执行记录" tab.
@@ -7101,11 +7241,9 @@ export function App() {
                   setDrawerTab('history');
                   setDrawerTabNonce((value) => value + 1);
                   setAgentPanelOpen(false);
+                  setStepEditTarget(null);
                 }}
-                onOpenAgent={() => {
-                  setSelectedNodeId(null);
-                  setAgentPanelOpen(true);
-                }}
+                onOpenAgent={(nodeId) => handleOpenStepEdit(nodeId)}
                 onOpenReview={openReview}
                 onOpenLogin={openLoginForNode}
                 onOpenLiveWatch={openLiveWatchForNode}
@@ -7131,6 +7269,7 @@ export function App() {
                   setDrawerTabNonce((value) => value + 1);
                   setAgentPanelOpen(false);
                   setEvolutionDrawerOpen(false);
+                  setStepEditTarget(null);
                 }}
                 onOpenEvolutionRecord={(focus) => {
                   openEvolutionRecords({
@@ -7198,6 +7337,18 @@ export function App() {
               />
               ) : null}
 
+              {/* Single-step AI edit mini capsule (Issue #82 WP2B): bottom-left, above the
+                  zoom cluster, shown only while a task is genuinely running. */}
+              {buildJob === null && stepEditCapsuleItems.length > 0 ? (
+                <div className="absolute bottom-16 left-3 z-30">
+                  <StepEditMiniCapsule
+                    items={stepEditCapsuleItems}
+                    onOpenTask={(nodeId) => handleOpenStepEdit(nodeId)}
+                    onStopTask={(taskId) => void stepEditTaskList.stop(taskId)}
+                  />
+                </div>
+              ) : null}
+
               {/* The collapsed run-data capsule and the "修改工作流" trigger share one bottom
                   dock inside the canvas. It is centred on the visible canvas `<section>` —
                   not on the whole row — so it stays centred whether the settings rail is
@@ -7254,6 +7405,7 @@ export function App() {
                 // sit on top of the collapsed agent capsule on a phone.
                 setSelectedNodeId(null);
                 setAgentPanelOpen(true);
+                setStepEditTarget(null);
               }}
             />
           )}
@@ -7273,6 +7425,7 @@ export function App() {
           onOpen={() => {
             setSelectedNodeId(null);
             setAgentPanelOpen(true);
+            setStepEditTarget(null);
           }}
           onClose={() => setAgentPanelOpen(false)}
           settingsReady={settings?.ready.agent ?? false}
@@ -7363,20 +7516,13 @@ export function App() {
               setDrawerTab(tab ?? null);
               if (tab !== undefined) setDrawerTabNonce((value) => value + 1);
               setAgentPanelOpen(false);
+              setStepEditTarget(null);
             }}
             onPropose={(mutations, label) => void propose(mutations, label)}
             onApplyDirect={(mutations, label) => void applyMutationsDirect(mutations, label)}
             onOpenSettings={() => openSettings('models')}
-            onConverse={(instruction, mode) => {
-              const nodeId = selectedNode.id;
-              void submitAgent(
-                mode === 'runtime' && selectedRunId !== null
-                  ? { kind: 'node', nodeId, mode: 'runtime', runId: selectedRunId }
-                  : { kind: 'node', nodeId, mode: 'design' },
-                instruction,
-                mode,
-              );
-            }}
+            onOpenAgent={(nodeId) => handleOpenStepEdit(nodeId)}
+            onRuntimeSteer={(nodeId, instruction) => void handleRuntimeSteer(nodeId, instruction)}
             onOpenReview={openReview}
             onOpenLogin={openLoginForNode}
             onOpenLiveWatch={openLiveWatchForNode}
@@ -7389,16 +7535,29 @@ export function App() {
               void handleRerun(nodeId, scope, revisionInstruction)
             }
             onRelay={handleRelayStep}
-            onSteer={(nodeId, instruction) =>
-              void withNode(nodeId, (targetRunId, targetNodeId) =>
-                steerNode(targetRunId, targetNodeId, { instruction }),
-              )
-            }
             onAbort={(nodeId) => void withNode(nodeId, abortNode)}
             onLoadPreview={(nodeId) => handleLoadPreview(nodeId)}
             onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
             onRestoreArtifact={(nodeId) => void handleRestoreArtifact(nodeId)}
             onUploadSourceAsset={handleUploadSourceAsset}
+          />
+        )}
+
+        {stepEditTarget === null || viewingSnapshot || stepEditNode === undefined ? null : (
+          <StepEditDrawer
+            key={stepEditNode.id}
+            graphId={graph?.graphId ?? ''}
+            nodeId={stepEditNode.id}
+            nodeLabel={stepEditNode.label}
+            open
+            onClose={() => setStepEditTarget(null)}
+            onOpenNodeDetail={() => {
+              const nodeId = stepEditNode.id;
+              setStepEditTarget(null);
+              setSelectedNodeId(nodeId);
+            }}
+            onApplied={() => void handleStepEditApplied(stepEditNode.id)}
+            onTaskStateChange={() => void stepEditTaskList.refresh()}
           />
         )}
       </div>

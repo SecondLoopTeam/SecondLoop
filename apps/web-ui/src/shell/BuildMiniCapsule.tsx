@@ -23,10 +23,13 @@ export function BuildMiniCapsule(props: {
   status: BuildJobUiStatus;
   stageLabel: string;
   elapsedMs: number;
+  /** The stop control's label; single-step edit capsules say 「停止修改」. */
+  stopLabel?: string;
   onExpand(): void;
   onStop(): void;
 }) {
   const tone = CAPSULE_TONE[props.status];
+  const stopLabel = props.stopLabel ?? '停止生成';
   return (
     <div
       className="flex h-9 max-w-[340px] items-center gap-2 rounded-lg border border-border bg-surface px-3 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
@@ -55,12 +58,12 @@ export function BuildMiniCapsule(props: {
           event.stopPropagation();
           props.onStop();
         }}
-        title="停止生成"
-        aria-label="停止生成"
+        title={stopLabel}
+        aria-label={stopLabel}
         className="flex h-6 shrink-0 items-center gap-1 rounded-lg px-1 text-text-secondary transition-colors hover:bg-danger-soft hover:text-danger-ink"
       >
         <Icon name="stop" size={14} filled />
-        <span className="font-label-sm text-label-sm">停止生成</span>
+        <span className="font-label-sm text-label-sm">{stopLabel}</span>
       </button>
     </div>
   );

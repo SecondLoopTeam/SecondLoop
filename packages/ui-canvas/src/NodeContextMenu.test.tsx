@@ -122,3 +122,26 @@ describe('NodeContextMenu item sets', () => {
     expect(onAction).toHaveBeenCalledWith({ kind: 'runNode', nodeId: 's1' });
   });
 });
+
+describe('NodeContextMenu — single-step AI edit entry (Issue #82)', () => {
+  it('offers 「用 AI 修改此步骤」 on a step and emits openAgent', async () => {
+    const onAction = vi.fn();
+    const container = await mount(menu(stepNode, onAction));
+    const rows = labels(container);
+    expect(has(rows, '用 AI 修改此步骤')).toBe(true);
+
+    const ai = Array.from(container.querySelectorAll('button')).find((button) =>
+      (button.textContent ?? '').includes('用 AI 修改此步骤'),
+    );
+    if (ai === undefined) throw new Error('AI edit item missing');
+    act(() => {
+      ai.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onAction).toHaveBeenCalledWith({ kind: 'openAgent', nodeId: 's1' });
+  });
+
+  it('never offers the AI edit entry on an artifact', async () => {
+    const container = await mount(menu(artifactNode));
+    expect(has(labels(container), '用 AI 修改此步骤')).toBe(false);
+  });
+});

@@ -34,9 +34,11 @@ import {
   applyMutations,
   applyMutationsLenient,
   artifactNodes,
+  assertNoRemoveReaddSameNode,
   buildSharedContextForAgent,
   consumersOf,
   describeModelCatalog,
+  dropArtifactOnlyMutationsOnSteps,
   enforceStepProvenance,
   isArtifactNode,
   isStepNode,
@@ -169,6 +171,13 @@ export interface RunBuildAgentParams {
   provenanceSkills?: readonly ProvenanceSkill[];
   instruction: string;
   scope?: AgentScope;
+  /**
+   * Force the meta-skill gate instead of deriving it from the instruction (Issue #82 P1-5).
+   * The single-step runner passes `false` so its proposer enforces exactly what the apply path
+   * (`mutateDraft`, hard-coded `allowMeta: false`) enforces — otherwise an instruction that
+   * merely mentions authoring a skill could propose a batch the preview then rejects.
+   */
+  allowMeta?: boolean;
   browserProfiles?: readonly BrowserProfileSummary[];
   environment?: readonly EnvironmentVariableSummary[];
   accounts?: readonly BrowserAccountSummary[];
@@ -246,7 +255,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
   const scope = params.scope ?? { kind: 'graph' };
   const provenanceSkills =
     params.provenanceSkills ?? provenanceSkillsFromSummaries(params.skills);
-  const allowMeta = allowsMetaSkill(params.instruction);
+  const allowMeta = params.allowMeta ?? allowsMetaSkill(params.instruction);
   const input: PromptInput = {
     graph: params.graph,
     blackboard: params.blackboard,
@@ -370,17 +379,29 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     // Issue #51: deterministic step-provenance gate. Runs after sanitising and before
     // `checkProposal`; a base step without a variant is forked in the same batch (zero extra
     // model round-trips), while an unknown/meta skill becomes a repairable Chinese reason.
-    let mutations = sanitized;
+    // Issue #82 P1-5: the proposer must make the SAME decision the apply path does. Drop the
+    // artifact-only verbs that strict `applyMutations` rejects but the lenient `checkProposal`
+    // would have skipped, and refuse a delete+recreate of the same node (the #63 model-slot
+    // bypass). Both are done before anything is published so a later apply cannot disagree.
+    let mutations = dropArtifactOnlyMutationsOnSteps(params.graph, sanitized);
     let provenanceError: string | null = null;
     try {
-      mutations = enforceStepProvenance(sanitized, {
-        skills: provenanceSkills,
-        allowMeta,
-        graph: params.graph,
-      }).mutations;
+      assertNoRemoveReaddSameNode(mutations);
     } catch (error) {
-      if (error instanceof ProvenanceError) provenanceError = error.message;
+      if (error instanceof Error) provenanceError = error.message;
       else throw error;
+    }
+    if (provenanceError === null) {
+      try {
+        mutations = enforceStepProvenance(mutations, {
+          skills: provenanceSkills,
+          allowMeta,
+          graph: params.graph,
+        }).mutations;
+      } catch (error) {
+        if (error instanceof ProvenanceError) provenanceError = error.message;
+        else throw error;
+      }
     }
 
     // Tester P2-1: a provenance-rejected round must not publish `draft_ready` or persist a

@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 电商竞品监控与价格汇总</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary": "#004ac6",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "surface-dim": "#d2d9f4",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-container-high": "#e2e7ff",
+            "on-primary-container": "#eeefff",
+            "background": "#faf8ff",
+            "surface-tint": "#0053db",
+            "on-surface": "#131b2e",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary": "#ffffff",
+            "on-surface-variant": "#434655",
+            "surface-bright": "#faf8ff",
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed": "#7ffc97",
+            "tertiary": "#824500",
+            "outline": "#737686",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-container": "#eaedff",
+            "inverse-primary": "#b4c5ff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-secondary-fixed-variant": "#005320",
+            "on-tertiary-container": "#ffede1",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary-fixed": "#ffdcc3",
+            "on-secondary": "#ffffff",
+            "on-error-container": "#93000a",
+            "tertiary-fixed-dim": "#ffb77d",
+            "error-container": "#ffdad6",
+            "surface-container-low": "#f2f3ff",
+            "outline-variant": "#c3c6d7",
+            "on-background": "#131b2e",
+            "surface": "#faf8ff",
+            "on-error": "#ffffff",
+            "inverse-surface": "#283044",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "inverse-on-surface": "#eef0ff",
+            "primary-fixed": "#dbe1ff",
+            "on-primary": "#ffffff",
+            "primary-container": "#2563eb",
+            "secondary": "#006e2d",
+            "tertiary-container": "#a65900",
+            "error": "#ba1a1a",
+            "on-secondary-container": "#007230",
+            "secondary-container": "#7cf994",
+            "surface-variant": "#dae2fd"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid {
+      background-image: radial-gradient(#c3c6d7 1.1px, transparent 1.1px);
+      background-size: 20px 20px;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden h-screen w-screen flex flex-col select-none">
+<!-- 1. Compact Top Toolbar (44px) -->
+<header class="h-[44px] w-full bg-surface-container-lowest border-b border-outline-variant px-space-lg flex items-center justify-between shrink-0 z-40">
+<!-- Left: Logo, Workflow Title, Status Badge -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="font-headline-sm text-headline-sm text-on-surface tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-px bg-outline-variant"></div>
+<div class="flex items-center gap-space-sm">
+<span class="font-title-md text-title-md text-on-surface">电商竞品监控与价格汇总</span>
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container animate-pulse"></span>
+          运行中
+        </span>
+</div>
+</div>
+<!-- Right: Undo/Redo & Primary Run Button -->
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-1 mr-1">
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="撤销" type="button">
+<span class="material-symbols-outlined text-[18px]">undo</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="重做" type="button">
+<span class="material-symbols-outlined text-[18px]">redo</span>
+</button>
+</div>
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md flex items-center gap-1.5 hover:bg-primary transition-colors active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">play_arrow</span>
+        运行
+      </button>
+</div>
+</header>
+<!-- Main Workspace Area -->
+<div class="flex-1 flex overflow-hidden relative">
+<!-- 2. Central Dot-Grid Workflow Canvas (~1040px wide) -->
+<main class="flex-1 relative bg-surface dot-grid overflow-hidden flex items-center justify-center">
+<!-- Canvas Controls (Top-left subtle zoom indicator) -->
+<div class="absolute top-4 left-4 flex items-center gap-1 bg-surface-container-lowest border border-outline-variant rounded-lg px-2 py-1 shadow-sm z-10">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">zoom_in</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">100%</span>
+</div>
+<!-- Workflow Graph Container -->
+<div class="relative flex flex-col px-12 pt-12 pb-10">
+<!-- TOP ROW: Card A -> Artifact 1 -> Card B -->
+<div class="flex items-center gap-0">
+<!-- STEP CARD A: 抓取商品详情 (Selected) -->
+<div class="relative flex flex-col items-center">
+<!-- Floating Action Bar right above Step Card A -->
+<div class="absolute -top-12 left-0 whitespace-nowrap bg-surface-container-lowest border border-outline-variant shadow-md rounded-xl px-1.5 py-1 flex items-center gap-1 z-30">
+<button class="h-7 px-2 rounded-lg font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">refresh</span>
+仅重试此步
+</button>
+<button class="h-7 px-2 rounded-lg font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">fast_forward</span>
+重跑下游
+</button>
+<button class="h-7 px-2 rounded-lg font-label-sm text-label-sm text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">visibility</span>
+查看详情
+</button>
+<button class="h-7 px-2.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant border border-primary-container font-label-sm text-label-sm flex items-center gap-1 hover:bg-surface-container-high transition-colors" type="button">
+<span>✨</span>
+AI 修改
+</button>
+</div>
+<!-- Step Card A Body -->
+<div class="w-[236px] bg-surface-container-low border-2 border-primary-container ring-2 ring-primary-container/15 rounded-xl p-3 shadow-sm relative z-20">
+<div class="flex items-start justify-between gap-2">
+<div class="flex items-center gap-2.5">
+<div class="w-9 h-9 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]">language</span>
+</div>
+<div>
+<div class="font-title-md text-title-md text-on-surface leading-tight">抓取商品详情</div>
+<div class="font-mono-sm text-mono-sm mt-0.5 tabular-nums text-[#5E636F]">STEP 01 · HTTP</div>
+</div>
+</div>
+</div>
+<div class="mt-2.5 flex items-center justify-between">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container animate-pulse"></span>
+✨ AI 修改中
+</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">1.2s</span>
+</div>
+</div>
+</div>
+<!-- SVG Bezier Connector A -> Artifact 1 -->
+<svg class="shrink-0 -mx-0.5 z-10" fill="none" height="40" viewbox="0 0 36 40" width="36">
+<path d="M 0 20 C 18 20, 18 20, 36 20" stroke="#c3c6d7" stroke-width="1.5"></path>
+<circle cx="33" cy="20" fill="#2563eb" r="2.5"></circle>
+</svg>
+<!-- COMPACT ARTIFACT CARD 1 -->
+<div class="w-[132px] bg-surface-container-lowest border border-outline-variant rounded-xl px-2.5 py-2 shadow-sm shrink-0 z-20">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary-container">data_object</span>
+<span class="font-label-md text-label-md text-on-surface truncate">商品原始数据</span>
+</div>
+<div class="mt-1 flex items-center justify-between font-mono-sm text-mono-sm tabular-nums text-[#5E636F]">
+<span>JSON</span>
+<span>24 items</span>
+</div>
+</div>
+<!-- SVG Bezier Connector Artifact 1 -> B -->
+<svg class="shrink-0 -mx-0.5 z-10" fill="none" height="40" viewbox="0 0 36 40" width="36">
+<path d="M 0 20 C 18 20, 18 20, 36 20" stroke="#c3c6d7" stroke-width="1.5"></path>
+<circle cx="33" cy="20" fill="#c3c6d7" r="2.5"></circle>
+</svg>
+<!-- STEP CARD B: 解析规格参数 -->
+<div class="relative flex flex-col items-center">
+<div class="w-[236px] bg-surface-container-low border border-outline-variant rounded-xl p-3 shadow-sm relative z-20">
+<div class="flex items-start justify-between gap-2">
+<div class="flex items-center gap-2.5">
+<div class="w-9 h-9 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]">code</span>
+</div>
+<div>
+<div class="font-title-md text-title-md text-on-surface leading-tight">解析规格参数</div>
+<div class="font-mono-sm text-mono-sm mt-0.5 tabular-nums text-[#5E636F]">STEP 02 · LLM</div>
+</div>
+</div>
+</div>
+<div class="mt-2.5 flex items-center justify-between">
+<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary-container"></span>
+✨ 修复中 · 第 1 轮
+</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">0.8s</span>
+</div>
+</div>
+<!-- Crisp Floating Context Menu docked neatly to the right of Step Card B -->
+<div class="absolute w-[184px] bg-surface-container-lowest border border-outline-variant shadow-lg rounded-xl p-1.5 z-30" style="top: 60px; left: 168px;">
+<button class="w-full h-8 px-2.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-md text-label-md flex items-center gap-2 text-left" type="button">
+<span>✨</span>
+用 AI 修改此步骤
+</button>
+<div class="my-1 border-t border-outline-variant/60"></div>
+<button class="w-full h-7 px-2.5 rounded-lg text-on-surface hover:bg-surface-container-low font-body-sm text-body-sm flex items-center gap-2 text-left transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">refresh</span>
+仅重试此步
+</button>
+<button class="w-full h-7 px-2.5 rounded-lg text-on-surface hover:bg-surface-container-low font-body-sm text-body-sm flex items-center gap-2 text-left transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">fast_forward</span>
+重跑下游
+</button>
+<button class="w-full h-7 px-2.5 rounded-lg text-on-surface hover:bg-surface-container-low font-body-sm text-body-sm flex items-center gap-2 text-left transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">visibility</span>
+查看详情
+</button>
+<button class="w-full h-7 px-2.5 rounded-lg text-on-surface hover:bg-surface-container-low font-body-sm text-body-sm flex items-center gap-2 text-left transition-colors" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">content_copy</span>
+复制步骤
+</button>
+</div>
+</div>
+</div>
+<!-- INTER-ROW SVG BEZIER CONNECTOR: Card B bottom -> Artifact 2 top -->
+<svg class="shrink-0 z-10" fill="none" height="44" viewbox="0 0 676 44" width="676">
+<path d="M 558 0 C 558 22, 323 22, 323 44" stroke="#c3c6d7" stroke-width="1.5"></path>
+<circle cx="323" cy="41" fill="#c3c6d7" r="2.5"></circle>
+</svg>
+<!-- BOTTOM ROW: Artifact 2 -> Card C -->
+<div class="flex items-center gap-0 pl-[260px]">
+<!-- COMPACT ARTIFACT CARD 2 -->
+<div class="w-[126px] bg-surface-container-lowest border border-outline-variant rounded-xl px-2.5 py-2 shadow-sm shrink-0 z-20">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-primary-container">table_chart</span>
+<span class="font-label-md text-label-md text-on-surface truncate">规格参数表</span>
+</div>
+<div class="mt-1 flex items-center justify-between font-mono-sm text-mono-sm tabular-nums text-[#5E636F]">
+<span>Table</span>
+<span>24 rows</span>
+</div>
+</div>
+<!-- SVG Bezier Connector Artifact 2 -> C -->
+<svg class="shrink-0 -mx-0.5 z-10" fill="none" height="40" viewbox="0 0 36 40" width="36">
+<path d="M 0 20 C 18 20, 18 20, 36 20" stroke="#c3c6d7" stroke-width="1.5"></path>
+<circle cx="33" cy="20" fill="#006e2d" r="2.5"></circle>
+</svg>
+<!-- STEP CARD C: 清洗并汇总价格 -->
+<div class="relative flex flex-col items-center">
+<div class="w-[236px] bg-surface-container-low border border-outline-variant rounded-xl p-3 shadow-sm relative z-20">
+<div class="flex items-start justify-between gap-2">
+<div class="flex items-center gap-2.5">
+<div class="w-9 h-9 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px]">analytics</span>
+</div>
+<div>
+<div class="font-title-md text-title-md text-on-surface leading-tight">清洗并汇总价格</div>
+<div class="font-mono-sm text-mono-sm mt-0.5 tabular-nums text-[#5E636F]">STEP 03 · SCRIPT</div>
+</div>
+</div>
+<div class="w-6 h-6 rounded-full bg-secondary-container/40 text-secondary flex items-center justify-center shrink-0" title="已完成">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+</div>
+</div>
+<div class="mt-2.5 flex items-center justify-between">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary-container text-on-primary font-label-sm text-label-sm shadow-sm">
+<span>✨</span>
+修改待确认
+</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">0.4s</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 3. Bottom-Left Docked Single-Line 36px Mini Progress Capsule -->
+<div class="absolute bottom-4 left-4 h-[36px] bg-surface-container-lowest border border-outline-variant shadow-md rounded-full px-3 flex items-center gap-2.5 z-30">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse shrink-0"></span>
+<span class="font-label-md text-label-md text-on-surface whitespace-nowrap">抓取商品详情 · AI 正在构思修改方案</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">00:18</span>
+<div class="h-3.5 w-px bg-outline-variant"></div>
+<button class="w-6 h-6 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="展开" type="button">
+<span class="material-symbols-outlined text-[16px]">open_in_full</span>
+</button>
+<button class="h-6 px-2.5 rounded-full bg-error-container text-on-error-container font-label-sm text-label-sm hover:opacity-90 transition-opacity" type="button">
+          停止
+        </button>
+</div>
+</main>
+<!-- 4. Right-Hand Docked Full-Height 400px Node Detail Drawer -->
+<aside class="w-[400px] h-full bg-surface-container-lowest border-l border-outline-variant flex flex-col shrink-0 z-30">
+<!-- Drawer Header Bar -->
+<div class="h-12 px-space-lg border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2">
+<span class="font-headline-sm text-headline-sm text-on-surface">抓取商品详情</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm flex items-center gap-1 hover:bg-surface-container-high transition-colors" type="button">
+<span>✨</span>
+            AI 修改此步
+          </button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" title="关闭" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- Drawer Tabs -->
+<div class="px-space-lg border-b border-outline-variant flex items-center gap-5 shrink-0">
+<button class="py-2.5 border-b-2 border-primary-container text-primary-container font-label-md text-label-md" type="button">
+          概览与运行
+        </button>
+<button class="py-2.5 border-b-2 border-transparent text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-colors" type="button">
+          设置与指令
+        </button>
+<button class="py-2.5 border-b-2 border-transparent text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-colors" type="button">
+          执行记录
+        </button>
+</div>
+<!-- Drawer Content ("概览与运行" tab) -->
+<div class="flex-1 overflow-y-auto p-space-lg flex flex-col gap-space-lg">
+<!-- Current Run Status Strip -->
+<div class="flex items-center justify-between px-3 py-2 rounded-xl bg-primary-fixed/50 border border-outline-variant">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-primary-container animate-pulse"></span>
+<span class="font-label-md text-label-md text-on-primary-fixed-variant">运行中 · 第 3 次运行</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant tabular-nums">12:42:08</span>
+</div>
+<!-- Brief Step Output Preview Card -->
+<div class="border border-outline-variant rounded-xl bg-surface-container-lowest overflow-hidden">
+<div class="px-3 py-2 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">步骤输出预览</span>
+<span class="font-mono-sm text-mono-sm tabular-nums text-[#5E636F]">24 items</span>
+</div>
+<div class="divide-y divide-outline-variant/50">
+<div class="px-3 py-2 flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">sku_id</span>
+<span class="font-mono-sm text-mono-sm text-on-surface tabular-nums">"1000849201"</span>
+</div>
+<div class="px-3 py-2 flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">title</span>
+<span class="font-body-sm text-body-sm text-on-surface truncate max-w-[200px]">旗舰降噪蓝牙耳机 Pro</span>
+</div>
+<div class="px-3 py-2 flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">price</span>
+<span class="font-mono-sm text-mono-sm text-on-surface tabular-nums">¥ 1,299.00</span>
+</div>
+<div class="px-3 py-2 flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">stock_status</span>
+<span class="font-mono-sm text-mono-sm text-secondary">in_stock</span>
+</div>
+</div>
+</div>
+<!-- Distinct Light Card Section: 向本次运行发送临时纠偏 -->
+<div class="border border-outline-variant rounded-xl bg-surface p-3.5 flex flex-col gap-2.5">
+<div>
+<div class="font-title-md text-title-md text-on-surface">向本次运行发送临时纠偏</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">仅影响本次运行（running），不修改流程模板</div>
+</div>
+<input class="w-full h-[32px] px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" placeholder="例如：跳过缺货商品，只保留自营 SKU…" type="text"/>
+<div class="flex justify-end">
+<button class="h-7 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-label-md text-label-md hover:bg-surface-container-low transition-colors" type="button">
+              发送纠偏
+            </button>
+</div>
+</div>
+</div>
+</aside>
+</div>
+</body></html>

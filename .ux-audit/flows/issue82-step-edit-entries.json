@@ -1,0 +1,29 @@
+{
+  "targetType": "web",
+  "name": "issue82-step-edit-entries",
+  "description": "Issue #82 单步 AI 修改『多点直达入口 + 输入态』验收：画布步骤卡片悬浮操作条『✨ AI 修改』→ 打开右侧 400px『AI 修改步骤』抽屉（输入态：锁定步骤胶囊 / 查看步骤详情 / 范围提示 / 多行输入框 / 快捷示例 / 吸底『开始 AI 修改』）；节点详情抽屉头部常驻『✨ AI 修改此步』按钮在『概览与运行』Tab 抬头可见；旧『设置与指令』Tab 底部 ConverseBlock（让助手微调此步骤）已下线。前置：graphId=wf-issue82-e2e（步骤 scrape「抓取商品详情」+ 下游 summarize）。node 右键菜单『✨ 用 AI 修改此步骤』需真人右键，ux-audit 无右键动作，另见报告说明（已代码/单测核验）。",
+  "url": "{{baseUrl}}/?graph=wf-issue82-e2e",
+  "liveVerifiedAt": "2026-12-23",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=wf-issue82-e2e" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "hover-step", "action": "hover", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "bar-settle", "action": "wait", "ms": 400 },
+    { "name": "floating-ai-edit-visible", "action": "assert", "expect": { "visible": "[data-node-id=\"scrape\"] button:has-text(\"AI 修改\")" }, "screenshot": "viewport" },
+    { "name": "open-drawer", "action": "click", "target": "[data-node-id=\"scrape\"] button:has-text(\"AI 修改\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 800 },
+    { "name": "input-state", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"input\"]" }, "screenshot": "viewport" },
+    { "name": "range-hint", "action": "assert", "expect": { "text": "仅修改当前步骤" } },
+    { "name": "view-detail-btn", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"] button:has-text(\"查看步骤详情\")" } },
+    { "name": "start-btn", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"] button:has-text(\"开始 AI 修改\")" } },
+    { "name": "close-drawer", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button[aria-label=\"收起不中断\"]" },
+    { "name": "close-settle", "action": "wait", "ms": 500 },
+    { "name": "open-node-detail", "action": "click", "target": "[data-node-id=\"scrape\"]" },
+    { "name": "detail-settle", "action": "wait", "ms": 800 },
+    { "name": "header-ai-edit-btn", "action": "assert", "expect": { "visible": "[data-node-header-agent=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "to-settings-tab", "action": "click", "target": "设置与指令" },
+    { "name": "settings-settle", "action": "wait", "ms": 600 },
+    { "name": "settings-tab-shot", "action": "assert", "expect": { "visible": "[data-drawer-panel=\"settings\"]" }, "screenshot": "viewport" },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}
