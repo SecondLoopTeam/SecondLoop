@@ -520,6 +520,39 @@ describe('probes', () => {
     expect(serialized).not.toContain('secret.example');
   });
 
+  it('forwards listOnly for the lightweight pull path and keeps the default full probe', async () => {
+    const catalog = fakeCatalog();
+    const app = appWith(catalog);
+    const listOnly = await app.request(
+      req('/providers/probe', {
+        method: 'POST',
+        body: { scope: 'provider', providerId: 'p1', listOnly: true },
+      }),
+    );
+    expect(listOnly.status).toBe(200);
+    expect(catalog.probes[0]?.listOnly).toBe(true);
+
+    const full = await app.request(
+      req('/providers/probe', {
+        method: 'POST',
+        body: { scope: 'provider', providerId: 'p1' },
+      }),
+    );
+    expect(full.status).toBe(200);
+    expect(catalog.probes[1]?.listOnly).toBeUndefined();
+  });
+
+  it('rejects a non-boolean listOnly with 400', async () => {
+    const app = appWith(fakeCatalog());
+    const response = await app.request(
+      req('/providers/probe', {
+        method: 'POST',
+        body: { scope: 'provider', providerId: 'p1', listOnly: 'yes' },
+      }),
+    );
+    expect(response.status).toBe(400);
+  });
+
   it('rejects a probe with no providerId', async () => {
     const app = appWith(fakeCatalog());
     const response = await app.request(

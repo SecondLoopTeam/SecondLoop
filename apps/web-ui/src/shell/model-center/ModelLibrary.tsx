@@ -55,6 +55,8 @@ export interface ModelLibraryProps {
   providers: ProviderView[];
   writable: boolean;
   testState: Record<string, ModelTestState>;
+  /** Whether the channel the empty-state "从渠道拉取" button would pull from is in flight. */
+  pullBusy?: boolean;
   onAdd(kind: ModelKind): void;
   onEdit(model: LibraryModel): void;
   onToggle(model: LibraryModel, enabled: boolean): void;
@@ -212,9 +214,22 @@ export function ModelLibrary(props: ModelLibraryProps) {
               <button
                 type="button"
                 onClick={() => props.onPull(tab)}
-                className="h-7 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                disabled={props.pullBusy === true}
+                aria-busy={props.pullBusy === true}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40"
               >
-                从渠道拉取
+                {props.pullBusy === true ? (
+                  <>
+                    <Icon
+                      name="progress_activity"
+                      size={14}
+                      className="animate-spin motion-reduce:animate-none"
+                    />
+                    <span>拉取中…</span>
+                  </>
+                ) : (
+                  '从渠道拉取'
+                )}
               </button>
             </div>
           ) : null}

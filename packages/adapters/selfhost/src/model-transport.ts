@@ -147,6 +147,9 @@ export const PROBE_TIMEOUT_MS = 30_000;
 /** One Chinese line for a network-level failure (no HTTP status); never the raw English detail. */
 const NETWORK_UNREACHABLE_MESSAGE = '无法连接渠道，请检查接口地址或网络';
 
+/** One Chinese line for a model-list timeout; never the raw English abort detail. */
+const MODEL_LIST_TIMEOUT_MESSAGE = '拉取模型列表超时，请检查接口地址或网络';
+
 /**
  * In-process negative latches, keyed `providerId + modelKey + paramKind`.
  *
@@ -1092,10 +1095,14 @@ export function createModelTransport(deps: ModelTransportDeps = {}): ModelTransp
         },
         signal: AbortSignal.timeout(MODEL_LIST_TIMEOUT_MS),
       }).catch((error: unknown) => {
-        throw new ModelTransportError(
-          'upstream',
-          `模型列表请求失败：${error instanceof Error ? error.message : String(error)}`,
-        );
+        // A network throw has no HTTP status: never echo Node's English `fetch failed`.
+        if (
+          error instanceof Error &&
+          (error.name === 'TimeoutError' || error.name === 'AbortError')
+        ) {
+          throw new ModelTransportError('upstream', MODEL_LIST_TIMEOUT_MESSAGE);
+        }
+        throw new ModelTransportError('upstream', NETWORK_UNREACHABLE_MESSAGE);
       });
       if (!response.ok) {
         const detail = await response.text().catch(() => '');

@@ -175,6 +175,12 @@ export interface ProbeInput {
   providerId: string;
   modelId?: string;
   /**
+   * Provider-scope only: fetch the channel's model list without the follow-up text probe.
+   * "拉取模型" uses this lightweight path so a slow chat endpoint cannot hold the dialog for
+   * the full probe timeout; "测试连通" keeps the full probe by omitting it.
+   */
+  listOnly?: boolean;
+  /**
    * Probe the unsaved form instead of the stored provider ("does what I typed work"). For a
    * new (unpersisted) model, `modelKey` names the wire model to probe.
    */

@@ -378,12 +378,17 @@ export function createModelRoutes(deps: Dependencies): Hono {
     if (modelId !== undefined && typeof modelId !== 'string') {
       return badRequest(c, '模型 ID 类型不正确。');
     }
+    const listOnly = body['listOnly'];
+    if (listOnly !== undefined && typeof listOnly !== 'boolean') {
+      return badRequest(c, 'listOnly 必须是布尔值。');
+    }
     try {
       const result = await requireCatalog().probe({
         kind: scope,
         providerId,
         ...(modelId === undefined || modelId === '' ? {} : { modelId }),
         ...(draft === null ? {} : { draft }),
+        ...(listOnly === true ? { listOnly: true } : {}),
       });
       // A probe result never carries the credential or endpoint it used; the DTO shape is the
       // guarantee. Returning it as-is is what keeps `draft.apiKey` from ever being echoed.
