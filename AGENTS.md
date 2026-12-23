@@ -19,6 +19,18 @@
 - Running it while an environment is already up reports the URL instead of starting a
   second stack.
 
+## Image cleanup
+
+- The sandbox and browser images `dev-local` builds are tagged by the content hash of their
+  inputs (`SANDBOX_IMAGE_REPO` / `BROWSER_IMAGE_REPO` in `scripts/dev-local-lib.mjs`, e.g.
+  `<org>/sandbox:<hash>`). Any change to an input builds a fresh tag and leaves the previous
+  one on disk — nothing prunes them automatically, so they pile up as the images evolve.
+  When an old content-hash image is no longer used by any container, delete it: `docker image
+  prune` only drops untagged (dangling) images, so a stale tagged image needs an explicit
+  `docker rmi <org>/sandbox:<hash>`. Images are content-addressed and rebuilt on demand, so
+  removing one never breaks a worktree — it just rebuilds on the next `dev-local`. Prune
+  stale tags after bumping a base image or rebuilding, so disk does not creep up.
+
 ## Database migrations
 
 - `DATABASE_URL=postgres://secondloop:secondloop@127.0.0.1:55432/secondloop pnpm --filter
