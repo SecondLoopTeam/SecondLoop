@@ -9,10 +9,15 @@ export interface ProviderTestState {
   message?: string;
 }
 
+export interface ProviderPullState {
+  busy: boolean;
+}
+
 export interface ProvidersSectionProps {
   providers: ProviderView[];
   writable: boolean;
   testState: Record<string, ProviderTestState>;
+  pullState?: Record<string, ProviderPullState>;
   onAdd(): void;
   onEdit(provider: ProviderView): void;
   onToggle(provider: ProviderView, enabled: boolean): void;
@@ -74,6 +79,7 @@ export function ProvidersSection(props: ProvidersSectionProps) {
             .map((provider) => {
             const readOnly = !props.writable || provider.source === 'env';
             const test = props.testState[provider.id];
+            const pulling = props.pullState?.[provider.id]?.busy === true;
             const modelTotal = provider.modelCounts.llm + provider.modelCounts.image;
             return (
               <div
@@ -133,9 +139,22 @@ export function ProvidersSection(props: ProvidersSectionProps) {
                         <button
                           type="button"
                           onClick={() => props.onPull(provider)}
-                          className={ACTION_CLASS}
+                          disabled={pulling}
+                          aria-busy={pulling}
+                          className={`${ACTION_CLASS} inline-flex items-center gap-1 disabled:cursor-not-allowed`}
                         >
-                          拉取模型
+                          {pulling ? (
+                            <>
+                              <Icon
+                                name="progress_activity"
+                                size={14}
+                                className="animate-spin motion-reduce:animate-none"
+                              />
+                              <span>拉取中…</span>
+                            </>
+                          ) : (
+                            '拉取模型'
+                          )}
                         </button>
                         <button
                           type="button"

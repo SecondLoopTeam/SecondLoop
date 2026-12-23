@@ -681,6 +681,11 @@ describe('probe', () => {
           res.end(JSON.stringify({ data: [{ id: 'probe-model' }] }));
           return;
         }
+        if (req.url === '/v1/empty/models') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ data: [] }));
+          return;
+        }
         if (req.url === '/v1/messages') {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
           res.write(
@@ -748,6 +753,34 @@ describe('probe', () => {
     expect(chat?.authorization).toBe('Bearer draft-key');
     // The chat probe must not fall back to the environment endpoint; it used the draft base URL.
     expect(requests.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('listOnly fetches the model list without running probeText', async () => {
+    const { catalog } = catalogFor({ env: { ...envFor('http://127.0.0.1:1/v1'), apiKey: 'env-key' } });
+    const result = await catalog.probe({
+      kind: 'provider',
+      providerId: 'draft',
+      listOnly: true,
+      draft: { protocol: 'openai', baseUrl, apiKey: 'draft-key' },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.models?.map((model) => model.modelKey)).toEqual(['probe-model']);
+    expect(requests.map((request) => request.url)).toEqual(['/v1/models']);
+    expect(requests.find((request) => request.url === '/v1/chat/completions')).toBeUndefined();
+  });
+
+  it('listOnly returns a friendly message for an empty model list', async () => {
+    const { catalog } = catalogFor();
+    const result = await catalog.probe({
+      kind: 'provider',
+      providerId: 'draft',
+      listOnly: true,
+      draft: { protocol: 'openai', baseUrl: `${baseUrl}/empty`, apiKey: 'k' },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual([]);
+    expect(result.message).toContain('没有返回可用模型');
+    expect(requests.map((request) => request.url)).toEqual(['/v1/empty/models']);
   });
 
   it('probes a new (unsaved) llm model with its draft modelKey', async () => {

@@ -34,7 +34,11 @@ import { ModelDrawer } from './ModelDrawer.js';
 import { ModelLibrary } from './ModelLibrary.js';
 import { ProbeImportModal, type ImportSelection, type ProbeModelOption } from './ProbeImportModal.js';
 import { ProviderFormModal, type ProviderDraft } from './ProviderFormModal.js';
-import { ProvidersSection, type ProviderTestState } from './ProvidersSection.js';
+import {
+  ProvidersSection,
+  type ProviderPullState,
+  type ProviderTestState,
+} from './ProvidersSection.js';
 import { SystemDefaultsSection } from './SystemDefaultsSection.js';
 
 export interface ModelCenterPanelProps {
@@ -202,6 +206,9 @@ function blockedFromError(
 interface ProbeImportState {
   provider: ProviderView;
   models: ProbeModelOption[];
+  loading: boolean;
+  /** Friendly server message for an empty model list; null when there is nothing to show. */
+  notice: string | null;
   error: string | null;
 }
 
@@ -256,7 +263,10 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
   const [blockedDelete, setBlockedDelete] = useState<BlockedDeleteState | null>(null);
 
   const [providerTest, setProviderTest] = useState<Record<string, ProviderTestState>>({});
+  const [providerPull, setProviderPull] = useState<Record<string, ProviderPullState>>({});
   const [modelTest, setModelTest] = useState<Record<string, ModelTestState>>({});
+  const pullInFlightRef = useRef<Set<string>>(new Set());
+  const pullSeqRef = useRef(0);
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -392,25 +402,54 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
   };
 
   const openPull = async (provider: ProviderView) => {
+    // One in-flight pull per channel: the synchronous ref lock closes the gap before React
+    // has re-rendered the button as disabled, so a double click never sends two requests.
+    if (pullInFlightRef.current.has(provider.id)) return;
+    pullInFlightRef.current.add(provider.id);
+    const seq = (pullSeqRef.current += 1);
+    setProviderPull((current) => ({ ...current, [provider.id]: { busy: true } }));
     setImportError(null);
+    // Open the dialog immediately with its loading state instead of waiting for HTTP.
+    setProbeImport({ provider, models: [], loading: true, notice: null, error: null });
     try {
-      const result = await probe({ scope: 'provider', providerId: provider.id });
-      if (!mountedRef.current) return;
+      const result = await probe({ scope: 'provider', providerId: provider.id, listOnly: true });
+      if (!mountedRef.current || seq !== pullSeqRef.current) return;
+      const models = result.models ?? [];
       setProbeImport({
         provider,
-        models: result.models ?? [],
+        models,
+        loading: false,
+        notice: result.ok && models.length === 0 ? result.message : null,
         error: result.ok ? null : result.message,
       });
     } catch (error) {
+      if (!mountedRef.current || seq !== pullSeqRef.current) return;
+      setProbeImport({
+        provider,
+        models: [],
+        loading: false,
+        notice: null,
+        error: describeModelError(error),
+      });
+    } finally {
+      pullInFlightRef.current.delete(provider.id);
       if (mountedRef.current) {
-        setProbeImport({ provider, models: [], error: describeModelError(error) });
+        setProviderPull((current) => ({ ...current, [provider.id]: { busy: false } }));
       }
     }
   };
 
   const retryPull = async () => {
-    if (probeImport === null) return;
+    if (probeImport === null || probeImport.loading) return;
     await openPull(probeImport.provider);
+  };
+
+  const closePull = () => {
+    // Bump the epoch so an in-flight response arriving after close is dropped instead of
+    // reopening the dialog or writing into a newer pull's rows.
+    pullSeqRef.current += 1;
+    setImportError(null);
+    setProbeImport(null);
   };
 
   const importModels = async (selection: ImportSelection[]) => {
@@ -678,6 +717,13 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
   };
 
   const disableView = disableTarget === null ? null : buildDisableView(disableTarget, models);
+  // The env channel is read-only and hides its row-level pull button, so the library's
+  // empty-state pull targets a writable DB channel first instead of the env fallback.
+  const pullableProviders = providers.filter((entry) => entry.source !== 'env');
+  const libraryPullProvider =
+    pullableProviders.find((entry) => entry.enabled) ?? pullableProviders[0];
+  const libraryPullBusy =
+    libraryPullProvider !== undefined && providerPull[libraryPullProvider.id]?.busy === true;
 
   if (loading) {
     return <p className="font-body-sm text-body-sm text-text-secondary">正在加载模型配置…</p>;
@@ -743,6 +789,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
         providers={providers}
         writable={writable}
         testState={providerTest}
+        pullState={providerPull}
         onAdd={() => {
           setProviderError(null);
           setProviderForm({ mode: 'create' });
@@ -762,6 +809,7 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
         providers={providers}
         writable={writable}
         testState={modelTest}
+        pullBusy={libraryPullBusy}
         onAdd={(kind) => {
           setDrawerError(null);
           setDrawer({ mode: 'create', kind });
@@ -774,12 +822,11 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
         onDelete={requestDeleteModel}
         onTest={(model) => void testModel(model)}
         onPull={() => {
-          const provider = providers.find((entry) => entry.enabled) ?? providers[0];
-          if (provider === undefined) {
+          if (libraryPullProvider === undefined) {
             showToast('请先添加供应商渠道');
             return;
           }
-          void openPull(provider);
+          void openPull(libraryPullProvider);
         }}
       />
 
@@ -799,10 +846,12 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
           provider={probeImport.provider}
           models={probeImport.models}
           busy={importBusy}
+          loading={probeImport.loading}
+          notice={probeImport.notice}
           error={importError ?? probeImport.error}
           onImport={(selection) => void importModels(selection)}
           onRetry={() => void retryPull()}
-          onClose={() => setProbeImport(null)}
+          onClose={closePull}
         />
       ) : null}
 

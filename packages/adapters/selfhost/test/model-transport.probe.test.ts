@@ -45,6 +45,45 @@ describe('network failure message', () => {
     expect(result.message).not.toContain('fetch failed');
   });
 
+  it('listModels maps a network throw to one Chinese line and never echoes `fetch failed`', async () => {
+    const transport = createModelTransport({ fetchImpl: networkFetch, retryDelayMs: 0 });
+    let caught: unknown;
+    try {
+      await transport.listModels(
+        { protocol: 'openai' },
+        { apiKey: 'k', baseUrl: 'http://127.0.0.1:1/v1' },
+        'http://127.0.0.1:1/v1',
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ModelTransportError);
+    expect((caught as Error).message).toBe(NETWORK_MESSAGE);
+    expect((caught as Error).message).not.toContain('fetch failed');
+  });
+
+  it('listModels maps a timeout to a Chinese message', async () => {
+    const timeoutFetch: typeof fetch = async () => {
+      const error = new Error('The operation was aborted due to timeout');
+      error.name = 'TimeoutError';
+      throw error;
+    };
+    const transport = createModelTransport({ fetchImpl: timeoutFetch, retryDelayMs: 0 });
+    let caught: unknown;
+    try {
+      await transport.listModels(
+        { protocol: 'openai' },
+        { apiKey: 'k', baseUrl: 'http://127.0.0.1:1/v1' },
+        'http://127.0.0.1:1/v1',
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ModelTransportError);
+    expect((caught as Error).message).toBe('拉取模型列表超时，请检查接口地址或网络');
+    expect((caught as Error).message).not.toContain('timeout');
+  });
+
   it('generateImage maps a network throw to the same Chinese message', async () => {
     const transport = createModelTransport({ fetchImpl: networkFetch, retryDelayMs: 0 });
     const imageTarget: ModelTarget = {

@@ -25,6 +25,10 @@ export interface ProbeImportModalProps {
   provider: ProviderView;
   models: ProbeModelOption[];
   busy: boolean;
+  /** The channel's model list is still being fetched. */
+  loading?: boolean;
+  /** Friendly server message shown when the channel returned an empty list. */
+  notice?: string | null;
   error: string | null;
   onImport(selection: ImportSelection[]): void;
   onRetry(): void;
@@ -131,10 +135,44 @@ export function ProbeImportModal(props: ProbeImportModalProps) {
         </header>
 
         <div className="flex flex-col gap-2 overflow-y-auto px-space-lg py-space-md">
-          {props.models.length === 0 ? (
-            <p className="font-body-sm text-body-sm text-text-secondary">
-              该渠道没有返回可导入的模型。
-            </p>
+          {props.loading === true ? (
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-sunken px-2.5 py-1.5">
+              <span
+                role="status"
+                aria-live="polite"
+                className="inline-flex items-center gap-2 font-body-sm text-body-sm text-text-secondary"
+              >
+                <Icon
+                  name="progress_activity"
+                  size={16}
+                  className="animate-spin text-accent motion-reduce:animate-none"
+                />
+                正在从渠道拉取模型列表…
+              </span>
+              <button type="button" onClick={props.onRetry} disabled className={RETRY_BUTTON}>
+                重试
+              </button>
+            </div>
+          ) : props.models.length === 0 ? (
+            props.error !== null ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-danger-soft/50 px-2.5 py-1.5">
+                <span role="alert" aria-live="assertive" className="font-body-sm text-body-sm text-danger">
+                  {props.error}
+                </span>
+                <button type="button" onClick={props.onRetry} className={RETRY_BUTTON}>
+                  重试
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-raised px-2.5 py-1.5">
+                <p role="status" aria-live="polite" className="font-body-sm text-body-sm text-text-secondary">
+                  {props.notice ?? '该渠道没有返回可导入的模型。'}
+                </p>
+                <button type="button" onClick={props.onRetry} className={RETRY_BUTTON}>
+                  重试
+                </button>
+              </div>
+            )
           ) : (
             <>
               <p className="font-body-sm text-body-sm text-text-secondary">
@@ -197,16 +235,12 @@ export function ProbeImportModal(props: ProbeImportModalProps) {
             </>
           )}
 
-          {props.error !== null ? (
+          {props.loading !== true && props.models.length > 0 && props.error !== null ? (
             <div className="flex items-center justify-between gap-2 rounded-lg bg-danger-soft/50 px-2.5 py-1.5">
               <span role="alert" aria-live="assertive" className="font-body-sm text-body-sm text-danger">
                 {props.error}
               </span>
-              <button
-                type="button"
-                onClick={props.onRetry}
-                className="h-7 shrink-0 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-              >
+              <button type="button" onClick={props.onRetry} className={RETRY_BUTTON}>
                 重试
               </button>
             </div>
@@ -239,3 +273,6 @@ export function ProbeImportModal(props: ProbeImportModalProps) {
     </div>
   );
 }
+
+const RETRY_BUTTON =
+  'h-7 shrink-0 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40';

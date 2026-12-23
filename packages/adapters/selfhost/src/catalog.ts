@@ -1091,6 +1091,19 @@ export function createSelfhostModelCatalog(
             errorCode: local ?? statusToErrorCode(status),
           };
         }
+        if (input.listOnly === true) {
+          // "拉取模型" only needs the advertised list. Skipping the chat probe keeps the worst
+          // case at the 10s model-list ceiling instead of adding up to 30s of text probing.
+          const list = models ?? [];
+          return {
+            ok: true,
+            message:
+              list.length === 0
+                ? '连接正常，但该渠道没有返回可用模型。'
+                : `已拉取 ${String(list.length)} 个模型。`,
+            models: list,
+          };
+        }
         const firstModel = models?.[0]?.modelKey ?? '';
         if (firstModel === '') {
           return {
@@ -1472,6 +1485,34 @@ export function createEnvModelCatalog(env: CatalogEnv): SelfhostModelCatalog {
     async probe(input) {
       const transport = createModelTransport();
       const secret: TransportSecret = { apiKey: env.apiKey, baseUrl: env.baseUrl };
+      if (input.kind === 'provider' && input.listOnly === true) {
+        try {
+          const models = await transport.listModels({ protocol: 'openai' }, secret, env.baseUrl);
+          const list = models ?? [];
+          return {
+            ok: true,
+            message:
+              list.length === 0
+                ? '连接正常，但该渠道没有返回可用模型。'
+                : `已拉取 ${String(list.length)} 个模型。`,
+            models: list,
+          };
+        } catch (error) {
+          const status = error instanceof ModelTransportError ? error.status : undefined;
+          return {
+            ok: false,
+            message: scrubKnownSecrets(
+              scrubAnyRunText(
+                error instanceof ModelTransportError
+                  ? error.message
+                  : '模型列表请求失败，请检查接口地址与密钥。',
+              ),
+              [secret.apiKey, secret.baseUrl ?? ''],
+            ),
+            errorCode: modelsForFromError(error) ?? statusToErrorCode(status),
+          };
+        }
+      }
       const entry =
         input.kind === 'model' && input.modelId !== undefined
           ? (entries.find((candidate) => candidate.modelId === input.modelId) ?? null)

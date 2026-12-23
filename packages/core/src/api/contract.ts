@@ -875,6 +875,11 @@ export interface ProbeRequest {
   scope: 'provider' | 'model';
   providerId: string;
   modelId?: string;
+  /**
+   * Provider-scope only: only list the channel's models (no chat liveness probe). Optional so
+   * existing callers keep the full probe behaviour unchanged.
+   */
+  listOnly?: boolean;
   draft?: {
     protocol: ProviderProtocol;
     baseUrl: string;

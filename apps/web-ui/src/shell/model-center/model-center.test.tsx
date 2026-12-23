@@ -2,7 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ModelsResponse, ModelView, ProviderView } from '@secondloop/core';
+import type { ModelsResponse, ModelView, ProbeResponse, ProviderView } from '@secondloop/core';
 
 const api = vi.hoisted(() => ({
   listProviders: vi.fn(),
@@ -39,6 +39,20 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
 });
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(reason?: unknown): void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function flush(times = 6): Promise<void> {
   const run = async () => {
@@ -370,6 +384,176 @@ describe('从渠道拉取模型', () => {
     await flush();
     expect(container.textContent).toContain('无法获取模型列表：网络错误');
     expect(buttonByText(container, '重试')).toBeTruthy();
+  });
+
+  it('opens the dialog immediately in loading state and dedupes repeated clicks', async () => {
+    const pending = deferred<ProbeResponse>();
+    api.probe.mockReturnValue(pending.promise);
+    const container = await mount();
+    const pull = buttonByText(container, '拉取模型');
+    await act(async () => {
+      pull.click();
+      pull.click();
+    });
+    expect(api.probe).toHaveBeenCalledTimes(1);
+    expect(api.probe).toHaveBeenCalledWith({
+      scope: 'provider',
+      providerId: 'p1',
+      listOnly: true,
+    });
+    expect(buttonByText(container, '拉取中…').disabled).toBe(true);
+    expect(container.textContent).toContain('从渠道拉取模型');
+    expect(container.textContent).toContain('正在从渠道拉取模型列表…');
+
+    await act(async () => {
+      pending.resolve({
+        ok: true,
+        message: '已拉取 1 个模型',
+        models: [{ modelKey: 'delayed-model', displayName: 'Delayed Model' }],
+      });
+    });
+    await flush();
+    expect(container.textContent).toContain('delayed-model');
+    expect(container.textContent).not.toContain('正在从渠道拉取模型列表…');
+    expect(buttonByText(container, '拉取模型').disabled).toBe(false);
+  });
+
+  it('shows loading and dedupes clicks on the empty library "从渠道拉取" button', async () => {
+    api.listModels.mockResolvedValue({ models: [] });
+    const pending = deferred<ProbeResponse>();
+    api.probe.mockReturnValue(pending.promise);
+    const container = await mount();
+    const pull = buttonByText(container, '从渠道拉取');
+    await act(async () => {
+      pull.click();
+      pull.click();
+    });
+    expect(api.probe).toHaveBeenCalledTimes(1);
+    expect(api.probe).toHaveBeenCalledWith({
+      scope: 'provider',
+      providerId: 'p1',
+      listOnly: true,
+    });
+    const busyButtons = Array.from(container.querySelectorAll('button')).filter(
+      (button) => button.textContent?.trim() === '拉取中…',
+    );
+    expect(busyButtons.length).toBe(2);
+    expect(busyButtons.every((button) => button.disabled)).toBe(true);
+    expect(container.textContent).toContain('正在从渠道拉取模型列表…');
+
+    await act(async () => {
+      pending.resolve({
+        ok: true,
+        message: '已拉取 1 个模型',
+        models: [{ modelKey: 'library-model' }],
+      });
+    });
+    await flush();
+    expect(container.textContent).toContain('library-model');
+  });
+
+  it('shows loading and disables retry while a failed pull is retried', async () => {
+    api.probe.mockResolvedValueOnce({
+      ok: false,
+      message: '无法连接渠道，请检查接口地址或网络',
+    });
+    const container = await mount();
+    await act(async () => {
+      buttonByText(container, '拉取模型').click();
+    });
+    await flush();
+    expect(container.textContent).toContain('无法连接渠道，请检查接口地址或网络');
+
+    const pending = deferred<ProbeResponse>();
+    api.probe.mockReturnValueOnce(pending.promise);
+    const retry = buttonByText(container, '重试');
+    await act(async () => {
+      retry.click();
+    });
+    expect(api.probe).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('正在从渠道拉取模型列表…');
+    expect(buttonByText(container, '重试').disabled).toBe(true);
+
+    await act(async () => {
+      pending.resolve({
+        ok: true,
+        message: '已拉取 1 个模型',
+        models: [{ modelKey: 'retry-model' }],
+      });
+    });
+    await flush();
+    expect(container.textContent).toContain('retry-model');
+  });
+
+  it('ignores a late response after the dialog is closed', async () => {
+    const pending = deferred<ProbeResponse>();
+    api.probe.mockReturnValue(pending.promise);
+    const container = await mount();
+    await act(async () => {
+      buttonByText(container, '拉取模型').click();
+    });
+    expect(container.textContent).toContain('正在从渠道拉取模型列表…');
+    const close = container.querySelector('button[aria-label="关闭"]') as HTMLButtonElement;
+    await act(async () => {
+      close.click();
+    });
+    expect(container.textContent).not.toContain('从渠道拉取模型');
+
+    await act(async () => {
+      pending.resolve({
+        ok: true,
+        message: '已拉取 1 个模型',
+        models: [{ modelKey: 'late-model' }],
+      });
+    });
+    await flush();
+    expect(container.textContent).not.toContain('从渠道拉取模型');
+    expect(container.textContent).not.toContain('late-model');
+
+    const next = deferred<ProbeResponse>();
+    api.probe.mockReturnValue(next.promise);
+    await act(async () => {
+      buttonByText(container, '拉取模型').click();
+    });
+    expect(api.probe).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('正在从渠道拉取模型列表…');
+    await act(async () => {
+      next.resolve({
+        ok: true,
+        message: '已拉取 1 个模型',
+        models: [{ modelKey: 'fresh-model' }],
+      });
+    });
+    await flush();
+    expect(container.textContent).toContain('fresh-model');
+  });
+
+  it('shows the server friendly message for an empty list and supports retry', async () => {
+    api.probe.mockResolvedValueOnce({
+      ok: true,
+      message: '连接正常，但该渠道没有返回可用模型。',
+      models: [],
+    });
+    const container = await mount();
+    await act(async () => {
+      buttonByText(container, '拉取模型').click();
+    });
+    await flush();
+    expect(container.textContent).toContain('连接正常，但该渠道没有返回可用模型。');
+    const retry = buttonByText(container, '重试');
+    expect(retry.disabled).toBe(false);
+
+    api.probe.mockResolvedValueOnce({
+      ok: true,
+      message: '已拉取 1 个模型',
+      models: [{ modelKey: 'empty-retry-model' }],
+    });
+    await act(async () => {
+      retry.click();
+    });
+    await flush();
+    expect(api.probe).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('empty-retry-model');
   });
 });
 
