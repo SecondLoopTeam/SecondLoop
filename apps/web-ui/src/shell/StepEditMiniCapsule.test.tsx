@@ -66,9 +66,11 @@ describe('StepEditMiniCapsule', () => {
     expect(onOpenTask).toHaveBeenCalledWith('step-1');
 
     const stop = Array.from(container.querySelectorAll('button')).find((button) =>
-      (button.textContent ?? '').includes('停止生成'),
+      (button.textContent ?? '').includes('停止修改'),
     );
     expect(stop).toBeDefined();
+    expect(stop?.getAttribute('aria-label')).toBe('停止修改');
+    expect(container.textContent).not.toContain('停止生成');
     act(() => stop?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(onStopTask).toHaveBeenCalledWith('t1');
   });

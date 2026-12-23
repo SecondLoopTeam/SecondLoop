@@ -4,6 +4,7 @@ import {
   badgesFromTasks,
   capsuleStageLabel,
   capsuleStatus,
+  visibleCapsuleTasks,
 } from './useStepEditTasks.js';
 import type { StepEditTaskSummary } from './useStepEditTaskStream.js';
 
@@ -70,6 +71,27 @@ describe('badgesFromTasks', () => {
     ]);
     expect(map['step-1']).toMatchObject({ state: 'editing', taskId: 'a' });
     expect(map['step-2']).toMatchObject({ state: 'ready', taskId: 'b' });
+  });
+});
+
+describe('visibleCapsuleTasks', () => {
+  it('hides the capsule of the step focused in the open AI edit drawer', () => {
+    const tasks = [
+      task({ id: 'a', nodeId: 'step-1', status: 'running' }),
+      task({ id: 'b', nodeId: 'step-2', status: 'running' }),
+    ];
+    expect(visibleCapsuleTasks(tasks, 'step-1').map((entry) => entry.id)).toEqual(['b']);
+    expect(visibleCapsuleTasks(tasks, 'step-2').map((entry) => entry.id)).toEqual(['a']);
+  });
+
+  it('shows every capsule again when no drawer is focused on that step', () => {
+    const tasks = [
+      task({ id: 'a', nodeId: 'step-1', status: 'running' }),
+      task({ id: 'b', nodeId: 'step-2', status: 'running' }),
+    ];
+    expect(visibleCapsuleTasks(tasks, null).map((entry) => entry.id)).toEqual(['a', 'b']);
+    // A drawer focused on an unrelated node does not hide this task's capsule.
+    expect(visibleCapsuleTasks(tasks, 'step-9').map((entry) => entry.id)).toEqual(['a', 'b']);
   });
 });
 

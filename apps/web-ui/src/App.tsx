@@ -210,6 +210,7 @@ import {
   capsuleStatus,
   capsuleStageLabel,
   useStepEditTasks,
+  visibleCapsuleTasks,
 } from './shell/useStepEditTasks.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
@@ -1711,15 +1712,16 @@ export function App() {
   const stepEditTaskList = useStepEditTasks(graph?.graphId ?? null, graph !== null && !viewingSnapshot);
   const aiEditByNode = useMemo(() => badgesFromTasks(stepEditTaskList.tasks), [stepEditTaskList.tasks]);
   const stepEditCapsuleItems = useMemo<StepEditCapsuleItem[]>(() => {
-    const running = [...stepEditTaskList.tasks]
-      .filter(
+    const running = visibleCapsuleTasks(
+      stepEditTaskList.tasks.filter(
         (task) =>
           task.status === 'queued' ||
           task.status === 'running' ||
           task.status === 'stopping' ||
           task.status === 'paused_repair',
-      )
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+      ),
+      stepEditTarget?.nodeId ?? null,
+    ).sort((a, b) => b.updatedAt - a.updatedAt);
     if (running.length === 0) return [];
     return running.map((task) => {
       const node = graph?.nodes.find((candidate) => candidate.id === task.nodeId);
@@ -1732,7 +1734,7 @@ export function App() {
         startedAt: task.createdAt,
       };
     });
-  }, [stepEditTaskList.tasks, graph]);
+  }, [stepEditTaskList.tasks, graph, stepEditTarget?.nodeId]);
 
   /*
    * Skill evolution state for the draft on screen (Issue #42).
@@ -7555,6 +7557,7 @@ export function App() {
               setSelectedNodeId(nodeId);
             }}
             onApplied={() => void handleStepEditApplied(stepEditNode.id)}
+            onTaskStateChange={() => void stepEditTaskList.refresh()}
           />
         )}
       </div>

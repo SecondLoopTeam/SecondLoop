@@ -64,6 +64,20 @@ export function badgesFromTasks(
   return map;
 }
 
+/**
+ * Hide the capsule of the step whose 「AI 修改步骤」 drawer is currently open and focused:
+ * the drawer already shows the same live state, so the bottom-left capsule would duplicate it.
+ * A capsule for any *other* running step stays visible (and returns as soon as the drawer closes
+ * or the user switches to another node / drawer).
+ */
+export function visibleCapsuleTasks<T extends { nodeId: string }>(
+  tasks: readonly T[],
+  focusedNodeId: string | null,
+): T[] {
+  if (focusedNodeId === null) return [...tasks];
+  return tasks.filter((task) => task.nodeId !== focusedNodeId);
+}
+
 /** A few words for the capsule's single line, e.g. `修改中` / `第 2 轮修复中`. */
 export function capsuleStageLabel(task: StepEditTaskSummary): string {
   const round = Math.max(task.round, 1);

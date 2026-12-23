@@ -45,6 +45,11 @@ export interface StepEditDrawerProps {
   onOpenNodeDetail(): void;
   /** Called after a successful canvas apply, so WP2B can highlight the node and support ⌘Z. */
   onApplied?(): void;
+  /**
+   * Called immediately whenever the task state may have changed (action success or stream
+   * transition), so the canvas badge and mini capsule refresh without waiting for the poll.
+   */
+  onTaskStateChange?(): void;
 }
 
 export interface StepEditDrawerViewProps {
@@ -77,8 +82,14 @@ const ACCENT_TAG = 'bg-accent-soft text-accent-ink';
 const SUCCESS_TAG = 'bg-success-soft text-success-ink';
 const WARNING_TAG = 'bg-warning-soft text-warning-ink';
 
-function StageDot(props: { stage: StepEditStage }) {
-  const { stage } = props;
+function StageDot(props: {
+  stage: StepEditStage;
+  /** The task is halted (stopped / failed / paused / conflict): never pulse like it is running. */
+  halted?: boolean;
+  /** Amber for repair-pause / conflict / validating, neutral otherwise. */
+  haltedTone?: 'neutral' | 'amber';
+}) {
+  const { stage, halted = false, haltedTone = 'neutral' } = props;
   if (stage.status === 'done') {
     return (
       <span className="relative z-10 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-success text-white">
@@ -94,6 +105,19 @@ function StageDot(props: { stage: StepEditStage }) {
     );
   }
   if (stage.status === 'active') {
+    if (halted) {
+      const amber = haltedTone === 'amber';
+      return (
+        <span
+          data-stage-dot-halted="true"
+          className={`relative z-10 flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+            amber ? 'bg-warning-soft' : 'bg-surface-sunken'
+          }`}
+        >
+          <span className={`h-2 w-2 rounded-full ${amber ? 'bg-warning' : 'bg-text-muted'}`} />
+        </span>
+      );
+    }
     const amber = stage.key === 'validating';
     return (
       <span
@@ -127,6 +151,11 @@ function stageLabel(stage: StepEditStage, view: StepEditView, conflict: boolean)
 
 function StepTimeline(props: { view: StepEditView; conflict: boolean; variant: 'full' | 'compact' }) {
   const { view, conflict, variant } = props;
+  const halted =
+    conflict ||
+    view.status === 'stopped' ||
+    view.status === 'failed' ||
+    view.status === 'paused';
   return (
     <ol
       className={variant === 'compact' ? 'space-y-2' : 'relative flex flex-col'}
@@ -162,28 +191,41 @@ function StepTimeline(props: { view: StepEditView; conflict: boolean; variant: '
               <div className="absolute bottom-0 left-[9px] top-5 w-px bg-border/70" />
             ) : null}
             <div className={variant === 'full' ? 'mt-0.5' : ''}>
-              <StageDot stage={stage} />
+              <StageDot
+                stage={stage}
+                halted={halted}
+                haltedTone={
+                  view.status === 'paused' || conflict || stage.key === 'validating'
+                    ? 'amber'
+                    : 'neutral'
+                }
+              />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
+              <div
+                className="flex items-center justify-between gap-2"
+                data-stage-header={stage.key}
+              >
                 <span
                   className={`font-label-md text-label-md ${labelTone} ${
                     stage.status === 'warning' ? 'font-semibold' : ''
-                  }`}
+                  } ${variant === 'full' && stage.key === 'ability' ? 'whitespace-nowrap' : ''}`}
                 >
                   {label}
                 </span>
-                {variant === 'full' && stage.meta !== undefined ? (
-                  <span className="shrink-0 rounded-lg border border-border/60 bg-surface-sunken px-2 py-0.5 font-mono-sm text-mono-sm text-text-secondary">
-                    {stage.meta}
-                  </span>
-                ) : null}
                 {variant === 'full' && duration !== null ? (
                   <span className="shrink-0 font-mono-sm text-mono-sm tabular-nums text-text-secondary">
                     {duration}
                   </span>
                 ) : null}
               </div>
+              {variant === 'full' && stage.meta !== undefined ? (
+                <div className="mt-1.5" data-stage-meta-row={stage.key}>
+                  <span className="inline-flex items-center rounded-lg border border-border/60 bg-surface-sunken px-2 py-0.5 font-mono-sm text-mono-sm text-text-secondary">
+                    {stage.meta}
+                  </span>
+                </div>
+              ) : null}
               {nestedThinking ? (
                 <div className="mt-2.5">
                   <ThinkingPanel view={view} />
@@ -657,10 +699,22 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const [followUpOpen, setFollowUpOpen] = useState(false);
   const [followUpText, setFollowUpText] = useState('');
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const summaryRef = useRef<HTMLParagraphElement | null>(null);
+  const [summaryOverflow, setSummaryOverflow] = useState(false);
 
   useEffect(() => {
     setDraft(view.instruction);
   }, [view.instruction]);
+
+  // Only offer 展开/收起 when the instruction summary actually overflows two lines. Measured
+  // from the rendered element (never inferred from a character count); while expanded the
+  // control stays visible so it can be collapsed again.
+  useEffect(() => {
+    if (state !== 'running' || summaryExpanded) return;
+    const node = summaryRef.current;
+    if (node === null) return;
+    setSummaryOverflow(node.scrollHeight > node.clientHeight + 1);
+  }, [state, summaryExpanded, view.instruction]);
 
   // Honest local ticker: the timer advances every second while running, seeded from the last
   // real heartbeat. No percentage, no ETA — just the elapsed wall-clock.
@@ -799,17 +853,21 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               ) : null}
               <div className="mb-3 flex flex-col gap-2 rounded-xl border border-border bg-surface-sunken/60 p-3">
                 <p
+                  ref={summaryRef}
+                  data-step-instruction-summary="true"
                   className={`font-body-sm text-body-sm leading-relaxed text-text-primary ${summaryExpanded ? '' : 'line-clamp-2'}`}
                 >
                   {view.instruction}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setSummaryExpanded((value) => !value)}
-                  className="w-fit font-label-sm text-label-sm text-accent-ink hover:underline"
-                >
-                  {summaryExpanded ? '收起' : '展开'}
-                </button>
+                {summaryExpanded || summaryOverflow ? (
+                  <button
+                    type="button"
+                    onClick={() => setSummaryExpanded((value) => !value)}
+                    className="w-fit font-label-sm text-label-sm text-accent-ink hover:underline"
+                  >
+                    {summaryExpanded ? '收起' : '展开'}
+                  </button>
+                ) : null}
                 <div className="flex items-center justify-between border-t border-border/60 pt-2">
                   <div className="flex items-center gap-2">
                     <span className="font-mono-md text-mono-md tabular-nums text-text-primary">
@@ -1068,7 +1126,14 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
  * actions to it. WP2B mounts this where the four right-hand drawers take turns.
  */
 export function StepEditDrawer(props: StepEditDrawerProps) {
-  const stream = useStepEditTaskStream({ graphId: props.graphId, nodeId: props.nodeId, token: props.token });
+  const stream = useStepEditTaskStream({
+    graphId: props.graphId,
+    nodeId: props.nodeId,
+    token: props.token,
+    ...(props.onTaskStateChange === undefined
+      ? {}
+      : { onTaskStateChange: props.onTaskStateChange }),
+  });
   const [revision, setRevision] = useState<number | null>(props.baseRevision ?? null);
 
   // Always read the *current* draft revision fresh from the workbench. Never cache it across a

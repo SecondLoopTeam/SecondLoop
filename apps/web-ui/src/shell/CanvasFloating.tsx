@@ -149,6 +149,7 @@ export function StepEditMiniCapsule(props: {
           status={latest.status}
           stageLabel={`${latest.nodeLabel} · ${latest.stageLabel}`}
           elapsedMs={elapsedMs}
+          stopLabel="停止修改"
           onExpand={() =>
             props.items.length > 1 ? setExpanded((value) => !value) : props.onOpenTask(latest.nodeId)
           }

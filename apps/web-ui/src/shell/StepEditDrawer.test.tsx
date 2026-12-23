@@ -179,6 +179,88 @@ describe('StepEditDrawerView — four states', () => {
   });
 });
 
+describe('StepEditDrawerView — timeline layout & halted recovery (UX-R1-FIX)', () => {
+  it('puts stage-1 duration on the title row and the ability pill on its own second row', () => {
+    const base = makeView({ status: 'running' });
+    const view: StepEditView = {
+      ...base,
+      stages: base.stages.map((stage) =>
+        stage.key === 'ability'
+          ? {
+              ...stage,
+              status: 'done',
+              durationMs: 300,
+              meta: '当前步骤 + 2 个相邻节点 · 6 个技能',
+            }
+          : stage,
+      ),
+    };
+    const html = render({ view });
+    const headerStart = html.indexOf('data-stage-header="ability"');
+    const metaStart = html.indexOf('data-stage-meta-row="ability"');
+    expect(headerStart).toBeGreaterThan(-1);
+    expect(metaStart).toBeGreaterThan(headerStart);
+    const header = html.slice(headerStart, metaStart);
+    expect(header).toContain('读取步骤上下文与可用能力');
+    expect(header).toContain('0.3s');
+    expect(header).not.toContain('当前步骤 + 2 个相邻节点');
+    expect(html.slice(metaStart)).toContain('当前步骤 + 2 个相邻节点 · 6 个技能');
+    // The title is kept on a single line.
+    expect(header).toContain('whitespace-nowrap');
+  });
+
+  it('renders a static neutral dot instead of a pulsing blue dot in stopped/failed recovery', () => {
+    for (const status of ['stopped', 'failed'] as const) {
+      const base = makeView({ status });
+      const view: StepEditView = {
+        ...base,
+        stages: base.stages.map((stage) =>
+          stage.key === 'drafting' ? { ...stage, status: 'active' } : stage,
+        ),
+      };
+      const html = render({ view });
+      expect(html).toContain('data-stage-dot-halted="true"');
+      expect(html).not.toContain('animate-pulse-dot');
+      expect(html).not.toContain('bg-accent-soft');
+    }
+  });
+
+  it('renders a static amber dot in paused repair and 409 conflict recovery', () => {
+    const pausedBase = makeView({ status: 'paused' });
+    const paused: StepEditView = {
+      ...pausedBase,
+      stages: pausedBase.stages.map((stage) =>
+        stage.key === 'drafting' ? { ...stage, status: 'active' } : stage,
+      ),
+    };
+    const pausedHtml = render({ view: paused });
+    expect(pausedHtml).toContain('data-stage-dot-halted="true"');
+    expect(pausedHtml).toContain('bg-warning');
+    expect(pausedHtml).not.toContain('animate-pulse-dot');
+
+    const conflictBase = makeView({ status: 'ready' });
+    const conflictView: StepEditView = {
+      ...conflictBase,
+      stages: conflictBase.stages.map((stage) =>
+        stage.key === 'drafting' ? { ...stage, status: 'active' } : stage,
+      ),
+    };
+    const conflictHtml = render({ view: conflictView, conflict: true });
+    expect(conflictHtml).toContain('data-stage-dot-halted="true"');
+    expect(conflictHtml).not.toContain('animate-pulse-dot');
+    expect(conflictHtml).not.toContain('bg-accent-soft');
+  });
+
+  it('does not render 展开/收起 for a short instruction that fits without overflow', () => {
+    const html = render({
+      view: makeView({ status: 'running', instruction: '把超时调到 30 秒' }),
+    });
+    expect(html).toContain('data-step-instruction-summary="true"');
+    expect(html).not.toContain('>展开<');
+    expect(html).not.toContain('>收起<');
+  });
+});
+
 describe('StepEditDrawerView — thinking vs heartbeat branch', () => {
   it('shows the real received-character heartbeat when the model emits no reasoning', () => {
     const view = makeView({ status: 'running', reasoning: '', contentChars: 840 });

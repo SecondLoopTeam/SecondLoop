@@ -82,6 +82,12 @@ export interface UseStepEditTaskStreamOptions {
   basePath?: string;
   reconnectDelayMs?: number;
   maxEvents?: number;
+  /**
+   * Called the moment the persisted task state may have changed — after a successful
+   * start/stop/continue/retry/finalize and on every stream status transition — so the canvas
+   * badge and mini capsule can refresh immediately instead of waiting for the 3s poll.
+   */
+  onTaskStateChange?: () => void;
 }
 
 function authHeaders(json: boolean, token: string): HeadersInit {
@@ -218,6 +224,13 @@ export function useStepEditTaskStream(
 
   const lastSeqRef = useRef(0);
   const baseRevisionRef = useRef(0);
+  const onTaskStateChangeRef = useRef(options.onTaskStateChange);
+  useEffect(() => {
+    onTaskStateChangeRef.current = options.onTaskStateChange;
+  }, [options.onTaskStateChange]);
+  const notifyTaskStateChange = useCallback(() => {
+    onTaskStateChangeRef.current?.();
+  }, []);
 
   const seed = useMemo(
     () => initStepEditView(graphId, nodeId, ''),
@@ -371,13 +384,14 @@ export function useStepEditTaskStream(
           token,
         );
         setTaskId(created);
+        notifyTaskStateChange();
       } catch (error) {
         setActionError(errorMessage(error));
       } finally {
         setBusy(false);
       }
     },
-    [graphId, nodeId, basePath, token, resetPreview],
+    [graphId, nodeId, basePath, token, resetPreview, notifyTaskStateChange],
   );
 
   const stop = useCallback(async () => {
@@ -392,12 +406,13 @@ export function useStepEditTaskStream(
         'POST',
         {},
       );
+      notifyTaskStateChange();
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
       setBusy(false);
     }
-  }, [taskId, basePath, token]);
+  }, [taskId, basePath, token, notifyTaskStateChange]);
 
   const continueWith = useCallback(
     async (instruction: string) => {
@@ -417,13 +432,14 @@ export function useStepEditTaskStream(
           'POST',
           { instruction },
         );
+        notifyTaskStateChange();
       } catch (error) {
         setActionError(errorMessage(error));
       } finally {
         setBusy(false);
       }
     },
-    [taskId, basePath, token, resetPreview],
+    [taskId, basePath, token, resetPreview, notifyTaskStateChange],
   );
 
   const retry = useCallback(
@@ -442,13 +458,14 @@ export function useStepEditTaskStream(
           'POST',
           instruction === undefined ? {} : { instruction },
         );
+        notifyTaskStateChange();
       } catch (error) {
         setActionError(errorMessage(error));
       } finally {
         setBusy(false);
       }
     },
-    [taskId, basePath, token, resetPreview],
+    [taskId, basePath, token, resetPreview, notifyTaskStateChange],
   );
 
   const discard = useCallback(async () => {
@@ -469,12 +486,13 @@ export function useStepEditTaskStream(
       );
       setTaskId(null);
       setEvents([]);
+      notifyTaskStateChange();
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
       setBusy(false);
     }
-  }, [taskId, basePath, token]);
+  }, [taskId, basePath, token, notifyTaskStateChange]);
 
   const apply = useCallback(
     async (): Promise<boolean> => {
@@ -502,6 +520,7 @@ export function useStepEditTaskStream(
         ).catch(() => undefined);
         setTaskId(null);
         setEvents([]);
+        notifyTaskStateChange();
         return true;
       } catch (error) {
         if (isRevisionConflict(error)) setConflict(true);
@@ -511,7 +530,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, baseView.mutations, graphId, basePath, token],
+    [taskId, baseView.mutations, graphId, basePath, token, notifyTaskStateChange],
   );
 
   const resume = useCallback(async (): Promise<boolean> => {
@@ -547,6 +566,18 @@ export function useStepEditTaskStream(
     }),
     [baseView, taskId, instructionText, preview],
   );
+
+  // Every stream transition (running / repairing / ready / stopped / failed / paused) is a
+  // persisted task-state change too; refresh the canvas projection right away rather than
+  // letting the badge or capsule linger until the next 3s poll.
+  const statusSignature = `${view.status}:${view.phase}:${String(view.round)}`;
+  const lastNotifiedStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (lastNotifiedStatusRef.current === statusSignature) return;
+    lastNotifiedStatusRef.current = statusSignature;
+    if (view.taskId === null || view.status === 'idle') return;
+    notifyTaskStateChange();
+  }, [statusSignature, view.taskId, view.status, notifyTaskStateChange]);
 
   return {
     view,
