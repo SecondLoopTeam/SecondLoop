@@ -3,6 +3,7 @@ import type { ArtifactNode, FieldKind, GraphIR, GraphMutation, StepNode } from '
 import {
   planDeterministicFieldSync,
   planDeterministicFieldSyncDetailed,
+  planStepOutputSync,
 } from './linkage-sync.js';
 
 const OUT = (requiredFields?: Record<string, FieldKind>, media: 'json' | 'markdown' = 'json') => ({
@@ -110,17 +111,17 @@ describe('planDeterministicFieldSync', () => {
     expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
   });
 
-  it('auto-syncs a step with scripts when the batch rewrote them', () => {
+  it('auto-syncs a step with scripts when the batch rewrote their content', () => {
     const before = graph(variantStep([OUT({ title: 'string' })], { 'keep.mjs': 'export {};' }), artifact({ title: 'string' }));
     const after = graph(
-      variantStep([OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })], { 'keep.mjs': 'export {};' }),
+      variantStep([OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })], { 'keep.mjs': 'export const changed = 1;' }),
       artifact({ title: 'string' }),
     );
     const mutation: GraphMutation = {
       kind: 'forkSkillVariant',
       nodeId: 's',
       skillMarkdown: '# new body',
-      scripts: { 'keep.mjs': 'export {};' },
+      scripts: { 'keep.mjs': 'export const changed = 1;' },
       outputs: [OUT({ title: 'string', videos: 'array', 'videos[].link': 'string' })],
     };
     expect(planDeterministicFieldSync(before, after, [mutation]).map((m) => m.kind)).toEqual([
@@ -176,5 +177,79 @@ describe('planDeterministicFieldSync', () => {
     const g = graph(lightStep([OUT()]), artifact());
     const mutation: GraphMutation = { kind: 'updateStep', nodeId: 's', patch: { label: 'rename only' } };
     expect(planDeterministicFieldSync(g, g, [mutation])).toEqual([]);
+  });
+
+  it('preserves the original camelCase spelling when writing the product field (P2-R2 #1)', () => {
+    const before = graph(lightStep([OUT({ title: 'string' })]), artifact({ title: 'string' }));
+    const after = graph(
+      lightStep([OUT({ title: 'string', likeCount: 'number' })]),
+      artifact({ title: 'string' }),
+    );
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: { outputs: [OUT({ title: 'string', likeCount: 'number' })] },
+    };
+    const result = planDeterministicFieldSyncDetailed(before, after, [mutation]);
+    const update = result.mutations[0] as Extract<GraphMutation, { kind: 'updateArtifactType' }>;
+    // The comparison key is lowercased, but the stored/returned name keeps `likeCount`.
+    expect(update.dataType.requiredFields).toEqual({ title: 'string', likeCount: 'number' });
+    expect(Object.keys(update.dataType.requiredFields ?? {})).toContain('likeCount');
+    expect(result.autoSynced).toEqual([{ artifactId: 'a', fields: ['likeCount'] }]);
+  });
+
+  it('does not treat an unchanged echoed-back scripts map as a rewrite (P2-R2 #2 fake green)', () => {
+    const scripts = { 'keep.mjs': 'export {};' };
+    const before = graph(variantStep([OUT({ title: 'string' })], scripts), artifact({ title: 'string' }));
+    const after = graph(
+      variantStep([OUT({ title: 'string', extra: 'string' })], scripts),
+      artifact({ title: 'string' }),
+    );
+    // Stage-2 style: caller sends `patch.variant` with the SAME scripts (to avoid clearing them)
+    // while adding a field. Content is unchanged, so syncing the product would be fake green.
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: {
+        variant: {
+          baseSkillId: 'scraper',
+          baseSkillVersion: '1.0.0',
+          variantId: 's-variant',
+          skillMarkdown: '# body',
+          scripts,
+          inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+          outputs: [OUT({ title: 'string', extra: 'string' })],
+        },
+      },
+    };
+    expect(planDeterministicFieldSync(before, after, [mutation])).toEqual([]);
+  });
+
+  it('appends updateStep.patch.outputs when only patch.variant changed the ports (P2-R2 #3)', () => {
+    const newOutputs = [OUT({ title: 'string', extra: 'string' })];
+    const oldOutputs = [OUT({ title: 'string' })];
+    const afterStep = variantStep(newOutputs, {});
+    // Simulate drift: the variant carries new ports but `step.outputs` was left on the old ones.
+    afterStep.outputs = oldOutputs;
+    const after = graph(afterStep, artifact({ title: 'string' }));
+    const mutation: GraphMutation = {
+      kind: 'updateStep',
+      nodeId: 's',
+      patch: {
+        variant: {
+          baseSkillId: 'scraper',
+          baseSkillVersion: '1.0.0',
+          variantId: 's-variant',
+          skillMarkdown: '# body',
+          inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+          outputs: newOutputs,
+        },
+      },
+    };
+    const corrections = planStepOutputSync(after, [mutation]);
+    expect(corrections).toHaveLength(1);
+    const correction = corrections[0] as Extract<GraphMutation, { kind: 'updateStep' }>;
+    expect(correction.nodeId).toBe('s');
+    expect(correction.patch?.outputs).toEqual(newOutputs);
   });
 });

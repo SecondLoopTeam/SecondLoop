@@ -195,6 +195,40 @@ describe('mutateDraft deterministic field sync (Issue #83 2A)', () => {
     });
     expect(result.autoSynced).toBeUndefined();
   });
+
+  it('keeps step.outputs in lockstep when only patch.variant changes the ports (P2-R2 #3)', async () => {
+    const graph = makeGraph(variantStep({}, [jsonPort('out', { title: 'string' })]), {
+      ...OUT,
+      dataType: { media: 'json', cardinality: 'single', requiredFields: { title: 'string' } },
+    });
+    const { deps } = harness(graph);
+    const newOutputs = [jsonPort('out', { title: 'string', extra: 'string' })];
+    const result = await mutateDraft(deps, {
+      mutations: [
+        {
+          kind: 'updateStep',
+          nodeId: 's',
+          patch: {
+            variant: {
+              baseSkillId: 'scraper',
+              baseSkillVersion: '1.0.0',
+              variantId: 's-variant',
+              skillMarkdown: '# body',
+              scripts: {},
+              inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+              outputs: newOutputs,
+            },
+          },
+        },
+      ],
+      baseRevision: 1,
+    });
+    const step = result.graph.nodes.find((node) => node.id === 's') as StepNode;
+    expect(step.outputs).toEqual(newOutputs);
+    expect(step.skillRef?.variant?.outputs).toEqual(newOutputs);
+    const artifact = result.graph.nodes.find((node) => node.id === 'a') as ArtifactNode;
+    expect(artifact.dataType.requiredFields).toEqual({ title: 'string', extra: 'string' });
+  });
 });
 
 describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
@@ -265,8 +299,8 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
               variantId: 's-variant',
               skillMarkdown: '# new',
               scripts: { 'a.mjs': 'export const a = 9;' },
-              inputs: [],
-              outputs: [],
+              inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+              outputs: [jsonPort('out', { title: 'string', videos: 'array' })],
             },
           },
         },

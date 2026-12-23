@@ -66,7 +66,7 @@ import {
 import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
 import type { SkillVariantPackage } from '@secondloop/core';
 import { applyScriptsPatches, type ScriptsPatch } from './linkage-scripts.js';
-import { planDeterministicFieldSyncDetailed } from './linkage-sync.js';
+import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
@@ -410,10 +410,14 @@ export async function mutateDraft(
   // conservative — a removal, rename, media/cardinality change or broken downstream dependency
   // yields no extra mutation, leaving the mismatch for the AI linkage path instead of faking it.
   const fieldSync = planDeterministicFieldSyncDetailed(draft.graph, applied.graph, workingMutations);
+  // Issue #83 P2-3: keep `step.outputs` in lockstep with an `updateStep.patch.variant` that did
+  // not also pass `patch.outputs`, so the runtime and canvas never read diverging ports.
+  const outputSync = planStepOutputSync(applied.graph, workingMutations);
+  const extraMutations = [...outputSync, ...fieldSync.mutations];
   const combinedMutations =
-    fieldSync.mutations.length === 0 ? workingMutations : [...workingMutations, ...fieldSync.mutations];
+    extraMutations.length === 0 ? workingMutations : [...workingMutations, ...extraMutations];
   const finalApply =
-    fieldSync.mutations.length === 0
+    extraMutations.length === 0
       ? applied
       : applyMutations(draft.graph, combinedMutations, applyOptions);
 

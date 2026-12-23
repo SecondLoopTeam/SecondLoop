@@ -78,7 +78,6 @@ import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   affectedSubtree,
-  collectDataDownstream,
   applyModelOverridesToSteps,
   canRun,
   computeBlackboardContentHash,
@@ -5083,7 +5082,10 @@ export async function resolveRerunGraph(
       if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
     }
   } else {
-    for (const id of collectDataDownstream(snapshot, [seedId])) {
+    // Issue #83 P2-4: use the SAME reachability closure as `replaceIds` (the plan's
+    // `affectedSubtree`), so in a loop graph a side-branch artifact reached via the loop back-edge
+    // is refreshed alongside its step instead of silently keeping stale `dataType`.
+    for (const id of affectedSubtree(snapshot, [seedId])) {
       const node = snapshot.nodes.find((candidate) => candidate.id === id);
       if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
     }
@@ -5104,6 +5106,23 @@ export async function resolveRerunGraph(
     });
   };
   let stepPortsChanged = false;
+  // Issue #83 P2-4: an artifact inside the closure whose own media/cardinality drifted from the
+  // snapshot cannot be patched field-by-field — the whole graph has to be re-run.
+  let artifactTypeChanged = false;
+  for (const id of artifactReplaceIds) {
+    const node = snapshot.nodes.find((candidate) => candidate.id === id);
+    const draftNode = draftNodes.get(id);
+    if (node?.nodeType !== 'artifact' || draftNode === undefined || draftNode.nodeType !== 'artifact') {
+      continue;
+    }
+    if (
+      node.dataType.media !== draftNode.dataType.media ||
+      node.dataType.cardinality !== draftNode.dataType.cardinality
+    ) {
+      artifactTypeChanged = true;
+      break;
+    }
+  }
   const nodes = snapshot.nodes.map((node) => {
     if (node.nodeType === 'artifact') {
       if (!artifactReplaceIds.has(node.id)) return node;
@@ -5122,10 +5141,12 @@ export async function resolveRerunGraph(
     }
     return { ...draftNode, id: node.id, nodeType: 'step' as const };
   });
-  if (stepPortsChanged) {
+  if (stepPortsChanged || artifactTypeChanged) {
     return {
       status: 'step_ports_changed',
-      message: '步骤端口已变化，请先保存并重跑整图',
+      message: artifactTypeChanged
+        ? '产物类型已变化，请先保存并重跑整图'
+        : '步骤端口已变化，请先保存并重跑整图',
     };
   }
 
