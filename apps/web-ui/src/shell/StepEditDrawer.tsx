@@ -760,7 +760,7 @@ function SyncToggle(props: {
       <span className="min-w-0">
         <span className="block font-label-md text-label-md text-text-primary">同步联动下游步骤和产物</span>
         <span className="block font-body-sm text-body-sm text-text-muted">
-          {value ? '开启：一次性自动联动更新本步、下游产物与步骤（含脚本）' : '关闭：仅修改当前步骤（#82 单步预览确认）'}
+          {value ? '开启：一次性自动联动更新本步、下游产物与步骤（含脚本）' : '关闭：仅修改当前步骤（预览确认后生效）'}
         </span>
       </span>
       <button

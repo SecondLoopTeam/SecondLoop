@@ -25,16 +25,19 @@ export interface RerunDownstreamDegrade {
 
 /** Map a thrown rerun error to a plain-language degradation. */
 export function classifyRerunDownstreamFailure(error: unknown): RerunDownstreamDegrade {
+  // Prefer the stable machine code (carried by parseFailure as `code`), falling back to the
+  // legacy `message` path for callers that still surface the raw backend code as the message.
+  const code = (error as { code?: unknown } | null)?.code;
   const message = (error as { message?: unknown } | null)?.message;
   const status = (error as { status?: unknown } | null)?.status;
-  if (message === 'step_ports_changed') {
+  if (code === 'step_ports_changed' || message === 'step_ports_changed') {
     return {
       kind: 'step_ports_changed',
       message: '本次修改调整了步骤的数据口结构（端口或产物类型），无法只重跑下游，需要从头完整运行一次才能生效。',
       offerFullRun: true,
     };
   }
-  if (message === 'not found' || status === 404) {
+  if (code === 'not_found' || message === 'not found' || status === 404) {
     return {
       kind: 'not_found',
       message: '找不到这次历史运行的结果，需要从头完整运行一次才能刷新产物。',

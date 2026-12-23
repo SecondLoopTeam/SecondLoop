@@ -9,7 +9,8 @@ import {
   type CanvasRuntimeValue,
   type StepFlowData,
 } from '@secondloop/ui-canvas';
-import { rerunFailureBanner } from '../hooks/useRerunDownstream.js';
+import { classifyRerunDownstreamFailure, rerunFailureBanner } from '../hooks/useRerunDownstream.js';
+import { parseFailure, requestFailureCode } from '../api.js';
 
 /**
  * Issue #83 UX R1 P1: both 「重跑下游」 entries funnel into the same degradation.
@@ -31,18 +32,36 @@ afterEach(() => {
 
 const noop = (): void => undefined;
 
-class RerunApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-  }
+/** Build the real `ApiRequestError` the way the API layer does, from a raw backend response. */
+async function rerunError(status: number, body: Record<string, unknown>) {
+  return parseFailure(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
 }
 
-describe('rerunFailureBanner — shared downstream degradation', () => {
-  it('degrades a downstream step_ports_changed to the plain banner + from-scratch offer', () => {
-    const banner = rerunFailureBanner('downstream', new RerunApiError('step_ports_changed', 400));
+describe('rerunFailureBanner — real parseFailure + real backend body', () => {
+  it('preserves the stable error code while surfacing the Chinese message', async () => {
+    const error = await rerunError(400, {
+      error: 'step_ports_changed',
+      message: '步骤端口已变化，请先保存并重跑整图',
+    });
+    // The regression: parseFailure used to overwrite the code with the Chinese message, so
+    // `message === 'step_ports_changed'` never matched. Both must now survive.
+    expect(requestFailureCode(error)).toBe('step_ports_changed');
+    expect(error.message).toBe('步骤端口已变化，请先保存并重跑整图');
+    expect(error.status).toBe(400);
+  });
+
+  it('classifies a real step_ports_changed response to the plain banner + from-scratch offer', async () => {
+    const error = await rerunError(400, {
+      error: 'step_ports_changed',
+      message: '步骤端口已变化，请先保存并重跑整图',
+    });
+    expect(classifyRerunDownstreamFailure(error).kind).toBe('step_ports_changed');
+    const banner = rerunFailureBanner('downstream', error);
     expect(banner).not.toBeNull();
     expect(banner!.message).toContain('本次修改调整了步骤的数据口结构');
     expect(banner!.message).toContain('需要从头完整运行一次才能生效');
@@ -50,15 +69,18 @@ describe('rerunFailureBanner — shared downstream degradation', () => {
     expect(banner!.offerFullRun).toBe(true);
   });
 
-  it('degrades a downstream not-found to the from-scratch offer', () => {
-    const banner = rerunFailureBanner('downstream', new RerunApiError('not found', 404));
-    expect(banner).not.toBeNull();
-    expect(banner!.offerFullRun).toBe(true);
+  it('degrades not-found by code and by bare 404 status', async () => {
+    const byCode = await rerunError(404, { error: 'not_found', message: '找不到这次运行' });
+    expect(rerunFailureBanner('downstream', byCode)?.offerFullRun).toBe(true);
+    const byStatus = await rerunError(404, { message: 'gone' });
+    expect(rerunFailureBanner('downstream', byStatus)?.offerFullRun).toBe(true);
   });
 
-  it('leaves single-scope and non-structural failures on the generic error surface', () => {
-    expect(rerunFailureBanner('single', new RerunApiError('step_ports_changed', 400))).toBeNull();
-    expect(rerunFailureBanner('downstream', new RerunApiError('internal error', 500))).toBeNull();
+  it('leaves single-scope and non-structural failures on the generic error surface', async () => {
+    const stepErr = await rerunError(400, { error: 'step_ports_changed', message: 'x' });
+    expect(rerunFailureBanner('single', stepErr)).toBeNull();
+    const serverErr = await rerunError(500, { error: 'internal_error', message: '服务器错误' });
+    expect(rerunFailureBanner('downstream', serverErr)).toBeNull();
   });
 });
 
