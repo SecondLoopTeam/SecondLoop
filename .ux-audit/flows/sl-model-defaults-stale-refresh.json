@@ -1,0 +1,250 @@
+{
+  "targetType": "web",
+  "name": "sl-model-defaults-stale-refresh",
+  "description": "S级快修回归：模型与外观『系统默认模型』保存后不刷新页面即重拉 models，默认徽标/删除前置校验立即反映新分配。主场景：默认生图模型改『不设置』保存后不刷新，生图模型卡片默认标识消失，点删除应弹普通删除确认窗而非『无法删除默认模型』拦截窗（取消不改数据）。同类场景：主 Agent 默认模型从 GPT-4.1 主力切到 GPT-4.1 Mini 轻量保存后不刷新，GPT-4.1 主力点删除同样弹普通确认窗（取消）。末尾把两项默认改回原值并保存，夹具复原、可重复运行。夹具：1 渠道（演示渠道）+ 2 语言模型 + 1 生图模型（GPT-Image-1 生图，默认生图且 0 引用）。",
+  "url": "{{baseUrl}}/",
+  "liveVerifiedAt": "2026-12-23T05:45:00+08:00",
+  "steps": [
+    {
+      "name": "viewport-1440",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "open-root",
+      "action": "goto",
+      "url": "{{baseUrl}}/"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-settings",
+      "action": "click",
+      "target": "button[aria-label=\"设置\"]"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 1200
+    },
+    {
+      "name": "models-heading",
+      "action": "assert",
+      "expect": {
+        "text": "模型与外观"
+      }
+    },
+    {
+      "name": "defaults-heading",
+      "action": "assert",
+      "expect": {
+        "text": "系统默认模型"
+      }
+    },
+    {
+      "name": "go-image-tab",
+      "action": "click",
+      "target": "[role=\"tab\"][data-tab=\"image\"]"
+    },
+    {
+      "name": "tab-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "image-row-badge-before",
+      "action": "assert",
+      "expect": {
+        "visible": "div.rounded-xl:has(span:text-is(\"GPT-Image-1 生图\")) span:has-text(\"默认生图\")"
+      }
+    },
+    {
+      "name": "clear-image-default",
+      "action": "select",
+      "target": "select[aria-label=\"默认生图模型\"]",
+      "value": "不设置"
+    },
+    {
+      "name": "save-image-defaults",
+      "action": "click",
+      "target": "button:has-text(\"保存默认模型\")"
+    },
+    {
+      "name": "save-image-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "save-toast",
+      "action": "assert",
+      "expect": {
+        "text": "默认模型已保存"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "click-delete-image-no-reload",
+      "action": "click",
+      "target": "div.rounded-xl:has(span:text-is(\"GPT-Image-1 生图\")) button[aria-label=\"删除\"]"
+    },
+    {
+      "name": "confirm-settle-1",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "ordinary-confirm-image",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"alertdialog\"][aria-label=\"删除模型\"]"
+      }
+    },
+    {
+      "name": "ordinary-confirm-image-text",
+      "action": "assert",
+      "expect": {
+        "text": "确定删除模型「GPT-Image-1 生图」？此操作不可撤销。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "cancel-image-confirm",
+      "action": "click",
+      "target": "[role=\"alertdialog\"][aria-label=\"删除模型\"] button:has-text(\"取消\")"
+    },
+    {
+      "name": "cancel-settle-1",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "switch-llm-default",
+      "action": "select",
+      "target": "select[aria-label=\"主 Agent 默认模型\"]",
+      "value": "GPT-4.1 Mini 轻量（演示渠道）"
+    },
+    {
+      "name": "save-llm-defaults",
+      "action": "click",
+      "target": "button:has-text(\"保存默认模型\")"
+    },
+    {
+      "name": "save-llm-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "go-llm-tab",
+      "action": "click",
+      "target": "[role=\"tab\"][data-tab=\"llm\"]"
+    },
+    {
+      "name": "llm-tab-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "mini-badge-after",
+      "action": "assert",
+      "expect": {
+        "visible": "div.rounded-xl:has(span:text-is(\"GPT-4.1 Mini 轻量\")) span:has-text(\"主 Agent 默认\")"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "click-delete-llm-no-reload",
+      "action": "click",
+      "target": "div.rounded-xl:has(span:text-is(\"GPT-4.1 主力\")) button[aria-label=\"删除\"]"
+    },
+    {
+      "name": "confirm-settle-2",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "ordinary-confirm-llm",
+      "action": "assert",
+      "expect": {
+        "visible": "[role=\"alertdialog\"][aria-label=\"删除模型\"]"
+      }
+    },
+    {
+      "name": "ordinary-confirm-llm-text",
+      "action": "assert",
+      "expect": {
+        "text": "确定删除模型「GPT-4.1 主力」？此操作不可撤销。"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "cancel-llm-confirm",
+      "action": "click",
+      "target": "[role=\"alertdialog\"][aria-label=\"删除模型\"] button:has-text(\"取消\")"
+    },
+    {
+      "name": "cancel-settle-2",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "restore-llm-default",
+      "action": "select",
+      "target": "select[aria-label=\"主 Agent 默认模型\"]",
+      "value": "GPT-4.1 主力（演示渠道）"
+    },
+    {
+      "name": "restore-image-default",
+      "action": "select",
+      "target": "select[aria-label=\"默认生图模型\"]",
+      "value": "GPT-Image-1 生图（演示渠道）"
+    },
+    {
+      "name": "restore-save",
+      "action": "click",
+      "target": "button:has-text(\"保存默认模型\")"
+    },
+    {
+      "name": "restore-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "restore-go-image-tab",
+      "action": "click",
+      "target": "[role=\"tab\"][data-tab=\"image\"]"
+    },
+    {
+      "name": "restore-tab-settle",
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "name": "restored-image-badge",
+      "action": "assert",
+      "expect": {
+        "visible": "div.rounded-xl:has(span:text-is(\"GPT-Image-1 生图\")) span:has-text(\"默认生图\")"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "probe-console",
+      "action": "assert",
+      "probe": [
+        "console"
+      ]
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": [
+        "overlap"
+      ]
+    }
+  ]
+}

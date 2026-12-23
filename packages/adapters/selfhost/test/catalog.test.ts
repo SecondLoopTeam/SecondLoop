@@ -1172,6 +1172,42 @@ describe('delete guards (Issue #64 T3-A)', () => {
     });
   });
 
+  it('sees cleared/switched defaults immediately in reads and delete (no stale cache)', async () => {
+    const { catalog, provider, llm } = await seed();
+    const image = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'guarded-image',
+      displayName: 'Guarded IMG',
+      kind: 'image',
+      capabilities: capabilities(),
+    });
+    await catalog.writeDefaults({ llmModelId: llm.id, imageModelId: image.id });
+    expect((await catalog.readDefaults()).imageModelId).toBe(image.id);
+    expect((await catalog.countReferences!(image.id)).isDefault).toBe(true);
+    await expect(catalog.deleteModel(image.id)).rejects.toMatchObject({
+      code: 'model_is_default',
+    });
+
+    await catalog.writeDefaults({ llmModelId: llm.id, imageModelId: null });
+    expect((await catalog.readDefaults()).imageModelId).toBeUndefined();
+    const imageRefs = await catalog.countReferences!(image.id);
+    expect(imageRefs.isDefault).toBe(false);
+    expect(imageRefs.defaultRoles).toEqual([]);
+    expect((await catalog.countAllReferences!()).get(image.id)).toBeUndefined();
+    await expect(catalog.deleteModel(image.id)).resolves.toEqual({ deleted: true });
+
+    const nextLlm = await catalog.createModel({
+      providerId: provider.id,
+      modelKey: 'guarded-llm-2',
+      displayName: 'Guarded LLM 2',
+      kind: 'llm',
+      capabilities: capabilities(),
+    });
+    await catalog.writeDefaults({ llmModelId: nextLlm.id });
+    expect((await catalog.countReferences!(llm.id)).isDefault).toBe(false);
+    await expect(catalog.deleteModel(llm.id)).resolves.toEqual({ deleted: true });
+  });
+
   it('deletes an unreferenced, non-default model', async () => {
     const { catalog, llm } = await seed();
     await expect(catalog.deleteModel(llm.id)).resolves.toEqual({ deleted: true });
