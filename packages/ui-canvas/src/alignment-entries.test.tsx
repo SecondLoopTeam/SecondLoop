@@ -183,6 +183,29 @@ describe('step card field-gap entry → onOpenAlignment', () => {
     act(() => bar.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(onSelectNode).toHaveBeenCalledWith('s1');
   });
+
+  it('renders an idle/completed step with a field gap as a stacked vertical card (Issue #83 regression)', () => {
+    // Idle/completed + no item progress used to keep the horizontal `items-center` row, so the
+    // field-gap button became a one-character-wide column and blew the card height past 700px.
+    const container = mount(
+      runtime(),
+      stepEl(stepData({ typeState: 'warning', fieldFocus: focusStep })),
+    );
+    const article = container.querySelector('article') as HTMLElement;
+    expect(article).not.toBeNull();
+    // Vertical stacked layout, still 232px wide, no horizontal min-height capsule.
+    expect(article.className).toContain('flex-col');
+    expect(article.className).toContain('w-[232px]');
+    expect(article.className).not.toContain('min-h-[68px]');
+    // The warning bar is its own full-width row beneath the head, not a squeezed flex sibling.
+    const bar = article.querySelector('[data-field-gap-warning="true"]') as HTMLButtonElement;
+    expect(bar).not.toBeNull();
+    expect(bar.className).toContain('w-full');
+    expect(bar.className).toContain('bg-warning-soft');
+    expect(bar.className).toContain('text-warning-ink');
+    // Theme tokens only — no hardcoded colour literals that would break light/dark parity.
+    expect(article.outerHTML).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
+  });
 });
 
 describe('artifact card warning entries → onOpenAlignment', () => {

@@ -140,7 +140,7 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{}}}',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
   '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?}}',
-  '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality"}}',
+  '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}} // 必须传完整 dataType；可用 requiredFields 给产物补齐/新增字段声明',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
   '- {"kind":"setBlackboard","entries"?:{key:value},"params"?:[{key,label?,type?,description?,secret}],"assets"?:[{slotId,name,mimeType?,sizeBytes?,purpose?,uploaded,uri?,contentSha256?}],"assetSlots"?:[{slotId,name,purpose?,uploaded:false}],"assetUris"?:{name:uri},"removeKeys"?:[key]}',
@@ -150,6 +150,24 @@ export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"promoteVariantToSkill","nodeId":"...","targetSkillId":"..."}',
   '- {"kind":"exportLightToSkill","nodeId":"...","targetSkillId":"..."}',
 ];
+
+/**
+ * The mutation-shape lines a prompt should show for one scope.
+ *
+ * A subtree linkage edit may only use `SUBTREE_MUTATION_KINDS`, so showing it the
+ * add/remove/connect/setBlackboard/promote shapes contradicts `SUBTREE_LINKAGE_RULES` and
+ * tempts the model into verbs that will be rejected. Filter by the shape's own `kind` so the
+ * prompt and the validator agree; graph/node scopes keep the full list.
+ */
+export function graphMutationShapesForScope(
+  scopeKind: 'graph' | 'node' | 'subtree',
+): readonly string[] {
+  if (scopeKind !== 'subtree') return GRAPH_MUTATION_SHAPES;
+  return GRAPH_MUTATION_SHAPES.filter((shape) => {
+    const match = /"kind":"([a-zA-Z]+)"/u.exec(shape);
+    return match !== null && SUBTREE_MUTATION_KINDS.has(match[1] ?? '');
+  });
+}
 
 /**
  * The invariants a proposal must satisfy; shared verbatim by both prompts.
@@ -167,6 +185,25 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
   '- Every step must declare at least one output port; a step that produces nothing fails validation.',
   '- `connect.edge.fanout` 仅是意图：源为 list、目标端口为 single 且需逐项处理时传 `"element"`，服务端据此推导；否则按 `whole`（整份列表作为一个输入），不传即 `whole`（旧图语义不变）。',
   '- `connect.edge.lineageInherit` 为布尔意图：为 `true` 时下游产物按源条目同源派生并沿用源条目的稳定标识（仅在 fanout=element 时有意义，缺省 false）。运行时的具体标识由系统推导，不会出现在连接或 mutation 中。',
+];
+
+/**
+ * Issue #83 1B: the in-place-only rule for a subtree 「上下游联动对齐」 edit, shared verbatim
+ * by the one-shot builder and the streaming chat prompts.
+ *
+ * The whole point of the subtree scope is to *widen* the single-node edit to the downstream
+ * subtree while still forbidding structural surgery. Previously a model that tried to
+ * `removeNode` + `addArtifact` + rewire got those verbs silently dropped, leaving a half-applied
+ * batch that made the field warnings worse. So the prompt states plainly that only in-place
+ * updates are legal, that `updateArtifactType` may carry a full `dataType` (including
+ * `requiredFields`), and that a forbidden verb is a validation failure the model must correct.
+ */
+export const SUBTREE_LINKAGE_RULES: readonly string[] = [
+  '- 子树联动只允许「原地更新已有节点」，可用的 kind 只有：updateStep / updateArtifactType / forkSkillVariant / setApproval / setSourceInput；严禁 addStep / addArtifact / removeNode / connect / disconnect / setBlackboard / promoteVariantToSkill / exportLightToSkill。',
+  '- 不得通过删除节点再新增同 id、或重连边来“修好”对齐缺口；这类结构改动会被校验直接判定本轮失败并要求你改用原地更新。',
+  '- 给产物补齐/新增字段声明用 updateArtifactType，nodeId 指向产物，dataType 传完整对象（media、cardinality 必填），并用 requiredFields 写出缺失字段（如 {"videos[].link":"string"}）；不要只传 { media, cardinality }。',
+  '- 下游步骤需要某字段时，在该步骤对应输入端口 inputs[].dataType.requiredFields 声明该字段；上游产物/步骤必须真实声明同一路径（或更具体后代），否则仍算字段缺口。',
+  '- 若本轮返回了上述禁止的结构改动，本轮校验会失败并给出修复提示；请据此改用允许的原地更新，不要原样重发。',
 ];
 
 /**

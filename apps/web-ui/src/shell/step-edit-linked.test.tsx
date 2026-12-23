@@ -129,6 +129,21 @@ describe('step-edit-types — Issue #83 applied / gateSummary / reasonType proje
     expect(failed.gateSummary?.failures[0]?.gate).toBe('sensitive');
   });
 
+  it('records an alignment_gate pause reason (Issue #83 field-alignment gate)', () => {
+    const base = { ...initStepEditView('g', 'scrape', '指令'), status: 'running' as const };
+    const view = projectStepEditEvent(base, {
+      seq: 9,
+      ts: 900,
+      taskId: 't',
+      kind: 'paused',
+      phase: 'paused_repair',
+      payload: { round: 3, reasonType: 'alignment_gate', reason: '字段对齐未通过' },
+    } as never);
+    expect(view.status).toBe('paused');
+    expect(view.pauseReasonType).toBe('alignment_gate');
+    expect(view.gateSummary).toBeNull();
+  });
+
   it('keeps scriptsPatches off a clean draft_ready', () => {
     const base = { ...initStepEditView('g', 'scrape', '指令'), status: 'running' as const };
     const view = projectStepEditEvent(base, {
@@ -312,6 +327,21 @@ describe('StepEditDrawerView — alignment & applied (Issue #83)', () => {
     expect(html).toContain('data-step-gate-failures="true"');
     expect(html).toContain('缺少 )');
     expect(html).toContain('保留的原始指令');
+  });
+
+  it('shows the alignment_gate plain-language copy, never a raw code', () => {
+    const view = {
+      ...initStepEditView('g', 'scrape', '保留的原始指令'),
+      status: 'paused' as const,
+      pauseReasonType: 'alignment_gate' as const,
+    };
+    const html = renderToStaticMarkup(<StepEditDrawerView {...baseProps} view={view} />);
+    expect(html).toContain('data-step-recovery-banner="paused"');
+    expect(html).toContain('data-pause-reason="alignment_gate"');
+    expect(html).toContain('没有通过字段对齐校验');
+    expect(html).toContain('不能靠删除已有字段声明来消除缺口');
+    expect(html).toContain('保留的原始指令');
+    expect(html).not.toContain('alignment_gate_failed');
   });
 
   it('shows the revision_conflict plain-language copy, never a raw code', () => {

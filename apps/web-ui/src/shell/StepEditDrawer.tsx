@@ -1553,7 +1553,9 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                       ? '你在画布上的最新改动已保存；本次联动基于旧版本已失效，请重新生成。'
                       : view.pauseReasonType === 'script_gate'
                         ? '本次联动修改的脚本未通过写前安全安检（连续多轮自动修正仍未通过），未写入任何脚本。'
-                        : (BANNER_COPY[state] ?? '本次修改未完成。')}
+                        : view.pauseReasonType === 'alignment_gate'
+                          ? '本次上下游联动修改没有通过字段对齐校验：不能新增字段缺口，也不能靠删除已有字段声明来消除缺口（连续多轮自动修正仍未通过），未写入画布。'
+                          : (BANNER_COPY[state] ?? '本次修改未完成。')}
                   </p>
                   {view.gateSummary !== null && view.gateSummary.failures.length > 0 ? (
                     <ul data-step-gate-failures="true" className="space-y-0.5">

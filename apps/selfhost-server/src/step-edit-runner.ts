@@ -1,5 +1,7 @@
 import type {
   BuildPhase,
+  DataTypeSpec,
+  FieldKind,
   GraphIR,
   GraphMutation,
   ScriptsPatch,
@@ -10,10 +12,12 @@ import type {
   StepEditTask,
 } from '@secondloop/core';
 import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
+import { applyMutationsLenient, buildAlignmentItems } from '@secondloop/core';
 import { STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
 import { humanizeAgentError } from './agent-chat.js';
-import { loadAgentModelContext, runBuildAgent } from './agent.js';
+import { loadAgentModelContext, runBuildAgent, subtreeEditableNodeIds } from './agent.js';
 import { applyScriptsPatches, variantGateCandidates } from './linkage-scripts.js';
+import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { listSkillCatalog } from './skills.js';
 import {
   evaluateStaticGates,
@@ -49,6 +53,12 @@ const TERMINAL_STATUSES = ['ready', 'stopped', 'failed', 'applied', 'abandoned',
  * its scripts at most twice, then it must stop rather than spend more model calls.
  */
 const MAX_SCRIPT_REPAIR_ROUNDS = 2;
+/**
+ * Issue #83 1B regression: the runner's own hard cap on targeted field-alignment repair rounds.
+ * A subtree linkage edit must make the target field gaps better, never worse; after two repair
+ * attempts without progress it pauses for the operator instead of auto-applying a worse graph.
+ */
+const MAX_ALIGNMENT_REPAIR_ROUNDS = 2;
 /** Undo-stack label for a 1B auto-applied linkage batch (one snapshot the operator can revert). */
 const AUTO_APPLY_UNDO_LABEL = 'AI 联动修改';
 
@@ -106,6 +116,250 @@ async function evaluateCandidateScriptGate(
     failures.push(...(await evaluateStaticGates(candidate.proposed, undefined, candidate.previousVariant)));
   }
   return { effectiveMutations, failures: toGateFailures(failures) };
+}
+
+/** One field-alignment gap on a single edge: the focused node and the fields it still misses. */
+interface AlignmentGapSnapshot {
+  focusNodeId: string;
+  missingFields: string[];
+}
+
+/** The verdict of the 1B field-alignment gate before anything is written. */
+interface FieldAlignmentGate {
+  ok: boolean;
+  reason: string;
+  issues: string[];
+}
+
+function normalizeAlignmentField(field: string): string {
+  return field.trim().toLowerCase();
+}
+
+/**
+ * Issue #83 1B regression: fold the shared `buildAlignmentItems` projection into a per-edge
+ * snapshot, restricted to the server-computed editable subtree (upstream/out-of-scope gaps are
+ * not this edit's to fix and must not force it to fail).
+ */
+function alignmentGapSnapshot(
+  graph: GraphIR,
+  editable: ReadonlySet<string>,
+): Map<string, AlignmentGapSnapshot> {
+  const snapshot = new Map<string, AlignmentGapSnapshot>();
+  for (const item of buildAlignmentItems(graph)) {
+    if (!editable.has(item.focusNodeId)) continue;
+    snapshot.set(item.key, { focusNodeId: item.focusNodeId, missingFields: item.missingFields });
+  }
+  return snapshot;
+}
+
+/**
+ * Rebuild the graphs the apply path works with.
+ *
+ * - `modelGraph`: the graph after ONLY the model's mutations (+ folded script patches). This is
+ *   the right base for the "existing `requiredFields` may not be deleted" check, because it
+ *   isolates what the model actually removed from the server's own corrective sync below.
+ * - `candidateGraph`: the graph `mutateDraft` actually saves — `modelGraph` plus the deterministic
+ *   additive output-field sync and step-output sync it folds into the same batch. This is the
+ *   right graph for the field-gap check, so a legitimate step→artifact fix completed by that
+ *   deterministic sync is not falsely rejected.
+ */
+function buildAppliedGraphs(
+  graph: GraphIR,
+  mutations: readonly GraphMutation[],
+  scriptsPatches: readonly ScriptsPatch[],
+): { modelGraph: GraphIR; candidateGraph: GraphIR } {
+  const workingMutations = applyScriptsPatches(mutations, scriptsPatches, graph);
+  const modelGraph = applyMutationsLenient(graph, workingMutations, { validate: false }).graph;
+  const fieldSync = planDeterministicFieldSyncDetailed(graph, modelGraph, workingMutations);
+  const outputSync = planStepOutputSync(modelGraph, workingMutations);
+  const extra = [...outputSync, ...fieldSync.mutations];
+  const candidateGraph =
+    extra.length === 0
+      ? modelGraph
+      : applyMutationsLenient(graph, [...workingMutations, ...extra], { validate: false }).graph;
+  return { modelGraph, candidateGraph };
+}
+
+/**
+ * Whether an operator instruction is the 1B 「上下游联动对齐」 one.
+ *
+ * The drawer starts an alignment task with the exact sentence built by
+ * `alignmentInstruction()` (`请按上下游联动对齐以下字段缺口：…`). We match its
+ * distinctive body rather than any tweak of `syncDownstream`, so a normal single-step
+ * edit on a canvas that already carries an unrelated field warning is NOT treated as an
+ * alignment task (and thus is not required to reduce those gaps). Deliberately narrow:
+ * a bare mention of 「对齐」 or 「联动」 in ordinary copy does not qualify.
+ */
+export function isAlignmentInstruction(instruction: string): boolean {
+  return (
+    instruction.includes('按上下游联动对齐以下字段缺口') ||
+    instruction.includes('上下游联动对齐以下字段缺口')
+  );
+}
+
+interface DeclaredFieldEntry {
+  rawKey: string;
+  kind: FieldKind;
+}
+
+/**
+ * Every declared `requiredFields` channel (artifact / step port / variant port) inside the
+ * editable set — including nested `elementType.requiredFields` (element-fanout contracts).
+ *
+ * `elementType` is itself a `DataTypeSpec`, so it can carry its own `requiredFields` and nest
+ * further; an element-fanout gap is declared there and must be protected from deletion too.
+ */
+function requiredFieldsSnapshot(
+  graph: GraphIR,
+  editable: ReadonlySet<string>,
+): Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }> {
+  const channels = new Map<string, { label: string; fields: Map<string, DeclaredFieldEntry> }>();
+  const visit = (key: string, label: string, spec: DataTypeSpec | undefined): void => {
+    if (spec === undefined) return;
+    const fields = spec.requiredFields;
+    if (fields !== undefined && Object.keys(fields).length > 0) {
+      const map = channels.get(key)?.fields ?? new Map<string, DeclaredFieldEntry>();
+      for (const [rawKey, kind] of Object.entries(fields)) {
+        map.set(normalizeAlignmentField(rawKey), { rawKey, kind });
+      }
+      channels.set(key, { label, fields: map });
+    }
+    if (spec.elementType !== undefined) {
+      visit(`${key}:element`, `${label} 的元素`, spec.elementType);
+    }
+  };
+  for (const node of graph.nodes) {
+    if (!editable.has(node.id)) continue;
+    if (node.nodeType === 'artifact') {
+      visit(`artifact:${node.id}`, `产物「${node.id}」`, node.dataType);
+      continue;
+    }
+    for (const port of node.inputs ?? []) {
+      visit(`step:${node.id}:in:${port.slot}`, `步骤「${node.id}」输入端口「${port.slot}」`, port.dataType);
+    }
+    for (const port of node.outputs ?? []) {
+      visit(`step:${node.id}:out:${port.slot}`, `步骤「${node.id}」输出端口「${port.slot}」`, port.dataType);
+    }
+    const variant = node.skillRef?.variant;
+    if (variant !== undefined) {
+      for (const port of variant.inputs ?? []) {
+        visit(`variant:${node.id}:in:${port.slot}`, `步骤「${node.id}」私有输入端口「${port.slot}」`, port.dataType);
+      }
+      for (const port of variant.outputs ?? []) {
+        visit(`variant:${node.id}:out:${port.slot}`, `步骤「${node.id}」私有输出端口「${port.slot}」`, port.dataType);
+      }
+    }
+  }
+  return channels;
+}
+
+/**
+ * Issue #83 alignment bypass guard: an alignment edit may ADD field declarations but may not
+ * DELETE (or re-type) any pre-existing `requiredFields` key inside the editable subtree —
+ * otherwise deleting an upstream step's output declarations or a downstream input's fields
+ * would make the gap count drop to 0 without actually补齐 anything. Case-insensitive on keys.
+ */
+function checkRequiredFieldsPreserved(
+  beforeGraph: GraphIR,
+  candidateGraph: GraphIR,
+  editable: ReadonlySet<string>,
+): string[] {
+  const before = requiredFieldsSnapshot(beforeGraph, editable);
+  const after = requiredFieldsSnapshot(candidateGraph, editable);
+  const violations: string[] = [];
+  for (const [channelKey, channel] of before) {
+    const next = after.get(channelKey)?.fields;
+    for (const [normalized, entry] of channel.fields) {
+      if (next === undefined || !next.has(normalized)) {
+        violations.push(`${channel.label} 原有字段 ${entry.rawKey} 被删除`);
+      } else if (next.get(normalized)?.kind !== entry.kind) {
+        violations.push(`${channel.label} 原有字段 ${entry.rawKey} 的类型被改动`);
+      }
+    }
+  }
+  return violations;
+}
+
+/**
+ * Deterministic field-alignment gate (Issue #83 regression).
+ *
+ * Compares the editable-subtree field gaps before vs after the candidate mutations:
+ * - the new graph may NEVER add a field warning (per-gap edge key + missing field, not a count);
+ *   this is always-on for every step-edit task;
+ * - only when the task is an *alignment* task (`requireReduction`) must the edit strictly
+ *   reduce the existing target gaps AND preserve every pre-existing `requiredFields` key on
+ *   both the step ports and their variant ports, including nested `elementType.requiredFields`
+ *   (so a gap cannot be "fixed" by deleting declarations). The retention check compares
+ *   against `modelGraph` (the model's own edits before the server's corrective syncs), so a
+ *   server-side `planStepOutputSync` never reads as a model deletion;
+ * - a plain single-step edit on a canvas that already happens to carry an unrelated field
+ *   warning still passes, otherwise a normal edit gets falsely paused after two repair rounds.
+ * A failure is a repairable Chinese reason, never a silent pass.
+ */
+function evaluateFieldAlignmentGate(
+  beforeGraph: GraphIR,
+  candidateGraph: GraphIR,
+  rootNodeId: string,
+  options: { requireReduction?: boolean; modelGraph?: GraphIR } = {},
+): FieldAlignmentGate {
+  const requireReduction = options.requireReduction ?? false;
+  const retentionGraph = options.modelGraph ?? candidateGraph;
+  const editable = subtreeEditableNodeIds(beforeGraph, rootNodeId);
+  const before = alignmentGapSnapshot(beforeGraph, editable);
+  const after = alignmentGapSnapshot(candidateGraph, editable);
+
+  const added: string[] = [];
+  for (const [key, gap] of after) {
+    const priorFields = new Set(
+      (before.get(key)?.missingFields ?? []).map(normalizeAlignmentField),
+    );
+    const extra = gap.missingFields.filter(
+      (field) => !priorFields.has(normalizeAlignmentField(field)),
+    );
+    if (extra.length > 0) added.push(`${gap.focusNodeId} 新增缺失字段 ${extra.join('、')}`);
+  }
+  const total = (snapshot: Map<string, AlignmentGapSnapshot>): number =>
+    [...snapshot.values()].reduce((sum, gap) => sum + gap.missingFields.length, 0);
+  const beforeTotal = total(before);
+  const afterTotal = total(after);
+
+  if (added.length > 0) {
+    return {
+      ok: false,
+      reason: `上下游字段对齐未通过：本轮改动新增了字段告警（${added.join('；')}）。请保持上游声明不变，用 updateArtifactType 为缺失字段的产物补 requiredFields、用 updateStep 补下游 inputs，并同步更新已有自动化脚本，确保不再新增任何字段告警。`,
+      issues: added,
+    };
+  }
+  if (requireReduction) {
+    const removedFields = checkRequiredFieldsPreserved(beforeGraph, retentionGraph, editable);
+    if (removedFields.length > 0) {
+      return {
+        ok: false,
+        reason: `上下游字段对齐未通过：不得通过删除已有字段声明来消除缺口（${removedFields.join('；')}），必须真实补齐产物/下游输入字段（原有 requiredFields 键与类型须保留）。`,
+        issues: removedFields,
+      };
+    }
+  }
+  if (requireReduction && beforeTotal > 0 && afterTotal >= beforeTotal) {
+    const remaining = [...after.values()]
+      .map((gap) => `${gap.focusNodeId} 仍缺 ${gap.missingFields.join('、')}`)
+      .join('；');
+    return {
+      ok: false,
+      reason: `上下游字段对齐未通过：本轮改动没有减少已有的目标字段缺口（${remaining}）。这些缺口正是本次联动要消除的目标，请用 updateArtifactType 给产物补 requiredFields、用 updateStep 补下游 inputs 并同步脚本，至少消除一个目标缺口，不要原样重发同一批改动。`,
+      issues: remaining === '' ? [] : [remaining],
+    };
+  }
+  return { ok: true, reason: '', issues: [] };
+}
+
+/** The targeted repair hint fed back on an alignment-gate failure. */
+function alignmentRepairHint(gate: FieldAlignmentGate): string {
+  return [
+    '上一轮上下游联动方案没有通过字段对齐校验：',
+    ...gate.issues.map((issue) => `- ${issue}`),
+    '请保持上游与无关分支不变：用 updateArtifactType 给产物补完整 dataType（含 requiredFields），用 updateStep 给下游步骤输入端口补 inputs[].dataType.requiredFields，并同步更新已有自动化脚本；不要新增任何字段告警，不要删除或改动任何已有 requiredFields 声明，并至少消除一个目标缺口。返回完整替换的 mutations 与 scriptsPatches，未提及的脚本文件保持原样。',
+  ].join('\n');
 }
 
 /** Every node a 1B batch touched, for the drawer's "受影响节点" list. */
@@ -433,81 +687,85 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
       let summary = result.summary ?? '';
       let rounds = result.rounds;
 
-      // Issue #83 2A: pre-write static gate (Gate 1 syntax + Gate 2 sensitive) over every
-      // variant-touching mutation and script patch, with an explicit 2-round targeted repair cap.
+      // Issue #83 2A pre-write static gate (Gate 1 syntax + Gate 2 sensitive) and Issue #83 1B
+      // field-alignment gate, evaluated together so any targeted repair re-runs BOTH gates
+      // before the batch can be previewed or auto-applied. Script gate keeps its 2-round cap;
+      // the alignment gate has its own 2-round cap and pauses for the operator on no progress.
       const gateApplies = task.syncDownstream || task.autoApply || scriptsPatches.length > 0;
-      if (gateApplies) {
-        let gate = await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches);
-        let repairRounds = 0;
-        while (gate.failures.length > 0) {
+      const settleRepairFailure = async (
+        repaired: Awaited<ReturnType<typeof runAgent>>,
+        errorCode: string,
+        gateSummary?: StepEditGateSummary,
+      ): Promise<void> => {
+        // A repair round that itself did not produce a draft: keep the original instruction and
+        // settle honestly instead of pretending the linkage succeeded.
+        if (repaired.status === 'paused_duplicate' || repaired.status === 'paused_max_rounds') {
+          const reasonType = repaired.status === 'paused_duplicate' ? 'duplicate' : 'max_rounds';
+          const pauseReason =
+            repaired.failureReason ?? '联动定向自修未收敛，已暂停；可继续尝试或调整需求后重试。';
+          const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+            round: repaired.rounds,
+            lastValidDraft: scrubRunValue(taskId, latestDraftMutations) as GraphMutation[],
+            lastValidScriptsPatches: null,
+            prevDraftSummary: {
+              round: repaired.rounds,
+              summary: scrubRunText(taskId, pauseReason),
+              instruction: task.instruction,
+            },
+            errorCode,
+            expiresAt: null,
+          });
+          if (!paused) return;
+          await emit('paused', 'paused_repair', {
+            round: repaired.rounds,
+            reasonType,
+            reason: scrubRunText(taskId, pauseReason),
+            ...(gateSummary === undefined ? {} : { gateSummary }),
+          });
+          return;
+        }
+        await failTask(
+          repaired.failureKind ?? 'failed',
+          repaired.failureReason ?? '联动定向自修失败，请调整需求后重试。',
+        );
+      };
+
+      {
+        let scriptRepairRounds = 0;
+        let alignmentRepairRounds = 0;
+        for (;;) {
           if (aborted()) {
             await finalizeStopped();
             return;
           }
-          const reason = gateReason(gate.failures);
-          const gateSummary: StepEditGateSummary = { failures: gate.failures };
-          await emit('validation', 'validating', {
-            ok: false,
-            issues: gate.failures
-              .map(formatGateFailure)
-              .map((issue) => scrubRunText(taskId, issue)),
-            reason: scrubRunText(taskId, reason),
-            round: rounds,
-            gateSummary,
-          });
-          if (repairRounds >= MAX_SCRIPT_REPAIR_ROUNDS) {
-            // Hard stop: never write a damaged script. Keep the operator's original instruction
-            // and leave the task continuable/retryable.
-            const pausedDraft = scrubRunValue(taskId, mutations) as GraphMutation[];
-            const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
-              round: rounds,
-              lastValidDraft: pausedDraft,
-              lastValidScriptsPatches: null,
-              prevDraftSummary: {
-                round: rounds,
-                summary: scrubRunText(taskId, reason),
-                instruction: task.instruction,
-              },
-              errorCode: 'script_gate_failed',
-              expiresAt: null,
-            });
-            if (!paused) return;
-            await emit('paused', 'paused_repair', {
-              round: rounds,
-              reasonType: 'script_gate',
+
+          // --- Gate 1/2: script static gate over every variant-touching mutation + patch ---
+          const gate = gateApplies
+            ? await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches)
+            : { effectiveMutations: [...mutations], failures: [] as StepEditScriptGateFailure[] };
+          if (gate.failures.length > 0) {
+            const reason = gateReason(gate.failures);
+            const gateSummary: StepEditGateSummary = { failures: gate.failures };
+            await emit('validation', 'validating', {
+              ok: false,
+              issues: gate.failures
+                .map(formatGateFailure)
+                .map((issue) => scrubRunText(taskId, issue)),
               reason: scrubRunText(taskId, reason),
+              round: rounds,
               gateSummary,
             });
-            return;
-          }
-          repairRounds += 1;
-          await emit('repair_round', 'repairing', {
-            round: rounds,
-            reason: scrubRunText(taskId, reason),
-          });
-          const repaired = await runAgent({
-            initialRound: rounds + 1,
-            initialRepair: gateRepairHint(gate.failures),
-          });
-          await flushContentDelta();
-          if (aborted()) {
-            await finalizeStopped();
-            return;
-          }
-          if (repaired.status !== 'completed') {
-            // The repair round itself did not produce a draft. Keep the original instruction and
-            // settle honestly instead of pretending the linkage succeeded.
-            if (repaired.status === 'paused_duplicate' || repaired.status === 'paused_max_rounds') {
-              const reasonType = repaired.status === 'paused_duplicate' ? 'duplicate' : 'max_rounds';
-              const pauseReason =
-                repaired.failureReason ?? '脚本定向自修未收敛，已暂停；可继续尝试或调整需求后重试。';
+            if (scriptRepairRounds >= MAX_SCRIPT_REPAIR_ROUNDS) {
+              // Hard stop: never write a damaged script. Keep the operator's original instruction
+              // and leave the task continuable/retryable.
+              const pausedDraft = scrubRunValue(taskId, mutations) as GraphMutation[];
               const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
-                round: repaired.rounds,
-                lastValidDraft: scrubRunValue(taskId, latestDraftMutations) as GraphMutation[],
+                round: rounds,
+                lastValidDraft: pausedDraft,
                 lastValidScriptsPatches: null,
                 prevDraftSummary: {
-                  round: repaired.rounds,
-                  summary: scrubRunText(taskId, pauseReason),
+                  round: rounds,
+                  summary: scrubRunText(taskId, reason),
                   instruction: task.instruction,
                 },
                 errorCode: 'script_gate_failed',
@@ -515,26 +773,119 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
               });
               if (!paused) return;
               await emit('paused', 'paused_repair', {
-                round: repaired.rounds,
-                reasonType,
-                reason: scrubRunText(taskId, pauseReason),
+                round: rounds,
+                reasonType: 'script_gate',
+                reason: scrubRunText(taskId, reason),
                 gateSummary,
               });
               return;
             }
-            await failTask(
-              repaired.failureKind ?? 'failed',
-              repaired.failureReason ?? '脚本定向自修失败，请调整需求后重试。',
-            );
-            return;
+            scriptRepairRounds += 1;
+            await emit('repair_round', 'repairing', {
+              round: rounds,
+              reason: scrubRunText(taskId, reason),
+            });
+            const repaired = await runAgent({
+              initialRound: rounds + 1,
+              initialRepair: gateRepairHint(gate.failures),
+            });
+            await flushContentDelta();
+            if (aborted()) {
+              await finalizeStopped();
+              return;
+            }
+            if (repaired.status !== 'completed') {
+              await settleRepairFailure(repaired, 'script_gate_failed', gateSummary);
+              return;
+            }
+            mutations = repaired.finalMutations ?? [];
+            scriptsPatches = repaired.scriptsPatches ?? [];
+            summary = repaired.summary ?? summary;
+            rounds = repaired.rounds;
+            continue;
           }
-          mutations = repaired.finalMutations ?? [];
-          scriptsPatches = repaired.scriptsPatches ?? [];
-          summary = repaired.summary ?? summary;
-          rounds = repaired.rounds;
-          gate = await evaluateCandidateScriptGate(draft.graph, mutations, scriptsPatches);
+
+          // --- Issue #83 field-alignment gate (always-on no-new-gap; strict reduce only alignment) ---
+          {
+            let alignment: FieldAlignmentGate;
+            try {
+              const { modelGraph, candidateGraph } = buildAppliedGraphs(
+                draft.graph,
+                mutations,
+                scriptsPatches,
+              );
+              alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId, {
+                requireReduction: task.syncDownstream && isAlignmentInstruction(task.instruction),
+                modelGraph,
+              });
+            } catch (error) {
+              alignment = {
+                ok: false,
+                reason: `无法评估字段对齐结果：${error instanceof Error ? error.message : String(error)}`,
+                issues: [],
+              };
+            }
+            if (!alignment.ok) {
+              const reason = alignment.reason;
+              await emit('validation', 'validating', {
+                ok: false,
+                issues: alignment.issues.map((issue) => scrubRunText(taskId, issue)),
+                reason: scrubRunText(taskId, reason),
+                round: rounds,
+              });
+              if (alignmentRepairRounds >= MAX_ALIGNMENT_REPAIR_ROUNDS) {
+                // Never auto-apply a graph that made the field gaps worse / did not reduce them.
+                const pausedDraft = scrubRunValue(taskId, mutations) as GraphMutation[];
+                const paused = await deps.stepEditTasks.updateStatusIfActive(taskId, 'paused_repair', {
+                  round: rounds,
+                  lastValidDraft: pausedDraft,
+                  lastValidScriptsPatches: null,
+                  prevDraftSummary: {
+                    round: rounds,
+                    summary: scrubRunText(taskId, reason),
+                    instruction: task.instruction,
+                  },
+                  errorCode: 'alignment_gate_failed',
+                  expiresAt: null,
+                });
+                if (!paused) return;
+                await emit('paused', 'paused_repair', {
+                  round: rounds,
+                  reasonType: 'alignment_gate',
+                  reason: scrubRunText(taskId, reason),
+                });
+                return;
+              }
+              alignmentRepairRounds += 1;
+              await emit('repair_round', 'repairing', {
+                round: rounds,
+                reason: scrubRunText(taskId, reason),
+              });
+              const repaired = await runAgent({
+                initialRound: rounds + 1,
+                initialRepair: alignmentRepairHint(alignment),
+              });
+              await flushContentDelta();
+              if (aborted()) {
+                await finalizeStopped();
+                return;
+              }
+              if (repaired.status !== 'completed') {
+                await settleRepairFailure(repaired, 'alignment_gate_failed');
+                return;
+              }
+              mutations = repaired.finalMutations ?? [];
+              scriptsPatches = repaired.scriptsPatches ?? [];
+              summary = repaired.summary ?? summary;
+              rounds = repaired.rounds;
+              continue;
+            }
+          }
+
+          break;
         }
       }
+
 
       const safeMutations = scrubRunValue(taskId, mutations) as GraphMutation[];
       const safeScriptsPatches = scrubRunValue(taskId, scriptsPatches) as ScriptsPatch[];

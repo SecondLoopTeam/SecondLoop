@@ -68,9 +68,10 @@ import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
-  GRAPH_MUTATION_SHAPES,
+  graphMutationShapesForScope,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
+  SUBTREE_LINKAGE_RULES,
   SET_BLACKBOARD_USAGE,
   OBJECTIVE_FIDELITY_RULES,
   STEP_PROVENANCE_RULES,
@@ -371,6 +372,15 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
         rounds: round,
       };
     }
+    // Issue #83 1B: a subtree linkage proposal may only update existing nodes in its own
+    // subtree, in place. A forbidden structural verb, an out-of-subtree target or an
+    // out-of-subtree `scriptsPatches` entry must NOT be silently dropped and then let a
+    // half-applied batch through; it becomes this round's validation failure and repair
+    // reason. Computed from the raw reply, before `sanitizeMutations` filters those away.
+    const subtreeScopeViolation = detectSubtreeScopeViolation(parsed.mutations, scope, {
+      graph: params.graph,
+      ...(parsed.scriptsPatches === undefined ? {} : { rawScriptsPatches: parsed.scriptsPatches }),
+    });
     const sanitizedMutations = sanitizeMutations(parsed.mutations, params.graph, scope, secretKeys);
     let sanitizedScriptsPatches = sanitizeScriptsPatches(parsed.scriptsPatches, params.graph, scope);
     let sanitized = sanitizedMutations;
@@ -385,7 +395,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
       sanitized = folded.mutations;
       sanitizedScriptsPatches = folded.patches;
     }
-    if (sanitized.length === 0 && sanitizedScriptsPatches.length === 0) {
+    if (sanitized.length === 0 && sanitizedScriptsPatches.length === 0 && subtreeScopeViolation === null) {
       // Valid JSON but nothing usable survived: the model answered "no change" or used shapes
       // the mutation layer drops. Not repairable — report it so the caller keeps its 400.
       const failureReason = '模型没有生成有效工作流，请重试或换一个模型。';
@@ -407,7 +417,7 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     // would have skipped, and refuse a delete+recreate of the same node (the #63 model-slot
     // bypass). Both are done before anything is published so a later apply cannot disagree.
     let mutations = dropArtifactOnlyMutationsOnSteps(params.graph, sanitized);
-    let provenanceError: string | null = null;
+    let provenanceError: string | null = subtreeScopeViolation;
     try {
       assertNoRemoveReaddSameNode(mutations);
     } catch (error) {
@@ -1928,14 +1938,9 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '}',
     '',
     ...(params.scope.kind === 'subtree' ? [SSubtreeScriptRules, ''] : []),
+    ...(params.scope.kind === 'subtree' ? ['Subtree linkage rules:', ...SUBTREE_LINKAGE_RULES, ''] : []),
     'Mutation shapes you may use:',
-    ...(params.scope.kind === 'subtree'
-      ? GRAPH_MUTATION_SHAPES.filter(
-          (shape) =>
-            !shape.includes('"kind":"promoteVariantToSkill"') &&
-            !shape.includes('"kind":"exportLightToSkill"'),
-        )
-      : GRAPH_MUTATION_SHAPES),
+    ...graphMutationShapesForScope(params.scope.kind),
     '',
     'Hard rules:',
     ...GRAPH_MUTATION_HARD_RULES,
@@ -1955,9 +1960,13 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     '- Wire each link as: entry artifact → step (artifact→step, slot = the step input port) → output artifact (step→artifact, slot = the step output port).',
     '- Browser steps: do NOT write a "no login" / "must not log in" prohibition into a step\'s `objective` unless the operator explicitly demands it. At runtime a login wall pauses the step for a human to log in and then continues; baking in that prohibition only deadlocks the step at the wall.',
     '',
-    'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
-    renderGraphMutationExample(),
-    '',
+    ...(params.scope.kind === 'subtree'
+      ? []
+      : [
+          'Minimal end-to-end example — a complete, valid proposal; copy this shape (adapt skill/config as needed):',
+          renderGraphMutationExample(),
+          '',
+        ]),
     ...(repair === undefined
       ? []
       : [
@@ -2084,6 +2093,82 @@ export function mutationFitsNodeType(graph: GraphIR, nodeId: string, kind: strin
   const node = graph.nodes.find((candidate) => candidate.id === nodeId);
   if (node === undefined) return false;
   return node.nodeType === required;
+}
+
+/**
+ * Issue #83 1B: report a subtree-scope overreach in a linkage proposal.
+ *
+ * Under `scope.kind === 'subtree'` the model may only update existing nodes *in place* inside
+ * the server-computed editable subtree (`SUBTREE_MUTATION_KINDS` + target in set).
+ * `sanitizeMutations` / `sanitizeScriptsPatches` still filter out-of-scope entries for safety,
+ * but a round that asked for `removeNode` + `addArtifact` + rewire, or edited an upstream node
+ * / script, must not quietly continue with the leftover in-scope edits — that is exactly how a
+ * 1-warning graph became 2 warnings while still reporting `validation ok`. This function turns
+ * such a batch into a repairable Chinese reason so the model is told the correct in-place shape.
+ *
+ * Returns `null` for every other scope, so node/graph behaviour is untouched.
+ */
+export function detectSubtreeScopeViolation(
+  mutations: readonly GraphMutation[],
+  scope: AgentScope,
+  options: { graph?: GraphIR; rawScriptsPatches?: unknown } = {},
+): string | null {
+  if (scope.kind !== 'subtree') return null;
+  const editable =
+    options.graph === undefined
+      ? undefined
+      : subtreeEditableNodeIds(options.graph, scope.rootNodeId);
+  const forbidden: string[] = [];
+  const outOfScopeTargets: string[] = [];
+  const kindMismatches: string[] = [];
+  for (const mutation of mutations) {
+    if (typeof mutation !== 'object' || mutation === null) continue;
+    const kind = (mutation as { kind?: unknown }).kind;
+    if (typeof kind !== 'string') continue;
+    if (!SUBTREE_MUTATION_KINDS.has(kind)) {
+      if (!forbidden.includes(kind)) forbidden.push(kind);
+      continue;
+    }
+    if (editable === undefined) continue;
+    const target = (mutation as { nodeId?: unknown }).nodeId;
+    if (typeof target !== 'string' || target.trim() === '' || !editable.has(target)) {
+      const label = typeof target === 'string' && target.trim() !== '' ? `「${target}」` : '（缺少 nodeId）';
+      outOfScopeTargets.push(`${kind}${label}`);
+      continue;
+    }
+    // In-subtree but the verb does not fit the target's node kind (e.g. updateArtifactType on a
+    // step, updateStep on an artifact). `sanitizeMutations` would silently drop it; instead this
+    // is a repair-worthy shape error so the model does not keep a half-applied batch.
+    if (options.graph !== undefined && !mutationFitsNodeType(options.graph, target, kind)) {
+      const required = mutationTargetNodeType(kind);
+      kindMismatches.push(
+        `${kind} 目标「${target}」类型不匹配（该操作只能作用于${required === 'step' ? '步骤' : '产物'}节点）`,
+      );
+    }
+  }
+  const outOfScopeScripts: string[] = [];
+  if (editable !== undefined && Array.isArray(options.rawScriptsPatches)) {
+    for (const entry of options.rawScriptsPatches) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+      const nodeId = (entry as Record<string, unknown>)['nodeId'];
+      if (typeof nodeId !== 'string' || nodeId.trim() === '') continue;
+      if (!editable.has(nodeId.trim())) outOfScopeScripts.push(nodeId.trim());
+    }
+  }
+  if (
+    forbidden.length === 0 &&
+    outOfScopeTargets.length === 0 &&
+    outOfScopeScripts.length === 0 &&
+    kindMismatches.length === 0
+  ) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (forbidden.length > 0) parts.push(`禁止的图级结构改动：${forbidden.join('、')}`);
+  if (outOfScopeTargets.length > 0) parts.push(`越权修改子树外节点：${outOfScopeTargets.join('、')}`);
+  if (outOfScopeScripts.length > 0) parts.push(`越权修改子树外脚本：${outOfScopeScripts.join('、')}`);
+  if (kindMismatches.length > 0) parts.push(`动词与节点类型不匹配：${kindMismatches.join('、')}`);
+  return `子树对齐只允许原地更新根「${scope.rootNodeId}」及其下游子图内的已有节点（updateStep / updateArtifactType / forkSkillVariant / setApproval / setSourceInput），不得改动上游或无关旁路节点，也不得新增/删除节点、改连线或改黑板。本轮提交存在：${parts.join('；')}。请只在该子树内原地更新：用 updateArtifactType 给产物补 requiredFields、用 updateStep 补下游 inputs，并同步更新已有自动化脚本。`;
 }
 
 /**

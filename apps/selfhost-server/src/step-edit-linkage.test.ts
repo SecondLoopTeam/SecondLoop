@@ -13,6 +13,7 @@ import type {
   StepEditTask,
   StepNode,
 } from '@secondloop/core';
+import { validateTypes } from '@secondloop/core';
 import {
   createSelfhostStepEditEventBus,
   createSelfhostStepEditTaskStore,
@@ -20,7 +21,7 @@ import {
   type SelfhostStepEditTaskStore,
 } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
-import { runStepEditJob } from './step-edit-runner.js';
+import { isAlignmentInstruction, runStepEditJob } from './step-edit-runner.js';
 import { undoDraft } from './workbench-routes.js';
 
 /**
@@ -176,7 +177,7 @@ interface Harness {
 async function makeHarness(
   db: PgDatabase<any>,
   gateway: { invokeFastNode: (params: any) => Promise<any> },
-  options: { initialRevision?: number; skillsRoot?: string } = {},
+  options: { initialRevision?: number; skillsRoot?: string; graph?: GraphIR } = {},
 ): Promise<Harness> {
   let skillsRoot = options.skillsRoot;
   let ownsSkills = false;
@@ -195,7 +196,7 @@ async function makeHarness(
   }
   const store = createSelfhostStepEditTaskStore({ db: db as never });
   const bus = createSelfhostStepEditEventBus({ db: db as never });
-  const graph = linkageGraph();
+  const graph = options.graph ?? linkageGraph();
   let current = {
     graph,
     blackboard: EMPTY_BB,
@@ -324,34 +325,45 @@ function findNode(graph: GraphIR, id: string): StepNode {
 }
 
 describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
-  it('uses subtree scope, returns ready with a filename patch, and never touches the upstream entry', async () => {
+  it('repairs an out-of-subtree entry edit instead of silently dropping it, then returns ready with a filename patch', async () => {
     await withDb(async (db) => {
+      let calls = 0;
       const harness = await makeHarness(db, {
-        invokeFastNode: async () =>
-          ({
-            outputText: JSON.stringify({
-              summary: '给抓取步骤补视频链接并同步报告脚本',
-              mutations: [
-                { kind: 'updateStep', nodeId: 's2', patch: { label: '生成表格 v2' } },
-                { kind: 'updateStep', nodeId: 'entry', patch: { label: '越权改入口' } },
-              ],
-              scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
-            }),
-            usage: emptyUsage,
-          }),
+        invokeFastNode: async () => {
+          calls += 1;
+          const payload =
+            calls === 1
+              ? {
+                  summary: '给抓取步骤补视频链接并同步报告脚本',
+                  mutations: [
+                    { kind: 'updateStep', nodeId: 's2', patch: { label: '生成表格 v2' } },
+                    { kind: 'updateStep', nodeId: 'entry', patch: { label: '越权改入口' } },
+                  ],
+                  scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+                }
+              : {
+                  summary: '给抓取步骤补视频链接并同步报告脚本',
+                  mutations: [{ kind: 'updateStep', nodeId: 's2', patch: { label: '生成表格 v2' } }],
+                  scriptsPatches: [{ nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+                };
+          return { outputText: JSON.stringify(payload), usage: emptyUsage };
+        },
       });
       try {
         const task = await createTask(harness, { syncDownstream: true, autoApply: false });
         await runStepEditJob({ task, deps: harness.deps });
         const ready = await waitFor(harness.store, task.id, (t) => t.status === 'ready');
+        // The first round's upstream-entry edit was rejected for repair, not silently dropped.
+        expect(calls).toBe(2);
         expect(ready.syncDownstream).toBe(true);
         expect(ready.autoApply).toBe(false);
         expect(ready.lastValidScriptsPatches).toEqual([
           { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } },
         ]);
-        // Only the in-subtree s2 edit survives; the upstream entry edit was dropped.
+        // Only the in-subtree s2 edit survives; entry is never touched.
         expect(ready.lastValidDraft?.map((mutation) => (mutation as { nodeId?: string }).nodeId)).toEqual(['s2']);
         const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('repair_round');
         const draftReady = events.find((event) => event.kind === 'draft_ready');
         expect(draftReady?.payload).toMatchObject({
           scriptsPatches: [
@@ -585,7 +597,9 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
     await withDb(async (db) => {
       const newOutputs = [
         {
-          ...json('out', { title: 'string', 'videos[].link': 'string' }),
+          // A pure additive field set with its parent declared, so the deterministic output
+          // sync can mirror it onto a1 (P0-2 intent: new ports survive the synthesized fork).
+          ...json('out', { title: 'string', videos: 'array', 'videos[].link': 'string' }),
         },
       ];
       const harness = await makeHarness(db, {
@@ -731,6 +745,1025 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
         expect((appliedEvent?.payload as { scriptsPatches?: unknown }).scriptsPatches).toEqual([
           { nodeId: 's1', upsert: { 'build_report.mjs': 'export const rows = [{ link: "new" }];' }, delete: ['resolve_account.mjs'] },
         ]);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+});
+
+/**
+ * Issue #83 regression: the real production graph (step_edit_tasks c52b9fff) — fetch-likes
+ * declares videos[].link/likes/title, likes-report only videos/account (1 field warning), and
+ * to-markdown-table's input declares nothing. The model tried to fix it with a mixed batch of
+ * removeNode + addArtifact + disconnect/connect + updateStep. The old code silently dropped the
+ * structural verbs, kept only the updateSteps and applied a graph with 2 warnings. These tests
+ * pin the new behaviour: forbidden verbs fail the round and repair; the deterministic field gate
+ * refuses any batch that adds a field warning or fails to reduce a target gap; and the correct
+ * in-place fix (updateArtifactType + updateStep + scriptsPatches) applies in one pass.
+ */
+describe('step-edit linkage runner — field-alignment closure (Issue #83 regression)', () => {
+  const videosOut = {
+    slot: 'videos',
+    label: 'videos',
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'list' as const,
+      requiredFields: {
+        'videos[].link': 'string' as const,
+        'videos[].likes': 'number' as const,
+        'videos[].title': 'string' as const,
+      },
+    },
+  };
+  const jsonSingle = (slot: string, fields?: Record<string, 'string' | 'number' | 'array' | 'object' | 'boolean'>) => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'single' as const,
+      ...(fields === undefined ? {} : { requiredFields: fields }),
+    },
+  });
+
+  const jsonList = (slot: string, fields?: Record<string, 'string' | 'number' | 'array' | 'object' | 'boolean'>) => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: {
+      media: 'json' as const,
+      cardinality: 'list' as const,
+      ...(fields === undefined ? {} : { requiredFields: fields }),
+    },
+  });
+
+  /** entry → fetch-likes → likes-report(1 gap) → to-markdown-table → table. */
+  function issueGraph(): GraphIR {
+    return {
+      graphId: 'g-issue83',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'markdown', cardinality: 'single' }, sourceInput: { value: 'x' } },
+        {
+          id: 'fetch-likes',
+          nodeType: 'step',
+          label: '抓取点赞',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: {
+            skillId: 'scraper',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'scraper',
+              baseSkillVersion: '1.0.0',
+              variantId: 'fetch-likes-variant',
+              skillMarkdown: '# scraper',
+              scripts: { 'build_report.mjs': 'export const rows = [];' },
+              inputs: [md('in')],
+              outputs: [videosOut],
+            },
+          },
+          inputs: [md('in')],
+          outputs: [videosOut],
+          config: {},
+        },
+        {
+          id: 'likes-report',
+          nodeType: 'artifact',
+          label: '点赞报告',
+          dataType: { media: 'json', cardinality: 'list', requiredFields: { videos: 'array', account: 'string' } },
+        },
+        {
+          id: 'to-markdown-table',
+          nodeType: 'step',
+          label: '生成表格',
+          kind: 'skill',
+          executionTier: 'agentic',
+          skillRef: {
+            skillId: 'formatter',
+            skillVersion: '1.0.0',
+            variant: {
+              baseSkillId: 'formatter',
+              baseSkillVersion: '1.0.0',
+              variantId: 'to-markdown-table-variant',
+              skillMarkdown: '# formatter',
+              inputs: [jsonList('videos')],
+              outputs: [jsonSingle('table')],
+            },
+          },
+          inputs: [jsonList('videos')],
+          outputs: [jsonSingle('table')],
+          config: {},
+        },
+        { id: 'table', nodeType: 'artifact', label: '表格', dataType: { media: 'json', cardinality: 'single' } },
+      ],
+      edges: [
+        { id: 'ie1', source: 'entry', target: 'fetch-likes', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+        { id: 'ie2', source: 'fetch-likes', target: 'likes-report', direction: 'step_to_artifact', slot: 'videos', kind: 'data' },
+        { id: 'ie3', source: 'likes-report', target: 'to-markdown-table', direction: 'artifact_to_step', slot: 'videos', kind: 'data' },
+        { id: 'ie4', source: 'to-markdown-table', target: 'table', direction: 'step_to_artifact', slot: 'table', kind: 'data' },
+      ],
+    };
+  }
+
+  /** Baseline graph whose ONLY field gap is a downstream step input needing videos[].link. */
+  function downstreamGapGraph(): GraphIR {
+    const graph = issueGraph();
+    const nodes = graph.nodes.map((node) => {
+      if (node.id === 'fetch-likes' && node.nodeType === 'step') {
+        const outputs = node.outputs.map((port) => ({
+          ...port,
+          dataType: { ...port.dataType, requiredFields: {} },
+        }));
+        const variant = node.skillRef?.variant;
+        return variant === undefined
+          ? { ...node, outputs }
+          : { ...node, outputs, skillRef: { ...node.skillRef!, variant: { ...variant, outputs } } };
+      }
+      if (node.id === 'to-markdown-table' && node.nodeType === 'step') {
+        const inputs = [jsonList('videos', { 'videos[].link': 'string' })];
+        const variant = node.skillRef?.variant;
+        return variant === undefined
+          ? { ...node, inputs }
+          : { ...node, inputs, skillRef: { ...node.skillRef!, variant: { ...variant, inputs } } };
+      }
+      return node;
+    });
+    return { ...graph, nodes };
+  }
+
+  /**
+   * Baseline whose only gap is an element-fanout contract: the list artifact's
+   * `elementType.requiredFields` omits `likes`, while the consuming step's input element type
+   * requires it. Root is the list artifact so both the artifact and the downstream step are
+   * editable (both a legit artifact补齐 and a delete-the-downstream-requirement bypass are in scope).
+   */
+  function elementGapGraph(): GraphIR {
+    return {
+      graphId: 'g-element',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'videos-list',
+          nodeType: 'artifact',
+          label: '视频列表',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single', requiredFields: { link: 'string' } },
+          },
+          sourceInput: { value: 'x' },
+        },
+        {
+          id: 'consume',
+          nodeType: 'step',
+          label: '消费视频',
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+          inputs: [
+            {
+              slot: 'item',
+              label: 'item',
+              required: true,
+              dataType: {
+                media: 'json',
+                cardinality: 'single',
+                elementType: {
+                  media: 'json',
+                  cardinality: 'single',
+                  requiredFields: { link: 'string', likes: 'number' },
+                },
+              },
+            },
+          ],
+          outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+          config: {},
+        },
+        { id: 'result', nodeType: 'artifact', label: '结果', dataType: { media: 'json', cardinality: 'single' } },
+      ],
+      edges: [
+        { id: 'ee1', source: 'videos-list', target: 'consume', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+        { id: 'ee2', source: 'consume', target: 'result', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      ],
+    };
+  }
+
+  /** Issue graph with a deliberate node.outputs / variant.outputs drift to exercise planStepOutputSync. */
+  function driftGraph(): GraphIR {
+    const base = issueGraph();
+    const nodes = base.nodes.map((node) => {
+      if (node.id !== 'fetch-likes' || node.nodeType !== 'step') return node;
+      const outputs = [
+        {
+          ...videosOut,
+          dataType: {
+            ...videosOut.dataType,
+            requiredFields: { ...videosOut.dataType.requiredFields, 'videos[].id': 'string' as const },
+          },
+        },
+      ];
+      return { ...node, outputs };
+    });
+    return { ...base, nodes };
+  }
+
+  function artifactOf(graph: GraphIR, id: string) {
+    const node = graph.nodes.find((candidate) => candidate.id === id);
+    if (node === undefined || node.nodeType !== 'artifact') throw new Error(`artifact ${id} missing`);
+    return node;
+  }
+
+  function fieldWarningCount(graph: GraphIR): number {
+    return validateTypes(graph).filter(
+      (diagnostic) => diagnostic.layer === 'fields' && diagnostic.state === 'warning',
+    ).length;
+  }
+
+  const BAD_MIXED = {
+    summary: '删除重建报告并对齐下游表格',
+    mutations: [
+      { kind: 'removeNode', nodeId: 'likes-report' },
+      {
+        kind: 'addArtifact',
+        node: {
+          id: 'likes-report',
+          nodeType: 'artifact',
+          label: '点赞报告',
+          dataType: { media: 'json', cardinality: 'list', requiredFields: { videos: 'array', account: 'string' } },
+        },
+      },
+      { kind: 'disconnect', edgeId: 'ie2' },
+      { kind: 'connect', edge: { source: 'fetch-likes', target: 'likes-report', slot: 'videos' } },
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+    scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+  };
+
+  const GOOD_IN_PLACE = {
+    summary: '用产物补字段并同步下游表格输入与报告脚本',
+    mutations: [
+      {
+        kind: 'updateArtifactType',
+        nodeId: 'likes-report',
+        dataType: {
+          media: 'json',
+          cardinality: 'list',
+          requiredFields: {
+            videos: 'array',
+            account: 'string',
+            'videos[].link': 'string',
+            'videos[].likes': 'number',
+            'videos[].title': 'string',
+          },
+        },
+      },
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+    scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+  };
+
+  const WORSENING = {
+    summary: '只补下游输入',
+    mutations: [
+      { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos', { 'videos[].link': 'string' })] } },
+    ],
+  };
+
+  const ALIGN_INSTRUCTION =
+    '请按上下游联动对齐以下字段缺口：上游「抓取点赞」新增字段 videos[].link 需同步到下游「生成表格」。同步更新受影响的产物与下游步骤的输入字段、指令，以及已有自动化脚本，确保新字段被真实采集产出；不要改动上游与无关分支。';
+
+  it('intercepts a mixed structural batch, repairs, and applies the 0-new-warning fix', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            const payload = calls === 1 ? BAD_MIXED : GOOD_IN_PLACE;
+            return { outputText: JSON.stringify(payload), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const baselineWarnings = fieldWarningCount(issueGraph());
+        expect(baselineWarnings).toBe(1);
+
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+
+        // The bad mixed batch was repaired, not applied on its own.
+        expect(calls).toBe(2);
+        expect(harness.saved).toHaveLength(1);
+        const savedGraph = harness.saved[0]!.graph;
+        // The artifact now declares every upstream field, and the resulting graph has no field
+        // warnings (baseline 1 → 0), rather than the old 1 → 2 regression.
+        expect(artifactOf(savedGraph, 'likes-report').dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+        expect(fieldWarningCount(savedGraph)).toBe(0);
+        expect(applied.status).toBe('applied');
+
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        // A repair round really happened and the mixed batch never reached `applied`.
+        expect(kinds(events)).toContain('repair_round');
+        const appliedEvent = events.find((event) => event.kind === 'applied');
+        const appliedMutations = (appliedEvent?.payload as { mutations?: Array<{ kind: string }> }).mutations ?? [];
+        expect(appliedMutations.some((mutation) => mutation.kind === 'removeNode')).toBe(false);
+        expect(appliedMutations.some((mutation) => mutation.kind === 'addArtifact')).toBe(false);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('applies the correct in-place fix in one pass (no repair)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(GOOD_IN_PLACE), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(1);
+        expect(harness.saved).toHaveLength(1);
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        // Original requiredFields (upstream outputs + downstream input) are preserved while the
+        // artifact is genuinely补齐 — nothing was dropped to fake a green graph.
+        expect(findNode(harness.saved[0]!.graph, 'fetch-likes').outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+        expect(findNode(harness.saved[0]!.graph, 'to-markdown-table').inputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('pauses (never auto-applies) when a batch adds a field warning and never repairs', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(WORSENING), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        // initial + exactly two alignment repair rounds, then a hard pause.
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(pausedEvent?.payload).toMatchObject({ reasonType: 'alignment_gate' });
+        expect(String((pausedEvent?.payload as { reason?: string }).reason)).toContain('字段对齐');
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('applies a normal single-step edit even when the canvas already has an unrelated field warning (P1 no false pause)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const LABEL_ONLY = {
+        summary: '仅改表格步骤标签',
+        mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(LABEL_ONLY), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        // The canvas already carries 1 unrelated field warning, but this is a plain edit.
+        expect(fieldWarningCount(issueGraph())).toBe(1);
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '把表格这一步的名字改成生成表格 v2',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(1); // no repair loop
+        expect(harness.saved).toHaveLength(1);
+        expect(applied.status).toBe('applied');
+        // The unrelated warning is untouched (not asked to fix it), but nothing was added.
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(1);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('still pauses an alignment instruction that neither reduces nor adds gaps', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const LABEL_ONLY = {
+        summary: '仅改表格步骤标签',
+        mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(LABEL_ONLY), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        // initial + exactly two alignment repair rounds, then a hard pause.
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('repair_round');
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(pausedEvent?.payload).toMatchObject({ reasonType: 'alignment_gate' });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('intercepts a new field warning from a plain (non-alignment) edit', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(WORSENING), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          // No alignment wording — the always-on no-new-gap rule must still intercept it.
+          instruction: '把表格步骤的输入换成视频链接',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('isAlignmentInstruction only matches the drawer alignment wording, not ordinary copy', () => {
+    expect(
+      isAlignmentInstruction(
+        '请按上下游联动对齐以下字段缺口：上游「抓取点赞」新增字段 videos[].link 需同步到下游「生成表格」。',
+      ),
+    ).toBe(true);
+    expect(isAlignmentInstruction('把表格这一步的名字改成生成表格 v2')).toBe(false);
+    // A bare mention of 对齐 / 联动 in ordinary copy must not qualify.
+    expect(isAlignmentInstruction('请让这两个步骤对齐一下，并联动下游')).toBe(false);
+  });
+
+  it('node-scope autoApply that adds a field gap is intercepted by the always-on gate (P1-1)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(WORSENING), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'to-markdown-table',
+          // node scope: not the subtree linkage flow, but it still auto-applies.
+          syncDownstream: false,
+          autoApply: true,
+          instruction: '给表格步骤补上视频链接输入',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        // initial + 2 repair rounds; never auto-applies the graph with a new field gap.
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('blocks an alignment bypass that deletes upstream step output requiredFields (P1-2)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const DROP_UPSTREAM_OUTPUTS = {
+        summary: '删掉上游输出字段声明来消除缺口',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'fetch-likes',
+            patch: {
+              outputs: [
+                { slot: 'videos', label: 'videos', required: true, dataType: { media: 'json', cardinality: 'list' } },
+              ],
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(DROP_UPSTREAM_OUTPUTS), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(String((pausedEvent?.payload as { reason?: string }).reason)).toContain('不得通过删除已有字段声明来消除缺口');
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('blocks an alignment bypass that deletes downstream step input requiredFields (P1-2)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const DROP_DOWNSTREAM_INPUTS = {
+        summary: '删掉下游输入字段声明来消除缺口',
+        mutations: [
+          { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { inputs: [jsonList('videos')] } },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(DROP_DOWNSTREAM_INPUTS), usage: emptyUsage };
+          },
+        },
+        { graph: downstreamGapGraph() },
+      );
+      try {
+        expect(fieldWarningCount(downstreamGapGraph())).toBe(1);
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('allows a plain (non-alignment) edit to intentionally edit field declarations as long as no new gap is added', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const DROP_UPSTREAM_OUTPUTS = {
+        summary: '普通编辑删掉上游输出字段声明',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'fetch-likes',
+            patch: {
+              outputs: [
+                { slot: 'videos', label: 'videos', required: true, dataType: { media: 'json', cardinality: 'list' } },
+              ],
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(DROP_UPSTREAM_OUTPUTS), usage: emptyUsage };
+          },
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '把抓取步骤的输出字段要求清空一下',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(1);
+        expect(harness.saved).toHaveLength(1);
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('blocks an alignment bypass that deletes elementType.requiredFields (P2-1 element fanout)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const DROP_ELEMENT = {
+        summary: '删掉下游元素类型字段声明来消除缺口',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'consume',
+            patch: {
+              inputs: [
+                { slot: 'item', label: 'item', required: true, dataType: { media: 'json', cardinality: 'single' } },
+              ],
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => {
+            calls += 1;
+            return { outputText: JSON.stringify(DROP_ELEMENT), usage: emptyUsage };
+          },
+        },
+        { graph: elementGapGraph() },
+      );
+      try {
+        expect(fieldWarningCount(elementGapGraph())).toBe(1);
+        const task = await createTask(harness, {
+          nodeId: 'videos-list',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const paused = await waitFor(harness.store, task.id, (t) => t.status === 'paused_repair');
+        expect(calls).toBe(3);
+        expect(paused.errorCode).toBe('alignment_gate_failed');
+        expect(harness.saved).toHaveLength(0);
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        const pausedEvent = events.find((event) => event.kind === 'paused');
+        expect(String((pausedEvent?.payload as { reason?: string }).reason)).toContain('不得通过删除已有字段声明来消除缺口');
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('applies a legit elementType real补齐 that preserves existing elementType declarations', async () => {
+    await withDb(async (db) => {
+      const GOOD_ELEMENT = {
+        summary: '真实补齐元素类型字段',
+        mutations: [
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'videos-list',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              elementType: {
+                media: 'json',
+                cardinality: 'single',
+                requiredFields: { link: 'string', likes: 'number' },
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(GOOD_ELEMENT), usage: emptyUsage }),
+        },
+        { graph: elementGapGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'videos-list',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(harness.saved).toHaveLength(1);
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        // The artifact's elementType now declares `likes` too, and the step input is untouched.
+        expect(artifactOf(harness.saved[0]!.graph, 'videos-list').dataType.elementType?.requiredFields).toEqual({
+          link: 'string',
+          likes: 'number',
+        });
+        expect(findNode(harness.saved[0]!.graph, 'consume').inputs[0]?.dataType.elementType?.requiredFields).toEqual({
+          link: 'string',
+          likes: 'number',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit forkSkillVariant fix (dual-channel snapshot)', async () => {
+    await withDb(async (db) => {
+      const FORK_FIX = {
+        summary: 'fork 保留字段并补产物',
+        mutations: [
+          {
+            kind: 'forkSkillVariant',
+            nodeId: 'fetch-likes',
+            skillMarkdown: '# scraper v2',
+            inputs: [md('in')],
+            outputs: [videosOut],
+          },
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(FORK_FIX), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        expect(findNode(harness.saved[0]!.graph, 'fetch-likes').skillRef?.variant?.outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit updateStep.patch.variant fix through planStepOutputSync', async () => {
+    await withDb(async (db) => {
+      const VARIANT_FIX = {
+        summary: '改 variant 正文并补产物',
+        mutations: [
+          {
+            kind: 'updateStep',
+            nodeId: 'fetch-likes',
+            patch: {
+              variant: {
+                baseSkillId: 'scraper',
+                baseSkillVersion: '1.0.0',
+                variantId: 'fetch-likes-variant',
+                skillMarkdown: '# scraper v3',
+                inputs: [md('in')],
+                outputs: [videosOut],
+                scripts: { 'build_report.mjs': 'export const rows = [];' },
+              },
+            },
+          },
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(VARIANT_FIX), usage: emptyUsage }),
+        },
+        { graph: driftGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not false-flag a legit scriptsPatches-only step change alongside an artifact补齐', async () => {
+    await withDb(async (db) => {
+      const SCRIPTS_FIX = {
+        summary: '只在脚本上改上游，产物真实补齐',
+        mutations: [
+          {
+            kind: 'updateArtifactType',
+            nodeId: 'likes-report',
+            dataType: {
+              media: 'json',
+              cardinality: 'list',
+              requiredFields: {
+                videos: 'array',
+                account: 'string',
+                'videos[].link': 'string',
+                'videos[].likes': 'number',
+                'videos[].title': 'string',
+              },
+            },
+          },
+        ],
+        scriptsPatches: [{ nodeId: 'fetch-likes', upsert: { 'build_report.mjs': 'export const rows = [{ link: "x" }];' } }],
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(SCRIPTS_FIX), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: ALIGN_INSTRUCTION,
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(fieldWarningCount(harness.saved[0]!.graph)).toBe(0);
+        // The synthesized fork preserved the step's declared ports.
+        expect(findNode(harness.saved[0]!.graph, 'fetch-likes').skillRef?.variant?.outputs[0]?.dataType.requiredFields).toMatchObject({
+          'videos[].link': 'string',
+          'videos[].likes': 'number',
+          'videos[].title': 'string',
+        });
+      } finally {
+        await harness.close();
+      }
+    });
+  }, 30_000);
+
+  it('repairs an in-subtree node-kind mismatch instead of silently dropping it (P2-2)', async () => {
+    await withDb(async (db) => {
+      let calls = 0;
+      const MISMATCH_THEN_CLEAN = () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            summary: '错误地把 updateArtifactType 指向 step',
+            mutations: [
+              { kind: 'updateArtifactType', nodeId: 'to-markdown-table', dataType: { media: 'json', cardinality: 'single' } },
+              { kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } },
+            ],
+          };
+        }
+        return { summary: '正确原地改标签', mutations: [{ kind: 'updateStep', nodeId: 'to-markdown-table', patch: { label: '生成表格 v2' } }] };
+      };
+      const harness = await makeHarness(
+        db,
+        {
+          invokeFastNode: async () => ({ outputText: JSON.stringify(MISMATCH_THEN_CLEAN()), usage: emptyUsage }),
+        },
+        { graph: issueGraph() },
+      );
+      try {
+        const task = await createTask(harness, {
+          nodeId: 'fetch-likes',
+          syncDownstream: true,
+          autoApply: true,
+          instruction: '把表格步骤名字改成生成表格 v2',
+        });
+        await runStepEditJob({ task, deps: harness.deps });
+        const applied = await waitFor(harness.store, task.id, (t) => t.status === 'applied');
+        expect(calls).toBe(2);
+        expect(applied.status).toBe('applied');
+        const events = await harness.bus.replayAfterSeq(task.id, 0);
+        expect(kinds(events)).toContain('repair_round');
+        const appliedEvent = events.find((event) => event.kind === 'applied');
+        const appliedMutations = (appliedEvent?.payload as { mutations?: Array<{ kind: string; nodeId?: string }> }).mutations ?? [];
+        expect(appliedMutations.some((mutation) => mutation.kind === 'updateArtifactType')).toBe(false);
       } finally {
         await harness.close();
       }
