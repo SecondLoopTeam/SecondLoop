@@ -1084,3 +1084,152 @@ describe('S3B 引用徽标、停用保护与硬删 409', () => {
     expect(container.textContent).toContain('当前默认模型已停用');
   });
 });
+
+describe('保存默认模型后立即同步模型引用状态', () => {
+  function deleteButtonInRow(container: HTMLElement, displayName: string): HTMLButtonElement {
+    const rows = Array.from(container.querySelectorAll('div')).filter((element) => {
+      const buttons = element.querySelectorAll('button[aria-label="删除"]');
+      return (element.textContent ?? '').includes(displayName) && buttons.length === 1;
+    });
+    const smallest = rows.sort(
+      (a, b) => (a.textContent?.length ?? 0) - (b.textContent?.length ?? 0),
+    )[0];
+    if (smallest === undefined) throw new Error(`delete button not found for: ${displayName}`);
+    return smallest.querySelector('button[aria-label="删除"]') as HTMLButtonElement;
+  }
+
+  it('clears the image default and deletes the old default model without a reload', async () => {
+    const defaultImage = model({
+      id: 'm2',
+      modelKey: 'gpt-image-1',
+      displayName: 'GPT-Image-1',
+      kind: 'image',
+      capabilities: {
+        vision: 'unknown',
+        toolCall: false,
+        reasoning: { supported: false, tiers: [] },
+        inputModalities: ['text'],
+        outputModalities: ['image'],
+      },
+      defaults: {},
+      purposeNote: undefined,
+      visionState: 'unknown',
+      references: { count: 0, workflowNames: [], isDefault: true, defaultRoles: ['image'] },
+    });
+    const clearedImage = model({
+      ...defaultImage,
+      references: { count: 0, workflowNames: [], isDefault: false, defaultRoles: [] },
+    });
+    api.listModels
+      .mockResolvedValueOnce({ models: [model(), defaultImage] })
+      .mockResolvedValue({ models: [model(), clearedImage] });
+    api.getModelDefaults.mockResolvedValue({
+      defaults: { llmModelId: 'm1', imageModelId: 'm2' },
+    });
+    api.saveModelDefaults.mockResolvedValue({ defaults: { llmModelId: 'm1' } });
+
+    const container = await mount();
+    const imageTab = container.querySelector('[role="tab"][data-tab="image"]') as HTMLButtonElement;
+    await act(async () => {
+      imageTab.click();
+    });
+    const imageSelect = container.querySelector('#default-image-model') as HTMLSelectElement;
+    await act(async () => {
+      setSelectValue(imageSelect, '');
+    });
+    await act(async () => {
+      buttonByText(container, '保存默认模型').click();
+    });
+    await flush();
+    expect(api.saveModelDefaults).toHaveBeenCalledWith({ llmModelId: 'm1', imageModelId: null });
+    expect(container.querySelector('#model-library-section')?.textContent).not.toContain('默认生图');
+
+    await act(async () => {
+      deleteButtonInRow(container, 'GPT-Image-1').click();
+    });
+    const confirm = container.querySelector('[role="alertdialog"]');
+    if (confirm === null) throw new Error('confirm dialog not shown');
+    expect(confirm.textContent).not.toContain('无法删除默认模型');
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    expect(api.deleteModel).toHaveBeenCalledWith('m2');
+  });
+
+  it('re-reads models after enabling a channel so readiness badges update', async () => {
+    api.listProviders
+      .mockResolvedValueOnce({ providers: [provider({ enabled: false })], writable: true })
+      .mockResolvedValue({ providers: [provider({ enabled: true })], writable: true });
+    api.listModels
+      .mockResolvedValueOnce({
+        models: [
+          model({
+            readiness: {
+              ref: 'm1',
+              ok: false,
+              reason: 'disabled',
+              message: '模型或渠道已停用。',
+            },
+          }),
+        ],
+      })
+      .mockResolvedValue({ models: [model({ readiness: { ref: 'm1', ok: true } })] });
+    const container = await mount();
+    expect(container.textContent).toContain('模型或渠道已停用。');
+    const sw = container.querySelector(
+      '[role="switch"][aria-label="启用 OpenAI 官方"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      sw.click();
+    });
+    await flush();
+    expect(api.updateProvider).toHaveBeenCalledWith('p1', { enabled: true });
+    expect(container.textContent).not.toContain('模型或渠道已停用。');
+  });
+
+  it('switches the main agent default and deletes the old default llm without a reload', async () => {
+    const oldDefault = model({
+      references: { count: 0, workflowNames: [], isDefault: true, defaultRoles: ['llm'] },
+    });
+    const nextDefault = model({
+      id: 'm3',
+      modelKey: 'gpt-4.1-mini',
+      displayName: 'GPT-4.1 Mini',
+      references: { count: 0, workflowNames: [], isDefault: false, defaultRoles: [] },
+    });
+    api.listModels
+      .mockResolvedValueOnce({ models: [oldDefault, nextDefault] })
+      .mockResolvedValue({
+        models: [
+          model({ ...oldDefault, references: { count: 0, workflowNames: [], isDefault: false, defaultRoles: [] } }),
+          model({ ...nextDefault, references: { count: 0, workflowNames: [], isDefault: true, defaultRoles: ['llm'] } }),
+        ],
+      });
+    api.getModelDefaults.mockResolvedValue({ defaults: { llmModelId: 'm1' } });
+    api.saveModelDefaults.mockResolvedValue({ defaults: { llmModelId: 'm3' } });
+
+    const container = await mount();
+    const llmSelect = container.querySelector('#default-agent-model') as HTMLSelectElement;
+    await act(async () => {
+      setSelectValue(llmSelect, 'm3');
+    });
+    await act(async () => {
+      buttonByText(container, '保存默认模型').click();
+    });
+    await flush();
+    expect(api.saveModelDefaults).toHaveBeenCalledWith({ llmModelId: 'm3', imageModelId: null });
+
+    await act(async () => {
+      deleteButtonInRow(container, 'GPT-4.1').click();
+    });
+    const confirm = container.querySelector('[role="alertdialog"]');
+    if (confirm === null) throw new Error('confirm dialog not shown');
+    expect(confirm.textContent).not.toContain('无法删除默认模型');
+    await act(async () => {
+      buttonWithin(confirm, '删除').click();
+    });
+    await flush();
+    expect(api.deleteModel).toHaveBeenCalledWith('m1');
+  });
+});

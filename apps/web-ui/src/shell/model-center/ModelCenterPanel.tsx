@@ -364,7 +364,8 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
     }
     try {
       await updateProvider(provider.id, { enabled: true });
-      await refreshProviders();
+      // A channel's enabled flag feeds each model's readiness, so the list must be re-read too.
+      await Promise.all([refreshProviders(), refreshModels()]);
     } catch (error) {
       showToast(describeModelError(error));
     }
@@ -527,6 +528,10 @@ export function ModelCenterPanel(props: ModelCenterPanelProps) {
       const result = await saveModelDefaults(next);
       if (!mountedRef.current) return;
       setDefaults(result.defaults);
+      // Changing a default flips the models' `references` (isDefault/defaultRoles); re-read the
+      // list so badges, delete pre-checks and disable guards use the new assignment at once.
+      await refreshModels();
+      if (!mountedRef.current) return;
       showToast('默认模型已保存');
     } catch (error) {
       if (mountedRef.current) setDefaultsError(describeModelError(error));
