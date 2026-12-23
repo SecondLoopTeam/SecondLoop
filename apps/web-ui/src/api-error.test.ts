@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseFailure } from './api.js';
+import { mcpPreflightFailureItems, parseFailure } from './api.js';
 
 /**
  * The control plane now returns `{ error, message }` for failures (e.g. the agent endpoint's
@@ -59,5 +59,52 @@ describe('parseFailure', () => {
       statusText: 'Too Many Requests',
     });
     expect((await parseFailure(response)).message).toBe('请求过于频繁，请稍后再试');
+  });
+});
+
+describe('mcpPreflightFailureItems', () => {
+  it('parses a 409 mcp_preflight_failed details.items list', async () => {
+    const error = await parseFailure(
+      new Response(
+        JSON.stringify({
+          code: 'mcp_preflight_failed',
+          message: '运行前 MCP 体检未通过',
+          details: {
+            items: [
+              {
+                id: 'block:mcp:s-mcp:server-unreachable',
+                severity: 'block',
+                category: 'mcp',
+                title: 'MCP 服务器不可达',
+                message: '步骤「检索」不可达：连接超时',
+                action: { kind: 'open-mcp', serverId: 'srv-1' },
+              },
+            ],
+          },
+        }),
+        { status: 409 },
+      ),
+    );
+    const items = mcpPreflightFailureItems(error);
+    expect(items).toHaveLength(1);
+    expect(items?.[0]).toMatchObject({
+      id: 'block:mcp:s-mcp:server-unreachable',
+      category: 'mcp',
+      action: { kind: 'open-mcp', serverId: 'srv-1' },
+    });
+  });
+
+  it('returns null for model_preflight_failed and non-409 failures', async () => {
+    const model = await parseFailure(
+      new Response(
+        JSON.stringify({ code: 'model_preflight_failed', message: '模型未通过', details: { steps: [] } }),
+        { status: 409 },
+      ),
+    );
+    expect(mcpPreflightFailureItems(model)).toBeNull();
+    const other = await parseFailure(
+      new Response(JSON.stringify({ code: 'mcp_preflight_failed' }), { status: 500 }),
+    );
+    expect(mcpPreflightFailureItems(other)).toBeNull();
   });
 });

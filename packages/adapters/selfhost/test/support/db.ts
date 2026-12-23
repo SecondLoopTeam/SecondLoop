@@ -69,6 +69,12 @@ const MIGRATIONS = [
   '0025_step_edit_tasks.sql',
   // Issue #83 1B+2A: linkage options + script patches columns on step_edit_tasks.
   '0026_step_edit_linkage.sql',
+  // Issue #89 WP0: mcp_servers / mcp_server_credentials / mcp_tools + runs.mcp_snapshot
+  // (nullable jsonb). Registered here so every adapter suite bootstrapping this shared schema
+  // gets the MCP tables and the snapshot column.
+  '0027_mcp_servers.sql',
+  // Issue #89 R1: `mcp_server_credentials.env_key` for stdio alias env bindings.
+  '0028_mcp_env_alias.sql',
 ];
 
 export interface TestDatabase {
@@ -198,6 +204,11 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0025_step_edit_tasks.sql': 'step_edit_tasks',
   // 0026 adds the linkage columns; guard on `sync_downstream` so a re-run is a no-op.
   '0026_step_edit_linkage.sql': { table: 'step_edit_tasks', column: 'sync_downstream' },
+  // 0027 creates `mcp_servers` / `mcp_server_credentials` / `mcp_tools` and adds
+  // `runs.mcp_snapshot`; guard on the first table so a re-run of the whole file is a no-op.
+  '0027_mcp_servers.sql': 'mcp_servers',
+  // 0028 only adds `mcp_server_credentials.env_key`; guard on the column so a re-run is a no-op.
+  '0028_mcp_env_alias.sql': { table: 'mcp_server_credentials', column: 'env_key' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {

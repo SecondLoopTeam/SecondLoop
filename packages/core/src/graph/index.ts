@@ -168,6 +168,7 @@ export {
   mergeSourceInput,
   newArtifactNode,
   newLightStep,
+  newMcpStep,
   newStepNode,
 } from './mutations.js';
 
@@ -184,6 +185,21 @@ export {
 
 export { evaluatePreflight, requiredRolesForGraph } from './preflight.js';
 export type { EvaluatePreflightInput } from './preflight.js';
+
+export {
+  classifyMcpDrift,
+  evaluateMcpPreflight,
+  mcpToolListHash,
+  mcpToolSchemaSignature,
+} from './mcp-preflight.js';
+export type {
+  McpDriftClassification,
+  McpPreflightInput,
+  McpPreflightServerState,
+  McpPreflightSnapshotTool,
+  McpPreflightStep,
+  McpPreflightToolState,
+} from './mcp-preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
 

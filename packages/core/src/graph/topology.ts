@@ -37,6 +37,10 @@ export type GraphIssueCode =
   | 'invalid_budget'
   | 'light_step_without_spec'
   | 'skill_step_without_ref'
+  | 'mcp_step_without_binding'
+  | 'mcp_step_invalid_arguments'
+  | 'mcp_step_invalid_no_cache'
+  | 'mcp_step_config_duplicate'
   | 'step_without_output_contract'
   | 'element_fanout_requires_list_source'
   | 'mixed_lineage_element_inputs';
@@ -238,6 +242,54 @@ function validateStepNode(node: StepNode): GraphIssue[] {
     issues.push({
       code: 'skill_step_without_ref',
       message: `step "${node.id}" has kind "skill" but no skillRef`,
+      nodeId: node.id,
+    });
+  }
+  if (node.kind === 'mcp') {
+    const binding = node.mcp;
+    if (
+      binding === undefined ||
+      typeof binding.serverId !== 'string' ||
+      binding.serverId.trim() === '' ||
+      typeof binding.toolName !== 'string' ||
+      binding.toolName.trim() === ''
+    ) {
+      issues.push({
+        code: 'mcp_step_without_binding',
+        message: `MCP 步骤「${node.label || node.id}」缺少目标服务器或工具，请重新选择 MCP 工具`,
+        nodeId: node.id,
+      });
+    } else {
+      if (
+        binding.arguments === null ||
+        typeof binding.arguments !== 'object' ||
+        Array.isArray(binding.arguments)
+      ) {
+        issues.push({
+          code: 'mcp_step_invalid_arguments',
+          message: `MCP 步骤「${node.label || node.id}」的参数必须是一个对象（键值映射）`,
+          nodeId: node.id,
+        });
+      }
+      if (binding.noCache !== undefined && typeof binding.noCache !== 'boolean') {
+        issues.push({
+          code: 'mcp_step_invalid_no_cache',
+          message: `MCP 步骤「${node.label || node.id}」的「跳过缓存」开关取值必须是布尔值`,
+          nodeId: node.id,
+        });
+      }
+    }
+  }
+  // The single canonical home is `StepNode.mcp`; a `config.mcp` double-write would be a second,
+  // silently ignored source of truth (and could leak a server URL into a prompt).
+  if (
+    typeof node.config === 'object' &&
+    node.config !== null &&
+    Object.prototype.hasOwnProperty.call(node.config, 'mcp')
+  ) {
+    issues.push({
+      code: 'mcp_step_config_duplicate',
+      message: `step "${node.id}" must not write mcp into config; use the top-level mcp field`,
       nodeId: node.id,
     });
   }

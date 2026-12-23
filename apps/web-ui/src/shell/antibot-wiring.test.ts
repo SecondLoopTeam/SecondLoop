@@ -28,7 +28,7 @@ function sectionIndex(label: string): number {
 
 describe('settings rail · 第 5 分区', () => {
   it('adds the proxy section between 网站账号 and 模型与外观', () => {
-    expect(settingsCenter).toMatch(/export type SettingsSection = 'env' \| 'accounts' \| 'proxy' \| 'models' \| 'storage';/u);
+    expect(settingsCenter).toMatch(/export type SettingsSection = 'env' \| 'accounts' \| 'proxy' \| 'mcp' \| 'models' \| 'storage';/u);
     expect(settingsCenter).toMatch(/\{ id: 'proxy', label: '网络代理与反爬' \}/u);
     expect(sectionIndex('网站账号')).toBeLessThan(sectionIndex('网络代理与反爬'));
     expect(sectionIndex('网络代理与反爬')).toBeLessThan(sectionIndex('模型与外观'));

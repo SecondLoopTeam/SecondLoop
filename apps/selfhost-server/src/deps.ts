@@ -54,6 +54,16 @@ import {
   createSelfhostBrowserAccountStore,
   type SelfhostBuildJobStore,
   type SelfhostBuildEventBus,
+  createSelfhostMcpServerStore,
+  createSelfhostMcpExecutionAdapter,
+  createSelfhostMcpCatalog,
+  createSelfhostMcpOAuthStore,
+  createMcpOAuthClient,
+  type SelfhostMcpServerStore,
+  type SelfhostMcpExecutionAdapter,
+  type SelfhostMcpCatalog,
+  type SelfhostMcpOAuthStore,
+  type McpOAuthClient,
 } from '@secondloop/adapters-selfhost';
 import {
   createWorkbenchStore,
@@ -248,6 +258,25 @@ export interface Dependencies {
   browserProvider?: SelfhostBrowserProvider;
   /** Zero-key Browser MCP gateway. Absent only in unit tests that build deps by hand. */
   browserGateway?: BrowserMcpGateway;
+  /** Issue #89: MCP server store (config/credential pointers + reference counting). */
+  mcpServerStore?: SelfhostMcpServerStore;
+  /** Issue #89: cached MCP tool catalogue (L1/L2/L3 + refresh). */
+  mcpCatalog?: SelfhostMcpCatalog;
+  /** Issue #89: MCP execution adapter (stdio/streamable_http/sse + connection cache). */
+  mcpExecution?: SelfhostMcpExecutionAdapter;
+  /**
+   * Issue #89 R1: tunables for the pre-run MCP reachability probe (tests inject tiny values;
+   * production takes the defaults 3s timeout / 20s cache TTL).
+   */
+  mcpPreflightProbeOptions?: {
+    timeoutMs?: number;
+    cacheTtlMs?: number;
+    now?: () => number;
+  };
+  /** Issue #89: OAuth connection metadata store (tokens live in the vault). */
+  mcpOAuthStore?: SelfhostMcpOAuthStore;
+  /** Issue #89: OAuth 2.1 PKCE/DCR/refresh client used by the routes + runtime. */
+  mcpOAuth?: McpOAuthClient;
   inngest: ReturnType<typeof createInngestClient>;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
@@ -1009,6 +1038,29 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const checkpointResolutionPublisher = createCheckpointResolutionPublisher(eventBus);
   const hostInterfaceIps = collectHostInterfaceIps();
   const blockedLocalPorts = deploymentBlockedLocalPorts(config);
+  // --- Issue #89 MCP: server store, OAuth store/client, execution adapter and tool catalogue ---
+  // The connection adapter reuses the shared vault for credential pointers and the environment
+  // store for `{{env:KEY}}` resolution; OAuth tokens are refreshed through the same vault.
+  const mcpServerStore = createSelfhostMcpServerStore({ db });
+  const mcpOAuthStore = createSelfhostMcpOAuthStore({ db, vault: secretVault });
+  const mcpOAuth = createMcpOAuthClient({
+    vault: secretVault,
+    store: mcpOAuthStore,
+    blockedPorts: blockedLocalPorts,
+  });
+  const mcpExecution = createSelfhostMcpExecutionAdapter({
+    store: mcpServerStore,
+    vault: secretVault,
+    environment,
+    resolveAuthorizationHeader: (server) => mcpOAuth.resolveAuthorizationHeader(server),
+    onUnauthorized: (server) => mcpOAuth.markNeedsAuth(server),
+    blockedPorts: blockedLocalPorts,
+  });
+  const mcpCatalog = createSelfhostMcpCatalog({
+    db,
+    store: mcpServerStore,
+    execution: mcpExecution,
+  });
   // Issue #57 M3a: the single egress decision point for proxied browser sessions.
   //
   // Bound to loopback, plus only the Linux Docker bridge addresses native containers reach
@@ -1620,7 +1672,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const stepControl = stepControlRef;
 
   const inngest = createInngestClient(config.inngest);
-  const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog });
+  const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog, mcpStore: mcpServerStore, mcpCatalog });
 
   const auth = createSelfhostAuth({
     db,
@@ -1739,11 +1791,17 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     secretVault,
     browserProvider,
     browserGateway,
+    mcpServerStore,
+    mcpCatalog,
+    mcpExecution,
+    mcpOAuthStore,
+    mcpOAuth,
     inngest,
     durableRunner,
     auth,
     close: async () => {
       stepControl.dispose();
+      await mcpExecution.close().catch(() => undefined);
       await egressRelay.close().catch(() => undefined);
       await egressTunnelManager.dispose().catch(() => undefined);
       await browserGateway.cleanup().catch(() => undefined);

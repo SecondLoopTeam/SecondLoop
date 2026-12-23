@@ -25,6 +25,7 @@ import {
   type RunModelCatalog,
 } from './model-preflight.js';
 import { isArtifactNode, isStepNode, validateGraph, validateTypes } from './topology.js';
+import { evaluateMcpPreflight, type McpPreflightInput } from './mcp-preflight.js';
 
 /**
  * The preflight input with the Issue #64 model catalogue attached.
@@ -36,6 +37,12 @@ export interface EvaluatePreflightInput extends PreflightInput {
   modelCatalog?: RunModelCatalog;
   modelReadySet?: ModelReadySet;
   modelOverrides?: StartRunModelOverrides;
+  /**
+   * Issue #89: the assembled MCP preflight input, when the caller could gather server/tool
+   * state. Merged into `blocks` as `category: 'mcp'` items so the browser dialog and the
+   * server hard gate report the same findings from the same pure function.
+   */
+  mcpPreflight?: McpPreflightInput;
 }
 
 /**
@@ -48,6 +55,9 @@ export interface EvaluatePreflightInput extends PreflightInput {
  */
 
 function stepNeedsFastText(step: StepNode): boolean {
+  // A deterministic MCP step consumes zero model tokens (Issue #89): it never needs the fast
+  // text channel even when its declared tier is `fast`.
+  if (step.kind === 'mcp') return false;
   if (step.kind === 'light' && step.lightSpec?.mode === 'builtin_transform') return false;
   return (
     step.executionTier === 'fast' ||
@@ -617,6 +627,7 @@ export function evaluatePreflight(input: EvaluatePreflightInput): PreflightRepor
     ...modelBlocks,
     ...accountBlocks,
     ...proxyBlocks,
+    ...(input.mcpPreflight === undefined ? [] : evaluateMcpPreflight(input.mcpPreflight)),
   ];
   const sharedSuggestions =
     input.blackboard === undefined ? [] : sharedSettingsSuggestions(input.blackboard);

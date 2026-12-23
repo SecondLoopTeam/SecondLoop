@@ -231,6 +231,13 @@ function recordMissingRequiredPorts(
   }
 }
 
+function frozenMcpBinding(node: StepNode): unknown {
+  // Issue #89: the server config version + referenced tool schema hash frozen onto the run's
+  // graph snapshot (sourced from `runs.mcp_snapshot`) ride on this private node annotation. It
+  // is absent on a draft, so passing it through only changes MCP graphs' hashes.
+  return (node as StepNode & { mcpBinding?: unknown }).mcpBinding;
+}
+
 function collectStepBlackboardReferences(
   node: StepNode,
   effectiveConfig: Record<string, unknown>,
@@ -497,6 +504,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
             actualVariantHash: variantHash,
             forcedRerunToken: forcedToken(nodeId),
             modelBinding: node.models,
+            mcpBinding: frozenMcpBinding(node),
           });
           const partial =
             truncated || upstreamArtifacts.some((artifact) => artifact.partial === true);
@@ -547,6 +555,7 @@ export function planExecution(options: PlanOptions): ExecutionPlan {
         loopIteration,
         forcedRerunToken: forcedToken(nodeId),
         modelBinding: node.models,
+        mcpBinding: frozenMcpBinding(node),
       });
 
       const partial = upstreamArtifacts.some((artifact) => artifact.partial === true);

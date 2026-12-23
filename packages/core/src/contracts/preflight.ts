@@ -20,14 +20,18 @@ export type PreflightCategory =
   | 'skill'
   | 'browser'
   | 'fields'
-  | 'proxy';
+  | 'proxy'
+  | 'mcp';
 
 export type PreflightAction =
   | { kind: 'focus'; nodeId?: string; edgeIds: string[] }
   | { kind: 'open-models'; role?: ProviderRole }
   | { kind: 'open-accounts'; profileKey?: string }
   | { kind: 'open-proxy' }
-  | { kind: 'retry-skills' };
+  | { kind: 'retry-skills' }
+  // Issue #89: jump to the MCP settings section / open the AI re-adapt flow for one MCP step.
+  | { kind: 'open-mcp'; serverId?: string }
+  | { kind: 'adapt-mcp-step'; nodeId: string };
 
 export interface PreflightItem {
   id: string;

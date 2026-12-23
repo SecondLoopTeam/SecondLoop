@@ -50,6 +50,12 @@ export interface InputHashComponents {
    */
   modelBinding?: unknown;
   /**
+   * The deterministic MCP binding folded into the hash (Issue #89). Canonicalized like every
+   * other component; omitted callers (and every pre-#89 graph) keep the old hash byte-identical.
+   * Folded as `{ serverId, toolName, configVersion, toolSchemaHash }` by the caller (WP2).
+   */
+  mcpBinding?: unknown;
+  /**
    * Item-dimension identity (Issue #52 stage B). Derived by the runtime from the source item;
    * never on the canvas / in a mutation. Two runs of the same step over different items must
    * not share a cache entry even when everything else is byte-identical, so each is folded in
@@ -103,6 +109,7 @@ export function computeInputHash(components: InputHashComponents): string {
       // `canonicalJson` drops `undefined` entries, so whole-step callers that omit these
       // produce exactly the pre-stage-B bytes while item callers fold their identity in.
       modelBinding: components.modelBinding,
+      mcpBinding: components.mcpBinding,
       lineageId: components.lineageId,
       itemKey: components.itemKey,
       attempt:
@@ -172,6 +179,18 @@ export function stepSourceIdentity(node: StepNode): string {
     )}`;
   }
 
+  if (node.kind === 'mcp') {
+    // Issue #89 WP2: fold the deterministic binding into the source identity — the target
+    // server/tool and a stable hash of the interpolated-arguments shape. The tool's schema
+    // version and the server's config version are frozen separately (see `mcpBinding` on
+    // `InputHashComponents`, sourced from `runs.mcp_snapshot`) so a draft authored before a
+    // tool upgrade and the frozen run that captured that upgrade still resolve a cache miss
+    // for the exact same reason a variant body does.
+    const binding = node.mcp;
+    if (binding === undefined) return 'mcp:missing';
+    const argsHash = sha256Hex(canonicalJson(binding.arguments ?? {}));
+    return `mcp:${binding.serverId}:${binding.toolName}:${argsHash}`;
+  }
   const ref = node.skillRef;
   if (ref === undefined) return 'skill:missing';
   const variant = ref.variant;

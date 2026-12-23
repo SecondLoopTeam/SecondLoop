@@ -135,6 +135,7 @@ import {
   listWorkflows,
   listWorkflowTemplates,
   markSkillEvolutionRecordsRead,
+  mcpPreflightFailureItems,
   modelPreflightFailureSteps,
   mutateWorkbench,
   operatorToken,
@@ -242,7 +243,8 @@ import { LocalAccessDialog } from './shell/LocalAccessDialog.js';
 import { SensitiveActionDialog } from './shell/SensitiveActionDialog.js';
 import { ReviewModal } from './shell/ReviewModal.js';
 import { DeliverablesOverlay } from './shell/DeliverablesOverlay.js';
-import { RunPreflightDialog } from './shell/RunPreflightDialog.js';
+import { RunPreflightDialog, mergeMcpPreflightFailure } from './shell/RunPreflightDialog.js';
+import { listMcpServers } from './shell/mcp-api.js';
 import { ImportWorkflowWizard } from './shell/ImportWorkflowWizard.js';
 import { PreflightAccountDialog } from './shell/PreflightAccountDialog.js';
 import { toPreflightProxyInput } from './shell/antibot-utils.js';
@@ -1217,6 +1219,29 @@ export function App() {
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null);
   const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
   /**
+   * MCP server display names by id (Issue #89). Canvas cards render the readable server name;
+   * absent entries fall back to the raw server id. Names only — never a credential or URL.
+   */
+  const [mcpServerNames, setMcpServerNames] = useState<Readonly<Record<string, string>>>({});
+  const mcpServerNamesRequestRef = useRef(0);
+  const reloadMcpServerNames = useCallback((): Promise<void> => {
+    const request = mcpServerNamesRequestRef.current + 1;
+    mcpServerNamesRequestRef.current = request;
+    return listMcpServers()
+      .then(({ servers }) => {
+        if (mcpServerNamesRequestRef.current !== request) return;
+        const names: Record<string, string> = {};
+        for (const server of servers) names[server.id] = server.name;
+        setMcpServerNames(names);
+      })
+      .catch(() => {
+        // Keep the last known names: a transient failure must not strip cards back to ids.
+      });
+  }, []);
+  useEffect(() => {
+    void reloadMcpServerNames();
+  }, [reloadMcpServerNames]);
+  /**
    * The same `/api/models` read in raw form (including per-model readiness) for the run
    * preflight; a ref keeps the click handler's dependency list stable while settings refresh.
    */
@@ -1251,6 +1276,10 @@ export function App() {
   const [settingsFocusProfileKey, setSettingsFocusProfileKey] = useState<string | undefined>(
     undefined,
   );
+  /** An MCP server the pre-run check asked the settings centre to locate/highlight. */
+  const [settingsFocusMcpServerId, setSettingsFocusMcpServerId] = useState<string | undefined>(
+    undefined,
+  );
   /**
    * The last egress snapshot the pre-run check reasoned about (Issue #57).
    *
@@ -1283,9 +1312,10 @@ export function App() {
    * request can never be left behind by whichever button opened the surface last.
    */
   const openSettings = useCallback(
-    (section?: SettingsSection, focusProfileKey?: string) => {
+    (section?: SettingsSection, focusProfileKey?: string, focusMcpServerId?: string) => {
       setSettingsSection(section ?? 'models');
       setSettingsFocusProfileKey(focusProfileKey);
+      setSettingsFocusMcpServerId(focusMcpServerId);
       setView('settings');
     },
     [],
@@ -1317,6 +1347,8 @@ export function App() {
     mode: 'edit' | 'alignment';
     /** In alignment mode, the card/edge node whose gap was clicked (if any). */
     focusNodeId?: string;
+    /** Prefilled instruction for the single-step AI edit input (MCP drift re-adapt). */
+    initialInstruction?: string;
   } | null>(null);
   /** Issue #83 1B: the top-right auto-apply toast payload (counts + root node). */
   const [linkedApplyToast, setLinkedApplyToast] = useState<{
@@ -3301,6 +3333,29 @@ export function App() {
   }, []);
 
   /**
+   * Merge a server-side 409 `mcp_preflight_failed` into the same preflight dialog.
+   *
+   * Runs before the model handler at every run start point so an MCP 409 never gets mistaken
+   * for a model rejection; returning true tells the caller to stop its normal error path.
+   */
+  const handleMcpPreflightFailure = useCallback((cause: unknown): boolean => {
+    const items = mcpPreflightFailureItems(cause);
+    if (items === null) return false;
+    setPreflightError(null);
+    setPreflight((current) => mergeMcpPreflightFailure(current, items));
+    return true;
+  }, []);
+
+  /** Shared catch chain for every `startRun` caller: MCP gate first, then the model gate. */
+  const handleRunPreflightFailure = useCallback(
+    (cause: unknown): boolean => {
+      if (handleMcpPreflightFailure(cause)) return true;
+      return handleModelPreflightFailure(cause);
+    },
+    [handleMcpPreflightFailure, handleModelPreflightFailure],
+  );
+
+  /**
    * Start a run, after the pre-run check.
    *
    * Clicking 运行 is what triggers the check: when everything passes the run starts straight
@@ -3431,7 +3486,7 @@ export function App() {
           setRuns(page.runs);
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
-          if (handleModelPreflightFailure(cause)) return;
+          if (handleRunPreflightFailure(cause)) return;
           reportError(cause);
         } finally {
           setStarting(false);
@@ -3446,7 +3501,7 @@ export function App() {
       captureDraftScope,
       frozenLists,
       graph,
-      handleModelPreflightFailure,
+      handleRunPreflightFailure,
       isDraftScopeCurrent,
       refreshSkills,
       reportError,
@@ -3527,7 +3582,7 @@ export function App() {
           setRuns(page.runs);
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
-          if (handleModelPreflightFailure(cause)) {
+          if (handleRunPreflightFailure(cause)) {
             setAccountPreflight(null);
             return;
           }
@@ -3545,7 +3600,7 @@ export function App() {
     [
       captureDraftScope,
       frozenLists,
-      handleModelPreflightFailure,
+      handleRunPreflightFailure,
       isDraftScopeCurrent,
       reportError,
       trialState,
@@ -3620,7 +3675,7 @@ export function App() {
           setRunHistory(page.runs);
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
-          if (handleModelPreflightFailure(cause)) return;
+          if (handleRunPreflightFailure(cause)) return;
           if (cause instanceof ApiRequestError && cause.status === 422) {
             // A replacement model can be disabled after the dialog opened. Refresh the list
             // and rebuild the check so the stale alternative disappears, and show the
@@ -3675,7 +3730,7 @@ export function App() {
       browserProfiles,
       captureDraftScope,
       frozenLists,
-      handleModelPreflightFailure,
+      handleRunPreflightFailure,
       isDraftScopeCurrent,
       reloadModelCatalog,
       reportError,
@@ -3742,7 +3797,7 @@ export function App() {
         }
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return;
-        if (handleModelPreflightFailure(cause)) return;
+        if (handleRunPreflightFailure(cause)) return;
         reportError(cause);
       } finally {
         setStarting(false);
@@ -3753,7 +3808,7 @@ export function App() {
   }, [
     captureDraftScope,
     graph,
-    handleModelPreflightFailure,
+    handleRunPreflightFailure,
     isDraftScopeCurrent,
     reportError,
     run,
@@ -3763,6 +3818,20 @@ export function App() {
   const handlePreflightAction = useCallback(
     (_item: PreflightItem, action: PreflightAction) => {
       setPreflightError(null);
+      // Issue #89: MCP availability → the MCP settings section; a destructive drift block locates
+      // the step drawer (the AI re-adapt path passes its own `onAdaptMcpStep` callback).
+      if (action.kind === 'open-mcp') {
+        setPreflight(null);
+        openSettings('mcp', undefined, action.serverId);
+        return;
+      }
+      if (action.kind === 'adapt-mcp-step') {
+        setPreflight(null);
+        setSelectedNodeId(action.nodeId);
+        setDrawerTab('settings');
+        setDrawerTabNonce((value) => value + 1);
+        return;
+      }
       if (action.kind === 'focus') {
         setPreflight(null);
         focusNonceRef.current += 1;
@@ -4181,13 +4250,17 @@ export function App() {
    * floating bar, the context menu, the drawer header and a card badge click. The four right-
    * hand drawers are mutually exclusive, so the other three are closed here.
    */
-  const handleOpenStepEdit = useCallback((nodeId: string) => {
+  const handleOpenStepEdit = useCallback((nodeId: string, initialInstruction?: string) => {
     setSelectedNodeId(null);
     setDrawerTab(null);
     setAgentPanelOpen(false);
     setEvolutionDrawerOpen(false);
     setAppliedSnapshot(null);
-    setStepEditTarget({ nodeId, mode: 'edit' });
+    setStepEditTarget({
+      nodeId,
+      mode: 'edit',
+      ...(initialInstruction === undefined ? {} : { initialInstruction }),
+    });
   }, []);
 
   /**
@@ -5685,7 +5758,9 @@ export function App() {
     // Same best-effort contract for the egress snapshot: a proxy node or rule saved in the
     // settings centre has to reach the next click on 运行.
     void refreshProxyFacts();
-  }, [reloadBrowserProfiles, refreshProxyFacts, reloadModelCatalog]);
+    // Server names edited in the MCP section must reach the canvas cards without a reload.
+    void reloadMcpServerNames();
+  }, [reloadBrowserProfiles, refreshProxyFacts, reloadModelCatalog, reloadMcpServerNames]);
 
   const closeLoginDrawer = useCallback(() => {
     setLoginDrawer((current) => {
@@ -7495,6 +7570,7 @@ export function App() {
                 stepModelBadges={stepModelBadges}
                 aiEditByNode={aiEditByNode}
                 definitionStaleArtifactIds={definitionStaleArtifactIds}
+                mcpServerNames={mcpServerNames}
                 onSelectNode={(nodeId) => {
                   setSelectedNodeId(nodeId);
                   // Selecting a node clears any connection selection: one gesture, one target.
@@ -7840,6 +7916,9 @@ export function App() {
             nodeLabel={stepEditNode.label}
             mode={stepEditTarget.mode}
             open
+            {...(stepEditTarget.initialInstruction === undefined
+              ? {}
+              : { initialInstruction: stepEditTarget.initialInstruction })}
             alignmentItems={alignmentItems}
             {...(stepEditTarget.mode === 'alignment'
               ? {
@@ -7899,6 +7978,9 @@ export function App() {
           {...(settingsFocusProfileKey === undefined
             ? {}
             : { focusProfileKey: settingsFocusProfileKey })}
+          {...(settingsFocusMcpServerId === undefined
+            ? {}
+            : { focusMcpServerId: settingsFocusMcpServerId })}
         />
       ) : null}
 
@@ -8302,6 +8384,23 @@ export function App() {
           onRunAnyway={() => void handleStartRun(true)}
           onAction={handlePreflightAction}
           onGoFill={handlePreflightGoFill}
+          onOpenMcp={(_item, serverId) => {
+            setPreflight(null);
+            openSettings('mcp', undefined, serverId);
+          }}
+          onManualFixMcp={(_item, nodeId) => {
+            setPreflight(null);
+            setSelectedNodeId(nodeId);
+            setDrawerTab('settings');
+            setDrawerTabNonce((value) => value + 1);
+          }}
+          onAdaptMcpStep={(_item, nodeId, prefill) => {
+            // Issue #89: reuse the #82 single-step AI edit flow for a drift re-adapt. The drawer
+            // opens with the drift already known and the prefill surfaced in the operator's
+            // instruction box (StepEditDrawer owns that input).
+            setPreflight(null);
+            handleOpenStepEdit(nodeId, prefill);
+          }}
           onConfirmModelReplacements={(decision) =>
             void handleConfirmModelReplacements(decision)
           }

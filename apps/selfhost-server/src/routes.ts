@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq, inArray, lte, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, lte, notInArray } from 'drizzle-orm';
 import {
   activeJobs,
   approvals,
@@ -16,6 +16,7 @@ import {
   RUN_ABORTED_EVENT,
   SANDBOX_SIGNATURE_HEADER,
   clearRunSecrets,
+  describeMcpFailureForOperator,
   equalText,
   hmacSha256Hex,
   parseContainerOutput,
@@ -62,6 +63,13 @@ import type {
   UsageReport,
   RunNodeView,
   RunView,
+  RunMcpSnapshotV1,
+  McpClientPort,
+  McpPreflightInput,
+  McpPreflightServerState,
+  McpPreflightStep,
+  McpPreflightToolState,
+  McpServerRecord,
   StartRunModelOverrides,
   StartRunRequest,
   StartRunResponse,
@@ -82,6 +90,8 @@ import {
   canRun,
   computeBlackboardContentHash,
   evaluateModelPreflight,
+  evaluateMcpPreflight,
+  mcpToolSchemaSignature,
   isArtifactNode,
   mergeSourceInput,
   normalizeBlackboard,
@@ -889,6 +899,25 @@ export function createApiRoutes(deps: Dependencies): Hono {
         details: { steps: modelPreflight.affectedSteps },
       };
       return c.json(payload, 409);
+    }
+
+    // Issue #89 3A: MCP preflight runs beside the model gate. It blocks on availability
+    // failures (server disabled/deleted, OAuth expired, missing env, unreachable) and on a
+    // destructive tool-structure drift, while a compatible upgrade passes silently. The
+    // baseline compared against is the last run's frozen `mcp_snapshot` for this graph.
+    const mcpPreflight = await loadMcpPreflightInput(deps, draft.graph);
+    if (mcpPreflight !== null) {
+      const mcpBlocks = evaluateMcpPreflight(mcpPreflight);
+      if (mcpBlocks.length > 0) {
+        return c.json(
+          {
+            code: 'mcp_preflight_failed',
+            message: `运行前 MCP 体检未通过：${mcpBlocks.map((block) => block.message).join('；')}`,
+            details: { items: mcpBlocks },
+          },
+          409,
+        );
+      }
     }
 
     const runId = randomUUID();
@@ -4635,6 +4664,362 @@ async function loadRunModelCatalog(
     },
     readySet,
   };
+}
+
+/* ------------------------------------------------------- MCP reachability probe (Issue #89 R1) */
+
+const DEFAULT_MCP_PROBE_TIMEOUT_MS = 3000;
+const DEFAULT_MCP_PROBE_CACHE_TTL_MS = 20_000;
+
+interface McpProbeOutcome {
+  reachable: boolean;
+  reason?: string;
+}
+
+interface McpProbeCacheEntry extends McpProbeOutcome {
+  expiresAt: number;
+}
+
+/** Per-deps short-lived probe cache (workspace + serverId + version keyed). */
+const mcpProbeCaches = new WeakMap<Dependencies, Map<string, McpProbeCacheEntry>>();
+
+function positiveNumberOption(...candidates: Array<unknown>): number | undefined {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function mcpProbeSettings(deps: Dependencies): {
+  timeoutMs: number;
+  cacheTtlMs: number;
+  now: () => number;
+} {
+  const options = deps.mcpPreflightProbeOptions;
+  const timeoutMs =
+    positiveNumberOption(
+      options?.timeoutMs,
+      Number(process.env['SECONDLOOP_MCP_PREFLIGHT_TIMEOUT_MS']),
+    ) ?? DEFAULT_MCP_PROBE_TIMEOUT_MS;
+  const cacheTtlMs =
+    positiveNumberOption(
+      options?.cacheTtlMs,
+      Number(process.env['SECONDLOOP_MCP_PREFLIGHT_CACHE_TTL_MS']),
+    ) ?? DEFAULT_MCP_PROBE_CACHE_TTL_MS;
+  return { timeoutMs, cacheTtlMs, now: options?.now ?? Date.now };
+}
+
+function withProbeTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error('MCP reachability probe timed out');
+      (error as Error & { code?: string }).code = 'ETIMEDOUT';
+      error.name = 'TimeoutError';
+      reject(error);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/**
+ * One lightweight connect + listTools probe for a referenced, enabled MCP server.
+ *
+ * Outcomes (reachable or not) are cached for a very short TTL keyed by workspace + server id +
+ * config version, so double-clicking 运行 does not re-dial every time while first/expired checks
+ * always hit the wire. The connection is closed in `finally` — including a connect that resolves
+ * after the timeout — so a stdio child can never be orphaned by cancellation.
+ */
+async function probeMcpServerReachability(
+  deps: Dependencies,
+  record: McpServerRecord,
+  settings: { timeoutMs: number; cacheTtlMs: number; now: () => number },
+): Promise<McpProbeOutcome> {
+  const execution = deps.mcpExecution;
+  if (execution === undefined) return { reachable: true };
+  let cache = mcpProbeCaches.get(deps);
+  if (cache === undefined) {
+    cache = new Map();
+    mcpProbeCaches.set(deps, cache);
+  }
+  const key = `${record.workspaceId}\u0000${record.id}\u0000${String(record.version)}`;
+  const nowMs = settings.now();
+  const cached = cache.get(key);
+  if (cached !== undefined && cached.expiresAt > nowMs) {
+    return cached.reachable
+      ? { reachable: true }
+      : { reachable: false, ...(cached.reason === undefined ? {} : { reason: cached.reason }) };
+  }
+  // Drop stale entries opportunistically so the per-process map cannot grow without bound.
+  for (const [entryKey, entry] of cache) {
+    if (entry.expiresAt <= nowMs) cache.delete(entryKey);
+  }
+
+  let client: McpClientPort | null = null;
+  const operation = (async () => {
+    const connected = await execution.connect(record);
+    client = connected;
+    await connected.listTools();
+    return connected;
+  })();
+  let outcome: McpProbeOutcome;
+  try {
+    await withProbeTimeout(operation, settings.timeoutMs);
+    outcome = { reachable: true };
+  } catch (error) {
+    // The timed-out connect may still resolve later; close whatever it eventually returns.
+    void operation
+      .then(async (lateClient) => {
+        await lateClient.close().catch(() => undefined);
+        await execution.close(record.id).catch(() => undefined);
+      })
+      .catch(() => undefined);
+    outcome = { reachable: false, reason: describeMcpFailureForOperator(error) };
+  } finally {
+    const active = client as McpClientPort | null;
+    if (active !== null) await active.close().catch(() => undefined);
+    await execution.close(record.id).catch(() => undefined);
+  }
+  cache.set(key, {
+    ...outcome,
+    expiresAt: settings.now() + settings.cacheTtlMs,
+  });
+  return outcome;
+}
+
+/**
+ * Assemble the MCP preflight input for the `POST /api/runs` gate (Issue #89 3A).
+ *
+ * Returns `null` when MCP is not wired or the graph references no MCP step, so the gate is a
+ * no-op for every pre-#89 graph. The baseline is the last run's frozen `mcp_snapshot` for this
+ * graph; when none exists the current state doubles as baseline (no phantom drift).
+ */
+async function loadMcpPreflightInput(
+  deps: Dependencies,
+  graph: GraphIR,
+): Promise<McpPreflightInput | null> {
+  const store = deps.mcpServerStore;
+  const catalog = deps.mcpCatalog;
+  if (store === undefined || catalog === undefined) return null;
+
+  const steps: McpPreflightStep[] = [];
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) continue;
+    steps.push({
+      nodeId: node.id,
+      nodeLabel: node.label,
+      serverId: node.mcp.serverId,
+      toolName: node.mcp.toolName,
+      arguments: node.mcp.arguments ?? {},
+    });
+  }
+  if (steps.length === 0) return null;
+
+  const workspaceId = deps.config.workspaceId;
+  const serverIds = [...new Set(steps.map((step) => step.serverId))];
+  const records = new Map<string, McpServerRecord | null>();
+  await Promise.all(
+    serverIds.map(async (serverId) => {
+      records.set(serverId, await store.describe(workspaceId, serverId).catch(() => null));
+    }),
+  );
+
+  // Credential readiness is part of availability: read the environment keys once, then check
+  // every credential slot by its own backing store. A vault-backed slot is satisfied by a
+  // filled vault row — never by the environment store — so vault-stored MCP secrets are not
+  // falsely reported as missing env vars.
+  const environment = deps.environment;
+  const envMetas =
+    environment !== undefined && typeof environment.list === 'function'
+      ? await environment.list().catch(() => [])
+      : null;
+  const filledEnvKeys =
+    envMetas === null
+      ? null
+      : new Set(
+          (Array.isArray(envMetas) ? envMetas : [])
+            .filter((meta) => meta?.filled !== false && typeof meta?.key === 'string')
+            .map((meta) => meta.key),
+        );
+  const isVaultFilled = async (
+    targetWorkspaceId: string,
+    vaultId: string | undefined,
+  ): Promise<boolean> => {
+    if (vaultId === undefined || vaultId.trim() === '') return false;
+    if (deps.secretVault === undefined) return false;
+    const description = await deps.secretVault
+      .describe(targetWorkspaceId, vaultId)
+      .catch(() => null);
+    return description?.filled === true;
+  };
+  const missingEnvByServer = new Map<string, string[]>();
+  const missingCredentialsByServer = new Map<string, string[]>();
+  for (const serverId of serverIds) {
+    const record = records.get(serverId) ?? null;
+    if (record === null) continue;
+    const missingEnv: string[] = [];
+    const missingCredentials: string[] = [];
+    const headersRefs =
+      record.config.transport === 'stdio' ? undefined : record.config.headersRefs;
+    for (const slot of record.credentialRefs ?? []) {
+      if (slot.slot.startsWith('env:')) {
+        const key = slot.slot.slice('env:'.length);
+        if (key === '') continue;
+        if (slot.kind === 'vault') {
+          if (!(await isVaultFilled(workspaceId, slot.vaultId))) missingEnv.push(key);
+        } else {
+          // Readiness is judged on the SOURCE env key: an alias slot (`env:TARGET` + `envKey:
+          // SOURCE`) is ready only when SOURCE is filled in the workspace env store.
+          const sourceKey = slot.envKey ?? key;
+          if (filledEnvKeys !== null && !filledEnvKeys.has(sourceKey)) {
+            missingEnv.push(sourceKey);
+          }
+        }
+        continue;
+      }
+      if (slot.slot.startsWith('header:')) {
+        const headerName = slot.slot.slice('header:'.length);
+        if (slot.kind === 'vault') {
+          if (!(await isVaultFilled(workspaceId, slot.vaultId))) {
+            missingCredentials.push(`请求头「${headerName}」`);
+          }
+        } else {
+          const ref = headersRefs?.[headerName];
+          if (ref?.kind === 'env') {
+            if (filledEnvKeys !== null && !filledEnvKeys.has(ref.key)) missingEnv.push(ref.key);
+          } else if (filledEnvKeys !== null) {
+            // An env-backed header slot whose env key cannot be resolved is not ready.
+            missingCredentials.push(`请求头「${headerName}」`);
+          }
+        }
+      }
+      // OAuth slots are judged by the connection status below: needs-auth / expired block.
+    }
+    if (missingEnv.length > 0) missingEnvByServer.set(serverId, missingEnv);
+    if (missingCredentials.length > 0) missingCredentialsByServer.set(serverId, missingCredentials);
+  }
+
+  const metadata = new Map<
+    string,
+    {
+      record: McpServerRecord | null;
+      oauthStatus: McpPreflightServerState['oauthStatus'];
+      missingCredentials: string[];
+    }
+  >();
+  for (const serverId of serverIds) {
+    const record = records.get(serverId) ?? null;
+    let oauthStatus: McpPreflightServerState['oauthStatus'];
+    const missingCredentials = [...(missingCredentialsByServer.get(serverId) ?? [])];
+    if (
+      record !== null &&
+      record.config.transport !== 'stdio' &&
+      record.config.oauthConnectionId !== undefined
+    ) {
+      const conn = await deps.mcpOAuthStore
+        ?.describe(workspaceId, record.config.oauthConnectionId)
+        .catch(() => null);
+      if (conn !== null && conn !== undefined) oauthStatus = conn.status;
+      else missingCredentials.push('OAuth 授权连接');
+    }
+    metadata.set(serverId, { record, oauthStatus, missingCredentials });
+  }
+
+  // Probe every referenced, enabled server that is not already deterministically blocked by a
+  // missing credential / OAuth state, concurrently so one slow host cannot serialize the gate.
+  const probeSettings = mcpProbeSettings(deps);
+  const probes = new Map<string, McpProbeOutcome>();
+  await Promise.all(
+    serverIds.map(async (serverId) => {
+      const entry = metadata.get(serverId);
+      const record = entry?.record ?? null;
+      if (record === null || !record.enabled) return;
+      if ((missingEnvByServer.get(serverId)?.length ?? 0) > 0) return;
+      if ((entry?.missingCredentials.length ?? 0) > 0) return;
+      if (entry?.oauthStatus !== undefined && entry.oauthStatus !== 'authorized') return;
+      probes.set(serverId, await probeMcpServerReachability(deps, record, probeSettings));
+    }),
+  );
+
+  const servers: McpPreflightServerState[] = [];
+  const tools: McpPreflightToolState[] = [];
+  for (const serverId of serverIds) {
+    const entry = metadata.get(serverId);
+    const record = entry?.record ?? null;
+    const oauthStatus = entry?.oauthStatus;
+    const missingCredentials = entry?.missingCredentials ?? [];
+    const probe = probes.get(serverId);
+    servers.push({
+      serverId,
+      ...(record === null ? { missing: true } : { name: record.name, enabled: record.enabled }),
+      ...(oauthStatus === undefined ? {} : { oauthStatus }),
+      ...(missingEnvByServer.has(serverId)
+        ? { missingEnvKeys: missingEnvByServer.get(serverId) }
+        : {}),
+      ...(missingCredentials.length > 0
+        ? { missingCredentialSlots: missingCredentials }
+        : {}),
+      ...(probe === undefined || probe.reachable
+        ? {}
+        : {
+            unreachable: true,
+            ...(probe.reason === undefined ? {} : { unreachableReason: probe.reason }),
+          }),
+    });
+
+    const serverSteps = steps.filter((step) => step.serverId === serverId);
+    let detailed: Awaited<ReturnType<typeof catalog.listToolsDetailed>> | undefined;
+    for (const step of serverSteps) {
+      const schema = await catalog
+        .getToolSchema(workspaceId, serverId, step.toolName)
+        .catch(() => null);
+      if (schema === null) continue;
+      detailed = detailed ?? (await catalog.listToolsDetailed(workspaceId, serverId).catch(() => []));
+      const view = detailed.find((entry) => entry.name === step.toolName);
+      const signature = mcpToolSchemaSignature(schema.inputSchema);
+      tools.push({
+        serverId,
+        toolName: step.toolName,
+        enabled: view?.enabled ?? true,
+        schemaHash: signature.schemaHash,
+        requiredParamsHash: signature.requiredParamsHash,
+        inputSchema: schema.inputSchema,
+      });
+    }
+  }
+
+  const snapshot = await loadLatestMcpSnapshot(deps, graph.graphId);
+  return { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) };
+}
+
+/** The most recent run's frozen `mcp_snapshot` for a graph, or null when none exists yet. */
+async function loadLatestMcpSnapshot(
+  deps: Dependencies,
+  graphId: string,
+): Promise<RunMcpSnapshotV1 | null> {
+  const rows = await deps.db
+    .select({ mcpSnapshot: runs.mcpSnapshot })
+    .from(runs)
+    .where(
+      and(
+        eq(runs.workspaceId, deps.config.workspaceId),
+        eq(runs.graphId, graphId),
+        isNotNull(runs.mcpSnapshot),
+      ),
+    )
+    .orderBy(desc(runs.createdAt))
+    .limit(1);
+  const value = rows[0]?.mcpSnapshot;
+  if (value === null || value === undefined) return null;
+  const candidate = value as Partial<RunMcpSnapshotV1>;
+  return candidate.version === 1 && Array.isArray(candidate.servers)
+    ? (candidate as RunMcpSnapshotV1)
+    : null;
 }
 
 type ModelOverrideValidation =

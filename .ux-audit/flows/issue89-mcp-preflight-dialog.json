@@ -1,0 +1,121 @@
+{
+  "targetType": "web",
+  "name": "issue89-mcp-preflight-dialog",
+  "description": "Issue #89 R2：seed「验证示例 MCP」（占位不可达 URL，保持启用）下，画布点「运行」应在创建 run 前弹出 RunPreflightDialog 居中模态，含独立「MCP 服务器（阻断运行）」分组、纯中文不可达原因与「去设置中心修复」按钮；点该按钮真实打开设置中心 MCP 分区并高亮定位该服务器；Esc 关闭后未创建运行（顶栏仍「未运行」）。只读式、可复跑。",
+  "url": "{{baseUrl}}/?graph=mcp-demo-graph",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      }
+    },
+    {
+      "name": "open-workbench",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=mcp-demo-graph"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "canvas-ready",
+      "action": "assert",
+      "expect": {
+        "text": "运行"
+      }
+    },
+    {
+      "name": "click-run",
+      "action": "click",
+      "target": "运行"
+    },
+    {
+      "name": "dialog-settle",
+      "action": "wait",
+      "ms": 2400
+    },
+    {
+      "name": "dialog-title",
+      "action": "assert",
+      "expect": {
+        "text": "运行前检查"
+      }
+    },
+    {
+      "name": "mcp-group",
+      "action": "assert",
+      "expect": {
+        "text": "MCP 服务器（阻断运行）"
+      }
+    },
+    {
+      "name": "mcp-unreachable",
+      "action": "assert",
+      "expect": {
+        "text": "MCP 服务器不可达"
+      }
+    },
+    {
+      "name": "go-fix-btn",
+      "action": "assert",
+      "expect": {
+        "text": "去设置中心修复"
+      }
+    },
+    {
+      "name": "probe-dialog",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "contrast",
+        "overlap"
+      ]
+    },
+    {
+      "name": "click-go-fix",
+      "action": "click",
+      "target": "去设置中心修复"
+    },
+    {
+      "name": "settings-settle",
+      "action": "wait",
+      "ms": 1600
+    },
+    {
+      "name": "on-mcp-section",
+      "action": "assert",
+      "expect": {
+        "text": "MCP 服务器"
+      }
+    },
+    {
+      "name": "server-highlighted",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-mcp-focused=\"true\"]"
+      }
+    },
+    {
+      "name": "leave-settings",
+      "action": "press",
+      "value": "Escape"
+    },
+    {
+      "name": "leave-settle",
+      "action": "wait",
+      "ms": 800
+    },
+    {
+      "name": "no-run-created",
+      "action": "assert",
+      "expect": {
+        "text": "未运行"
+      }
+    }
+  ]
+}

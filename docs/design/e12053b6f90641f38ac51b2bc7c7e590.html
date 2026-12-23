@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 编辑 MCP 服务器</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed-variant": "#6e3900",
+            "background": "#faf8ff",
+            "tertiary": "#824500",
+            "surface-variant": "#dae2fd",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-fixed": "#7ffc97",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-low": "#f2f3ff",
+            "surface": "#faf8ff",
+            "secondary-fixed-dim": "#62df7d",
+            "surface-container-high": "#e2e7ff",
+            "on-surface": "#131b2e",
+            "outline": "#737686",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-primary-container": "#eeefff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-lowest": "#ffffff",
+            "primary-fixed-dim": "#b4c5ff",
+            "secondary": "#006e2d",
+            "surface-dim": "#d2d9f4",
+            "on-error-container": "#93000a",
+            "error-container": "#ffdad6",
+            "surface-container-highest": "#dae2fd",
+            "tertiary-container": "#a65900",
+            "tertiary-fixed": "#ffdcc3",
+            "error": "#ba1a1a",
+            "primary-container": "#2563eb",
+            "inverse-primary": "#b4c5ff",
+            "on-error": "#ffffff",
+            "on-background": "#131b2e",
+            "outline-variant": "#c3c6d7",
+            "on-surface-variant": "#434655",
+            "on-tertiary-container": "#ffede1",
+            "surface-bright": "#faf8ff",
+            "primary-fixed": "#dbe1ff",
+            "on-primary-fixed": "#00174b",
+            "on-secondary": "#ffffff",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary": "#ffffff",
+            "primary": "#004ac6",
+            "surface-tint": "#0053db",
+            "inverse-surface": "#283044",
+            "on-secondary-container": "#007230",
+            "surface-container": "#eaedff",
+            "secondary-container": "#7cf994"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #c3c6d7;
+      border-radius: 3px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: #737686;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden h-screen w-screen select-none">
+<div class="relative flex flex-col h-full w-full">
+<header class="h-12 w-full bg-surface-container-lowest border-b border-outline-variant px-space-lg flex items-center justify-between shrink-0">
+<div class="flex items-center gap-space-md">
+<button class="inline-flex items-center gap-1.5 text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<span class="text-outline-variant">|</span>
+<span class="font-headline-sm text-headline-sm text-on-surface">设置中心</span>
+</div>
+<div class="flex items-center gap-space-sm">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant bg-surface-container-low px-2 py-1 rounded border border-outline-variant">SecondLoop v2.4</span>
+</div>
+</header>
+<div class="flex flex-1 min-h-0 bg-surface-container-low">
+<aside class="w-56 bg-surface-container-lowest border-r border-outline-variant p-space-md flex flex-col gap-1 shrink-0">
+<div class="px-2 py-1.5 font-label-sm text-label-sm text-on-surface-variant">系统与集成</div>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined text-[18px]">key</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined text-[18px]">language</span>
+<span>网站账号</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined text-[18px]">vpn_lock</span>
+<span>网络代理与反爬</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-md text-label-md font-semibold" href="#">
+<span class="material-symbols-outlined text-[18px]">hub</span>
+<span>MCP 服务器</span>
+</a>
+<div class="my-1 border-t border-outline-variant/60"></div>
+<div class="px-2 py-1.5 font-label-sm text-label-sm text-on-surface-variant">工作台偏好</div>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined text-[18px]">tune</span>
+<span>模型与外观</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md" href="#">
+<span class="material-symbols-outlined text-[18px]">database</span>
+<span>存储与清理</span>
+</a>
+</aside>
+<main class="flex-1 p-space-xl overflow-y-auto">
+<div class="max-w-4xl mx-auto flex flex-col gap-space-lg">
+<div class="flex items-center justify-between">
+<div>
+<h1 class="font-headline-md text-headline-md text-on-surface">MCP 服务器</h1>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">管理工作台可调用的 Model Context Protocol 外部工具与数据源</p>
+</div>
+<button class="h-8 px-3 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]">add</span>
+<span>添加服务器</span>
+</button>
+</div>
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl divide-y divide-outline-variant/60">
+<div class="p-space-lg flex items-center justify-between bg-surface-container-low/50">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-lg bg-primary-fixed text-on-primary-fixed-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[20px]">description</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">Notion 官方 MCP</span>
+<span class="px-1.5 py-0.5 rounded bg-secondary-container/40 text-secondary font-mono-sm text-mono-sm">已连接 · 12 个工具</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant mt-0.5">https://mcp.notion.com/mcp</div>
+</div>
+</div>
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface" type="button">编辑</button>
+</div>
+<div class="p-space-lg flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-lg bg-surface-container text-on-surface-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[20px]">code</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">GitHub 仓库助手</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm">stdio · 8 个工具</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant mt-0.5">npx -y @modelcontextprotocol/server-github</div>
+</div>
+</div>
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface" type="button">编辑</button>
+</div>
+<div class="p-space-lg flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="w-9 h-9 rounded-lg bg-surface-container text-on-surface-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[20px]">storage</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">生产库只读查询</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm">已停用</span>
+</div>
+<div class="font-mono-sm text-mono-sm text-on-surface-variant mt-0.5">https://internal-mcp.secondloop.dev/pg-ro</div>
+</div>
+</div>
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface" type="button">编辑</button>
+</div>
+</div>
+</div>
+</main>
+</div>
+<div class="fixed inset-0 bg-on-surface/25 backdrop-blur-[2px] z-40"></div><div class="fixed top-1/2 left-[calc((100vw-460px)/2)] -translate-x-1/2 -translate-y-1/2 z-40 w-[420px] max-w-[calc(100vw-500px)] bg-[#ffffff] border border-[#e2e8f0] rounded-xl shadow-[0_12px_32px_rgba(19,27,46,0.12)] p-5 flex flex-col gap-4"><div class="flex items-center justify-between gap-2"><h3 class="font-headline-sm text-headline-sm text-on-surface">本地命令（stdio）表单字段</h3><span class="px-2.5 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm shrink-0">切换态参考 · 本地命令（stdio）</span></div><div class="flex flex-col gap-3.5"><div class="flex flex-col gap-1"><span class="font-label-md text-label-md text-on-surface">启动命令</span><div class="h-8 px-2.5 rounded-lg bg-surface-container-low/60 border border-[#e2e8f0] flex items-center"><code class="font-mono-md text-mono-md text-on-surface">npx</code></div></div><div class="flex flex-col gap-1"><span class="font-label-md text-label-md text-on-surface">参数列表</span><div class="px-2.5 py-2 rounded-lg bg-surface-container-low/60 border border-[#e2e8f0] flex flex-wrap items-center gap-1.5"><code class="font-mono-sm text-mono-sm text-on-surface bg-[#ffffff] px-2 py-0.5 rounded border border-[#e2e8f0]">-y</code><code class="font-mono-sm text-mono-sm text-on-surface bg-[#ffffff] px-2 py-0.5 rounded border border-[#e2e8f0]">@modelcontextprotocol/server-github</code></div></div><div class="flex flex-col gap-1"><span class="font-label-md text-label-md text-on-surface">环境变量绑定</span><div class="h-8 px-2.5 rounded-lg bg-surface-container-low/60 border border-[#e2e8f0] flex items-center justify-between gap-2"><code class="font-mono-sm text-mono-sm text-on-surface">GITHUB_TOKEN</code><span class="font-mono-sm text-mono-sm text-on-surface-variant">=</span><code class="font-mono-sm text-mono-sm text-on-primary-fixed-variant bg-primary-fixed/40 px-1.5 py-0.5 rounded">{{env:GITHUB_PAT}}</code></div><span class="font-body-sm text-body-sm text-on-surface-variant">支持引用设置中心敏感变量</span></div></div><div class="px-3 py-2.5 rounded-lg bg-[#f1f5f9] border border-[#e2e8f0] flex items-center gap-2 text-[#475569]"><span class="material-symbols-outlined text-[16px] shrink-0 text-[#475569]">info</span><span class="font-body-sm text-body-sm">本地命令将在本机后台运行，请仅接入您信任的 MCP 服务</span></div></div>
+<aside class="fixed top-0 right-0 h-full w-[460px] bg-surface-container-lowest border-l border-outline-variant z-50 flex flex-col shadow-[-4px_0_24px_rgba(19,27,46,0.08)]">
+<div class="h-14 px-space-lg border-b border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest">
+<div class="flex items-center gap-2">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">编辑 MCP 服务器</h2>
+<span class="px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">MCP 服务器</span>
+</div>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<div class="flex-1 overflow-y-auto custom-scrollbar px-space-lg py-space-lg flex flex-col gap-5">
+<div class="flex flex-col gap-2">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface">接入方式</span>
+<button class="inline-flex items-center gap-1 text-primary hover:text-on-primary-fixed-variant font-label-sm text-label-sm transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">content_paste</span>
+<span>粘贴 JSON 填充</span>
+</button>
+</div>
+<div class="grid grid-cols-2 p-0.5 bg-surface-container-low border border-outline-variant rounded-lg">
+<button class="py-1.5 px-2.5 rounded bg-surface-container-lowest text-on-surface font-label-md text-label-md shadow-sm transition-all" id="tab-remote" type="button">
+              远程服务器（URL）
+            </button>
+<button class="py-1.5 px-2.5 rounded text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-all" id="tab-stdio" type="button">
+              本地命令（stdio）
+            </button>
+</div>
+</div>
+<div class="flex flex-col gap-3.5">
+<div class="flex flex-col gap-1">
+<label class="font-label-md text-label-md text-on-surface" for="mcp-name">名称</label>
+<input class="h-8 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="mcp-name" type="text" value="Notion 官方 MCP"/>
+</div>
+<div class="flex flex-col gap-1">
+<label class="font-label-md text-label-md text-on-surface" for="mcp-desc">用途说明（供 AI 选型参考）</label>
+<input class="h-8 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-md text-body-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="mcp-desc" type="text" value="查询与更新团队 Notion 知识库页面与数据库记录"/>
+</div>
+<div class="flex flex-col gap-1">
+<label class="font-label-md text-label-md text-on-surface" for="mcp-url">服务器地址（URL）</label>
+<input class="h-8 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-mono-md text-mono-md text-on-surface focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="mcp-url" type="text" value="https://mcp.notion.com/mcp"/>
+<span class="font-body-sm text-body-sm text-on-surface-variant">自动兼容 Streamable HTTP 与旧版 SSE</span>
+</div>
+<div class="flex flex-col gap-2">
+<span class="font-label-md text-label-md text-on-surface">认证方式</span>
+<div class="flex flex-col gap-1.5">
+<label class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest cursor-pointer hover:bg-surface-container-low/50">
+<input class="w-3.5 h-3.5 text-primary-container border-outline focus:ring-primary-container/20" name="auth-mode" type="radio"/>
+<span class="font-body-md text-body-md text-on-surface">无认证</span>
+</label>
+<label class="flex items-start gap-2.5 px-2.5 py-2 rounded-lg border border-outline-variant bg-surface-container-lowest cursor-pointer hover:bg-surface-container-low/50">
+<input class="mt-0.5 w-3.5 h-3.5 text-primary-container border-outline focus:ring-primary-container/20" name="auth-mode" type="radio"/>
+<div class="flex flex-col">
+<span class="font-body-md text-body-md text-on-surface">API Key 与自定义请求头</span>
+<span class="font-body-sm text-body-sm text-on-surface-variant">支持 <code class="font-mono-sm text-mono-sm bg-surface-container-low px-1 rounded">{{env:KEY}}</code> 引用环境变量</span>
+</div>
+</label>
+<label class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg border border-primary-container bg-primary-fixed/30 cursor-pointer">
+<input checked="" class="w-3.5 h-3.5 text-primary-container border-primary-container focus:ring-primary-container/20" name="auth-mode" type="radio"/>
+<span class="font-body-md text-body-md text-on-surface font-medium">OAuth 网页授权</span>
+</label>
+</div>
+<div class="flex items-center justify-between px-2.5 py-2 rounded-lg bg-secondary-container/35 border border-secondary/20">
+<div class="flex items-center gap-1.5 text-secondary">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span class="font-label-md text-label-md">已授权 · team@secondloop.dev</span>
+</div>
+<button class="h-6 px-2 rounded bg-surface-container-lowest border border-outline-variant font-label-sm text-label-sm text-on-surface hover:bg-surface-container-low transition-colors" type="button">
+                重新授权
+              </button>
+</div>
+</div>
+</div>
+<div class="border border-outline-variant rounded-lg bg-surface-container-low/60 overflow-hidden">
+<button class="w-full px-3 py-2 flex items-center justify-between text-left hover:bg-surface-container-low transition-colors" id="stdio-toggle" type="button">
+<span class="font-label-md text-label-md text-on-surface">本地命令（stdio）模式字段参考</span>
+<span class="material-symbols-outlined text-[18px] text-on-surface-variant transition-transform" id="stdio-chevron">expand_more</span>
+</button>
+<div class="px-3 pb-3 pt-1 border-t border-outline-variant/60 flex flex-col gap-2" id="stdio-preview">
+<div class="flex items-center justify-between gap-2">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">启动命令</span>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container-lowest px-2 py-0.5 rounded border border-outline-variant">npx</code>
+</div>
+<div class="flex items-start justify-between gap-2">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0 mt-0.5">参数列表</span>
+<div class="flex flex-wrap justify-end gap-1">
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container-lowest px-1.5 py-0.5 rounded border border-outline-variant">-y</code>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container-lowest px-1.5 py-0.5 rounded border border-outline-variant">@modelcontextprotocol/server-github</code>
+</div>
+</div>
+<div class="flex items-center justify-between gap-2">
+<span class="font-body-sm text-body-sm text-on-surface-variant shrink-0">环境变量绑定</span>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container-lowest px-1.5 py-0.5 rounded border border-outline-variant">GITHUB_TOKEN = {{env:GITHUB_PAT}}</code>
+</div>
+<div class="mt-1 px-2.5 py-1.5 rounded bg-surface-container-lowest border border-outline-variant flex items-center gap-1.5 text-on-surface-variant">
+<span class="material-symbols-outlined text-[15px] shrink-0">info</span>
+<span class="font-body-sm text-body-sm">本地命令将在本机后台运行，请仅接入您信任的 MCP 服务</span>
+</div>
+</div>
+</div>
+<div class="flex flex-col gap-3 pt-1 border-t border-outline-variant">
+<div class="flex items-center justify-between">
+<span class="font-title-md text-title-md text-on-surface">连接测试与工具权限</span>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-8 px-3 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low font-label-md text-label-md text-on-surface shrink-0 inline-flex items-center gap-1.5 transition-colors" type="button">
+<span class="material-symbols-outlined text-[16px]">sync</span>
+<span>测试连接并拉取工具</span>
+</button>
+<div class="flex-1 h-8 px-2.5 rounded-lg bg-secondary-container/35 border border-secondary/20 flex items-center gap-1.5 text-secondary overflow-hidden">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary shrink-0"></span>
+<span class="font-label-sm text-label-sm truncate">连接成功 · 180ms · 发现 12 个工具</span>
+</div>
+</div>
+<div class="relative">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2">search</span>
+<input class="w-full h-8 pl-8 pr-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="tool-filter" placeholder="按工具名或说明过滤…" type="text"/>
+</div>
+<div class="border border-outline-variant rounded-lg divide-y divide-outline-variant/60 bg-surface-container-lowest" id="tool-list">
+<div class="tool-row px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container-low/50">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">query_database</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm shrink-0">只读</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate mt-0.5">按条件检索数据库记录</p>
+</div>
+<button aria-checked="true" class="tool-switch w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors shrink-0" role="switch" type="button">
+<span class="w-3.5 h-3.5 rounded-full bg-surface-container-lowest shadow-sm"></span>
+</button>
+</div>
+<div class="tool-row px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container-low/50">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">get_page_content</span>
+<span class="px-1.5 py-0.5 rounded bg-surface-container text-on-surface-variant font-label-sm text-label-sm shrink-0">只读</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate mt-0.5">读取页面正文与块结构</p>
+</div>
+<button aria-checked="true" class="tool-switch w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors shrink-0" role="switch" type="button">
+<span class="w-3.5 h-3.5 rounded-full bg-surface-container-lowest shadow-sm"></span>
+</button>
+</div>
+<div class="tool-row px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container-low/50">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">create_page</span>
+<span class="px-1.5 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm shrink-0">可能修改数据</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate mt-0.5">在目标数据库创建新页面</p>
+</div>
+<button aria-checked="true" class="tool-switch w-8 h-4.5 rounded-full bg-primary-container p-0.5 flex items-center justify-end transition-colors shrink-0" role="switch" type="button">
+<span class="w-3.5 h-3.5 rounded-full bg-surface-container-lowest shadow-sm"></span>
+</button>
+</div>
+<div class="tool-row px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-surface-container-low/50">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-md text-mono-md text-on-surface truncate">delete_block</span>
+<span class="px-1.5 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm shrink-0">可能修改数据</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant truncate mt-0.5">删除指定内容块</p>
+</div>
+<button aria-checked="false" class="tool-switch w-8 h-4.5 rounded-full bg-outline-variant p-0.5 flex items-center justify-start transition-colors shrink-0" role="switch" type="button">
+<span class="w-3.5 h-3.5 rounded-full bg-surface-container-lowest shadow-sm"></span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<div class="h-14 px-space-lg border-t border-outline-variant bg-surface-container-lowest flex items-center justify-between shrink-0">
+<button class="h-8 px-2 rounded-lg text-on-error-container hover:bg-error-container/40 font-label-md text-label-md transition-colors" type="button">
+          删除服务器
+        </button>
+<div class="flex items-center gap-2">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant hover:bg-surface-container-low font-label-md text-label-md text-on-surface transition-colors" type="button">
+            取消
+          </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container hover:bg-primary text-on-primary font-label-md text-label-md transition-colors" type="button">
+            保存
+          </button>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    document.querySelectorAll('.tool-switch').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const isChecked = btn.getAttribute('aria-checked') === 'true';
+        btn.setAttribute('aria-checked', String(!isChecked));
+        if (!isChecked) {
+          btn.classList.remove('bg-outline-variant', 'justify-start');
+          btn.classList.add('bg-primary-container', 'justify-end');
+        } else {
+          btn.classList.remove('bg-primary-container', 'justify-end');
+          btn.classList.add('bg-outline-variant', 'justify-start');
+        }
+      });
+    });
+
+    const filterInput = document.getElementById('tool-filter');
+    const toolRows = document.querySelectorAll('.tool-row');
+    filterInput.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      toolRows.forEach(row => {
+        const text = row.textContent.toLowerCase();
+        row.style.display = text.includes(q) ? 'flex' : 'none';
+      });
+    });
+
+    const stdioToggle = document.getElementById('stdio-toggle');
+    const stdioPreview = document.getElementById('stdio-preview');
+    const stdioChevron = document.getElementById('stdio-chevron');
+    stdioToggle.addEventListener('click', () => {
+      const isHidden = stdioPreview.classList.toggle('hidden');
+      stdioChevron.style.transform = isHidden ? 'rotate(-90deg)' : 'rotate(0deg)';
+    });
+  </script>
+</body></html>

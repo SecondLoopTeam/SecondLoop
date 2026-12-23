@@ -38,7 +38,7 @@ import {
   toolActionSummary,
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@secondloop/ui-canvas';
-import { getNodeTrace, getSkill } from '../api.js';
+import { getNodeTrace, getSkill, operatorToken, parseFailure } from '../api.js';
 import type { ItemApprovalBody, NodeItemsResponse, SampleTrialResponse } from '../api.js';
 import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
 import { StepModelSection } from './model-badge/StepModelSection.js';
@@ -1045,8 +1045,10 @@ function StepOverview(
 function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
   const { node } = props;
   // A builtin transform runs deterministically, so it has no model block at all
-  // (Issue #63, T2-C): the section is absent rather than disabled.
+  // (Issue #63, T2-C): the section is absent rather than disabled. A deterministic MCP step
+  // (Issue #89) is likewise zero-token, so it also has no model block.
   const builtinTransform = node.kind === 'light' && node.lightSpec?.mode === 'builtin_transform';
+  const noModelSection = builtinTransform || node.kind === 'mcp';
   const applySetting = (mutations: GraphMutation[], label: string): void => {
     if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
     else props.onPropose(mutations, label);
@@ -1150,8 +1152,10 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
     ) : null;
   const settings = node.kind === 'light'
     ? <LightSettings {...props} node={node} />
-    : <SkillSettings {...props} node={node} />;
-  if (builtinTransform) {
+    : node.kind === 'mcp'
+      ? <McpStepSettings {...props} node={node} />
+      : <SkillSettings {...props} node={node} />;
+  if (noModelSection) {
     return (
       <div className="space-y-space-lg">
         {portFields}
@@ -1177,6 +1181,515 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
       <div className="h-px bg-border/60" aria-hidden="true" />
       {portFields}
       {settings}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * MCP step configuration (Issue #89)
+ * ------------------------------------------------------------------ */
+
+interface McpServerOption {
+  id: string;
+  name: string;
+  description?: string;
+  status: string;
+  toolCount?: { total?: number; enabled?: number };
+}
+
+interface McpToolOption {
+  name: string;
+  title?: string;
+  description?: string;
+  readOnlyHint?: boolean;
+  dangerousHint?: boolean;
+  enabled: boolean;
+}
+
+interface McpToolSchemaResponse {
+  schema: {
+    name: string;
+    inputSchema: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+    annotations?: Record<string, unknown>;
+  } | null;
+}
+
+/** A read-only GET against the control plane, mirroring `api.ts`'s auth + failure shape. */
+async function mcpGet<T>(path: string): Promise<T> {
+  const token = operatorToken();
+  const response = await fetch(`/api${path}`, {
+    headers: token.length === 0 ? {} : { authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) throw await parseFailure(response);
+  return (await response.json()) as T;
+}
+
+/** The tool's argument keys the server declares (union of schema properties and current args). */
+interface McpArgumentField {
+  name: string;
+  type: string;
+  required: boolean;
+  description?: string;
+}
+
+function mcpArgumentFields(
+  inputSchema: Record<string, unknown> | null,
+  drafts: Record<string, string>,
+): McpArgumentField[] {
+  const properties =
+    inputSchema !== null && typeof inputSchema['properties'] === 'object' && inputSchema['properties'] !== null
+      ? (inputSchema['properties'] as Record<string, unknown>)
+      : {};
+  const requiredList = Array.isArray(inputSchema?.['required'])
+    ? (inputSchema?.['required'] as unknown[]).filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  const required = new Set(requiredList);
+  const names = new Set<string>([...Object.keys(properties), ...Object.keys(drafts)]);
+  return [...names].map((name) => {
+    const prop = properties[name];
+    const record = typeof prop === 'object' && prop !== null ? (prop as Record<string, unknown>) : {};
+    return {
+      name,
+      type: typeof record['type'] === 'string' ? record['type'] : 'string',
+      required: required.has(name),
+      ...(typeof record['description'] === 'string' ? { description: record['description'] } : {}),
+    };
+  });
+}
+
+/** Render an argument value as the text a mapping input shows. */
+function mcpArgumentToDraft(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** The interpolation tokens ({{param:key}} / {{asset:name}} / {{env:KEY}}) a value references. */
+function interpolationTokens(text: string): string[] {
+  return text.match(/\{\{[^{}]+\}\}/gu) ?? [];
+}
+
+/** Convert a mapping input's raw text into a typed argument, honoring schema type + interpolation. */
+function mcpDraftToArgument(raw: string, type: string): unknown {
+  // An interpolated value is always a string: the runtime substitutes it before the call.
+  if (interpolationTokens(raw).length > 0) return raw;
+  const trimmed = raw.trim();
+  if (type === 'number') {
+    if (trimmed === '') return raw;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : raw;
+  }
+  if (type === 'boolean') {
+    if (trimmed === 'true') return true;
+    if (trimmed === 'false') return false;
+    return raw;
+  }
+  if (type === 'object' || type === 'array') {
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+}
+
+function mcpServerStatusTone(status: string): { dot: string; label: string } {
+  if (status === 'ready') return { dot: 'bg-success', label: '已就绪' };
+  if (status === 'needs-auth') return { dot: 'bg-warning', label: '授权已过期' };
+  return { dot: 'bg-text-muted', label: '已停用' };
+}
+
+/**
+ * The MCP step configuration form (Issue #89 §4 / S3). Edited locally and committed as one
+ * `updateStep` mutation (top-level `StepNode.mcp`, never `config.mcp`) so a save lands as a
+ * single undo/audit step. Server + tool are read from the enabled catalogue; the parameter
+ * fields follow the selected tool's `inputSchema` and accept `{{param:key}}` / `{{asset:name}}`
+ * / `{{env:KEY}}` interpolation.
+ */
+function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
+  const { node } = props;
+  const bindingSignature = JSON.stringify(node.mcp ?? null);
+  const [servers, setServers] = useState<McpServerOption[]>([]);
+  const [serversState, setServersState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [serversError, setServersError] = useState<string | null>(null);
+  const [serverId, setServerId] = useState(node.mcp?.serverId ?? '');
+  const [toolName, setToolName] = useState(node.mcp?.toolName ?? '');
+  const [tools, setTools] = useState<McpToolOption[]>([]);
+  const [toolsState, setToolsState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [schema, setSchema] = useState<Record<string, unknown> | null>(null);
+  const [argDrafts, setArgDrafts] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const [key, value] of Object.entries(node.mcp?.arguments ?? {})) {
+      initial[key] = mcpArgumentToDraft(value);
+    }
+    return initial;
+  });
+  const [noCache, setNoCache] = useState(node.mcp?.noCache === true);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  // Load the enabled server catalogue once.
+  useEffect(() => {
+    let active = true;
+    setServersState('loading');
+    setServersError(null);
+    mcpGet<{ servers: McpServerOption[] }>('/mcp/servers?enabledOnly=true')
+      .then((data) => {
+        if (!active) return;
+        setServers(data.servers ?? []);
+        setServersState('ready');
+      })
+      .catch((cause: unknown) => {
+        if (!active) return;
+        setServersState('error');
+        setServersError(cause instanceof Error ? cause.message : '读取 MCP 服务器失败');
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Follow an external rewrite (undo/redo, the assistant) for this node's binding.
+  useEffect(() => {
+    setServerId(node.mcp?.serverId ?? '');
+    setToolName(node.mcp?.toolName ?? '');
+    const next: Record<string, string> = {};
+    for (const [key, value] of Object.entries(node.mcp?.arguments ?? {})) {
+      next[key] = mcpArgumentToDraft(value);
+    }
+    setArgDrafts(next);
+    setNoCache(node.mcp?.noCache === true);
+    setSavedNotice(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id, bindingSignature]);
+
+  // Load the selected server's tools.
+  useEffect(() => {
+    if (serverId === '') {
+      setTools([]);
+      setToolsState('idle');
+      return;
+    }
+    let active = true;
+    setToolsState('loading');
+    mcpGet<{ tools: McpToolOption[] }>(`/mcp/servers/${encodeURIComponent(serverId)}/tools`)
+      .then((data) => {
+        if (!active) return;
+        setTools((data.tools ?? []).filter((tool) => tool.enabled));
+        setToolsState('ready');
+      })
+      .catch(() => {
+        if (!active) return;
+        setTools([]);
+        setToolsState('error');
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverId]);
+
+  // Load the selected tool's full inputSchema (the field-hint source).
+  useEffect(() => {
+    if (serverId === '' || toolName === '') {
+      setSchema(null);
+      return;
+    }
+    let active = true;
+    mcpGet<McpToolSchemaResponse>(
+      `/mcp/servers/${encodeURIComponent(serverId)}/tools/${encodeURIComponent(toolName)}/schema`,
+    )
+      .then((data) => {
+        if (!active) return;
+        setSchema(data.schema?.inputSchema ?? null);
+      })
+      .catch(() => {
+        if (active) setSchema(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [serverId, toolName]);
+
+  const selectedServer = servers.find((server) => server.id === serverId);
+  const selectedTool = tools.find((tool) => tool.name === toolName);
+  const selectedToolReadOnly =
+    selectedTool !== undefined &&
+    selectedTool.readOnlyHint === true &&
+    selectedTool.dangerousHint !== true;
+  const noCacheExplicit = node.mcp?.noCache !== undefined;
+  // A read-only tool is about fresh external data, so when the binding did not pin a cache mode
+  // yet, derive a readable default from the tool's read/write annotation.
+  useEffect(() => {
+    if (noCacheExplicit) return;
+    const tool = tools.find((candidate) => candidate.name === toolName);
+    if (tool !== undefined) setNoCache(tool.readOnlyHint === true);
+  }, [tools, toolName, noCacheExplicit]);
+  const fields = useMemo(() => mcpArgumentFields(schema, argDrafts), [schema, argDrafts]);
+  const canSave = serverId.trim() !== '' && toolName.trim() !== '';
+
+  const changeServer = (next: string): void => {
+    setServerId(next);
+    // A new server invalidates the old tool; pick the first enabled tool once it loads is not
+    // possible synchronously, so clear it and let the operator choose from the new list.
+    setToolName('');
+    setSchema(null);
+    setArgDrafts({});
+    setSavedNotice(null);
+  };
+
+  const changeTool = (next: string): void => {
+    setToolName(next);
+    setSavedNotice(null);
+    const tool = tools.find((candidate) => candidate.name === next);
+    // A read-only tool is about fresh external data, so it defaults to skipping the cache; a
+    // tool that may modify data defaults to using it. The default is shown and can be overridden.
+    setNoCache(tool?.readOnlyHint === true);
+  };
+
+  const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
+    else props.onPropose(mutations, label);
+  };
+
+  const save = (): void => {
+    if (!canSave) return;
+    const args: Record<string, unknown> = {};
+    for (const field of fields) {
+      const raw = argDrafts[field.name] ?? '';
+      if (raw === '') continue;
+      args[field.name] = mcpDraftToArgument(raw, field.type);
+    }
+    applySetting(
+      [
+        {
+          kind: 'updateStep',
+          nodeId: node.id,
+          patch: {
+            mcp: {
+              serverId,
+              toolName,
+              arguments: args,
+              ...(noCache ? { noCache: true } : {}),
+            },
+          },
+        },
+      ],
+      '配置 MCP 步骤',
+    );
+    setSavedNotice('已保存 MCP 步骤配置');
+  };
+
+  const statusTone = selectedServer === undefined ? null : mcpServerStatusTone(selectedServer.status);
+
+  return (
+    <div className="space-y-space-lg" data-mcp-step-settings="true">
+      <section className="space-y-1.5">
+        <label className="block font-label-md text-label-md text-text-primary">MCP 服务器</label>
+        {serversState === 'loading' ? (
+          <p className="font-body-sm text-body-sm text-text-muted">读取 MCP 服务器…</p>
+        ) : null}
+        {serversState === 'error' ? (
+          <p className="font-body-sm text-body-sm text-danger-ink">{serversError}</p>
+        ) : null}
+        {serversState === 'ready' && servers.length === 0 ? (
+          <p className="rounded-lg border border-border bg-surface-raised px-2.5 py-2 font-body-sm text-body-sm text-text-muted">
+            还没有已启用的 MCP 服务器。请先在设置中心的「MCP 服务器」分区启用一台。
+          </p>
+        ) : null}
+        {servers.length > 0 ? (
+          <div className="relative">
+            <div className="pointer-events-none absolute left-2.5 top-1/2 flex -translate-y-1/2 items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${statusTone === null ? 'bg-text-muted' : statusTone.dot}`}
+                aria-hidden="true"
+              />
+            </div>
+            <select
+              aria-label="MCP 服务器"
+              data-mcp-server-select="true"
+              value={serverId}
+              onChange={(event) => changeServer(event.target.value)}
+              className={`${INPUT_CLASS} pl-7`}
+            >
+              <option value="">选择 MCP 服务器…</option>
+              {servers.map((server) => (
+                <option key={server.id} value={server.id}>
+                  {server.name}（{mcpServerStatusTone(server.status).label}）
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
+      </section>
+
+      <section className="space-y-1.5">
+        <label className="block font-label-md text-label-md text-text-primary">调用工具</label>
+        {toolsState === 'loading' ? (
+          <p className="font-body-sm text-body-sm text-text-muted">读取工具列表…</p>
+        ) : null}
+        {toolsState === 'error' ? (
+          <p className="font-body-sm text-body-sm text-danger-ink">读取工具列表失败，请稍后重试。</p>
+        ) : null}
+        {toolsState === 'ready' && tools.length === 0 ? (
+          <p className="font-body-sm text-body-sm text-text-muted">该服务器没有可用于 AI 的工具。</p>
+        ) : null}
+        {tools.length > 0 ? (
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="调用工具"
+              data-mcp-tool-select="true"
+              value={toolName}
+              onChange={(event) => changeTool(event.target.value)}
+              className={`${INPUT_CLASS} flex-1 font-mono-sm text-mono-sm`}
+            >
+              <option value="">选择工具…</option>
+              {tools.map((tool) => (
+                <option key={tool.name} value={tool.name}>
+                  {tool.name}
+                  {tool.title === undefined ? '' : ` · ${tool.title}`}
+                </option>
+              ))}
+            </select>
+            {selectedTool === undefined ? null : (
+              <span
+                data-mcp-tool-risk="true"
+                className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${
+                  selectedToolReadOnly
+                    ? 'bg-surface-sunken text-text-secondary'
+                    : 'bg-warning-soft text-warning-ink'
+                }`}
+              >
+                {selectedToolReadOnly ? '只读' : '可能修改数据'}
+              </span>
+            )}
+          </div>
+        ) : null}
+        {selectedTool?.description === undefined ? null : (
+          <p className="break-words font-body-sm text-body-sm leading-snug text-text-muted">
+            {selectedTool.description}
+          </p>
+        )}
+      </section>
+
+      <section className="space-y-3 border-t border-border/60 pt-3">
+        <div className="flex items-center justify-between">
+          <span className="font-label-md text-label-md text-text-primary">参数映射</span>
+          <span className="font-label-sm text-label-sm text-text-muted">{fields.length} 个字段</span>
+        </div>
+        {fields.length === 0 ? (
+          <p className="font-body-sm text-body-sm text-text-muted">
+            {toolName === '' ? '选择工具后按参数结构填写映射。' : '该工具没有声明参数。'}
+          </p>
+        ) : null}
+        {fields.map((field) => {
+          const value = argDrafts[field.name] ?? '';
+          const tokens = interpolationTokens(value);
+          return (
+            <div key={field.name} className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="font-mono-sm text-mono-sm text-text-secondary">{field.name}</label>
+                <span
+                  className={`font-label-sm text-label-sm ${field.required ? 'text-danger-ink' : 'text-text-muted'}`}
+                >
+                  {field.required ? '必填' : '可选'}
+                </span>
+              </div>
+              <input
+                aria-label={`参数 ${field.name}`}
+                data-mcp-arg={field.name}
+                value={value}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setArgDrafts((current) => ({ ...current, [field.name]: next }));
+                  setSavedNotice(null);
+                }}
+                placeholder={
+                  field.type === 'string'
+                    ? '文本，或 {{param:key}} / {{asset:name}} / {{env:KEY}}'
+                    : `值（${field.type}）`
+                }
+                className={`${INPUT_CLASS} font-mono-sm text-mono-sm`}
+              />
+              {tokens.length === 0 ? null : (
+                <div className="flex flex-wrap gap-1" data-mcp-arg-tokens={field.name}>
+                  {tokens.map((token) =>
+                    token.startsWith('{{env:') ? (
+                      <span
+                        key={token}
+                        className="inline-flex items-center gap-1 rounded bg-accent-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-accent-ink"
+                      >
+                        <Icon name="hub" size={12} />
+                        {token}
+                      </span>
+                    ) : (
+                      <span
+                        key={token}
+                        className="inline-flex items-center gap-1 rounded bg-surface-sunken px-1.5 py-0.5 font-mono-sm text-mono-sm text-text-secondary"
+                      >
+                        <Icon name="sync" size={12} />
+                        {token}
+                      </span>
+                    ),
+                  )}
+                </div>
+              )}
+              {field.description === undefined ? null : (
+                <p className="break-words font-body-sm text-body-sm leading-snug text-text-muted">
+                  {field.description}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </section>
+
+      <section className="flex items-center justify-between gap-3 border-t border-border/60 pt-3">
+        <div className="min-w-0">
+          <div className="font-label-md text-label-md text-text-primary">跳过缓存</div>
+          <div className="font-body-sm text-body-sm text-text-muted">每次实时拉取外部数据</div>
+          <p className="mt-0.5 font-label-sm text-label-sm text-text-muted">
+            {selectedToolReadOnly
+              ? '只读工具默认开启，确保每轮拿到最新数据'
+              : '可能修改数据的工具默认关闭'}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={noCache}
+          aria-label="跳过缓存"
+          data-mcp-nocache-toggle="true"
+          onClick={() => {
+            setNoCache((current) => !current);
+            setSavedNotice(null);
+          }}
+          className={`flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+            noCache ? 'justify-end bg-accent-solid' : 'justify-start border border-border bg-surface-sunken'
+          }`}
+        >
+          <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
+        </button>
+      </section>
+
+      <div className="flex items-center gap-2 border-t border-border/60 pt-3">
+        <button
+          type="button"
+          data-mcp-save="true"
+          disabled={!canSave || props.readOnly === true}
+          onClick={save}
+          className={`${PRIMARY_BTN} flex-1`}
+        >
+          保存 MCP 配置
+        </button>
+        {savedNotice === null ? null : (
+          <span className="font-label-sm text-label-sm text-success-ink">{savedNotice}</span>
+        )}
+      </div>
     </div>
   );
 }

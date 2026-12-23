@@ -12,6 +12,7 @@ import { createBuildRoutes } from './build-routes.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
 import { recoverStaleStepEditTasks } from './step-edit-recovery.js';
 import { createModelRoutes } from './model-routes.js';
+import { registerMcpRoutes } from './mcp-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
@@ -137,6 +138,11 @@ async function main(): Promise<void> {
   // The provider/model centre (Issue #62) is its own module: one registration point here,
   // injected with the same catalogue `createDependencies` already built for the runtime.
   app.route('/api', createModelRoutes(deps));
+
+  // Issue #89 MCP settings centre API (`/api/mcp/...`).
+  const mcpApi = new Hono();
+  registerMcpRoutes(mcpApi, deps);
+  app.route('/api', mcpApi);
 
   // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
   // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with

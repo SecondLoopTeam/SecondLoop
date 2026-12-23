@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 工作流画布与确定性 MCP 步骤</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline-variant": "#c3c6d7",
+            "secondary": "#006e2d",
+            "secondary-fixed": "#7ffc97",
+            "surface": "#faf8ff",
+            "on-error-container": "#93000a",
+            "primary-container": "#2563eb",
+            "primary-fixed": "#dbe1ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-fixed": "#ffdcc3",
+            "tertiary-container": "#a65900",
+            "surface-dim": "#d2d9f4",
+            "surface-bright": "#faf8ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "outline": "#737686",
+            "secondary-container": "#7cf994",
+            "error": "#ba1a1a",
+            "surface-container-low": "#f2f3ff",
+            "on-tertiary": "#ffffff",
+            "surface-tint": "#0053db",
+            "on-error": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-secondary-container": "#007230",
+            "primary-fixed-dim": "#b4c5ff",
+            "tertiary": "#824500",
+            "on-surface-variant": "#434655",
+            "secondary-fixed-dim": "#62df7d",
+            "on-surface": "#131b2e",
+            "surface-container-lowest": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "on-primary-fixed": "#00174b",
+            "background": "#faf8ff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-background": "#131b2e",
+            "on-secondary": "#ffffff",
+            "on-tertiary-container": "#ffede1",
+            "error-container": "#ffdad6",
+            "surface-container-high": "#e2e7ff",
+            "inverse-surface": "#283044",
+            "surface-container": "#eaedff",
+            "on-primary": "#ffffff",
+            "surface-variant": "#dae2fd",
+            "inverse-on-surface": "#eef0ff",
+            "inverse-primary": "#b4c5ff",
+            "surface-container-highest": "#dae2fd",
+            "primary": "#004ac6",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-primary-container": "#eeefff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1.25px, transparent 1.25px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] font-body-md antialiased overflow-x-hidden select-none">
+<div class="w-[1440px] h-[900px] mx-auto flex flex-col overflow-hidden border border-[#263147]">
+<!-- TopNavBar -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-[#111827] border-b border-[#263147] shrink-0">
+<div class="flex items-center gap-4">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded bg-[#2563eb] flex items-center justify-center text-[#ffffff]">
+<span class="material-symbols-outlined text-[16px]" data-icon="hub">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9]">SecondLoop</span>
+</div>
+<span class="h-4 w-px bg-[#263147]"></span>
+<div class="flex items-center gap-2">
+<span class="text-body-md font-body-md font-medium text-[#f1f5f9]">每日需求同步至 Notion 与飞书</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] font-mono-sm text-mono-sm text-[#aebccd]">v2.4</span>
+</div>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-3 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-[#ffffff] text-label-md font-label-md flex items-center gap-1.5 active:scale-95 transition-all duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- Main Workbench Body -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Left/Center: Infinite Dot-Grid Workflow Canvas -->
+<main class="flex-1 relative dot-grid-canvas overflow-hidden flex flex-col items-center pt-10">
+<!-- Workflow Node Chain -->
+<div class="flex flex-row items-center gap-0 z-10 px-6">
+<!-- Artifact Card 1 -->
+<div class="w-[215px] rounded-xl bg-[#151c2c] border border-[#263147] px-3.5 py-2.5 flex items-center justify-between shadow-sm"><div class="w-full space-y-1.5"><div class="flex items-center justify-between"><span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] text-label-sm font-label-sm">输入产物</span><span class="w-2 h-2 rounded-full bg-[#64748b] shrink-0"></span></div><div class="flex items-center gap-2 min-w-0"><span class="material-symbols-outlined text-[18px] text-[#aebccd] shrink-0" data-icon="description">description</span><div class="min-w-0"><div class="text-body-md font-body-md font-medium text-[#f1f5f9] truncate">待同步需求清单.json</div><div class="text-mono-sm font-mono-sm text-[#aebccd]">24 条记录 · 4.2 KB</div></div></div></div></div>
+<!-- Connector -->
+<div class="w-6 h-px bg-[#2a436e] relative shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#2a436e] absolute -right-0.5 -top-[2.5px]"></span>
+</div>
+<!-- Deterministic MCP Step Card 1 -->
+<div class="w-[240px] rounded-xl bg-[#132038] border border-[#2a436e] ring-2 ring-[#2563eb]/25 px-4 py-3 shadow-md shrink-0">
+<div class="flex items-center justify-between mb-1.5"><div class="flex items-center gap-1.5"><span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] text-label-sm font-label-sm font-semibold">MCP</span><span class="w-2 h-2 rounded-full bg-[#22c55e]"></span></div><span class="text-mono-sm font-mono-sm text-[#aebccd]">142ms</span></div>
+<div class="text-title-md font-title-md text-[#f1f5f9]">检索 Notion 需求库</div>
+<div class="text-mono-sm font-mono-sm text-[#aebccd] mt-0.5">Notion · query_database</div>
+</div>
+<!-- Connector -->
+<div class="w-6 h-px bg-[#2a436e] relative shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#2a436e] absolute -right-0.5 -top-[2.5px]"></span>
+</div>
+<!-- Artifact Card 2 -->
+<div class="w-[200px] rounded-xl bg-[#151c2c] border border-[#263147] px-3.5 py-2.5 flex items-center justify-between shadow-sm shrink-0"><div class="w-full space-y-1.5"><div class="flex items-center justify-between"><span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] text-label-sm font-label-sm">中间产物</span><span class="w-2 h-2 rounded-full bg-[#64748b] shrink-0"></span></div><div class="flex items-center gap-2 min-w-0"><span class="material-symbols-outlined text-[18px] text-[#aebccd] shrink-0" data-icon="list_alt">list_alt</span><div class="min-w-0"><div class="text-body-md font-body-md font-medium text-[#f1f5f9] truncate">已匹配文档列表</div><div class="text-mono-sm font-mono-sm text-[#aebccd]">Array&lt;Doc&gt; · 就绪</div></div></div></div></div>
+<!-- Connector -->
+<div class="w-6 h-px bg-[#7f1d1d] relative shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#ef4444] absolute -right-0.5 -top-[2.5px]"></span>
+</div>
+<!-- Deterministic MCP Step Card 2 (Error State) -->
+<div class="w-[240px] rounded-xl bg-[#132038] border border-[#7f1d1d] px-4 py-3 shadow-md shrink-0">
+<div class="flex items-center mb-1.5 gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] text-label-sm font-label-sm font-semibold">MCP</span>
+<span class="px-1.5 py-0.5 rounded bg-[#2c1518] border border-[#7f1d1d] text-[#fca5a5] text-mono-sm font-mono-sm flex items-center gap-1">
+<span>●</span>
+<span>异常</span>
+</span>
+</div>
+<div class="text-title-md font-title-md text-[#f1f5f9]">写入飞书多维表格</div>
+<div class="text-mono-sm font-mono-sm text-[#aebccd] mt-0.5">飞书文档 · create_record</div>
+</div>
+</div>
+<!-- Slight Dark Backdrop over Canvas -->
+<div class="absolute inset-0 bg-[#0b0f17]/25 z-20 flex justify-center items-center">
+<!-- Pre-run Preflight Interception Modal (540px) -->
+<div class="w-[540px] rounded-xl bg-[#111827] border border-[#263147] shadow-[0_20px_50px_rgba(0,0,0,0.65)] overflow-hidden">
+<!-- Modal Header -->
+<div class="px-5 py-4 border-b border-[#263147] flex items-start justify-between">
+<div class="flex items-start gap-3">
+<div class="w-8 h-8 rounded-lg bg-[#2c1518] border border-[#7f1d1d] flex items-center justify-center text-[#fca5a5] shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[18px]" data-icon="warning">warning</span>
+</div>
+<div>
+<h2 class="text-headline-md font-headline-md text-[#f1f5f9]">运行前请确认运行环境</h2>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-0.5">发现 2 项阻断问题，修复后即可顺畅运行</p>
+</div>
+</div>
+<button class="w-7 h-7 rounded hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center transition-colors">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Modal Body -->
+<div class="p-5 space-y-3">
+<!-- Section Header -->
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="w-[3px] h-4 bg-[#ef4444] rounded-full"></span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">MCP 服务器检查</span>
+</div>
+<span class="px-2 py-0.5 rounded bg-[#2c1518] border border-[#7f1d1d] text-[#fca5a5] text-label-sm font-label-sm">2 项</span>
+</div>
+<!-- Interception Item 1 -->
+<div class="rounded-lg bg-[#2c1518] border border-[#7f1d1d] border-l-[3px] border-l-[#ef4444] p-3.5 flex items-center justify-between gap-4">
+<div class="min-w-0">
+<div class="text-title-md font-title-md text-[#f1f5f9]">飞书文档 MCP 授权已过期</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-1">步骤「写入飞书多维表格」依赖该服务的 OAuth 授权，当前已失效</p>
+</div>
+<button class="shrink-0 h-8 px-3 rounded bg-[#1e293b] border border-[#263147] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] transition-colors">
+                  去设置中心重新授权
+                </button>
+</div>
+<!-- Interception Item 2 -->
+<div class="rounded-lg bg-[#2c1518] border border-[#7f1d1d] border-l-[3px] border-l-[#ef4444] p-3.5 space-y-3">
+<div>
+<div class="flex items-center gap-2">
+<span class="text-title-md font-title-md text-[#f1f5f9]">工具结构已变化 · create_record</span>
+<span class="px-1.5 py-0.5 rounded bg-[#2c1518] border border-[#7f1d1d] text-[#fca5a5] text-label-sm font-label-sm">破坏性变更</span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-1">必填参数已更新（新增 app_token），当前步骤参数映射不再匹配</p>
+</div>
+<div class="flex items-center justify-end gap-2">
+<button class="h-8 px-3 rounded bg-[#1e293b] border border-[#263147] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] transition-colors">
+                    手动调整
+                  </button>
+<button class="h-8 px-3 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-[#ffffff] text-label-md font-label-md transition-colors">
+                    让 AI 一键适配此步骤
+                  </button>
+</div>
+</div>
+</div>
+<!-- Modal Footer -->
+<div class="px-5 py-3 border-t border-[#263147] bg-[#0f172a]/50 flex justify-end">
+<button class="h-8 px-3.5 rounded bg-[#1e293b] border border-[#263147] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] transition-colors">
+                返回画布
+              </button>
+</div>
+</div>
+</div>
+</main>
+<!-- Right: 400px NodeDetailDrawer -->
+<aside class="w-[400px] shrink-0 bg-[#111827] border-l border-[#263147] flex flex-col z-30">
+<!-- Drawer Header -->
+<div class="px-4 py-3 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-2">
+<h3 class="text-title-md font-title-md text-[#f1f5f9]">检索 Notion 需求库</h3>
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] text-label-sm font-label-sm">MCP 步骤</span>
+</div>
+<button class="w-6 h-6 rounded hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center">
+<span class="material-symbols-outlined text-[16px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Drawer Tabs -->
+<div class="px-4 border-b border-[#263147] flex items-center gap-5">
+<button class="py-2.5 text-label-md font-label-md text-[#aebccd] hover:text-[#f1f5f9] border-b-2 border-transparent">概览</button>
+<button class="py-2.5 text-label-md font-label-md text-[#f1f5f9] font-semibold border-b-2 border-[#2563eb]">配置</button>
+<button class="py-2.5 text-label-md font-label-md text-[#aebccd] hover:text-[#f1f5f9] border-b-2 border-transparent">执行记录</button>
+</div>
+<!-- Drawer Config Body -->
+<div class="flex-1 overflow-y-auto p-4 space-y-5">
+<!-- MCP Server Selector -->
+<div class="space-y-1.5">
+<label class="block text-label-md font-label-md text-[#aebccd]">MCP 服务器</label>
+<div class="h-9 px-3 rounded bg-[#0f172a] border border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-[#22c55e]"></span>
+<span class="text-body-md font-body-md text-[#f1f5f9]">Notion 官方 MCP</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="text-mono-sm font-mono-sm text-[#22c55e]">已就绪</span>
+<span class="material-symbols-outlined text-[16px] text-[#aebccd]" data-icon="expand_more">expand_more</span>
+</div>
+</div>
+</div>
+<!-- Tool Selector -->
+<div class="space-y-1.5">
+<label class="block text-label-md font-label-md text-[#aebccd]">调用工具</label>
+<div class="h-9 px-3 rounded bg-[#0f172a] border border-[#263147] flex items-center justify-between">
+<span class="text-mono-md font-mono-md text-[#f1f5f9]">query_database</span>
+<div class="flex items-center gap-1.5">
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] text-label-sm font-label-sm">只读</span>
+<span class="material-symbols-outlined text-[16px] text-[#aebccd]" data-icon="expand_more">expand_more</span>
+</div>
+</div>
+</div>
+<!-- Parameter Mapping Form -->
+<div class="space-y-3 pt-1">
+<div class="flex items-center justify-between">
+<span class="text-label-md font-label-md text-[#f1f5f9]">参数映射</span>
+<span class="text-label-sm font-label-sm text-[#aebccd]">2 个字段</span>
+</div>
+<!-- Field 1: database_id -->
+<div class="space-y-1.5">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-mono-sm text-[#f1f5f9]">database_id</span>
+<span class="text-label-sm font-label-sm text-[#fca5a5]">必填</span>
+</div>
+<div class="h-9 px-2.5 rounded bg-[#0f172a] border border-[#263147] flex items-center">
+<span class="px-2 py-0.5 rounded bg-[#172554] border border-[#2a436e] text-[#93c5fd] text-mono-sm font-mono-sm">{{env:NOTION_DB_ID}}</span>
+</div>
+</div>
+<!-- Field 2: filter_keywords -->
+<div class="space-y-1.5">
+<div class="flex items-center justify-between">
+<span class="text-mono-sm font-mono-sm text-[#f1f5f9]">filter_keywords</span>
+<span class="text-label-sm font-label-sm text-[#aebccd]">可选</span>
+</div>
+<div class="h-9 px-2.5 rounded bg-[#0f172a] border border-[#263147] flex items-center">
+<span class="px-2 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#f1f5f9] text-mono-sm font-mono-sm">{{待同步需求清单.keywords}}</span>
+</div>
+</div>
+</div>
+<!-- Toggle Row: Skip Cache -->
+<div class="pt-3 border-t border-[#263147] flex items-center justify-between">
+<div>
+<div class="text-body-md font-body-md font-medium text-[#f1f5f9]">跳过缓存</div>
+<div class="text-body-sm font-body-sm text-[#aebccd]">每次实时拉取外部数据</div>
+</div>
+<button aria-checked="true" class="w-9 h-5 rounded-full bg-[#2563eb] p-0.5 flex items-center justify-end transition-colors" role="switch">
+<span class="w-4 h-4 rounded-full bg-[#ffffff] shadow-sm"></span>
+</button>
+</div>
+</div>
+</aside>
+</div>
+</div>
+</body></html>

@@ -155,6 +155,14 @@ function isBuiltinTransform(step: StepNode): boolean {
   return step.kind === 'light' && step.lightSpec?.mode === 'builtin_transform';
 }
 
+/**
+ * A step that resolves no model slots: a deterministic transform or a deterministic MCP step
+ * (Issue #89). These must never produce a model-preflight block or a frozen model slot.
+ */
+function stepUsesNoModel(step: StepNode): boolean {
+  return isBuiltinTransform(step) || step.kind === 'mcp';
+}
+
 function normalizedModelId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
@@ -451,7 +459,7 @@ export function resolveRunModels(
     if (stepResolved === undefined) continue;
     const step: ResolvedRunStepModels = { stepId: node.id, stepLabel: node.label };
 
-    if (!isBuiltinTransform(node)) {
+    if (!stepUsesNoModel(node)) {
       const llmIssue = stepResolved.issues.find(
         (issue) => issue.slot === 'llm' && issue.code !== 'legacy_model_name',
       );

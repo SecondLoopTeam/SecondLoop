@@ -214,6 +214,9 @@ function resolveOneStep(step: StepNode, index: StepModelIndex): ResolvedStepMode
   // A deterministic transform calls no model at all: binding one would be dead data, and an
   // issue about a dead pin would only tempt the operator to "fix" something that cannot run.
   if (step.kind === 'light' && step.lightSpec?.mode === 'builtin_transform') return result;
+  // A deterministic MCP step (Issue #89) consumes zero model tokens — it has no model slot and
+  // must never produce a model-preflight block.
+  if (step.kind === 'mcp') return result;
 
   resolveLlmSlot(step, index, result);
 

@@ -6,11 +6,13 @@ import { AntiBotSettings } from './AntiBotSettings.js';
 import { BrowserProfilesTab } from './BrowserProfilesTab.js';
 import { EnvVariablesTab } from './EnvVariablesTab.js';
 import { ModelCenterPanel } from './model-center/ModelCenterPanel.js';
+import { McpGlyph } from './mcp-icons.js';
+import { McpServersTab } from './McpServersTab.js';
 import { StorageSettings } from './StorageSettings.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { SETTINGS_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
-export type SettingsSection = 'env' | 'accounts' | 'proxy' | 'models' | 'storage';
+export type SettingsSection = 'env' | 'accounts' | 'proxy' | 'mcp' | 'models' | 'storage';
 
 export interface SettingsCenterProps {
   section: SettingsSection;
@@ -21,6 +23,8 @@ export interface SettingsCenterProps {
   browserProfiles: BrowserProfileSummary[];
   onReloadBrowserProfiles(): void | Promise<void>;
   focusProfileKey?: string;
+  /** Issue #89: an MCP server to locate/highlight on the MCP servers section. */
+  focusMcpServerId?: string;
 }
 
 /**
@@ -50,6 +54,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: 'env', label: '环境变量' },
   { id: 'accounts', label: '网站账号' },
   { id: 'proxy', label: '网络代理与反爬' },
+  { id: 'mcp', label: 'MCP 服务器' },
   { id: 'models', label: '模型与外观' },
   { id: 'storage', label: '存储与清理' },
 ];
@@ -99,6 +104,7 @@ function sectionIcon(id: SettingsSection) {
   if (id === 'env') return <Icon name="data_object" size={18} />;
   if (id === 'accounts') return <GlobeIcon size={18} />;
   if (id === 'proxy') return <LanIcon size={18} />;
+  if (id === 'mcp') return <McpGlyph name="extension" size={18} />;
   if (id === 'storage') return <HardDriveIcon size={18} />;
   return <Icon name="tune" size={18} />;
 }
@@ -195,7 +201,11 @@ export function SettingsCenter(props: SettingsCenterProps) {
           <main className="min-w-0 flex-1 overflow-y-auto bg-surface p-6">
             <div
               className={`mx-auto flex w-full flex-col gap-6 ${
-                props.section === 'models' ? 'max-w-[1040px]' : 'max-w-[880px]'
+                props.section === 'models'
+                  ? 'max-w-[1040px]'
+                  : props.section === 'mcp'
+                    ? 'max-w-[920px]'
+                    : 'max-w-[880px]'
               }`}
             >
               {props.section === 'env' ? <EnvVariablesTab /> : null}
@@ -209,6 +219,13 @@ export function SettingsCenter(props: SettingsCenterProps) {
                 />
               ) : null}
               {props.section === 'proxy' ? <AntiBotSettings /> : null}
+              {props.section === 'mcp' ? (
+                <McpServersTab
+                  {...(props.focusMcpServerId === undefined
+                    ? {}
+                    : { focusServerId: props.focusMcpServerId })}
+                />
+              ) : null}
               {props.section === 'models' ? (
                 <ModelCenterPanel theme={props.theme} onThemeChange={props.onThemeChange} />
               ) : null}

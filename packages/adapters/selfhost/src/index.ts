@@ -410,3 +410,75 @@ export {
   type EgressTunnelRequest,
   type TunnelArchiveExtractor,
 } from './egress-tunnel-manager.js';
+
+export {
+  describeMcpFailureForOperator,
+  McpClientError,
+  McpError,
+  McpNotFoundError,
+  McpOAuthError,
+  McpServerNameConflictError,
+  McpServerReferencedError,
+  McpValidationError,
+  McpVersionConflictError,
+} from './mcp-errors.js';
+
+export {
+  MCP_DEFAULT_BLOCKED_PORTS,
+  assertMcpUrlAllowed,
+  assertMcpUrlShape,
+  isLoopbackHost,
+  type McpUrlOptions,
+} from './mcp-url.js';
+
+export {
+  createSelfhostMcpServerStore,
+  type SelfhostMcpServerStore,
+  type SelfhostMcpServerStoreOptions,
+} from './mcp-server-store.js';
+
+export {
+  createSelfhostMcpClient,
+  killAllMcpStdioProcessGroups,
+  mapMcpClientError,
+  stdioBaseEnvKeys,
+  type McpEnvResolver,
+  type McpToolDefinition,
+  type SelfhostMcpClient,
+  type SelfhostMcpClientOptions,
+} from './mcp-client.js';
+
+export {
+  createSelfhostMcpExecutionAdapter,
+  type SelfhostMcpExecutionAdapter,
+  type SelfhostMcpExecutionAdapterOptions,
+} from './mcp-runtime.js';
+
+export {
+  createSelfhostMcpCatalog,
+  type McpCatalogToolView,
+  type SelfhostMcpCatalog,
+  type SelfhostMcpCatalogOptions,
+} from './mcp-catalog.js';
+
+export {
+  applyMcpServerImport,
+  parseMcpImportPreview,
+  type McpImportAppliedEntry,
+  type McpImportApplyOptions,
+  type McpImportApplyResult,
+  type McpImportPreview,
+  type McpImportPreviewServer,
+  type McpImportServerRef,
+} from './mcp-import.js';
+
+export {
+  createMcpOAuthClient,
+  createSelfhostMcpOAuthStore,
+  type McpOAuthClient,
+  type McpOAuthClientOptions,
+  type McpOAuthStartInput,
+  type McpOAuthStartResult,
+  type SelfhostMcpOAuthStore,
+  type SelfhostMcpOAuthStoreOptions,
+} from './mcp-oauth.js';

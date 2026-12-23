@@ -853,17 +853,21 @@ describe('build jobs — async naming (Issue #41)', () => {
       'fetch',
       vi.fn(async () => {
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-        // The naming call streams through the shared transport, so the stub speaks SSE.
-        const frames =
-          `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n` +
-          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
-          'data: [DONE]\n\n';
-        return new Response(frames, {
-          status: 200,
-          headers: { 'content-type': 'text/event-stream' },
-        });
+        return namingSseResponse(content);
       }),
     );
+  }
+
+  function namingSseResponse(content: string): Response {
+    // The naming call streams through the shared transport, so the stub speaks SSE.
+    const frames =
+      `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n';
+    return new Response(frames, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
   }
 
   async function waitForRename(
@@ -906,7 +910,19 @@ describe('build jobs — async naming (Issue #41)', () => {
   });
 
   it('writes the placeholder now and renames it after a late naming result (timing B)', async () => {
-    stubNamingFetch('迟到 AI 名', 300);
+    // Hold the naming response open until the placeholder write is asserted, instead of using
+    // a wall-clock delay that a loaded CI box can outrun (which would turn this into timing A).
+    let releaseNaming!: () => void;
+    const namingGate = new Promise<void>((resolve) => {
+      releaseNaming = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        await namingGate;
+        return namingSseResponse('迟到 AI 名');
+      }),
+    );
     try {
       await withDb(async (db) => {
         const harness = makeHarness(
@@ -923,6 +939,7 @@ describe('build jobs — async naming (Issue #41)', () => {
 
         const placeholder = '写一条冷萃咖啡笔记';
         expect(harness.created.at(-1)?.name).toBe(placeholder);
+        releaseNaming();
         await waitForRename(harness, (rename) => rename.next === '迟到 AI 名');
         const rename = harness.renames.at(-1);
         // The CAS expected the exact placeholder that was written, so it can only replace an
@@ -931,6 +948,7 @@ describe('build jobs — async naming (Issue #41)', () => {
         harness.bus.closeAll();
       });
     } finally {
+      releaseNaming();
       vi.unstubAllGlobals();
     }
   });

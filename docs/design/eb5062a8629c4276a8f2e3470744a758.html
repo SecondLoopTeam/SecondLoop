@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 编辑 MCP 服务器</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary-fixed": "#7ffc97",
+            "on-tertiary-fixed": "#2f1500",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-surface-variant": "#434655",
+            "on-tertiary": "#ffffff",
+            "tertiary-container": "#a65900",
+            "on-secondary-fixed-variant": "#005320",
+            "primary-container": "#2563eb",
+            "on-primary-container": "#eeefff",
+            "secondary-container": "#7cf994",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-low": "#f2f3ff",
+            "surface-dim": "#d2d9f4",
+            "surface-bright": "#faf8ff",
+            "surface-tint": "#0053db",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-secondary-container": "#007230",
+            "outline-variant": "#c3c6d7",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary-fixed": "#ffdcc3",
+            "secondary": "#006e2d",
+            "surface": "#faf8ff",
+            "background": "#faf8ff",
+            "primary": "#004ac6",
+            "on-surface": "#131b2e",
+            "surface-container": "#eaedff",
+            "primary-fixed": "#dbe1ff",
+            "inverse-primary": "#b4c5ff",
+            "tertiary": "#824500",
+            "on-secondary": "#ffffff",
+            "surface-container-high": "#e2e7ff",
+            "on-tertiary-container": "#ffede1",
+            "outline": "#737686",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary-fixed": "#00174b",
+            "inverse-surface": "#283044",
+            "on-secondary-fixed": "#002109",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary": "#ffffff",
+            "on-background": "#131b2e",
+            "surface-variant": "#dae2fd",
+            "surface-container-highest": "#dae2fd",
+            "on-error": "#ffffff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "error": "#ba1a1a",
+            "error-container": "#ffdad6",
+            "on-error-container": "#93000a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "title-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #0b0f19;
+      color: #f1f5f9;
+      overflow-x: hidden;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    /* Custom subtle scrollbar for the drawer */
+    .drawer-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: #111827;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 9999px;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb:hover {
+      background: #334155;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden bg-[#0b0f19] text-[#f1f5f9] antialiased selection:bg-[#172554] selection:text-[#93c5fd]">
+<!-- 1. 底层：暗色 SecondLoop「设置中心 · MCP 服务器」列表页 -->
+<div class="flex flex-col h-full w-full">
+<!-- TopNavBar -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-10 bg-[#111827] border-b border-[#263147] shrink-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-[4px] bg-[#2563eb] flex items-center justify-center text-white font-semibold text-xs">S</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9]">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-2.5 py-1 rounded-[4px] text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" href="#">Workflows</a>
+<a class="px-2.5 py-1 rounded-[4px] text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" href="#">Run History</a>
+<a class="px-2.5 py-1 rounded-[4px] text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" href="#">Validation</a>
+<a class="px-2.5 py-1 rounded-[4px] text-label-md font-label-md text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" href="#">Approvals</a>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 rounded-[4px] bg-[#1e293b] border border-[#263147] text-label-md font-label-md text-[#f1f5f9] hover:bg-[#263147]">Export</button>
+<button class="h-7 px-3 rounded-[4px] bg-[#2563eb] text-label-md font-label-md text-white flex items-center gap-1">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>Run</span>
+</button>
+<div class="h-4 w-[1px] bg-[#263147] mx-1"></div>
+<button class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b]"><span class="material-symbols-outlined text-[17px]">stop</span></button>
+<button class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b]"><span class="material-symbols-outlined text-[17px]">download</span></button>
+<button class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#93c5fd] bg-[#172554]"><span class="material-symbols-outlined text-[17px]">settings</span></button>
+</div>
+</header>
+<!-- Settings Center Layout -->
+<div class="flex flex-1 min-h-0">
+<!-- Left Settings Sidebar -->
+<aside class="w-56 bg-[#111827] border-r border-[#263147] p-3 flex flex-col gap-1 shrink-0 rounded-lg">
+<div class="px-2.5 py-1.5 text-[11px] font-medium text-[#8a97a8]">工作区设置</div>
+<a class="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] text-[13px] text-[#aebccd] hover:bg-[#1e293b]" href="#">
+<span class="material-symbols-outlined text-[16px]">tune</span>
+<span>通用偏好</span>
+</a>
+<a class="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] text-[13px] text-[#aebccd] hover:bg-[#1e293b]" href="#">
+<span class="material-symbols-outlined text-[16px]">key</span>
+<span>环境变量与密钥</span>
+</a>
+<a class="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] text-[13px] bg-[#172554] text-[#93c5fd] font-medium" href="#">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+<span>MCP 服务器</span>
+</a>
+<a class="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] text-[13px] text-[#aebccd] hover:bg-[#1e293b]" href="#">
+<span class="material-symbols-outlined text-[16px]">security</span>
+<span>审批与权限策略</span>
+</a>
+</aside>
+<!-- Main Settings Content -->
+<main class="flex-1 bg-[#0b0f19] p-8 overflow-y-auto">
+<div class="max-w-4xl">
+<div class="flex items-center justify-between mb-6">
+<div>
+<div class="flex items-center gap-2 text-[12px] text-[#8a97a8] mb-1">
+<span>设置中心</span>
+<span>/</span>
+<span class="text-[#aebccd]">MCP 服务器</span>
+</div>
+<h1 class="text-[20px] font-semibold text-[#f1f5f9]">MCP 服务器</h1>
+<p class="text-[13px] text-[#8a97a8] mt-1">管理接入工作台的 Model Context Protocol 服务，为 Agent 提供外部工具与上下文能力。</p>
+</div>
+<button class="h-8 px-3 rounded-[4px] bg-[#2563eb] text-white text-[12px] font-medium flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px]">add</span>
+<span>添加 MCP 服务器</span>
+</button>
+</div>
+<!-- Server List Cards -->
+<div class="space-y-3">
+<div class="bg-[#111827] border border-[#263147] rounded-[8px] p-4 flex items-center justify-between">
+<div class="flex items-start gap-3">
+<div class="w-9 h-9 rounded-[6px] bg-[#172554] text-[#93c5fd] flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px]">cloud_done</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="text-[14px] font-semibold text-[#f1f5f9]">Notion 官方 MCP</span>
+<span class="px-2 py-0.5 rounded-[4px] text-[11px] font-mono-code bg-[#0d261a] text-[#4ade80]">已连接 · 12 个工具</span>
+</div>
+<p class="text-[12px] text-[#aebccd] mt-0.5">查询与更新团队 Notion 知识库页面与数据库记录</p>
+<p class="text-[11px] font-mono-code text-[#8a97a8] mt-1">https://mcp.notion.com/mcp</p>
+</div>
+</div>
+<button class="h-7 px-3 rounded-[4px] bg-[#1e293b] border border-[#263147] text-[12px] text-[#f1f5f9]">编辑</button>
+</div>
+<div class="bg-[#111827] border border-[#263147] rounded-[8px] p-4 flex items-center justify-between">
+<div class="flex items-start gap-3">
+<div class="w-9 h-9 rounded-[6px] bg-[#1e293b] text-[#aebccd] flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px]">terminal</span>
+</div>
+<div>
+<div class="flex items-center gap-2">
+<span class="text-[14px] font-semibold text-[#f1f5f9]">GitHub 仓库助手</span>
+<span class="px-2 py-0.5 rounded-[4px] text-[11px] font-mono-code bg-[#0d261a] text-[#4ade80]">已连接 · 8 个工具</span>
+</div>
+<p class="text-[12px] text-[#aebccd] mt-0.5">检索 Issue、Pull Request 与代码库文件结构</p>
+<p class="text-[11px] font-mono-code text-[#8a97a8] mt-1">npx -y @modelcontextprotocol/server-github</p>
+</div>
+</div>
+<button class="h-7 px-3 rounded-[4px] bg-[#1e293b] border border-[#263147] text-[12px] text-[#f1f5f9]">编辑</button>
+</div>
+</div>
+</div>
+</main>
+</div>
+</div>
+<!-- 半透明深色遮罩（rgba(0,0,0,0.5) 微模糊） -->
+<div class="fixed inset-0 bg-black/50 backdrop-blur-[2px] z-40"></div><div class="fixed left-10 top-1/2 -translate-y-1/2 w-[420px] bg-[#111827] border border-[#263147] p-4 shadow-2xl z-50 space-y-3 rounded-xl"><div class="flex items-center justify-between border-b border-[#263147] pb-2.5"><span class="text-[13px] font-semibold text-[#f1f5f9]">本地命令（stdio）表单字段</span><span class="px-2 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] text-[11px] font-medium">切换态参考</span></div><div class="space-y-2.5 text-[12px]"><div class="flex items-center justify-between"><span class="text-[#8a97a8]">启动命令</span><code class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] font-mono-code text-[11px] text-[#f1f5f9]">npx</code></div><div class="flex items-center justify-between gap-2"><span class="text-[#8a97a8] shrink-0">参数列表</span><div class="flex items-center gap-1.5 flex-wrap justify-end"><code class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] font-mono-code text-[11px] text-[#aebccd]">-y</code><code class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] font-mono-code text-[11px] text-[#aebccd]">@modelcontextprotocol/server-github</code></div></div><div class="flex items-start justify-between gap-2"><div class="shrink-0"><div class="text-[#8a97a8]">环境变量绑定</div><div class="text-[10px] text-[#8a97a8] mt-0.5">支持引用设置中心敏感变量</div></div><code class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] font-mono-code text-[11px] text-[#93c5fd]">GITHUB_TOKEN = {{env:GITHUB_PAT}}</code></div></div><div class="pt-2.5 border-t border-[#263147] flex items-center gap-1.5 text-[11px] text-[#8a97a8]"><span class="material-symbols-outlined text-[14px] text-[#aebccd]">info</span><span>本地命令将在本机后台运行，请仅接入您信任的 MCP 服务</span></div></div>
+<!-- 2. 右侧贴边全高滑出抽屉（SideFormDrawer），固定宽度 460px -->
+<aside class="fixed top-0 right-0 h-screen w-[460px] bg-[#111827] border-l border-[#263147] z-50 flex flex-col shadow-2xl rounded-lg">
+<!-- 顶栏（高 56px，下边框 #263147） -->
+<div class="h-[56px] px-5 border-b border-[#263147] flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2.5">
+<h2 class="text-[15px] font-semibold text-[#f1f5f9] tracking-tight">编辑 MCP 服务器</h2>
+<span class="px-2 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] text-[11px] font-medium">MCP 服务器</span>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#8a97a8] hover:text-[#f1f5f9] hover:bg-[#1e293b] transition-colors text-[18px] leading-none" type="button">
+        ×
+      </button>
+</div>
+<!-- 中间独立滚动表单区 -->
+<div class="flex-1 overflow-y-auto drawer-scroll px-5 space-y-3 py-3">
+<!-- 顶部「接入方式」分段切换控件 -->
+<div>
+<div class="flex items-center justify-between mb-2">
+<label class="text-[12px] font-medium text-[#aebccd]">接入方式</label>
+<button class="text-[12px] text-[#93c5fd] hover:underline flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[14px]">content_paste</span>
+<span>粘贴 JSON 填充</span>
+</button>
+</div>
+<div class="grid grid-cols-2 gap-1 p-1 bg-[#0f172a] border border-[#263147] rounded-[6px]">
+<button class="h-7 rounded-[4px] bg-[#172554] text-[#93c5fd] text-[12px] font-medium transition-colors" type="button">
+            远程服务器（URL）
+          </button>
+<button class="h-7 rounded-[4px] text-[#aebccd] hover:text-[#f1f5f9] text-[12px] font-medium transition-colors" type="button">
+            本地命令（stdio）
+          </button>
+</div>
+</div>
+<!-- 远程模式字段 -->
+<div class="space-y-2.5">
+<!-- 名称 -->
+<div>
+<label class="block text-[12px] font-medium text-[#aebccd] mb-1.5">名称</label>
+<input class="w-full h-[34px] px-3 rounded-[4px] bg-[#0f172a] border border-[#263147] text-[13px] text-[#f1f5f9] placeholder-[#8a97a8] focus:outline-none focus:border-[#2563eb] focus:ring-1 focus:ring-[#2563eb]/40" type="text" value="Notion 官方 MCP"/>
+</div>
+<!-- 用途说明 -->
+<div>
+<label class="block text-[12px] font-medium text-[#aebccd] mb-1.5">用途说明（供 AI 选型参考）</label>
+<input class="w-full h-[34px] px-3 rounded-[4px] bg-[#0f172a] border border-[#263147] text-[13px] text-[#f1f5f9] placeholder-[#8a97a8] focus:outline-none focus:border-[#2563eb] focus:ring-1 focus:ring-[#2563eb]/40" type="text" value="查询与更新团队 Notion 知识库页面与数据库记录"/>
+</div>
+<!-- 服务器地址（URL） -->
+<div>
+<label class="block text-[12px] font-medium text-[#aebccd] mb-1.5">服务器地址（URL）</label>
+<input class="w-full h-[34px] px-3 rounded-[4px] bg-[#0f172a] border border-[#263147] font-mono-code text-[12px] text-[#f1f5f9] placeholder-[#8a97a8] focus:outline-none focus:border-[#2563eb] focus:ring-1 focus:ring-[#2563eb]/40" type="text" value="https://mcp.notion.com/mcp"/>
+<p class="mt-1.5 text-[11px] text-[#8a97a8]">自动兼容 Streamable HTTP 与旧版 SSE</p>
+</div>
+<!-- 认证方式 -->
+<div>
+<label class="block text-[12px] font-medium text-[#aebccd] mb-2">认证方式</label>
+<div class="space-y-2">
+<!-- 无认证 -->
+<label class="flex items-center gap-2.5 p-2.5 rounded-[6px] bg-[#0f172a] border border-[#263147] cursor-pointer hover:border-[#334155]">
+<input class="w-3.5 h-3.5 text-[#2563eb] bg-[#0f172a] border-[#263147] focus:ring-0" name="auth_type" type="radio"/>
+<span class="text-[12px] text-[#aebccd]">无认证</span>
+</label>
+<!-- API Key 与自定义请求头 -->
+<label class="flex items-start gap-2.5 p-2.5 rounded-[6px] bg-[#0f172a] border border-[#263147] cursor-pointer hover:border-[#334155]">
+<input class="mt-0.5 w-3.5 h-3.5 text-[#2563eb] bg-[#0f172a] border-[#263147] focus:ring-0" name="auth_type" type="radio"/>
+<div>
+<div class="text-[12px] text-[#aebccd]">API Key 与自定义请求头</div>
+<div class="text-[11px] text-[#8a97a8] mt-0.5">支持 <code class="font-mono-code text-[#aebccd]">{{env:KEY}}</code> 引用环境变量</div>
+</div>
+</label>
+<!-- OAuth 网页授权（当前选中） -->
+<label class="flex items-center gap-2.5 p-2.5 rounded-[6px] bg-[#172554]/40 border border-[#2563eb] cursor-pointer">
+<input checked="" class="w-3.5 h-3.5 text-[#2563eb] bg-[#0f172a] border-[#2563eb] focus:ring-0" name="auth_type" type="radio"/>
+<span class="text-[12px] font-medium text-[#f1f5f9]">OAuth 网页授权</span>
+</label>
+</div>
+<!-- 暗绿授权状态条 -->
+<div class="mt-2.5 px-3 py-2 rounded-[6px] bg-[#0d261a] border border-[#4ade80]/20 flex items-center justify-between">
+<div class="flex items-center gap-2 text-[12px] text-[#4ade80]">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+<span>已授权 · team@secondloop.dev</span>
+</div>
+<button class="px-2 py-1 rounded-[4px] bg-[#1e293b] border border-[#263147] text-[11px] font-medium text-[#f1f5f9] hover:bg-[#263147] transition-colors" type="button">
+              重新授权
+            </button>
+</div>
+</div>
+</div>
+<!-- 紧凑预览卡片：本地命令（stdio）模式字段参考 -->
+<!-- 「连接测试与工具权限」分区 -->
+<div class="pt-1 space-y-3">
+<div class="flex items-center justify-between">
+<h3 class="text-[13px] font-semibold text-[#f1f5f9]">连接测试与工具权限</h3>
+</div>
+<!-- 顶部操作行 -->
+<div class="flex items-center gap-2"><button class="h-8 px-3 rounded-lg bg-[#1e293b] border border-[#263147] text-[12px] font-medium text-[#f1f5f9] hover:bg-[#263147] transition-colors flex items-center justify-center gap-1.5 shrink-0" type="button"><span class="material-symbols-outlined text-[15px]">sync</span><span>测试连接并拉取工具</span></button><div class="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0d261a] text-[#4ade80] text-[11px] flex items-center gap-1.5 truncate"><span class="w-1.5 h-1.5 rounded-full bg-[#4ade80] shrink-0"></span><span class="truncate">连接成功 · 180ms · 发现 12 个工具</span></div></div>
+<!-- 搜索框 -->
+<div class="relative">
+<span class="material-symbols-outlined text-[16px] text-[#8a97a8] absolute left-2.5 top-1/2 -translate-y-1/2">search</span>
+<input class="w-full h-[32px] pl-8 pr-3 bg-[#0f172a] border border-[#263147] text-[12px] text-[#f1f5f9] placeholder-[#8a97a8] focus:outline-none focus:border-[#2563eb] rounded-lg" id="tool-search" placeholder="按工具名或说明过滤…" type="text"/>
+</div>
+<!-- 工具清单列表（4 行） -->
+<div class="divide-y divide-[#263147] border border-[#263147] bg-[#0f172a] overflow-hidden rounded-lg" id="tool-list">
+<!-- Row 1 -->
+<div class="tool-item flex items-center justify-between gap-3 hover:bg-[#1e293b]/40 transition-colors py-2 px-3" data-desc="按条件检索数据库记录" data-name="query_database">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-code text-[12px] font-medium text-[#f1f5f9] truncate">query_database</span>
+<span class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] text-[#aebccd] text-[10px] font-medium shrink-0">只读</span>
+</div>
+<p class="text-[11px] text-[#8a97a8] mt-0.5 truncate">按条件检索数据库记录</p>
+</div>
+<button aria-checked="true" class="tool-toggle w-8 h-[18px] rounded-full bg-[#2563eb] relative transition-colors shrink-0" role="switch" type="button">
+<span class="block w-3.5 h-3.5 rounded-full bg-white translate-x-[15px] transition-transform"></span>
+</button>
+</div>
+<!-- Row 2 -->
+<div class="tool-item flex items-center justify-between gap-3 hover:bg-[#1e293b]/40 transition-colors py-2 px-3" data-desc="读取页面正文与块结构" data-name="get_page_content">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-code text-[12px] font-medium text-[#f1f5f9] truncate">get_page_content</span>
+<span class="px-1.5 py-0.5 rounded-[4px] bg-[#1e293b] text-[#aebccd] text-[10px] font-medium shrink-0">只读</span>
+</div>
+<p class="text-[11px] text-[#8a97a8] mt-0.5 truncate">读取页面正文与块结构</p>
+</div>
+<button aria-checked="true" class="tool-toggle w-8 h-[18px] rounded-full bg-[#2563eb] relative transition-colors shrink-0" role="switch" type="button">
+<span class="block w-3.5 h-3.5 rounded-full bg-white translate-x-[15px] transition-transform"></span>
+</button>
+</div>
+<!-- Row 3 -->
+<div class="tool-item flex items-center justify-between gap-3 hover:bg-[#1e293b]/40 transition-colors py-2 px-3" data-desc="在目标数据库创建新页面" data-name="create_page">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-code text-[12px] font-medium text-[#f1f5f9] truncate">create_page</span>
+<span class="px-1.5 py-0.5 rounded-[4px] bg-[#2a1f10] text-[#fbbf24] text-[10px] font-medium shrink-0">可能修改数据</span>
+</div>
+<p class="text-[11px] text-[#8a97a8] mt-0.5 truncate">在目标数据库创建新页面</p>
+</div>
+<button aria-checked="true" class="tool-toggle w-8 h-[18px] rounded-full bg-[#2563eb] relative transition-colors shrink-0" role="switch" type="button">
+<span class="block w-3.5 h-3.5 rounded-full bg-white translate-x-[15px] transition-transform"></span>
+</button>
+</div>
+<!-- Row 4 -->
+<div class="tool-item flex items-center justify-between gap-3 hover:bg-[#1e293b]/40 transition-colors py-2 px-3" data-desc="删除指定内容块" data-name="delete_block">
+<div class="min-w-0 flex-1">
+<div class="flex items-center gap-2">
+<span class="font-mono-code text-[12px] font-medium text-[#f1f5f9] truncate">delete_block</span>
+<span class="px-1.5 py-0.5 rounded-[4px] bg-[#2a1f10] text-[#fbbf24] text-[10px] font-medium shrink-0">可能修改数据</span>
+</div>
+<p class="text-[11px] text-[#8a97a8] mt-0.5 truncate">删除指定内容块</p>
+</div>
+<button aria-checked="false" class="tool-toggle w-8 h-[18px] rounded-full bg-[#263147] relative transition-colors shrink-0" role="switch" type="button">
+<span class="block w-3.5 h-3.5 rounded-full bg-[#aebccd] translate-x-[2px] transition-transform"></span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- 固定吸底操作栏（高 56px，上边框 #263147，背景 #111827） -->
+<div class="h-[56px] px-5 border-t border-[#263147] bg-[#111827] flex items-center justify-between shrink-0">
+<button class="text-[12px] font-medium text-[#fca5a5] hover:underline" type="button">
+        删除服务器
+      </button>
+<div class="flex items-center gap-2">
+<button class="h-8 px-3.5 rounded-[4px] bg-[#1e293b] border border-[#263147] text-[12px] font-medium text-[#f1f5f9] hover:bg-[#263147] transition-colors" type="button">
+          取消
+        </button>
+<button class="h-8 px-4 rounded-[4px] bg-[#2563eb] text-[12px] font-medium text-[#ffffff] hover:bg-[#1d4ed8] transition-colors" type="button">
+          保存
+        </button>
+</div>
+</div>
+</aside>
+<script>
+    // Toggle switches interaction
+    document.querySelectorAll('.tool-toggle').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const checked = btn.getAttribute('aria-checked') === 'true';
+        const next = !checked;
+        btn.setAttribute('aria-checked', String(next));
+        const knob = btn.querySelector('span');
+        if (next) {
+          btn.classList.remove('bg-[#263147]');
+          btn.classList.add('bg-[#2563eb]');
+          knob.classList.remove('translate-x-[2px]', 'bg-[#aebccd]');
+          knob.classList.add('translate-x-[15px]', 'bg-white');
+        } else {
+          btn.classList.remove('bg-[#2563eb]');
+          btn.classList.add('bg-[#263147]');
+          knob.classList.remove('translate-x-[15px]', 'bg-white');
+          knob.classList.add('translate-x-[2px]', 'bg-[#aebccd]');
+        }
+      });
+    });
+
+    // Tool search filter
+    const searchInput = document.getElementById('tool-search');
+    const toolItems = document.querySelectorAll('.tool-item');
+    searchInput.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      toolItems.forEach(item => {
+        const name = item.dataset.name.toLowerCase();
+        const desc = item.dataset.desc.toLowerCase();
+        item.style.display = (name.includes(q) || desc.includes(q)) ? 'flex' : 'none';
+      });
+    });
+  </script>
+</body></html>
