@@ -630,6 +630,7 @@ export interface PlatformAdapters {
 export * from './browser.js';
 export * from './secret-vault.js';
 export * from './build-job.js';
+export * from './step-edit.js';
 export * from './environment.js';
 export * from './browser-account.js';
 export * from './credentials.js';

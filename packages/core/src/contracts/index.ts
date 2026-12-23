@@ -121,6 +121,30 @@ export type {
 } from './build.js';
 
 export type {
+  StepEditAbilityLoadedPayload,
+  StepEditContentDeltaPayload,
+  StepEditDraftReadyPayload,
+  StepEditDraftSummary,
+  StepEditEvent,
+  StepEditEventKind,
+  StepEditFailedPayload,
+  StepEditHeartbeatPayload,
+  StepEditModelNoticePayload,
+  StepEditPausedPayload,
+  StepEditPhase,
+  StepEditReasoningDeltaPayload,
+  StepEditRepairRoundPayload,
+  StepEditRoundStartedPayload,
+  StepEditSettledPayload,
+  StepEditStagePayload,
+  StepEditStoppedPayload,
+  StepEditStreamEvent,
+  StepEditTask,
+  StepEditTaskStatus,
+  StepEditValidationPayload,
+} from './step-edit.js';
+
+export type {
   StepControlCommand,
   StepControlCommandKind,
   StepCheckpointKind,

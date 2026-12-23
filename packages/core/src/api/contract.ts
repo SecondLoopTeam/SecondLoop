@@ -303,6 +303,16 @@ export interface MutateWorkbenchRequest {
   dryRun?: boolean;
   /** Shown in the undo stack so an operator can tell an agent's edit from their own. */
   label?: string;
+  /**
+   * Who is asking for this batch (Issue #82 §2).
+   *
+   * `'user'` (the default, and what every pre-#82 client sends) is the operator's own canvas
+   * edit. `'agent'` marks a single-step AI proposal, so the apply path can enforce the same
+   * `user_selected` model protection / public-step provenance gate that the agent's own
+   * proposal path runs — otherwise a client could bypass it by posting the mutations directly.
+   * Optional so existing callers keep compiling and behave exactly as before.
+   */
+  origin?: 'agent' | 'user';
 }
 
 export interface MutateWorkbenchResponse {
