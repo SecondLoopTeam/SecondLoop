@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AuthWallEvidence } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
+import { AuthWallEvidenceSummary } from './AuthWallEvidenceSummary.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { LIVE_VIEW_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
@@ -45,6 +47,8 @@ export interface BrowserLiveViewModalProps {
   busy: boolean;
   error: string | null;
   savingLabel: string;
+  /** Issue #112: desensitised auth-wall verdict summary rendered inside this modal's dialog. */
+  authWallEvidence?: AuthWallEvidence;
   onRefresh(): void;
   onAbort(): void;
   onSave(): void;
@@ -249,6 +253,11 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
           >
             {props.guidance}
           </p>
+          {props.authWallEvidence === undefined ? null : (
+            <div className="mb-2 shrink-0" data-live-view-evidence-slot="true">
+              <AuthWallEvidenceSummary evidence={props.authWallEvidence} />
+            </div>
+          )}
           <div className="flex shrink-0 items-center justify-between gap-3 rounded-t-xl border border-b-0 border-border bg-surface-sunken/60 px-3.5 py-2">
             <div className="flex h-7 min-w-0 flex-1 items-center gap-2 overflow-hidden truncate rounded-lg border border-border bg-surface px-2.5">
               <Icon name="verified_user" size={14} className="shrink-0 text-success" />

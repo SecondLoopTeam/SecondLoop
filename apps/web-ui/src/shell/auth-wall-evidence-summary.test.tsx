@@ -131,6 +131,57 @@ describe('Issue #112 authWallEvidenceFormat whitelist formatter', () => {
     expect(formatAuthWallEvidenceRows(raw)?.length).toBeLessThanOrEqual(6);
   });
 
+  it('P1-5: drops dirty modelId/screenshotHash tokens but keeps digit-free valid IDs and strict hex hashes', () => {
+    const dirty = {
+      ...baseEvidence({
+        vision: {
+          requested: true,
+          state: 'done',
+          verdict: 'wall',
+          modelId: 'model 泄漏 secret-token',
+          screenshotHash: 'zzzzzzzzzzzzzzzz',
+        },
+      }),
+    } as AuthWallEvidence;
+    const dirtyView = formatAuthWallEvidence(dirty);
+    const dirtyText = dirtyView!.rows.map((row) => `${row.label}：${row.value}`).join('\n');
+    expect(dirtyText).not.toContain('secret');
+    expect(dirtyText).not.toContain('泄漏');
+    expect(dirtyText).not.toContain('zzzzzzzz');
+    expect(dirtyText).not.toContain('模型');
+    expect(dirtyText).not.toContain('截图指纹');
+
+    const shortHash = formatAuthWallEvidence(
+      baseEvidence({
+        vision: {
+          requested: true,
+          state: 'done',
+          verdict: 'wall',
+          modelId: 'o1',
+          screenshotHash: 'abc123',
+        },
+      }),
+    )!;
+    const shortText = shortHash.rows.map((row) => `${row.label}：${row.value}`).join('\n');
+    expect(shortText).toContain('模型 o1');
+    expect(shortText).not.toContain('截图指纹');
+
+    const valid = formatAuthWallEvidence(
+      baseEvidence({
+        vision: {
+          requested: true,
+          state: 'done',
+          verdict: 'wall',
+          modelId: 'deepseek-flash',
+          screenshotHash: 'a1b2c3d4e5f60718',
+        },
+      }),
+    )!;
+    const validText = valid.rows.map((row) => `${row.label}：${row.value}`).join('\n');
+    expect(validText).toContain('模型 deepseek-flash');
+    expect(validText).toContain('截图指纹 a1b2c3d4e5f60718');
+  });
+
   it('returns null without evidence', () => {
     expect(formatAuthWallEvidence(undefined)).toBeNull();
     expect(formatAuthWallEvidence(null)).toBeNull();

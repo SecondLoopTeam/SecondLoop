@@ -86,6 +86,8 @@ export interface AuthWallAdjudicatorOptions {
 
 export interface AuthWallAdjudicator {
   adjudicate(request: AuthWallAdjudicationRequest): Promise<AuthWallAdjudicationResult>;
+  /** Issue #112 P2-6: release all in-memory state for a finished browser session. */
+  clearSession(sessionId: string): void;
 }
 
 const VISION_PROMPT =
@@ -99,6 +101,7 @@ interface SessionAdjudicatorState {
   stepCounts: Map<string, number>;
   lastByUrl: Map<string, number>;
   cache: Map<string, AuthWallAdjudicationResult>;
+  inFlight: Map<string, Promise<AuthWallAdjudicationResult>>;
   unsupported: boolean;
 }
 
@@ -232,6 +235,20 @@ function errorKindForFailure(error: unknown): {
   return { errorKind: 'model_error', unsupportedVision: false };
 }
 
+function normalizeAdjudicationUrl(raw: string): string {
+  const text = String(raw ?? '').trim();
+  if (text === '') return '';
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return (text.split(/[?#]/u)[0] ?? '').slice(0, 512);
+  }
+}
+
 export function createAuthWallAdjudicator(
   options: AuthWallAdjudicatorOptions,
 ): AuthWallAdjudicator {
@@ -251,6 +268,7 @@ export function createAuthWallAdjudicator(
         stepCounts: new Map(),
         lastByUrl: new Map(),
         cache: new Map(),
+        inFlight: new Map(),
         unsupported: false,
       };
       states.set(sessionId, state);
@@ -273,9 +291,14 @@ export function createAuthWallAdjudicator(
   }
 
   return {
+    clearSession(sessionId: string): void {
+      states.delete(sessionId);
+    },
+
     async adjudicate(request: AuthWallAdjudicationRequest): Promise<AuthWallAdjudicationResult> {
       const state = stateFor(request.sessionId);
-      const cacheKey = `${request.url}\u0000${request.screenshotHash}`;
+      const normalizedUrl = normalizeAdjudicationUrl(request.url) || request.url;
+      const cacheKey = `${normalizedUrl}\u0000${request.screenshotHash}`;
       if (state.unsupported) {
         return {
           blocking: 'unknown',
@@ -290,6 +313,10 @@ export function createAuthWallAdjudicator(
       if (cached !== undefined) {
         return { ...cached, cached: true };
       }
+      const existingFlight = state.inFlight.get(cacheKey);
+      if (existingFlight !== undefined) {
+        return await existingFlight;
+      }
       const stepKey = request.stepKey ?? request.sessionId;
       const stepCount = state.stepCounts.get(stepKey) ?? 0;
       if (stepCount >= maxPerStep || state.total >= maxPerSession) {
@@ -302,8 +329,8 @@ export function createAuthWallAdjudicator(
         };
       }
       const nowMs = now();
-      const lastAt = state.lastByUrl.get(request.url);
-      if (lastAt !== undefined && nowMs - lastAt < minIntervalMs) {
+      const previousLastAt = state.lastByUrl.get(normalizedUrl);
+      if (previousLastAt !== undefined && nowMs - previousLastAt < minIntervalMs) {
         return {
           blocking: 'unknown',
           confidence: 'low',
@@ -312,141 +339,182 @@ export function createAuthWallAdjudicator(
           screenshotHash: request.screenshotHash,
         };
       }
-
-      let resolved: AuthWallAdjudicatorResolvedModel | null;
-      try {
-        resolved = await options.resolveModel();
-      } catch {
-        return {
-          blocking: 'unknown',
-          confidence: 'low',
-          state: 'error',
-          errorKind: 'model_error',
-          screenshotHash: request.screenshotHash,
-        };
-      }
-      if (resolved === null) {
-        return {
-          blocking: 'unknown',
-          confidence: 'low',
-          state: 'error',
-          errorKind: 'model_error',
-          screenshotHash: request.screenshotHash,
-        };
-      }
-
+      // P1-2: reserve the budget/throttle slots synchronously BEFORE the first await.
       state.total += 1;
       state.stepCounts.set(stepKey, stepCount + 1);
-      state.lastByUrl.set(request.url, nowMs);
-      const startedAt = Date.now();
-      const modelId = resolved.target.modelKey || resolved.target.modelId;
-      const mimeType =
-        request.mimeType === undefined || request.mimeType === ''
-          ? 'image/jpeg'
-          : request.mimeType;
-      const controller = new AbortController();
-      const callerSignal = request.signal;
-      const onCallerAbort = (): void => controller.abort();
-      if (callerSignal !== undefined) {
-        if (callerSignal.aborted) controller.abort();
-        else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-      }
-      const effectiveTimeout = Math.max(1, request.timeoutMs ?? timeoutMs);
-      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
-
-      let text = '';
-      let tokensIn: number | undefined;
-      let tokensOut: number | undefined;
-      let completed = false;
-      let failure: AuthWallAdjudicationResult | undefined;
-
-      const consume = async (): Promise<AuthWallAdjudicationResult | null> => {
-        const frames = options.transport.stream(resolved.target, resolved.secret, {
-          messages: [
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: VISION_PROMPT },
-                {
-                  type: 'image_url',
-                  image_url: { url: `data:${mimeType};base64,${request.screenshotBase64}` },
-                },
-              ],
-            },
-          ],
-          temperature: 0,
-          reasoningEffort: lowestTier(resolved.target.capabilities.reasoning),
-          signal: controller.signal,
-          timeoutMs: effectiveTimeout,
-        });
-        for await (const frame of frames as AsyncIterable<TransportFrame>) {
-          if (frame.type === 'text') {
-            text += frame.delta;
-            const complete = extractCompleteJsonObject(text);
-            if (complete !== null) {
-              return parseAdjudicationJson(complete);
-            }
-          } else if (frame.type === 'usage') {
-            if (typeof frame.promptTokens === 'number') tokensIn = frame.promptTokens;
-            if (typeof frame.completionTokens === 'number') tokensOut = frame.completionTokens;
-          }
+      state.lastByUrl.set(normalizedUrl, nowMs);
+      const releaseReservation = (): void => {
+        const currentStep = state.stepCounts.get(stepKey) ?? 1;
+        if (currentStep <= 1) state.stepCounts.delete(stepKey);
+        else state.stepCounts.set(stepKey, currentStep - 1);
+        state.total = Math.max(0, state.total - 1);
+        if (state.lastByUrl.get(normalizedUrl) === nowMs) {
+          if (previousLastAt === undefined) state.lastByUrl.delete(normalizedUrl);
+          else state.lastByUrl.set(normalizedUrl, previousLastAt);
         }
-        return null;
       };
 
-      try {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutTimer = setTimeout(() => {
-            controller.abort();
-            reject(Object.assign(new Error('auth wall vision timeout'), { name: 'TimeoutError' }));
-          }, effectiveTimeout);
-        });
-        const streamPromise = consume().then((value) => {
-          completed = true;
-          return value;
-        });
-        const raced = await Promise.race([streamPromise, timeoutPromise]);
-        if (raced !== null) {
-          failure = raced;
-        } else {
-          failure = parseAdjudicationJson(text);
-        }
-      } catch (error) {
-        if (completed === false) {
-          const classified = errorKindForFailure(error);
-          failure = {
+      const run = (async (): Promise<AuthWallAdjudicationResult> => {
+        let resolved: AuthWallAdjudicatorResolvedModel | null;
+        try {
+          resolved = await options.resolveModel();
+        } catch {
+          releaseReservation();
+          return {
             blocking: 'unknown',
             confidence: 'low',
-            state: classified.errorKind === 'unsupported' ? 'unsupported' : 'error',
-            errorKind: classified.errorKind,
-            ...(classified.unsupportedVision ? { unsupportedVision: true } : {}),
+            state: 'error',
+            errorKind: 'model_error',
+            screenshotHash: request.screenshotHash,
           };
         }
-      } finally {
-        if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-        if (callerSignal !== undefined) callerSignal.removeEventListener('abort', onCallerAbort);
-      }
+        if (resolved === null) {
+          releaseReservation();
+          return {
+            blocking: 'unknown',
+            confidence: 'low',
+            state: 'error',
+            errorKind: 'model_error',
+            screenshotHash: request.screenshotHash,
+          };
+        }
+        const modelId = resolved.target.modelKey || resolved.target.modelId;
+        // P1-7: never send an image to a model that explicitly declares text-only vision.
+        if (resolved.target.capabilities.vision === 'false') {
+          releaseReservation();
+          state.unsupported = true;
+          return {
+            blocking: 'unknown',
+            confidence: 'low',
+            state: 'unsupported',
+            errorKind: 'unsupported',
+            unsupportedVision: true,
+            modelId,
+            screenshotHash: request.screenshotHash,
+          };
+        }
+        const startedAt = Date.now();
+        const mimeType =
+          request.mimeType === undefined || request.mimeType === ''
+            ? 'image/jpeg'
+            : request.mimeType;
+        const controller = new AbortController();
+        const callerSignal = request.signal;
+        const onCallerAbort = (): void => controller.abort();
+        if (callerSignal !== undefined) {
+          if (callerSignal.aborted) controller.abort();
+          else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+        const effectiveTimeout = Math.max(1, request.timeoutMs ?? timeoutMs);
+        let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      const base: AuthWallAdjudicationResult = failure ?? {
-        blocking: 'unknown',
-        confidence: 'low',
-        state: 'error',
-        errorKind: 'other',
-      };
-      const result: AuthWallAdjudicationResult = {
-        ...base,
-        modelId,
-        screenshotHash: request.screenshotHash,
-        latencyMs,
-        ...(tokensIn === undefined ? {} : { tokensIn }),
-        ...(tokensOut === undefined ? {} : { tokensOut }),
-      };
-      if (result.unsupportedVision === true || result.errorKind === 'unsupported') {
-        state.unsupported = true;
+        let text = '';
+        let tokensIn: number | undefined;
+        let tokensOut: number | undefined;
+        let completed = false;
+        let failure: AuthWallAdjudicationResult | undefined;
+
+        const consume = async (): Promise<AuthWallAdjudicationResult | null> => {
+          const frames = options.transport.stream(resolved.target, resolved.secret, {
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: VISION_PROMPT },
+                  {
+                    type: 'image_url',
+                    image_url: { url: `data:${mimeType};base64,${request.screenshotBase64}` },
+                  },
+                ],
+              },
+            ],
+            temperature: 0,
+            reasoningEffort: lowestTier(resolved.target.capabilities.reasoning),
+            signal: controller.signal,
+            timeoutMs: effectiveTimeout,
+          });
+          for await (const frame of frames as AsyncIterable<TransportFrame>) {
+            if (frame.type === 'text') {
+              text += frame.delta;
+              const complete = extractCompleteJsonObject(text);
+              if (complete !== null) {
+                // P1-8: early stop must cancel the upstream stream immediately.
+                if (!controller.signal.aborted) controller.abort();
+                return parseAdjudicationJson(complete);
+              }
+            } else if (frame.type === 'usage') {
+              if (typeof frame.promptTokens === 'number') tokensIn = frame.promptTokens;
+              if (typeof frame.completionTokens === 'number') tokensOut = frame.completionTokens;
+            }
+          }
+          return null;
+        };
+
+        try {
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timeoutTimer = setTimeout(() => {
+              controller.abort();
+              reject(Object.assign(new Error('auth wall vision timeout'), { name: 'TimeoutError' }));
+            }, effectiveTimeout);
+          });
+          void timeoutPromise.catch(() => undefined);
+          const streamPromise = consume().then((value) => {
+            completed = true;
+            return value;
+          });
+          // P0-2: absorb a late rejection from the losing stream promise (especially an
+          // AbortError raised after the timeout already aborted the transport).
+          void streamPromise.catch(() => undefined);
+          const raced = await Promise.race([streamPromise, timeoutPromise]);
+          if (raced !== null) {
+            failure = raced;
+          } else {
+            failure = parseAdjudicationJson(text);
+          }
+        } catch (error) {
+          if (completed === false) {
+            const classified = errorKindForFailure(error);
+            failure = {
+              blocking: 'unknown',
+              confidence: 'low',
+              state: classified.errorKind === 'unsupported' ? 'unsupported' : 'error',
+              errorKind: classified.errorKind,
+              ...(classified.unsupportedVision ? { unsupportedVision: true } : {}),
+            };
+          }
+        } finally {
+          if (!controller.signal.aborted) controller.abort();
+          if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+          if (callerSignal !== undefined) callerSignal.removeEventListener('abort', onCallerAbort);
+        }
+
+        const latencyMs = Math.max(0, Date.now() - startedAt);
+        const base: AuthWallAdjudicationResult = failure ?? {
+          blocking: 'unknown',
+          confidence: 'low',
+          state: 'error',
+          errorKind: 'other',
+        };
+        const result: AuthWallAdjudicationResult = {
+          ...base,
+          modelId,
+          screenshotHash: request.screenshotHash,
+          latencyMs,
+          ...(tokensIn === undefined ? {} : { tokensIn }),
+          ...(tokensOut === undefined ? {} : { tokensOut }),
+        };
+        if (result.unsupportedVision === true || result.errorKind === 'unsupported') {
+          state.unsupported = true;
+        }
+        cacheResult(state, cacheKey, result);
+        return result;
+      })();
+      state.inFlight.set(cacheKey, run);
+      try {
+        return await run;
+      } finally {
+        if (state.inFlight.get(cacheKey) === run) state.inFlight.delete(cacheKey);
       }
-      cacheResult(state, cacheKey, result);
-      return result;
     },
   };
 }

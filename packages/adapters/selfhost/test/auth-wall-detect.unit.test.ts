@@ -880,3 +880,54 @@ describe('Issue #112 — sensitive screenshot mask selectors shared by L3b', () 
     expect(SENSITIVE_SCREENSHOT_MASK_SELECTORS).toContain('[class*="api-key" i]');
   });
 });
+
+
+describe('Issue #112 review rework — frameUrl sanitising and phone/SMS boundaries', () => {
+  it('P2-2: detectAuthWallInFrames sanitises credentials/query/fragment on login_wall frameUrl', () => {
+    const verdict = detectAuthWallInFrames([
+      {
+        url: 'https://user:secret@passport.example.com/login?token=abc#frag',
+        title: '登录',
+        text: '请登录后继续',
+      },
+    ]);
+    expect(verdict?.kind).toBe('login_wall');
+    expect(verdict?.frameUrl).toBe('https://passport.example.com/login');
+    expect(verdict?.frameUrl).not.toContain('secret');
+    expect(verdict?.frameUrl).not.toContain('token');
+    expect(verdict?.frameUrl).not.toContain('frag');
+  });
+
+  it('P2-3: a captcha-like class on an SMS-code input does not steal it from phone+SMS recognition', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="tel" placeholder="手机号" />' +
+        '<input class="verify-box" name="smsCode" placeholder="验证码" />' +
+        '<button>获取验证码</button></div>',
+    );
+    const wall = detectAuthWall('https://example.com/feed');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.signals).toContain('phone-sms-input');
+    expect(wall?.signals).not.toContain('captcha:widget');
+  });
+
+  it('P2-3: non-text/search inputs never count as phone+SMS auth controls', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="search" placeholder="搜索手机号" />' +
+        '<button>获取验证码</button><p>登录</p></div>',
+    );
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
+
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="checkbox" name="phone" />' +
+        '<input type="hidden" name="smsCode" />' +
+        '<button>获取验证码</button><p>登录</p></div>',
+    );
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
+  });
+});

@@ -1,4 +1,4 @@
-import type { AuthWallEvidence } from '@secondloop/core';
+import { sanitizeAuthWallEvidence, type AuthWallEvidence } from '@secondloop/core';
 
 /**
  * Issue #112 UI: whitelist-only Chinese formatter for the sanitised auth-wall evidence.
@@ -147,11 +147,58 @@ const VISION_ERROR_ZH: Record<string, string> = {
 
 const VISION_BLOCKING_VERDICTS = new Set(['wall', 'auth_wall', 'login_wall', 'yes']);
 
-function safeToken(value: unknown, maxLength: number): string | undefined {
+const SENSITIVE_TOKEN_RE =
+  /(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|cookie|authorization|auth|bearer|session(?:id)?|otp|credential|e-?mail|phone|mobile|密码|密钥|令牌|验证码|凭证)/i;
+
+/** Strict hex fingerprint; anything else (prose, URL, forged token) is dropped. */
+function safeHashToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const cleaned = value.replace(/[\u0000-\u001f\u007f\s]+/gu, ' ').trim();
-  if (cleaned === '') return undefined;
-  return cleaned.slice(0, maxLength);
+  const trimmed = value.trim();
+  if (!/^[a-fA-F0-9]{16,128}$/.test(trimmed)) return undefined;
+  if (SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** Contract-style model id whitelist, repeated defensively at the UI boundary. */
+function safeModelId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.length < 2 || trimmed.length > 64) return undefined;
+  const prose = new Set([
+    'please',
+    'the',
+    'this',
+    'that',
+    'your',
+    'you',
+    'to',
+    'in',
+    'on',
+    'of',
+    'for',
+    'with',
+    'from',
+    'and',
+    'or',
+    'is',
+    'are',
+    'be',
+    'my',
+    'me',
+    'log',
+    'sign',
+    'account',
+    'private',
+    'page',
+  ]);
+  if (/[._:-]/.test(trimmed)) {
+    if (!/^[a-z0-9]+(?:[._:-][a-z0-9]+)+$/.test(trimmed)) return undefined;
+    if (trimmed.split(/[._:-]/).some((segment) => prose.has(segment))) return undefined;
+  } else if (!/^[a-z]{1,3}\d{1,3}$/.test(trimmed)) {
+    return undefined;
+  }
+  if (SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 function percent(value: unknown): string | undefined {
@@ -173,21 +220,25 @@ export function formatAuthWallEvidence(
   evidence: AuthWallEvidence | null | undefined,
 ): AuthWallEvidenceView | null {
   if (evidence === null || evidence === undefined || typeof evidence !== 'object') return null;
+  // P1-5: never trust a hand-edited payload; run the core whitelist sanitizer first so dirty
+  // modelId/screenshotHash/prose/credentials are dropped before any DOM mapping.
+  const sanitized = sanitizeAuthWallEvidence(evidence as unknown);
+  if (sanitized === undefined) return null;
   const rows: AuthWallEvidenceRow[] = [];
   let alert = false;
 
-  const kind = enumLabel(KIND_ZH, evidence.kind) ?? '未知拦截';
-  const confidence = enumLabel(CONFIDENCE_ZH, evidence.confidence);
+  const kind = enumLabel(KIND_ZH, sanitized.kind) ?? '未知拦截';
+  const confidence = enumLabel(CONFIDENCE_ZH, sanitized.confidence);
   rows.push({
     key: 'kind',
     label: '拦截类型',
     value: confidence === undefined ? kind : `${kind}（${confidence}）`,
   });
 
-  const detector = enumLabel(DETECTOR_ZH, evidence.detector) ?? '规则判定';
+  const detector = enumLabel(DETECTOR_ZH, sanitized.detector) ?? '规则判定';
   rows.push({ key: 'detector', label: '判定来源', value: detector });
 
-  const candidate = evidence.candidate;
+  const candidate = sanitized.candidate;
   if (candidate !== undefined && candidate !== null && typeof candidate === 'object') {
     const coverageParts: string[] = [];
     const viewport = percent(candidate.viewportRatio);
@@ -214,7 +265,7 @@ export function formatAuthWallEvidence(
     }
   }
 
-  const lazy = evidence.lazy;
+  const lazy = sanitized.lazy;
   if (lazy !== undefined && lazy !== null && typeof lazy === 'object') {
     const triggerParts: string[] = [];
     if (Array.isArray(lazy.triggers)) {
@@ -249,7 +300,7 @@ export function formatAuthWallEvidence(
     }
   }
 
-  const dismiss = evidence.dismiss;
+  const dismiss = sanitized.dismiss;
   if (dismiss !== undefined && dismiss !== null && typeof dismiss === 'object') {
     const outcome = enumLabel(DISMISS_OUTCOME_ZH, dismiss.outcome) ?? '状态未知';
     const reason = enumLabel(DISMISS_REASON_ZH, dismiss.reasonCode);
@@ -271,7 +322,7 @@ export function formatAuthWallEvidence(
     });
   }
 
-  const vision = evidence.vision;
+  const vision = sanitized.vision;
   if (vision !== undefined && vision !== null && typeof vision === 'object') {
     const state = enumLabel(VISION_STATE_ZH, vision.state) ?? '状态未知';
     const verdict = enumLabel(VISION_VERDICT_ZH, vision.verdict);
@@ -282,9 +333,9 @@ export function formatAuthWallEvidence(
         vision.confidence >= 0.85 ? '高' : vision.confidence >= 0.45 ? '中' : '低';
       parts.push(`置信度：${confidenceLabel}`);
     }
-    const modelId = safeToken(vision.modelId, 40);
+    const modelId = safeModelId(vision.modelId);
     if (modelId !== undefined) parts.push(`模型 ${modelId}`);
-    const hash = safeToken(vision.screenshotHash, 16);
+    const hash = safeHashToken(vision.screenshotHash);
     if (hash !== undefined) parts.push(`截图指纹 ${hash}`);
     const error = enumLabel(VISION_ERROR_ZH, vision.errorKind);
     if (error !== undefined) parts.push(`原因：${error}`);

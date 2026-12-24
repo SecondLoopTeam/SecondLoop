@@ -348,7 +348,20 @@ describe('Issue #112 BrowserLoginDrawer auth-wall evidence summary', () => {
     expect(withEvidence.container.textContent).toContain('拦截判定摘要');
     expect(withEvidence.container.textContent).toContain('点击目标被遮挡');
     expect(withEvidence.container.textContent).toContain('关闭后遮挡仍存在');
-    expect(withEvidence.container.querySelector('dl[aria-label="拦截判定摘要"]')).not.toBeNull();
+    const dialog = withEvidence.container.querySelector('[role="dialog"][aria-modal="true"]');
+    expect(dialog).not.toBeNull();
+    // P1-6: summary must render inside the live-view dialog/focus-trap, in a compact collapsible slot.
+    const slot = dialog!.querySelector('[data-live-view-evidence-slot="true"]');
+    expect(slot).not.toBeNull();
+    expect(slot!.closest('[aria-modal="true"]')).toBe(dialog);
+    expect(slot!.querySelector('dl[aria-label="拦截判定摘要"]')).not.toBeNull();
+    expect(slot!.querySelector('button[aria-expanded="true"]')).not.toBeNull();
+    expect(withEvidence.container.querySelector('[data-live-view-evidence-slot="true"]')).toBe(slot);
+    expect(
+      Array.from(withEvidence.container.querySelectorAll('[data-auth-wall-evidence="true"]')).every(
+        (node) => node.closest('[aria-modal="true"]') === dialog,
+      ),
+    ).toBe(true);
     // Existing login controls still work alongside the summary.
     await act(async () => {
       buttonByText(withEvidence.container, '我已完成登录，继续运行').click();

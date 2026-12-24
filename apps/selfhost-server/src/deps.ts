@@ -1039,8 +1039,12 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       imageModel: config.imageModel,
     },
   });
-  // Issue #112 L3b: the visual adjudicator reuses the shared model transport and the current
-  // step / default agent model (no new ProviderRole). The gateway gates kind/capability/budget.
+  // Issue #112 L3b: the visual adjudicator reuses the shared model transport and the default
+  // LLM role (no new ProviderRole). The gateway gates kind/capability/budget.
+  // Residual limitation (P1-7): browser MCP tokens carry no per-step model ref and executors.ts
+  // is out of scope for this change, so a step-level override cannot be observed here; the
+  // adjudicator resolves `default:llm`, and returns `unsupported` without calling the model when
+  // that model declares `capabilities.vision === 'false'`.
   const authWallAdjudicator = createAuthWallAdjudicator({
     transport: modelTransport,
     resolveModel: async () => {
@@ -1463,6 +1467,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // not touch the T0 `onCheckpointWaiting` projection below.
     persistAuthWallEvidence: (sessionId, evidence) =>
       browserProvider.persistAuthWallEvidence(sessionId, evidence),
+    // Issue #112 P2-6: clear the shared adjudicator's per-session state when the container ends.
+    clearAuthWallAdjudicatorSession: (sessionId) => authWallAdjudicator.clearSession(sessionId),
     // Issue #112 L3b: on-demand visual review of high-ambiguity edge candidates only; failures
     // and unsupported models degrade to rules without throwing.
     adjudicateAuthWall: (request) => authWallAdjudicator.adjudicate(request),

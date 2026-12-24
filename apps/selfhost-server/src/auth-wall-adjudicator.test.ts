@@ -136,6 +136,8 @@ describe('Issue #112 L3b auth-wall visual adjudicator', () => {
     ]);
     expect(sent.temperature).toBe(0);
     expect(sent.timeoutMs).toBe(4_000);
+    // P1-8: the upstream request signal is aborted before returning on complete JSON.
+    expect(sent.signal?.aborted).toBe(true);
   });
 
   it('normalises optional fields and truncates reason to <=20 chars; malformed JSON degrades to parse_error', async () => {
@@ -297,5 +299,170 @@ describe('Issue #112 L3b auth-wall visual adjudicator', () => {
     );
     expect(again.cached).toBeUndefined();
     expect(stub.requests).toHaveLength(4);
+  });
+});
+
+
+describe('Issue #112 review rework adjudicator hardening', () => {
+  it('P1-7: returns unsupported without calling transport.stream when the resolved model declares vision=false', async () => {
+    let resolveCalls = 0;
+    const stub = transportWith(() => textFrames(['{"blocking":"no","confidence":"high"}']));
+    const textOnly = target({
+      capabilities: {
+        ...target().capabilities,
+        vision: 'false',
+      },
+    });
+    const adjudicator = createAuthWallAdjudicator({
+      transport: stub.transport,
+      resolveModel: async () => {
+        resolveCalls += 1;
+        return { target: textOnly, secret };
+      },
+    });
+    const first = await adjudicator.adjudicate(request());
+    expect(first.state).toBe('unsupported');
+    expect(first.errorKind).toBe('unsupported');
+    expect(first.unsupportedVision).toBe(true);
+    expect(stub.requests).toHaveLength(0);
+    const second = await adjudicator.adjudicate(
+      request({ url: 'https://example.com/other', screenshotHash: 'bbbbbbbbbbbbbbbb' }),
+    );
+    expect(second.state).toBe('unsupported');
+    expect(resolveCalls).toBe(1);
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  it('P0-2: absorbs an async AbortError from the losing stream promise after timeout (no unhandled rejection)', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let seenSignal: AbortSignal | undefined;
+      const stub = transportWith((req) => {
+        seenSignal = req.signal;
+        return (async function* () {
+          await new Promise<void>((resolve) => {
+            if (req.signal?.aborted) resolve();
+            else req.signal?.addEventListener('abort', () => setTimeout(resolve, 10), { once: true });
+          });
+          throw Object.assign(new Error('stream aborted after timeout'), { name: 'AbortError' });
+        })();
+      });
+      const adjudicator = createAuthWallAdjudicator({
+        transport: stub.transport,
+        resolveModel: async () => ({ target: target(), secret }),
+        timeoutMs: 20,
+      });
+      const result = await adjudicator.adjudicate(request());
+      expect(result.state).toBe('error');
+      expect(result.errorKind).toBe('timeout');
+      expect(seenSignal?.aborted).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('P1-2: reserves per-step budget synchronously before the first await (concurrent calls capped at 3)', async () => {
+    const stub = transportWith(() =>
+      textFrames(['{"blocking":"no","confidence":"high","reason":"none"}']),
+    );
+    const adjudicator = createAuthWallAdjudicator({
+      transport: stub.transport,
+      resolveModel: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { target: target(), secret };
+      },
+    });
+    const urls = ['a', 'b', 'c', 'd', 'e'];
+    const results = await Promise.all(
+      urls.map((name, i) =>
+        adjudicator.adjudicate(
+          request({
+            stepKey: 'step-concurrent',
+            url: `https://${name}.test/page`,
+            screenshotHash: String(i).repeat(16),
+            sessionId: 'sess-concurrent',
+          }),
+        ),
+      ),
+    );
+    expect(stub.requests).toHaveLength(3);
+    expect(results.filter((result) => result.state === 'budget')).toHaveLength(2);
+  });
+
+  it('P1-2: deduplicates in-flight requests with the same (session, normalised url, screenshotHash)', async () => {
+    let resolveCalls = 0;
+    const stub = transportWith(() =>
+      textFrames(['{"blocking":"no","confidence":"high","reason":"none"}']),
+    );
+    const adjudicator = createAuthWallAdjudicator({
+      transport: stub.transport,
+      resolveModel: async () => {
+        resolveCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return { target: target(), secret };
+      },
+    });
+    const first = adjudicator.adjudicate(
+      request({ url: 'https://a.test/page?one=1', screenshotHash: 'aaaaaaaaaaaaaaaa' }),
+    );
+    const second = adjudicator.adjudicate(
+      request({ url: 'https://a.test/page?two=2', screenshotHash: 'aaaaaaaaaaaaaaaa' }),
+    );
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(resolveCalls).toBe(1);
+    expect(stub.requests).toHaveLength(1);
+    expect(r1.state).toBe('done');
+    expect(r2.state).toBe('done');
+  });
+
+  it('P2-6: clearSession releases per-session budget and unsupported latch state', async () => {
+    const stub = transportWith(() => {
+      throw Object.assign(new Error('unsupported image input'), {
+        statusCode: 422,
+        responseBody: 'model does not support image input',
+      });
+      return textFrames([]);
+    });
+    const adjudicator = createAuthWallAdjudicator({
+      transport: stub.transport,
+      resolveModel: async () => ({ target: target(), secret }),
+    });
+    await adjudicator.adjudicate(request());
+    const latched = await adjudicator.adjudicate(
+      request({ url: 'https://example.com/other', screenshotHash: 'bbbbbbbbbbbbbbbb' }),
+    );
+    expect(latched.state).toBe('unsupported');
+    adjudicator.clearSession('sess-1');
+    await adjudicator.adjudicate(
+      request({ url: 'https://example.com/other', screenshotHash: 'bbbbbbbbbbbbbbbb' }),
+    );
+    expect(stub.requests.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('P2-7: normalises URL query/fragment before cache and throttle keys', async () => {
+    let nowMs = 0;
+    const stub = transportWith(() =>
+      textFrames(['{"blocking":"no","confidence":"high","reason":"none"}']),
+    );
+    const adjudicator = createAuthWallAdjudicator({
+      transport: stub.transport,
+      resolveModel: async () => ({ target: target(), secret }),
+      now: () => nowMs,
+    });
+    await adjudicator.adjudicate(
+      request({ url: 'https://a.test/page?secret=1#one', screenshotHash: 'aaaaaaaaaaaaaaaa' }),
+    );
+    nowMs = 1_000;
+    const cached = await adjudicator.adjudicate(
+      request({ url: 'https://a.test/page?other=2#two', screenshotHash: 'aaaaaaaaaaaaaaaa' }),
+    );
+    expect(cached.cached).toBe(true);
+    expect(stub.requests).toHaveLength(1);
   });
 });

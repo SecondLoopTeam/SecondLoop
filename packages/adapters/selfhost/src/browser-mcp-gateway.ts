@@ -383,7 +383,6 @@ export const AUTH_WALL_VISION_MAX_PER_STEP = 3;
 export const AUTH_WALL_VISION_MAX_PER_SESSION = 6;
 export const AUTH_WALL_VISION_MIN_INTERVAL_MS = 3_000;
 export const AUTH_WALL_VISION_CACHE_MAX = 32;
-const AUTH_WALL_MAX_POLLS_UNSET = -1;
 
 /** A deferred non-strong auth-wall candidate kept for L3a action-blocked diagnosis. */
 interface PendingAuthWallCandidate {
@@ -402,7 +401,7 @@ interface PendingAuthWallCandidate {
 export type AuthWallUrgency = 'strong' | 'deferred' | 'none';
 
 export const AUTH_WALL_AUTH_COPY_RE =
-  /请(?:先)?登录|未登录|登录后(?:查看|继续|即可|可见|才能|可查看)|登录查看完整|登录可见|登录以(?:查看|继续)|点击登录|sign\s?in\s+to\s+(?:continue|view|see)|log\s?in\s+to\s+(?:continue|view|see)|please\s+(?:sign|log)\s?in|login\s+required|must\s+be\s+logged\s+in/iu;
+  /请先登录|请(?:先)?登录(?:后|以)|未登录(?:无法|不能|不可)|登录后(?:查看|继续|即可|可见|才能|可查看)|登录查看完整|登录可见|登录以(?:查看|继续)|sign\s?in\s+to\s+(?:continue|view|see)|log\s?in\s+to\s+(?:continue|view|see)|please\s+(?:sign|log)\s?in|login\s+required|must\s+be\s+logged\s+in/iu;
 
 const AUTH_WALL_LOGIN_PATH_RE =
   /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|captcha|challenge)(?:[/?#&=._-]|$)/iu;
@@ -639,6 +638,8 @@ export interface BrowserMcpGatewayOptions {
   ) => Promise<AuthWallAdjudicationResult>;
   /** Optional timeout override for visual adjudication (defaults to 4000ms). */
   authWallVisionTimeoutMs?: number;
+  /** Issue #112 P2-6: clear the shared adjudicator's per-session state when a session ends. */
+  clearAuthWallAdjudicatorSession?: (sessionId: string) => void;
   /**
    * Device-trust TTL for a normal-case export at step teardown (Issue #57 M5). Defaults to seven
    * days; the control plane passes `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS` through it.
@@ -869,6 +870,10 @@ interface GatewaySession {
   authWallVisionStepCalls?: Map<string, number>;
   authWallVisionTotalCalls?: number;
   authWallVisionLastAtByUrl?: Map<string, number>;
+  /** Issue #112 P1-2: same `(url, screenshotHash)` in-flight adjudication dedupe. */
+  authWallVisionInFlight?: Map<string, Promise<AuthWallAdjudicationResult>>;
+  /** Issue #112 P1-2: single-flight guard around one session's block diagnosis/park. */
+  authWallDiagnosisInFlight?: boolean;
   /** Issue #112 L3b: set once the provider rejects image input (400/422 unsupported). */
   authWallVisionUnsupported?: boolean;
   /** Consecutive crash-class tool failures on this page; reset by any non-crash outcome. */
@@ -969,13 +974,20 @@ interface GatewayProviderExtras {
    * mode, outcome, reason) so the gateway records desensitised evidence. Optional so fakes fall
    * back to the boolean `dismissAuthWall`.
    */
-  dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
+  dismissAuthWallDetailed?(
+    sessionId: string,
+    options?: { allowObstruction?: boolean },
+  ): Promise<AuthWallDismissResult>;
   /**
    * Lightweight auth-wall verdict for the live page (Issue #57 M5 recheck). Same detector a full
    * snapshot attaches (main frame + cross-origin iframe fallback) without building the snapshot.
    * Optional so fakes/older providers fall back to the snapshot path.
    */
   detectAuthWallForSession?(sessionId: string): Promise<SelfhostBrowserSnapshot['authWall'] | null>;
+  /** Issue #112 P0-1: no-auth obstruction/promo overlay probe for L3a→L2 clearing. */
+  detectObstructionOverlayForSession?(
+    sessionId: string,
+  ): Promise<SelfhostBrowserSnapshot['authWall'] | null>;
   /**
    * Issue #112 L3b: masked viewport JPEG for visual adjudication (never persisted to disk).
    * Optional so fakes/older providers degrade to rules-only without throwing.
@@ -1640,11 +1652,19 @@ function toolEventDetail(name: string, args: Record<string, unknown>): string {
 
 /** Classify a browser action failure into a stable reason + actionable next step (Issue #26). */
 function classifyBrowserActionError(message: string): { reason: string; nextStep: string } {
+  // P1-3: only genuine occlusion/pointer interception counts as `obscured`. Every provider
+  // `actionError` ends with the generic suggestion "…或先关闭上层弹窗后再试", which is NOT
+  // evidence of occlusion — matching plain `弹窗` turned every detached/timeout failure into
+  // an on-first-failure obscured diagnosis and bypassed the >=2 repeated-failure gate.
+  const obscured =
+    /遮挡|遮罩|被上层弹窗|intercepts?\s+pointer\s+events|pointer\s+events|pointer-events|obscured/i.test(
+      message,
+    );
   const reason = /过期/u.test(message)
     ? 'stale_ref'
-    : /遮挡|弹窗|遮罩/u.test(message)
+    : obscured
       ? 'obscured'
-      : /未找到|不可交互|无法访问|坐标不可得|不可见|不可点击/u.test(message)
+      : /未找到|不可交互|无法访问|坐标不可得|不可见|不可点击|不在可视区域/u.test(message)
         ? 'not_actionable'
         : 'action_failed';
   const nextStep =
@@ -1862,8 +1882,17 @@ const AUTH_WALL_DISMISS_REASON_ZH: Record<string, string> = {
   no_control: '未找到可安全点击的同层关闭控件',
   not_allowed: '安全门禁拒绝自动关闭',
   same_layer_failed: '关闭控件不在同一浮层（疑似嵌套推广条），拒绝点击',
+  no_same_layer_control: '未找到同一浮层内可安全点击的关闭控件',
   click_failed: '自动关闭点击失败',
+  snapshot_failed: '自动关闭后复核页面快照失败',
   settle_timeout: '自动关闭后轮询复核超时，登录浮层仍可能阻断页面',
+  still_present: '自动关闭后遮挡浮层仍然存在',
+  changed_kind: '自动关闭后页面变为其他拦截类型',
+  covered: '遮挡比例仍超过安全阈值',
+  hidden: '目标浮层当前不可见',
+  multiple_candidates: '存在多个候选浮层，无法确定关闭目标',
+  confidence_low: '判定置信度不足，拒绝自动关闭',
+  unsupported: '该拦截类型暂不支持自动关闭',
   other: '自动关闭未生效',
 };
 
@@ -2252,6 +2281,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     session.consecutiveCrashErrors += 1;
     if (session.consecutiveCrashErrors < crashFailThreshold) return undefined;
     sessions.delete(identity);
+    options.clearAuthWallAdjudicatorSession?.(session.sessionId);
     plainEnvByJob.delete(identity);
     for (const [key, pending] of [...pendingInterruptions.entries()]) {
       if (pending.sessionId !== session.sessionId) continue;
@@ -3586,14 +3616,24 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    * `ok: false` distinguishes a detection failure from a genuine “no wall” reading so a throw can
    * never be mistaken for a cleared wall (P1-1).
    */
-  async function detectAuthWallLightForPoll(session: GatewaySession): Promise<{
+  async function detectAuthWallLightForPoll(
+    session: GatewaySession,
+    checkObstruction = false,
+  ): Promise<{
     ok: boolean;
     wall: SelfhostBrowserSnapshot['authWall'] | null;
     snapshot: SelfhostBrowserSnapshot | null;
   }> {
     if (typeof extras.detectAuthWallForSession === 'function') {
       try {
-        const wall = await extras.detectAuthWallForSession(session.sessionId);
+        let wall = await extras.detectAuthWallForSession(session.sessionId);
+        if (
+          (wall === null || wall === undefined) &&
+          checkObstruction &&
+          typeof extras.detectObstructionOverlayForSession === 'function'
+        ) {
+          wall = await extras.detectObstructionOverlayForSession(session.sessionId);
+        }
         return { ok: true, wall: wall ?? null, snapshot: null };
       } catch {
         return { ok: false, wall: null, snapshot: null };
@@ -3601,7 +3641,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
     const snap = await snapshotForAuthWall(session);
     if (snap === null) return { ok: false, wall: null, snapshot: null };
-    return { ok: true, wall: snap.authWall ?? null, snapshot: snap };
+    let wall = snap.authWall ?? null;
+    if (
+      (wall === null || wall === undefined) &&
+      checkObstruction &&
+      typeof extras.detectObstructionOverlayForSession === 'function'
+    ) {
+      wall =
+        (await extras
+          .detectObstructionOverlayForSession(session.sessionId)
+          .catch(() => null)) ?? null;
+    }
+    return { ok: true, wall: wall ?? null, snapshot: snap };
   }
 
   /**
@@ -3609,7 +3660,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    * initial settle (deadline set before settling, P2-4), polling every 100ms; two consecutive
    * successful no-candidate samples mean `cleared`. A failed detection resets the streak (P1-1).
    */
-  async function pollAuthWallCleared(session: GatewaySession): Promise<{
+  async function pollAuthWallCleared(
+    session: GatewaySession,
+    options?: { checkObstruction?: boolean },
+  ): Promise<{
     cleared: boolean;
     polls: number;
     lastSnapshot: SelfhostBrowserSnapshot | null;
@@ -3621,7 +3675,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     let lastSnapshot: SelfhostBrowserSnapshot | null = null;
     while (Date.now() < deadline) {
       polls += 1;
-      const { ok, wall, snapshot } = await detectAuthWallLightForPoll(session);
+      const { ok, wall, snapshot } = await detectAuthWallLightForPoll(
+        session,
+        options?.checkObstruction === true,
+      );
       if (snapshot !== null) lastSnapshot = snapshot;
       if (ok && (wall === null || wall === undefined)) {
         consecutiveClear += 1;
@@ -3652,6 +3709,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     session: GatewaySession,
     authWall: AuthWallInfo,
     url: string,
+    dismissOptions?: { allowObstruction?: boolean },
   ): Promise<SafeDismissAttempt> {
     const signature = authWallSignature(authWall, url);
     session.authWallDismissAttempted ??= new Set<string>();
@@ -3709,7 +3767,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     let detailed: AuthWallDismissResult | undefined;
     if (typeof extras.dismissAuthWallDetailed === 'function') {
       detailed = await extras.dismissAuthWallDetailed
-        .call(provider, session.sessionId)
+        .call(provider, session.sessionId, dismissOptions)
         .catch(() => undefined);
     } else if (typeof extras.dismissAuthWall === 'function') {
       const clicked = await extras.dismissAuthWall
@@ -3734,7 +3792,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       reasonCode: 'click_failed',
     };
     if (dismissed.clicked === true) {
-      const poll = await pollAuthWallCleared(session);
+      const poll = await pollAuthWallCleared(session, {
+        checkObstruction: dismissOptions?.allowObstruction === true,
+      });
       const baseDetail = {
         attempts: dismissed.attempts ?? 1,
         polls: poll.polls,
@@ -4231,6 +4291,70 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return vision;
   }
 
+  /** Strip query/fragment before a URL enters the vision cache, interval key or callback. */
+  function normalizeAuthWallAdjudicationUrl(raw: string): string {
+    const text = String(raw ?? '').trim();
+    if (text === '') return '';
+    try {
+      const parsed = new URL(text);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `${parsed.origin}${parsed.pathname}`;
+      }
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      const cut = text.split(/[?#]/u)[0] ?? '';
+      return cut.slice(0, 512);
+    }
+  }
+
+  function classifyVisionError(error: unknown): AuthWallAdjudicationResult {
+    const name = error instanceof Error ? error.name : '';
+    if (name === 'TimeoutError' || name === 'AbortError') {
+      return {
+        blocking: 'unknown',
+        confidence: 'low',
+        state: 'error',
+        errorKind: 'timeout',
+      };
+    }
+    let unsupported = false;
+    try {
+      unsupported = visionStateForProbeError(error) === 'false';
+    } catch {
+      unsupported = false;
+    }
+    return unsupported
+      ? {
+          blocking: 'unknown',
+          confidence: 'low',
+          state: 'unsupported',
+          errorKind: 'unsupported',
+          unsupportedVision: true,
+        }
+      : {
+          blocking: 'unknown',
+          confidence: 'low',
+          state: 'error',
+          errorKind: 'model_error',
+        };
+  }
+
+  function normalizeVisionOutcome(
+    raw: Partial<AuthWallAdjudicationResult> | null | undefined,
+    screenshotHash: string,
+  ): AuthWallAdjudicationResult {
+    const blocking = raw?.blocking === 'yes' || raw?.blocking === 'no' ? raw.blocking : 'unknown';
+    const confidence =
+      raw?.confidence === 'high' || raw?.confidence === 'medium' ? raw.confidence : 'low';
+    return {
+      ...(raw ?? {}),
+      blocking,
+      confidence,
+      state: raw?.state ?? 'done',
+      screenshotHash: raw?.screenshotHash ?? screenshotHash,
+    };
+  }
+
   async function adjudicateAuthWallWithVision(
     session: GatewaySession,
     claims: BrowserMcpTokenClaims,
@@ -4251,145 +4375,223 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (session.authWallVisionUnsupported === true) {
       return skipped('unsupported', 'unsupported', { unsupportedVision: true });
     }
-    if (typeof extras.screenshotForAdjudication !== 'function') {
+    if (typeof options.adjudicateAuthWall !== 'function') {
       return skipped('skipped');
     }
-    let screenshot: { base64: string; mimeType: string };
-    try {
-      screenshot = await extras.screenshotForAdjudication.call(provider, session.sessionId);
-    } catch {
-      return skipped('error', 'other');
-    }
-    if (typeof screenshot.base64 !== 'string' || screenshot.base64 === '') {
-      return skipped('error', 'other');
-    }
-    const screenshotHash = createHash('sha256')
-      .update(screenshot.base64)
-      .digest('hex')
-      .slice(0, 16);
-    const cache = (session.authWallVisionCache ??= new Map());
-    const cacheKey = `${url}\u0000${screenshotHash}`;
-    const cached = cache.get(cacheKey);
-    if (cached !== undefined) return { ...cached, cached: true };
-    const stepKey = `${claims.workspaceId}|${claims.runId}|${claims.nodeId}|${claims.itemKey ?? ''}|${claims.attempt}`;
-    const stepCalls = (session.authWallVisionStepCalls ??= new Map());
-    const stepCount = stepCalls.get(stepKey) ?? 0;
-    const totalCalls = session.authWallVisionTotalCalls ?? 0;
-    if (stepCount >= AUTH_WALL_VISION_MAX_PER_STEP || totalCalls >= AUTH_WALL_VISION_MAX_PER_SESSION) {
-      return skipped('budget', 'budget', { screenshotHash });
-    }
-    const now = Date.now();
-    const lastByUrl = (session.authWallVisionLastAtByUrl ??= new Map());
-    const lastAt = lastByUrl.get(url);
-    if (lastAt !== undefined && now - lastAt < AUTH_WALL_VISION_MIN_INTERVAL_MS) {
-      return skipped('budget', 'budget', { screenshotHash });
-    }
-    if (typeof options.adjudicateAuthWall !== 'function') {
-      return skipped('skipped', undefined, { screenshotHash });
+    if (typeof extras.screenshotForAdjudication !== 'function') {
+      return skipped('skipped');
     }
     const timeoutMs = Math.max(
       1,
       options.authWallVisionTimeoutMs ?? AUTH_WALL_VISION_TIMEOUT_MS,
     );
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    // P1-2: reserve budget/throttle synchronously, before the first await. A reservation
+    // is rolled back when no model call happens (screenshot failure, cache/in-flight hit).
+    const stepKey = `${claims.workspaceId}|${claims.runId}|${claims.nodeId}|${claims.itemKey ?? ''}|${claims.attempt}`;
+    const stepCalls = (session.authWallVisionStepCalls ??= new Map());
+    const stepCount = stepCalls.get(stepKey) ?? 0;
+    const totalCalls = session.authWallVisionTotalCalls ?? 0;
+    if (stepCount >= AUTH_WALL_VISION_MAX_PER_STEP || totalCalls >= AUTH_WALL_VISION_MAX_PER_SESSION) {
+      return skipped('budget', 'budget');
+    }
+    const normalizedUrl = normalizeAuthWallAdjudicationUrl(url) || url;
+    const now = Date.now();
+    const lastByUrl = (session.authWallVisionLastAtByUrl ??= new Map());
+    const previousLastAt = lastByUrl.get(normalizedUrl);
+    if (previousLastAt !== undefined && now - previousLastAt < AUTH_WALL_VISION_MIN_INTERVAL_MS) {
+      return skipped('budget', 'budget');
+    }
     stepCalls.set(stepKey, stepCount + 1);
     session.authWallVisionTotalCalls = totalCalls + 1;
-    lastByUrl.set(url, now);
-    let result: AuthWallAdjudicationResult;
+    lastByUrl.set(normalizedUrl, now);
+    const releaseReservation = (): void => {
+      const currentStep = stepCalls.get(stepKey) ?? 1;
+      if (currentStep <= 1) stepCalls.delete(stepKey);
+      else stepCalls.set(stepKey, currentStep - 1);
+      const currentTotal = session.authWallVisionTotalCalls ?? 1;
+      session.authWallVisionTotalCalls = Math.max(0, currentTotal - 1);
+      if (lastByUrl.get(normalizedUrl) === now) {
+        if (previousLastAt === undefined) lastByUrl.delete(normalizedUrl);
+        else lastByUrl.set(normalizedUrl, previousLastAt);
+      }
+    };
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(Object.assign(new Error('auth wall vision timeout'), { name: 'TimeoutError' }));
+      }, timeoutMs);
+    });
+    // P0-2: the timeout promise is shared by screenshot + model races; always absorb late
+    // rejections so an abort-triggered rejection can never become an unhandled rejection.
+    void timeoutPromise.catch(() => undefined);
+    const withTimeout = async <T>(work: Promise<T>): Promise<T> => {
+      void work.catch(() => undefined);
+      return await Promise.race([work, timeoutPromise]);
+    };
+
     try {
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          reject(Object.assign(new Error('auth wall vision timeout'), { name: 'TimeoutError' }));
-        }, timeoutMs);
-      });
-      const adjudicatePromise = options.adjudicateAuthWall({
-        sessionId: session.sessionId,
-        stepKey,
-        url,
-        screenshotBase64: screenshot.base64,
-        mimeType: screenshot.mimeType || BROWSER_SCREENSHOT_MIME,
-        screenshotHash,
-        kind: authWall.kind,
-        confidence: authWall.confidence ?? 'medium',
-        ...(authWall.evidence?.candidate?.edge === undefined
-          ? {}
-          : { edge: authWall.evidence.candidate.edge }),
-        ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
-        signals: authWall.signals,
-        signal: controller.signal,
-        timeoutMs,
-      });
-      const raced = await Promise.race([adjudicatePromise, timeoutPromise]);
-      const raw = raced as Partial<AuthWallAdjudicationResult> | null | undefined;
-      const blocking =
-        raw?.blocking === 'yes' || raw?.blocking === 'no' ? raw.blocking : 'unknown';
-      const confidence =
-        raw?.confidence === 'high' || raw?.confidence === 'medium' ? raw.confidence : 'low';
-      result = {
-        ...(raw ?? {}),
-        blocking,
-        confidence,
-        state: raw?.state ?? 'done',
-        screenshotHash: raw?.screenshotHash ?? screenshotHash,
-      };
-    } catch (error) {
-      const name = error instanceof Error ? error.name : '';
-      let unsupported = false;
-      if (name !== 'TimeoutError' && name !== 'AbortError') {
+      let screenshot: { base64: string; mimeType: string };
+      try {
+        const screenshotWork = Promise.resolve().then(() =>
+          extras.screenshotForAdjudication!.call(provider, session.sessionId),
+        );
+        screenshot = await withTimeout(screenshotWork);
+      } catch (error) {
+        releaseReservation();
+        return {
+          ...classifyVisionError(error),
+          screenshotHash: undefined,
+        };
+      }
+      if (typeof screenshot.base64 !== 'string' || screenshot.base64 === '') {
+        releaseReservation();
+        return skipped('error', 'other');
+      }
+      const screenshotHash = createHash('sha256')
+        .update(screenshot.base64)
+        .digest('hex')
+        .slice(0, 16);
+      const cache = (session.authWallVisionCache ??= new Map());
+      const cacheKey = `${normalizedUrl}\u0000${screenshotHash}`;
+      const cached = cache.get(cacheKey);
+      if (cached !== undefined) {
+        releaseReservation();
+        return { ...cached, cached: true };
+      }
+      const inFlight = (session.authWallVisionInFlight ??= new Map());
+      const existingFlight = inFlight.get(cacheKey);
+      if (existingFlight !== undefined) {
+        releaseReservation();
         try {
-          unsupported = visionStateForProbeError(error) === 'false';
-        } catch {
-          unsupported = false;
+          return await withTimeout(existingFlight);
+        } catch (error) {
+          return {
+            ...classifyVisionError(error),
+            screenshotHash,
+          };
         }
       }
-      result =
-        name === 'TimeoutError' || name === 'AbortError'
-          ? {
-              blocking: 'unknown',
-              confidence: 'low',
-              state: 'error',
-              errorKind: 'timeout',
+      const startedAt = Date.now();
+      let result: AuthWallAdjudicationResult;
+      const run = (async (): Promise<AuthWallAdjudicationResult> => {
+        try {
+          const rawWork = Promise.resolve().then(() =>
+            options.adjudicateAuthWall!({
+              sessionId: session.sessionId,
+              stepKey,
+              url: normalizedUrl,
+              screenshotBase64: screenshot.base64,
+              mimeType: screenshot.mimeType || BROWSER_SCREENSHOT_MIME,
               screenshotHash,
-            }
-          : unsupported
-            ? {
-                blocking: 'unknown',
-                confidence: 'low',
-                state: 'unsupported',
-                errorKind: 'unsupported',
-                unsupportedVision: true,
-                screenshotHash,
-              }
-            : {
-                blocking: 'unknown',
-                confidence: 'low',
-                state: 'error',
-                errorKind: 'model_error',
-                screenshotHash,
-              };
+              kind: authWall.kind,
+              confidence: authWall.confidence ?? 'medium',
+              ...(authWall.evidence?.candidate?.edge === undefined
+                ? {}
+                : { edge: authWall.evidence.candidate.edge }),
+              ...(authWall.frameUrl === undefined
+                ? {}
+                : { frameUrl: normalizeAuthWallAdjudicationUrl(authWall.frameUrl) }),
+              signals: authWall.signals,
+              signal: controller.signal,
+              timeoutMs,
+            }),
+          );
+          const raced = await withTimeout(rawWork);
+          return normalizeVisionOutcome(
+            raced as Partial<AuthWallAdjudicationResult> | null | undefined,
+            screenshotHash,
+          );
+        } catch (error) {
+          return {
+            ...classifyVisionError(error),
+            screenshotHash,
+          };
+        }
+      })();
+      inFlight.set(cacheKey, run);
+      try {
+        result = await run;
+      } finally {
+        if (inFlight.get(cacheKey) === run) inFlight.delete(cacheKey);
+      }
+      result = {
+        ...result,
+        modelId: result.modelId,
+        screenshotHash: result.screenshotHash ?? screenshotHash,
+        latencyMs: result.latencyMs ?? Math.max(0, Date.now() - startedAt),
+      };
+      if (
+        result.unsupportedVision === true ||
+        result.errorKind === 'unsupported' ||
+        result.state === 'unsupported'
+      ) {
+        session.authWallVisionUnsupported = true;
+      }
+      if (cache.has(cacheKey)) cache.delete(cacheKey);
+      cache.set(cacheKey, result);
+      while (cache.size > AUTH_WALL_VISION_CACHE_MAX) {
+        const oldest = cache.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      return result;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  /**
+   * Issue #112 P1-1: distinguishes candidates whose obstruction is already confirmed by the
+   * deterministic rules layer (readable auth control / non-iframe weak login wall) from truly
+   * high-ambiguity candidates (large no-control canvas, weak cross-origin iframe) that only
+   * vision can decide. Rules-confirmed candidates must still park with `rules+lazy` when vision
+   * is unavailable or degrades; only `blocking=yes + confidence=high` upgrades to `rules+vision`.
+   */
+  function authWallRulesConfirmBlocking(authWall: AuthWallInfo): boolean {
+    if (authWallHasVisibleAuthControl(authWall)) return true;
     if (
-      result.unsupportedVision === true ||
-      result.errorKind === 'unsupported' ||
-      result.state === 'unsupported'
+      authWall.kind === 'login_wall' &&
+      (authWall.frameUrl === undefined || authWall.frameUrl === '') &&
+      (authWall.confidence ?? 'medium') !== 'low'
     ) {
-      session.authWallVisionUnsupported = true;
+      return true;
     }
-    if (cache.has(cacheKey)) cache.delete(cacheKey);
-    cache.set(cacheKey, result);
-    while (cache.size > AUTH_WALL_VISION_CACHE_MAX) {
-      const oldest = cache.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      cache.delete(oldest);
-    }
-    return result;
+    return false;
   }
 
   async function diagnoseAuthWallOnBlock(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    trigger:
+      | 'obscured_action'
+      | 'repeated_action_failure'
+      | 'extract_empty'
+      | 'auth_copy'
+      | 'obscured_snapshot',
+    detail: {
+      actionFailures?: number;
+      obscuredInteractiveRatio?: number;
+      extractEmpty?: boolean;
+      authCopyMatched?: boolean;
+      url?: string;
+      snapshot?: SelfhostBrowserSnapshot;
+    } = {},
+  ): Promise<AuthWallFlow> {
+    // P1-2: a session runs at most one block diagnosis/park at a time, so concurrent tool
+    // calls cannot both pass the per-candidate cap or publish duplicate checkpoints.
+    if (session.authWallDiagnosisInFlight === true) return { kind: 'none' };
+    session.authWallDiagnosisInFlight = true;
+    try {
+      return await diagnoseAuthWallOnBlockImpl(session, claims, trigger, detail);
+    } finally {
+      session.authWallDiagnosisInFlight = false;
+    }
+  }
+
+  async function diagnoseAuthWallOnBlockImpl(
     session: GatewaySession,
     claims: BrowserMcpTokenClaims,
     trigger:
@@ -4421,6 +4623,25 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       const detected = await detectCurrentAuthWallForDiagnosis(session);
       detectedSnapshot = detected.snapshot;
       detectedWall = detected.wall ?? undefined;
+    }
+    // P0-1: detectAuthWall intentionally returns null for a no-auth promo/interference overlay.
+    // On an actual obstruction trigger, run the dedicated obstruction-overlay probe so the
+    // L3a→L2 clearing loop is reachable in a real browser.
+    if (
+      pending === undefined &&
+      (detectedWall === undefined || detectedWall === null) &&
+      (trigger === 'obscured_action' || trigger === 'obscured_snapshot') &&
+      typeof extras.detectObstructionOverlayForSession === 'function'
+    ) {
+      const obstruction = await extras
+        .detectObstructionOverlayForSession(session.sessionId)
+        .catch(() => null);
+      if (obstruction !== null && obstruction !== undefined) {
+        detectedWall = obstruction;
+        if (detectedSnapshot === null) {
+          detectedSnapshot = pseudoSnapshot(currentUrl, obstruction);
+        }
+      }
     }
     if (pending === undefined) {
       if (detectedWall === undefined || detectedWall === null) return { kind: 'none' };
@@ -4488,7 +4709,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (trigger === 'obscured_action' || trigger === 'obscured_snapshot') {
       const gate = allowObstructionSafeDismiss(wall, currentUrl);
       if (gate.allowed) {
-        const attempt = await runSafeDismissAttempt(session, wall, currentUrl);
+        const attempt = await runSafeDismissAttempt(session, wall, currentUrl, {
+          allowObstruction: true,
+        });
         if (attempt.cleared && attempt.afterSnapshot !== null) {
           const lazy = lazyFromDiagnosis(baseContext);
           const evidence = sanitizeAuthWallEvidence(
@@ -4542,70 +4765,79 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       }
     }
 
-    // Issue #112 L3b: only high-ambiguity edge candidates reach vision. High-confidence blocking
-    // upgrades to park + `rules+vision`; every other result degrades smoothly without throwing.
+    // Issue #112 L3b: only high-ambiguity edge candidates reach vision. Rules-confirmed
+    // candidates still park with `rules+lazy` when vision is unavailable or degrades; only
+    // `blocking=yes + confidence=high` upgrades the park evidence to `rules+vision`.
     const supportsVision = effectiveSupportsVision(claims);
     const ambiguous = shouldAdjudicateWithVision(wall, {
       supportsVision: 'unknown',
       url: currentUrl,
     });
     const hasAdjudicator = typeof options.adjudicateAuthWall === 'function';
-    if (ambiguous && hasAdjudicator) {
-      const actualEligible = shouldAdjudicateWithVision(wall, {
-        supportsVision,
-        url: currentUrl,
-      });
-      if (actualEligible && session.authWallVisionUnsupported !== true) {
-        const outcome = await adjudicateAuthWallWithVision(session, claims, wall, currentUrl);
-        const visionEvidence = visionEvidenceFromResult(outcome);
-        const lazy = lazyFromDiagnosis(baseContext);
-        if (
-          outcome.state === 'done' &&
-          outcome.blocking === 'yes' &&
-          outcome.confidence === 'high'
-        ) {
-          const context: AuthWallDiagnosisContext = {
-            ...baseContext,
-            detector: 'rules+vision',
-            vision: visionEvidence,
-            skipLoginDismiss: true,
-          };
-          return await resolveAuthWallFlow(
-            session,
-            claims,
-            pseudoSnapshot(currentUrl, wall),
-            context,
-          );
-        }
-        const evidence = sanitizeAuthWallEvidence(
-          buildAuthWallEvidence(wall, undefined, {
-            detector: 'rules+lazy',
-            lazy,
-            vision: visionEvidence,
-          }),
+    const rulesConfirm = authWallRulesConfirmBlocking(wall);
+    const visionAttempted = ambiguous && hasAdjudicator && supportsVision !== 'false';
+    if (ambiguous && visionAttempted) {
+      const outcome = await adjudicateAuthWallWithVision(session, claims, wall, currentUrl);
+      const visionEvidence = visionEvidenceFromResult(outcome);
+      const lazy = lazyFromDiagnosis(baseContext);
+      if (
+        outcome.state === 'done' &&
+        outcome.blocking === 'yes' &&
+        outcome.confidence === 'high'
+      ) {
+        const context: AuthWallDiagnosisContext = {
+          ...baseContext,
+          detector: 'rules+vision',
+          vision: visionEvidence,
+          skipLoginDismiss: true,
+        };
+        return await resolveAuthWallFlow(
+          session,
+          claims,
+          pseudoSnapshot(currentUrl, wall),
+          context,
         );
-        await persistAuthWallEvidence(session.sessionId, evidence);
-        return { kind: 'none' };
       }
-      // Text-only / unsupported-vision models skip vision and degrade smoothly (no extra park).
+      if (rulesConfirm) {
+        const context: AuthWallDiagnosisContext = {
+          ...baseContext,
+          detector: 'rules+lazy',
+          vision: visionEvidence,
+          skipLoginDismiss: true,
+        };
+        return await resolveAuthWallFlow(
+          session,
+          claims,
+          pseudoSnapshot(currentUrl, wall),
+          context,
+        );
+      }
       const evidence = sanitizeAuthWallEvidence(
         buildAuthWallEvidence(wall, undefined, {
           detector: 'rules+lazy',
-          lazy: lazyFromDiagnosis(baseContext),
-          vision: { requested: false, state: 'skipped' },
+          lazy,
+          vision: visionEvidence,
         }),
       );
       await persistAuthWallEvidence(session.sessionId, evidence);
       return { kind: 'none' };
     }
 
-    // Rules-only L3a confirmation (no vision available/needed): park with lazy evidence.
-    const context: AuthWallDiagnosisContext = {
+    // No vision path at all (`supportsVision=false`, no adjudicator injected, or not an
+    // ambiguous candidate): L3a rules conclusion parks regardless of whether an adjudicator
+    // exists, so production wiring cannot swallow the rule-layer park.
+    const rulesContext: AuthWallDiagnosisContext = {
       ...baseContext,
       detector: 'rules+lazy',
+      ...(supportsVision === 'false' ? { vision: { requested: false, state: 'skipped' } } : {}),
       skipLoginDismiss: true,
     };
-    return await resolveAuthWallFlow(session, claims, pseudoSnapshot(currentUrl, wall), context);
+    return await resolveAuthWallFlow(
+      session,
+      claims,
+      pseudoSnapshot(currentUrl, wall),
+      rulesContext,
+    );
   }
 
   async function noteActionFailureAndDiagnose(
@@ -4666,12 +4898,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (obscured.length < 2) return { kind: 'none' };
     const ratio = obscured.length / inViewport.length;
     if (ratio < 0.5) return { kind: 'none' };
-    if (
-      pendingAuthWallFor(session, snapshot.url) === undefined &&
-      snapshot.authWall === undefined
-    ) {
-      return { kind: 'none' };
-    }
     return diagnoseAuthWallOnBlock(session, claims, 'obscured_snapshot', {
       obscuredInteractiveRatio: ratio,
       url: snapshot.url,
@@ -5654,6 +5880,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         // container is worse than a permissive match.
         if (!matchesJob(session.claims, itemKey !== undefined)) continue;
         sessions.delete(identity);
+        options.clearAuthWallAdjudicatorSession?.(session.sessionId);
         plainEnvByJob.delete(identity);
         // A waiter would otherwise stay parked for the whole human-login window on a
         // container that is already gone. Resolve every pending interruption of the session.
@@ -5736,6 +5963,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       for (const controller of creatingAborts.values()) controller.abort();
       creatingAborts.clear();
       for (const session of [...sessions.values()]) {
+        options.clearAuthWallAdjudicatorSession?.(session.sessionId);
         await provider.releaseSession(session.sessionId, 'gateway_cleanup').catch(() => undefined);
       }
       sessions.clear();

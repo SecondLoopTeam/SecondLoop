@@ -1146,6 +1146,17 @@ function deferredObstructionModal(): Wall {
   };
 }
 
+/** Truly high-ambiguity candidate (weak cross-origin iframe, no readable auth control). */
+function ambiguousWeakIframeWall(): Wall {
+  return {
+    kind: 'login_wall',
+    signals: ['frame:auth', 'frame:login-text'],
+    closable: false,
+    confidence: 'medium',
+    frameUrl: 'https://passport.example.com/login',
+  };
+}
+
 function providerWithObstructedClick(
   base: BrowserProviderPort,
   message = '目标元素被上层弹窗或遮罩遮挡',
@@ -1597,7 +1608,7 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
   });
 
   it('caches by (url, screenshotHash) so the same frame is never adjudicated twice', async () => {
-    const wall = deferredAuthModal();
+    const wall = ambiguousWeakIframeWall();
     const state = newState({
       snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
     });
@@ -1626,29 +1637,8 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
     }
   });
 
-  it('degrades smoothly for supportsVision=false and timeouts without throwing or parking', async () => {
-    const wall = deferredAuthModal();
-    let calls = 0;
-    const falseState = newState({
-      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
-    });
-    const falseGateway = gatewayWithVision({
-      state: falseState,
-      supportsVision: 'false',
-      adjudicate: async () => {
-        calls += 1;
-        return { blocking: 'yes', confidence: 'high', state: 'done' };
-      },
-    });
-    const falseToken = token(falseGateway.gateway);
-    await toolText(await callTool(falseGateway.gateway, falseToken, 'browser_snapshot'));
-    const falseResult = await toolText(
-      await callTool(falseGateway.gateway, falseToken, 'browser_click', { selector: '#go' }),
-    );
-    expect(falseResult.isError).toBe(true);
-    expect(calls).toBe(0);
-    expect(falseGateway.checkpoints).toHaveLength(0);
-
+  it('high-ambiguity weak iframe with timeout degrades without parking', async () => {
+    const wall = ambiguousWeakIframeWall();
     const timeoutState = newState({
       snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
     });
@@ -1667,8 +1657,105 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
     expect(timeoutGateway.persisted.at(-1)?.vision?.errorKind).toBe('timeout');
   });
 
-  it('latches unsupported vision (422 capability rejection) so later diagnoses skip vision', async () => {
+  it('P1-1: production wiring (adjudicator injected) still parks a rules-confirmed edge modal when supportsVision=false', async () => {
     const wall = deferredAuthModal();
+    let calls = 0;
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const { gateway, checkpoints, persisted } = gatewayWithVision({
+      state,
+      supportsVision: 'false',
+      adjudicate: async () => {
+        calls += 1;
+        return { blocking: 'yes', confidence: 'high', state: 'done' };
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pending = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    expect(calls).toBe(0);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.authWallEvidence?.detector).toBe('rules+lazy');
+    expect(live.authWallEvidence?.vision?.state).toBe('skipped');
+    expect(persisted.at(-1)?.detector).toBe('rules+lazy');
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+
+    // Same rules conclusion with no adjudicator injected (no production wiring).
+    const noAdjudicatorState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const noAdjudicatorCheckpoints: BrowserCheckpoint[] = [];
+    const noAdjudicatorGateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(noAdjudicatorState)),
+      signingSecret: SECRET,
+      supportsVision: 'false',
+      onCheckpointWaiting: async (checkpoint) => {
+        noAdjudicatorCheckpoints.push(checkpoint);
+      },
+    });
+    const pendingNoAdj = callTool(noAdjudicatorGateway, token(noAdjudicatorGateway), 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(noAdjudicatorCheckpoints, 1);
+    expect(noAdjudicatorCheckpoints).toHaveLength(1);
+    noAdjudicatorGateway.resolveInterruption(
+      'sess-auth',
+      liveCheckpoints(noAdjudicatorCheckpoints)[0]?.checkpointId ?? '',
+      'resumed',
+    );
+    await toolText(await pendingNoAdj);
+  });
+
+  it('P1-1: rules-confirmed edge modal parks with rules+lazy fallback on vision timeout and unknown', async () => {
+    const wall = deferredAuthModal();
+    const timeoutState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const timeoutGateway = gatewayWithVision({
+      state: timeoutState,
+      timeoutMs: 25,
+      adjudicate: () => new Promise(() => undefined),
+    });
+    const timeoutToken = token(timeoutGateway.gateway);
+    await toolText(await callTool(timeoutGateway.gateway, timeoutToken, 'browser_snapshot'));
+    const timeoutPending = callTool(timeoutGateway.gateway, timeoutToken, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(timeoutGateway.checkpoints, 1);
+    const timeoutLive = liveCheckpoints(timeoutGateway.checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(timeoutLive.authWallEvidence?.detector).toBe('rules+lazy');
+    expect(timeoutLive.authWallEvidence?.vision?.errorKind).toBe('timeout');
+    timeoutGateway.gateway.resolveInterruption('sess-auth', timeoutLive.checkpointId ?? '', 'resumed');
+    await toolText(await timeoutPending);
+
+    const unknownState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const unknownGateway = gatewayWithVision({
+      state: unknownState,
+      adjudicate: async () => ({ blocking: 'unknown', confidence: 'low', state: 'done' }),
+    });
+    const unknownToken = token(unknownGateway.gateway);
+    await toolText(await callTool(unknownGateway.gateway, unknownToken, 'browser_snapshot'));
+    const unknownPending = callTool(unknownGateway.gateway, unknownToken, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(unknownGateway.checkpoints, 1);
+    const unknownLive = liveCheckpoints(unknownGateway.checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(unknownLive.authWallEvidence?.detector).toBe('rules+lazy');
+    expect(unknownLive.authWallEvidence?.vision?.verdict).toBe('uncertain');
+    unknownGateway.gateway.resolveInterruption('sess-auth', unknownLive.checkpointId ?? '', 'resumed');
+    await toolText(await unknownPending);
+  });
+
+  it('latches unsupported vision (422 capability rejection) so later diagnoses skip vision', async () => {
+    const wall = ambiguousWeakIframeWall();
     const state = newState({
       snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
     });
@@ -1730,7 +1817,7 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
 
 describe('Issue #112 L3a diagnosis throttle and per-candidate cap', () => {
   it('throttles same-URL diagnosis for 1s and caps at 3 diagnostics per candidate', async () => {
-    const wall = deferredAuthModal();
+    const wall = ambiguousWeakIframeWall();
     const state = newState({
       snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
     });
@@ -1783,5 +1870,239 @@ describe('Issue #112 L3a diagnosis throttle and per-candidate cap', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+
+describe('Issue #112 review rework P0-2 / P1-2 / P1-3 / P2-1 / P2-7', () => {
+  it('P1-3: actionError suffix "先关闭上层弹窗后再试" is not obscured; repeated-failure gate still applies', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const base = providerWithObstructedClick(
+      fakeProvider(state),
+      '点击未完成：目标元素已从页面移除，请重新获取页面快照或先关闭上层弹窗后再试。',
+    );
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: base,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const first = await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+    expect(first.isError).toBe(true);
+    expect(first.text).not.toContain('"reason":"obscured"');
+    expect(first.text).toContain('"reason":"action_failed"');
+    expect(checkpoints).toHaveLength(0);
+    const pending = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    expect(liveCheckpoints(checkpoints)).toHaveLength(1);
+    const live = liveCheckpoints(checkpoints)[0] as { checkpointId?: string };
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+  });
+
+  it('P0-2: adjudicator rejects asynchronously with AbortError after gateway timeout without unhandled rejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const wall = ambiguousWeakIframeWall();
+      const state = newState({
+        snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+      });
+      const gatewayWithVision = (abortAware: boolean) => {
+        const checkpoints: BrowserCheckpoint[] = [];
+        const persisted: AuthWallEvidence[] = [];
+        const gateway = createBrowserMcpGateway({
+          provider: providerWithObstructedClick(fakeProvider(state)),
+          signingSecret: SECRET,
+          supportsVision: 'true',
+          authWallVisionTimeoutMs: 20,
+          adjudicateAuthWall: (request) => {
+            if (!abortAware) return new Promise(() => undefined);
+            return new Promise((_resolve, reject) => {
+              request.signal?.addEventListener('abort', () => {
+                setTimeout(() => {
+                  reject(Object.assign(new Error('aborted by signal'), { name: 'AbortError' }));
+                }, 5);
+              });
+            });
+          },
+          onCheckpointWaiting: async (checkpoint) => {
+            checkpoints.push(checkpoint);
+          },
+          persistAuthWallEvidence: async (_sessionId, evidence) => {
+            persisted.push(evidence);
+          },
+        });
+        return { gateway, checkpoints, persisted };
+      };
+      const { gateway, checkpoints, persisted } = gatewayWithVision(true);
+      const t = token(gateway);
+      await toolText(await callTool(gateway, t, 'browser_snapshot'));
+      const result = await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(result.isError).toBe(true);
+      expect(persisted.at(-1)?.vision?.errorKind).toBe('timeout');
+      expect(checkpoints).toHaveLength(0);
+      await sleep(40);
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('P2-1: a hanging screenshot is bounded by the same vision timeout budget', async () => {
+    const wall = ambiguousWeakIframeWall();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let adjudicatorCalls = 0;
+    const base = providerWithObstructedClick(fakeProvider(state));
+    const provider = {
+      ...base,
+      screenshotForAdjudication() {
+        return new Promise(() => undefined);
+      },
+    } as BrowserProviderPort;
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      supportsVision: 'true',
+      authWallVisionTimeoutMs: 25,
+      adjudicateAuthWall: async () => {
+        adjudicatorCalls += 1;
+        return { blocking: 'unknown', confidence: 'low', state: 'done' };
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const started = Date.now();
+    const result = await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+    const elapsed = Date.now() - started;
+    expect(result.isError).toBe(true);
+    expect(elapsed).toBeLessThan(600);
+    expect(adjudicatorCalls).toBe(0);
+    expect(persisted.at(-1)?.vision?.errorKind).toBe('timeout');
+  });
+
+  it('P1-2: concurrent obscured clicks only create one diagnosis/checkpoint (single-flight per session)', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let adjudicatorCalls = 0;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state)),
+      signingSecret: SECRET,
+      supportsVision: 'false',
+      adjudicateAuthWall: async () => {
+        adjudicatorCalls += 1;
+        return { blocking: 'yes', confidence: 'high', state: 'done' };
+      },
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const responsesPromise = Promise.all(
+      Array.from({ length: 4 }, () => callTool(gateway, t, 'browser_click', { selector: '#go' })),
+    );
+    await waitForCheckpoints(checkpoints, 1);
+    await sleep(20);
+    expect(liveCheckpoints(checkpoints)).toHaveLength(1);
+    expect(adjudicatorCalls).toBe(0);
+    const live = liveCheckpoints(checkpoints)[0] as { checkpointId?: string };
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    const responses = await responsesPromise;
+    const results = await Promise.all(responses.map((r) => toolText(r)));
+    // The one click that reached the checkpoint returns the paused result; the other concurrent
+    // callers fail fast and do not create a second checkpoint.
+    expect(results.filter((r) => !r.isError)).toHaveLength(1);
+  });
+
+  it('P1-2: concurrent calls with different screenshots still cannot exceed the synchronous budget reservation', async () => {
+    const wall = ambiguousWeakIframeWall();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let adjudicatorCalls = 0;
+    let screenshotCounter = 0;
+    const base = providerWithObstructedClick(fakeProvider(state));
+    const provider = {
+      ...base,
+      async screenshotForAdjudication() {
+        screenshotCounter += 1;
+        const n = screenshotCounter;
+        await sleep(15);
+        return { base64: `c2NyZWVuLQ==${n}`, mimeType: 'image/jpeg' };
+      },
+    } as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      supportsVision: 'true',
+      adjudicateAuthWall: async () => {
+        adjudicatorCalls += 1;
+        await sleep(10);
+        return { blocking: 'unknown', confidence: 'low', state: 'done' };
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    // Different URLs/steps bypass the per-URL throttle, exercising the step/session budget only.
+    const results = await Promise.all(
+      Array.from({ length: 4 }, (_, i) =>
+        callTool(gateway, token(gateway), 'browser_click', { selector: `#go-${i}` }),
+      ),
+    );
+    const texts = await Promise.all(results.map((r) => toolText(r)));
+    expect(texts.every((r) => r.isError)).toBe(true);
+    // Each token has its own step key but shares the session; single-flight diagnosis + throttle
+    // still keeps model calls bounded (never > per-step cap of 3).
+    expect(adjudicatorCalls).toBeLessThanOrEqual(3);
+  });
+
+  it('P2-7: sanitised URL/frameUrl (no query/fragment) reaches vision and cache keys', async () => {
+    const wall: Wall = {
+      ...ambiguousWeakIframeWall(),
+      frameUrl: 'https://passport.example.com/login?token=frame-secret#frag',
+    };
+    const urlWithSecret = 'https://example.com/feed?token=page-secret#hash';
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, url: urlWithSecret, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const seen: Array<{ url: string; frameUrl?: string }> = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state)),
+      signingSecret: SECRET,
+      supportsVision: 'true',
+      adjudicateAuthWall: async (request) => {
+        seen.push({ url: request.url, ...(request.frameUrl === undefined ? {} : { frameUrl: request.frameUrl }) });
+        return { blocking: 'unknown', confidence: 'low', state: 'done' };
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({
+      url: 'https://example.com/feed',
+      frameUrl: 'https://passport.example.com/login',
+    });
+    expect(JSON.stringify(seen[0])).not.toContain('secret');
   });
 });

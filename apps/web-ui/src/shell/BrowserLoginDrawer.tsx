@@ -13,7 +13,6 @@ import {
   submitInterruptionDecision,
   type BrowserLoginSession,
 } from '../api.js';
-import { AuthWallEvidenceSummary } from './AuthWallEvidenceSummary.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { describeBrowserError } from './browser-errors.js';
 import {
@@ -418,17 +417,14 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         busy={busy}
         error={error}
         savingLabel="我已完成登录，继续运行"
+        {...(props.authWallEvidence === undefined
+          ? {}
+          : { authWallEvidence: props.authWallEvidence })}
         onRefresh={() => void reconnect()}
         onAbort={() => setConfirmAbort(true)}
         onSave={() => void save()}
         onCancel={cancel}
       />
-
-      {props.authWallEvidence === undefined ? null : (
-        <div className="fixed bottom-6 left-6 z-[76] w-[min(380px,calc(100vw-3rem))]">
-          <AuthWallEvidenceSummary evidence={props.authWallEvidence} />
-        </div>
-      )}
 
       {confirmAbort ? (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
