@@ -1,5 +1,6 @@
 import type {
   ScriptsPatch,
+  StepEditDiagnosisPlan,
   StepEditDraftSummary,
   StepEditEvent,
   StepEditStreamEvent,
@@ -29,6 +30,12 @@ export interface CreateStepEditTaskParams {
   syncDownstream?: boolean;
   /** Issue #83 1B: auto-apply a clean proposal as one undo batch (default false = #82 preview). */
   autoApply?: boolean;
+  /** Issue #95: 'manual' (default) or 'failure_diagnosis'. */
+  triggerKind?: 'manual' | 'failure_diagnosis';
+  /** Issue #95: failure-diagnosis source run. */
+  sourceRunId?: string | null;
+  /** Issue #95: failure-diagnosis source attempt. */
+  sourceAttempt?: number | null;
 }
 
 /**
@@ -48,6 +55,8 @@ export interface StepEditTaskPatch {
   lastValidDraft?: GraphMutation[] | null;
   lastValidScriptsPatches?: ScriptsPatch[] | null;
   prevDraftSummary?: StepEditDraftSummary | null;
+  /** Issue #95: triage verdict snapshot for failure-diagnosis tasks (`{ rootCause, summary, directions }`). */
+  diagnosisPlan?: StepEditDiagnosisPlan | null;
   errorCode?: string | null;
   /** 终态 TTL（墙钟毫秒）；`null` 清除 TTL（任务仍活动）。 */
   expiresAt?: number | null;

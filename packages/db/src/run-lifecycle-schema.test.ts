@@ -104,5 +104,9 @@ describe('run lifecycle schema (Issue #52 stage A)', () => {
       idx: 27,
       tag: '0027_mcp_servers',
     });
+    // Issue #95: 0029_interaction_cards_and_failure_diagnosis follows 0028 and keeps numbering contiguous.
+    expect(
+      journal.entries.find((entry) => entry.tag === '0029_interaction_cards_and_failure_diagnosis'),
+    ).toMatchObject({ idx: 29, tag: '0029_interaction_cards_and_failure_diagnosis' });
   });
 });

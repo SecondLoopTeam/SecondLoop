@@ -1,6 +1,7 @@
 import type {
   CreateStepEditTaskParams,
   ScriptsPatch,
+  StepEditDiagnosisPlan,
   StepEditDraftSummary,
   StepEditTask,
   StepEditTaskPatch,
@@ -35,6 +36,9 @@ export const STEP_EDIT_ACTIVE_STATUSES: readonly StepEditTaskStatus[] = [
   'paused_repair',
   'stopping',
   'ready',
+  // Issue #95: awaiting_input is an active status (holds the single-active slot) even though no
+  // process-internal runner is attached — it must block a concurrent diagnosis task for the node.
+  'awaiting_input',
 ];
 
 /** The statuses a task a process restart orphaned has to be failed away from. */
@@ -52,6 +56,10 @@ function toRecord(row: StepEditTaskRow): StepEditTask {
     graphId: row.graphId,
     nodeId: row.nodeId,
     status: row.status as StepEditTaskStatus,
+    triggerKind: (row.triggerKind ?? 'manual') as 'manual' | 'failure_diagnosis',
+    sourceRunId: row.sourceRunId ?? null,
+    sourceAttempt: row.sourceAttempt ?? null,
+    diagnosisPlan: (row.diagnosisPlan ?? null) as StepEditDiagnosisPlan | null,
     round: row.round,
     baseRevision: row.baseRevision,
     instruction: row.instruction,
@@ -83,6 +91,10 @@ export async function insertStepEditTask(
     round: 0,
     baseRevision: params.baseRevision,
     instruction: params.instruction,
+    triggerKind: params.triggerKind ?? 'manual',
+    sourceRunId: params.sourceRunId ?? null,
+    sourceAttempt: params.sourceAttempt ?? null,
+    diagnosisPlan: null,
     syncDownstream: params.syncDownstream ?? false,
     autoApply: params.autoApply ?? false,
     lastValidDraft: null,
@@ -173,6 +185,9 @@ function stepEditTaskSet(
   }
   if (patch !== undefined && 'prevDraftSummary' in patch) {
     set['prevDraftSummary'] = patch.prevDraftSummary ?? null;
+  }
+  if (patch !== undefined && 'diagnosisPlan' in patch) {
+    set['diagnosisPlan'] = patch.diagnosisPlan ?? null;
   }
   if (patch !== undefined && 'errorCode' in patch) {
     set['errorCode'] = patch.errorCode ?? null;
@@ -332,6 +347,36 @@ export async function claimStepEditTaskForRetry(
         inArray(stepEditTasks.status, ['stopped', 'failed', 'paused_repair']),
       ),
     )
+    .returning();
+  const row = rows[0];
+  return row === undefined ? null : toRecord(row);
+}
+
+/**
+ * Issue #95: atomically claim an `awaiting_input` task when the operator answers its direction
+ * card, moving it to `running` so the diagnosis runner resumes Phase C. Returns the claimed row,
+ * or null when the task was stopped / already resumed elsewhere (concurrency-safe CAS).
+ *
+ * `cardId` is accepted so the caller's contract mirrors the spec (`claimAwaitingInputForAnswer(taskId,
+ * cardId)`); the durable card→task link lives on `agent_interaction_cards.task_id`, so this store
+ * only needs the task-side CAS.
+ *
+ * P2-6: the CALLER (WP2 respond branch) must (a) verify the answered card's `task_id`/`node_id`
+ * belongs to this task, and (b) refresh `base_revision` to the latest draft revision before
+ * resuming Phase C — otherwise apply-time CAS may 409 on a stale revision. This store deliberately
+ * stays a single-purpose CAS and does not read the draft.
+ */
+export async function claimAwaitingInputForAnswer(
+  db: StepEditDb,
+  taskId: string,
+  cardId: string,
+  nowMs: number,
+): Promise<StepEditTask | null> {
+  void cardId;
+  const rows = await db
+    .update(stepEditTasks)
+    .set({ status: 'running', errorCode: null, expiresAt: null, updatedAt: nowMs })
+    .where(and(eq(stepEditTasks.id, taskId), eq(stepEditTasks.status, 'awaiting_input')))
     .returning();
   const row = rows[0];
   return row === undefined ? null : toRecord(row);

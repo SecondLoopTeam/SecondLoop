@@ -19,6 +19,7 @@ import { testDatabaseUrl } from './test-support.js';
 const migrationSql = [
   readFileSync(new URL('../migrations/0025_step_edit_tasks.sql', import.meta.url), 'utf8'),
   readFileSync(new URL('../migrations/0026_step_edit_linkage.sql', import.meta.url), 'utf8'),
+  readFileSync(new URL('../migrations/0029_interaction_cards_and_failure_diagnosis.sql', import.meta.url), 'utf8'),
 ].join('\n');
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
@@ -47,6 +48,10 @@ describe('step edit schema (Issue #82)', () => {
         'last_valid_scripts_patches',
         'prev_draft_summary',
         'error_code',
+        'trigger_kind',
+        'source_run_id',
+        'source_attempt',
+        'diagnosis_plan',
         'created_at',
         'updated_at',
         'expires_at',
@@ -66,6 +71,16 @@ describe('step edit schema (Issue #82)', () => {
   it('creates a partial unique index over the live statuses only', () => {
     expect(migrationSql).toContain(
       '"step_edit_tasks_active_node_idx" ON "step_edit_tasks" USING btree ("graph_id","node_id") WHERE "status" IN (\'queued\',\'running\',\'paused_repair\',\'stopping\',\'ready\')',
+    );
+  });
+
+  it('Issue #95: adds the failure-diagnosis columns and rebuilds the active index with awaiting_input', () => {
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS "trigger_kind" text DEFAULT \'manual\' NOT NULL');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS "source_run_id" text');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS "source_attempt" integer');
+    expect(migrationSql).toContain('ADD COLUMN IF NOT EXISTS "diagnosis_plan" jsonb');
+    expect(migrationSql).toContain(
+      '"step_edit_tasks_active_node_idx" ON "step_edit_tasks" USING btree ("graph_id","node_id") WHERE "status" IN (\'queued\',\'running\',\'paused_repair\',\'stopping\',\'ready\',\'awaiting_input\')',
     );
   });
 

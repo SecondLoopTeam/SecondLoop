@@ -34,6 +34,9 @@ import type {
   SkillRunSignals,
   SkillVariantOverride,
   SkillVariantPackage,
+  InteractionAnswerV1,
+  InteractionCardV1,
+  StepEditDiagnosisPlan,
   TrialScope,
   VisionState,
   RunModelSnapshotV1,
@@ -808,6 +811,14 @@ export const stepEditTasks = pgTable(
     baseRevision: integer('base_revision').notNull(),
     /** The operator's original natural-language edit instruction. */
     instruction: text('instruction').notNull(),
+    /** Issue #95: task origin — 'manual' (#82) or 'failure_diagnosis' (按本次报错调技能). */
+    triggerKind: text('trigger_kind').notNull().default('manual'),
+    /** Issue #95: failure-diagnosis source run (null for manual tasks). */
+    sourceRunId: text('source_run_id'),
+    /** Issue #95: failure-diagnosis source attempt (null for manual tasks). */
+    sourceAttempt: integer('source_attempt'),
+    /** Issue #95: triage verdict snapshot for failure-diagnosis tasks (`{ rootCause, summary, directions }`). */
+    diagnosisPlan: jsonb('diagnosis_plan').$type<StepEditDiagnosisPlan>(),
     /** Issue #83 1B: edit the root + downstream subtree (server-computed) instead of one node. */
     syncDownstream: boolean('sync_downstream').notNull().default(false),
     /** Issue #83 1B: apply a validated batch automatically as one undo snapshot. */
@@ -830,7 +841,7 @@ export const stepEditTasks = pgTable(
     // settles (applied/abandoned/stopped/failed/expired) a fresh task may be created again.
     uniqueIndex('step_edit_tasks_active_node_idx')
       .on(table.graphId, table.nodeId)
-      .where(sql`${table.status} IN ('queued','running','paused_repair','stopping','ready')`),
+      .where(sql`${table.status} IN ('queued','running','paused_repair','stopping','ready','awaiting_input')`),
     index('step_edit_tasks_graph_idx').on(table.graphId, table.status, table.updatedAt),
     index('step_edit_tasks_expires_idx').on(table.expiresAt),
   ],
@@ -857,6 +868,71 @@ export const stepEditEvents = pgTable(
     payload: jsonb('payload').notNull(),
   },
   (table) => [primaryKey({ columns: [table.taskId, table.seq] })],
+);
+
+/**
+ * One standard interaction card (Issue #95).
+ *
+ * A single row is one card and carries the full state machine (`pending｜submitting｜answered｜
+ * applied｜skipped｜superseded｜expired`). Cards are created by the server ONLY after
+ * `validateInteractionCard` has cleaned the payload; the model never supplies `id/status/
+ * timestamps/ownership`. Two partial-unique-index invariants keep concurrency honest:
+ * - `agent_interaction_cards_live_key_idx`: at most one live (`pending/submitting`) card per
+ *   `(workspace_id, graph_id, scope, conversation_key, COALESCE(node_id,''))`, so a chat turn / a
+ *   step-edit task can never show two live cards at once;
+ * - the `step_edit_tasks_active_node_idx` on the task side keeps one active diagnosis task per node.
+ *
+ * `payload` is the cleaned `InteractionCardV1` (no server fields); `response`/`answer_summary` hold
+ * the normalized answer + its deterministic Chinese summary. `error_message` is always a
+ * human-readable reason (never raw JSON/stack/secret). `submitting_at` is the submit-lease stamp
+ * (>60s stale → recoverable); `consumed_at` marks a chat answer already resumed into a new turn.
+ * No foreign keys, matching the rest of this schema.
+ */
+export const agentInteractionCards = pgTable(
+  'agent_interaction_cards',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    /** Empty-canvas chat uses `''`. */
+    graphId: text('graph_id').notNull().default(''),
+    /** 'chat' | 'step_edit'. */
+    scope: text('scope').notNull(),
+    /** One of the five card kinds (audit/query only — the real source is `payload.kind`). */
+    kind: text('kind').notNull(),
+    version: integer('version').notNull().default(1),
+    /** pending|submitting|answered|applied|skipped|superseded|expired */
+    status: text('status').notNull().default('pending'),
+    /** `chat`: graphId ('draft' for an empty canvas); `step_edit`: task_id. */
+    conversationKey: text('conversation_key').notNull(),
+    nodeId: text('node_id'),
+    taskId: text('task_id'),
+    runId: text('run_id'),
+    toolCallId: text('tool_call_id'),
+    /** Cleaned `InteractionCardV1` (no server fields). */
+    payload: jsonb('payload').$type<InteractionCardV1>().notNull(),
+    /** Normalized `InteractionAnswerV1`. */
+    response: jsonb('response').$type<InteractionAnswerV1>(),
+    answerSummary: text('answer_summary'),
+    proposalId: text('proposal_id'),
+    appliedRevision: integer('applied_revision'),
+    rerunId: text('rerun_id'),
+    errorMessage: text('error_message'),
+    submittingAt: bigint('submitting_at', { mode: 'number' }),
+    consumedAt: bigint('consumed_at', { mode: 'number' }),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+    expiresAt: bigint('expires_at', { mode: 'number' }),
+  },
+  (table) => [
+    // At most one live card per conversation/node; COALESCE(node_id,'') keeps chat cards (null node)
+    // subject to the same uniqueness as task-bound cards.
+    uniqueIndex('agent_interaction_cards_live_key_idx')
+      .on(table.workspaceId, table.graphId, table.scope, table.conversationKey, sql`COALESCE(${table.nodeId}, '')`)
+      .where(sql`${table.status} IN ('pending','submitting')`),
+    index('agent_interaction_cards_graph_idx').on(table.graphId, table.scope, table.status, table.updatedAt),
+    index('agent_interaction_cards_task_idx').on(table.taskId),
+    index('agent_interaction_cards_expires_idx').on(table.expiresAt),
+  ],
 );
 
 /**
