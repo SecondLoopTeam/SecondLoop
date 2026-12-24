@@ -207,6 +207,7 @@ import { ZoomCluster } from './shell/CanvasFloating.js';
 import { StepEditMiniCapsule } from './shell/CanvasFloating.js';
 import type { StepEditCapsuleItem } from './shell/CanvasFloating.js';
 import { StepEditDrawer } from './shell/StepEditDrawer.js';
+import { diagnoseStepFailure } from './shell/interaction-cards/api.js';
 import { buildAlignmentItems, buildFieldSyncMutations } from './shell/step-edit-alignment.js';
 import type { AlignmentItem } from './shell/step-edit-alignment.js';
 import { LinkedApplyToast, FieldSyncToast } from './shell/LinkedApplyToast.js';
@@ -1781,7 +1782,8 @@ export function App() {
           task.status === 'queued' ||
           task.status === 'running' ||
           task.status === 'stopping' ||
-          task.status === 'paused_repair',
+          task.status === 'paused_repair' ||
+          task.status === 'awaiting_input',
       ),
       stepEditTarget?.nodeId ?? null,
     ).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -4262,6 +4264,37 @@ export function App() {
       ...(initialInstruction === undefined ? {} : { initialInstruction }),
     });
   }, []);
+
+  /**
+   * Issue #95: 「按本次报错 AI 诊断并修复」 — start a failure-diagnosis single-step task from the
+   * currently selected failed run and open its drawer. The task itself is created on the server;
+   * the drawer resumes it (and restores the pending direction card via GET).
+   */
+  const handleDiagnoseFailure = useCallback(
+    (nodeId: string) => {
+      if (graph === null || selectedRunId === null) return;
+      setSelectedNodeId(null);
+      setDrawerTab(null);
+      setAgentPanelOpen(false);
+      setEvolutionDrawerOpen(false);
+      setAppliedSnapshot(null);
+      void (async () => {
+        try {
+          await diagnoseStepFailure({
+            graphId: graph.graphId,
+            nodeId,
+            baseRevision: preview.revision,
+            runId: selectedRunId,
+          });
+          setStepEditTarget({ nodeId, mode: 'edit' });
+          void stepEditTaskList.refresh();
+        } catch (cause) {
+          reportError(cause);
+        }
+      })();
+    },
+    [graph, selectedRunId, preview.revision, stepEditTaskList, reportError],
+  );
 
   /**
    * Open the unified 「上下游联动对齐」 drawer (Issue #83 §1).
@@ -7603,6 +7636,7 @@ export function App() {
                   setStepEditTarget(null);
                 }}
                 onOpenAgent={(nodeId) => handleOpenStepEdit(nodeId)}
+                onDiagnoseFailure={handleDiagnoseFailure}
                 onOpenReview={openReview}
                 onOpenLogin={openLoginForNode}
                 onOpenLiveWatch={openLiveWatchForNode}
@@ -7887,6 +7921,7 @@ export function App() {
             onApplyDirect={(mutations, label) => void applyMutationsDirect(mutations, label)}
             onOpenSettings={() => openSettings('models')}
             onOpenAgent={(nodeId) => handleOpenStepEdit(nodeId)}
+            onDiagnoseFailure={handleDiagnoseFailure}
             onRuntimeSteer={(nodeId, instruction) => void handleRuntimeSteer(nodeId, instruction)}
             onOpenReview={openReview}
             onOpenLogin={openLoginForNode}
@@ -7949,6 +7984,15 @@ export function App() {
             onFieldSync={(items) => handleFieldSync(items)}
             onRerunDownstream={() => void handleRerunDownstream(stepEditNode.id)}
             onUndoLinked={handleUndoLinked}
+            onFixApplied={(result) => {
+              // Reload the draft so the applied skill change is visible; a new run (if any) is
+              // switched to so the single-step re-run is tracked immediately.
+              void handleStepEditApplied(stepEditNode.id);
+              if (result.runId !== undefined && result.runId !== '') {
+                setSelectedRunId(result.runId);
+              }
+            }}
+            onRestored={() => void handleStepEditApplied(stepEditNode.id)}
             onTaskStateChange={() => void stepEditTaskList.refresh()}
           />
         )}

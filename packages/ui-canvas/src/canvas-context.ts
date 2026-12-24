@@ -45,7 +45,7 @@ export type RerunScope = 'single' | 'downstream';
  * card's ring/border/ground, which stay the run state's). `ready` is the clickable「修改待确认」
  * state; the rest are informational.
  */
-export type AiEditBadgeState = 'editing' | 'repairing' | 'ready' | 'incomplete';
+export type AiEditBadgeState = 'editing' | 'repairing' | 'ready' | 'incomplete' | 'awaiting';
 
 export interface AiEditBadge {
   state: AiEditBadgeState;
@@ -69,6 +69,12 @@ export interface CanvasActions {
   /** Opens the step's config drawer. */
   /** Opens the node-scoped agent panel. */
   onOpenAgent(nodeId: string): void;
+  /**
+   * Issue #95: 「按本次报错 AI 诊断并修复」 — start a failure-diagnosis single-step task from the
+   * failed run and open its 「AI 修复步骤」 drawer. Optional so a shell that has not wired the
+   * diagnosis entry still renders the card (the entry simply does not appear).
+   */
+  onDiagnoseFailure?(nodeId: string): void;
   /**
    * Send a temporary, run-scoped correction to one node (「只改本次结果」).
    *

@@ -297,6 +297,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onDecision,
     onOpenTrace,
     onOpenAgent,
+    onDiagnoseFailure,
     onOpenAlignment,
     onOpenReview,
     onOpenLogin,
@@ -925,6 +926,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   const runtimeValue = useMemo(
     () => ({
       onRerun,
+      onDiagnoseFailure,
       onAbort,
       onSteer,
       onRuntimeSteer,
@@ -975,6 +977,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     }),
     [
       onRerun,
+      onDiagnoseFailure,
       onAbort,
       onSteer,
       onRuntimeSteer,

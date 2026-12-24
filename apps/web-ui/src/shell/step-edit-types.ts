@@ -1,6 +1,7 @@
 import type {
   FieldChange,
   GraphMutation,
+  InteractionCardView,
   ScriptsPatch,
   StepEditAbilityLoadedPayload,
   StepEditAppliedPayload,
@@ -8,6 +9,7 @@ import type {
   StepEditFailedPayload,
   StepEditGateSummary,
   StepEditHeartbeatPayload,
+  StepEditInteractionRequestedPayload,
   StepEditModelNoticePayload,
   StepEditPausedPayload,
   StepEditPhase,
@@ -17,6 +19,7 @@ import type {
   StepEditStreamEvent,
   TypeDiagnostic,
 } from '@secondloop/core';
+import type { InteractionCardDisplayStatus } from './interaction-cards/types.js';
 
 /**
  * Step-edit (Issue #82 WP2A) front-end projection.
@@ -35,11 +38,27 @@ import type {
 export type StepEditUiStatus =
   | 'idle'
   | 'running'
+  /** Issue #95: failure-diagnosis triage in progress (reuses the stage/thinking stream). */
+  | 'diagnosing'
+  /** Issue #95: a direction card is waiting for the operator (no in-process runner). */
+  | 'awaiting_input'
   | 'ready'
   | 'stopped'
   | 'failed'
   | 'paused'
   | 'applied';
+
+/**
+ * Issue #95: the outcome of applying a `skill_diff_confirm` card (apply_and_rerun / apply_only).
+ * `runId` is present only when a single-step re-run was triggered; `rerunError` is a human
+ * sentence when the draft landed but the re-run could not start (draft is NOT rolled back).
+ */
+export interface StepEditAppliedFixResult {
+  revision?: number;
+  proposalId?: string;
+  runId?: string;
+  rerunError?: { message: string };
+}
 
 export type StepEditStageKey = 'ability' | 'drafting' | 'validating' | 'ready';
 
@@ -124,6 +143,23 @@ export interface StepEditView {
 
   /** Plain-language failure reason, when `failed`. */
   failedMessage: string | null;
+
+  /**
+   * Issue #95: whether the task is a failure diagnosis (from a failed run) or a manual edit.
+   * `null` until a task exists. Used to label the drawer and to decide whether a card carries
+   * the flow (a diagnosis surfaces a direction card and then a skill diff card).
+   */
+  triggerKind: 'manual' | 'failure_diagnosis' | null;
+  /** The failed run a diagnosis was started from (null for a manual edit). */
+  sourceRunId: string | null;
+  /** The pending/relevant interaction card (`single_choice` direction or `skill_diff_confirm`). */
+  interactionCard: InteractionCardView | null;
+  /** The optimistic display state for {@link interactionCard}. */
+  interactionCardStatus: InteractionCardDisplayStatus;
+  /** Human-readable interaction submit error (never raw JSON/stack); cleared on retry. */
+  interactionError: string | null;
+  /** The applied result of a `skill_diff_confirm` (drives the applied + restore slot). */
+  appliedResult: StepEditAppliedFixResult | null;
 }
 
 const STAGE_ORDER: readonly StepEditStageKey[] = ['ability', 'drafting', 'validating', 'ready'];
@@ -176,6 +212,12 @@ export function initStepEditView(
     diagnostics: [],
     modelNotices: [],
     failedMessage: null,
+    triggerKind: null,
+    sourceRunId: null,
+    interactionCard: null,
+    interactionCardStatus: 'pending',
+    interactionError: null,
+    appliedResult: null,
   };
 }
 
@@ -281,6 +323,11 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       const payload = event.payload as StepEditStagePayload;
       next.phase = event.phase;
       const key = stageKeyForPhase(event.phase);
+      // Issue #95: the diagnosis triage phase reuses the stage stream but has its own status so
+      // the drawer can label it 「AI 正在诊断失败原因」 while showing the live thinking text.
+      if (payload.status === 'started' && event.phase === 'diagnosing') {
+        next.status = 'diagnosing';
+      }
       if (
         payload.status === 'started' &&
         (state.status === 'paused' || state.status === 'stopped' || state.status === 'failed')
@@ -293,7 +340,7 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
         });
       } else if (payload.status === 'error') {
         next.stages = setStage(state.stages, key, 'warning');
-      } else if (next.status === 'running') {
+      } else if (next.status === 'running' || next.status === 'diagnosing') {
         next.stages = setStage(state.stages, key, 'active');
       }
       return next;
@@ -444,6 +491,25 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       next.modelNotices = state.modelNotices.includes(message)
         ? state.modelNotices
         : [...state.modelNotices, message];
+      return next;
+    }
+
+    case 'interaction_requested': {
+      // Issue #95: a card was persisted. A direction (`single_choice`) card parks the task in
+      // `awaiting_input`; a `skill_diff_confirm` card rides the existing `ready` state. The full
+      // card payload is fetched by the hook (the event only carries cardId/kind).
+      const payload = event.payload as StepEditInteractionRequestedPayload;
+      next.phase = event.phase;
+      if (payload.kind === 'single_choice') {
+        next.status = 'awaiting_input';
+      }
+      return next;
+    }
+
+    case 'interaction_answered': {
+      // Issue #95: the operator answered; Phase C resumes drafting, so leave awaiting_input.
+      next.phase = event.phase;
+      if (next.status === 'awaiting_input') next.status = 'running';
       return next;
     }
 

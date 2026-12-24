@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   FieldChange,
+  InteractionAnswerV1,
   PortSpec,
   SkillVariantSnapshot,
   StepEditAppliedPayload,
@@ -10,7 +11,8 @@ import { getWorkbench } from '../api.js';
 import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
 import { useStepEditTaskStream } from './useStepEditTaskStream.js';
 import { formatClock, formatStageDuration, initStepEditView, isEmptyChange } from './step-edit-types.js';
-import type { StepEditStage, StepEditView } from './step-edit-types.js';
+import type { StepEditAppliedFixResult, StepEditStage, StepEditView } from './step-edit-types.js';
+import { InteractionCard } from './interaction-cards/InteractionCard.js';
 import { alignmentInstruction, alignmentItemSentence } from './step-edit-alignment.js';
 import type { AlignmentItem } from './step-edit-alignment.js';
 
@@ -73,6 +75,10 @@ export interface StepEditDrawerProps {
   onApplied?(): void;
   /** Called when an auto-apply batch lands (`applied` event) so the shell reloads + toasts. */
   onAutoApplied?(payload: StepEditAppliedPayload): void;
+  /** Issue #95: a diagnosis skill_diff_confirm apply landed; the shell reloads the draft + run. */
+  onFixApplied?(result: StepEditAppliedFixResult): void;
+  /** Issue #95: 「恢复上一版」 succeeded; the shell reloads the draft. */
+  onRestored?(): void;
   /** 「仅同步字段声明」 in alignment mode: compute + write the declaration-only mutations (0 LLM). */
   onFieldSync?(items: AlignmentItem[]): void;
   /** 「重跑下游刷新产物」 in the applied footer. */
@@ -126,6 +132,18 @@ export interface StepEditDrawerViewProps {
   onApply(): void;
   onClose(): void;
   onOpenNodeDetail(): void;
+  /** Issue #95: submit an interaction card answer (direction card / skill diff card). */
+  onRespondInteraction?(cardId: string, answer: InteractionAnswerV1): void | Promise<void>;
+  /** Issue #95: skip the interaction card. */
+  onSkipInteraction?(cardId: string): void | Promise<void>;
+  /** Issue #95: 「恢复上一版」. Returns `false` on failure so the button can stay retryable. */
+  onRestorePrevious?(): void | boolean | Promise<void | boolean>;
+  /** Issue #95: a card respond/skip request is in flight. */
+  interactionBusy?: boolean;
+  /** Issue #95: 「恢复上一版」 is in flight. */
+  restoring?: boolean;
+  /** Issue #95: human restore error (never raw JSON/stack). */
+  restoreError?: string | null;
 }
 
 // --- shared visual atoms ------------------------------------------------------------------
@@ -703,6 +721,10 @@ function PreviewBody(props: { view: StepEditView }) {
 type DrawerState =
   | 'input'
   | 'running'
+  /** Issue #95: failure-diagnosis triage in progress. */
+  | 'diagnosing'
+  /** Issue #95: a direction card is waiting for the operator. */
+  | 'awaiting_input'
   | 'preview'
   | 'empty'
   | 'stopped'
@@ -714,15 +736,25 @@ type DrawerState =
 function resolveState(view: StepEditView, conflict: boolean): DrawerState {
   if (conflict) return 'conflict';
   if (view.status === 'idle') return 'input';
+  if (view.status === 'diagnosing') return 'diagnosing';
+  if (view.status === 'awaiting_input') return 'awaiting_input';
   if (view.status === 'running') return 'running';
   if (view.status === 'applied') return 'applied';
-  if (view.status === 'ready') return isEmptyChange(view) ? 'empty' : 'preview';
+  if (view.status === 'ready') {
+    // A skill diff confirm is a card flow regardless of whether the deterministic diff is empty.
+    if (view.interactionCard !== null && view.interactionCard.kind === 'skill_diff_confirm') {
+      return 'preview';
+    }
+    return isEmptyChange(view) ? 'empty' : 'preview';
+  }
   return view.status;
 }
 
 const STATE_LABEL: Record<DrawerState, string> = {
   input: '输入态',
   running: '进行态',
+  diagnosing: '诊断中',
+  awaiting_input: '待你选择',
   preview: '预览态',
   empty: '无实质改动',
   stopped: '已停止',
@@ -1050,6 +1082,105 @@ function AppliedBody(props: {
   );
 }
 
+function isSkillDiffCard(view: StepEditView): boolean {
+  return view.interactionCard !== null && view.interactionCard.kind === 'skill_diff_confirm';
+}
+
+/**
+ * Issue #95: the archived `skill_diff_confirm` apply view — the card's archived row plus the
+ * applied result (new run / rerun error) and the single-node 「恢复上一版」 restore slot.
+ * The restore slot lives here (outside the card) because WP4's frozen props intentionally keep
+ * no restore action on the archive row.
+ */
+function AppliedFixBody(props: {
+  view: StepEditView;
+  restoring?: boolean;
+  restoreError?: string | null;
+  onRestore?(): void | boolean | Promise<void | boolean>;
+  onClose(): void;
+}) {
+  const { view } = props;
+  const card = view.interactionCard;
+  const result = view.appliedResult;
+  const [restoreDone, setRestoreDone] = useState(false);
+  if (card === null) return null;
+  const runApplied = result?.runId !== undefined && result.runId !== '';
+  return (
+    <>
+      <div className="flex-1 flex-col overflow-y-auto p-4 flex gap-3" data-step-fix-applied="true">
+        <InteractionCard
+          card={card}
+          status={view.interactionCardStatus}
+          response={card.response ?? null}
+          answerSummary={card.answerSummary ?? null}
+          onRespond={() => undefined}
+          onSkip={() => undefined}
+        />
+        <div
+          className="space-y-1.5 rounded-xl border border-success/40 bg-success-soft/30 p-3"
+          data-step-fix-result="true"
+        >
+          <div className="flex items-center gap-1.5 font-label-md text-label-md text-success-ink">
+            <Icon name="check_circle" size={16} />
+            <span>{runApplied ? '已应用并重跑' : '已应用修改'}</span>
+          </div>
+          {runApplied ? (
+            <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+              已触发单步重跑，正在追踪新运行（{result?.runId}）。
+            </p>
+          ) : null}
+          {result?.rerunError ? (
+            <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+              已应用修改，但重跑启动失败：{result.rerunError.message}，可再次点击重跑重试。
+            </p>
+          ) : null}
+          {!runApplied && !result?.rerunError ? (
+            <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+              改动已写入草稿，未触发重跑。
+            </p>
+          ) : null}
+          {restoreDone ? (
+            <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+              已恢复到本次修复前的版本。
+            </p>
+          ) : null}
+          {props.restoreError !== null && props.restoreError !== undefined ? (
+            <p role="alert" className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
+              {props.restoreError}
+            </p>
+          ) : null}
+        </div>
+        <p className="font-body-sm text-body-sm leading-relaxed text-text-muted">
+          「恢复上一版」将恢复到本次修复前的版本，并覆盖之后对该步骤的手工修改（仅影响本步骤，不影响其他节点）。
+        </p>
+      </div>
+      <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border bg-surface px-4 py-3">
+        <button
+          type="button"
+          onClick={props.onClose}
+          className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken"
+        >
+          关闭
+        </button>
+        <button
+          type="button"
+          data-step-restore="true"
+          disabled={props.restoring === true || restoreDone}
+          onClick={() => {
+            void (async () => {
+              const ok = await props.onRestore?.();
+              if (ok !== false) setRestoreDone(true);
+            })();
+          }}
+          className="h-8 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+        >
+          {props.restoring === true ? '恢复中…' : restoreDone ? '已恢复' : '恢复上一版'}
+        </button>
+      </div>
+    </>
+  );
+}
+
 export function StepEditDrawerView(props: StepEditDrawerViewProps) {
   const { view, conflict = false } = props;
   const state = resolveState(view, conflict);
@@ -1308,8 +1439,84 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
           </>
         ) : null}
 
+        {/* ------------------------------ DIAGNOSING (Issue #95) ------------------------------ */}
+        {state === 'diagnosing' ? (
+          <div className="flex-1 overflow-y-auto p-4" data-step-diagnosing="true">
+            <div className="mb-3 flex items-center gap-2 rounded-xl border border-accent/30 bg-accent-soft/40 p-3">
+              <Icon name="auto_awesome" size={16} className="shrink-0 text-accent-ink" />
+              <p className="font-body-sm text-body-sm leading-relaxed text-text-primary">
+                AI 正在诊断本次失败原因，识别可修复的方向…
+              </p>
+            </div>
+            <StepTimeline view={view} conflict={false} variant="full" />
+            <div className="mt-3">
+              <ThinkingPanel view={view} />
+            </div>
+          </div>
+        ) : null}
+
+        {/* ------------------------------ AWAITING INPUT (Issue #95) ------------------------------ */}
+        {state === 'awaiting_input' && view.interactionCard !== null ? (
+          <div className="flex-1 overflow-y-auto p-4" data-step-awaiting-input="true">
+            <div className="mb-3 flex items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/40 px-3 py-2">
+              <Icon name="info" size={16} className="shrink-0 text-warning-ink" />
+              <span className="font-label-md text-label-md text-warning-ink">请选择修复方向</span>
+            </div>
+            <InteractionCard
+              card={view.interactionCard}
+              status={view.interactionCardStatus}
+              response={view.interactionCard.response ?? null}
+              answerSummary={view.interactionCard.answerSummary ?? null}
+              error={view.interactionError}
+              busy={props.interactionBusy === true}
+              onRespond={(answer) =>
+                props.onRespondInteraction?.(view.interactionCard?.id ?? '', answer)
+              }
+              onSkip={() => props.onSkipInteraction?.(view.interactionCard?.id ?? '')}
+            />
+          </div>
+        ) : null}
+
+        {/* A refresh can land on `awaiting_input` before the card GET resolves; never blank. */}
+        {state === 'awaiting_input' && view.interactionCard === null ? (
+          <div className="flex-1 overflow-y-auto p-4" data-step-awaiting-input="true">
+            <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+              正在加载交互卡片…
+            </p>
+          </div>
+        ) : null}
+
+        {/* ------------------------------ SKILL DIFF CONFIRM (Issue #95) ------------------------------ */}
+        {state === 'preview' && isSkillDiffCard(view) ? (
+          <div className="flex-1 overflow-y-auto p-4" data-step-diff-confirm="true">
+            <InteractionCard
+              card={view.interactionCard as NonNullable<typeof view.interactionCard>}
+              status={view.interactionCardStatus}
+              response={view.interactionCard?.response ?? null}
+              answerSummary={view.interactionCard?.answerSummary ?? null}
+              error={view.interactionError}
+              busy={props.interactionBusy === true}
+              onRespond={(answer) =>
+                props.onRespondInteraction?.(view.interactionCard?.id ?? '', answer)
+              }
+              onSkip={() => props.onSkipInteraction?.(view.interactionCard?.id ?? '')}
+            />
+          </div>
+        ) : null}
+
+        {/* ------------------------------ APPLIED FIX (Issue #95) ------------------------------ */}
+        {state === 'applied' && isSkillDiffCard(view) ? (
+          <AppliedFixBody
+            view={view}
+            restoring={props.restoring}
+            restoreError={props.restoreError}
+            onRestore={props.onRestorePrevious}
+            onClose={props.onClose}
+          />
+        ) : null}
+
         {/* ------------------------------ PREVIEW ------------------------------ */}
-        {state === 'preview' ? (
+        {state === 'preview' && !isSkillDiffCard(view) ? (
           <>
             <div className="flex-1 overflow-y-auto p-4">
               <PreviewBody view={view} />
@@ -1384,7 +1591,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
         ) : null}
 
         {/* ------------------------------ APPLIED (Issue #83 1B) ------------------------------ */}
-        {state === 'applied' ? (
+        {state === 'applied' && !isSkillDiffCard(view) ? (
           <>
             <div className="flex-1 overflow-y-auto p-4">
               <AppliedBody
@@ -1743,6 +1950,21 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       streamError={stream.streamError}
       connected={stream.connected}
       conflict={stream.conflict}
+      interactionBusy={stream.interactionBusy}
+      restoring={stream.restoring}
+      restoreError={stream.restoreError}
+      onRespondInteraction={(cardId, answer) => {
+        void stream.respondInteraction(cardId, answer).then((result) => {
+          if (result !== null) props.onFixApplied?.(result);
+        });
+      }}
+      onSkipInteraction={(cardId) => void stream.skipInteraction(cardId)}
+      onRestorePrevious={() =>
+        stream.restorePrevious().then((ok) => {
+          if (ok) props.onRestored?.();
+          return ok;
+        })
+      }
       examples={props.examples}
       syncDownstream={syncDownstream}
       onSyncDownstreamChange={setSyncDownstream}

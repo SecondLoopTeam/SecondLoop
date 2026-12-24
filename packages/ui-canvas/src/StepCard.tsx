@@ -280,6 +280,12 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
+  // Issue #95: read-only failure attribution. `external` (model/network/container) hides the
+  // AI-diagnose entry and shows a retry-only prompt; `skill`/`unknown` offers the diagnosis.
+  const failureClass = node?.failureClass;
+  const externalFailure = failureClass === 'external';
+  const canDiagnoseFailure =
+    !externalFailure && data.kind === 'skill' && runtime.onDiagnoseFailure !== undefined;
   const pruned = node?.state === 'skipped' || node?.branchOutcome === 'rejected';
   const diffBadge: 'added' | 'modified' | 'removed' | null = data.ghost
     ? 'removed'
@@ -742,6 +748,26 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               {errorText ?? '这一步没有跑成功，可以重试'}
             </p>
           </div>
+          {externalFailure ? (
+            <div
+              data-step-external-failure="true"
+              className="rounded-[8px] border border-warning/40 bg-warning-soft/50 px-2.5 py-1.5"
+            >
+              <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+                外部故障，可重试：模型服务/网络/浏览器环境/容器等外部原因，通常无需修改技能。
+              </p>
+            </div>
+          ) : canDiagnoseFailure ? (
+            <button
+              type="button"
+              data-step-diagnose="true"
+              onClick={() => runtime.onDiagnoseFailure?.(id)}
+              className="nodrag nopan flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
+            >
+              <CardIcon name="auto_awesome" size={13} />
+              按本次报错 AI 诊断修复
+            </button>
+          ) : null}
           {detailed ? (
             <div className="nodrag nopan flex flex-wrap gap-1">
               <button

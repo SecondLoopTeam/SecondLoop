@@ -27,6 +27,7 @@ const BADGE_STATUSES = new Set([
   'ready',
   'stopped',
   'failed',
+  'awaiting_input',
 ]);
 
 /**
@@ -40,6 +41,9 @@ const BADGE_STATUSES = new Set([
 export function badgeForTask(task: StepEditTaskSummary): AiEditBadge | null {
   if (!BADGE_STATUSES.has(task.status)) return null;
   const round = typeof task.round === 'number' ? task.round : 1;
+  if (task.status === 'awaiting_input') {
+    return { state: 'awaiting', round, taskId: task.id };
+  }
   if (task.status === 'ready') {
     return { state: 'ready', round, taskId: task.id };
   }
@@ -88,6 +92,8 @@ export function capsuleStageLabel(task: StepEditTaskSummary): string {
       return '正在停止';
     case 'paused_repair':
       return `修复暂停 · 第 ${String(round)} 轮`;
+    case 'awaiting_input':
+      return '待你选择';
     case 'running':
       return round > 1 ? `第 ${String(round)} 轮修复中` : 'AI 正在修改';
     default:
@@ -98,6 +104,8 @@ export function capsuleStageLabel(task: StepEditTaskSummary): string {
 /** Map a task status onto the shared capsule's coarse status vocabulary. */
 export function capsuleStatus(task: StepEditTaskSummary): BuildJobUiStatus {
   if (task.status === 'paused_repair') return 'paused';
+  // A direction card waits for the operator: amber, calm (same tone as paused).
+  if (task.status === 'awaiting_input') return 'paused';
   if (task.status === 'stopping') return 'stopped';
   if (task.status === 'running' && task.round > 1) return 'repairing';
   return 'running';

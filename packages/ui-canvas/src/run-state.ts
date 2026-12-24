@@ -133,6 +133,11 @@ export interface NodeRuntime {
   fromCache?: boolean;
   /** Source run id of the reused cached result, when traceable. */
   cacheSourceRunId?: string;
+  /**
+   * Issue #95: read-only failure attribution for a failed step (`skill` / `external` /
+   * `unknown`), so the card hides the AI-diagnose entry for external failures.
+   */
+  failureClass?: 'skill' | 'external' | 'unknown';
   awaitingApproval: boolean;
   /** Candidate node ids for a `branch_select` checkpoint, in server order. */
   branchCandidates: string[];
@@ -188,6 +193,7 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
       ...(node.cacheSourceRunId === undefined
         ? {}
         : { cacheSourceRunId: node.cacheSourceRunId }),
+      ...(node.failureClass === undefined ? {} : { failureClass: node.failureClass }),
       awaitingApproval: node.awaitingApproval !== undefined,
       branchCandidates: node.awaitingApproval?.branchCandidates ?? [],
       ...(node.branchOutcome === undefined ? {} : { branchOutcome: node.branchOutcome }),
