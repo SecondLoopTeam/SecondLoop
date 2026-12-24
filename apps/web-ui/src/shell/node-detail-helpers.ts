@@ -188,6 +188,14 @@ export function stepPurpose(node: StepNode, skill: SkillSummary | undefined): st
     return '这一步用一条轻量提示词处理上游输入。';
   }
   const description = skill?.description?.trim();
+  const mountCount = node.mcpServers?.length ?? 0;
+  if (node.kind === 'skill' && mountCount > 0) {
+    const mcpNote = `已挂载 ${String(mountCount)} 个 MCP 服务器，运行时按需组合调用这些服务器的工具`;
+    if (description !== undefined && description !== '') {
+      return `${description}（自主技能步骤，${mcpNote}）`;
+    }
+    return `这一步是自主技能步骤，${mcpNote}完成任务。`;
+  }
   if (description !== undefined && description !== '') return description;
   return '这一步使用技能包处理上游输入并产出结果。';
 }
@@ -565,6 +573,207 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
     }
   }
   return entries;
+}
+
+/* ------------------------------------------------------------------ *
+ * Dynamic MCP mounts & tool calls (Issue #93)
+ * ------------------------------------------------------------------ */
+
+export type McpMountTone = 'success' | 'danger' | 'muted';
+
+export interface McpMountStatusView {
+  tone: McpMountTone;
+  label: string;
+}
+
+export interface McpMountLike {
+  enabled?: boolean;
+  status?: string;
+  authorization?: { status?: string } | null;
+}
+
+/**
+ * How a mounted server reads in the drawer: ready (green), abnormal (red) or disabled
+ * (muted). An unknown/deleted server is abnormal rather than silently "ready".
+ */
+export function mcpMountStatusView(server: McpMountLike | undefined): McpMountStatusView {
+  if (server === undefined) return { tone: 'danger', label: '服务器不可用' };
+  if (server.enabled === false || server.status === 'disabled') {
+    return { tone: 'muted', label: '已停用' };
+  }
+  const authStatus = server.authorization?.status;
+  if (
+    authStatus === 'expired' ||
+    authStatus === 'needs-auth' ||
+    server.status === 'needs-auth'
+  ) {
+    return { tone: 'danger', label: '授权异常' };
+  }
+  if (
+    server.status === 'error' ||
+    server.status === 'connection-error' ||
+    server.status === 'failed'
+  ) {
+    return { tone: 'danger', label: '连接异常' };
+  }
+  return { tone: 'success', label: '已就绪' };
+}
+
+export type McpToolCallStatus = 'running' | 'success' | 'failed';
+
+export interface McpToolCallView {
+  key: string;
+  seq: number;
+  serverName: string;
+  toolName: string;
+  readOnly: boolean;
+  status: McpToolCallStatus;
+  durationMs?: number;
+  inputSummary?: string;
+  outputSummary?: string;
+  errorMessage?: string;
+}
+
+function readNumber(payload: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+function summaryText(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() === '' ? undefined : value;
+  if (value !== null && typeof value === 'object') {
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function firstSummary(payload: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    if (!Object.hasOwn(payload, key)) continue;
+    const text = summaryText(payload[key]);
+    if (text !== undefined) return text;
+  }
+  return undefined;
+}
+
+function payloadIsReadOnly(payload: Record<string, unknown>): boolean {
+  const risk = payload['risk'] ?? payload['toolRisk'];
+  if (risk === 'readonly' || risk === 'read_only' || risk === 'read-only') return true;
+  if (risk === 'write' || risk === 'readwrite' || risk === 'mutating') return false;
+  if (payload['mayModifyData'] === true || payload['modifiesData'] === true) return false;
+  if (payload['readOnly'] === true || payload['readOnlyHint'] === true) {
+    return payload['dangerousHint'] !== true;
+  }
+  return false;
+}
+
+function payloadErrorText(payload: Record<string, unknown>): string | undefined {
+  const raw = readString(payload, ['errorMessage', 'error', 'reason', 'message', 'detail']);
+  return raw === undefined ? undefined : describeRunError(raw);
+}
+
+/**
+ * Fold the raw `mcp_tool_started` / `mcp_tool_finished` run events into the drawer's call
+ * rows. Started/finished are paired by `toolCallId` (or the newest open call with the same
+ * server + tool when an older payload carries no id); a finished event with no started
+ * counterpart still renders as its own row so no call disappears.
+ */
+export function buildMcpToolCalls(events: readonly CanvasStreamEvent[]): McpToolCallView[] {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const calls: McpToolCallView[] = [];
+  const open: Array<{
+    index: number;
+    toolCallId: string | undefined;
+    serverName: string;
+    toolName: string;
+  }> = [];
+
+  for (const event of sorted) {
+    const kind = event.kind as string;
+    if (kind !== 'mcp_tool_started' && kind !== 'mcp_tool_finished') continue;
+    const payload = event.payload ?? {};
+    const serverName =
+      readString(payload, ['serverName', 'server', 'serverId']) ?? 'MCP 服务器';
+    const toolName = readString(payload, ['toolName', 'tool', 'name']) ?? 'unknown_tool';
+    const toolCallId = readString(payload, ['toolCallId', 'callId', 'id']);
+    const inputSummary = firstSummary(payload, ['inputSummary', 'input', 'arguments', 'args']);
+    const outputSummary = firstSummary(payload, ['outputSummary', 'output', 'resultSummary', 'result']);
+
+    if (kind === 'mcp_tool_started') {
+      calls.push({
+        key: toolCallId ?? `start:${String(event.seq)}`,
+        seq: event.seq,
+        serverName,
+        toolName,
+        readOnly: payloadIsReadOnly(payload),
+        status: 'running',
+        ...(inputSummary === undefined ? {} : { inputSummary }),
+      });
+      open.push({ index: calls.length - 1, toolCallId, serverName, toolName });
+      continue;
+    }
+
+    let openIndex = -1;
+    if (toolCallId !== undefined) {
+      openIndex = open.findIndex((candidate) => candidate.toolCallId === toolCallId);
+    }
+    if (openIndex === -1) {
+      for (let index = open.length - 1; index >= 0; index -= 1) {
+        const candidate = open[index]!;
+        if (candidate.serverName === serverName && candidate.toolName === toolName) {
+          openIndex = index;
+          break;
+        }
+      }
+    }
+    const failed =
+      payload['isError'] === true ||
+      payload['ok'] === false ||
+      payload['status'] === 'failed' ||
+      readString(payload, ['error', 'errorMessage', 'reason']) !== undefined;
+    const durationMs = readNumber(payload, ['durationMs', 'duration']);
+    const errorMessage = failed
+      ? (payloadErrorText(payload) ?? 'MCP 工具调用失败，请查看执行日志')
+      : undefined;
+
+    if (openIndex !== -1) {
+      const paired = open[openIndex]!;
+      const previous = calls[paired.index]!;
+      const mergedInput = inputSummary ?? previous.inputSummary;
+      const next: McpToolCallView = {
+        ...previous,
+        readOnly: previous.readOnly || payloadIsReadOnly(payload),
+        status: failed ? 'failed' : 'success',
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(mergedInput === undefined ? {} : { inputSummary: mergedInput }),
+        ...(outputSummary === undefined ? {} : { outputSummary }),
+        ...(errorMessage === undefined ? {} : { errorMessage }),
+      };
+      calls[paired.index] = next;
+      open.splice(openIndex, 1);
+    } else {
+      calls.push({
+        key: toolCallId ?? `finish:${String(event.seq)}`,
+        seq: event.seq,
+        serverName,
+        toolName,
+        readOnly: payloadIsReadOnly(payload),
+        status: failed ? 'failed' : 'success',
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(inputSummary === undefined ? {} : { inputSummary }),
+        ...(outputSummary === undefined ? {} : { outputSummary }),
+        ...(errorMessage === undefined ? {} : { errorMessage }),
+      });
+    }
+  }
+  return calls;
 }
 
 /* ------------------------------------------------------------------ *

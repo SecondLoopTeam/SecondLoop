@@ -14,6 +14,7 @@ import { createInteractionCardRoutes } from './interaction-card-routes.js';
 import { recoverStaleStepEditTasks } from './step-edit-recovery.js';
 import { createModelRoutes } from './model-routes.js';
 import { registerMcpRoutes } from './mcp-routes.js';
+import { registerMcpGatewayRoutes } from './mcp-gateway-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
@@ -146,6 +147,12 @@ async function main(): Promise<void> {
   const mcpApi = new Hono();
   registerMcpRoutes(mcpApi, deps);
   app.route('/api', mcpApi);
+
+  // Issue #93 MCP runtime gateway (`POST /api/mcp/gateway`). Self-authenticating with a
+  // job-scoped token, so — like `/api/browser/mcp` — it stays outside the operator guard.
+  const mcpGatewayApi = new Hono();
+  registerMcpGatewayRoutes(mcpGatewayApi, deps);
+  app.route('/api', mcpGatewayApi);
 
   // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
   // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with

@@ -37,6 +37,7 @@ import {
 } from './workspace-input.js';
 import type { ControlPoller } from './control-poll.js';
 import {
+  isMcpCallToolName,
   ProgressTracker,
   resolveProgressLimits,
   type ProgressLimits,
@@ -363,12 +364,18 @@ function browserResultFingerprint(bareName: string, text: string): string | unde
 const WINDOW_CONTENT_BROWSER_TOOLS = new Set(['browser_snapshot', 'browser_extract']);
 
 /**
- * The window-only content fingerprint: only structured snapshot/extract results qualify.
- * Plain-text duplicate hints (`[页面未变化]`), truncated outputs that point at an
- * `mcp-output-` file, and any non-JSON text are excluded — their bytes change for reasons
- * unrelated to the page moving on.
+ * The window-only content fingerprint: structured snapshot/extract results and the MCP
+ * gateway's `call_mcp_tool` proxy results qualify. Plain-text duplicate hints
+ * (`[页面未变化]`), truncated outputs that point at an `mcp-output-` file, and any non-JSON
+ * browser text are excluded — their bytes change for reasons unrelated to the page moving
+ * on. A new `call_mcp_tool` result hash is progress: a long external MCP call is real work,
+ * not a stalled page. Read-only discovery meta calls are excluded (not task progress).
  */
-function browserWindowContentFingerprint(bareName: string, text: string): string | undefined {
+function windowContentFingerprint(name: string, text: string): string | undefined {
+  if (isMcpCallToolName(name)) {
+    return text === '' ? undefined : digest(text);
+  }
+  const bareName = bareToolName(name);
   if (!WINDOW_CONTENT_BROWSER_TOOLS.has(bareName)) return undefined;
   if (
     text.includes('[页面未变化]') ||
@@ -1099,7 +1106,7 @@ export class SkillHarness {
           : await computeResultFingerprint(name, context.result);
         const windowFingerprint = context.isError
           ? undefined
-          : browserWindowContentFingerprint(bareToolName(name), resultTextOf(context.result));
+          : windowContentFingerprint(name, resultTextOf(context.result));
         // A browser tool that came back from a human login/takeover hand-back is not page
         // progress and, more importantly, the wall clock the human spent must not be charged
         // to the same-page stall window. Reset so the window restarts from this point.

@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
+import { getCurrentTools } from '@earendil-works/pi-ai';
 import { createProxyStreamFn, isVisionUnsupportedErrorText } from './proxy-stream.js';
 
 /**
@@ -702,5 +703,111 @@ describe('createProxyStreamFn — vision downgrade is gated to 400/422 (Issue #2
     expect(message.stopReason).toBe('error');
     expect(proxy.received).toHaveLength(1);
     expect(phases).not.toContain('vision_downgraded');
+  });
+});
+
+/**
+ * Tool declarations are transcript deltas (`toolsAdded` / `toolsRemoved`), not one flat
+ * list. The proxy must replay them exactly like `pi-ai`'s `getCurrentTools`, or the model
+ * receives a stale/duplicated tool set after an MCP tool change.
+ */
+describe('createProxyStreamFn — tool declarations follow getCurrentTools', () => {
+  function tool(name: string, description = `${name} description`) {
+    return {
+      name,
+      description,
+      parameters: { type: 'object', properties: { [name]: { type: 'string' } } },
+    };
+  }
+
+  async function sentTools(messages: unknown[]): Promise<unknown> {
+    const proxy = await startProxy(() => ({
+      status: 200,
+      frames: ['data: {"delta":"ok"}\n\n', 'data: {"done":true}\n\n'],
+    }));
+    const streamFn = createProxyStreamFn({
+      proxyUrl: proxy.url,
+      token: 'mcp-tool-delta-token',
+      modelRef: 'gpt-x',
+    });
+    const stream = streamFn(model, { messages } as never) as AsyncIterable<unknown> & {
+      result: () => Promise<unknown>;
+    };
+    await collect(stream);
+    await stream.result();
+    return (JSON.parse(proxy.received[0]?.body ?? '{}') as { tools?: unknown }).tools;
+  }
+
+  function expectedTools(messages: unknown[]): unknown {
+    return getCurrentTools(messages as never).map((declared) => ({
+      type: 'function',
+      function: {
+        name: declared.name,
+        description: declared.description ?? '',
+        parameters: declared.parameters ?? { type: 'object', properties: {} },
+      },
+    }));
+  }
+
+  const userMessage = { role: 'user', content: 'go' };
+
+  it('adds tools across system messages in order (only additions)', async () => {
+    const messages = [
+      { role: 'system', content: 'base', toolsAdded: [tool('alpha')] },
+      { role: 'system', content: 'later', toolsAdded: [tool('beta')] },
+      userMessage,
+    ];
+    expect(await sentTools(messages)).toEqual(expectedTools(messages));
+  });
+
+  it('removes a tool without disturbing the rest (only removals)', async () => {
+    const messages = [
+      { role: 'system', content: 'base', toolsAdded: [tool('alpha'), tool('beta')] },
+      { role: 'system', content: 'updated', toolsRemoved: [{ name: 'alpha' }] },
+      userMessage,
+    ];
+    const sent = await sentTools(messages);
+    expect(sent).toEqual(expectedTools(messages));
+    expect((sent as Array<{ function: { name: string } }>).map((entry) => entry.function.name)).toEqual([
+      'beta',
+    ]);
+  });
+
+  it('re-adds a removed tool once with no duplicate (remove then add)', async () => {
+    const messages = [
+      { role: 'system', content: 'base', toolsAdded: [tool('alpha', 'old')] },
+      { role: 'system', content: 'removed', toolsRemoved: [{ name: 'alpha' }] },
+      { role: 'system', content: 'readded', toolsAdded: [tool('alpha', 'restored')] },
+      userMessage,
+    ];
+    const sent = await sentTools(messages);
+    expect(sent).toEqual(expectedTools(messages));
+    expect(sent).toHaveLength(1);
+  });
+
+  it('redefines a tool in one turn with remove + add (overwrite, no duplicate)', async () => {
+    const messages = [
+      {
+        role: 'system',
+        content: 'base',
+        toolsAdded: [tool('alpha', 'v1'), tool('gamma', 'g')],
+      },
+      {
+        role: 'system',
+        content: 'redefined',
+        toolsRemoved: [{ name: 'alpha' }],
+        toolsAdded: [tool('alpha', 'v2')],
+      },
+      userMessage,
+    ];
+    const sent = await sentTools(messages);
+    expect(sent).toEqual(expectedTools(messages));
+    expect((sent as Array<{ function: { name: string; description: string } }>).map((entry) => [
+      entry.function.name,
+      entry.function.description,
+    ])).toEqual([
+      ['gamma', 'g'],
+      ['alpha', 'v2'],
+    ]);
   });
 });

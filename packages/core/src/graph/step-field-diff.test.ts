@@ -456,3 +456,83 @@ describe('projectStepFieldDiff', () => {
     expect(viaArray).toEqual(viaContext);
   });
 });
+
+/**
+ * Issue #93: a skill step's dynamic `mcpServers` mounts and `allowCache` switch fold into the
+ * config dimension, so the drawer / #83 change detection sees a mount or cache edit as a real
+ * change — while a plain (non-mounted) skill step keeps a byte-identical config view.
+ */
+describe('projectStepFieldDiff — dynamic mcpServers / allowCache (Issue #93)', () => {
+  it('projects an mcpServers mount edit as a config change (server-sorted)', () => {
+    const before = step({ mcpServers: [{ serverId: 'srv-a' }] });
+    const after = step({
+      mcpServers: [
+        { serverId: 'srv-b' },
+        { serverId: 'srv-a', allowedTools: ['write', 'read'] },
+      ],
+    });
+    const changes = projectStepFieldDiff(before, after);
+    const mountChange = changes.find((change) => change.label === '参数 mcpServers');
+    expect(mountChange).toBeDefined();
+    expect(mountChange?.scope).toBe('config');
+    expect(mountChange?.kind).toBe('modify');
+    expect(mountChange?.before).toEqual([{ serverId: 'srv-a' }]);
+    expect(mountChange?.after).toEqual([
+      { serverId: 'srv-a', allowedTools: ['read', 'write'] },
+      { serverId: 'srv-b' },
+    ]);
+  });
+
+  it('projects adding a first mount as a config add', () => {
+    const changes = projectStepFieldDiff(
+      step(),
+      step({ mcpServers: [{ serverId: 'srv-a' }] }),
+    );
+    expect(changes).toContainEqual({
+      scope: 'config',
+      kind: 'add',
+      before: null,
+      after: [{ serverId: 'srv-a' }],
+      label: '参数 mcpServers',
+    });
+  });
+
+  it('treats a pure mount reorder / allowedTools reorder as no change', () => {
+    const a = step({
+      mcpServers: [
+        { serverId: 'srv-a', allowedTools: ['x', 'y'] },
+        { serverId: 'srv-b' },
+      ],
+    });
+    const b = step({
+      mcpServers: [
+        { serverId: 'srv-b' },
+        { serverId: 'srv-a', allowedTools: ['y', 'x'] },
+      ],
+    });
+    expect(projectStepFieldDiff(a, b)).toEqual([]);
+  });
+
+  it('projects an allowCache toggle both ways', () => {
+    expect(projectStepFieldDiff(step(), step({ allowCache: true }))).toContainEqual({
+      scope: 'config',
+      kind: 'add',
+      before: null,
+      after: true,
+      label: '参数 allowCache',
+    });
+    expect(projectStepFieldDiff(step({ allowCache: true }), step())).toContainEqual({
+      scope: 'config',
+      kind: 'remove',
+      before: true,
+      after: null,
+      label: '参数 allowCache',
+    });
+  });
+
+  it('keeps a plain skill step byte-identical (no mcpServers / allowCache keys)', () => {
+    const changes = projectStepFieldDiff(step(), step({ config: { objective: 'x' } }));
+    expect(changes.some((change) => change.label === '参数 mcpServers')).toBe(false);
+    expect(changes.some((change) => change.label === '参数 allowCache')).toBe(false);
+  });
+});

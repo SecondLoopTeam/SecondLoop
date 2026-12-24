@@ -3,6 +3,7 @@ import type {
   ArtifactNode,
   BlackboardSnapshot,
   GraphIR,
+  McpServerMount,
   MediaKind,
   SecretRef,
   SharedAssetMeta,
@@ -158,6 +159,28 @@ export function skillVariantHash(variant: SkillVariantOverride): string {
 }
 
 /**
+ * The cache-identity suffix for a `kind:'skill'` step's dynamic MCP mounts (Issue #93).
+ *
+ * Only the *mount scope* — the set of servers and each one's `allowedTools` — matters for the
+ * cache: a different set of mounted servers or a narrowed tool range must miss the cache, while
+ * per-tool schemas are intentionally not the step's concern here. Servers are sorted by
+ * `serverId` and each `allowedTools` list is sorted, then hashed, so merely reordering the
+ * mounts is byte-identical. Returns `''` when no server is mounted, so every pre-#93 skill step
+ * keeps its exact old `sourceIdentity`.
+ */
+function mcpServersSuffix(servers: readonly McpServerMount[] | undefined): string {
+  if (servers === undefined || servers.length === 0) return '';
+  const canonical = [...servers]
+    .map((mount) => ({
+      serverId: mount.serverId,
+      allowedTools:
+        mount.allowedTools === undefined ? undefined : [...mount.allowedTools].sort(),
+    }))
+    .sort((left, right) => left.serverId.localeCompare(right.serverId));
+  return `#mcp:${sha256Hex(canonicalJson(canonical))}`;
+}
+
+/**
  * The identity string of whatever a step will run.
  *
  * A private variant hashes its *body*, not just its id: two drafts that forked the same
@@ -200,7 +223,7 @@ export function stepSourceIdentity(node: StepNode): string {
     // `{ body, inputs, outputs }` form so its cached artifacts stay hits.
     const scripts = variant.scripts;
     const hasScripts = scripts !== undefined && Object.keys(scripts).length > 0;
-    return `variant:${variant.baseSkillId}@${variant.baseSkillVersion}:${sha256Hex(
+    const base = `variant:${variant.baseSkillId}@${variant.baseSkillVersion}:${sha256Hex(
       canonicalJson({
         body: variant.skillMarkdown,
         ...(hasScripts ? { scripts } : {}),
@@ -208,8 +231,9 @@ export function stepSourceIdentity(node: StepNode): string {
         outputs: variant.outputs,
       }),
     )}`;
+    return base + mcpServersSuffix(node.mcpServers);
   }
-  return `skill:${ref.skillId}@${ref.skillVersion}`;
+  return `skill:${ref.skillId}@${ref.skillVersion}` + mcpServersSuffix(node.mcpServers);
 }
 
 /**

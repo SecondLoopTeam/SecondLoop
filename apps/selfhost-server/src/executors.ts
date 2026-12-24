@@ -1701,6 +1701,9 @@ export async function startSandboxStep(
     environment.plain,
     proxyPolicy,
   );
+  // Issue #93: a skill step that mounts MCP servers gets a job-scoped token for the constant
+  // meta-tool gateway; every other step gets nothing and its container env stays unchanged.
+  const mcpGatewayEnv = await maybeIssueMcpGateway(deps, context);
 
   // Claim the active-job row before the container can issue its first model/browser call
   // (Issue #30 rework P1-4): the gateways check `isJobActive` unconditionally, so waiting
@@ -1773,6 +1776,7 @@ export async function startSandboxStep(
       ? {}
       : { revisionInstructions: context.revisionInstructions }),
     ...(browserMcp === undefined ? {} : browserMcp),
+    ...(mcpGatewayEnv === undefined ? {} : mcpGatewayEnv),
     ...(Object.keys(secretParams).length === 0 ? {} : { secretParams }),
     ...(Object.keys(environment.plain).length === 0 ? {} : { plainEnv: environment.plain }),
   };
@@ -1862,6 +1866,13 @@ export const DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC = 3600;
 function browserMcpTokenTtlSec(): number {
   return DEFAULT_BROWSER_MCP_TOKEN_TTL_SEC;
 }
+
+/**
+ * Fallback lifetime of an MCP runtime gateway token (Issue #93). Like the browser gateway, the
+ * token is also accepted while its job stays active, so this is only the ceiling when no active
+ * job can be confirmed.
+ */
+export const DEFAULT_MCP_GATEWAY_TOKEN_TTL_SEC = 3600;
 
 /**
  * Issue a job-scoped Browser MCP token when a step's skill declares the controlled browser
@@ -2150,6 +2161,48 @@ async function maybeIssueBrowserMcp(
   return {
     browserMcpUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/browser/mcp`,
     browserMcpToken: issued.token,
+  };
+}
+
+/**
+ * Issue a job-scoped MCP runtime gateway token when a `kind:'skill'` step mounts MCP servers
+ * (Issue #93). Returns undefined for every other step, so a step without mounts dispatches a
+ * byte-for-byte unchanged payload.
+ *
+ * The token fixes the step's frozen mount allowlist (`servers`), so the gateway fail-closes to
+ * `claims.servers ∩ per-tool enabled ∩ server enabled ∩ allowedTools ∩ !forbidden`. It carries
+ * only ids — never a credential; the control plane resolves credentials by server id.
+ */
+async function maybeIssueMcpGateway(
+  deps: Dependencies,
+  context: NodeExecutionContext,
+): Promise<{ mcpGatewayUrl: string; mcpGatewayToken: string } | undefined> {
+  const gateway = deps.mcpGateway;
+  if (gateway === undefined) return undefined;
+  const step = context.planned.node;
+  if (step.kind !== 'skill') return undefined;
+  const mounts = step.mcpServers;
+  if (mounts === undefined || mounts.length === 0) return undefined;
+
+  const issued = gateway.issueToken({
+    version: 1,
+    actorId: deps.config.actorId,
+    workspaceId: deps.config.workspaceId,
+    runId: context.runId,
+    nodeId: step.id,
+    attempt: context.attempt,
+    ...(context.itemKey === undefined || context.itemKey === ''
+      ? {}
+      : { itemKey: context.itemKey }),
+    servers: mounts.map((mount) => ({
+      serverId: mount.serverId,
+      ...(mount.allowedTools === undefined ? {} : { allowedTools: [...mount.allowedTools] }),
+    })),
+    expiresAtSec: Math.floor(Date.now() / 1000) + DEFAULT_MCP_GATEWAY_TOKEN_TTL_SEC,
+  });
+  return {
+    mcpGatewayUrl: `${deps.config.publicBaseUrl.replace(/\/+$/u, '')}/api/mcp/gateway`,
+    mcpGatewayToken: issued.token,
   };
 }
 

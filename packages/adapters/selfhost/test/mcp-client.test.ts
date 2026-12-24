@@ -9,7 +9,9 @@ import type {
 } from '@secondloop/core';
 import {
   McpError,
+  clearRunSecrets,
   createSelfhostMcpClient,
+  knownRunSecrets,
   type SelfhostMcpClient,
 } from '../src/index.js';
 
@@ -285,6 +287,70 @@ describe('selfhost MCP remote client — Streamable HTTP', () => {
     expect(tools).toHaveLength(2);
     expect(seenHeaders.length).toBeGreaterThan(0);
     expect(seenHeaders.every((headers) => headers['authorization'] === 'env-token-123')).toBe(true);
+  });
+
+  it('registers resolved header and OAuth credentials into the run secret registry', async () => {
+    const headerSecret = 'header-secret-value-93';
+    const oauthToken = 'oauth-access-token-93';
+    const server = await startServer(async (req, res) => {
+      const message = JSON.parse(await readBody(req)) as JsonRpcMessage;
+      const response = responseFor(message);
+      if (response === null) {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(response));
+    });
+    cleanupServers.push(server.close);
+    const vault = new MemoryVault();
+    const headerRunId = `run-header-secret-${Date.now()}`;
+    const oauthRunId = `run-oauth-secret-${Date.now()}`;
+    try {
+      const headerClient = await createSelfhostMcpClient({
+        server: serverRecord({
+          config: {
+            transport: 'streamable_http',
+            url: `${server.baseUrl}/mcp`,
+            headersRefs: { 'X-Api-Key': { kind: 'env', key: 'MCP_HEADER_SECRET' } },
+            enabled: true,
+          },
+        }),
+        vault,
+        runId: headerRunId,
+        resolveEnvValue: async (_workspaceId, key) =>
+          key === 'MCP_HEADER_SECRET' ? headerSecret : null,
+        blockedPorts: [],
+      });
+      cleanupClients.push(headerClient);
+      await headerClient.listTools();
+      expect(knownRunSecrets(headerRunId)).toContain(headerSecret);
+
+      const oauthClient = await createSelfhostMcpClient({
+        server: serverRecord({
+          config: {
+            transport: 'streamable_http',
+            url: `${server.baseUrl}/mcp`,
+            oauthConnectionId: 'oauth-conn-1',
+            enabled: true,
+          },
+        }),
+        vault,
+        runId: oauthRunId,
+        resolveAuthorizationHeader: async () => oauthToken,
+        blockedPorts: [],
+      });
+      cleanupClients.push(oauthClient);
+      await oauthClient.listTools();
+      // Dynamic OAuth tokens are registered by the outer runtime for the CURRENT run, not by
+      // the shared client itself (review new problem #1).
+      oauthClient.registerSecretsForRun?.(oauthRunId);
+      expect(knownRunSecrets(oauthRunId)).toContain(oauthToken);
+    } finally {
+      clearRunSecrets(headerRunId);
+      clearRunSecrets(oauthRunId);
+    }
   });
 
   it('reports a readable Chinese error when a referenced env variable is missing', async () => {

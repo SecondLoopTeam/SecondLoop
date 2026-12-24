@@ -80,20 +80,26 @@ export function createProxyStreamFn(options: ProxyStreamOptions): StreamFn {
       const message = emptyAssistantMessage(model.provider, model.id);
 
       const toolsPayload = (() => {
-        // Tool declarations travel on the transcript's system messages, not on the
-        // context. Without forwarding them the model has no schema to call into and
-        // prints its call syntax as text, so the run ends with no manifest written.
-        const declared: Tool[] = [];
+        // Tool declarations travel on the transcript's system messages as ordered deltas,
+        // not on the context. Replay every system message the same way `pi-ai`'s
+        // `getCurrentTools` does: removals first, then additions (a re-add overwrites in
+        // place). Without this the model has no schema to call into and prints its call
+        // syntax as text, so the run ends with no manifest written.
+        const declared = new Map<string, Tool>();
         for (const transcriptMessage of context.messages) {
-          if (transcriptMessage.role !== 'system' || transcriptMessage.toolsAdded === undefined) {
-            continue;
+          if (transcriptMessage.role !== 'system') continue;
+          for (const removed of transcriptMessage.toolsRemoved ?? []) {
+            declared.delete(removed.name);
           }
-          declared.push(...transcriptMessage.toolsAdded);
+          for (const added of transcriptMessage.toolsAdded ?? []) {
+            declared.set(added.name, added);
+          }
         }
-        return declared.length === 0
+        const tools = [...declared.values()];
+        return tools.length === 0
           ? {}
           : {
-              tools: declared.map((tool) => ({
+              tools: tools.map((tool) => ({
                 type: 'function',
                 function: {
                   name: tool.name,

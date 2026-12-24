@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 客户反馈自动化调研与建单</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "outline": "#737686",
+            "on-secondary": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "surface": "#faf8ff",
+            "tertiary": "#824500",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-tint": "#0053db",
+            "inverse-surface": "#283044",
+            "inverse-primary": "#b4c5ff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-background": "#131b2e",
+            "tertiary-fixed-dim": "#ffb77d",
+            "primary": "#004ac6",
+            "surface-container-low": "#f2f3ff",
+            "on-surface": "#131b2e",
+            "tertiary-fixed": "#ffdcc3",
+            "tertiary-container": "#a65900",
+            "primary-fixed": "#dbe1ff",
+            "secondary": "#006e2d",
+            "surface-container-high": "#e2e7ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-variant": "#dae2fd",
+            "on-primary": "#ffffff",
+            "surface-container-lowest": "#ffffff",
+            "secondary-fixed": "#7ffc97",
+            "surface-dim": "#d2d9f4",
+            "on-error": "#ffffff",
+            "error-container": "#ffdad6",
+            "outline-variant": "#c3c6d7",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container": "#eaedff",
+            "on-error-container": "#93000a",
+            "on-secondary-container": "#007230",
+            "surface-container-highest": "#dae2fd",
+            "secondary-container": "#7cf994",
+            "primary-container": "#2563eb",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary-container": "#eeefff",
+            "error": "#ba1a1a",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "background": "#faf8ff",
+            "on-tertiary-container": "#ffede1",
+            "surface-bright": "#faf8ff",
+            "on-primary-fixed": "#00174b",
+            "on-tertiary": "#ffffff",
+            "on-surface-variant": "#434655",
+            "on-secondary-fixed": "#002109"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1.15px, transparent 1.15px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    /* Custom subtle scrollbar for right drawer */
+    .drawer-scroll::-webkit-scrollbar {
+      width: 5px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #c3c6d7;
+      border-radius: 9999px;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased h-screen w-screen overflow-hidden flex flex-col">
+<!-- 1. 顶部精简工作台顶栏 (48px) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-surface-container-lowest border-b border-outline-variant shrink-0">
+<div class="flex items-center gap-space-md min-w-0">
+<div class="flex items-center gap-space-sm shrink-0">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface tracking-tight">SecondLoop</span>
+</div>
+<span class="text-outline-variant select-none">/</span>
+<h1 class="font-title-md text-title-md text-on-surface truncate">客户反馈自动化调研与建单</h1>
+</div>
+<div class="flex items-center shrink-0">
+<button class="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[16px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧点阵画布 + 右侧固定 400px 抽屉 -->
+<main class="flex flex-1 min-h-0 w-full overflow-hidden">
+<!-- 2. 左侧点阵工作流画布 -->
+<section class="flex-1 dot-grid-canvas relative flex items-center justify-center overflow-hidden p-space-xl">
+<div class="flex items-center justify-center w-full max-w-[960px]">
+<!-- 上游产物卡 -->
+<div class="w-[216px] shrink-0 bg-surface-container-lowest border border-outline-variant rounded-full p-space-md relative shadow-sm">
+<div class="flex items-start gap-2.5">
+<div class="w-7 h-7 rounded-lg bg-surface-container-low border border-outline-variant/60 flex items-center justify-center text-on-surface-variant shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[16px]">description</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-on-surface leading-snug">本周客户工单清单</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-1">输入产物 · 18 条工单</div>
+</div>
+</div>
+<!-- 输出端口圆点 -->
+<div class="w-2.5 h-2.5 rounded-full bg-surface-container-lowest border-2 border-outline absolute -right-[6px] top-1/2 -translate-y-1/2 z-10"></div>
+</div>
+<!-- SVG 贝塞尔连线 1 -->
+<svg class="w-12 h-10 shrink-0 -mx-px overflow-visible pointer-events-none" fill="none" viewbox="0 0 48 40">
+<path d="M 0 20 C 20 20, 28 20, 48 20" stroke="#2563eb" stroke-width="1.75"></path>
+</svg>
+<!-- 选中态 AI 自主步骤卡 -->
+<div class="w-[336px] shrink-0 bg-surface-container-low border border-primary-fixed-dim ring-2 ring-primary-container rounded-full p-space-md relative shadow-sm">
+<!-- 输入端口圆点 -->
+<div class="w-2.5 h-2.5 rounded-full bg-surface-container-lowest border-2 border-primary-container absolute -left-[6px] top-1/2 -translate-y-1/2 z-10"></div>
+<!-- 输出端口圆点 -->
+<div class="w-2.5 h-2.5 rounded-full bg-surface-container-lowest border-2 border-primary-container absolute -right-[6px] top-1/2 -translate-y-1/2 z-10"></div>
+<div class="flex items-start gap-3">
+<!-- 36px 蓝色圆形星标图标 -->
+<div class="w-9 h-9 rounded-full bg-primary-container text-on-primary flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[20px]" style="font-variation-settings: 'FILL' 1;">auto_awesome</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-title-md text-title-md text-on-surface leading-snug">跨源客户反馈调研与建单</div>
+<div class="flex items-center gap-2 mt-1 flex-wrap">
+<span class="inline-flex items-center gap-1 font-body-sm text-body-sm text-secondary font-medium">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                  定制 · 就绪
+                </span>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-surface-container-lowest border border-outline-variant/80 font-mono-sm text-mono-sm text-on-surface-variant">
+                  Claude Sonnet 4.5
+                </span>
+</div>
+</div>
+</div>
+<!-- 卡片底部紧凑已挂载 MCP 徽标条 -->
+<div class="mt-3 pt-2.5 border-t border-primary-fixed-dim/70 flex items-center">
+<div class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-surface-container-lowest/90 border border-primary-fixed-dim/80 font-label-sm text-label-sm text-on-primary-fixed-variant whitespace-nowrap">
+<span class="material-symbols-outlined text-[14px]">hub</span>
+<span>MCP · Notion 官方 MCP · GitHub 本地 MCP</span>
+</div>
+</div>
+</div>
+<!-- SVG 贝塞尔连线 2 -->
+<svg class="w-12 h-10 shrink-0 -mx-px overflow-visible pointer-events-none" fill="none" viewbox="0 0 48 40">
+<path d="M 0 20 C 20 20, 28 20, 48 20" stroke="#737686" stroke-dasharray="4 3" stroke-width="1.5"></path>
+</svg>
+<!-- 下游产物卡 -->
+<div class="w-[228px] shrink-0 bg-surface-container-lowest border border-outline-variant rounded-full p-space-md relative shadow-sm">
+<!-- 输入端口圆点 -->
+<div class="w-2.5 h-2.5 rounded-full bg-surface-container-lowest border-2 border-outline absolute -left-[6px] top-1/2 -translate-y-1/2 z-10"></div>
+<div class="flex items-start gap-2.5">
+<div class="w-7 h-7 rounded-lg bg-surface-container-low border border-outline-variant/60 flex items-center justify-center text-on-surface-variant shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[16px]">assignment_turned_in</span>
+</div>
+<div class="min-w-0">
+<div class="font-title-md text-title-md text-on-surface leading-snug">调研汇总与新建 Issue 列表</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-1">输出产物 · 待生成</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. 右侧固定 400px 宽全高单层步骤详情抽屉 -->
+<aside class="w-[400px] shrink-0 h-full bg-surface-container-lowest border-l border-outline-variant flex flex-col overflow-hidden">
+<!-- 抽屉顶栏 -->
+<div class="px-space-lg pt-space-md pb-space-sm flex items-center justify-between gap-2 shrink-0">
+<h2 class="font-title-md text-title-md text-on-surface truncate">跨源客户反馈调研与建单</h2>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">
+<span class="material-symbols-outlined text-[14px] text-primary-container">auto_fix_high</span>
+<span>AI 修改此步</span>
+</button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 三栏 Tab 导航 -->
+<nav class="px-space-lg border-b border-outline-variant flex items-center gap-5 shrink-0" role="tablist">
+<button aria-selected="false" class="py-2 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent hover:text-on-surface transition-colors" role="tab" type="button">
+          概览与运行
+        </button>
+<button aria-selected="true" class="py-2 font-label-md text-label-md text-primary-container font-semibold border-b-2 border-primary-container" role="tab" type="button">
+          设置与指令
+        </button>
+<button aria-selected="false" class="py-2 font-label-md text-label-md text-on-surface-variant border-b-2 border-transparent hover:text-on-surface transition-colors" role="tab" type="button">
+          执行记录
+        </button>
+</nav>
+<!-- 「设置与指令」内容区 -->
+<div class="flex-1 overflow-y-auto drawer-scroll p-space-lg space-y-4">
+<!-- 技能指令预览区域 -->
+<section>
+<div class="flex items-center justify-between mb-1.5">
+<span class="font-label-md text-label-md text-on-surface font-semibold">技能指令</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">System Prompt</span>
+</div>
+<div class="p-2.5 rounded-xl bg-surface border border-outline-variant font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+            结合本周客户工单清单，检索 Notion 历史反馈并去重，针对高优缺陷在 GitHub 自动创建 Issue 并汇总调研报告。
+          </div>
+</section>
+<!-- 核心区块：已挂载 MCP 服务器 -->
+<section class="space-y-2.5">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface font-semibold">已挂载 MCP 服务器</span>
+<button class="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">
+<span>+ 添加 MCP 服务器</span>
+</button>
+</div>
+<!-- 已挂载卡片 1：Notion 官方 MCP (默认全开放态) -->
+<div class="rounded-xl border border-outline-variant bg-surface-container-lowest p-space-md space-y-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md text-on-surface truncate">Notion 官方 MCP</span>
+<span class="inline-flex items-center gap-1 font-label-sm text-label-sm text-secondary shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                  已就绪
+                </span>
+</div>
+<button aria-label="移除 Notion 官方 MCP" class="w-6 h-6 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-error transition-colors shrink-0" type="button">
+<span class="material-symbols-outlined text-[16px]">delete_outline</span>
+</button>
+</div>
+<!-- 工具范围双段切换 -->
+<div class="grid grid-cols-2 p-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60">
+<button class="py-1 px-2 rounded-lg bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm text-center" data-scope-btn="notion-all" type="button">
+                全部已启用工具（共 10 个）
+              </button>
+<button class="py-1 px-2 rounded-lg text-on-surface-variant font-label-sm text-label-sm hover:text-on-surface text-center" data-scope-btn="notion-custom" type="button">
+                仅限指定工具
+              </button>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+              AI 运行时可按需调用该服务器所有已启用工具
+            </p>
+</div>
+<!-- 已挂载卡片 2：GitHub 本地 MCP (可选收窄白名单态) -->
+<div class="rounded-xl border border-outline-variant bg-surface-container-lowest p-space-md space-y-2.5">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md text-on-surface truncate">GitHub 本地 MCP</span>
+<span class="inline-flex items-center gap-1 font-label-sm text-label-sm text-secondary shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                  已就绪
+                </span>
+</div>
+<button aria-label="移除 GitHub 本地 MCP" class="w-6 h-6 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-error transition-colors shrink-0" type="button">
+<span class="material-symbols-outlined text-[16px]">delete_outline</span>
+</button>
+</div>
+<!-- 工具范围双段切换 -->
+<div class="grid grid-cols-2 p-0.5 rounded-lg bg-surface-container-low border border-outline-variant/60">
+<button class="py-1 px-2 rounded-lg text-on-surface-variant font-label-sm text-label-sm hover:text-on-surface text-center" data-scope-btn="github-all" type="button">
+                全部已启用工具
+              </button>
+<button class="py-1 px-2 rounded-lg bg-surface-container-lowest text-on-surface font-label-sm text-label-sm shadow-sm text-center" data-scope-btn="github-custom" type="button">
+                仅限指定工具（已选 <span id="github-selected-count">2</span> / 8）
+              </button>
+</div>
+<!-- 关键词搜索框 -->
+<div class="relative">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none">search</span>
+<input class="w-full h-8 pl-8 pr-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-body-sm text-body-sm text-on-surface placeholder:text-on-surface-variant focus:outline-none focus:border-primary-container focus:ring-2 focus:ring-primary-container/15" id="tool-search-input" placeholder="搜索工具名称…" type="text"/>
+</div>
+<!-- 紧凑工具勾选列表 -->
+<div class="divide-y divide-outline-variant/50 border border-outline-variant/70 rounded-lg overflow-hidden" id="github-tool-list">
+<label class="tool-item flex items-center justify-between gap-2 px-2.5 py-2 bg-surface-container-lowest hover:bg-surface cursor-pointer">
+<span class="flex items-center gap-2 min-w-0">
+<input checked="" class="tool-checkbox w-3.5 h-3.5 rounded border-outline text-primary-container focus:ring-primary-container/25" type="checkbox"/>
+<span class="font-mono-sm text-mono-sm text-on-surface truncate">search_issues</span>
+</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm shrink-0">只读</span>
+</label>
+<label class="tool-item flex items-center justify-between gap-2 px-2.5 py-2 bg-surface-container-lowest hover:bg-surface cursor-pointer">
+<span class="flex items-center gap-2 min-w-0">
+<input checked="" class="tool-checkbox w-3.5 h-3.5 rounded border-outline text-primary-container focus:ring-primary-container/25" type="checkbox"/>
+<span class="font-mono-sm text-mono-sm text-on-surface truncate">create_issue</span>
+</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm shrink-0">可能修改数据</span>
+</label>
+<label class="tool-item flex items-center justify-between gap-2 px-2.5 py-2 bg-surface-container-lowest hover:bg-surface cursor-pointer">
+<span class="flex items-center gap-2 min-w-0">
+<input class="tool-checkbox w-3.5 h-3.5 rounded border-outline text-primary-container focus:ring-primary-container/25" type="checkbox"/>
+<span class="font-mono-sm text-mono-sm text-on-surface truncate">delete_comment</span>
+</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant font-label-sm text-label-sm shrink-0">可能修改数据</span>
+</label>
+</div>
+</div>
+<!-- 区块底部缓存控制条 -->
+<div class="rounded-xl border border-outline-variant bg-surface p-space-md space-y-1.5">
+<div class="flex items-center justify-between gap-3">
+<span class="font-label-md text-label-md text-on-surface font-medium">允许复用缓存</span>
+<button aria-checked="false" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-outline-variant transition-colors duration-150 focus:outline-none" id="cache-toggle" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-surface-container-lowest shadow transition duration-150 translate-x-0" id="cache-toggle-knob"></span>
+</button>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">
+              默认每次运行实时调用外部 MCP 工具；调试时可开启以复用上次结果
+            </p>
+</div>
+</section>
+</div>
+</aside>
+</main>
+<script>
+    // Tool search filter
+    const searchInput = document.getElementById('tool-search-input');
+    const toolItems = document.querySelectorAll('.tool-item');
+    searchInput?.addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      toolItems.forEach((item) => {
+        const name = item.querySelector('.font-mono-sm')?.textContent.toLowerCase() || '';
+        item.style.display = name.includes(q) ? 'flex' : 'none';
+      });
+    });
+
+    // Update selected tool count
+    const checkboxes = document.querySelectorAll('.tool-checkbox');
+    const countEl = document.getElementById('github-selected-count');
+    checkboxes.forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const checkedCount = Array.from(checkboxes).filter((c) => c.checked).length;
+        if (countEl) countEl.textContent = String(checkedCount);
+      });
+    });
+
+    // Cache toggle switch
+    const cacheToggle = document.getElementById('cache-toggle');
+    const cacheKnob = document.getElementById('cache-toggle-knob');
+    cacheToggle?.addEventListener('click', () => {
+      const isChecked = cacheToggle.getAttribute('aria-checked') === 'true';
+      const next = !isChecked;
+      cacheToggle.setAttribute('aria-checked', String(next));
+      if (next) {
+        cacheToggle.classList.remove('bg-outline-variant');
+        cacheToggle.classList.add('bg-primary-container');
+        cacheKnob?.classList.remove('translate-x-0');
+        cacheKnob?.classList.add('translate-x-4');
+      } else {
+        cacheToggle.classList.remove('bg-primary-container');
+        cacheToggle.classList.add('bg-outline-variant');
+        cacheKnob?.classList.remove('translate-x-4');
+        cacheKnob?.classList.add('translate-x-0');
+      }
+    });
+  </script>
+</body></html>

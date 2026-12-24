@@ -57,11 +57,14 @@ import {
   createSelfhostMcpServerStore,
   createSelfhostMcpExecutionAdapter,
   createSelfhostMcpCatalog,
+  createSelfhostMcpGateway,
+  createSelfhostMcpGatewayPort,
   createSelfhostMcpOAuthStore,
   createMcpOAuthClient,
   type SelfhostMcpServerStore,
   type SelfhostMcpExecutionAdapter,
   type SelfhostMcpCatalog,
+  type SelfhostMcpGateway,
   type SelfhostMcpOAuthStore,
   type McpOAuthClient,
 } from '@secondloop/adapters-selfhost';
@@ -290,6 +293,12 @@ export interface Dependencies {
   mcpCatalog?: SelfhostMcpCatalog;
   /** Issue #89: MCP execution adapter (stdio/streamable_http/sse + connection cache). */
   mcpExecution?: SelfhostMcpExecutionAdapter;
+  /**
+   * Issue #93: zero-key MCP runtime gateway behind `POST /api/mcp/gateway`. Authenticates a
+   * job-scoped `slpx.*` token and exposes the constant four meta-tools. Absent only in
+   * hand-built unit-test deps.
+   */
+  mcpGateway?: SelfhostMcpGateway;
   /**
    * Issue #89 R1: tunables for the pre-run MCP reachability probe (tests inject tiny values;
    * production takes the defaults 3s timeout / 20s cache TTL).
@@ -1157,6 +1166,48 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     store: mcpServerStore,
     execution: mcpExecution,
   });
+  // Issue #93: the zero-key MCP runtime gateway. It shares the browser gateway's HMAC base but
+  // signs under the independent `mcp-gateway` purpose subkey, so a browser/proxy token never
+  // reaches it. `isJobActive` keeps an active job's token live past the TTL and revokes a
+  // finished one immediately, matching the browser gateway.
+  const mcpGateway = createSelfhostMcpGateway({
+    signingSecret: config.signingSecret,
+    port: createSelfhostMcpGatewayPort({ catalog: mcpCatalog, execution: mcpExecution }),
+    isJobActive,
+    // The gateway only inline-truncates oversized results; it never receives a saveOutput
+    // saver, so no host path is written into or exposed to the sandbox (Issue #93 P0-4).
+    onToolEvent: async (event) => {
+      // Redacted single-line telemetry only; a listener failure never changes a tool result.
+      try {
+        await eventBus.publish(event.runId, {
+          runId: event.runId,
+          nodeId: event.nodeId,
+          attempt: event.attempt,
+          ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
+          seq: 0,
+          ts: Date.now(),
+          kind: event.phase === 'start' ? 'mcp_tool_started' : 'mcp_tool_finished',
+          payload: {
+            toolCallId: event.toolCallId,
+            serverName: event.serverName,
+            toolName: event.toolName,
+            ...(event.readOnlyHint === undefined ? {} : { readOnlyHint: event.readOnlyHint }),
+            inputSummary: event.inputSummary,
+            ...(event.outputSummary === undefined ? {} : { outputSummary: event.outputSummary }),
+            ...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
+            ...(event.isError === undefined ? {} : { isError: event.isError }),
+            ...(event.errorMessage === undefined ? {} : { errorMessage: event.errorMessage }),
+          },
+        });
+      } catch (error) {
+        // Observability must never break the tool call it observes.
+        console.error('[mcp] failed to publish tool event', error);
+      }
+      console.log(
+        `[mcp] ${event.serverName === '' ? event.toolName : event.serverName} · ${event.toolName} ${event.phase === 'start' ? '开始' : event.isError === true ? '失败' : '成功'}${event.durationMs === undefined ? '' : ` ${String(Math.round(event.durationMs))}ms`}`,
+      );
+    },
+  });
   // Issue #57 M3a: the single egress decision point for proxied browser sessions.
   //
   // Bound to loopback, plus only the Linux Docker bridge addresses native containers reach
@@ -1759,6 +1810,16 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           itemKey,
         )
         .catch(() => undefined);
+      // Issue #93 P0-5: a stopped/timed-out step releases only its own stdio children.
+      if (typeof mcpExecution.closeStdioForJob === 'function') {
+        await mcpExecution
+          .closeStdioForJob({
+            runId: location.runId,
+            nodeId: location.nodeId,
+            ...(itemKey === undefined ? {} : { itemKey }),
+          })
+          .catch(() => undefined);
+      }
     },
     listBrowserSessions: () => browserGateway.listSessions(),
     setBrowserSessionStatus: async (sessionId, status) => {
@@ -1891,6 +1952,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     mcpServerStore,
     mcpCatalog,
     mcpExecution,
+    mcpGateway,
     mcpOAuthStore,
     mcpOAuth,
     inngest,

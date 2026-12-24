@@ -67,9 +67,11 @@ import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
   describeMcpDirectoryForAgent,
+  describeStepMcpMounts,
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   graphMutationShapesForScope,
+  MCP_STEP_SELECTION_GUIDANCE,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
   SUBTREE_LINKAGE_RULES,
@@ -1333,6 +1335,33 @@ export function describeStepModelBindings(graph: GraphIR): string {
 }
 
 /**
+ * The mounted-MCP现状 for the single step being edited (Issue #93): its external MCP servers
+ * (server id + allowed tool range) and the allowCache switch. Lets a step-edit agent see what a
+ * skill step currently mounts before it proposes a change. Empty when there is no scoped step or
+ * it mounts nothing.
+ */
+export function describeScopedStepMcpMount(params: PromptInput): string[] {
+  const nodeId =
+    params.scope.kind === 'node'
+      ? params.scope.nodeId
+      : params.scope.kind === 'subtree'
+        ? params.scope.rootNodeId
+        : undefined;
+  if (nodeId === undefined) return [];
+  const node = params.graph.nodes.find(
+    (candidate): candidate is StepNode => candidate.id === nodeId && isStepNode(candidate),
+  );
+  if (node === undefined) return [];
+  const mounts = describeStepMcpMounts(node);
+  if (mounts === '') return [];
+  return [
+    '',
+    '当前步骤的 MCP 挂载现状（改挂载用 updateStep 的 patch.mcpServers / patch.allowCache，改动会改变步骤定义并联动下游重算）：',
+    `- ${mounts}`,
+  ];
+}
+
+/**
  * The MCP context a single-step edit prompt injects (Issue #89): the compact enabled-server
  * directory plus the full schema of the tool the edited step already binds. Exported so its
  * units are easy to assert without running the whole build loop.
@@ -2006,6 +2035,9 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
           describeStepModelBindings(params.graph),
         ]),
     ...describeMcpForStepEdit(params.mcpServers, params.mcpBoundTool),
+    ...describeScopedStepMcpMount(params),
+    '',
+    ...MCP_STEP_SELECTION_GUIDANCE,
     neighbours,
     '',
     palette,

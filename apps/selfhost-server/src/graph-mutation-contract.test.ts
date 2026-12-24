@@ -5,6 +5,7 @@ import {
   GRAPH_MUTATION_SHAPES,
   STEP_PROVENANCE_RULES,
   validateEnvBindingKinds,
+  validateMcpMountsShape,
   validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
@@ -131,5 +132,40 @@ describe('step provenance contract (Issue #51)', () => {
     expect(SKILL_AUTHORING_RULES).not.toContain('every step node is a skill');
     expect(SKILL_AUTHORING_RULES).toContain('kind:"skill"');
     expect(SKILL_AUTHORING_RULES).toContain('kind:"light"');
+  });
+});
+
+describe('MCP step selection contract (Issue #93)', () => {
+  it('addStep(kind:"skill") and updateStep shapes document mcpServers and allowCache', () => {
+    const skillShape = GRAPH_MUTATION_SHAPES.find(
+      (shape) => shape.includes('"kind":"addStep"') && shape.includes('"kind":"skill"'),
+    );
+    expect(skillShape).toBeDefined();
+    expect(skillShape).toContain('mcpServers');
+    expect(skillShape).toContain('allowCache');
+
+    const updateShape = GRAPH_MUTATION_SHAPES.find((shape) => shape.includes('"kind":"updateStep"'));
+    expect(updateShape).toBeDefined();
+    expect(updateShape).toContain('mcpServers');
+    expect(updateShape).toContain('allowCache');
+  });
+
+  it('validateMcpMountsShape accepts a well-shaped mount list and a boolean allowCache', () => {
+    expect(
+      validateMcpMountsShape(
+        [{ serverId: 'srv-a' }, { serverId: 'srv-b', allowedTools: ['read'] }],
+        true,
+        'node',
+      ),
+    ).toBeNull();
+    expect(validateMcpMountsShape(undefined, undefined, 'node')).toBeNull();
+  });
+
+  it('validateMcpMountsShape rejects an empty serverId, a bad allowCache and a bad allowedTools', () => {
+    expect(validateMcpMountsShape([{ serverId: '' }], undefined, 'node')).toContain('serverId');
+    expect(validateMcpMountsShape(undefined, 'yes', 'node')).toContain('allowCache');
+    expect(validateMcpMountsShape([{ serverId: 's', allowedTools: [1] }], undefined, 'node')).toContain(
+      'allowedTools',
+    );
   });
 });

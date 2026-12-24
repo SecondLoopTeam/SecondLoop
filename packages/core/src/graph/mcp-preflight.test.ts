@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyMcpDrift,
+  evaluateAgenticMcpAvailability,
   evaluateMcpPreflight,
+  type McpAgenticPreflightInput,
   type McpPreflightInput,
 } from './mcp-preflight.js';
 
@@ -345,5 +347,104 @@ describe('evaluateMcpPreflight — drift mapping', () => {
       }),
     );
     expect(items).toHaveLength(0);
+  });
+});
+
+/**
+ * Issue #93: dynamic MCP mounts on a `kind:'skill'` step are checked for availability only —
+ * structural drift is deliberately not computed (a whole-server mount has no frozen per-tool
+ * schema to drift from), so a `toolListHash` change must never surface a drift-broken item.
+ */
+function agenticInput(overrides: Partial<McpAgenticPreflightInput> = {}): McpAgenticPreflightInput {
+  return {
+    mounts: [{ nodeId: 'sk1', nodeLabel: '研究助手', serverId: 'srv-1' }],
+    servers: [{ serverId: 'srv-1', name: 'Notion', enabled: true }],
+    ...overrides,
+  };
+}
+
+describe('evaluateAgenticMcpAvailability — availability-only blocks for server mounts', () => {
+  it('a healthy mount yields no items', () => {
+    expect(evaluateAgenticMcpAvailability(agenticInput())).toHaveLength(0);
+  });
+
+  it('a deleted server blocks with an open-mcp action scoped to that server', () => {
+    const items = evaluateAgenticMcpAvailability(
+      agenticInput({ servers: [{ serverId: 'srv-1', missing: true }] }),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.category).toBe('mcp');
+    expect(items[0]?.severity).toBe('block');
+    expect(items[0]?.action).toEqual({ kind: 'open-mcp', serverId: 'srv-1' });
+    expect(items[0]?.id).toContain('server-missing');
+  });
+
+  it('a disabled server blocks', () => {
+    const items = evaluateAgenticMcpAvailability(
+      agenticInput({ servers: [{ serverId: 'srv-1', name: 'Notion', enabled: false }] }),
+    );
+    expect(items[0]?.title).toContain('停用');
+  });
+
+  it('OAuth expired / needs-auth blocks', () => {
+    for (const oauthStatus of ['expired', 'needs-auth'] as const) {
+      const items = evaluateAgenticMcpAvailability(
+        agenticInput({ servers: [{ serverId: 'srv-1', name: 'Notion', enabled: true, oauthStatus }] }),
+      );
+      expect(items).toHaveLength(1);
+      expect(items[0]?.title).toContain('授权');
+    }
+  });
+
+  it('a missing referenced env var blocks', () => {
+    const items = evaluateAgenticMcpAvailability(
+      agenticInput({
+        servers: [{ serverId: 'srv-1', name: 'Notion', enabled: true, missingEnvKeys: ['NOTION_TOKEN'] }],
+      }),
+    );
+    expect(items[0]?.message).toContain('NOTION_TOKEN');
+  });
+
+  it('an unreachable server blocks with the probe reason', () => {
+    const items = evaluateAgenticMcpAvailability(
+      agenticInput({
+        servers: [
+          {
+            serverId: 'srv-1',
+            name: 'Notion',
+            enabled: true,
+            unreachable: true,
+            unreachableReason: '连接超时，请检查网络或服务器状态',
+          },
+        ],
+      }),
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.id).toContain('server-unreachable');
+    expect(items[0]?.message).toContain('连接超时，请检查网络或服务器状态');
+  });
+
+  it('never emits a drift-broken item, even when the tool list has changed', () => {
+    // The input has no per-tool schema at all — availability is the only thing that can be
+    // judged. Nothing here should produce an adapt-mcp-step / drift item.
+    const items = evaluateAgenticMcpAvailability(agenticInput());
+    expect(items).toHaveLength(0);
+    expect(items.some((item) => item.action?.kind === 'adapt-mcp-step')).toBe(false);
+  });
+
+  it('one node mounting two bad servers produces two distinct items (no id collision)', () => {
+    const items = evaluateAgenticMcpAvailability({
+      mounts: [
+        { nodeId: 'sk1', serverId: 'srv-a' },
+        { nodeId: 'sk1', serverId: 'srv-b' },
+      ],
+      servers: [
+        { serverId: 'srv-a', name: 'A', missing: true },
+        { serverId: 'srv-b', name: 'B', enabled: false },
+      ],
+    });
+    expect(items).toHaveLength(2);
+    const ids = new Set(items.map((item) => item.id));
+    expect(ids.size).toBe(2);
   });
 });

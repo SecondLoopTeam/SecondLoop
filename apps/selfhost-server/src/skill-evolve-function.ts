@@ -27,6 +27,7 @@ import {
   applyOrStageSkillEvolution,
   buildSkillVariantOverride,
   evaluateSkillEvolutionGates,
+  evaluateStaticGates,
   type SkillEvolutionCandidate,
   type SkillEvolutionGateFailure,
   type SkillEvolutionGateOptions,
@@ -1421,7 +1422,27 @@ async function runSkillEvolutionOnce(
           : { selfTestRunner: options.selfTestRunner }),
       };
 
-      const gateResult = await evaluateSkillEvolutionGates(candidate, gateOptions);
+      // Issue #93 (review P2-4): a step mounting external MCP servers cannot be replayed
+      // offline in Gate 3 (its live tool calls are unavailable there). Keep the static
+      // syntax/sensitive gates and stage the candidate proposal-only instead of failing the
+      // whole evolution before a proposal exists.
+      const mountsExternalMcp =
+        ((snapshotNode as StepNode).mcpServers?.length ?? 0) > 0 ||
+        ((node as StepNode).mcpServers?.length ?? 0) > 0;
+      const gateResult: SkillEvolutionGateResult = mountsExternalMcp
+        ? await (async () => {
+            const failures = await evaluateStaticGates(
+              normalized.variant,
+              knownOneTimeValues,
+              previousVariant,
+            );
+            return {
+              ok: failures.length === 0,
+              failures,
+              summary: { manifestChecked: false },
+            };
+          })()
+        : await evaluateSkillEvolutionGates(candidate, gateOptions);
       lastGateResult = gateResult;
       if (!gateResult.ok) {
         const failures = gateResult.failures.map(formatGateFailure);

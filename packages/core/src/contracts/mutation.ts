@@ -4,6 +4,7 @@ import type {
   ExecutionTier,
   GraphNode,
   LightTransformOp,
+  McpServerMount,
   McpStepBinding,
   MediaKind,
   PortSpec,
@@ -97,6 +98,17 @@ export interface UpdateStepPatch {
    * binding untouched.
    */
   mcp?: McpStepBinding;
+  /**
+   * Dynamic MCP server mounts for a `kind:'skill'` step (Issue #93). Supplying an array writes it
+   * onto the top-level `StepNode.mcpServers` field (never `config`). A `kind:'mcp'` step rejects
+   * it: `mcp` and `mcpServers` are mutually exclusive. Omit to leave the mounts untouched.
+   */
+  mcpServers?: McpServerMount[];
+  /**
+   * Whether this step may reuse a cached result (Issue #93). A top-level execution switch that is
+   * never written into `config`; omit to leave it untouched.
+   */
+  allowCache?: boolean;
 }
 
 export type GraphMutationKind =

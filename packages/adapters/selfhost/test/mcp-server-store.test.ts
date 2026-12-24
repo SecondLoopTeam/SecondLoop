@@ -286,3 +286,85 @@ describe('selfhost MCP server store — reference counting over workflows + draf
     ).rejects.toBeInstanceOf(McpValidationError);
   });
 });
+
+describe('selfhost MCP server store — skill mount references (Issue #93)', () => {
+  it('counts a server mounted via StepNode.mcpServers[].serverId across workflows, de-duplicated', async () => {
+    const workspaceId = `ws-mcp-mount-refs-${randomUUID()}`;
+    const serverId = `srv-mount-${randomUUID().slice(0, 8)}`;
+    await store.put(workspaceId, serverId, {
+      name: '技能挂载服务器',
+      config: { transport: 'streamable_http', url: 'https://mcp.example.com/mcp', enabled: true },
+    });
+    await database.db.insert(workflows).values([
+      { workspaceId, graphId: 'gm1', name: '技能流程甲' },
+      { workspaceId, graphId: 'gm2', name: '技能流程乙' },
+    ]);
+    await database.db.insert(workbenchDrafts).values([
+      {
+        workspaceId,
+        graphId: 'gm1',
+        graph: {
+          graphId: 'gm1',
+          version: 1,
+          nodes: [
+            {
+              id: 's1',
+              nodeType: 'step',
+              label: '技能步骤',
+              kind: 'skill',
+              executionTier: 'agentic',
+              inputs: [],
+              outputs: [],
+              config: {},
+              mcpServers: [{ serverId }, { serverId: 'srv-other-mounted' }],
+            },
+            {
+              id: 's2',
+              nodeType: 'step',
+              label: '同流程第二个挂载',
+              kind: 'skill',
+              executionTier: 'agentic',
+              inputs: [],
+              outputs: [],
+              config: {},
+              mcpServers: [{ serverId, allowedTools: ['read'] }],
+            },
+          ],
+          edges: [],
+        },
+        blackboard: {},
+      },
+      {
+        workspaceId,
+        graphId: 'gm2',
+        graph: {
+          graphId: 'gm2',
+          version: 1,
+          nodes: [
+            {
+              id: 's3',
+              nodeType: 'step',
+              label: '另一流程挂载',
+              kind: 'skill',
+              executionTier: 'agentic',
+              inputs: [],
+              outputs: [],
+              config: {},
+              mcpServers: [{ serverId }],
+            },
+          ],
+          edges: [],
+        },
+        blackboard: {},
+      },
+    ]);
+
+    expect(await store.countReferences(workspaceId, serverId)).toEqual([
+      { graphId: 'gm1', graphName: '技能流程甲' },
+      { graphId: 'gm2', graphName: '技能流程乙' },
+    ]);
+    expect(await store.countReferences(workspaceId, 'srv-other-mounted')).toEqual([
+      { graphId: 'gm1', graphName: '技能流程甲' },
+    ]);
+  });
+});
