@@ -333,6 +333,67 @@ export function describeObscurer(candidate: HitTestCandidate): string {
 }
 
 // ---------------------------------------------------------------------------
+// Shadow-piercing hit test & composed-tree containment (Issue #111)
+// ---------------------------------------------------------------------------
+//
+// Reusable pure helpers for the deterministic auth-wall geometry pass. They are exported so the
+// detector's unit tests can drive the exact hit-test/containment logic against a DOM, and so
+// Node-side code shares ONE implementation rather than re-deriving it. Each takes the DOM nodes
+// as arguments (no closure) so it is a self-contained pure function of its inputs.
+
+/**
+ * The composed-tree parent of a node: a `<slot>`'s assigned node and a shadow root's host are
+ * transparent boundaries, so containment across shadow/slot projection is preserved. Returns
+ * `null` at the document root.
+ */
+export function composedParentNode(node: any): any {
+  if (node === null || node === undefined) return null;
+  if (node.assignedSlot) return node.assignedSlot;
+  const parent = node.parentNode;
+  if (parent === null || parent === undefined) return null;
+  if (parent.nodeType === 11 && parent.host) return parent.host;
+  return parent;
+}
+
+/** Whether `ancestor` contains `node` across shadow/slot projection (composed-tree walk). */
+export function composedContains(ancestor: any, node: any): boolean {
+  let current = node;
+  let guard = 0;
+  while (current !== null && current !== undefined && guard < 200) {
+    if (current === ancestor) return true;
+    current = composedParentNode(current);
+    guard += 1;
+  }
+  return false;
+}
+
+/**
+ * `elementFromPoint` that drills through nested open shadow roots to the deepest real hit.
+ * `elementFromPoint` retargets an inner node to its shadow host, so without this a hit inside a
+ * shadow-DOM modal would resolve to the host and lose the containment relationship. Returns
+ * `null` when the document has no hit-test (e.g. a layout-less DOM) or nothing is under the point.
+ */
+export function pierceElementFromPoint(doc: any, x: number, y: number): any {
+  let hit: any = doc?.elementFromPoint ? doc.elementFromPoint(x, y) : null;
+  let guard = 0;
+  while (
+    hit !== null &&
+    hit !== undefined &&
+    hit.shadowRoot !== null &&
+    hit.shadowRoot !== undefined &&
+    guard < 20
+  ) {
+    const inner = hit.shadowRoot.elementFromPoint
+      ? hit.shadowRoot.elementFromPoint(x, y)
+      : null;
+    if (inner === null || inner === undefined || inner === hit) break;
+    hit = inner;
+    guard += 1;
+  }
+  return hit;
+}
+
+// ---------------------------------------------------------------------------
 // Page-side collector (serialized into page.evaluate; must be self-contained)
 // ---------------------------------------------------------------------------
 

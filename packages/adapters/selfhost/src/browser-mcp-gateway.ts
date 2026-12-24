@@ -19,6 +19,7 @@ import type {
   OperatorTakeoverCheckpoint,
   SensitiveActionCheckpoint,
   SerializedBrowserState,
+  AuthWallEvidence,
   AuthWallKind,
   StoragePort,
 } from '@secondloop/core';
@@ -28,12 +29,14 @@ import {
   matchesAllowedDomain,
   matchesProxyDomainPattern,
   registrableDomain,
+  sanitizeAuthWallEvidence,
 } from '@secondloop/core';
 import type { EgressPolicySnapshot } from './egress-protocol.js';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
 import { scrubRunText } from './secret-registry.js';
 import { workspaceObjectKey } from './storage.js';
 import type {
+  AuthWallDismissResult,
   BrowserScrollOptions,
   BrowserScrollResult,
   BrowserScreenshotOptions,
@@ -48,6 +51,7 @@ import type {
 } from './browser-provider.js';
 import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-access.js';
 import {
+  allowSafeDismiss,
   buildSelectorCorrectionMessage,
   paceScroll,
   readScrollStateInPage,
@@ -434,6 +438,15 @@ export interface BrowserMcpGatewayOptions {
     vendor?: string;
   }) => void | Promise<void>;
   /**
+   * Issue #111: persist the sanitised auth-wall evidence to `browser_sessions.auth_wall_evidence`
+   * at the park/dismiss node. The selfhost server wires it to the provider's column writer; absent
+   * is a no-op. Best-effort — a failed write never breaks the tool call.
+   */
+  persistAuthWallEvidence?: (
+    sessionId: string,
+    evidence: AuthWallEvidence,
+  ) => void | Promise<void>;
+  /**
    * Device-trust TTL for a normal-case export at step teardown (Issue #57 M5). Defaults to seven
    * days; the control plane passes `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS` through it.
    */
@@ -643,6 +656,15 @@ interface GatewaySession {
   deviceTrustPersisted?: boolean;
   /** R3 P0-4: URL for which a low-confidence challenge hint was already emitted (no park). */
   lowConfidenceChallengeNotified?: string;
+  /**
+   * Issue #111 L2: signatures of dismissable login modals already auto-clicked once this session
+   * (same signature is attempted at most once — a repeat means `already_attempted`).
+   */
+  authWallDismissAttempted?: Set<string>;
+  /** Issue #111 L2: signatures already safely dismissed; a re-appearance marks `reappeared`. */
+  authWallClearedSignatures?: Set<string>;
+  /** Issue #111 L2: total auto-dismiss attempts this session (hard cap 3). */
+  authWallDismissCount?: number;
   /** Consecutive crash-class tool failures on this page; reset by any non-crash outcome. */
   consecutiveCrashErrors: number;
   /** Set once a crash-class failure proved the renderer/page is dead. */
@@ -760,6 +782,12 @@ interface GatewayProviderExtras {
   currentUrl(sessionId: string): Promise<string>;
   /** One deterministic dismiss attempt for a detected login modal (Issue #25 Cap2). */
   dismissAuthWall(sessionId: string): Promise<boolean>;
+  /**
+   * Issue #111 L2: the same dismiss attempt with its full result (same-layer verification, click
+   * mode, outcome, reason) so the gateway records desensitised evidence. Optional so fakes fall
+   * back to the boolean `dismissAuthWall`.
+   */
+  dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
   /**
    * Lightweight auth-wall verdict for the live page (Issue #57 M5 recheck). Same detector a full
    * snapshot attaches (main frame + cross-origin iframe fallback) without building the snapshot.
@@ -1630,6 +1658,29 @@ const AUTH_WALL_KIND_ZH: Record<AuthWallKind, string> = {
 
 function authWallReasonZh(kind: AuthWallKind): string {
   return `页面出现${AUTH_WALL_KIND_ZH[kind]}，需要人工登录或完成验证后继续`;
+}
+
+/**
+ * Plain-Chinese failure reason for an automatic dismiss attempt (Issue #111 P1-2), keyed by the
+ * gateway's internal reasonCode. Surfaced on the checkpoint `reason` / `hint` so the operator knows
+ * why a close was skipped or did not stick.
+ */
+const AUTH_WALL_DISMISS_REASON_ZH: Record<string, string> = {
+  unsafe_real_wall: '检测到真实登录墙，禁止自动关闭',
+  already_attempted: '同一登录浮层本次会话已尝试关闭过，不再重复点击',
+  reappeared: '登录浮层关闭后再次弹出，已停止自动关闭',
+  capped: '本次会话自动关闭次数已达上限，已停止自动关闭',
+  no_control: '未找到可安全点击的同层关闭控件',
+  not_allowed: '安全门禁拒绝自动关闭',
+  same_layer_failed: '关闭控件不在同一浮层（疑似嵌套推广条），拒绝点击',
+  click_failed: '自动关闭点击失败',
+  settle_timeout: '自动关闭后轮询复核超时，登录浮层仍可能阻断页面',
+  other: '自动关闭未生效',
+};
+
+function authWallDismissReasonZh(reasonCode: string | undefined): string | undefined {
+  if (reasonCode === undefined || reasonCode === '') return undefined;
+  return AUTH_WALL_DISMISS_REASON_ZH[reasonCode] ?? AUTH_WALL_DISMISS_REASON_ZH['other'];
 }
 
 function authWallHintZh(kind: AuthWallKind): string {
@@ -3229,6 +3280,157 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    * immediately parks on a `browser_login` checkpoint for a human, instead of letting the model
    * blindly re-close or bounce between links.
    */
+  // Issue #111 L2: short-poll settle window and auto-dismiss safety cap.
+  const AUTH_WALL_POLL_INTERVAL_MS = 100;
+  const AUTH_WALL_POLL_BUDGET_MS = 1200;
+  const AUTH_WALL_MAX_AUTO_DISMISS = 3;
+  const authWallWait = (ms: number): Promise<void> =>
+    new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  /** Stable signature of a dismissable wall, used to dedupe auto-close attempts per session. */
+  function authWallSignature(
+    authWall: NonNullable<SelfhostBrowserSnapshot['authWall']>,
+    url: string,
+  ): string {
+    const descriptor = authWall.evidence?.candidate?.descriptor ?? authWall.signals.join(',');
+    return `${authWall.kind}|${authWall.confidence ?? ''}|${descriptor}|${url}`;
+  }
+
+  // The contract sanitizer only keeps a closed reason enum, so map our internal reason codes.
+  const AUTH_WALL_REASON_MAP: Record<string, string> = {
+    unsafe_real_wall: 'not_allowed',
+    already_attempted: 'other',
+    reappeared: 'other',
+    capped: 'other',
+    not_allowed: 'not_allowed',
+    no_control: 'no_control',
+    same_layer_failed: 'same_layer_failed',
+    click_failed: 'click_failed',
+    settle_timeout: 'settle_timeout',
+    other: 'other',
+  };
+
+  function mapDismissToEvidence(
+    dismiss: Partial<AuthWallDismissResult>,
+  ): NonNullable<AuthWallEvidence['dismiss']> | undefined {
+    const out: NonNullable<AuthWallEvidence['dismiss']> = {};
+    if (typeof dismiss.attempted === 'boolean') out.attempted = dismiss.attempted;
+    if (typeof dismiss.allowed === 'boolean') out.allowed = dismiss.allowed;
+    if (typeof dismiss.clicked === 'boolean') out.clicked = dismiss.clicked;
+    if (dismiss.clickMode !== undefined) out.clickMode = dismiss.clickMode;
+    if (typeof dismiss.sameLayerVerified === 'boolean') out.sameLayerVerified = dismiss.sameLayerVerified;
+    if (dismiss.outcome !== undefined) out.outcome = dismiss.outcome;
+    if (dismiss.reasonCode !== undefined) {
+      out.reasonCode = AUTH_WALL_REASON_MAP[dismiss.reasonCode] ?? 'other';
+    }
+    if (dismiss.controlDescriptor !== undefined) out.controlDescriptor = dismiss.controlDescriptor;
+    for (const key of ['attempts', 'polls', 'settleMs'] as const) {
+      const value = dismiss[key];
+      if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+    }
+    if (dismiss.afterKind !== undefined) out.afterKind = dismiss.afterKind;
+    return Object.keys(out).length === 0 ? undefined : out;
+  }
+
+  /** Merge the detector's candidate segment with the dismiss outcome into a raw evidence object. */
+  function buildAuthWallEvidence(
+    authWall: NonNullable<SelfhostBrowserSnapshot['authWall']>,
+    dismiss?: Partial<AuthWallDismissResult>,
+  ): AuthWallEvidence {
+    const candidate = authWall.evidence?.candidate;
+    const signals: string[] = [authWall.kind];
+    if (authWall.kind === 'login_modal' || authWall.kind === 'login_wall') signals.push('login');
+    if (candidate?.hasVisiblePassword === true) signals.push('login_form');
+    if (candidate?.hasVisibleQr === true) signals.push('qr');
+    if (candidate?.hasVisibleSso === true) signals.push('sso');
+    if (candidate?.ariaModal === true) signals.push('aria_modal');
+    if (candidate?.scrollLocked === true) signals.push('scroll_locked');
+    if (candidate?.hasBackdrop === true) signals.push('backdrop');
+    if (authWall.frameUrl !== undefined) signals.push('frame');
+    const evidence: AuthWallEvidence = {
+      schemaVersion: 1,
+      evaluatedAt: new Date().toISOString(),
+      detector: 'rules',
+      branch: authWall.kind,
+      kind: authWall.kind,
+      confidence: authWall.confidence ?? 'high',
+      signals,
+      ...(candidate === undefined ? {} : { candidate }),
+    };
+    const mapped = dismiss === undefined ? undefined : mapDismissToEvidence(dismiss);
+    if (mapped !== undefined) evidence.dismiss = mapped;
+    return evidence;
+  }
+
+  /** Best-effort persistence of sanitised evidence to `browser_sessions.auth_wall_evidence`. */
+  async function persistAuthWallEvidence(
+    sessionId: string,
+    evidence: AuthWallEvidence | undefined,
+  ): Promise<void> {
+    if (evidence === undefined) return;
+    try {
+      await options.persistAuthWallEvidence?.(sessionId, evidence);
+    } catch {
+      // A failed business write must never break the park/clear it describes.
+    }
+  }
+
+  /**
+   * One lightweight poll; the selfhost provider answers with the detector, a fake with a snapshot.
+   * `ok: false` distinguishes a detection failure from a genuine “no wall” reading so a throw can
+   * never be mistaken for a cleared wall (P1-1).
+   */
+  async function detectAuthWallLightForPoll(session: GatewaySession): Promise<{
+    ok: boolean;
+    wall: SelfhostBrowserSnapshot['authWall'] | null;
+    snapshot: SelfhostBrowserSnapshot | null;
+  }> {
+    if (typeof extras.detectAuthWallForSession === 'function') {
+      try {
+        const wall = await extras.detectAuthWallForSession(session.sessionId);
+        return { ok: true, wall: wall ?? null, snapshot: null };
+      } catch {
+        return { ok: false, wall: null, snapshot: null };
+      }
+    }
+    const snap = await snapshotForAuthWall(session);
+    if (snap === null) return { ok: false, wall: null, snapshot: null };
+    return { ok: true, wall: snap.authWall ?? null, snapshot: snap };
+  }
+
+  /**
+   * Short-poll the page after a dismiss click: the total budget is 1200ms INCLUDING the 280ms
+   * initial settle (deadline set before settling, P2-4), polling every 100ms; two consecutive
+   * successful no-candidate samples mean `cleared`. A failed detection resets the streak (P1-1).
+   */
+  async function pollAuthWallCleared(session: GatewaySession): Promise<{
+    cleared: boolean;
+    polls: number;
+    lastSnapshot: SelfhostBrowserSnapshot | null;
+  }> {
+    const deadline = Date.now() + AUTH_WALL_POLL_BUDGET_MS;
+    await authWallWait(AUTH_WALL_DISMISS_SETTLE_MS);
+    let consecutiveClear = 0;
+    let polls = 0;
+    let lastSnapshot: SelfhostBrowserSnapshot | null = null;
+    while (Date.now() < deadline) {
+      polls += 1;
+      const { ok, wall, snapshot } = await detectAuthWallLightForPoll(session);
+      if (snapshot !== null) lastSnapshot = snapshot;
+      if (ok && (wall === null || wall === undefined)) {
+        consecutiveClear += 1;
+        if (consecutiveClear >= 2) return { cleared: true, polls, lastSnapshot };
+      } else {
+        // A present wall OR a failed detection both break the "two clear samples" streak.
+        consecutiveClear = 0;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await authWallWait(Math.min(AUTH_WALL_POLL_INTERVAL_MS, remaining));
+    }
+    return { cleared: false, polls, lastSnapshot };
+  }
+
   async function resolveAuthWallFlow(
     session: GatewaySession,
     claims: BrowserMcpTokenClaims,
@@ -3237,29 +3439,160 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (snapshot === null || snapshot.authWall === undefined) return { kind: 'none' };
     let current = snapshot;
     let authWall: SelfhostBrowserSnapshot['authWall'] = snapshot.authWall;
+    let dismissResult: Partial<AuthWallDismissResult> | undefined;
+    const currentUrlEarly = current.url;
 
-    if (authWall.closable && typeof extras.dismissAuthWall === 'function') {
-      const dismissed = await extras.dismissAuthWall
-        .call(provider, session.sessionId)
-        .catch(() => false);
-      if (dismissed === true) {
-        await new Promise<void>((resolve) => setTimeout(resolve, AUTH_WALL_DISMISS_SETTLE_MS));
-        const after = await snapshotForAuthWall(session);
-        if (after !== null) {
-          current = after;
-          authWall = after.authWall;
+    // Issue #111 P0-2: an edge-band `login_modal` (medium confidence + candidate edge) is an L3
+    // hand-off candidate, NOT a wall that may park a human wait — record the sanitised evidence
+    // for observability and let the tool proceed without clicking anything.
+    if (
+      authWall.kind === 'login_modal' &&
+      authWall.confidence === 'medium' &&
+      authWall.evidence?.candidate?.edge !== undefined
+    ) {
+      const edgeEvidence = sanitizeAuthWallEvidence(buildAuthWallEvidence(authWall));
+      await persistAuthWallEvidence(session.sessionId, edgeEvidence);
+      return { kind: 'none' };
+    }
+
+    // Issue #111 L2: auto-dismiss ONLY a non-blocking, no-auth-control `login_modal` (fail-closed
+    // `allowSafeDismiss`) and only after same-layer locate passes. Real walls (any visible
+    // password/QR/SSO, aria-modal, coveredRatio ≥ edge, login-path URL) are rejected as
+    // `unsafe_real_wall` and never clicked. Per-session signature dedupe + a cap prevent loops.
+    if (authWall.kind === 'login_modal') {
+      const gate = allowSafeDismiss(authWall, currentUrlEarly);
+      if (gate.allowed && authWall.closable) {
+        const signature = authWallSignature(authWall, currentUrlEarly ?? '');
+        session.authWallDismissAttempted ??= new Set<string>();
+        session.authWallClearedSignatures ??= new Set<string>();
+        const attempted = session.authWallDismissAttempted;
+        const cleared = session.authWallClearedSignatures;
+        const count = session.authWallDismissCount ?? 0;
+        if (cleared.has(signature)) {
+          dismissResult = {
+            attempted: false,
+            allowed: false,
+            clicked: false,
+            sameLayerVerified: false,
+            outcome: 'skipped',
+            reasonCode: 'reappeared',
+          };
+        } else if (attempted.has(signature)) {
+          dismissResult = {
+            attempted: false,
+            allowed: false,
+            clicked: false,
+            sameLayerVerified: false,
+            outcome: 'skipped',
+            reasonCode: 'already_attempted',
+          };
+        } else if (count >= AUTH_WALL_MAX_AUTO_DISMISS) {
+          dismissResult = {
+            attempted: false,
+            allowed: false,
+            clicked: false,
+            sameLayerVerified: false,
+            outcome: 'skipped',
+            reasonCode: 'capped',
+          };
+        } else {
+          attempted.add(signature);
+          session.authWallDismissCount = count + 1;
+          let detailed: AuthWallDismissResult | undefined;
+          if (typeof extras.dismissAuthWallDetailed === 'function') {
+            detailed = await extras.dismissAuthWallDetailed
+              .call(provider, session.sessionId)
+              .catch(() => undefined);
+          } else if (typeof extras.dismissAuthWall === 'function') {
+            const clicked = await extras.dismissAuthWall
+              .call(provider, session.sessionId)
+              .catch(() => false);
+            detailed = {
+              attempted: true,
+              allowed: true,
+              clicked: clicked === true,
+              clickMode: clicked === true ? 'js' : 'none',
+              sameLayerVerified: clicked === true,
+              outcome: clicked === true ? 'dismissed' : 'failed',
+              ...(clicked === true ? {} : { reasonCode: 'click_failed' }),
+            };
+          }
+          if (detailed !== undefined) dismissResult = detailed;
+          if (dismissResult?.clicked === true) {
+            const poll = await pollAuthWallCleared(session);
+            // Evidence detail shared by the cleared / still-present / timeout outcomes.
+            const baseDetail = {
+              attempts: dismissResult.attempts ?? 1,
+              polls: poll.polls,
+              settleMs: AUTH_WALL_DISMISS_SETTLE_MS,
+            };
+            if (poll.cleared) {
+              let after = poll.lastSnapshot;
+              if (after === null) after = await snapshotForAuthWall(session);
+              if (after !== null && after.authWall === undefined) {
+                cleared.add(signature);
+                current = after;
+                authWall = after.authWall;
+                // The dismissed wall changed the page; the cache belongs to the old state.
+                bumpPageVersion(session);
+                const clearedEvidence = sanitizeAuthWallEvidence(
+                  buildAuthWallEvidence(snapshot.authWall, {
+                    ...dismissResult,
+                    ...baseDetail,
+                    outcome: 'dismissed',
+                  }),
+                );
+                await persistAuthWallEvidence(session.sessionId, clearedEvidence);
+                return { kind: 'cleared', snapshot: current };
+              }
+              // P1-2①: the poll claimed cleared but the secondary snapshot still saw the wall or
+              // failed (null). Withdraw the cleared claim so a re-detection is `already_attempted`
+              // (not `reappeared`), and record the wall still present + its kind.
+              cleared.delete(signature);
+              const afterWall = after?.authWall ?? authWall;
+              if (after !== null) {
+                current = after;
+                if (after.authWall !== undefined) authWall = after.authWall;
+              }
+              dismissResult = {
+                ...dismissResult,
+                ...baseDetail,
+                outcome: 'still_present',
+                ...(afterWall === undefined ? {} : { afterKind: afterWall.kind }),
+              };
+            } else {
+              // P1-2②: poll budget exhausted → explicit `settle_timeout` reason + evidence detail.
+              dismissResult = {
+                ...dismissResult,
+                ...baseDetail,
+                outcome: 'still_present',
+                reasonCode: 'settle_timeout',
+                ...(authWall === undefined ? {} : { afterKind: authWall.kind }),
+              };
+            }
+          }
         }
-        if (authWall === undefined) {
-          // Dismissing the wall changed the visible page; the cache belongs to the old state.
-          bumpPageVersion(session);
-          return { kind: 'cleared', snapshot: current };
-        }
+      } else {
+        dismissResult = {
+          attempted: false,
+          allowed: false,
+          clicked: false,
+          sameLayerVerified: false,
+          outcome: 'skipped',
+          reasonCode: gate.reasonCode ?? 'not_allowed',
+        };
       }
     }
 
+    if (authWall === undefined) return { kind: 'cleared', snapshot: current };
     const kind = authWall.kind;
     const signals = authWall.signals;
     const closable = authWall.closable;
+    // Evidence merged from the detector candidate + the dismiss outcome, then sanitised once so it
+    // can flow to the DB column, the checkpoint and the tool result unchanged.
+    const sanitizedEvidence = sanitizeAuthWallEvidence(
+      buildAuthWallEvidence(authWall, dismissResult),
+    );
     const currentUrl = current.url;
     const siteDomain = domainFromUrl(currentUrl);
     const profileKey = explicitProfileKey(claims);
@@ -3322,7 +3655,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
         ...(authWall.confidence === undefined ? {} : { confidence: authWall.confidence }),
         ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+        ...(sanitizedEvidence === undefined ? {} : { authWallEvidence: sanitizedEvidence }),
       };
+      await persistAuthWallEvidence(session.sessionId, sanitizedEvidence);
       const result = await awaitInterruption({
         session,
         abortOutcome: 'suspended_for_later',
@@ -3377,6 +3712,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             ...(authWall.confidence === undefined ? {} : { confidence: authWall.confidence }),
             ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
             ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+            ...(sanitizedEvidence === undefined ? {} : { evidence: sanitizedEvidence }),
           },
           ...(currentUrl === undefined || currentUrl === '' ? {} : { url: currentUrl }),
           ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
@@ -3390,6 +3726,17 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     // Capture the page that tripped the wall before parking, so a later diagnosis can see what
     // the model saw. Best-effort; deduped to one `login_wall` shot per step.
     await captureKeyShot(session, 'login_wall');
+    await persistAuthWallEvidence(session.sessionId, sanitizedEvidence);
+    // P1-2④: surface the plain-Chinese dismiss failure reason on the checkpoint reason / hint.
+    const dismissReasonText = authWallDismissReasonZh(dismissResult?.reasonCode);
+    const loginReason =
+      dismissReasonText === undefined
+        ? authWallReasonZh(kind)
+        : `${authWallReasonZh(kind)}；${dismissReasonText}`;
+    const loginHint =
+      dismissReasonText === undefined
+        ? authWallHintZh(kind)
+        : `${authWallHintZh(kind)}（${dismissReasonText}）`;
     const result = await awaitInterruption({
       session,
       abortOutcome: 'suspended_for_later',
@@ -3402,10 +3749,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         attempt: claims.attempt,
         ...checkpointItemKey(claims),
         ...(profileKey === undefined ? {} : { profileKey }),
-        reason: authWallReasonZh(kind),
+        reason: loginReason,
         ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
         ...(siteDomain === undefined ? {} : { siteDomain }),
-        hint: authWallHintZh(kind),
+        hint: loginHint,
+        ...(sanitizedEvidence === undefined ? {} : { authWallEvidence: sanitizedEvidence }),
       }),
     });
     if (result.outcome === 'resumed') bumpPageVersion(session);
@@ -3413,7 +3761,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       kind: 'paused',
       result: toolResult({
         status: result.outcome,
-        authWall: { kind, signals, closable },
+        authWall: {
+          kind,
+          signals,
+          closable,
+          ...(sanitizedEvidence === undefined ? {} : { evidence: sanitizedEvidence }),
+          ...(dismissResult === undefined ? {} : { dismiss: dismissResult }),
+        },
         ...(currentUrl === undefined || currentUrl === '' ? {} : { url: currentUrl }),
         ...(result.currentUrl === undefined ? {} : { currentUrl: result.currentUrl }),
         message: result.message,
