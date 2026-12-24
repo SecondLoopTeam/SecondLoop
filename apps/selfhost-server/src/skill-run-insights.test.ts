@@ -261,6 +261,10 @@ describe('external noise heuristic', () => {
     'context_length_exceeded',
     '上下文超长，请缩减输入',
     'model_unavailable_at_runtime: 所选模型当前不可用',
+    '模型服务不可用',
+    '模型接口限流',
+    '模型调用鉴权失败',
+    'model provider unavailable',
     'container out of memory (OOM)',
     'JavaScript heap out of memory',
     'container killed by SIGKILL',
@@ -287,6 +291,15 @@ describe('external noise heuristic', () => {
     '模型输出中的字段 link 不存在',
     'Error: failed to create image thumbnail: bad dimensions',
     'Error: input too long for the table cell',
+    // Chinese model/sandbox wording that is still a real skill/script validation error.
+    '模型返回内容解析失败',
+    '模型返回数据格式错误',
+    '模型返回的字段不存在',
+    '模型返回结果校验失败',
+    '沙箱输出字段不存在',
+    '沙箱字段格式解析错误',
+    'model field is invalid',
+    'sandbox output field is invalid',
   ];
 
   it('classifies network/5xx/login/captcha/missing-param failures as external noise', () => {
@@ -295,6 +308,10 @@ describe('external noise heuristic', () => {
 
   it.each(nonSkillInfra)('classifies non-skill infrastructure failure %j', (text) => {
     expect(isExternalNoiseText(text)).toBe(true);
+  });
+
+  it('still recognizes model-provider timeout wording', () => {
+    expect(isExternalNoiseText('模型调用超时')).toBe(true);
   });
 
   it('leaves internal skill/script bugs as internal errors', () => {
@@ -307,6 +324,14 @@ describe('external noise heuristic', () => {
       '模型输出中的字段 link 不存在',
       'Error: failed to create image thumbnail: bad dimensions',
       'Error: input too long for the table cell',
+      '模型返回内容解析失败',
+      '模型返回数据格式错误',
+      '模型返回的字段不存在',
+      '模型返回结果校验失败',
+      '沙箱输出字段不存在',
+      '沙箱字段格式解析错误',
+      'model field is invalid',
+      'sandbox output field is invalid',
     ];
     for (const text of falsePositives) {
       const draft = buildSkillRunInsights(

@@ -268,7 +268,8 @@ const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
   /\b(?:invalid|unknown|unsupported|unrecognized)\s+model(?:\s+(?:id|name|identifier)|['"`][^'"`\n]+['"`])?\s*(?:$|[.,;:])/i,
   /\bmodel_not_found\b/i,
   /\bno\s+such\s+model\b/i,
-  /\bmodel(?!\s+(?:output|response|result)\b)(?:\s+(?:id|name|identifier))?\s+(?:['"`][^'"`\n]+['"`]|[\w./:-]+)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|is\s+not\s+supported|is\s+unsupported|is\s+invalid|is\s+unknown)\b/i,
+  /\bmodel\s+(?:provider|service|api)\b[^\n]{0,24}\b(?:unavailable|not\s+found|does\s+not\s+exist|rate[\s_-]?limit\w*|quota|timeout|timed\s+out|unauthorized|forbidden|authentication|connection|5\d\d|429|401|403|failed|error)\b/i,
+  /\bmodel(?!\s+(?:output|response|result|field|fields|content|format|schema|data|message|text)\b)(?:\s+(?:id|name|identifier))?\s+(?:['"`][^'"`\n]+['"`]|[\w./:-]+)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|is\s+not\s+supported|is\s+unsupported|is\s+invalid|is\s+unknown)\b/i,
   /\b(?:maximum|max)\s+context\s+(?:length|window|tokens?)\b/i,
   /\bcontext\s+(?:length|window|token\s+limit|limit)\s+(?:exceeded|is\s+too\s+long|too\s+long)\b/i,
   /\bcontext_length_exceeded\b/i,
@@ -284,7 +285,9 @@ const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
   /\b(?:provider|upstream)\b[^\n]{0,30}\b(?:overloaded|unavailable|rate[\s_-]?limited|responded\s+5\d\d)\b/i,
   /\b(?:insufficient[_ ]quota|exceeded\s+(?:your\s+)?current\s+quota)\b/i,
   /\b(?:api_key_invalid|invalid_api_key|authentication_error|permission_error)\b/i,
-  /API\s*Key[^\n]{0,24}(?:无效|缺失|未配置|错误|过期)|(?:缺少|无效的?)\s*(?:API\s*Key|密钥)|模型(?!输出|响应|结果|生成)(?:服务|供应商|接口|调用|ID|id|名称)?[^\n]{0,12}(?:不存在|未找到|不可用|已停用|无效|不支持|失败|异常|错误|超时)|所选模型当前不可用|上下文[^\n]{0,12}(?:超长|过长|超限|超出)|模型服务[^\n]{0,20}(?:失败|不可用|异常|错误|超时)|模型调用失败|模型供应商/iu,
+  /API\s*Key[^\n]{0,24}(?:无效|缺失|未配置|错误|过期)|(?:缺少|无效的?)\s*(?:API\s*Key|密钥)/iu,
+  /模型(?:服务|供应商|接口|API|调用)[^\n]{0,16}(?:不可用|不存在|未找到|限流|配额|超限|超时|鉴权|认证|鉴权失败|连接失败|连接超时|5\d\d|429|401|403|无效|不支持|已停用)/iu,
+  /所选模型当前不可用|上下文[^\n]{0,12}(?:超长|过长|超限|超出)/iu,
   // Container / image / sandbox infrastructure failures. Bare `image` is a media kind in this
   // project (`image thumbnail`), so image wording only counts alongside a docker/container/
   // sandbox/镜像/pull context.
@@ -297,7 +300,7 @@ const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
   /\b(?:docker|sandbox|job)\b[^\n]{0,40}\b(?:oom|out of memory|container (?:start|create|run)?\s*failed|image not found|no such image|pull access denied)\b/i,
   /\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:container|sandbox|docker)\b/i,
   /\b(?:docker|container|sandbox)\b[^\n]{0,40}\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:image|container|sandbox)\b/i,
-  /(?:容器|镜像|沙箱)[^\n]{0,24}(?:不存在|拉取失败|启动失败|创建失败|启动超时|已退出|未输出结果)|内存溢出|内存不足|容器\s*OOM|退出码\s*137/iu,
+  /(?:容器|镜像|沙箱)(?:启动|拉取|创建|运行)(?:失败|超时|异常)|(?:容器|镜像|沙箱)(?:OOM|SIGKILL|crash|崩溃|已退出|退出码\s*137)|(?:容器|镜像|沙箱)不存在|镜像(?:不存在|拉取失败)|内存溢出|内存不足|容器\s*OOM|退出码\s*137/iu,
   // CDP / browser process / page crashes.
   /\b(?:Target|Page) crashed\b/i,
   /\b(?:Target page, context or browser|browser|Target|Session|CDP)\b[^\n]{0,40}\b(?:has been closed|closed|disconnected|crashed|terminated|exited)\b/i,

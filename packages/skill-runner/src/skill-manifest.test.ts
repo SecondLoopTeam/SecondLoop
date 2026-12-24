@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { BROWSER_TOOL_NAMES } from '@secondloop/core';
 import {
+  formatSkillFieldKey,
   loadSkillManifest,
   mergeConfigDefaults,
   parseSkillManifest,
@@ -759,6 +760,31 @@ describe('requiredFields field-path keys (Issue #83 field contract)', () => {
         FILE,
       ),
     ).toThrowError(/duplicate field key/);
+  });
+
+  it('rejects empty keys and round-trips colon/quote keys through formatSkillFieldKey', () => {
+    expect(() => formatSkillFieldKey('')).toThrowError(/must not be empty/);
+    const rendered = manifest(
+      [
+        'name: writer',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: table',
+        '    label: Table',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '      requiredFields:',
+        `        ${formatSkillFieldKey('a:b')}: string`,
+        `        ${formatSkillFieldKey('a"b')}: string`,
+      ].join('\n'),
+    );
+    const parsed = parseSkillManifest(rendered, FILE);
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'a:b': 'string',
+      'a"b': 'string',
+    });
   });
 
   it('parses the exact text renderPorts emits for path-key requiredFields', () => {

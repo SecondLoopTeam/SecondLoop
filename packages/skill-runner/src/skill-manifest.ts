@@ -621,6 +621,7 @@ const PLAIN_FIELD_KEY_PATTERN =
 /** Render one `requiredFields` key in a spelling `parseSkillManifest` reads back unchanged. */
 export function formatSkillFieldKey(field: string): string {
   const trimmed = field.trim();
+  if (trimmed === '') throw new Error('requiredFields key must not be empty');
   return PLAIN_FIELD_KEY_PATTERN.test(trimmed) ? trimmed : JSON.stringify(trimmed);
 }
 

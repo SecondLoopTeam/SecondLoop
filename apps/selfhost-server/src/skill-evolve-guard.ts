@@ -1976,16 +1976,6 @@ export async function applyOrStageSkillEvolution(
     };
   };
 
-  // Gates run before the optional output-contract comparison: a bad candidate markdown must
-  // surface as a structured syntax failure, never as a raw SkillManifestError thrown from a
-  // comparison helper. This also means the self-test cost is only paid for a candidate that
-  // already passed Gate 1/2.
-  const gateResult =
-    opts.gateResult?.ok === true
-      ? opts.gateResult
-      : await evaluateSkillEvolutionGates(candidate, opts);
-  if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
-
   // Hard red line (Issue #52 stage B): a batch's output data contract is frozen for as long as
   // it runs. A suggestion that would change media/cardinality/requiredFields is staged for the
   // operator instead of applied — no model retry can fix it, because the model does not author
@@ -2015,26 +2005,23 @@ export async function applyOrStageSkillEvolution(
     ]);
   }
   let baselineDeclared: PortSpec[] | undefined;
-  let baselineManifestUnparseable = false;
   try {
     baselineDeclared = outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown);
   } catch {
-    // Legacy body-only snapshots are valid historical data. Skipping the declaration-to-
-    // declaration half still leaves the runtime-output comparison above active, and the
-    // candidate itself was already validated by Gate 1.
-    baselineManifestUnparseable = true;
+    // Legacy body-only snapshots are valid historical data and cannot declare ports. Falling
+    // back to the ports the apply would write keeps the declaration-vs-apply comparison
+    // active: a candidate that rewrites `outputs:` still cannot bypass the frozen contract.
+    baselineDeclared = undefined;
   }
   const contractChanges = [
     ...detectOutputContractChanges(
       candidate.runtimeOutputs ?? nodeBefore.outputs,
       candidate.proposedOutputs,
     ),
-    ...(baselineManifestUnparseable
-      ? []
-      : detectOutputContractChanges(
-          baselineDeclared ?? declarationFallback,
-          proposedDeclared ?? declarationFallback,
-        )),
+    ...detectOutputContractChanges(
+      baselineDeclared ?? declarationFallback,
+      proposedDeclared ?? declarationFallback,
+    ),
   ];
   if (contractChanges.length > 0) {
     return await stagePending(contractStagedSummary(candidate.summary, contractChanges));
@@ -2042,6 +2029,15 @@ export async function applyOrStageSkillEvolution(
   if (opts.manualEditDetected === true) {
     return await stagePending(candidate.summary);
   }
+
+  // Gates run after the cheap contract/manual-edit checks: a contract change or an operator
+  // edit is staged pending without paying for Gate 3's container boot. A malformed candidate
+  // markdown is still converted to a structured syntax gate failure above, never a raw throw.
+  const gateResult =
+    opts.gateResult?.ok === true
+      ? opts.gateResult
+      : await evaluateSkillEvolutionGates(candidate, opts);
+  if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
 
   // Failure never silently overwrites the operator's draft: a candidate derived from a
   // `failed`/`timed_out` attempt (i.e. an internal skill/script failure; non-skill noise never

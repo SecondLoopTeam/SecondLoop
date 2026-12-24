@@ -19,7 +19,7 @@ import {
 } from '@secondloop/adapters-selfhost';
 import { parseSkillManifest } from '@secondloop/skill-runner';
 import { createWorkbenchStore } from '@secondloop/db';
-import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { runNodeVariantOverrides, skillEvolutionProposals } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import type { Dependencies } from './deps.js';
@@ -880,6 +880,40 @@ describe('applyOrStageSkillEvolution', () => {
     });
   });
 
+  it('still stages a contract change when the historical previousVariant is body-only', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const markdown = [
+        '---',
+        'name: writer',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: result',
+        '    label: Result',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '---',
+        '',
+        '# Writer',
+      ].join('\n');
+      const result = await applyOrStageSkillEvolution(
+        candidate({
+          previousVariant: { skillMarkdown: '# Legacy body only', scripts: { 'old.js': 'old' } },
+          proposedVariant: { skillMarkdown: markdown, scripts: {} },
+        }),
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('pending');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.summary).toContain('输出契约变更');
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      expect(await db.select().from(runNodeVariantOverrides)).toHaveLength(0);
+    });
+  });
+
   it('also works through the locked two-argument signature once deps are bound', async () => {
     await withDb(async (db) => {
       const { deps, workbench } = await makeApplyHarness(db);
@@ -1146,6 +1180,43 @@ describe('Gate 1 manifest frontmatter validation', () => {
     ).toBe(true);
 
     const staticFailures = await evaluateStaticGates({ skillMarkdown: bad, scripts: {} });
+    expect(
+      staticFailures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects the videos[].likes accident on both candidate and static gates', async () => {
+    const markdown = [
+      '---',
+      'name: writer',
+      'description: Writes a note',
+      'outputs:',
+      '  - slot: table',
+      '    label: Table',
+      '    required: true',
+      '    dataType:',
+      '      media: json',
+      '      cardinality: single',
+      '      requiredFields:',
+      '        videos[].likes: number:extra',
+      '---',
+      '',
+      '# Writer',
+    ].join('\n');
+    const candidateResult = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: markdown, scripts: {} } }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(candidateResult.ok).toBe(false);
+    expect(
+      candidateResult.failures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+
+    const staticFailures = await evaluateStaticGates({ skillMarkdown: markdown, scripts: {} });
     expect(
       staticFailures.some(
         (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
