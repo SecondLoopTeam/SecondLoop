@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop 工作台 — 抖音账号视频点赞采集与导出</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-fixed-dim": "#ffb77d",
+            "outline-variant": "#263147",
+            "surface-container-high": "#1e293b",
+            "primary-container": "#2563eb",
+            "tertiary-fixed": "#ffdcc3",
+            "secondary-container": "#0d261a",
+            "surface-container-lowest": "#111827",
+            "on-secondary-container": "#4ade80",
+            "on-surface": "#f1f5f9",
+            "primary-fixed-dim": "#2a436e",
+            "surface-tint": "#3b82f6",
+            "surface-variant": "#1e293b",
+            "background": "#0b0f17",
+            "on-error": "#ffffff",
+            "surface": "#0b0f17",
+            "surface-container-low": "#0f172a",
+            "on-primary-fixed-variant": "#93c5fd",
+            "outline": "#8a97a8",
+            "on-secondary-fixed": "#4ade80",
+            "surface-dim": "#0b0f17",
+            "on-primary-container": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-surface-variant": "#aebccd",
+            "secondary-fixed-dim": "#4ade80",
+            "on-tertiary-container": "#ffede1",
+            "surface-container": "#1e293b",
+            "on-primary": "#ffffff",
+            "tertiary": "#824500",
+            "on-secondary-fixed-variant": "#4ade80",
+            "primary": "#93c5fd",
+            "error-container": "#2c1518",
+            "surface-container-highest": "#1e293b",
+            "secondary": "#4ade80",
+            "tertiary-container": "#a65900",
+            "primary-fixed": "#172554",
+            "inverse-on-surface": "#0b0f17",
+            "on-background": "#f1f5f9",
+            "on-secondary": "#ffffff",
+            "inverse-primary": "#2563eb",
+            "error": "#ef4444",
+            "inverse-surface": "#f1f5f9",
+            "on-primary-fixed": "#f1f5f9",
+            "surface-bright": "#1e293b",
+            "on-error-container": "#fca5a5",
+            "secondary-fixed": "#0d261a",
+            "on-tertiary": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "headline-lg": ["Inter", "Noto Sans SC", "sans-serif"],
+            "headline-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "title-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "body-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "label-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "body-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "label-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "mono-md": ["JetBrains Mono", "monospace"]
+          },
+          "fontSize": {
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', 'Noto Sans SC', sans-serif;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+    }
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      user-select: none;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 5px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 4px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: #8a97a8;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col bg-[#0b0f17] text-[#f1f5f9] antialiased">
+<!-- 1. 顶部工作台窄工具栏 (48px 高) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 bg-[#111827] border-b border-[#263147] shrink-0">
+<!-- 左侧：SecondLoop 品牌标识 + 工作流标题 + 草稿徽章 -->
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-[#ffffff]">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<span class="text-[#263147]">/</span>
+<div class="flex items-center gap-space-sm">
+<h1 class="text-title-md font-title-md text-[#f1f5f9]">抖音账号视频点赞采集与导出</h1>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-[#1e293b] text-[#aebccd] text-label-sm font-label-sm border border-[#263147]">草稿</span>
+</div>
+</div>
+<!-- 右侧：视图切换控件 + 主蓝色运行按钮 -->
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center bg-[#0f172a] p-0.5 rounded-lg border border-[#263147]">
+<button class="px-2.5 py-1 rounded text-label-md font-label-md bg-[#1e293b] text-[#f1f5f9] border border-[#263147] shadow-sm transition-all" type="button">画布视图</button>
+<button class="px-2.5 py-1 rounded text-label-md font-label-md text-[#aebccd] hover:text-[#f1f5f9] transition-all" type="button">步骤列表</button>
+</div>
+<button class="inline-flex items-center gap-1.5 h-7 px-3 rounded-lg bg-[#2563eb] text-[#ffffff] text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧点阵画布 + 右侧 460px 对话面板 -->
+<div class="flex flex-1 min-h-0 overflow-hidden">
+<!-- 2. 左侧主画布区 -->
+<main class="flex-1 relative dot-grid-canvas overflow-hidden flex items-center justify-center p-space-xl">
+<!-- 3 个已连线的 SecondLoop 步骤与产物节点草图（左到右水平串联居中排布） -->
+<div class="relative flex items-center justify-center">
+<!-- SVG 贝塞尔曲线连接端口 -->
+<svg aria-hidden="true" class="absolute inset-0 w-full h-full pointer-events-none z-0 overflow-visible">
+<!-- 连线 1 -> 2 -->
+<path d="M 216 64 C 246 64, 246 64, 276 64" fill="none" stroke="#263147" stroke-width="1.5"></path>
+<circle cx="276" cy="64" fill="#3b82f6" r="3"></circle>
+<!-- 连线 2 -> 3 -->
+<path d="M 516 64 C 546 64, 546 64, 576 64" fill="none" stroke="#263147" stroke-width="1.5"></path>
+<circle cx="576" cy="64" fill="#3b82f6" r="3"></circle>
+</svg>
+<div class="relative z-10 flex items-center gap-[60px]">
+<!-- 节点 1（产物卡）：输入目标账号 -->
+<div class="w-[216px] bg-[#1e293b] rounded-xl border border-[#263147] overflow-hidden">
+<div class="h-8 px-space-md flex items-center justify-between border-b border-[#263147] bg-[#1e293b]">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]">person_search</span>
+<span class="text-label-md font-label-md text-[#f1f5f9]">输入目标账号</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] text-[#aebccd] text-mono-sm font-mono-sm">产物</span>
+</div>
+<div class="p-space-md space-y-1.5">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">类型</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">抖音主页链接 / ID</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">状态</span>
+<span class="inline-flex items-center gap-1 text-[#fca5a5] font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#ef4444]"></span>待补充
+                </span>
+</div>
+</div>
+</div>
+<!-- 节点 2（步骤卡 #132038 + 边框 #2a436e）：抓取前 20 条视频点赞 -->
+<div class="w-[240px] bg-[#132038] rounded-xl border border-[#2a436e] overflow-hidden ring-2 ring-[#3b82f6]/15">
+<div class="h-8 px-space-md flex items-center justify-between border-b border-[#2a436e] bg-[#172554]/60">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">bolt</span>
+<span class="text-label-md font-label-md text-[#f1f5f9] font-semibold">抓取前 20 条视频点赞</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] text-mono-sm font-mono-sm">步骤</span>
+</div>
+<div class="p-space-md space-y-1.5">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">排序规则</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">保留置顶 · 点赞降序</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">异常策略</span>
+<span class="font-mono-sm text-mono-sm text-[#93c5fd]">待确认</span>
+</div>
+</div>
+</div>
+<!-- 节点 3（产物卡）：导出汇总表格 -->
+<div class="w-[216px] bg-[#1e293b] rounded-xl border border-[#263147] overflow-hidden">
+<div class="h-8 px-space-md flex items-center justify-between border-b border-[#263147] bg-[#1e293b]">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px] text-[#4ade80]">table_view</span>
+<span class="text-label-md font-label-md text-[#f1f5f9]">导出汇总表格</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] text-[#aebccd] text-mono-sm font-mono-sm">产物</span>
+</div>
+<div class="p-space-md space-y-1.5">
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">包含字段</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">标题, 点赞, 评论</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#aebccd]">格式</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">.xlsx / .csv</span>
+</div>
+</div>
+</div>
+</div>
+</div>
+<!-- 左下角画布轻量缩放控制条 -->
+<div class="absolute bottom-4 left-4 flex items-center gap-1 bg-[#1e293b] border border-[#263147] rounded-lg p-1 shadow-sm">
+<button class="w-6 h-6 flex items-center justify-center rounded text-[#aebccd] hover:bg-[#0f172a] hover:text-[#f1f5f9]" title="缩小" type="button">
+<span class="material-symbols-outlined text-[16px]">remove</span>
+</button>
+<span class="px-1.5 text-mono-sm font-mono-sm text-[#aebccd]">100%</span>
+<button class="w-6 h-6 flex items-center justify-center rounded text-[#aebccd] hover:bg-[#0f172a] hover:text-[#f1f5f9]" title="放大" type="button">
+<span class="material-symbols-outlined text-[16px]">add</span>
+</button>
+<div class="w-px h-3.5 bg-[#263147] mx-0.5"></div>
+<button class="w-6 h-6 flex items-center justify-center rounded text-[#aebccd] hover:bg-[#0f172a] hover:text-[#f1f5f9]" title="适应画布" type="button">
+<span class="material-symbols-outlined text-[16px]">fit_screen</span>
+</button>
+</div>
+</main>
+<!-- 3. 右侧停靠「AI 工作流助手」对话面板 (固定宽 460px) -->
+<aside class="w-[460px] shrink-0 bg-[#111827] border-l border-[#263147] flex flex-col h-full">
+<!-- 面板顶部标题 -->
+<div class="h-11 px-space-lg flex items-center justify-between border-b border-[#263147] shrink-0">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-[18px] text-[#93c5fd]">smart_toy</span>
+<h2 class="text-title-md font-title-md text-[#f1f5f9]">AI 工作流助手</h2>
+</div>
+<div class="flex items-center gap-2">
+<button class="px-2 py-1 rounded text-label-sm font-label-sm text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" type="button">新对话</button>
+<button class="w-6 h-6 flex items-center justify-center rounded text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" title="关闭" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+</div>
+<!-- 中间可滚动对话流内容区 -->
+<div class="flex-1 overflow-y-auto custom-scrollbar p-space-lg space-y-space-md">
+<!-- 顶部用户气泡 -->
+<div class="flex justify-end">
+<div class="max-w-[85%] bg-[#172554] text-[#f1f5f9] px-space-md py-space-sm rounded-xl rounded-tr-sm text-body-md font-body-md">
+            帮我抓抖音账号前 20 条视频点赞并导出表格
+          </div>
+</div>
+<!-- 状态①：已选归档态（紧凑单行只读回执条） -->
+<div class="flex items-center justify-between px-space-md py-2 rounded-xl bg-[#1e293b] border border-[#263147]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-[#4ade80] shrink-0">check_circle</span>
+<span class="text-body-sm font-body-sm text-[#f1f5f9] truncate">已选择：保留置顶视频并按点赞降序</span>
+</div>
+<button class="shrink-0 ml-2 text-label-sm font-label-sm text-[#93c5fd] hover:underline" id="archive-detail-btn" onclick="toggleArchiveDetail()" type="button">展开详情</button>
+</div>
+<!-- 状态②：已跳过/替代态（温和淡化紧凑条） -->
+<div class="flex items-center justify-between px-space-md py-2 rounded-xl bg-[#1e293b] text-[#94a3b8]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[15px] text-[#94a3b8] shrink-0">fast_forward</span>
+<span class="text-body-sm font-body-sm truncate">已由新消息替代 · 导出字段格式确认</span>
+</div>
+</div>
+<!-- 状态③：单选方案卡（待答态） -->
+<section class="bg-[#0f172a] rounded-xl border border-[#263147] p-space-md space-y-space-md">
+<div class="space-y-1">
+<h3 class="text-title-md font-title-md text-[#f1f5f9]">遇到私密或已删除视频如何处理？</h3>
+<p class="text-body-sm font-body-sm text-[#aebccd]">请确认异常项处理策略，我将继续生成步骤规范</p>
+</div>
+<!-- 3 个可点选选项卡片 -->
+<div class="space-y-2" id="radio-group">
+<!-- 选项 1：默认选中态 -->
+<button class="radio-option w-full text-left p-2.5 rounded-xl border border-[#3b82f6] bg-[#172554] transition-all flex items-start gap-2.5" onclick="selectRadio(0)" type="button">
+<span class="mt-0.5 w-4 h-4 rounded-full border-4 border-[#3b82f6] bg-[#0f172a] shrink-0"></span>
+<div class="flex-1 min-w-0 space-y-1">
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="text-label-md font-label-md text-[#f1f5f9] font-semibold">跳过并记录到异常日志</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] text-[#93c5fd] text-label-sm font-label-sm">推荐</span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd]">保持主流程稳定产出</p>
+</div>
+</button>
+<!-- 选项 2：未选态 -->
+<button class="radio-option w-full text-left p-2.5 rounded-xl border border-[#263147] bg-[#1e293b] hover:bg-[#1e293b]/80 transition-all flex items-center gap-2.5" onclick="selectRadio(1)" type="button">
+<span class="w-4 h-4 rounded-full border border-[#8a97a8] bg-[#0f172a] shrink-0"></span>
+<span class="text-label-md font-label-md text-[#f1f5f9]">终止整次运行</span>
+</button>
+<!-- 选项 3：未选态 -->
+<button class="radio-option w-full text-left p-2.5 rounded-xl border border-[#263147] bg-[#1e293b] hover:bg-[#1e293b]/80 transition-all flex items-center gap-2.5" onclick="selectRadio(2)" type="button">
+<span class="w-4 h-4 rounded-full border border-[#8a97a8] bg-[#0f172a] shrink-0"></span>
+<span class="text-label-md font-label-md text-[#f1f5f9]">仅保留视频链接占位</span>
+</button>
+</div>
+<!-- 展开的「其他（自由输入补充）」单行输入框 -->
+<div class="space-y-1">
+<label class="block text-label-sm font-label-sm text-[#aebccd]">其他（自由输入补充）</label>
+<input class="w-full h-[30px] px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-body-sm font-body-sm text-[#f1f5f9] placeholder:text-[#8a97a8] focus:outline-none focus:border-[#3b82f6] focus:ring-2 focus:ring-[#3b82f6]/20" placeholder="输入自定义异常兜底规则…" type="text"/>
+</div>
+<!-- 底部操作区 -->
+<div class="flex items-center justify-end gap-space-sm pt-1">
+<button class="h-7 px-3 rounded-lg bg-[#1e293b] border border-[#263147] text-[#aebccd] text-label-md font-label-md hover:text-[#f1f5f9] transition-all" type="button">跳过</button>
+<button class="h-7 px-3 rounded-lg bg-[#2563eb] text-[#ffffff] text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all" type="button">确认选择</button>
+</div>
+</section>
+<!-- 状态④：多选配置卡与迷你参数表单卡待答态 -->
+<section class="bg-[#0f172a] rounded-xl border border-[#263147] p-space-md space-y-space-md">
+<div class="flex items-center justify-between">
+<h3 class="text-title-md font-title-md text-[#f1f5f9]">补充采集字段与导出参数</h3>
+<span class="text-label-sm font-label-sm text-[#aebccd]">至少选 1 项</span>
+</div>
+<!-- 上方 4 个多选复选胶囊 -->
+<div class="flex flex-wrap gap-1.5">
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#3b82f6] bg-[#172554] text-[#93c5fd] text-label-md font-label-md transition-all" data-checked="true" onclick="toggleCheck(this)" type="button">
+<span class="material-symbols-outlined text-[14px]">check_box</span>
+<span>视频标题</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#3b82f6] bg-[#172554] text-[#93c5fd] text-label-md font-label-md transition-all" data-checked="true" onclick="toggleCheck(this)" type="button">
+<span class="material-symbols-outlined text-[14px]">check_box</span>
+<span>点赞数</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#3b82f6] bg-[#172554] text-[#93c5fd] text-label-md font-label-md transition-all" data-checked="true" onclick="toggleCheck(this)" type="button">
+<span class="material-symbols-outlined text-[14px]">check_box</span>
+<span>评论数</span>
+</button>
+<button class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#263147] bg-[#1e293b] text-[#aebccd] text-label-md font-label-md hover:text-[#f1f5f9] transition-all" data-checked="false" onclick="toggleCheck(this)" type="button">
+<span class="material-symbols-outlined text-[14px]">check_box_outline_blank</span>
+<span>发布时间</span>
+</button>
+</div>
+<!-- 下方精简表单项 -->
+<div class="space-y-space-md pt-1 border-t border-[#263147]">
+<!-- 短文本输入：目标抖音号 / 主页链接 -->
+<div class="space-y-1">
+<label class="flex items-center gap-0.5 text-label-md font-label-md text-[#f1f5f9]">
+<span>目标抖音号 / 主页链接</span>
+<span class="text-[#ef4444]">*</span>
+</label>
+<input class="w-full h-[30px] px-2.5 rounded-lg bg-[#2c1518] border border-[#ef4444] text-body-sm font-body-sm text-[#f1f5f9] placeholder:text-[#8a97a8] focus:outline-none focus:ring-2 focus:ring-[#ef4444]/20" placeholder="例如：https://www.douyin.com/user/..." type="text"/>
+<p class="text-label-sm font-label-sm text-[#fca5a5]">请填写有效的主页链接或账号 ID</p>
+</div>
+<!-- 下拉单选 & 开关 -->
+<div class="grid grid-cols-2 gap-space-sm">
+<div class="space-y-1">
+<label class="block text-label-sm font-label-sm text-[#aebccd]">采集上限</label>
+<select class="w-full h-[30px] px-2 rounded-lg bg-[#1e293b] border border-[#263147] text-body-sm font-body-sm text-[#f1f5f9] focus:outline-none focus:border-[#3b82f6]">
+<option selected="">前 20 条</option>
+<option>前 50 条</option>
+<option>前 100 条</option>
+</select>
+</div>
+<div class="space-y-1">
+<label class="block text-label-sm font-label-sm text-[#aebccd]">过滤广告视频</label>
+<button class="w-full h-[30px] px-2.5 rounded-lg border border-[#263147] bg-[#1e293b] flex items-center justify-between" data-on="true" id="ad-filter-toggle" onclick="toggleSwitch(this)" type="button">
+<span class="text-body-sm font-body-sm text-[#f1f5f9]" id="ad-filter-label">开启</span>
+<span class="w-7 h-4 rounded-full bg-[#2563eb] relative transition-colors" id="ad-filter-track">
+<span class="w-3 h-3 rounded-full bg-[#ffffff] absolute top-0.5 right-0.5 transition-all" id="ad-filter-thumb"></span>
+</span>
+</button>
+</div>
+</div>
+</div>
+<!-- 底部「确认提交」主按钮 -->
+<div class="flex justify-end pt-1">
+<button class="h-7 px-3.5 rounded-lg bg-[#2563eb] text-[#ffffff] text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all" type="button">确认提交</button>
+</div>
+</section>
+</div>
+<!-- 4. 对话面板底部固定输入框 -->
+<div class="p-space-md border-t border-[#263147] bg-[#111827] shrink-0">
+<div class="flex items-center gap-space-sm">
+<input class="flex-1 h-8 px-3 rounded-lg bg-[#0f172a] border border-[#263147] text-body-sm font-body-sm text-[#f1f5f9] placeholder:text-[#8a97a8] focus:outline-none focus:bg-[#1e293b] focus:border-[#3b82f6] focus:ring-2 focus:ring-[#3b82f6]/20" placeholder="用自然语言描述你想怎么改这个工作流…" type="text"/>
+<button class="h-8 px-3.5 rounded-lg bg-[#2563eb] text-[#ffffff] text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all shrink-0" type="button">发送</button>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    function selectRadio(index) {
+      const options = document.querySelectorAll('.radio-option');
+      options.forEach((opt, i) => {
+        const dot = opt.querySelector('span:first-child');
+        if (i === index) {
+          opt.classList.remove('border-[#263147]', 'bg-[#1e293b]', 'hover:bg-[#1e293b]/80');
+          opt.classList.add('border-[#3b82f6]', 'bg-[#172554]');
+          dot.classList.remove('border', 'border-[#8a97a8]');
+          dot.classList.add('border-4', 'border-[#3b82f6]');
+        } else {
+          opt.classList.remove('border-[#3b82f6]', 'bg-[#172554]');
+          opt.classList.add('border-[#263147]', 'bg-[#1e293b]', 'hover:bg-[#1e293b]/80');
+          dot.classList.remove('border-4', 'border-[#3b82f6]');
+          dot.classList.add('border', 'border-[#8a97a8]');
+        }
+      });
+    }
+
+    function toggleCheck(btn) {
+      const isChecked = btn.getAttribute('data-checked') === 'true';
+      const icon = btn.querySelector('.material-symbols-outlined');
+      if (isChecked) {
+        btn.setAttribute('data-checked', 'false');
+        btn.classList.remove('border-[#3b82f6]', 'bg-[#172554]', 'text-[#93c5fd]');
+        btn.classList.add('border-[#263147]', 'bg-[#1e293b]', 'text-[#aebccd]');
+        icon.textContent = 'check_box_outline_blank';
+      } else {
+        btn.setAttribute('data-checked', 'true');
+        btn.classList.remove('border-[#263147]', 'bg-[#1e293b]', 'text-[#aebccd]');
+        btn.classList.add('border-[#3b82f6]', 'bg-[#172554]', 'text-[#93c5fd]');
+        icon.textContent = 'check_box';
+      }
+    }
+
+    function toggleSwitch(btn) {
+      const isOn = btn.getAttribute('data-on') === 'true';
+      const label = document.getElementById('ad-filter-label');
+      const track = document.getElementById('ad-filter-track');
+      const thumb = document.getElementById('ad-filter-thumb');
+      if (isOn) {
+        btn.setAttribute('data-on', 'false');
+        label.textContent = '关闭';
+        track.classList.remove('bg-[#2563eb]');
+        track.classList.add('bg-[#263147]');
+        thumb.classList.remove('right-0.5');
+        thumb.classList.add('left-0.5');
+      } else {
+        btn.setAttribute('data-on', 'true');
+        label.textContent = '开启';
+        track.classList.remove('bg-[#263147]');
+        track.classList.add('bg-[#2563eb]');
+        thumb.classList.remove('left-0.5');
+        thumb.classList.add('right-0.5');
+      }
+    }
+
+    function toggleArchiveDetail() {
+      const btn = document.getElementById('archive-detail-btn');
+      btn.textContent = btn.textContent === '展开详情' ? '收起详情' : '展开详情';
+    }
+  </script>
+</body></html>

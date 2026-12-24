@@ -1,4 +1,4 @@
-import type { GraphMutation } from '@secondloop/core';
+import type { GraphMutation, InteractionCardV1, InteractionCardView } from '@secondloop/core';
 import type { UIMessage } from 'ai';
 
 /**
@@ -86,6 +86,7 @@ export const TOOL_LABELS: Record<string, string> = {
   inspect_workflow: '查看当前工作流',
   list_skills: '查询可用技能',
   propose_workflow_changes: '提交工作流修改方案',
+  request_interaction_card: '等待你的选择',
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,6 +125,94 @@ export function extractProposeToolIds(messages: readonly UIMessage[]): string[] 
       if (part.type === 'tool-propose_workflow_changes' && typeof part.toolCallId === 'string') {
         ids.push(part.toolCallId);
       }
+    }
+  }
+  return ids;
+}
+
+/** The AI SDK part type for the `request_interaction_card` tool call. */
+export const INTERACTION_CARD_TOOL_TYPE = 'tool-request_interaction_card';
+
+/**
+ * The tool output `request_interaction_card` produces (Spec §3.3).
+ * Success: `{ ok:true, persisted:true, cardId, card, status:'pending' }`;
+ * failure (weak model): `{ ok:false, ... }` — nothing to render as a card.
+ */
+export interface InteractionCardToolOutput {
+  ok: boolean;
+  persisted?: boolean;
+  cardId?: string;
+  card?: InteractionCardV1;
+  status?: string;
+  final?: boolean;
+  message?: string;
+}
+
+export function toInteractionCardOutput(value: unknown): InteractionCardToolOutput | null {
+  return isRecord(value) && typeof value.ok === 'boolean'
+    ? (value as unknown as InteractionCardToolOutput)
+    : null;
+}
+
+/**
+ * Build the renderable `InteractionCardView` from a validated tool output.
+ * The tool output only carries `card` + `cardId` (server fields are not model-produced);
+ * the remaining view fields are filled with chat-scope defaults.
+ */
+export function interactionCardViewFromOutput(
+  output: InteractionCardToolOutput,
+  graphId: string | null,
+): InteractionCardView | null {
+  const card = output.card;
+  if (output.ok !== true || card === undefined || typeof output.cardId !== 'string') return null;
+  return {
+    id: output.cardId,
+    graphId: graphId ?? '',
+    scope: 'chat',
+    kind: card.kind,
+    version: card.version,
+    status: 'pending',
+    card,
+    response: null,
+    answerSummary: null,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+}
+
+export interface InteractionCardPartView {
+  cardId: string;
+  view: InteractionCardView;
+}
+
+/** Every renderable interaction card carried by the transcript's tool parts, in order. */
+export function extractInteractionCardParts(
+  messages: readonly UIMessage[],
+  graphId: string | null,
+): InteractionCardPartView[] {
+  const out: InteractionCardPartView[] = [];
+  for (const message of messages) {
+    const parts = message.parts as unknown as AnyPart[];
+    for (const part of parts) {
+      if (part.type !== INTERACTION_CARD_TOOL_TYPE) continue;
+      const output = toInteractionCardOutput(part.output);
+      if (output === null) continue;
+      const view = interactionCardViewFromOutput(output, graphId);
+      if (view !== null) out.push({ cardId: view.id, view });
+    }
+  }
+  return out;
+}
+
+/** The ids of every interaction card already present in the transcript (dedupe restored cards). */
+export function collectInteractionCardIds(messages: readonly UIMessage[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    const parts = message.parts as unknown as AnyPart[];
+    for (const part of parts) {
+      if (part.type !== INTERACTION_CARD_TOOL_TYPE) continue;
+      const output = toInteractionCardOutput(part.output);
+      if (output !== null && typeof output.cardId === 'string') ids.add(output.cardId);
     }
   }
   return ids;

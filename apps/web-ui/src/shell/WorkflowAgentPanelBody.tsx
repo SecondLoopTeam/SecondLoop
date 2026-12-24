@@ -2,20 +2,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport } from 'ai';
 import type { UIMessage } from 'ai';
-import type { GraphMutation } from '@secondloop/core';
+import type { GraphMutation, InteractionAnswerV1, InteractionCardView } from '@secondloop/core';
+import { summarizeInteractionAnswer } from '@secondloop/core';
 import { ChatTextarea, MarkdownProse } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
-import { operatorToken } from '../api.js';
+import { operatorToken, requestFailureCode } from '../api.js';
 import { WorkflowAgentTriggerSurface } from './WorkflowAgentTriggerSurface.js';
+import { InteractionCard } from './interaction-cards/InteractionCard.js';
+import { listInteractionCards, respondInteractionCard } from './interaction-cards/api.js';
+import type { InteractionCardDisplayStatus } from './interaction-cards/types.js';
 import {
   EXAMPLES,
+  INTERACTION_CARD_TOOL_TYPE,
   TOOL_LABELS,
+  collectInteractionCardIds,
+  extractInteractionCardParts,
   extractProposeToolIds,
+  interactionCardViewFromOutput,
   loadApplied,
   loadSession,
   readableError,
   saveApplied,
   saveSession,
+  toInteractionCardOutput,
   toProposeOutput,
   type AnyPart,
   type ApplyProposalResult,
@@ -33,6 +42,34 @@ import {
  */
 
 type ToolStatus = 'running' | 'ok' | 'error' | 'aborted';
+
+/** One card's UI state, held by the panel (optimistic submitting/answered/superseded + server error). */
+interface InteractionUiState {
+  status: InteractionCardDisplayStatus;
+  response?: InteractionAnswerV1 | null;
+  answerSummary?: string | null;
+  error?: string | null;
+}
+
+/** Threaded down to every card so a submit/skip always runs the panel's API + continuation logic. */
+interface InteractionController {
+  stateFor(cardId: string): InteractionUiState;
+  respond(view: InteractionCardView, answer: InteractionAnswerV1): void;
+  skip(view: InteractionCardView): void;
+}
+
+/** Map a submit/skip failure to a gentle Chinese line (never the raw JSON/stack). */
+function describeRespondError(error: unknown): string {
+  const code = requestFailureCode(error);
+  if (code === 'interaction_not_pending' || code === 'interaction_already_settled') {
+    return '这张卡片已经处理过了，无需重复提交。';
+  }
+  if (code === 'interaction_submitting') return '这张卡片正在提交中，请稍候。';
+  if (code === 'revision_conflict') return '画布已被更新，请刷新后再试。';
+  if (code === 'gate_failed') return '这次技能改动没有通过安全校验，已保留原状。';
+  if (error instanceof Error && error.message.trim() !== '') return error.message;
+  return '提交失败，请稍后重试。';
+}
 
 /** Whether a tool part is still "in flight" purely from its own state. */
 function isToolPending(part: AnyPart): boolean {
@@ -85,6 +122,124 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
 
   const running = chat.status === 'submitted' || chat.status === 'streaming';
 
+  // ---------------------------------------------------------------------------------
+  // Issue #95 WP4: interaction cards in the conversation stream.
+  // ---------------------------------------------------------------------------------
+  const [interactionStates, setInteractionStates] = useState<Record<string, InteractionUiState>>({});
+  const [restoredCards, setRestoredCards] = useState<InteractionCardView[]>([]);
+
+  const stateFor = useCallback(
+    (cardId: string): InteractionUiState => interactionStates[cardId] ?? { status: 'pending' },
+    [interactionStates],
+  );
+
+  // Restore unanswered cards on mount so a browser refresh (sessionStorage transcript cleared)
+  // still shows the pending question; cards already in the transcript are deduped at render.
+  useEffect(() => {
+    if (activeGraphId === null) {
+      setRestoredCards([]);
+      return;
+    }
+    let cancelled = false;
+    void listInteractionCards({ graphId: activeGraphId, scope: 'chat', status: 'pending' })
+      .then((cards) => {
+        if (!cancelled) setRestoredCards(cards);
+      })
+      .catch(() => {
+        if (!cancelled) setRestoredCards([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeGraphId]);
+
+  const respond = useCallback(
+    (view: InteractionCardView, answer: InteractionAnswerV1): void => {
+      const id = view.id;
+      setInteractionStates((current) => ({ ...current, [id]: { status: 'submitting' } }));
+      void respondInteractionCard(id, { answer })
+        .then((result) => {
+          const payload = result.card.card ?? view.card;
+          const summary =
+            typeof result.card.answerSummary === 'string'
+              ? result.card.answerSummary
+              : payload !== undefined
+                ? summarizeInteractionAnswer(payload, answer)
+                : '已提交';
+          const settled: InteractionCardDisplayStatus =
+            result.card.status === 'applied' ? 'applied' : 'answered';
+          setInteractionStates((current) => ({
+            ...current,
+            [id]: { status: settled, response: answer, answerSummary: summary },
+          }));
+          // Idempotent replay: the answer was already consumed, do not run the turn again.
+          if (result.replayed !== true) {
+            const interactionId =
+              result.continuation?.kind === 'chat_resume' ? result.continuation.interactionId : id;
+            void chat.sendMessage({ text: summary }, { body: { interactionId } });
+          }
+        })
+        .catch((error: unknown) => {
+          setInteractionStates((current) => ({
+            ...current,
+            [id]: { status: 'pending', error: describeRespondError(error) },
+          }));
+        });
+    },
+    [chat],
+  );
+
+  const skip = useCallback((view: InteractionCardView): void => {
+    const id = view.id;
+    setInteractionStates((current) => ({ ...current, [id]: { status: 'submitting' } }));
+    void respondInteractionCard(id, { skip: true })
+      .then((result) => {
+        setInteractionStates((current) => ({
+          ...current,
+          [id]: {
+            status: 'skipped',
+            answerSummary:
+              typeof result.card.answerSummary === 'string' ? result.card.answerSummary : '已跳过',
+          },
+        }));
+      })
+      .catch((error: unknown) => {
+        setInteractionStates((current) => ({
+          ...current,
+          [id]: { status: 'pending', error: describeRespondError(error) },
+        }));
+      });
+  }, []);
+
+  const interaction = useMemo<InteractionController>(
+    () => ({ stateFor, respond, skip }),
+    [stateFor, respond, skip],
+  );
+
+  const transcriptCardIds = useMemo(() => collectInteractionCardIds(chat.messages), [chat.messages]);
+
+  /** Optimistically flip every local pending card to `superseded` before a free-text send. */
+  const supersedePendingCards = useCallback((): void => {
+    const pendingIds = new Set<string>();
+    for (const part of extractInteractionCardParts(chat.messages, activeGraphId)) {
+      pendingIds.add(part.cardId);
+    }
+    for (const card of restoredCards) pendingIds.add(card.id);
+    if (pendingIds.size === 0) return;
+    setInteractionStates((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const id of pendingIds) {
+        const state = current[id];
+        if (state === undefined || state.status === 'pending') {
+          next[id] = { ...(state ?? {}), status: 'superseded' };
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [chat.messages, activeGraphId, restoredCards]);
+
   useEffect(() => {
     saveSession(activeGraphId, chat.messages);
   }, [activeGraphId, chat.messages]);
@@ -106,8 +261,11 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     const text = input.trim();
     if (text === '' || running) return;
     setInput('');
+    // Free-text interrupt: optimistically retire local pending cards (the server also
+    // supersedes on a request without interactionId); they show as 「已由新消息替代」.
+    supersedePendingCards();
     void chat.sendMessage({ text });
-  }, [chat, input, running]);
+  }, [chat, input, running, supersedePendingCards]);
 
   const applyProposal = useCallback(
     async (part: AnyPart, output: ProposeOutput) => {
@@ -277,6 +435,8 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
           <MessageBubble
             key={message.id}
             message={message}
+            graphId={activeGraphId}
+            interaction={interaction}
             appliedIds={appliedIds}
             applyFeedback={applyFeedback}
             chatRunning={running}
@@ -285,6 +445,25 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
             onApply={applyProposal}
           />
         ))}
+
+        {restoredCards
+          .filter((card) => !transcriptCardIds.has(card.id))
+          .map((card) => {
+            const state = stateFor(card.id);
+            return (
+              <InteractionCard
+                key={`restored-${card.id}`}
+                card={card}
+                status={state.status}
+                response={state.response}
+                answerSummary={state.answerSummary}
+                error={state.error}
+                busy={state.status === 'submitting'}
+                onRespond={(answer) => respond(card, answer)}
+                onSkip={() => skip(card)}
+              />
+            );
+          })}
 
         {running ? (
           <div className="flex items-center gap-1.5 font-body-sm text-body-sm text-text-muted">
@@ -369,6 +548,8 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
 
 function MessageBubble(props: {
   message: UIMessage;
+  graphId: string | null;
+  interaction: InteractionController;
   appliedIds: Record<string, boolean>;
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
@@ -400,6 +581,8 @@ function MessageBubble(props: {
               <AssistantPart
                 key={part.toolCallId ?? `${String(index)}-${part.type}`}
                 part={part}
+                graphId={props.graphId}
+                interaction={props.interaction}
                 appliedIds={props.appliedIds}
                 applyFeedback={props.applyFeedback}
                 chatRunning={props.chatRunning}
@@ -415,6 +598,8 @@ function MessageBubble(props: {
 
 function AssistantPart(props: {
   part: AnyPart;
+  graphId: string | null;
+  interaction: InteractionController;
   appliedIds: Record<string, boolean>;
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
@@ -434,6 +619,28 @@ function AssistantPart(props: {
 
   if (part.type === 'reasoning') {
     return <ReasoningBlock text={part.text ?? ''} />;
+  }
+
+  if (part.type === INTERACTION_CARD_TOOL_TYPE) {
+    const output = toInteractionCardOutput(part.output);
+    const view = output === null ? null : interactionCardViewFromOutput(output, props.graphId);
+    if (view === null) {
+      // Weak-model downgrade or a still-streaming tool call: nothing renderable as a card.
+      return null;
+    }
+    const state = props.interaction.stateFor(view.id);
+    return (
+      <InteractionCard
+        card={view}
+        status={state.status}
+        response={state.response}
+        answerSummary={state.answerSummary}
+        error={state.error}
+        busy={state.status === 'submitting'}
+        onRespond={(answer) => props.interaction.respond(view, answer)}
+        onSkip={() => props.interaction.skip(view)}
+      />
+    );
   }
 
   if (part.type.startsWith('tool-')) {
