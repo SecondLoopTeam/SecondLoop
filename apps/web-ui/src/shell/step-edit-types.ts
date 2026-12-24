@@ -328,6 +328,16 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       if (payload.status === 'started' && event.phase === 'diagnosing') {
         next.status = 'diagnosing';
       }
+      // Issue #95: when triage resolves to 0/1 direction (or degrades) it enters Phase C and
+      // emits a non-diagnosing `stage` start; leave `diagnosing` so the drawer stops labelling
+      // the drafting/validating work as triage.
+      if (
+        payload.status === 'started' &&
+        event.phase !== 'diagnosing' &&
+        state.status === 'diagnosing'
+      ) {
+        next.status = 'running';
+      }
       if (
         payload.status === 'started' &&
         (state.status === 'paused' || state.status === 'stopped' || state.status === 'failed')
@@ -354,6 +364,7 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
         durationMs: payload.durationMs,
       });
       next.phase = 'drafting';
+      if (next.status === 'diagnosing') next.status = 'running';
       if (next.status === 'running') {
         next.stages = setStage(next.stages, 'drafting', 'active');
       }
@@ -364,6 +375,7 @@ export function projectStepEditEvent(state: StepEditView, event: StepEditStreamE
       const round = (event.payload as { round?: number }).round ?? state.round;
       next.round = round;
       next.phase = round > 1 ? 'repairing' : 'drafting';
+      if (next.status === 'diagnosing') next.status = 'running';
       if (round > 1) {
         next.stages = setStage(next.stages, 'validating', 'active');
       } else {

@@ -1165,10 +1165,11 @@ function AppliedFixBody(props: {
         <button
           type="button"
           data-step-restore="true"
-          disabled={props.restoring === true || restoreDone}
+          disabled={props.restoring === true || restoreDone || props.onRestore === undefined}
           onClick={() => {
             void (async () => {
-              const ok = await props.onRestore?.();
+              if (props.onRestore === undefined) return;
+              const ok = await props.onRestore();
               if (ok !== false) setRestoreDone(true);
             })();
           }}
@@ -1178,6 +1179,53 @@ function AppliedFixBody(props: {
         </button>
       </div>
     </>
+  );
+}
+
+function ContinueDiscussionBox(props: {
+  busy: boolean;
+  onSubmit(note: string): void;
+}) {
+  const [note, setNote] = useState('');
+  const submit = (): void => {
+    const trimmed = note.trim();
+    if (trimmed === '' || props.busy) return;
+    props.onSubmit(trimmed);
+    setNote('');
+  };
+  return (
+    <div
+      className="mt-3 space-y-1.5 rounded-xl border border-border bg-surface-sunken/60 p-3"
+      data-step-continue-discussion="true"
+    >
+      <p className="font-body-sm text-body-sm leading-relaxed text-text-secondary">
+        已选择「暂不修改（继续讨论）」。告诉 AI 你想怎么调整，或直接补充你的想法。
+      </p>
+      <div className="flex items-center gap-1.5">
+        <input
+          type="text"
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && note.trim() !== '' && !props.busy) {
+              event.preventDefault();
+              submit();
+            }
+          }}
+          placeholder="例如：改用翻页兜底策略再试一次…"
+          aria-label="继续讨论的补充说明"
+          className="h-8 flex-1 rounded-lg border border-border bg-surface px-2.5 font-body-sm text-body-sm text-text-primary placeholder:text-text-muted focus:border-accent-solid focus:outline-none focus:ring-2 focus:ring-accent-solid/15"
+        />
+        <button
+          type="button"
+          onClick={submit}
+          disabled={props.busy || note.trim() === ''}
+          className="h-8 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+        >
+          继续讨论
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -1260,7 +1308,11 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <span className="whitespace-nowrap font-title-md text-title-md text-text-primary">
-            {isAlignment ? '上下游联动对齐' : '✨ AI 修改步骤'}
+            {isAlignment
+              ? '上下游联动对齐'
+              : view.triggerKind === 'failure_diagnosis'
+                ? '✨ AI 诊断修复步骤'
+                : '✨ AI 修改步骤'}
           </span>
           <span className="truncate rounded bg-surface-sunken px-2 py-0.5 font-label-sm text-label-sm text-text-secondary">
             {props.nodeLabel}
@@ -1444,9 +1496,16 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
           <div className="flex-1 overflow-y-auto p-4" data-step-diagnosing="true">
             <div className="mb-3 flex items-center gap-2 rounded-xl border border-accent/30 bg-accent-soft/40 p-3">
               <Icon name="auto_awesome" size={16} className="shrink-0 text-accent-ink" />
-              <p className="font-body-sm text-body-sm leading-relaxed text-text-primary">
-                AI 正在诊断本次失败原因，识别可修复的方向…
-              </p>
+              <div className="min-w-0">
+                <p className="font-body-sm text-body-sm leading-relaxed text-text-primary">
+                  AI 正在诊断本次失败原因，识别可修复的方向…
+                </p>
+                {view.sourceRunId !== null && view.sourceRunId !== '' ? (
+                  <p className="mt-0.5 font-mono-sm text-mono-sm text-text-secondary">
+                    来源运行：{view.sourceRunId}
+                  </p>
+                ) : null}
+              </div>
             </div>
             <StepTimeline view={view} conflict={false} variant="full" />
             <div className="mt-3">
@@ -1501,6 +1560,12 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
               }
               onSkip={() => props.onSkipInteraction?.(view.interactionCard?.id ?? '')}
             />
+            {view.interactionCardStatus === 'answered' ? (
+              <ContinueDiscussionBox
+                busy={props.interactionBusy === true}
+                onSubmit={(note) => props.onContinueWith(note)}
+              />
+            ) : null}
           </div>
         ) : null}
 

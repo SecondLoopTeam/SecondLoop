@@ -7986,10 +7986,25 @@ export function App() {
             onUndoLinked={handleUndoLinked}
             onFixApplied={(result) => {
               // Reload the draft so the applied skill change is visible; a new run (if any) is
-              // switched to so the single-step re-run is tracked immediately.
+              // switched to and the runs list refreshed immediately (mirroring handleRerun) so
+              // the new run shows up without waiting for the poll.
               void handleStepEditApplied(stepEditNode.id);
               if (result.runId !== undefined && result.runId !== '') {
-                setSelectedRunId(result.runId);
+                const newRunId = result.runId;
+                const graphId = graph?.graphId ?? '';
+                setSelectedRunId(newRunId);
+                if (graphId !== '') {
+                  void (async () => {
+                    try {
+                      const page = await listRuns({ graphId });
+                      setRuns(page.runs);
+                      setRunHistory(page.runs);
+                      setRunCursor(page.nextCursor ?? null);
+                    } catch (cause) {
+                      reportError(cause);
+                    }
+                  })();
+                }
               }
             }}
             onRestored={() => void handleStepEditApplied(stepEditNode.id)}

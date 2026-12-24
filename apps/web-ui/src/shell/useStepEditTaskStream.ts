@@ -197,6 +197,24 @@ export function listActiveStepEditTasks(
   );
 }
 
+/**
+ * Issue #95: fetch one task's detail. Only the detail endpoint carries `interactionCardId`
+ * (the list summary does not), so a refresh can recover an `awaiting_input` card even when the
+ * SSE replay was truncated and no `interaction_requested` event was seen.
+ */
+export function getStepEditTask(
+  taskId: string,
+  basePath = DEFAULT_BASE_PATH,
+  token = operatorToken(),
+): Promise<StepEditTaskDetail> {
+  return requestJson<StepEditTaskDetail>(
+    basePath,
+    token,
+    `/step-edit-tasks/${encodeURIComponent(taskId)}`,
+    'GET',
+  );
+}
+
 /** Stop a task from outside the drawer (the canvas mini capsule's own stop button). */
 export function stopStepEditTask(
   taskId: string,
@@ -714,6 +732,30 @@ export function useStepEditTaskStream(
               : null,
         sourceRunId: task.sourceRunId ?? null,
       });
+      // Issue #95: recover a pending card from the task detail's `interactionCardId` as a
+      // fallback when SSE replay did not carry the `interaction_requested` event.
+      if (task.status === 'awaiting_input' || task.status === 'ready') {
+        let cardId: string | null = task.interactionCardId ?? null;
+        if (cardId === null || cardId === '') {
+          const detail = await getStepEditTask(task.id, basePath, token).catch(() => null);
+          cardId = detail?.interactionCardId ?? null;
+        }
+        if (cardId !== null && cardId !== '') {
+          const cards = await listInteractionCards(
+            { taskId: task.id, status: 'all' },
+            basePath,
+            token,
+          ).catch(() => []);
+          const found =
+            cards.find((entry) => entry.id === cardId) ??
+            cards.find((entry) => entry.status === 'pending' || entry.status === 'submitting') ??
+            null;
+          if (found !== null) {
+            setInteractionCard(found);
+            setInteractionCardStatus(found.status as InteractionCardDisplayStatus);
+          }
+        }
+      }
       return true;
     } catch (error) {
       setActionError(errorMessage(error));
