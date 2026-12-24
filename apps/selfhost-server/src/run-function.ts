@@ -22,8 +22,10 @@ import {
   type SandboxResultData,
 } from '@secondloop/adapters-selfhost';
 import {
+  DEFAULT_EVOLUTION_POLICY,
   GraphInterpreter,
   SKILL_EVOLVE_REQUESTED_EVENT,
+  decideEvolution,
   onceOnlyEventKey,
   pickArtifactRow,
   type ApprovalRequester,
@@ -51,11 +53,17 @@ import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
 import type { RecordedSandboxResult } from './sandbox-results.js';
 import {
+  loadVersionStats,
   recordSkillRunInsightsAtNodeEnd,
   resolveLatestVariantScriptCount,
   skillEvolveEventId,
   skillEvolveNodeKey,
 } from './skill-run-insights.js';
+import { loadNodeFrozenState } from './skill-evolve-runtime.js';
+import {
+  autoRollback,
+  resolveEvolutionBaseline,
+} from './skill-degradation-monitor.js';
 
 /**
  * Scrub an artifact's `summary` (its only free-text field) against the run's known secrets,
@@ -555,17 +563,61 @@ export function createRunFunction(deps: Dependencies) {
                 snapshotScriptCount: scriptCounts.snapshotScriptCount,
                 nodeOutcome: outcome,
               });
-              if (insights !== null && insights.triggerReason !== null) {
-                await requestSkillEvolutionForAttempt(deps.inngest, {
-                  runId: context.runId,
+              if (insights !== null) {
+                // Issue #108 L1: the long-term sample was just written; read the rolling stats,
+                // freeze state and — when the draft matches the deployed version — the stable
+                // baseline. Only `propose` dispatches evolution; `rollback` suppresses the
+                // event so the async degradation monitor can restore + freeze without racing
+                // an already-dispatched evolution job. `shouldEvolve` still shapes
+                // `triggerReason` but no longer decides dispatch on its own.
+                const graphId = insights.graphId ?? graph.graphId;
+                const frozenState = await loadNodeFrozenState(deps.db, {
+                  workspaceId: row.workspaceId,
+                  graphId,
                   nodeId: stepNode.id,
-                  attempt: context.attempt,
-                  ...(context.itemKey === undefined || context.itemKey === ''
-                    ? {}
-                    : { itemKey: context.itemKey }),
                 });
+                const baselineResolution = await resolveEvolutionBaseline(deps, {
+                  workspaceId: row.workspaceId,
+                  graphId,
+                  nodeId: stepNode.id,
+                  pointer: frozenState.pointer,
+                  policy: DEFAULT_EVOLUTION_POLICY,
+                });
+                const stats = await loadVersionStats(deps.db, {
+                  workspaceId: row.workspaceId,
+                  graphId,
+                  nodeId: stepNode.id,
+                  ...(baselineResolution !== null
+                    ? { versionId: baselineResolution.context.currentVersionId }
+                    : insights.versionId === undefined
+                      ? {}
+                      : { versionId: insights.versionId }),
+                  windowN: DEFAULT_EVOLUTION_POLICY.windowN,
+                });
+                const decision = decideEvolution({
+                  currentSignals: insights.signals,
+                  outcome: insights.outcome,
+                  stats,
+                  ...(baselineResolution === null
+                    ? {}
+                    : { baseline: baselineResolution.baseline }),
+                  frozen: frozenState.frozen,
+                  policy: DEFAULT_EVOLUTION_POLICY,
+                });
+                if (decision.action === 'propose' && insights.triggerReason !== null) {
+                  await requestSkillEvolutionForAttempt(deps.inngest, {
+                    runId: context.runId,
+                    nodeId: stepNode.id,
+                    attempt: context.attempt,
+                    ...(context.itemKey === undefined || context.itemKey === ''
+                      ? {}
+                      : { itemKey: context.itemKey }),
+                  });
+                  return insights.triggerReason;
+                }
+                return null;
               }
-              return insights === null ? null : insights.triggerReason;
+              return null;
             } catch (error) {
               console.error(
                 `[skill-evolve] node insights failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
@@ -589,6 +641,25 @@ export function createRunFunction(deps: Dependencies) {
       const executeNode = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
         const outcome = await executeNodeCore(context);
         await recordSkillInsights(context, outcome);
+        const stepNode = context.planned.node;
+        if (
+          stepNode.nodeType === 'step' &&
+          stepNode.kind === 'skill' &&
+          stepNode.skillRef !== undefined
+        ) {
+          // Issue #108 L5: async best-effort degradation monitor — never blocks or fails the run.
+          void autoRollback(deps, {
+            workspaceId: row.workspaceId,
+            graphId: graph.graphId,
+            nodeId: stepNode.id,
+          }).catch((error: unknown) => {
+            console.error(
+              `[skill-evolve] degradation monitor failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          });
+        }
         return outcome;
       };
 
