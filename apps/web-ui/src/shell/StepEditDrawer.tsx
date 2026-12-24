@@ -1968,15 +1968,34 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
   // Auto-apply (1B): the moment the runner's `applied` event lands, hand the whole batch to the
   // shell so it reloads the draft, refreshes canUndo and raises the LinkedApplyToast. Keyed by
   // taskId + revision so a re-render cannot fire it twice, and a fresh task fires it once more.
+  // WP6 D1: failure-diagnosis `applied` events are emitted by step-fix-apply with `mutations: []`
+  // (the draft was already written there). They must NOT route through the #1B linkage reload —
+  // that reload would unmount/remount the drawer and wipe the applied result. Only a real
+  // linkage batch (non-diagnosis + at least one mutation/script patch) triggers onAutoApplied.
   const appliedNotifiedRef = useRef<string | null>(null);
   useEffect(() => {
     const applied = stream.view.applied;
     if (stream.view.status !== 'applied' || applied === null) return;
+    const hasBatch =
+      (applied.mutations?.length ?? 0) > 0 || (applied.scriptsPatches?.length ?? 0) > 0;
+    const isDiagnosisFix =
+      stream.view.triggerKind === 'failure_diagnosis' ||
+      stream.view.interactionCard?.kind === 'skill_diff_confirm' ||
+      (stream.view.appliedResult !== null && applied.mutations?.length === 0);
+    if (!hasBatch || isDiagnosisFix) return;
     const key = `${stream.view.taskId ?? ''}:${String(applied.revision ?? '')}`;
     if (appliedNotifiedRef.current === key) return;
     appliedNotifiedRef.current = key;
     props.onAutoApplied?.(applied);
-  }, [stream.view.status, stream.view.applied, stream.view.taskId, props]);
+  }, [
+    stream.view.status,
+    stream.view.applied,
+    stream.view.taskId,
+    stream.view.triggerKind,
+    stream.view.interactionCard,
+    stream.view.appliedResult,
+    props,
+  ]);
 
   // Always read the *current* draft revision fresh from the workbench. Never cache it across a
   // task: after the canvas is edited mid-task, a cached value would seed a new task with a

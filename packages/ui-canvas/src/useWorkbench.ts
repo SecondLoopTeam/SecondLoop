@@ -82,7 +82,7 @@ export interface WorkbenchDraftState {
    * would hand back the value from the render before the reload, which is exactly the stale
    * revision that caused the conflict.
    */
-  reload(): Promise<WorkbenchState>;
+  reload(options?: { silent?: boolean }): Promise<WorkbenchState>;
 }
 
 export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
@@ -102,8 +102,12 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
   const draftRef = useRef({ graph, blackboard, positions });
   draftRef.current = { graph, blackboard, positions };
 
-  const load = useCallback(async (): Promise<WorkbenchState> => {
-    setLoading(true);
+  const load = useCallback(async (options?: { silent?: boolean }): Promise<WorkbenchState> => {
+    const silent = options?.silent === true;
+    // A background reload (e.g. after a single-step fix applied/restored) must not flip the
+    // shell into its initial full-screen spinner: that early return unmounts open drawers and
+    // loses their applied-result state. Only the first load / workflow switch shows the spinner.
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const state = await api.load();
@@ -127,7 +131,7 @@ export function useWorkbench(api: WorkbenchApi): WorkbenchDraftState {
       setError(loadError instanceof Error ? loadError.message : String(loadError));
       throw loadError;
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [api]);
 

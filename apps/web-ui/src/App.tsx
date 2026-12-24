@@ -6503,7 +6503,10 @@ export function App() {
     async (nodeId: string) => {
       const scope = captureDraftScope();
       try {
-        const state = await workbench.reload();
+        // Keep the shell mounted: a non-silent reload flips `workbench.loading` and early-returns
+        // the loading screen, unmounting an open StepEditDrawer (WP6 D1). The applied/restored
+        // panel must stay on screen through the reload.
+        const state = await workbench.reload({ silent: true });
         if (scope !== null && !isDraftScopeCurrent(scope)) return;
         dispatch({
           type: 'reset',
@@ -7943,7 +7946,9 @@ export function App() {
           />
         )}
 
-        {stepEditTarget === null || viewingSnapshot || stepEditNode === undefined ? null : (
+        {stepEditTarget === null ||
+        stepEditNode === undefined ||
+        (viewingSnapshot && stepEditAppliedNode !== stepEditNode.id) ? null : (
           <StepEditDrawer
             key={stepEditNode.id}
             graphId={graph?.graphId ?? ''}
@@ -7985,16 +7990,18 @@ export function App() {
             onRerunDownstream={() => void handleRerunDownstream(stepEditNode.id)}
             onUndoLinked={handleUndoLinked}
             onFixApplied={(result) => {
-              // Reload the draft so the applied skill change is visible; a new run (if any) is
-              // switched to and the runs list refreshed immediately (mirroring handleRerun) so
-              // the new run shows up without waiting for the poll.
-              void handleStepEditApplied(stepEditNode.id);
-              if (result.runId !== undefined && result.runId !== '') {
-                const newRunId = result.runId;
-                const graphId = graph?.graphId ?? '';
-                setSelectedRunId(newRunId);
-                if (graphId !== '') {
-                  void (async () => {
+              // WP6 D1: keep the drawer mounted while the applied draft reloads (the pulse flag
+              // also exempts the transient snapshot-viewing guard) and only switch to the new run
+              // AFTER the draft reload lands. Switching first used to make `viewingSnapshot`
+              // briefly true, unmount the drawer, and lose the applied panel / restore button.
+              setStepEditAppliedNode(stepEditNode.id);
+              void (async () => {
+                await handleStepEditApplied(stepEditNode.id);
+                if (result.runId !== undefined && result.runId !== '') {
+                  const newRunId = result.runId;
+                  const graphId = graph?.graphId ?? '';
+                  setSelectedRunId(newRunId);
+                  if (graphId !== '') {
                     try {
                       const page = await listRuns({ graphId });
                       setRuns(page.runs);
@@ -8003,9 +8010,9 @@ export function App() {
                     } catch (cause) {
                       reportError(cause);
                     }
-                  })();
+                  }
                 }
-              }
+              })();
             }}
             onRestored={() => void handleStepEditApplied(stepEditNode.id)}
             onTaskStateChange={() => void stepEditTaskList.refresh()}

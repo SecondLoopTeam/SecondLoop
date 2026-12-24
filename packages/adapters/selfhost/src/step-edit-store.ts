@@ -95,8 +95,12 @@ export function createSelfhostStepEditTaskStore(
       return await findActiveStepEditTaskByNode(db, workspaceId, graphId, nodeId);
     },
 
-    async listActiveByGraph(workspaceId: string, graphId: string): Promise<StepEditTask[]> {
-      return await listActiveStepEditTasks(db, workspaceId, graphId);
+    async listActiveByGraph(
+      workspaceId: string,
+      graphId: string,
+      options?: { includeApplied?: boolean },
+    ): Promise<StepEditTask[]> {
+      return await listActiveStepEditTasks(db, workspaceId, graphId, options);
     },
 
     async claimForContinue(taskId: string, instruction?: string): Promise<StepEditTask | null> {

@@ -1,0 +1,33 @@
+{
+  "targetType": "web",
+  "name": "issue95-awaiting-badge-capsule",
+  "description": "Issue #95 awaiting_input 琥珀『待你选择』徽章 + 迷你胶囊 + 刷新恢复：前置 seed 图 issue95-awaiting，任务 issue95-task-awaiting 处于 awaiting_input 且挂 pending single_choice 方向卡。画布步骤卡应显示琥珀徽章『✨ 待你选择』（data-ai-edit-badge=awaiting），左下角显示迷你胶囊『抓取商品详情 · 待你选择』+ 停止修改；点胶囊打开抽屉回到 awaiting_input 方向卡（请选择修复方向 / 修改提取字段规则 / 改用翻页兜底）；收起抽屉后胶囊复现；整页刷新后徽章与胶囊从 GET 恢复。只读式（不提交答案），可复跑。",
+  "url": "{{baseUrl}}/?graph=issue95-awaiting",
+  "colorScheme": "light",
+  "liveVerifiedAt": "2026-12-25",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=issue95-awaiting" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "awaiting-badge", "action": "assert", "expect": { "visible": "[data-node-id=\"fix\"] [data-ai-edit-badge=\"awaiting\"]" }, "screenshot": "viewport" },
+    { "name": "badge-copy", "action": "assert", "expect": { "text": "✨ 待你选择" } },
+    { "name": "mini-capsule", "action": "assert", "expect": { "visible": "[data-step-edit-capsule-host=\"true\"]" } },
+    { "name": "capsule-copy", "action": "assert", "expect": { "text": "抓取商品详情 · 待你选择" } },
+    { "name": "capsule-stop", "action": "assert", "expect": { "visible": "[data-step-edit-capsule-host=\"true\"] button[aria-label=\"停止修改\"]" } },
+    { "name": "open-from-capsule", "action": "click", "target": "[data-step-edit-capsule-host=\"true\"] [role=\"button\"]" },
+    { "name": "drawer-settle", "action": "wait", "ms": 1400 },
+    { "name": "drawer-awaiting", "action": "assert", "expect": { "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"awaiting_input\"]" }, "screenshot": "viewport" },
+    { "name": "drawer-title", "action": "assert", "expect": { "text": "✨ AI 诊断修复步骤" } },
+    { "name": "direction-card", "action": "assert", "expect": { "visible": "[data-step-awaiting-input=\"true\"] [data-interaction-card-kind=\"single_choice\"]" } },
+    { "name": "direction-a", "action": "assert", "expect": { "text": "修改提取字段规则" } },
+    { "name": "direction-b", "action": "assert", "expect": { "text": "改用翻页兜底" } },
+    { "name": "collapse-drawer", "action": "click", "target": "[data-step-edit-drawer=\"true\"] button[aria-label=\"收起不中断\"]" },
+    { "name": "collapse-settle", "action": "wait", "ms": 800 },
+    { "name": "capsule-back", "action": "assert", "expect": { "visible": "[data-step-edit-capsule-host=\"true\"]" } },
+    { "name": "reload", "action": "goto", "url": "{{baseUrl}}/?graph=issue95-awaiting" },
+    { "name": "reload-settle", "action": "wait", "ms": 2800 },
+    { "name": "badge-after-reload", "action": "assert", "expect": { "visible": "[data-node-id=\"fix\"] [data-ai-edit-badge=\"awaiting\"]" } },
+    { "name": "capsule-after-reload", "action": "assert", "expect": { "visible": "[data-step-edit-capsule-host=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

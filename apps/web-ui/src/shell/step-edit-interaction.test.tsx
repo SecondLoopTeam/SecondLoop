@@ -472,6 +472,9 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
   let respondStatus: number;
   let respondBody: unknown;
   let restoreCalled: boolean;
+  let detailAppliedFix: unknown;
+  let cardsForTask: unknown[] | null;
+  let evolutionState: unknown;
 
   beforeEach(() => {
     FakeEventSource.instances = [];
@@ -482,6 +485,9 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     respondStatus = 200;
     respondBody = undefined;
     restoreCalled = false;
+    detailAppliedFix = null;
+    cardsForTask = null;
+    evolutionState = { nodes: {} };
     const fetchMock = vi.fn(async (input: unknown, init?: { method?: string; body?: unknown }) => {
       const url = typeof input === 'string' ? input : String((input as { url?: string }).url ?? input);
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -495,13 +501,17 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
           lastValidDraft: null,
           prevDraftSummary: null,
           interactionCardId: detailCardId,
+          appliedFix: detailAppliedFix,
         });
+      }
+      if (method === 'GET' && url.includes('/workbench/evolution?graphId=')) {
+        return jsonResponse(evolutionState);
       }
       if (method === 'POST' && /\/step-edit-tasks\/[^/]+\/continue$/.test(url)) {
         return jsonResponse({ ok: true });
       }
       if (method === 'GET' && url.includes('/workbench/interaction-cards')) {
-        return jsonResponse({ cards: [directionCard, diffCard] });
+        return jsonResponse({ cards: cardsForTask ?? [directionCard, diffCard] });
       }
       if (method === 'POST' && /\/workbench\/interaction-cards\/[^/]+\/respond$/.test(url)) {
         return jsonResponse(respondBody, respondStatus);
@@ -527,7 +537,11 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     delete (globalThis as { EventSource?: unknown }).EventSource;
   });
 
-  function drawer(onFixApplied = vi.fn(), onRestored = vi.fn()): React.ReactElement {
+  function drawer(
+    onFixApplied = vi.fn(),
+    onRestored = vi.fn(),
+    onAutoApplied = vi.fn(),
+  ): React.ReactElement {
     return (
       <StepEditDrawer
         graphId="g"
@@ -539,6 +553,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
         onOpenNodeDetail={NOOP}
         onFixApplied={onFixApplied}
         onRestored={onRestored}
+        onAutoApplied={onAutoApplied}
       />
     );
   }
@@ -685,7 +700,8 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     };
     const onFixApplied = vi.fn();
     const onRestored = vi.fn();
-    const container = await mount(drawer(onFixApplied, onRestored));
+    const onAutoApplied = vi.fn();
+    const container = await mount(drawer(onFixApplied, onRestored, onAutoApplied));
     await settle();
 
     const source = FakeEventSource.instances.at(-1);
@@ -725,12 +741,86 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(container.textContent).toContain('已应用并重跑');
     expect(container.textContent).toContain('run-new-1');
 
+    // A diagnosis `applied` SSE event with empty mutations must not trigger the #1B auto-apply
+    // reload hook (WP6 D1), and must leave the applied panel intact.
+    await act(async () => {
+      source?.emit({
+        seq: 3,
+        ts: 1002,
+        taskId: 't1',
+        kind: 'applied',
+        phase: 'ready',
+        payload: { summary: '修复字段提取规则', mutations: [], revision: 6, runId: 'run-new-1' },
+      });
+    });
+    await settle();
+    expect(onAutoApplied).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-step-fix-applied="true"]')).not.toBeNull();
+
     await act(async () => {
       clickByText(container, '恢复上一版');
     });
     await settle();
 
     expect(restoreCalled).toBe(true);
+    const restoreCall = calls.find(
+      (call) => call.method === 'POST' && call.url.includes('/workbench/evolution/restore'),
+    );
+    expect(JSON.parse(String(restoreCall?.body))).toEqual({
+      graphId: 'g',
+      nodeId: 'node-1',
+      baseRevision: 6,
+    });
+    expect(onRestored).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('已恢复');
+  });
+
+  it('rebuilds an applied skill-diff panel from GET on remount and restores with the applied revision', async () => {
+    currentTask = { ...baseTaskSummary, status: 'applied' };
+    detailAppliedFix = {
+      interactionCardId: 'card-diff',
+      revision: 6,
+      proposalId: 'p1',
+      runId: 'run-new-1',
+    };
+    cardsForTask = [
+      { ...diffCard, status: 'applied', answerSummary: '已选择：应用修改并单步重跑' },
+    ];
+    evolutionState = {
+      nodes: {
+        'node-1': {
+          applied: {
+            proposalId: 'p1',
+            variantId: 'node-1-variant',
+            summary: '修正字段提取规则以匹配页面结构',
+            previousVariant: { skillMarkdown: '', scripts: {} },
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      },
+    };
+    const onRestored = vi.fn();
+    const container = await mount(drawer(vi.fn(), onRestored));
+    await settle(8);
+
+    expect(container.querySelector('[data-step-fix-applied="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('已应用并重跑');
+    expect(container.textContent).toContain('run-new-1');
+    expect(container.querySelector('[data-step-restore="true"]')).not.toBeNull();
+
+    await act(async () => {
+      clickByText(container, '恢复上一版');
+    });
+    await settle();
+
+    const restoreCall = calls.find(
+      (call) => call.method === 'POST' && call.url.includes('/workbench/evolution/restore'),
+    );
+    expect(JSON.parse(String(restoreCall?.body))).toEqual({
+      graphId: 'g',
+      nodeId: 'node-1',
+      baseRevision: 6,
+    });
     expect(onRestored).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain('已恢复');
   });

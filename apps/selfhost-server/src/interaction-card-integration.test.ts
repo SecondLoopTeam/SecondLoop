@@ -377,6 +377,36 @@ async function reachDiffCard(ctx: BootContext): Promise<{ taskId: string; cardId
 }
 
 describe('Issue #95 interaction-card ⇄ step-fix apply seam over real HTTP', () => {
+  it('accepts the real browser-agent SKILL.md as a skill_diff_confirm excerpt (WP6 D4)', () => {
+    const skill = readFileSync(
+      new URL('../../../skills/browser-agent/SKILL.md', import.meta.url),
+      'utf8',
+    );
+    expect(skill).toContain('javascript:');
+    expect(skill).toContain('data:');
+    const result = validateInteractionCard({
+      version: INTERACTION_CARD_VERSION,
+      kind: 'skill_diff_confirm',
+      title: '技能改动确认',
+      nodeId: NODE_ID,
+      stepLabel: '提取点赞',
+      reason: '修正 frontmatter 缩进并补齐 report 字段提取说明',
+      diff: {
+        files: [
+          {
+            path: 'SKILL.md',
+            change: 'modified',
+            beforeExcerpt: skill.slice(0, 3800),
+            afterExcerpt: `${skill.slice(0, 3800)}\n<!-- issue95 test marker -->`,
+          },
+        ],
+      },
+      actions: ['apply_and_rerun', 'apply_only', 'discuss', 'skip'],
+      defaultAction: 'apply_and_rerun',
+    });
+    expect(result.ok).toBe(true);
+  });
+
   it('diagnose → awaiting_input + a step_edit single_choice card', async () => {
     await withBootedDeps({ triage: [TRIAGE_TWO_DIRECTIONS], agent: [AGENT_FIX] }, async (ctx) => {
       const graph = fixtureGraph();
@@ -408,6 +438,17 @@ describe('Issue #95 interaction-card ⇄ step-fix apply seam over real HTTP', ()
       expect(card).toBeDefined();
       expect(card?.scope).toBe('step_edit');
       expect(card?.status).toBe('pending');
+
+      // WP6 D3: the task detail must surface the live pending card id (the DB lookup needs the
+      // task's nodeId or it never matches step_edit cards, which always carry node_id).
+      const detail = await ctx.app.request(`/api/step-edit-tasks/${taskId}`, { headers });
+      expect(detail.status).toBe(200);
+      const detailBody = (await detail.json()) as {
+        status: string;
+        interactionCardId?: string | null;
+      };
+      expect(detailBody.status).toBe('awaiting_input');
+      expect(detailBody.interactionCardId).toBe(card?.id);
     });
   });
 
@@ -457,6 +498,29 @@ describe('Issue #95 interaction-card ⇄ step-fix apply seam over real HTTP', ()
       const card = await ctx.deps.interactionCards?.load(WORKSPACE_ID, cardId);
       expect(card?.status).toBe('applied');
       expect((await ctx.deps.stepEditTasks.load(taskId))?.status).toBe('applied');
+
+      // WP6 D1: a remounted drawer rebuilds the applied panel from GET detail (task status
+      // applied + applied card + latest applied proposal), not from volatile local state.
+      const detail = await ctx.app.request(`/api/step-edit-tasks/${taskId}`, {
+        headers: authHeaders(ctx.config),
+      });
+      expect(detail.status).toBe(200);
+      const detailBody = (await detail.json()) as {
+        status: string;
+        appliedFix?: {
+          interactionCardId: string;
+          revision?: number;
+          proposalId?: string;
+          runId?: string;
+        } | null;
+      };
+      expect(detailBody.status).toBe('applied');
+      expect(detailBody.appliedFix).toMatchObject({
+        interactionCardId: cardId,
+        revision: 2,
+        proposalId: responseBody.result?.proposalId,
+        runId: responseBody.result?.runId,
+      });
 
       expect(ctx.triggerRun).toHaveBeenCalledTimes(1);
       expect(ctx.triggerRun.mock.calls[0]?.[0]).toMatchObject({

@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "issue95-chat-refresh-supersede",
+  "description": "Issue #95 对话卡片刷新恢复 + 自由文本打断（supersede）：前置 seed 图 issue95-chat-refresh（一张 pending single_choice『刷新恢复卡片』）。打开对话面板断言卡片可见 → 整页刷新后再次打开面板，卡片仍从 DB 恢复为待答态 → 不点卡片、直接在输入框发自由文本『先按温暖治愈的风格来』发送，旧卡片乐观置为『已由新消息替代 · 刷新恢复卡片』（superseded 态）。会真实调用 mock provider 并写库，重跑前 `node .ux-audit/issue95-fixtures.mjs seed`。",
+  "url": "{{baseUrl}}/?graph=issue95-chat-refresh",
+  "colorScheme": "light",
+  "liveVerifiedAt": "2026-12-25",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=issue95-chat-refresh" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "open-agent", "action": "click", "target": "button:has-text(\"修改工作流\")" },
+    { "name": "panel-settle", "action": "wait", "ms": 1200 },
+    { "name": "pending-before-reload", "action": "assert", "expect": { "visible": "[data-interaction-card-id=\"issue95-card-refresh-single\"][data-interaction-card-kind=\"single_choice\"][data-interaction-status=\"pending\"]" }, "screenshot": "viewport" },
+    { "name": "title-before-reload", "action": "assert", "expect": { "text": "刷新恢复卡片" } },
+    { "name": "reload", "action": "goto", "url": "{{baseUrl}}/?graph=issue95-chat-refresh" },
+    { "name": "reload-settle", "action": "wait", "ms": 2400 },
+    { "name": "reopen-agent", "action": "click", "target": "button:has-text(\"修改工作流\")" },
+    { "name": "reopen-settle", "action": "wait", "ms": 1400 },
+    { "name": "pending-after-reload", "action": "assert", "expect": { "visible": "[data-interaction-card-id=\"issue95-card-refresh-single\"][data-interaction-card-kind=\"single_choice\"][data-interaction-status=\"pending\"]" }, "screenshot": "viewport" },
+    { "name": "free-text", "action": "fill", "target": "aside[aria-label=\"修改工作流\"] textarea", "value": "先按温暖治愈的风格来" },
+    { "name": "send-free-text", "action": "click", "target": "aside[aria-label=\"修改工作流\"] button[aria-label=\"发送\"]" },
+    { "name": "supersede-settle", "action": "wait", "ms": 1200 },
+    { "name": "superseded-row", "action": "assert", "expect": { "visible": "[data-interaction-card-id=\"issue95-card-refresh-single\"][data-interaction-status=\"superseded\"]" } },
+    { "name": "superseded-copy", "action": "assert", "expect": { "text": "已由新消息替代 · 刷新恢复卡片" }, "screenshot": "viewport" },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}

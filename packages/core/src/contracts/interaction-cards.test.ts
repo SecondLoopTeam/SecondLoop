@@ -167,6 +167,36 @@ describe('validateInteractionCard', () => {
     expect(control).toMatchObject({ ok: false, recoverable: false });
   });
 
+  it('accepts scheme words inside plain prose and skill-diff excerpts (not a URL field)', () => {
+    const result = validateInteractionCard({
+      ...diff,
+      reason: '避免在技能文案里使用 javascript: 或 data: 开头的链接',
+      diff: {
+        files: [
+          {
+            path: 'SKILL.md',
+            change: 'modified',
+            beforeExcerpt: 'Never open javascript: or data: URLs.',
+            afterExcerpt: '不要使用 javascript: 或 data: 链接；仅用 https 页面。',
+          },
+        ],
+      },
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it('still rejects values that start with a dangerous URL scheme (trimmed, case-insensitive)', () => {
+    for (const payload of [
+      'javascript:alert(1)',
+      '  JAVASCRIPT:alert(1)',
+      'data:text/html,<h1>x</h1>',
+      'vbscript:msgbox(1)',
+    ]) {
+      const result = validateInteractionCard({ version: 1, kind: 'confirm', title: payload });
+      expect(result).toMatchObject({ ok: false, recoverable: false });
+    }
+  });
+
   it('rejects non-safe skill_diff paths', () => {
     const bad = validateInteractionCard({
       ...diff,

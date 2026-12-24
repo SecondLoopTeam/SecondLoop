@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Issue #95 设计稿 ↔ 验收 Flow 索引</title>
+<style>
+  :root { color-scheme: light; --bg:#f7f5f2; --card:#ffffff; --ink:#1f2428; --muted:#5c6570; --line:#e4ded6; --accent:#7c3aed; --accent-soft:#f1e9ff; --ok:#0f766e; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif; }
+  header { padding:32px 40px 24px; background:#fff; border-bottom:1px solid var(--line); }
+  header h1 { margin:0 0 8px; font-size:24px; letter-spacing:-.02em; }
+  header p { margin:0; color:var(--muted); max-width:980px; }
+  main { padding:28px 40px 64px; max-width:1280px; margin:0 auto; }
+  .callout { background:var(--accent-soft); border:1px solid #dcc8ff; border-radius:12px; padding:14px 16px; margin-bottom:24px; }
+  .callout b { color:#5b21b6; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(380px,1fr)); gap:20px; }
+  .group { background:var(--card); border:1px solid var(--line); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
+  .group-head { padding:16px 18px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:12px; align-items:flex-start; }
+  .group-head h2 { margin:0 0 4px; font-size:16px; }
+  .group-head .sub { color:var(--muted); font-size:12.5px; }
+  .badge { display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .badge.light { background:#fff7e6; color:#92400e; border:1px solid #fde68a; }
+  .badge.dark { background:#111827; color:#e5e7eb; border:1px solid #374151; }
+  .screens { display:grid; grid-template-columns:1fr 1fr; gap:10px; padding:14px 18px 4px; }
+  .screen { border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#fff; }
+  .screen a { display:block; text-decoration:none; color:inherit; }
+  .preview { height:150px; overflow:hidden; background:#f1efec; position:relative; }
+  .preview iframe { width:960px; height:620px; border:0; transform:scale(.36); transform-origin:0 0; pointer-events:none; }
+  .screen .meta { padding:8px 10px; border-top:1px solid var(--line); font-size:12px; }
+  .screen .meta strong { display:block; font-size:12.5px; }
+  .screen .meta code { font-size:11px; color:var(--muted); word-break:break-all; }
+  .mapped { padding:12px 18px 18px; display:flex; flex-direction:column; gap:10px; }
+  .mapped h3 { margin:4px 0 0; font-size:12.5px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); }
+  .flow { border:1px solid var(--line); border-radius:9px; padding:10px 12px; background:#fcfbf9; }
+  .flow code { font-size:12.5px; font-weight:600; color:#3b2a6b; }
+  .flow p { margin:4px 0 0; color:var(--muted); font-size:12.5px; }
+  .flow.fail { border-color:#fcd34d; background:#fffbeb; }
+  table { width:100%; border-collapse:collapse; margin-top:28px; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; font-size:13px; }
+  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { background:#faf8f5; font-size:12px; color:var(--muted); }
+  tr:last-child td { border-bottom:0; }
+  code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  .note { color:var(--muted); font-size:12.5px; margin-top:8px; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:6px; background:#eef2ff; color:#3730a3; font-size:11.5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Issue #95 设计稿 ↔ 验收 Flow 索引</h1>
+  <p>本索引把 Stitch 导出的 6 张明/暗屏（屏组 1/2/3）对应到 WP6 的 8 条 <code>.ux-audit/flows/issue95-*.json</code> 端到端验收链路。所有 flow 的选择器与文案均对照 WP5 真实实现（<code>data-interaction-card-id/kind/status</code>、<code>data-step-*</code>、<code>data-node-*</code>、<code>data-ai-edit-badge</code>、<code>data-step-edit-capsule-host</code>），并由隔离栈上的 Playwright 实际跑过。</p>
+</header>
+<main>
+  <div class="callout">
+    <b>如何复跑：</b>先执行 <code>node .ux-audit/issue95-fixtures.mjs seed</code> 重置种子图（默认连接隔离栈 PG <code>127.0.0.1:55436</code>，绝不碰 owner 55432），再在 <code>http://127.0.0.1:5291</code> 按下方 flow 执行；每跑完会写库的 flow 需重新 seed。<br />
+    <b>设计稿与实现的对应口径：</b>设计稿里的示例文案（抖音抓取、导出表格）是演示数据；实现把卡片统一为 5 类 <code>InteractionCard</code>，并新增了看板徽章/迷你胶囊与恢复入口。验收 flow 使用种子数据（文案生成 / 抓取商品详情）与设计稿同构，不逐字照抄设计稿演示文案。
+  </div>
+
+  <div class="grid">
+    <section class="group">
+      <div class="group-head">
+        <div>
+          <h2>屏组 1 · AI 工作流助手对话卡片</h2>
+          <div class="sub">对话内交互卡：待答 / 已选归档 / 被新消息替代 / 跳过；多选与迷你表单；输入框发送。</div>
+        </div>
+        <span class="badge light">明 + 暗</span>
+      </div>
+      <div class="screens">
+        <div class="screen"><a href="./09016846ec504d13bb0899cc4eef7eb3.html" target="_blank">
+          <div class="preview"><iframe src="./09016846ec504d13bb0899cc4eef7eb3.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>明色 · 09016846ec504d13bb0899cc4eef7eb3</strong><code>09016846…html</code></div>
+        </a></div>
+        <div class="screen"><a href="./4c2685e7c24348ddb98156a72e4c82b9.html" target="_blank">
+          <div class="preview"><iframe src="./4c2685e7c24348ddb98156a72e4c82b9.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>暗色 · 4c2685e7c24348ddb98156a72e4c82b9</strong><code>4c2685e7…html</code></div>
+        </a></div>
+      </div>
+      <div class="mapped">
+        <h3>对应 Flow</h3>
+        <div class="flow">
+          <code>issue95-chat-cards-light.json</code> / <code>issue95-chat-cards-dark.json</code>
+          <p>同屏覆盖 5 类卡片：<span class="pill">single_choice</span> <span class="pill">multi_choice</span> <span class="pill">confirm</span> <span class="pill">mini_form</span> <span class="pill">skill_diff_confirm</span> 的 pending / submitting（『提交中…』）/ answered（已选归档摘要）/ skipped（已跳过摘要）；明暗各一条，暗色含 probe overlap 对比度与布局检查。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-chat-refresh-supersede.json</code>
+          <p>对应设计稿里『已由新消息替代 · 导出字段格式确认』行：刷新后待答卡从 DB 恢复；在输入框直接发自由文本时旧卡乐观置为 <code>superseded</code>（『已由新消息替代 · 刷新恢复卡片』）。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-awaiting-badge-capsule.json</code>
+          <p>屏组 1 的卡片不仅在面板内可答；当任务是 <code>awaiting_input</code> 且抽屉收起时，画布步骤卡显示琥珀『✨ 待你选择』徽章与左下角迷你胶囊（『抓取商品详情 · 待你选择』），点胶囊回到方向单选卡，刷新后恢复。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head">
+        <div>
+          <h2>屏组 2 · 运行失败画布与节点报错详情</h2>
+          <div class="sub">技能失败区提供『按本次报错 AI 诊断并修复』/ 单步重跑；外部或系统异常只提示重试，不给 AI 诊断入口。</div>
+        </div>
+        <span class="badge light">明 + 暗</span>
+      </div>
+      <div class="screens">
+        <div class="screen"><a href="./83e50257ddcb4f52b981e30a3f2929fd.html" target="_blank">
+          <div class="preview"><iframe src="./83e50257ddcb4f52b981e30a3f2929fd.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>明色 · 83e50257ddcb4f52b981e30a3f2929fd</strong><code>83e50257…html</code></div>
+        </a></div>
+        <div class="screen"><a href="./d9f8a9fae7b34d9e925427c1f489cb5a.html" target="_blank">
+          <div class="preview"><iframe src="./d9f8a9fae7b34d9e925427c1f489cb5a.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>暗色 · d9f8a9fae7b34d9e925427c1f489cb5a</strong><code>d9f8a9fa…html</code></div>
+        </a></div>
+      </div>
+      <div class="mapped">
+        <h3>对应 Flow</h3>
+        <div class="flow">
+          <code>issue95-canvas-detail-entries.json</code>
+          <p>画布步骤卡失败区（<code>data-step-diagnose</code>）、hover 浮动条『AI 修改』、节点详情抽屉（<code>data-node-drawer</code> / <code>data-node-diagnose</code> / <code>data-node-header-agent</code>）三入口均可见，文案『按本次报错 AI 诊断修复』。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-external-failure.json</code>
+          <p>对应设计稿步骤 3『外部/系统异常（非技能问题）… 重试该步 / 人工接管』：种子运行 <code>issue95-external-run</code> 的失败被 <code>classifyStepFailure</code> 判为 <code>external</code>，画布卡与详情抽屉只显示『外部故障，可重试』+『仅重试此步』，不渲染诊断入口（DSL 只能断言提示与按钮存在；『不渲染诊断』由 StepCard/NodeDetailDrawer 条件渲染 + 单测锁死）。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-step-diagnosis-apply-restore.json</code>
+          <p>从画布卡或详情入口点击诊断后的完整链路入口（下一步进入屏组 3 的 awaiting_input → Diff 确认 → 应用并重跑 → 恢复上一版）。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="group">
+      <div class="group-head">
+        <div>
+          <h2>屏组 3 · AI 诊断与修复抽屉（技能 Diff 确认）</h2>
+          <div class="sub">报错自动诊断 → 已选修复方向 → 技能改动对比确认（SKILL.md / scripts diff）→ 恢复快照；继续讨论 / 仅应用 / 应用并重跑。</div>
+        </div>
+        <span class="badge light">明 + 暗</span>
+      </div>
+      <div class="screens">
+        <div class="screen"><a href="./fcb9184208f84996aec4d2d5397da060.html" target="_blank">
+          <div class="preview"><iframe src="./fcb9184208f84996aec4d2d5397da060.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>明色 · fcb9184208f84996aec4d2d5397da060</strong><code>fcb91842…html</code></div>
+        </a></div>
+        <div class="screen"><a href="./9b733412e8d449ccb0f59a05406caa6c.html" target="_blank">
+          <div class="preview"><iframe src="./9b733412e8d449ccb0f59a05406caa6c.html" tabindex="-1" loading="lazy"></iframe></div>
+          <div class="meta"><strong>暗色 · 9b733412e8d449ccb0f59a05406caa6c</strong><code>9b733412…html</code></div>
+        </a></div>
+      </div>
+      <div class="mapped">
+        <h3>对应 Flow</h3>
+        <div class="flow">
+          <code>issue95-step-diagnosis-apply-restore.json</code>
+          <p>完整链路：画布点诊断 → <code>awaiting_input</code> 方向单选卡（修改提取字段规则 / 改用翻页兜底）→ skill_diff_confirm 技能 Diff 卡（真实 browser-agent SKILL.md 的改前/改后、四个动作按钮）→ 应用修改并单步重跑 → 新 run →『恢复上一版』（WP6 已修复 D1/D2/D4，全链路 PASS）。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-step-diff-discuss.json</code>
+          <p>对应设计稿技能 Diff 卡的『暂不修改（继续对话）』：从『✨ 修改待确认』徽章打开抽屉，核对 Diff 卡标题/理由/文件/改前改后/全部动作按钮；点『暂不修改（继续讨论）』后卡归档为『已选择：继续讨论』并出现继续讨论输入区。</p>
+        </div>
+        <div class="flow">
+          <code>issue95-awaiting-badge-capsule.json</code>
+          <p>对应诊断中/待选择的画布态：任务 <code>awaiting_input</code> 时画布步骤卡显示琥珀『✨ 待你选择』徽章与迷你胶囊，点胶囊直接回到带方向单选卡的抽屉。</p>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>设计屏组</th><th>明色屏文件</th><th>暗色屏文件</th><th>覆盖的实现面</th><th>对应 flows</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>屏组 1 · 对话卡片</td>
+        <td><code>09016846ec504d13bb0899cc4eef7eb3.html</code></td>
+        <td><code>4c2685e7c24348ddb98156a72e4c82b9.html</code></td>
+        <td>5 类 InteractionCard（pending/submitting/answered/skipped/superseded）、刷新恢复、自由文本打断、awaiting 徽章/胶囊</td>
+        <td><code>issue95-chat-cards-light</code><br /><code>issue95-chat-cards-dark</code><br /><code>issue95-chat-refresh-supersede</code><br /><code>issue95-awaiting-badge-capsule</code></td>
+      </tr>
+      <tr>
+        <td>屏组 2 · 失败画布与详情</td>
+        <td><code>83e50257ddcb4f52b981e30a3f2929fd.html</code></td>
+        <td><code>d9f8a9fae7b34d9e925427c1f489cb5a.html</code></td>
+        <td>『按本次报错 AI 诊断修复』画布/详情双入口、hover『AI 修改』、external 故障只给重试、单步重跑</td>
+        <td><code>issue95-canvas-detail-entries</code><br /><code>issue95-external-failure</code><br /><code>issue95-step-diagnosis-apply-restore</code></td>
+      </tr>
+      <tr>
+        <td>屏组 3 · 诊断修复抽屉</td>
+        <td><code>fcb9184208f84996aec4d2d5397da060.html</code></td>
+        <td><code>9b733412e8d449ccb0f59a05406caa6c.html</code></td>
+        <td>awaiting_input 方向单选、skill_diff_confirm 技能 Diff、应用并重跑 / 仅应用 / 继续讨论 / 跳过、新 run、恢复上一版</td>
+        <td><code>issue95-step-diagnosis-apply-restore</code><br /><code>issue95-step-diff-discuss</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="note">说明：明暗屏组均来自 Stitch 导出静态页；验收 flow 以亮色（默认）与暗色（<code>colorScheme: dark</code>）分别跑真实 Web 应用 <code>http://127.0.0.1:5291</code>，并非对静态 HTML 做截图比对。种子数据与隔离栈信息见报告 <code>/tmp/sl-95-wp6-report.md</code>。</p>
+</main>
+</body>
+</html>
