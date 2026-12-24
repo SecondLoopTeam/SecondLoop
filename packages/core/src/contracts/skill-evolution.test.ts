@@ -43,6 +43,13 @@ describe('skill evolution constants', () => {
       records: '/workbench/evolution/records',
       record: '/workbench/evolution/records/proposal',
       markRecordsRead: '/workbench/evolution/records/read',
+      // Issue #107 Wave 0: immutable version / trial routes.
+      versions: '/workbench/evolution/versions',
+      promote: '/workbench/evolution/versions/:id/promote',
+      retire: '/workbench/evolution/versions/:id/retire',
+      rollbackTo: '/workbench/evolution/versions/rollback-to',
+      trial: '/workbench/evolution/trials/:id',
+      trials: '/workbench/evolution/trials',
     });
   });
 });

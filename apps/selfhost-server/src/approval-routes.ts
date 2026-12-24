@@ -8,7 +8,7 @@ import type {
   ListPendingApprovalsResponse,
   PendingApproval,
 } from '@secondloop/core';
-import { isArtifactNode } from '@secondloop/core';
+import { isArtifactNode, sanitizeAuthWallEvidence } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 
 /**
@@ -85,6 +85,9 @@ function browserPendingFields(
 ): Partial<PendingApproval> {
   const fields: Record<string, unknown> = { checkpointKind: kind };
   for (const key of [...BROWSER_COMMON_FIELDS, ...BROWSER_KIND_FIELDS[kind]]) {
+    // `authWallEvidence` is an object and MUST only ever come from the sanitizer below; never
+    // let the generic string/number copy pass a raw value through.
+    if (key === 'authWallEvidence') continue;
     const value = payload[key];
     if (typeof value === 'string' || typeof value === 'number') fields[key] = value;
   }
@@ -92,6 +95,16 @@ function browserPendingFields(
   // The multi-account picker needs the real candidates; carry them through as-is (metadata only).
   if (kind === 'account_selection' && Array.isArray(payload['candidates'])) {
     fields['candidates'] = payload['candidates'];
+  }
+  // Issue #107 Wave 0: auth-wall evidence is an object, so the string|number loop above would
+  // drop it. Project only its sanitised, whitelisted form so a hand-edited payload cannot leak
+  // raw page text / input values through the pending-approval surface.
+  if (
+    (kind === 'browser_login' || kind === 'challenge') &&
+    payload['authWallEvidence'] !== undefined
+  ) {
+    const sanitized = sanitizeAuthWallEvidence(payload['authWallEvidence']);
+    if (sanitized !== undefined) fields['authWallEvidence'] = sanitized;
   }
   return fields as Partial<PendingApproval>;
 }

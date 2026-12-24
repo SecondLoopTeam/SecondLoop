@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import type { BrowserCheckpoint } from '@secondloop/core';
+import { buildCheckpointKindFields } from './deps.js';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 
@@ -751,5 +753,243 @@ describe('GET /approvals/pending', () => {
     const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
     const body = (await response.json()) as { approvals: unknown[] };
     expect(body.approvals).toHaveLength(1);
+  });
+});
+
+describe('GET /approvals/pending — authWallEvidence projection (Issue #107 Wave 0)', () => {
+  const browserLoginCheckpoint = (evidence: unknown): Record<string, unknown> => ({
+    browserSessionId: 'sess-1',
+    reason: '需要登录',
+    authWallEvidence: evidence,
+  });
+
+  it('keeps the sanitised authWallEvidence on a browser_login checkpoint', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserLogin(1, 'step-1', browserLoginCheckpoint({
+          schemaVersion: 1,
+          evaluatedAt: '2026-01-01T00:00:00.000Z',
+          detector: 'rules+vision',
+          branch: 'main',
+          kind: 'login_wall',
+          confidence: 'high',
+          signals: ['login', 'qr'],
+          candidate: { descriptor: 'div role=button 登录', rect: { x: 1, y: 2, width: 3, height: 4 } },
+          pageText: '原始页面文本',
+          passwordField: 'hunter2',
+        })),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as {
+      approvals: Array<{ authWallEvidence?: Record<string, unknown> }>;
+    };
+    const evidence = body.approvals[0]!.authWallEvidence;
+    expect(evidence).toMatchObject({ schemaVersion: 1, detector: 'rules+vision', kind: 'login_wall', confidence: 'high' });
+    expect((evidence as { candidate: { rect: unknown } }).candidate.rect).toEqual({ x: 1, y: 2, width: 3, height: 4 });
+    expect((evidence as { signals: string[] }).signals).toEqual(['login', 'qr']);
+    const serialized = JSON.stringify(evidence);
+    expect(serialized).not.toContain('原始页面文本');
+    expect(serialized).not.toContain('hunter2');
+  });
+
+  it('drops a non-object authWallEvidence (string / number / null / array) instead of passing it through', async () => {
+    const nonObjects: unknown[] = ['原始页面文本 raw page text hunter2', 42, null, ['raw page text', 'hunter2']];
+    for (const value of nonObjects) {
+      const app = harness({
+        graph: stepGraph(),
+        events: [browserLogin(1, 'step-1', browserLoginCheckpoint(value))],
+        decided: [],
+      });
+      const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+      const body = (await response.json()) as { approvals: Array<{ authWallEvidence?: unknown }> };
+      expect(body.approvals[0]!.authWallEvidence).toBeUndefined();
+      expect(JSON.stringify(body.approvals[0])).not.toContain('hunter2');
+      expect(JSON.stringify(body.approvals[0])).not.toContain('原始页面文本');
+    }
+  });
+
+  it('keeps a sanitised authWallEvidence on a challenge checkpoint', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'challenge',
+            browserSessionId: 'sess-9',
+            reason: '滑动验证码',
+            challengeKind: 'slider',
+            authWallEvidence: {
+              schemaVersion: 1,
+              evaluatedAt: '2026-01-01T00:00:00.000Z',
+              detector: 'rules+lazy',
+              branch: 'challenge',
+              kind: 'slider',
+              confidence: 'high',
+              signals: ['slider'],
+              dismiss: { attempted: true, clicked: false, outcome: 'still_present' },
+            },
+          },
+          ts: 1,
+        } as unknown as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ authWallEvidence?: Record<string, unknown> }> };
+    expect(body.approvals[0]!.authWallEvidence).toMatchObject({
+      kind: 'slider',
+      detector: 'rules+lazy',
+      dismiss: { attempted: true, clicked: false, outcome: 'still_present' },
+    });
+  });
+
+  it('does not attach authWallEvidence to a sensitive_action checkpoint', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          browserSessionId: 'sess-1',
+          action: '点击「确认支付」',
+          authWallEvidence: { schemaVersion: 1, kind: 'login_wall', signals: ['login'] },
+        }),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as {
+      approvals: Array<{ checkpointKind?: string; authWallEvidence?: unknown; action?: string }>;
+    };
+    expect(body.approvals[0]!.checkpointKind).toBe('sensitive_action');
+    expect(body.approvals[0]!.action).toBe('点击「确认支付」');
+    expect(body.approvals[0]!.authWallEvidence).toBeUndefined();
+  });
+
+  it('projects an over-budget checkpoint_waiting authWallEvidence down to <= 2KiB', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserLogin(1, 'step-1', browserLoginCheckpoint({
+          schemaVersion: 1,
+          evaluatedAt: '2026-01-01T00:00:00.000Z',
+          detector: 'rules+vision',
+          branch: 'b'.repeat(4096),
+          kind: 'login_wall',
+          confidence: 'high',
+          signals: Array.from({ length: 60 }, (_, index) => `login-${index}-${'z'.repeat(20)}`),
+          pageText: '原始页面文本',
+        })),
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ authWallEvidence?: Record<string, unknown> }> };
+    const evidence = body.approvals[0]!.authWallEvidence;
+    expect(evidence).toBeDefined();
+    const bytes = new TextEncoder().encode(JSON.stringify(evidence)).length;
+    expect(bytes).toBeLessThanOrEqual(2048);
+    expect(JSON.stringify(evidence)).not.toContain('原始页面文本');
+  });
+});
+
+describe('buildCheckpointKindFields (deps onCheckpointWaiting payload, Issue #107 Wave 0)', () => {
+  const leakMarkers = ['原始页面文本', 'hunter2', 'alice@example.com', '13800138000'];
+
+  function bigRawEvidence(): Record<string, unknown> {
+    return {
+      schemaVersion: 1,
+      evaluatedAt: '2026-01-01T00:00:00.000Z',
+      detector: 'rules+vision',
+      branch: 'main',
+      kind: 'login_wall',
+      confidence: 'high',
+      signals: [
+        'login',
+        'password123',
+        'secret',
+        'alice@example.com',
+        '13800138000',
+        '原始页面文本',
+        ...Array.from({ length: 50 }, (_, index) => `junk-${index}-${'z'.repeat(20)}`),
+      ],
+      candidate: { descriptor: 'input type="hunter2" name="alice@example.com" 13800138000 登录' },
+      pageText: '原始页面文本',
+      inputValue: 'hunter2',
+    };
+  }
+
+  it('publishes a sanitized authWallEvidence <= 2KiB for a browser_login checkpoint', () => {
+    const checkpoint = {
+      checkpointKind: 'browser_login',
+      browserSessionId: 'sess-1',
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      reason: '需要登录',
+      authWallEvidence: bigRawEvidence(),
+    } as unknown as BrowserCheckpoint;
+    const kindFields = buildCheckpointKindFields(checkpoint, { explicitProfileKey: 'github', profile: { startUrl: 'https://github.com/login', displayName: 'GitHub' } });
+    expect(kindFields['loginUrl']).toBe('https://github.com/login');
+    const evidence = kindFields['authWallEvidence'] as Record<string, unknown> | undefined;
+    expect(evidence).toBeDefined();
+    expect(new TextEncoder().encode(JSON.stringify(evidence)).length).toBeLessThanOrEqual(2048);
+    for (const marker of leakMarkers) expect(JSON.stringify(evidence)).not.toContain(marker);
+  });
+
+  it('publishes a sanitized authWallEvidence for a challenge checkpoint', () => {
+    const checkpoint = {
+      checkpointKind: 'challenge',
+      browserSessionId: 'sess-9',
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      reason: '滑动验证码',
+      challengeKind: 'slider',
+      authWallEvidence: { ...bigRawEvidence(), kind: 'slider' },
+    } as unknown as BrowserCheckpoint;
+    const kindFields = buildCheckpointKindFields(checkpoint);
+    const evidence = kindFields['authWallEvidence'] as Record<string, unknown> | undefined;
+    expect(evidence).toBeDefined();
+    expect(new TextEncoder().encode(JSON.stringify(evidence)).length).toBeLessThanOrEqual(2048);
+    for (const marker of leakMarkers) expect(JSON.stringify(evidence)).not.toContain(marker);
+  });
+
+  it('never carries authWallEvidence for non-browser_login/challenge kinds', () => {
+    const sensitive = {
+      checkpointKind: 'sensitive_action',
+      browserSessionId: 'sess-1',
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      reason: '确认',
+      action: '点击确认',
+      authWallEvidence: bigRawEvidence(),
+    } as unknown as BrowserCheckpoint;
+    const localNet = {
+      checkpointKind: 'local_network_access',
+      browserSessionId: 'sess-1',
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      reason: '本地网络',
+      origin: 'http://localhost:3000',
+      host: 'localhost',
+      port: 3000,
+      protocol: 'http:',
+      authWallEvidence: bigRawEvidence(),
+    } as unknown as BrowserCheckpoint;
+    expect(buildCheckpointKindFields(sensitive)['authWallEvidence']).toBeUndefined();
+    expect(buildCheckpointKindFields(localNet)['authWallEvidence']).toBeUndefined();
   });
 });

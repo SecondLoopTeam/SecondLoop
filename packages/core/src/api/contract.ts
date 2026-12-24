@@ -15,7 +15,11 @@ import type {
   TrialScope,
   UsageReport,
 } from '../contracts/graph.js';
-import type { AccountSelectionCandidate, BrowserCheckpointKind } from '../contracts/browser.js';
+import type {
+  AccountSelectionCandidate,
+  AuthWallEvidence,
+  BrowserCheckpointKind,
+} from '../contracts/browser.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
@@ -1126,6 +1130,12 @@ export interface PendingApproval {
   elementSummary?: string;
   /** Real account candidates for an `account_selection` checkpoint, metadata only. */
   candidates?: AccountSelectionCandidate[];
+  /**
+   * Issue #107 Wave 0: desensitised auth-wall evidence for a `browser_login`/`challenge`
+   * checkpoint. Additive; only present when the checkpoint carried evidence, and always the
+   * output of `sanitizeAuthWallEvidence`.
+   */
+  authWallEvidence?: AuthWallEvidence;
   /** How long the backend will wait for a human login before releasing the container, in seconds. */
   waitTimeoutSec?: number;
   /** ISO timestamp of when that wait window closes, for a precise countdown. */

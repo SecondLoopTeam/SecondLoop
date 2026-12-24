@@ -148,6 +148,759 @@ export interface AuthWallInfo {
   vendor?: string;
   /** Cross-origin challenge frame URL the verdict came from, when applicable. */
   frameUrl?: string;
+  /**
+   * Issue #107 Wave 0: the desensitised four-segment evidence for this verdict. Pure additive —
+   * older providers omit it and every existing field keeps its meaning. Always the output of
+   * {@link sanitizeAuthWallEvidence}, never raw page text or input values.
+   */
+  evidence?: AuthWallEvidence;
+}
+
+/**
+ * The desensitised, four-segment evidence the deterministic auth-wall detector can attach to a
+ * verdict (Issue #107 Wave 0). One shape covers all four evidence segments so the browser
+ * snapshot, checkpoint events and pending-approval projections agree:
+ *
+ * - `candidate` — the geometric wall candidate (descriptor, rect ratios, visible auth signals).
+ * - `dismiss`   — what an automatic dismiss attempt did.
+ * - `lazy`      — why a lazy/deferred detection fired mid-step.
+ * - `vision`    — the optional on-demand visual review.
+ *
+ * Every field is a scalar, short token list or ratio; there is deliberately no field for raw
+ * page text, an input value or a full URL (URLs are stripped to origin+path). The only way to
+ * build one is {@link sanitizeAuthWallEvidence}, which enforces those guarantees.
+ */
+export interface AuthWallEvidenceRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** The geometric wall candidate segment. */
+export interface AuthWallEvidenceCandidate {
+  /** Short descriptor: tag + role + static tokens only (never raw text or an input value). */
+  descriptor?: string;
+  rect?: AuthWallEvidenceRect;
+  viewportRatio?: number;
+  hitRatio?: number;
+  coveredRatio?: number;
+  hitSamples?: number;
+  hasBackdrop?: boolean;
+  scrollLocked?: boolean;
+  ariaModal?: boolean;
+  hasVisiblePassword?: boolean;
+  hasVisibleQr?: boolean;
+  hasVisibleSso?: boolean;
+  hasVisibleAuthControl?: boolean;
+  closable?: boolean;
+  /** Which viewport edge the candidate was anchored to (e.g. `top`, `center`). */
+  edge?: string;
+}
+
+/** The automatic-dismiss attempt segment. */
+export interface AuthWallEvidenceDismiss {
+  attempted?: boolean;
+  allowed?: boolean;
+  clicked?: boolean;
+  clickMode?: string;
+  controlDescriptor?: string;
+  sameLayerVerified?: boolean;
+  attempts?: number;
+  polls?: number;
+  settleMs?: number;
+  outcome?: string;
+  afterKind?: AuthWallKind;
+  reasonCode?: string;
+}
+
+/** The lazy/deferred detection segment. */
+export interface AuthWallEvidenceLazy {
+  deferred?: boolean;
+  triggers?: string[];
+  actionFailures?: number;
+  obscuredInteractiveRatio?: number;
+  extractEmpty?: boolean;
+  authCopyMatched?: boolean;
+  candidateTtlMs?: number;
+}
+
+/** The optional on-demand visual review segment. */
+export interface AuthWallEvidenceVision {
+  requested?: boolean;
+  state?: string;
+  screenshotHash?: string;
+  modelId?: string;
+  verdict?: string;
+  confidence?: number;
+  latencyMs?: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  errorKind?: string;
+}
+
+/** The complete desensitised evidence attached to an auth-wall verdict. */
+export interface AuthWallEvidence {
+  schemaVersion: 1;
+  evaluatedAt: string;
+  detector: 'rules' | 'rules+lazy' | 'rules+vision';
+  branch: string;
+  kind: AuthWallKind;
+  confidence: AuthWallConfidence;
+  /** Short cue tokens (≤24 entries, each ≤48 chars); never raw page text. */
+  signals: string[];
+  candidate?: AuthWallEvidenceCandidate;
+  dismiss?: AuthWallEvidenceDismiss;
+  lazy?: AuthWallEvidenceLazy;
+  vision?: AuthWallEvidenceVision;
+}
+
+/** Serialized byte budget for one {@link AuthWallEvidence} value. */
+export const AUTH_WALL_EVIDENCE_MAX_BYTES = 2048;
+/** Max number of `signals` entries retained by the sanitizer. */
+export const AUTH_WALL_EVIDENCE_MAX_SIGNALS = 24;
+/** Max character length of one retained `signals` entry. */
+export const AUTH_WALL_EVIDENCE_MAX_SIGNAL_CHARS = 48;
+/** Max character length of a sanitized descriptor. */
+export const AUTH_WALL_EVIDENCE_MAX_DESCRIPTOR_CHARS = 64;
+
+const AUTH_WALL_KIND_VALUES: readonly AuthWallKind[] = [
+  'login_wall',
+  'login_modal',
+  'captcha',
+  'qr',
+  'slider',
+];
+const AUTH_WALL_CONFIDENCE_VALUES: readonly AuthWallConfidence[] = ['high', 'medium', 'low'];
+const AUTH_WALL_DETECTOR_VALUES = ['rules', 'rules+lazy', 'rules+vision'] as const;
+
+/**
+ * Credential / contact / one-time-code tokens that must never survive sanitisation. Matched
+ * case-insensitively against whole tokens; the Chinese set covers the obvious secret words.
+ * Deliberately broad (`auth`, `session`, `cookie`) because a login page is exactly where those
+ * words name sensitive material.
+ */
+const AUTH_WALL_SENSITIVE_TOKEN_RE =
+  /(?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|apikey|cookie|authorization|auth|bearer|session(?:id)?|otp|credential|e-?mail|phone|mobile|verification[_-]?code|sms[_-]?code|私钥|密钥|秘钥|密码|口令|令牌|验证码|凭证|手机号|邮箱|身份证|银行卡)/i;
+
+/** Matches an absolute `scheme://…` URL as well as a protocol-relative `//…` URL. */
+const AUTH_WALL_URL_RE = /(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/[^\s"'<>]+/g;
+
+/**
+ * Fixed, safe login-interception cue vocabulary. `signals` and `lazy.triggers` are built ONLY
+ * from this closed set — unknown words, raw page text, emails, phone numbers and any phrase are
+ * rejected (whitelist generation, never a blacklist pass-through).
+ */
+const AUTH_WALL_SIGNAL_CUES = new Set<string>([
+  'login',
+  'signin',
+  'sign_in',
+  'log_in',
+  'login_wall',
+  'login_modal',
+  'login_form',
+  'register',
+  'signup',
+  'sign_up',
+  'qr',
+  'qr_login',
+  'scan_qr',
+  'captcha',
+  'slider',
+  'challenge',
+  'verification',
+  'modal',
+  'overlay',
+  'backdrop',
+  'frame',
+  'iframe',
+  'deferred',
+  'lazy',
+  'extract_empty',
+  'obscured',
+  'obscured_interactive',
+  'covered',
+  'scroll_locked',
+  'aria_modal',
+  'sso',
+  'short_body',
+  'body_text',
+  'visible',
+  'hidden',
+  'detected',
+  'geometric',
+  'action_failure',
+  'timeout',
+  '登录',
+  '注册',
+  '扫码登录',
+  '滑块',
+  '安全验证',
+  '登录框',
+  '登录弹窗',
+  '账号',
+]);
+
+/** Closed tag vocabulary for a descriptor. */
+const AUTH_WALL_HTML_TAGS = new Set<string>([
+  'a',
+  'button',
+  'div',
+  'input',
+  'form',
+  'img',
+  'svg',
+  'label',
+  'span',
+  'p',
+  'section',
+  'header',
+  'footer',
+  'nav',
+  'dialog',
+  'iframe',
+  'main',
+  'article',
+  'aside',
+  'ul',
+  'ol',
+  'li',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'textarea',
+  'select',
+  'option',
+  'canvas',
+  'video',
+  'picture',
+  'figure',
+  'strong',
+  'em',
+  'small',
+  'table',
+  'tr',
+  'td',
+  'th',
+  'br',
+  'hr',
+]);
+
+/** Closed ARIA role vocabulary allowed in `role=…` descriptor tokens. */
+const AUTH_WALL_ROLES = new Set<string>([
+  'button',
+  'link',
+  'dialog',
+  'form',
+  'textbox',
+  'checkbox',
+  'radio',
+  'img',
+  'presentation',
+  'navigation',
+  'banner',
+  'main',
+  'complementary',
+  'contentinfo',
+  'alertdialog',
+  'search',
+  'tab',
+  'menuitem',
+  'combobox',
+  'listbox',
+  'option',
+  'switch',
+  'slider',
+  'progressbar',
+]);
+
+/** Closed static-label vocabulary allowed as descriptor tokens. */
+const AUTH_WALL_STATIC_TOKENS = new Set<string>([
+  'close',
+  'dismiss',
+  'login',
+  'signin',
+  'sign_in',
+  'sign_up',
+  'signup',
+  'register',
+  'submit',
+  'cancel',
+  'ok',
+  'qr',
+  'captcha',
+  'slider',
+  'overlay',
+  'modal',
+  'backdrop',
+  'dialog',
+  'form',
+  '关闭',
+  '登录',
+  '注册',
+  '确定',
+  '取消',
+  '扫码',
+  '滑块',
+  '安全验证',
+  '登录框',
+  '登录弹窗',
+  '账号',
+]);
+
+const AUTH_WALL_BRANCH_VALUES = new Set<string>([
+  'main',
+  'login',
+  'login_wall',
+  'login_modal',
+  'challenge',
+  'captcha',
+  'qr',
+  'slider',
+  'rules',
+  'lazy',
+  'vision',
+  'frame',
+  'modal',
+  'overlay',
+  'unknown',
+]);
+
+const AUTH_WALL_EDGE_VALUES = new Set<string>([
+  'top',
+  'bottom',
+  'left',
+  'right',
+  'center',
+  'top-left',
+  'top-right',
+  'bottom-left',
+  'bottom-right',
+  'corner',
+  'full',
+  'viewport',
+]);
+
+const AUTH_WALL_CLICK_MODE_VALUES = new Set<string>([
+  'selector',
+  'coordinate',
+  'keyboard',
+  'js',
+  'auto',
+  'none',
+]);
+
+const AUTH_WALL_DISMISS_OUTCOME_VALUES = new Set<string>([
+  'dismissed',
+  'still_present',
+  'blocked',
+  'unchanged',
+  'failed',
+  'timeout',
+  'skipped',
+  'unknown',
+  'not_attempted',
+]);
+
+const AUTH_WALL_DISMISS_REASON_VALUES = new Set<string>([
+  'no_control',
+  'not_allowed',
+  'same_layer_failed',
+  'click_failed',
+  'settle_timeout',
+  'covered',
+  'hidden',
+  'multiple_candidates',
+  'confidence_low',
+  'unsupported',
+  'other',
+]);
+
+const AUTH_WALL_VISION_STATE_VALUES = new Set<string>([
+  'skipped',
+  'requested',
+  'done',
+  'error',
+  'unsupported',
+  'budget',
+]);
+
+const AUTH_WALL_VISION_VERDICT_VALUES = new Set<string>([
+  'wall',
+  'no_wall',
+  'uncertain',
+  'auth_wall',
+  'login_wall',
+  'no_auth_wall',
+  'yes',
+  'no',
+]);
+
+const AUTH_WALL_VISION_ERROR_VALUES = new Set<string>([
+  'timeout',
+  'model_error',
+  'parse_error',
+  'unsupported',
+  'budget',
+  'other',
+]);
+
+const evidenceEncoder = new TextEncoder();
+
+/**
+ * Strip a URL down to `scheme://host/path`: no userinfo, no query string, no fragment.
+ *
+ * Userinfo is stripped FIRST (from the authority, using its last `@`), so a `?`/`#` inside the
+ * userinfo cannot hide it; query and fragment are cut afterward. Never returns the raw input on
+ * failure — a malformed `scheme://user:pass@` collapses to `scheme://`. Handles absolute
+ * (`http://`, `ftp://`, …), protocol-relative (`//…`) and scheme-less userinfo equally.
+ */
+function stripUrlSecrets(raw: string): string {
+  let out = raw;
+  const delimiter = out.match(/^([A-Za-z][A-Za-z0-9+.-]*:)?\/\//);
+  if (delimiter === null) {
+    // No scheme delimiter: drop a leading `user:pass@` if one precedes the path.
+    const at = out.indexOf('@');
+    if (at >= 0 && !out.slice(0, at).includes('/')) out = out.slice(at + 1);
+  } else {
+    const head = delimiter[0];
+    const rest = out.slice(head.length);
+    const slash = rest.indexOf('/');
+    const authority = slash >= 0 ? rest.slice(0, slash) : rest;
+    const pathTail = slash >= 0 ? rest.slice(slash) : '';
+    const at = authority.lastIndexOf('@');
+    const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+    out = `${head}${hostPort}${pathTail}`;
+  }
+  const hashIndex = out.indexOf('#');
+  if (hashIndex >= 0) out = out.slice(0, hashIndex);
+  const queryIndex = out.indexOf('?');
+  if (queryIndex >= 0) out = out.slice(0, queryIndex);
+  return out;
+}
+
+/** Replace every absolute or protocol-relative URL embedded in text with its stripped form. */
+function scrubUrlsInText(text: string): string {
+  return text.replace(AUTH_WALL_URL_RE, (match) => stripUrlSecrets(match));
+}
+
+/** True for a contact datum or pure-number token: email/phone/number are never safe evidence. */
+function looksLikeContactOrNumber(value: string): boolean {
+  if (value.includes('@')) return true;
+  if (/^\+?\d{6,}$/.test(value)) return true;
+  if (/^\d+$/.test(value)) return true;
+  return false;
+}
+
+function evidenceNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function evidenceBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+/** A closed-set scalar; anything outside the set (or any non-string) is dropped. */
+function sanitizeEnum(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== '' && allowed.has(normalized) ? normalized : undefined;
+}
+
+/**
+ * A valid ISO-8601 timestamp (UTC `Z`, an explicit offset like `+08:00`, or any fractional
+ * precision), or `''` when the value is not one. `Date.parse` is the validity gate.
+ */
+function sanitizeIsoTimestamp(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    return '';
+  }
+  return Number.isNaN(Date.parse(trimmed)) ? '' : trimmed;
+}
+
+/**
+ * A provider model identifier: lowercase alnum segments joined by `.`/`_`/`:`/`-`, containing at
+ * least one digit and never a natural-language connector phrase such as `please-log-in`.
+ */
+function sanitizeModelId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.length < 2 || trimmed.length > 64) return undefined;
+  if (!/^[a-z0-9]+(?:[._:-][a-z0-9]+)+$/.test(trimmed)) return undefined;
+  // Real provider model ids carry a version digit; a pure alpha hyphen phrase is prose.
+  if (!/\d/.test(trimmed)) return undefined;
+  if (/^[a-z]{2,}(?:-[a-z]{2,})+$/.test(trimmed)) return undefined;
+  if (looksLikeContactOrNumber(trimmed)) return undefined;
+  if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/**
+ * A screenshot hash: strict hex (md5/sha1/sha256 length) or a long base64url digest, never a
+ * natural-language hyphen/underscore phrase. Anything else is dropped.
+ */
+function sanitizeHashToken(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  const isHex = /^[a-fA-F0-9]{16,128}$/.test(trimmed);
+  const isBase64Url = /^[A-Za-z0-9_-]{40,128}$/.test(trimmed);
+  if (!isHex && !isBase64Url) return undefined;
+  // Reject word-connector phrases like `please-log-in-to-your-account`.
+  if (/^[A-Za-z]+(?:[_-][A-Za-z]+){2,}$/.test(trimmed)) return undefined;
+  if (looksLikeContactOrNumber(trimmed)) return undefined;
+  if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+/** Build a bounded cue list from the closed cue vocabulary only. */
+function sanitizeCueTokens(raw: unknown, maxChars: number): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const cleaned = scrubUrlsInText(entry).trim().toLowerCase();
+    if (cleaned === '' || cleaned.length > maxChars) continue;
+    if (looksLikeContactOrNumber(cleaned)) continue;
+    if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(cleaned)) continue;
+    if (!AUTH_WALL_SIGNAL_CUES.has(cleaned)) continue;
+    if (out.includes(cleaned)) continue;
+    out.push(cleaned);
+    if (out.length >= AUTH_WALL_EVIDENCE_MAX_SIGNALS) break;
+  }
+  return out;
+}
+
+/**
+ * Reduce a descriptor to whitelisted tag/role/static tokens.
+ *
+ * Arbitrary alphanumeric words (e.g. `hunter2`), arbitrary Chinese phrases, emails, phone
+ * numbers and sensitive tokens are all dropped; a final compact sensitive-word check catches
+ * split-token bypasses such as `密 码`.
+ */
+function sanitizeDescriptor(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const withoutQuoted = scrubUrlsInText(raw).replace(/"[^"]*"|'[^']*'/g, ' ');
+  const kept: string[] = [];
+  for (const piece of withoutQuoted.split(/[\s,;|>\[\]"'(){}]+/)) {
+    if (piece === '') continue;
+    const token = piece.toLowerCase();
+    if (token.length > 24) continue;
+    if (looksLikeContactOrNumber(token)) continue;
+    if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(token)) continue;
+    if (AUTH_WALL_HTML_TAGS.has(token)) {
+      kept.push(token);
+      continue;
+    }
+    const roleMatch = /^role=([a-z-]+)$/.exec(token);
+    if (roleMatch !== null && AUTH_WALL_ROLES.has(roleMatch[1] ?? '')) {
+      kept.push(token);
+      continue;
+    }
+    if (AUTH_WALL_STATIC_TOKENS.has(token)) {
+      kept.push(token);
+      continue;
+    }
+  }
+  if (kept.length === 0) return undefined;
+  const joined = kept.join(' ').slice(0, AUTH_WALL_EVIDENCE_MAX_DESCRIPTOR_CHARS).trim();
+  if (joined === '') return undefined;
+  const compact = joined.replace(/\s+/g, '');
+  if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(compact)) return undefined;
+  return joined;
+}
+
+function sanitizeEvidenceRect(raw: unknown): AuthWallEvidenceRect | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const x = evidenceNumber(r['x']);
+  const y = evidenceNumber(r['y']);
+  const width = evidenceNumber(r['width']);
+  const height = evidenceNumber(r['height']);
+  if (x === undefined || y === undefined || width === undefined || height === undefined) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
+function sanitizeEvidenceCandidate(raw: unknown): AuthWallEvidenceCandidate | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const candidate: AuthWallEvidenceCandidate = {};
+  const descriptor = sanitizeDescriptor(r['descriptor']);
+  if (descriptor !== undefined) candidate.descriptor = descriptor;
+  const rect = sanitizeEvidenceRect(r['rect']);
+  if (rect !== undefined) candidate.rect = rect;
+  for (const key of ['viewportRatio', 'hitRatio', 'coveredRatio', 'hitSamples'] as const) {
+    const value = evidenceNumber(r[key]);
+    if (value !== undefined) candidate[key] = value;
+  }
+  for (const key of [
+    'hasBackdrop',
+    'scrollLocked',
+    'ariaModal',
+    'hasVisiblePassword',
+    'hasVisibleQr',
+    'hasVisibleSso',
+    'hasVisibleAuthControl',
+    'closable',
+  ] as const) {
+    const value = evidenceBoolean(r[key]);
+    if (value !== undefined) candidate[key] = value;
+  }
+  const edge = sanitizeEnum(r['edge'], AUTH_WALL_EDGE_VALUES);
+  if (edge !== undefined) candidate.edge = edge;
+  return Object.keys(candidate).length === 0 ? undefined : candidate;
+}
+
+function sanitizeEvidenceDismiss(raw: unknown): AuthWallEvidenceDismiss | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const dismiss: AuthWallEvidenceDismiss = {};
+  for (const key of ['attempted', 'allowed', 'clicked', 'sameLayerVerified'] as const) {
+    const value = evidenceBoolean(r[key]);
+    if (value !== undefined) dismiss[key] = value;
+  }
+  for (const key of ['attempts', 'polls', 'settleMs'] as const) {
+    const value = evidenceNumber(r[key]);
+    if (value !== undefined) dismiss[key] = value;
+  }
+  const clickMode = sanitizeEnum(r['clickMode'], AUTH_WALL_CLICK_MODE_VALUES);
+  if (clickMode !== undefined) dismiss.clickMode = clickMode;
+  const outcome = sanitizeEnum(r['outcome'], AUTH_WALL_DISMISS_OUTCOME_VALUES);
+  if (outcome !== undefined) dismiss.outcome = outcome;
+  const reasonCode = sanitizeEnum(r['reasonCode'], AUTH_WALL_DISMISS_REASON_VALUES);
+  if (reasonCode !== undefined) dismiss.reasonCode = reasonCode;
+  const controlDescriptor = sanitizeDescriptor(r['controlDescriptor']);
+  if (controlDescriptor !== undefined) dismiss.controlDescriptor = controlDescriptor;
+  const afterKind = r['afterKind'];
+  if (typeof afterKind === 'string' && AUTH_WALL_KIND_VALUES.includes(afterKind as AuthWallKind)) {
+    dismiss.afterKind = afterKind as AuthWallKind;
+  }
+  return Object.keys(dismiss).length === 0 ? undefined : dismiss;
+}
+
+function sanitizeEvidenceLazy(raw: unknown): AuthWallEvidenceLazy | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const lazy: AuthWallEvidenceLazy = {};
+  for (const key of ['deferred', 'extractEmpty', 'authCopyMatched'] as const) {
+    const value = evidenceBoolean(r[key]);
+    if (value !== undefined) lazy[key] = value;
+  }
+  for (const key of ['actionFailures', 'obscuredInteractiveRatio', 'candidateTtlMs'] as const) {
+    const value = evidenceNumber(r[key]);
+    if (value !== undefined) lazy[key] = value;
+  }
+  const triggers = sanitizeCueTokens(r['triggers'], 64);
+  if (triggers.length > 0) lazy.triggers = triggers;
+  return Object.keys(lazy).length === 0 ? undefined : lazy;
+}
+
+function sanitizeEvidenceVision(raw: unknown): AuthWallEvidenceVision | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  const vision: AuthWallEvidenceVision = {};
+  const requested = evidenceBoolean(r['requested']);
+  if (requested !== undefined) vision.requested = requested;
+  for (const key of ['confidence', 'latencyMs', 'tokensIn', 'tokensOut'] as const) {
+    const value = evidenceNumber(r[key]);
+    if (value !== undefined) vision[key] = value;
+  }
+  const state = sanitizeEnum(r['state'], AUTH_WALL_VISION_STATE_VALUES);
+  if (state !== undefined) vision.state = state;
+  const verdict = sanitizeEnum(r['verdict'], AUTH_WALL_VISION_VERDICT_VALUES);
+  if (verdict !== undefined) vision.verdict = verdict;
+  const errorKind = sanitizeEnum(r['errorKind'], AUTH_WALL_VISION_ERROR_VALUES);
+  if (errorKind !== undefined) vision.errorKind = errorKind;
+  const screenshotHash = sanitizeHashToken(r['screenshotHash']);
+  if (screenshotHash !== undefined) vision.screenshotHash = screenshotHash;
+  const modelId = sanitizeModelId(r['modelId']);
+  if (modelId !== undefined) vision.modelId = modelId;
+  return Object.keys(vision).length === 0 ? undefined : vision;
+}
+
+function evidenceByteLength(value: AuthWallEvidence): number {
+  return evidenceEncoder.encode(JSON.stringify(value)).length;
+}
+
+/** Shrink an over-budget evidence to the <=2KiB budget by dropping the least important segments. */
+function enforceEvidenceBudget(evidence: AuthWallEvidence): AuthWallEvidence {
+  if (evidenceByteLength(evidence) <= AUTH_WALL_EVIDENCE_MAX_BYTES) return evidence;
+  const trimmed: AuthWallEvidence = { ...evidence };
+  for (const key of ['vision', 'lazy', 'dismiss'] as const) {
+    if (trimmed[key] === undefined) continue;
+    delete trimmed[key];
+    if (evidenceByteLength(trimmed) <= AUTH_WALL_EVIDENCE_MAX_BYTES) return trimmed;
+  }
+  if (trimmed.candidate !== undefined) {
+    delete trimmed.candidate;
+    if (evidenceByteLength(trimmed) <= AUTH_WALL_EVIDENCE_MAX_BYTES) return trimmed;
+  }
+  while (trimmed.signals.length > 0 && evidenceByteLength(trimmed) > AUTH_WALL_EVIDENCE_MAX_BYTES) {
+    trimmed.signals = trimmed.signals.slice(0, -1);
+  }
+  if (evidenceByteLength(trimmed) > AUTH_WALL_EVIDENCE_MAX_BYTES) {
+    trimmed.branch = trimmed.branch.slice(0, 32);
+    trimmed.evaluatedAt = trimmed.evaluatedAt.slice(0, 32);
+  }
+  return trimmed;
+}
+
+/**
+ * Sanitise raw auth-wall evidence into a guaranteed-desensitised {@link AuthWallEvidence}.
+ *
+ * Whitelist generation, not blacklist: unknown keys (raw page text, input values, a stray
+ * credential field) are dropped wholesale; the only strings that survive are closed-set cues,
+ * closed-set enum scalars, whitelisted descriptor tag/role/static tokens, ISO timestamps and
+ * separator-bearing model/hash tokens. URLs are stripped to origin+path (no credentials, query
+ * or fragment), signals are bounded to 24 short cues, descriptors to short whitelisted tokens,
+ * and the whole object to <=2KiB. Returns `undefined` for a non-object, a missing/unknown
+ * `kind`, or an array.
+ */
+export function sanitizeAuthWallEvidence(raw: unknown): AuthWallEvidence | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const rawKind = r['kind'];
+  const kind =
+    typeof rawKind === 'string' && AUTH_WALL_KIND_VALUES.includes(rawKind as AuthWallKind)
+      ? (rawKind as AuthWallKind)
+      : undefined;
+  if (kind === undefined) return undefined;
+  const rawDetector = r['detector'];
+  const detector = AUTH_WALL_DETECTOR_VALUES.includes(
+    rawDetector as (typeof AUTH_WALL_DETECTOR_VALUES)[number],
+  )
+    ? (rawDetector as AuthWallEvidence['detector'])
+    : 'rules';
+  const rawConfidence = r['confidence'];
+  const confidence =
+    typeof rawConfidence === 'string' &&
+    AUTH_WALL_CONFIDENCE_VALUES.includes(rawConfidence as AuthWallConfidence)
+      ? (rawConfidence as AuthWallConfidence)
+      : 'low';
+  const evidence: AuthWallEvidence = {
+    schemaVersion: 1,
+    evaluatedAt: sanitizeIsoTimestamp(r['evaluatedAt']),
+    detector,
+    branch: sanitizeEnum(r['branch'], AUTH_WALL_BRANCH_VALUES) ?? 'main',
+    kind,
+    confidence,
+    signals: sanitizeCueTokens(r['signals'], AUTH_WALL_EVIDENCE_MAX_SIGNAL_CHARS),
+  };
+  const candidate = sanitizeEvidenceCandidate(r['candidate']);
+  if (candidate !== undefined) evidence.candidate = candidate;
+  const dismiss = sanitizeEvidenceDismiss(r['dismiss']);
+  if (dismiss !== undefined) evidence.dismiss = dismiss;
+  const lazy = sanitizeEvidenceLazy(r['lazy']);
+  if (lazy !== undefined) evidence.lazy = lazy;
+  const vision = sanitizeEvidenceVision(r['vision']);
+  if (vision !== undefined) evidence.vision = vision;
+  return enforceEvidenceBudget(evidence);
 }
 
 /**
@@ -350,6 +1103,11 @@ export interface BrowserLoginCheckpointVariant extends BrowserCheckpointBase {
   profileDisplayName?: string;
   /** Operator-facing hint passed through from `request_human_login`, in plain Chinese. */
   hint?: string;
+  /**
+   * Issue #107 Wave 0: desensitised login-wall evidence for this pause. Additive; older
+   * producers omit it, and it is always the output of {@link sanitizeAuthWallEvidence}.
+   */
+  authWallEvidence?: AuthWallEvidence;
 }
 
 /**
@@ -423,6 +1181,11 @@ export interface ChallengeCheckpoint extends BrowserCheckpointBase {
   confidence?: AuthWallConfidence;
   /** Cross-origin challenge frame URL, when the verdict came from a child frame. */
   frameUrl?: string;
+  /**
+   * Issue #107 Wave 0: desensitised slider/captcha evidence for this challenge. Additive and
+   * always the output of {@link sanitizeAuthWallEvidence}.
+   */
+  authWallEvidence?: AuthWallEvidence;
 }
 
 /**
