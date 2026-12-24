@@ -359,7 +359,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '',
   'const inputDir = join(workspace, "input");',
   'const CONTROL_INPUT_NAMES = new Set(["blackboard.json", "index.json", "env.json"]);',
-  'const realInputFiles = existsSync(inputDir) ? walk(inputDir, inputDir).filter((rel) => !CONTROL_INPUT_NAMES.has(rel.split("/").pop())) : [];',
+  'const realInputFiles = existsSync(inputDir) ? walk(inputDir, inputDir).filter((rel) => !CONTROL_INPUT_NAMES.has(rel)) : [];',
   'const inputHasFiles = realInputFiles.length > 0;',
   'const hasRealPayload = REPLAY_STDIN.length > 0 || REPLAY_ARGS.length > 0 || inputHasFiles;',
   'const files = existsSync(scriptsDir) ? walk(scriptsDir, scriptsDir).sort() : [];',

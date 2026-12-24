@@ -406,8 +406,18 @@ interface MarkdownSection {
   level: number;
   title: string;
   startLine: number;
-  /** Heading line through the last line before a heading of the same/higher level. */
-  lines: string[];
+  /**
+   * Heading line through the last line before the next same/higher-level heading (the section
+   * subtree, used as the block compared for tamper detection). A trailing `<!-- stable -->` that
+   * belongs to that next heading is stripped, so a sibling's marker never taints this section.
+   */
+  subtreeLines: string[];
+  /**
+   * Direct body lines only: heading + 1 up to the next heading of ANY level, minus a trailing
+   * `<!-- stable -->` that actually sits above that next heading. Used only to decide whether
+   * THIS heading is stable (P1-A: never scan child sections' markers).
+   */
+  ownBodyLines: string[];
 }
 
 interface ParsedMarkdown {
@@ -416,7 +426,18 @@ interface ParsedMarkdown {
   sections: MarkdownSection[];
 }
 
-/** Split a body into preamble + ATX-heading sections (each section spans its sub-headings). */
+const HEADING_RE = /^(#{1,6})\s+(.*)$/u;
+
+/** Drop a trailing `<!-- stable -->` line that actually belongs to the following heading. */
+function stripMarkerAboveNextHeading(lines: readonly string[], hasNextHeading: boolean): string[] {
+  if (!hasNextHeading) return [...lines];
+  let index = lines.length - 1;
+  while (index >= 0 && (lines[index] ?? '').trim() === '') index -= 1;
+  if (index >= 0 && (lines[index] ?? '').includes(STABLE_MARKER)) return lines.slice(0, index);
+  return [...lines];
+}
+
+/** Split a body into preamble + ATX-heading sections with subtree and own-body line ranges. */
 function parseMarkdownSections(body: string): ParsedMarkdown {
   const lines = body.split(/\r?\n/u);
   let fence = false;
@@ -428,18 +449,22 @@ function parseMarkdownSections(body: string): ParsedMarkdown {
       continue;
     }
     if (fence) continue;
-    const heading = /^(#{1,6})\s+(.*)$/u.exec(line);
+    const heading = HEADING_RE.exec(line);
     if (heading !== null) {
       headings.push({ level: heading[1]!.length, title: heading[2]!.trim(), line: index });
     }
   }
   const firstHeadingLine = headings.length > 0 ? headings[0]!.line : lines.length;
-  const preamble = lines.slice(0, firstHeadingLine);
+  const preamble = stripMarkerAboveNextHeading(
+    lines.slice(0, firstHeadingLine),
+    headings.length > 0,
+  );
   const sections: MarkdownSection[] = headings.map((heading, index) => {
-    let end = lines.length;
+    const nextAnyLine = index + 1 < headings.length ? headings[index + 1]!.line : lines.length;
+    let nextSameOrHigherLine = lines.length;
     for (let next = index + 1; next < headings.length; next += 1) {
       if (headings[next]!.level <= heading.level) {
-        end = headings[next]!.line;
+        nextSameOrHigherLine = headings[next]!.line;
         break;
       }
     }
@@ -447,7 +472,14 @@ function parseMarkdownSections(body: string): ParsedMarkdown {
       level: heading.level,
       title: heading.title,
       startLine: heading.line,
-      lines: lines.slice(heading.line, end),
+      subtreeLines: stripMarkerAboveNextHeading(
+        lines.slice(heading.line, nextSameOrHigherLine),
+        nextSameOrHigherLine < lines.length,
+      ),
+      ownBodyLines: stripMarkerAboveNextHeading(
+        lines.slice(heading.line + 1, nextAnyLine),
+        nextAnyLine < lines.length,
+      ),
     };
   });
   return { lines, preamble, sections };
@@ -460,12 +492,10 @@ function hasMarkerAboveHeading(lines: readonly string[], headingLine: number): b
   return index >= 0 && (lines[index] ?? '').includes(STABLE_MARKER);
 }
 
-/** True when a section is a stable segment (core heading, marker above, or marker in body). */
-function isStableSection(section: MarkdownSection, allLines: readonly string[]): boolean {
-  if (CORE_SECTION_HEADING_PATTERN.test(section.title)) return true;
-  if (hasMarkerAboveHeading(allLines, section.startLine)) return true;
+/** True when a line block contains a `<!-- stable -->` marker outside a fenced code block. */
+function blockHasStableMarker(lines: readonly string[]): boolean {
   let fence = false;
-  for (const line of section.lines) {
+  for (const line of lines) {
     if (/^```/u.test(line.trim())) {
       fence = !fence;
       continue;
@@ -473,6 +503,13 @@ function isStableSection(section: MarkdownSection, allLines: readonly string[]):
     if (!fence && line.includes(STABLE_MARKER)) return true;
   }
   return false;
+}
+
+/** True when a section is stable: core heading, marker above it, or marker in its OWN body. */
+function isStableSection(section: MarkdownSection, allLines: readonly string[]): boolean {
+  if (CORE_SECTION_HEADING_PATTERN.test(section.title)) return true;
+  if (hasMarkerAboveHeading(allLines, section.startLine)) return true;
+  return blockHasStableMarker(section.ownBodyLines);
 }
 
 /** Normalise a block of lines for comparison: drop trailing whitespace, trim blank ends. */
@@ -483,19 +520,6 @@ function normaliseBlock(lines: readonly string[]): string[] {
   while (start < end && trimmed[start] === '') start += 1;
   while (end > start && trimmed[end - 1] === '') end -= 1;
   return trimmed.slice(start, end);
-}
-
-/** True when the preamble (before any heading) carries a stable marker outside a fence. */
-function preambleIsStable(preamble: readonly string[]): boolean {
-  let fence = false;
-  for (const line of preamble) {
-    if (/^```/u.test(line.trim())) {
-      fence = !fence;
-      continue;
-    }
-    if (!fence && line.includes(STABLE_MARKER)) return true;
-  }
-  return false;
 }
 
 interface StableBlock {
@@ -509,7 +533,7 @@ interface StableBlock {
 function collectStableBlocks(markdown: string): StableBlock[] {
   const parsed = parseMarkdownSections(stripFrontmatter(markdown));
   const blocks: StableBlock[] = [];
-  if (preambleIsStable(parsed.preamble)) {
+  if (blockHasStableMarker(parsed.preamble)) {
     blocks.push({
       key: '__preamble__',
       title: '(文档前言)',
@@ -517,18 +541,21 @@ function collectStableBlocks(markdown: string): StableBlock[] {
       lines: parsed.preamble,
     });
   }
-  const counts = new Map<string, number>();
+  // P1-A: the occurrence counter MUST increment only for actually-stable sections, so it lines
+  // up with the 0-based index that `stableSegmentFailures` rebuilds from the same stable-only
+  // set. Counting every heading shifted duplicate-title matches and made an unchanged document
+  // report its own stable "说明" section as deleted.
+  const stableCounts = new Map<string, number>();
   for (const section of parsed.sections) {
-    const occurrence = counts.get(section.title) ?? 0;
-    counts.set(section.title, occurrence + 1);
-    if (isStableSection(section, parsed.lines)) {
-      blocks.push({
-        key: `${section.title}#${String(occurrence)}`,
-        title: section.title,
-        occurrence,
-        lines: section.lines,
-      });
-    }
+    if (!isStableSection(section, parsed.lines)) continue;
+    const occurrence = stableCounts.get(section.title) ?? 0;
+    stableCounts.set(section.title, occurrence + 1);
+    blocks.push({
+      key: `${section.title}#${String(occurrence)}`,
+      title: section.title,
+      occurrence,
+      lines: section.subtreeLines,
+    });
   }
   return blocks;
 }
@@ -673,11 +700,6 @@ function stableSegmentFailures(
   return failures;
 }
 
-/** Byte length of a markdown's body only (frontmatter stripped). */
-function bodyBytes(markdown: string): number {
-  return Buffer.byteLength(stripFrontmatter(markdown), 'utf8');
-}
-
 /**
  * Issue #109 L2: gate the candidate SKILL.md on size budget and stable-segment integrity.
  *
@@ -696,7 +718,9 @@ export function validateStableSegmentsAndBudget(
   const failures: SkillEvolutionGateFailure[] = [];
   const proposedBytes = Buffer.byteLength(proposedMarkdown, 'utf8');
   const previousBytes = Buffer.byteLength(previousMarkdown, 'utf8');
-  const bodyChanged = bodyBytes(proposedMarkdown) !== bodyBytes(previousMarkdown);
+  // P2-2: compare body CONTENT, not just byte length — an equal-length body rewrite (same byte
+  // count, different text) must count as changed.
+  const bodyChanged = stripFrontmatter(proposedMarkdown) !== stripFrontmatter(previousMarkdown);
 
   // P1-4: a legacy body already over the hard ceiling must not be rejected when the candidate
   // leaves the body byte-identical (a `script` candidate backfilled from it, or a change that

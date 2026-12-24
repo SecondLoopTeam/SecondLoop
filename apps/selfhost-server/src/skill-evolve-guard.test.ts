@@ -1756,3 +1756,87 @@ describe('Issue #109 review P0/P1 regression', () => {
     expect(validateStableSegmentsAndBudget(prev, grown).some((f) => f.message.includes('硬上限'))).toBe(true);
   });
 });
+
+
+describe('Issue #109 review R2 P1-A stable-segment regressions', () => {
+  const body = (...parts: string[]): string =>
+    ['---', 'name: writer', 'description: Writes a note', '---', '', ...parts].join('\n');
+
+  it('does not lock a whole skill that has a # Title and a marker inside a child section body (P1-A1)', () => {
+    const doc = body(
+      '# Writer',
+      '',
+      '指南总览。',
+      '',
+      '## 采集规则',
+      '',
+      '<!-- stable -->',
+      '',
+      '- 规则 A',
+      '',
+      '## 补充',
+      '',
+      '旧补充。',
+      '',
+    );
+    const proposed = doc.replace('旧补充。', '新补充。');
+    expect(validateStableSegmentsAndBudget(doc, proposed)).toEqual([]);
+  });
+
+  it('does not lock a whole skill that has a # Title and a marker above a child heading, and allows appending a new section (P1-A1)', () => {
+    const doc = body(
+      '# Writer',
+      '',
+      '指南总览。',
+      '',
+      '<!-- stable -->',
+      '## 采集规则',
+      '',
+      '- 规则 A',
+      '',
+      '## 补充',
+      '',
+      '旧补充。',
+      '',
+    );
+    const proposed = `${doc}\n\n## 末尾说明\n\n新增章节。`;
+    expect(validateStableSegmentsAndBudget(doc, proposed)).toEqual([]);
+  });
+
+  it('does not lock the non-stable section that sits above a <!-- stable --> marker heading (P1-A2)', () => {
+    const doc = body(
+      '## 背景',
+      '',
+      '旧背景。',
+      '',
+      '<!-- stable -->',
+      '## 采集规则',
+      '',
+      '- 规则 A',
+      '',
+    );
+    const proposed = doc.replace('旧背景。', '新背景。');
+    expect(validateStableSegmentsAndBudget(doc, proposed)).toEqual([]);
+  });
+
+  it('keeps duplicate-name non-stable + stable headings consistent (unchanged doc passes; editing the non-stable twin passes; editing the stable twin is still caught) (P1-A3)', () => {
+    const doc = body(
+      '## 说明',
+      '',
+      '第一条说明。',
+      '',
+      '<!-- stable -->',
+      '## 说明',
+      '',
+      '第二条说明（稳定）。',
+      '',
+    );
+    // A document must never report its own unchanged stable section as deleted.
+    expect(validateStableSegmentsAndBudget(doc, doc)).toEqual([]);
+    // Editing the FIRST (non-stable) 说明 must be allowed.
+    expect(validateStableSegmentsAndBudget(doc, doc.replace('第一条说明。', '改后的第一条。'))).toEqual([]);
+    // Editing the stable 说明 is still blocked.
+    const tampered = doc.replace('第二条说明（稳定）。', '篡改。');
+    expect(validateStableSegmentsAndBudget(doc, tampered).some((f) => f.message.includes('说明'))).toBe(true);
+  });
+});

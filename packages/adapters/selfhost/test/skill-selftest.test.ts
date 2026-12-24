@@ -886,4 +886,21 @@ describe('createSelfhostSkillSelfTest (Issue #109 real-data gate)', () => {
     expect(manifestCheck?.message ?? '').toContain('越出输出目录');
   });
 
+
+  it('counts a nested upstream index.json as real payload but a top-level control-plane index.json as metadata (P2-1)', async () => {
+    const script = "process.stdout.write('ok');";
+    const entry = await captureEntrySource({ skillMarkdown: '# C', scripts: { 'noop.js': script } });
+    const ws1 = await makeWs({ 'noop.js': script });
+    await mkdir(join(ws1, 'input', 'upstream', 'slot'), { recursive: true });
+    await writeFile(join(ws1, 'input', 'upstream', 'slot', 'index.json'), '{"a":1}', 'utf8');
+    const res1 = await runEntry(entry, ws1);
+    expect(res1.checks.find((c) => c.script === 'noop.js' && c.phase === 'smoke')?.degraded).not.toBe(true);
+    expect(res1.degraded).not.toBe(true);
+    const ws2 = await makeWs({ 'noop.js': script });
+    await writeFile(join(ws2, 'input', 'index.json'), '{"a":1}', 'utf8');
+    const res2 = await runEntry(entry, ws2);
+    expect(res2.checks.find((c) => c.script === 'noop.js' && c.phase === 'smoke')?.degraded).toBe(true);
+    expect(res2.degraded).toBe(true);
+  });
+
 });
