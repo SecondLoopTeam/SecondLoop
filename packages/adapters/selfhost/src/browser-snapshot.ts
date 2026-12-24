@@ -341,13 +341,6 @@ export function describeObscurer(candidate: HitTestCandidate): string {
 // Node-side code shares ONE implementation rather than re-deriving it. Each takes the DOM nodes
 // as arguments (no closure) so it is a self-contained pure function of its inputs.
 
-export interface PointRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
 /**
  * The composed-tree parent of a node: a `<slot>`'s assigned node and a shadow root's host are
  * transparent boundaries, so containment across shadow/slot projection is preserved. Returns

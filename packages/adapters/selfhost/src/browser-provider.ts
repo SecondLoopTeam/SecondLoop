@@ -1288,23 +1288,31 @@ export function detectAuthWall(
   // A point is "covered" when it hits the container/its descendant OR a full-screen fixed
   // backdrop sibling. `backdrop` covers the whole viewport at a high layer; a decorative
   // pointer-events:none / non-fixed / body node never counts.
-  const isFullScreenBackdrop = (element: any): boolean => {
+  const isFullScreenBackdrop = (element: any, container: any): boolean => {
     if (element === null || element === undefined) return false;
     const tagName = String(element.tagName ?? '').toLowerCase();
     if (tagName === 'body' || tagName === 'html') return false;
-    const style = styleOf(element);
-    if (style !== null && style !== undefined) {
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
-      if (style.pointerEvents === 'none') return false;
-      if (
-        style.opacity !== undefined &&
-        style.opacity !== '' &&
-        Number.parseFloat(style.opacity) <= 0.05
-      ) {
-        return false;
-      }
-      if (!(style.position === 'fixed' || style.position === 'absolute')) return false;
+    // A wrapper that *contains* the candidate is not a sibling backdrop (P2-1).
+    if (container !== null && container !== undefined && composedContainsInPage(element, container)) {
+      return false;
     }
+    const style = styleOf(element);
+    // No computable style means we cannot prove it is a backdrop → fail closed (P2-1).
+    if (style === null || style === undefined) return false;
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (style.pointerEvents === 'none') return false;
+    if (
+      style.opacity !== undefined &&
+      style.opacity !== '' &&
+      Number.parseFloat(style.opacity) <= 0.05
+    ) {
+      return false;
+    }
+    // Align with the spec's "full-screen fixed backdrop sibling": a fixed layer (or a high-z
+    // absolute layer) only.
+    const position = String(style.position ?? '');
+    const zIndex = Number.parseInt(String(style.zIndex ?? '0'), 10) || 0;
+    if (!(position === 'fixed' || (position === 'absolute' && zIndex >= 50))) return false;
     const rect = rectOf(element);
     if (rect === null) return false;
     const vp = viewportSize();
@@ -1385,7 +1393,7 @@ export function detectAuthWall(
             coveredCount += 1;
             continue;
           }
-          if (isFullScreenBackdrop(hit)) {
+          if (isFullScreenBackdrop(hit, container)) {
             coveredCount += 1;
             hasBackdrop = true;
           }
@@ -1569,12 +1577,9 @@ export function detectAuthWall(
       };
     }
     // Edge band (medium confidence) with a visible auth control → hand to L3, never auto-park
-    // as an indefinite wait on its own.
-    if (
-      hasVisibleAuthControl &&
-      geometry.coveredRatio >= thresholds.edgeLow &&
-      geometry.coveredRatio < thresholds.blockCovered
-    ) {
+    // as an indefinite wait on its own. `!blocking && coveredRatio >= edgeLow` also catches a
+    // high coveredRatio that failed the viewport threshold (P2-3).
+    if (hasVisibleAuthControl && !blocking && geometry.coveredRatio >= thresholds.edgeLow) {
       if (edgeCandidate === null) {
         const rect = rectOf(container) ?? { x: 0, y: 0, width: 0, height: 0 };
         const edge = edgeAnchor(rect, viewportSize());
@@ -1732,6 +1737,116 @@ export function detectAuthWallInFrames(
 }
 
 /**
+ * Measure an iframe element's auth-wall geometry (Issue #111 P0-1), shared by the snapshot path
+ * and the post-action recheck so both agree.
+ *
+ * - Walks the ancestor chain (including shadow hosts) checking `hidden`, `aria-hidden="true"`,
+ *   `display:none`, `visibility:hidden` and `opacity <= 0.05`.
+ * - `width`/`height` are the rect's **intersection with the viewport** (not the full element
+ *   size), and `intersectsViewport` is false when that intersection is empty.
+ * - Returns `undefined` when the frame element cannot be measured (legacy compatibility: the
+ *   frame stays eligible, matching the pre-geom behaviour).
+ */
+export async function measureFrameElementGeom(
+  frame: Frame,
+): Promise<AuthWallFrameGeom | undefined> {
+  let handle: ElementHandle | null = null;
+  try {
+    handle = await frame.frameElement();
+  } catch {
+    return undefined;
+  }
+  try {
+    const measured = await handle
+      .evaluate((el: any) => {
+        const win = el.ownerDocument?.defaultView ?? null;
+        let hidden = false;
+        let node: any = el;
+        let guard = 0;
+        while (node !== null && node !== undefined && node.nodeType === 1 && guard < 200) {
+          if (node.hidden === true) {
+            hidden = true;
+            break;
+          }
+          try {
+            if (node.getAttribute?.('aria-hidden') === 'true') {
+              hidden = true;
+              break;
+            }
+          } catch {
+            // Attribute access failure contributes no hidden signal.
+          }
+          const cs = win ? win.getComputedStyle(node) : null;
+          if (cs !== null && cs !== undefined) {
+            if (cs.display === 'none' || cs.visibility === 'hidden') {
+              hidden = true;
+              break;
+            }
+            if (
+              cs.opacity !== undefined &&
+              cs.opacity !== '' &&
+              Number.parseFloat(cs.opacity) <= 0.05
+            ) {
+              hidden = true;
+              break;
+            }
+          }
+          if (node === el.ownerDocument?.body || node === el.ownerDocument?.documentElement) {
+            break;
+          }
+          const parent = node.parentElement;
+          if (parent !== null && parent !== undefined) {
+            node = parent;
+          } else if (node.parentNode && node.parentNode.host) {
+            node = node.parentNode.host;
+          } else {
+            node = null;
+          }
+          guard += 1;
+        }
+        const r = el.getBoundingClientRect();
+        const vw = Number(
+          win?.innerWidth ?? el.ownerDocument?.documentElement?.clientWidth ?? 0,
+        );
+        const vh = Number(
+          win?.innerHeight ?? el.ownerDocument?.documentElement?.clientHeight ?? 0,
+        );
+        const boxWidth = Math.max(0, Number(r.right) - Number(r.left));
+        const boxHeight = Math.max(0, Number(r.bottom) - Number(r.top));
+        const intersectWidth = Math.max(
+          0,
+          Math.min(vw, Number(r.right)) - Math.max(0, Number(r.left)),
+        );
+        const intersectHeight = Math.max(
+          0,
+          Math.min(vh, Number(r.bottom)) - Math.max(0, Number(r.top)),
+        );
+        const intersectsViewport = intersectWidth > 0 && intersectHeight > 0;
+        return {
+          visible: !hidden && boxWidth > 0 && boxHeight > 0,
+          width: intersectsViewport ? intersectWidth : 0,
+          height: intersectsViewport ? intersectHeight : 0,
+          intersectsViewport,
+        };
+      })
+      .catch(() => null);
+    if (measured === null) return undefined;
+    return {
+      visible: measured.visible,
+      width: measured.width,
+      height: measured.height,
+      intersectsViewport: measured.intersectsViewport,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (handle !== null) {
+      await handle.dispose().catch(() => undefined);
+    }
+  }
+}
+
+/**
  * Deterministic auth-wall detection against a live page (Issue #25 Cap2, reused by the #57 M5
  * post-action recheck).
  *
@@ -1740,7 +1855,7 @@ export function detectAuthWallInFrames(
  * frame text (`buildSnapshot`) pass it in; the lightweight recheck lets `page` supply it, so the
  * detection coverage is identical without building a whole snapshot (no element/ax/card pass).
  */
-async function collectAuthWallFrameSignals(
+export async function collectAuthWallFrameSignals(
   page: Page,
   main: Frame,
 ): Promise<AuthWallFrameSignal[]> {
@@ -1781,49 +1896,8 @@ async function collectAuthWallFrameSignals(
     }
     if (text.trim() === '') continue;
     const title = await frame.title().catch(() => '');
-    // Issue #111: measure the iframe element itself (frameElement belongs to the parent
-    // document, so it is same-origin readable even for a cross-origin frame). A hidden or
-    // 0×0 iframe must not fake a login/slider wall.
-    let geom: AuthWallFrameGeom | undefined;
-    try {
-      const handle = await frame.frameElement();
-      const measured = await handle
-        .evaluate((el: any) => {
-          const view = el.ownerDocument?.defaultView ?? null;
-          const cs = view ? view.getComputedStyle(el) : null;
-          const r = el.getBoundingClientRect();
-          const hidden =
-            cs === null
-              ? false
-              : cs.display === 'none' ||
-                cs.visibility === 'hidden' ||
-                (cs.opacity !== undefined &&
-                  cs.opacity !== '' &&
-                  Number.parseFloat(cs.opacity) <= 0.05);
-          const inView =
-            view === null
-              ? r.width > 0 && r.height > 0
-              : r.width > 0 &&
-                r.height > 0 &&
-                r.bottom > 0 &&
-                r.right > 0 &&
-                r.top < view.innerHeight &&
-                r.left < view.innerWidth;
-          return { hidden, width: r.width, height: r.height, inView };
-        })
-        .catch(() => null);
-      if (measured !== null) {
-        geom = {
-          visible: measured.hidden !== true && measured.width > 0 && measured.height > 0,
-          width: measured.width,
-          height: measured.height,
-          intersectsViewport: measured.inView,
-        };
-      }
-      await handle.dispose().catch(() => undefined);
-    } catch {
-      geom = undefined;
-    }
+    // Issue #111 P0-1: measure via the shared helper so the snapshot path and this recheck agree.
+    const geom = await measureFrameElementGeom(frame);
     signals.push({ url: frame.url(), title, text, ...(geom === undefined ? {} : { geom }) });
   }
   return signals;
@@ -1937,10 +2011,13 @@ export interface AuthWallLocateResult {
   reason?: 'no_control' | 'same_layer_failed';
 }
 
-export function locateAuthWallDismissControlInPage(): AuthWallLocateResult {
+export function locateAuthWallDismissControlInPage(options?: {
+  safeMode?: boolean;
+}): AuthWallLocateResult {
   // Declared inside the function body (not a module const) so Playwright's function serialization
   // ships it into the page — a free module reference would be a ReferenceError there.
   const DISMISS_ATTR = 'data-sl-dismiss';
+  const safeMode = options?.safeMode === true;
   const g = globalThis as unknown as { document?: any };
   const doc = g.document;
   if (doc === null || doc === undefined) {
@@ -2029,6 +2106,9 @@ export function locateAuthWallDismissControlInPage(): AuthWallLocateResult {
   // the parent login overlay.
   const NESTED_BANNER =
     /(?:^|[-_ ])(?:banner|promo|promotion|advert|ad)(?:[-_ ]|$)|sub-?(?:banner|promo)|通知条?|推广|广告|横幅|提示条/i;
+  const QR_KEYWORD = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
+  const SSO_PATTERN =
+    /使用\s*(?:google|apple|github|微信|wechat|qq|企业|sso|飞书|钉钉|支付宝)|continue with|sign\s?in with|log\s?in with|单点登录|一键登录|企业登录|oauth/i;
   const sameLayer = (control: any, container: any): boolean => {
     let node = control.parentElement;
     let guard = 0;
@@ -2066,6 +2146,35 @@ export function locateAuthWallDismissControlInPage(): AuthWallLocateResult {
     const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
     const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
     if (!isOverlay) continue;
+    // Issue #111 P1-3: safe mode (enabled by `performAuthWallDismiss`) must never click a
+    // control inside a real auth surface — any visible password/QR/SSO control or an
+    // `aria-modal="true"` dialog is skipped entirely.
+    if (safeMode) {
+      if (String(container.getAttribute?.('aria-modal') ?? '') === 'true') continue;
+      const hasVisiblePassword = qsa(
+        container,
+        'input[type="password"], input[name*="password"]',
+      ).some(isVisible);
+      const hasVisibleQr = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
+        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
+      );
+      const hasVisibleSso =
+        qsa(container, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
+          (el) => {
+            if (!isVisible(el)) return false;
+            const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase();
+            return SSO_PATTERN.test(label);
+          },
+        ) ||
+        qsa(container, 'iframe').some(
+          (fr) =>
+            isVisible(fr) &&
+            /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline/.test(
+              String(fr.getAttribute?.('src') ?? '').toLowerCase(),
+            ),
+        );
+      if (hasVisiblePassword || hasVisibleQr || hasVisibleSso) continue;
+    }
     const controls = qsa(
       container,
       'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',
@@ -2092,9 +2201,11 @@ export function locateAuthWallDismissControlInPage(): AuthWallLocateResult {
         continue;
       }
       // Climb to a real clickable ancestor: an `<svg class="icon-close">` has no `.click()`.
+      // Bounded by `container` (P1-3): never climb past the overlay and tag/click an unrelated
+      // outer button/link.
       let target = element;
       let node = element;
-      while (node !== null && node !== undefined && node.nodeType === 1) {
+      while (node !== null && node !== undefined && node.nodeType === 1 && node !== container) {
         const nodeTag = String(node.tagName ?? '').toLowerCase();
         const nodeRole = String(node.getAttribute?.('role') ?? '').toLowerCase();
         if (nodeTag === 'button' || nodeTag === 'a' || nodeRole === 'button') {
@@ -2204,6 +2315,11 @@ export interface AuthWallDismissResult {
     | 'not_attempted';
   reasonCode?: string;
   controlDescriptor?: string;
+  /** Evidence detail (Issue #111 P1-2): click attempts, poll count, settle window and post kind. */
+  attempts?: number;
+  polls?: number;
+  settleMs?: number;
+  afterKind?: AuthWallKind;
 }
 
 /**
@@ -2216,7 +2332,9 @@ export async function performAuthWallDismiss(
 ): Promise<AuthWallDismissResult> {
   let located: AuthWallLocateResult | null = null;
   try {
-    located = await page.evaluate<AuthWallLocateResult>(locateAuthWallDismissControlInPage);
+    located = await page.evaluate<AuthWallLocateResult>(locateAuthWallDismissControlInPage, {
+      safeMode: true,
+    });
   } catch {
     located = null;
   }
@@ -2267,6 +2385,7 @@ export async function performAuthWallDismiss(
     clicked,
     clickMode,
     sameLayerVerified: true,
+    attempts: 1,
     outcome: clicked ? 'dismissed' : 'failed',
     ...(clicked ? {} : { reasonCode: 'click_failed' }),
     ...(located.descriptor === undefined ? {} : { controlDescriptor: located.descriptor }),
@@ -4961,6 +5080,10 @@ export function createSelfhostBrowserProvider(
     // inside accessible frames reuse the same collector with a frame-scoped ref prefix and a
     // rect shifted into top-page coordinates by the accumulated frame-element offset.
     const frames: BrowserSnapshotFrame[] = [];
+    // Issue #111 P0-1: the public `frames` shape stays unchanged, while the auth-wall detector
+    // receives its own signals carrying each iframe's measured geometry (visibility + viewport
+    // intersection) so the snapshot path applies the same 60×30 / 120×60 gate as the recheck.
+    const authWallFrameSignals: AuthWallFrameSignal[] = [];
     const frameCandidates = page
       .frames()
       .filter((frame) => frame !== page.mainFrame())
@@ -5010,6 +5133,13 @@ export function createSelfhostBrowserProvider(
       if (text.trim() !== '') {
         const title = await frame.title().catch(() => '');
         frames.push({ path: frame.url(), url: frame.url(), title, text: text.slice(0, 2000) });
+        const geom = await measureFrameElementGeom(frame);
+        authWallFrameSignals.push({
+          url: frame.url(),
+          title,
+          text: text.slice(0, 2000),
+          ...(geom === undefined ? {} : { geom }),
+        });
       }
       if (collected !== null) {
         elementsTruncated = elementsTruncated || collected.truncated;
@@ -5185,7 +5315,7 @@ export function createSelfhostBrowserProvider(
     // the exported detector; a page mid-navigation that refuses the evaluate simply yields no
     // verdict rather than failing the whole snapshot.
     const authWall: BrowserPageSnapshot['authWall'] =
-      (await detectAuthWallOnPage(page, frames)) ?? undefined;
+      (await detectAuthWallOnPage(page, authWallFrameSignals)) ?? undefined;
 
     const tabs = await listTabs(record);
     const bodyText = String(main.bodyText ?? '');

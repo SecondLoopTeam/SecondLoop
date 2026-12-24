@@ -342,8 +342,8 @@ describe('allowSafeDismiss — fail-closed gate (Issue #111 L2)', () => {
 class FakeDismissPage implements AuthWallDismissPage {
   clickCalls = 0;
   constructor(private readonly clickThrows: boolean) {}
-  async evaluate<T>(fn: () => T): Promise<T> {
-    return fn();
+  async evaluate<T>(fn: (arg?: unknown) => T, arg?: unknown): Promise<T> {
+    return fn(arg);
   }
   locator() {
     const self = this;
@@ -409,5 +409,75 @@ describe('performAuthWallDismiss / same-layer locate (Issue #111 L2)', () => {
     expect(result.clickMode).toBe('js');
     expect(domClicks).toBe(1);
     expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+  });
+});
+
+describe('performAuthWallDismiss — safe mode skips real auth surfaces (Issue #111 P1-3)', () => {
+  it('skips a container with a visible password field (0 clicks)', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button>' +
+        '<input type="password" /><p>登录</p></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    const page = new FakeDismissPage(false);
+    const result = await performAuthWallDismiss(page);
+    expect(result.attempted).toBe(false);
+    expect(result.clicked).toBe(false);
+    expect(result.reasonCode).toBe('no_control');
+    expect(page.clickCalls).toBe(0);
+    expect(clicks).toBe(0);
+  });
+
+  it('skips an aria-modal="true" container (0 clicks)', async () => {
+    setHtml(
+      '<div role="dialog" aria-modal="true" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button><p>登录后继续</p></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    const page = new FakeDismissPage(false);
+    const result = await performAuthWallDismiss(page);
+    expect(result.attempted).toBe(false);
+    expect(result.clicked).toBe(false);
+    expect(page.clickCalls).toBe(0);
+    expect(clicks).toBe(0);
+  });
+
+  it('skips a container with a visible QR code (0 clicks)', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button>' +
+        '<canvas class="qrcode"></canvas><p>扫码登录</p></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    const page = new FakeDismissPage(false);
+    const result = await performAuthWallDismiss(page);
+    expect(result.attempted).toBe(false);
+    expect(result.clicked).toBe(false);
+    expect(page.clickCalls).toBe(0);
+    expect(clicks).toBe(0);
+  });
+
+  it('never climbs past the container to tag an outer button (P1-3)', () => {
+    setHtml(
+      '<button id="outer"><div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<span id="x" aria-label="关闭">×</span><p>登录</p></div></button>',
+    );
+    const located = locateAuthWallDismissControlInPage();
+    expect(located.found).toBe(true);
+    expect(located.sameLayerVerified).toBe(true);
+    // The tag lands on the in-container close control, never on the outer button.
+    expect(doc.getElementById('x')?.getAttribute('data-sl-dismiss')).toBe('1');
+    expect(doc.getElementById('outer')?.getAttribute('data-sl-dismiss')).toBeNull();
+    doc.getElementById('x')?.removeAttribute('data-sl-dismiss');
   });
 });

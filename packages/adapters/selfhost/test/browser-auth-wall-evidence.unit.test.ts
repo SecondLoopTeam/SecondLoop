@@ -150,3 +150,47 @@ describe('sanitizeAuthWallEvidence — whitelist generation (Issue #111)', () =>
     expect(byteLength(sanitized)).toBeLessThanOrEqual(AUTH_WALL_EVIDENCE_MAX_BYTES);
   });
 });
+
+describe('sanitizeAuthWallEvidence — dismiss detail fields (Issue #111 P1-2③)', () => {
+  it('preserves attempts/polls/settleMs/afterKind and the settle_timeout reason', () => {
+    const raw = {
+      schemaVersion: 1,
+      evaluatedAt: new Date(0).toISOString(),
+      detector: 'rules',
+      branch: 'login_modal',
+      kind: 'login_modal',
+      confidence: 'high',
+      signals: ['login_modal'],
+      dismiss: {
+        attempted: true,
+        allowed: true,
+        clicked: true,
+        clickMode: 'selector',
+        sameLayerVerified: true,
+        outcome: 'still_present',
+        reasonCode: 'settle_timeout',
+        controlDescriptor: 'button role=button',
+        attempts: 1,
+        polls: 7,
+        settleMs: 280,
+        afterKind: 'login_modal',
+      },
+    };
+    const sanitized = sanitizeAuthWallEvidence(raw);
+    expect(sanitized?.dismiss).toMatchObject({
+      attempted: true,
+      allowed: true,
+      clicked: true,
+      clickMode: 'selector',
+      sameLayerVerified: true,
+      outcome: 'still_present',
+      reasonCode: 'settle_timeout',
+      controlDescriptor: 'button role=button',
+      attempts: 1,
+      polls: 7,
+      settleMs: 280,
+      afterKind: 'login_modal',
+    });
+    expect(byteLength(sanitized)).toBeLessThanOrEqual(AUTH_WALL_EVIDENCE_MAX_BYTES);
+  });
+});

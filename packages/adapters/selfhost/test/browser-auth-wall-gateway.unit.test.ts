@@ -56,21 +56,20 @@ function safeLoginModal(overrides: Partial<Wall> = {}): Wall {
     kind: 'login_modal',
     signals: ['login-modal', 'close-control'],
     closable: true,
-    confidence: 'medium',
+    confidence: 'high',
     evidence: {
       schemaVersion: 1,
       evaluatedAt: new Date(0).toISOString(),
       detector: 'rules',
       branch: 'login_modal',
       kind: 'login_modal',
-      confidence: 'medium',
+      confidence: 'high',
       signals: ['login_modal', 'login'],
       candidate: {
         descriptor: 'div role=dialog',
         coveredRatio: 0.1,
         hitRatio: 0.1,
         viewportRatio: 0.12,
-        edge: 'center',
         ariaModal: false,
         hasVisiblePassword: false,
         hasVisibleQr: false,
@@ -366,6 +365,7 @@ describe('gateway auth-wall flow — real login modal is never auto-clicked (uns
     expect(state.dismissCalls).toBe(0);
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
     expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
+    expect((liveCheckpoints(checkpoints)[0] as { reason?: string }).reason).toContain('禁止自动关闭');
     const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
     expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
     const { text } = await toolText(await pending);
@@ -658,6 +658,7 @@ describe('gateway auth-wall flow — short-poll clear, timeout and reappear (Iss
     expect(state.dismissCalls).toBe(1);
     const secondLive = liveCheckpoints(checkpoints)[1];
     expect(secondLive?.checkpointKind).toBe('browser_login');
+    expect((secondLive as { reason?: string }).reason).toContain('不再重复点击');
     gateway.resolveInterruption('sess-auth', secondLive?.checkpointId ?? '', 'resumed');
     const secondText = await toolText(await second);
     expect(secondText.text).toContain('already_attempted');
@@ -694,6 +695,7 @@ describe('gateway auth-wall flow — short-poll clear, timeout and reappear (Iss
     expect(state.dismissCalls).toBe(1);
     const live = liveCheckpoints(checkpoints)[0];
     expect(live?.checkpointKind).toBe('browser_login');
+    expect((live as { reason?: string }).reason).toContain('再次弹出');
     gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
     const secondText = await toolText(await second);
     expect(secondText.text).toContain('reappeared');
@@ -749,5 +751,337 @@ describe('gateway auth-wall flow — short-poll clear, timeout and reappear (Iss
     expect(text).toContain('login_modal');
     expect(text).not.toContain('hunter2');
     expect(text).not.toContain('example@secret.test');
+  });
+});
+
+function safeWallWithDescriptor(descriptor: string): Wall {
+  const base = safeLoginModal();
+  return {
+    ...base,
+    evidence: {
+      ...base.evidence!,
+      candidate: { ...base.evidence!.candidate!, descriptor },
+    },
+  };
+}
+
+describe('gateway auth-wall flow — edge medium login_modal is an L3 hand-off (Issue #111 P0-2)', () => {
+  it('persists the evidence and proceeds without clicking or parking', async () => {
+    const base = safeLoginModal();
+    const edgeWall: Wall = {
+      ...base,
+      confidence: 'medium',
+      evidence: {
+        ...base.evidence!,
+        confidence: 'medium',
+        candidate: {
+          ...base.evidence!.candidate!,
+          descriptor: 'div role=dialog',
+          edge: 'center',
+          coveredRatio: 0.2,
+        },
+      },
+    };
+    const state = newState({
+      snapshots: [
+        {
+          ...BASE_SNAPSHOT,
+          title: '边缘候选页面',
+          authWall: edgeWall,
+        } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const { text, isError } = await toolText(
+      await callTool(gateway, token(gateway), 'browser_snapshot'),
+    );
+    expect(isError).toBe(false);
+    expect(text).toContain('边缘候选页面');
+    expect(checkpoints).toHaveLength(0);
+    expect(state.dismissCalls).toBe(0);
+    expect(persisted.length).toBeGreaterThanOrEqual(1);
+    const evidence = persisted[persisted.length - 1];
+    expect(evidence?.kind).toBe('login_modal');
+    expect(evidence?.confidence).toBe('medium');
+    expect(evidence?.candidate?.edge).toBe('center');
+  });
+});
+
+describe('gateway auth-wall flow — poll failures never clear (Issue #111 P1-1)', () => {
+  it('treats a throwing detector as not cleared and parks with settle_timeout', async () => {
+    const wall = safeLoginModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+    });
+    const base = fakeProvider(state);
+    let detectCalls = 0;
+    const provider = {
+      ...base,
+      async detectAuthWallForSession(): Promise<Wall | null> {
+        detectCalls += 1;
+        throw new Error('detect failed');
+      },
+    };
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: provider as BrowserProviderPort,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    expect(detectCalls).toBeGreaterThanOrEqual(1);
+    const live = liveCheckpoints(checkpoints)[0];
+    expect(live?.checkpointKind).toBe('browser_login');
+    gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
+    const { text } = await toolText(await pending);
+    expect(text).toContain('settle_timeout');
+    expect(text).toContain('still_present');
+  });
+});
+
+describe('gateway auth-wall flow — secondary snapshot still sees the wall (Issue #111 P1-2①)', () => {
+  it('withdraws cleared, records still_present + afterKind, and the repeat is already_attempted', async () => {
+    const wall = safeLoginModal();
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: '仍见墙', authWall: wall } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+      // Lightweight poll says "no wall" twice, but the secondary snapshot still sees it.
+      detectSequence: [null],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const sharedToken = token(gateway);
+
+    const firstPending = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    const live = liveCheckpoints(checkpoints)[0];
+    expect(live?.checkpointKind).toBe('browser_login');
+    expect((live as { reason?: string }).reason).toContain('登录浮层');
+    gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
+    const firstText = await toolText(await firstPending);
+    expect(firstText.text).toContain('still_present');
+    expect(firstText.text).toContain('afterKind');
+    expect(firstText.text).toContain('login_modal');
+    const evidence = persisted[persisted.length - 1];
+    expect(evidence?.dismiss?.outcome).toBe('still_present');
+    expect(evidence?.dismiss?.afterKind).toBe('login_modal');
+
+    // Because `cleared` was withdrawn, the repeated signature is already_attempted (not reappeared).
+    const secondPending = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 2);
+    expect(state.dismissCalls).toBe(1);
+    const live2 = liveCheckpoints(checkpoints)[1];
+    gateway.resolveInterruption('sess-auth', live2?.checkpointId ?? '', 'resumed');
+    const secondText = await toolText(await secondPending);
+    expect(secondText.text).toContain('already_attempted');
+    expect(secondText.text).not.toContain('reappeared');
+  });
+});
+
+describe('gateway auth-wall flow — settle_timeout evidence + Chinese reason (Issue #111 P1-2②③④)', () => {
+  it('records settle_timeout reason + attempts/polls/settleMs/afterKind and a Chinese checkpoint reason', async () => {
+    const wall = safeLoginModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      reason?: string;
+      hint?: string;
+    };
+    expect(live.reason).toContain('自动关闭后轮询复核超时');
+    expect(live.hint).toContain('自动关闭后轮询复核超时');
+
+    const evidence = persisted[persisted.length - 1];
+    expect(evidence?.dismiss?.outcome).toBe('still_present');
+    expect(evidence?.dismiss?.reasonCode).toBe('settle_timeout');
+    expect(evidence?.dismiss?.attempts).toBe(1);
+    expect(evidence?.dismiss?.polls).toBeGreaterThanOrEqual(1);
+    expect(evidence?.dismiss?.settleMs).toBe(280);
+    expect(evidence?.dismiss?.afterKind).toBe('login_modal');
+
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    const { text } = await toolText(await pending);
+    expect(text).toContain('settle_timeout');
+    expect(text).toContain('"polls"');
+    expect(text).toContain('"settleMs"');
+  });
+});
+
+describe('gateway auth-wall flow — dismissAuthWallDetailed path (Issue #111 P1-4)', () => {
+  it('uses the detailed result and records clickMode / sameLayerVerified / controlDescriptor', async () => {
+    const wall = safeLoginModal();
+    const detailed: AuthWallDismissResult = {
+      attempted: true,
+      allowed: true,
+      clicked: true,
+      clickMode: 'selector',
+      sameLayerVerified: true,
+      outcome: 'dismissed',
+      controlDescriptor: 'button role=button',
+      attempts: 1,
+    };
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: '已关闭' } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: false,
+      dismissDetailed: detailed,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const { text } = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
+    expect(state.dismissCalls).toBe(1);
+    expect(checkpoints).toHaveLength(0);
+    expect(text).toContain('已关闭');
+    const evidence = persisted[persisted.length - 1];
+    expect(evidence?.dismiss?.outcome).toBe('dismissed');
+    expect(evidence?.dismiss?.clickMode).toBe('selector');
+    expect(evidence?.dismiss?.sameLayerVerified).toBe(true);
+    expect(evidence?.dismiss?.controlDescriptor).toContain('button');
+    expect(evidence?.dismiss?.attempts).toBe(1);
+    expect(evidence?.dismiss?.settleMs).toBe(280);
+  });
+});
+
+describe('gateway auth-wall flow — per-session auto-dismiss cap (Issue #111 P1-4)', () => {
+  it('caps at 3 automatic dismissals per session (capped, no 4th click)', async () => {
+    const wall1 = safeWallWithDescriptor('div role=dialog 1');
+    const wall2 = safeWallWithDescriptor('div role=dialog 2');
+    const wall3 = safeWallWithDescriptor('div role=dialog 3');
+    const wall4 = safeWallWithDescriptor('div role=dialog 4');
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: wall1 } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: 'p1' } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: wall2 } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: 'p2' } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: wall3 } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: 'p3' } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: wall4 } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+      detectSequence: [null],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const sharedToken = token(gateway);
+
+    for (let i = 0; i < 3; i += 1) {
+      const result = await toolText(await callTool(gateway, sharedToken, 'browser_snapshot'));
+      expect(result.isError).toBe(false);
+      expect(result.text).not.toContain('suspended_for_later');
+    }
+    expect(state.dismissCalls).toBe(3);
+
+    // 4th distinct wall: capped → parks without a click.
+    const fourth = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(3);
+    const live = liveCheckpoints(checkpoints)[0] as { checkpointId?: string; reason?: string };
+    expect(live.reason).toContain('自动关闭次数已达上限');
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    const text = await toolText(await fourth);
+    expect(text.text).toContain('capped');
+  }, 15_000);
+});
+
+describe('gateway auth-wall flow — failed snapshot poll never clears (Issue #111 P1-1b)', () => {
+  it('treats a null snapshot from the poll as not cleared and parks with settle_timeout', async () => {
+    const wall = safeLoginModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+    });
+    const base = fakeProvider(state);
+    let snapshotCalls = 0;
+    const provider = {
+      ...base,
+      async snapshot() {
+        snapshotCalls += 1;
+        if (snapshotCalls > 1) throw new Error('snapshot failed');
+        return base.snapshot('sess-auth');
+      },
+    };
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: provider as BrowserProviderPort,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    expect(snapshotCalls).toBeGreaterThanOrEqual(2);
+    const live = liveCheckpoints(checkpoints)[0];
+    expect(live?.checkpointKind).toBe('browser_login');
+    gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
+    const { text } = await toolText(await pending);
+    expect(text).toContain('settle_timeout');
   });
 });
