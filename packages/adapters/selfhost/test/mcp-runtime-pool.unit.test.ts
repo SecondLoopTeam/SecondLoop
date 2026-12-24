@@ -13,7 +13,12 @@ import type {
   SecretVaultDescription,
   SecretVaultPort,
 } from '@secondloop/core';
-import { McpError, createSelfhostMcpExecutionAdapter } from '../src/index.js';
+import {
+  McpError,
+  clearRunSecrets,
+  createSelfhostMcpExecutionAdapter,
+  knownRunSecrets,
+} from '../src/index.js';
 
 /** Issue #93: stdio isolation per item, bounded pool queueing, abort cancellation. */
 
@@ -545,5 +550,110 @@ describe('selfhost MCP runtime — HTTP transports stay shared across items (Iss
     const resultB = await withTimeout(callB, 8000, 'shared remote call after sibling abort');
     expect((resultB.content[0] as { text?: string }).text).toBe('echo:ok');
     expect(initializeCalls).toBe(1);
+  });
+
+  it('never resurrects a cleared runId when a shared OAuth client serves later runs (review #1)', async () => {
+    let initializeCalls = 0;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        if (req.method !== 'POST' || req.url !== '/mcp') {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        const message = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          id?: string | number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        let response: Record<string, unknown> | null = null;
+        if (message.method === 'initialize') {
+          initializeCalls += 1;
+          response = {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              protocolVersion: '2025-11-25',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'oauth-http-fake', version: '1.0.0' },
+            },
+          };
+        } else if (message.method === 'tools/call') {
+          response = {
+            jsonrpc: '2.0',
+            id: message.id,
+            result: { content: [{ type: 'text', text: 'ok' }], isError: false },
+          };
+        } else if (message.method !== undefined && message.id !== undefined) {
+          response = {
+            jsonrpc: '2.0',
+            id: message.id,
+            error: { code: -32601, message: 'Method not found' },
+          };
+        }
+        if (response === null) {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify(response));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const record: McpServerRecord = {
+      id: 'srv-oauth-shared',
+      workspaceId: 'ws-1',
+      scope: 'workspace',
+      name: 'oauth-remote',
+      enabled: true,
+      version: 1,
+      credentialRefs: [],
+      config: {
+        transport: 'streamable_http',
+        url: `http://127.0.0.1:${String(port)}/mcp`,
+        oauthConnectionId: 'oauth-conn-shared',
+        enabled: true,
+      },
+    };
+    const adapter = createSelfhostMcpExecutionAdapter({
+      store: new FixedServerStore(record),
+      vault: new MemoryVault(),
+      resolveAuthorizationHeader: async () => 'oauth-shared-token',
+      blockedPorts: [],
+    });
+    cleanups.push(() => adapter.close());
+
+    const callForRun = (runId: string): Promise<McpInvocationResult> =>
+      adapter.call(requestFor('srv-oauth-shared', 'echo', 'item-1', { runId, nodeId: 'node-1' }));
+
+    try {
+      await callForRun('run-oauth-1');
+      expect(knownRunSecrets('run-oauth-1')).toEqual(['oauth-shared-token']);
+      clearRunSecrets('run-oauth-1');
+
+      await callForRun('run-oauth-2');
+      await callForRun('run-oauth-3');
+      expect(knownRunSecrets('run-oauth-1')).toEqual([]);
+      expect(knownRunSecrets('run-oauth-2')).toEqual(['oauth-shared-token']);
+      expect(knownRunSecrets('run-oauth-3')).toEqual(['oauth-shared-token']);
+
+      // Repeated calls keep the resolved-secret set constant (dedupe, not per-request growth).
+      for (let index = 0; index < 5; index += 1) await callForRun('run-oauth-3');
+      expect(knownRunSecrets('run-oauth-3')).toEqual(['oauth-shared-token']);
+      expect(initializeCalls).toBe(1);
+    } finally {
+      clearRunSecrets('run-oauth-1');
+      clearRunSecrets('run-oauth-2');
+      clearRunSecrets('run-oauth-3');
+    }
   });
 });

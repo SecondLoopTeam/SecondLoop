@@ -803,6 +803,9 @@ export function createMcpOAuthClient(options: McpOAuthClientOptions): McpOAuthCl
 
       let refreshTask: Promise<string> | undefined;
       refreshTask = (async (): Promise<string> => {
+        // Yield once before the first await so `finally` can never run before the caller has
+        // stored this promise in refreshInFlight (theoretical sync-throw window).
+        await Promise.resolve();
         try {
           // Double-checked re-read against store/vault: if a concurrent refresh completed
           // between this caller's first read and the slot registration, return its fresh

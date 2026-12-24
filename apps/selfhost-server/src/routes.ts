@@ -2678,6 +2678,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // Broadcast the cancel event the function's `cancelOn` matches on.
     await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
 
+    // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
+    // run's stdio children here; remote HTTP/SSE connections and other runs stay untouched.
+    await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+
     // Issue #33 WP5: `cancelOn` halts the run function without running its own handler, so its
     // `finally` may never clear the registry. Drop this run's decrypted secrets here, now that
     // every node has been finalised and no further plaintext-bearing event can be produced.

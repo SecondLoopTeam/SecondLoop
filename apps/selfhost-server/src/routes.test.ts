@@ -566,14 +566,15 @@ describe('POST /runs/:runId/abort', () => {
       },
       inngest: { send: async () => undefined },
       sandbox: { abortJob: async () => {}, killJob: async () => {} },
+      mcpExecution: { closeStdioForRun: vi.fn(async () => {}) },
       durableRunner: { runner: { sendHumanSignal: async () => {} } },
       repository: { getActiveJobId: async () => null },
     } as unknown as Dependencies;
-    return { app: createApiRoutes(deps), published };
+    return { app: createApiRoutes(deps), published, deps };
   }
 
   it('writes node_aborted for an in-flight step that has no sandbox job', async () => {
-    const { app, published } = harness();
+    const { app, published, deps } = harness();
 
     const response = await app.request(
       new Request('http://127.0.0.1/runs/run-abort/abort', { method: 'POST' }),
@@ -581,6 +582,9 @@ describe('POST /runs/:runId/abort', () => {
 
     expect(response.status).toBe(200);
     expect(published).toEqual([{ nodeId: 'write-note', kind: 'node_aborted' }]);
+    // Run abort also releases every stdio child owned by this run, even if that runId's
+    // per-item active_jobs rows are already gone (review new problem #2).
+    expect(deps.mcpExecution?.closeStdioForRun).toHaveBeenCalledWith('run-abort');
   });
 
   /**

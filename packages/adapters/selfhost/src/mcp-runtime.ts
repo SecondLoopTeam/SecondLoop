@@ -370,6 +370,10 @@ export function createSelfhostMcpExecutionAdapter(
     };
     const oauthConnectionId =
       server.config.transport === 'stdio' ? undefined : server.config.oauthConnectionId;
+    // A shared remote HTTP/SSE client must not be bound to the first caller's runId: later
+    // runs reuse it after that run's secrets were cleared. Only an owner-isolated stdio child
+    // carries a runId at creation; every call registers the current request.runId below.
+    const creationRunId = usesPoolSlot ? runId : undefined;
     try {
       if (usesPoolSlot) {
         await acquireStdioSlot(entry.controller.signal);
@@ -379,7 +383,7 @@ export function createSelfhostMcpExecutionAdapter(
       client = await createSelfhostMcpClient({
         server,
         vault,
-        ...(runId === undefined || runId === '' ? {} : { runId }),
+        ...(creationRunId === undefined || creationRunId === '' ? {} : { runId: creationRunId }),
         ...(options.environment === undefined ? {} : { environment: options.environment }),
         ...(options.resolveEnvValue === undefined ? {} : { resolveEnvValue: options.resolveEnvValue }),
         ...(options.resolveAuthorizationHeader === undefined

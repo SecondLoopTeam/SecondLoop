@@ -343,6 +343,9 @@ describe('selfhost MCP remote client — Streamable HTTP', () => {
       });
       cleanupClients.push(oauthClient);
       await oauthClient.listTools();
+      // Dynamic OAuth tokens are registered by the outer runtime for the CURRENT run, not by
+      // the shared client itself (review new problem #1).
+      oauthClient.registerSecretsForRun?.(oauthRunId);
       expect(knownRunSecrets(oauthRunId)).toContain(oauthToken);
     } finally {
       clearRunSecrets(headerRunId);

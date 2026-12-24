@@ -1362,11 +1362,17 @@ export async function createSelfhostMcpClient(
   let secrets: string[] = [];
   let staticHeaders: Record<string, string> = {};
   let dynamicHeaders: (() => Promise<Record<string, string>>) | undefined;
+  /** Deduplicate credential values so a long-lived client never grows per request. */
+  const rememberSecret = (value: string): void => {
+    if (typeof value !== 'string' || value === '') return;
+    if (!secrets.includes(value)) secrets.push(value);
+  };
 
   if (config.transport === 'stdio') {
     const stdio = config as McpStdioServerConfig;
     const resolved = await resolveStdioEnvironment(server, options, resolveEnv);
-    secrets = resolved.secrets;
+    secrets = [];
+    for (const value of resolved.secrets) rememberSecret(value);
     transport = new McpStdioTransport({
       command: stdio.command,
       ...(stdio.args === undefined ? {} : { args: stdio.args }),
@@ -1382,7 +1388,7 @@ export async function createSelfhostMcpClient(
     });
     const resolvedHeaders = await resolveHttpHeaders(server, options, resolveEnv);
     staticHeaders = resolvedHeaders.headers;
-    secrets.push(...resolvedHeaders.secrets);
+    for (const value of resolvedHeaders.secrets) rememberSecret(value);
     if (httpConfig.oauthConnectionId !== undefined && options.resolveAuthorizationHeader !== undefined) {
       const resolveAuthorization = options.resolveAuthorizationHeader;
       dynamicHeaders = async (): Promise<Record<string, string>> => {
@@ -1390,10 +1396,10 @@ export async function createSelfhostMcpClient(
         if (hasAuth) return {};
         const token = await resolveAuthorization(server);
         if (token === null || token === '') return {};
-        secrets.push(token);
-        if (options.runId !== undefined && options.runId !== '') {
-          registerRunSecret(options.runId, token);
-        }
+        // Only remember the value locally; the caller (mcp-runtime) registers it for the
+        // CURRENT run after each call. Never rewrite it onto the connection's creation runId,
+        // which may already be cleared while this shared client serves later runs.
+        rememberSecret(token);
         return { Authorization: `Bearer ${token}` };
       };
     }
