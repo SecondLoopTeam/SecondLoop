@@ -1,0 +1,53 @@
+# Issue #95 WP6 isolated acceptance stack (never touches owner 5174/3099/55432/8288).
+# Project name `sl95-wp6` => network `sl95-wp6_default`, volume `sl95-wp6-pgdata`.
+#   docker compose -f .ux-audit/issue95-compose.yml up -d
+# Signing/event keys are supplied by `.ux-audit/issue95-stack.sh` from the main checkout's docker/.env.
+name: sl95-wp6
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: sl95-wp6-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: secondloop
+      POSTGRES_PASSWORD: secondloop
+      POSTGRES_DB: secondloop
+    volumes:
+      - sl95-wp6-pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U secondloop']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    ports:
+      - '127.0.0.1:55436:5432'
+
+  inngest:
+    image: inngest/inngest:v1.53.0
+    container_name: sl95-wp6-inngest
+    restart: unless-stopped
+    command:
+      - inngest
+      - start
+      - --host
+      - 0.0.0.0
+      - --port
+      - '8288'
+      - --postgres-uri
+      - postgresql://secondloop:secondloop@postgres:5432/secondloop
+      - --signing-key
+      - ${SIGNING_KEY:?SIGNING_KEY required}
+      - --event-key
+      - ${EVENT_KEY:?EVENT_KEY required}
+      - --sdk-url
+      - http://host.docker.internal:3201/inngest
+      - --no-ui
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:8396:8288'
+
+volumes:
+  sl95-wp6-pgdata:

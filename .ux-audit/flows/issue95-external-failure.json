@@ -1,0 +1,24 @@
+{
+  "targetType": "web",
+  "name": "issue95-external-failure",
+  "description": "Issue #95 外部故障提示（external）不提供 AI 诊断入口：前置 seed 图 issue95-external + 失败运行 issue95-external-run（报错 Target crashed / OOMKilled 判 external）。画布步骤卡与节点详情抽屉均应显示『外部故障，可重试』提示与『仅重试此步』，而不是『按本次报错 AI 诊断修复』。只读断言，不点重试（重试会真实起新 Run）；『无诊断入口』由 StepCard/NodeDetailDrawer 的三元渲染 + 单测锁死，DSL 只能断言提示存在。可复跑。",
+  "url": "{{baseUrl}}/?graph=issue95-external&run=issue95-external-run",
+  "colorScheme": "light",
+  "liveVerifiedAt": "2026-12-25",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=issue95-external&run=issue95-external-run" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "canvas-external-note", "action": "assert", "expect": { "visible": "[data-node-id=\"fix\"] [data-step-external-failure=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "external-copy", "action": "assert", "expect": { "text": "外部故障，可重试" } },
+    { "name": "external-detail-copy", "action": "assert", "expect": { "text": "通常无需修改技能" } },
+    { "name": "canvas-retry-btn", "action": "assert", "expect": { "visible": "[data-node-id=\"fix\"] button:has-text(\"仅重试此步\")" } },
+    { "name": "open-node-detail", "action": "click", "target": "[data-node-id=\"fix\"]" },
+    { "name": "detail-settle", "action": "wait", "ms": 1000 },
+    { "name": "detail-drawer", "action": "assert", "expect": { "visible": "[data-node-drawer=\"true\"]" }, "screenshot": "viewport" },
+    { "name": "detail-external-note", "action": "assert", "expect": { "visible": "[data-node-drawer=\"true\"] [data-node-external-failure=\"true\"]" } },
+    { "name": "detail-retry-btn", "action": "assert", "expect": { "visible": "[data-node-drawer=\"true\"] button:has-text(\"仅重试此步\")" } },
+    { "name": "close-detail", "action": "click", "target": "[data-node-drawer=\"true\"] button[aria-label=\"关闭抽屉\"]" },
+    { "name": "probe-overlap", "action": "assert", "probe": ["overlap"] }
+  ]
+}
