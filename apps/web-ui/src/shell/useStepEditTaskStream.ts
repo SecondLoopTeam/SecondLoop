@@ -8,7 +8,7 @@ import type {
   TypeDiagnostic,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
-import { mutateWorkbench, operatorToken, parseFailure } from '../api.js';
+import { getSkillEvolutionState, mutateWorkbench, operatorToken, parseFailure } from '../api.js';
 import { initStepEditView, projectStepEditEvent } from './step-edit-types.js';
 import type {
   StepEditAppliedFixResult,
@@ -57,10 +57,20 @@ export interface StepEditTaskSummary {
   interactionCardId?: string | null;
 }
 
+/** Issue #95 WP6 D1: server-persisted applied-fix summary for rebuilding the applied panel. */
+export interface StepEditAppliedFixSnapshot {
+  interactionCardId: string;
+  revision?: number;
+  proposalId?: string;
+  runId?: string;
+}
+
 /** The full task detail, used to restore a preview after a refresh. */
 export interface StepEditTaskDetail extends StepEditTaskSummary {
   lastValidDraft: GraphMutation[] | null;
   prevDraftSummary: unknown;
+  /** Present when the task is applied and the applied proposal is still in effect. */
+  appliedFix?: StepEditAppliedFixSnapshot | null;
 }
 
 /**
@@ -188,11 +198,13 @@ export function listActiveStepEditTasks(
   graphId: string,
   basePath = DEFAULT_BASE_PATH,
   token = operatorToken(),
+  options?: { includeApplied?: boolean },
 ): Promise<StepEditTaskSummary[]> {
+  const suffix = options?.includeApplied === true ? '&includeApplied=1' : '';
   return requestJson<StepEditTaskSummary[]>(
     basePath,
     token,
-    `/step-edit-tasks?graphId=${encodeURIComponent(graphId)}`,
+    `/step-edit-tasks?graphId=${encodeURIComponent(graphId)}${suffix}`,
     'GET',
   );
 }
@@ -714,9 +726,66 @@ export function useStepEditTaskStream(
     setBusy(true);
     setActionError(null);
     try {
-      const tasks = await listActiveStepEditTasks(graphId, basePath, token);
-      const task = tasks.find((entry) => entry.nodeId === nodeId);
+      // Issue #95 WP6 D1: include recently applied tasks so a remounted drawer can rebuild the
+      // applied panel from persisted GET data instead of relying on volatile local hook state.
+      const tasks = await listActiveStepEditTasks(graphId, basePath, token, {
+        includeApplied: true,
+      });
+      const forNode = tasks.filter((entry) => entry.nodeId === nodeId);
+      const task =
+        forNode.find((entry) => entry.status !== 'applied') ??
+        forNode.find((entry) => entry.status === 'applied');
       if (task === undefined) return false;
+
+      if (task.status === 'applied') {
+        const detail = await getStepEditTask(task.id, basePath, token).catch(() => null);
+        const appliedFix = detail?.appliedFix ?? null;
+        if (appliedFix === null) return false;
+        // The restore endpoint always rolls back the node's latest applied proposal. Only
+        // rebuild the applied panel when that proposal is still the one this fix produced.
+        if (appliedFix.proposalId !== undefined) {
+          const evolution = await getSkillEvolutionState(graphId).catch(() => null);
+          const applied = evolution?.nodes[nodeId]?.applied;
+          if (applied === undefined || applied.proposalId !== appliedFix.proposalId) return false;
+        }
+        const cards = await listInteractionCards(
+          { taskId: task.id, status: 'all' },
+          basePath,
+          token,
+        ).catch(() => []);
+        const card =
+          cards.find((entry) => entry.id === appliedFix.interactionCardId) ??
+          cards.find(
+            (entry) => entry.kind === 'skill_diff_confirm' && entry.status === 'applied',
+          ) ??
+          null;
+        if (card === null) return false;
+        const revision = appliedFix.revision ?? task.baseRevision;
+        baseRevisionRef.current = revision;
+        setInstructionText(task.instruction);
+        resetPreview();
+        resetInteraction();
+        setTaskId(task.id);
+        setResumedStatus('applied');
+        setTaskMeta({
+          triggerKind:
+            task.triggerKind === 'failure_diagnosis'
+              ? 'failure_diagnosis'
+              : task.triggerKind === 'manual'
+                ? 'manual'
+                : null,
+          sourceRunId: task.sourceRunId ?? null,
+        });
+        setInteractionCard(card);
+        setInteractionCardStatus('applied');
+        setAppliedResult({
+          revision,
+          ...(appliedFix.proposalId === undefined ? {} : { proposalId: appliedFix.proposalId }),
+          ...(appliedFix.runId === undefined ? {} : { runId: appliedFix.runId }),
+        });
+        return true;
+      }
+
       baseRevisionRef.current = task.baseRevision;
       setInstructionText(task.instruction);
       resetPreview();
@@ -787,7 +856,14 @@ export function useStepEditTaskStream(
         setInteractionCard(response.card);
         setInteractionCardStatus(response.card.status as InteractionCardDisplayStatus);
         const result = response.card.status === 'applied' ? (response.result ?? null) : null;
-        if (result !== null) setAppliedResult(result);
+        if (result !== null) {
+          setAppliedResult(result);
+          // WP6 D2: subsequent 「恢复上一版」 must CAS against the freshly applied revision, not
+          // the pre-fix baseRevision the task was generated from.
+          if (typeof result.revision === 'number' && result.revision > 0) {
+            baseRevisionRef.current = result.revision;
+          }
+        }
         notifyTaskStateChange();
         return result;
       } catch (error) {

@@ -219,6 +219,20 @@ describe('step-edit routes (Seam 3)', () => {
       expect(finalized.status).toBe(200);
       expect(((await finalized.json()) as { status: string }).status).toBe('applied');
 
+      // Default list hides applied tasks (badges/capsules stay clean); the drawer's recovery
+      // query opts in with includeApplied=1 to rebuild the applied fix panel after a remount.
+      const listAfterApply = await harness.app.request(request('/step-edit-tasks?graphId=g-1'));
+      const afterApplyBody = (await listAfterApply.json()) as Array<{ id: string }>;
+      expect(afterApplyBody.some((row) => row.id === taskId)).toBe(false);
+      const listWithApplied = await harness.app.request(
+        request('/step-edit-tasks?graphId=g-1&includeApplied=1'),
+      );
+      const withAppliedBody = (await listWithApplied.json()) as Array<{
+        id: string;
+        status: string;
+      }>;
+      expect(withAppliedBody.find((row) => row.id === taskId)?.status).toBe('applied');
+
       const third = await harness.app.request(request('/step-edit-tasks', 'POST', createBody));
       expect(third.status).toBe(202);
       expect(((await third.json()) as { taskId: string }).taskId).not.toBe(taskId);

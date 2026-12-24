@@ -52,11 +52,9 @@ const TASK_DIFF = 'issue95-task-diff';
 
 const BUDGET = { maxSteps: 15, maxTokens: 8192, timeoutSec: 600 };
 
-const BASE_SKILL = readFileSync(join(REPO_ROOT, 'skills/browser-agent/SKILL.md'), 'utf8')
-  // The upstream skill body mentions two forbidden URL schemes on one line; interaction-card
-  // validation rejects those tokens, so the fixture uses the same sanitized body as the mock.
-  .replace(/javascript:/gi, 'unsafe-scheme')
-  .replace(/data:/gi, 'unsafe-scheme');
+// Use the real upstream SKILL.md verbatim (it mentions javascript:/data: in a safety note).
+// WP6 D4 fixed interaction-card validation to allow scheme words inside plain prose excerpts.
+const BASE_SKILL = readFileSync(join(REPO_ROOT, 'skills/browser-agent/SKILL.md'), 'utf8');
 const BEFORE_MARKER = '\n<!-- issue95: 修复前：按列表页直接提取，未说明 frontmatter 缩进约束 -->\n';
 const AFTER_MARKER = '\n<!-- issue95: 修复后：已修正 frontmatter 缩进，并补齐 report 字段提取说明 -->\n';
 const BEFORE_SKILL = `${BASE_SKILL}${BEFORE_MARKER}`;

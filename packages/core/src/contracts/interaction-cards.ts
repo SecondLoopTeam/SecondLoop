@@ -14,9 +14,11 @@
  *    未知 kind 一律降级纯文本，不猜测。
  * 2. 5 类卡片各自 strict（内层未知键判 recoverable，弱模型可自修重试）；所有硬上限集中在
  *    本文件的导出常量，服务端/前端/测试共用单一真源。
- * 3. 禁用内容（`<script`/`<img`/`<iframe`/`javascript:`/`data:`/`vbscript:` 及控制字符）
- *    在落库前一律拒绝；字段只允许纯文本，前端用 React 文本节点渲染，绝不
- *    `dangerouslySetInnerHTML`、绝不解析 Markdown/HTML、无任何 URL/href 字段。
+ * 3. 禁用内容在落库前一律拒绝：HTML/脚本标签片段（`<script`/`<img`/`<iframe`）与控制字符
+ *    按子串/字符检测；`javascript:`/`data:`/`vbscript:` 只在字段值（trim 后）以该 scheme
+ *    开头时视为危险 URL，不再对纯文本正文子串一刀切（例如技能 Diff 摘录里「不要使用
+ *    javascript: / data: 链接」是安全文案）。本契约当前没有任何 URL/href 字段，所有
+ *    字段前端都用 React 文本节点渲染，绝不 `dangerouslySetInnerHTML`、绝不解析 Markdown/HTML。
  * 4. `validateInteractionCard` / `validateInteractionAnswer` / `summarizeInteractionAnswer` /
  *    `parseInteractionCardCandidate` 全部为确定性纯函数，零 IO、无时钟、无随机。
  */
@@ -216,7 +218,17 @@ export const INTERACTION_CARD_PARSE_ERROR =
 // ---------------------------------------------------------------------------
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u000D\u000E-\u001F\u007F]/;
-const FORBIDDEN_TOKENS = ['<script', '<img', '<iframe', 'javascript:', 'data:', 'vbscript:'];
+/** HTML / script fragments are unsafe anywhere in a text value (defense in depth). */
+const FORBIDDEN_HTML_TOKENS = ['<script', '<img', '<iframe'];
+/**
+ * A value that *starts* with a dangerous scheme could be consumed as a URL by a future
+ * URL/href field or a careless consumer, so it is still rejected. Mid-sentence mentions in
+ * plain prose (e.g. a SKILL.md diff excerpt) are text, not URLs, and must stay allowed.
+ * This contract declares no URL/href fields at all; every payload field renders as a React
+ * text node (never `dangerouslySetInnerHTML`). If a URL field is ever added, validate its
+ * scheme here too.
+ */
+const DANGEROUS_LEADING_SCHEME = /^(?:javascript|data|vbscript):/i;
 const SAFE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
 interface Ctx {
@@ -238,11 +250,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** 命中禁用内容（XSS/URL/控制字符）时返回命中的 token，否则 null。 */
+/** 命中禁用内容（HTML 片段 / 起始危险 scheme / 控制字符）时返回命中的 token，否则 null。 */
 function findForbidden(value: string): string | null {
   const lower = value.toLowerCase();
-  for (const token of FORBIDDEN_TOKENS) {
+  for (const token of FORBIDDEN_HTML_TOKENS) {
     if (lower.includes(token)) return token;
+  }
+  const trimmed = value.trim();
+  if (DANGEROUS_LEADING_SCHEME.test(trimmed)) {
+    return trimmed.slice(0, trimmed.indexOf(':') + 1).toLowerCase();
   }
   if (CONTROL_CHARS.test(value)) return 'control-char';
   return null;

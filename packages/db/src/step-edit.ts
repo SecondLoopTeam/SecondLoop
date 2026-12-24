@@ -150,8 +150,15 @@ export async function listActiveStepEditTasks(
   db: StepEditDb,
   workspaceId: string,
   graphId: string,
+  options: { includeApplied?: boolean } = {},
 ): Promise<StepEditTask[]> {
   const now = Date.now();
+  // Issue #95 WP6 D1: a drawer remount needs to rebuild the applied fix panel from the task
+  // detail. Applied tasks stay hidden from the badge/capsule list by default, but the drawer's
+  // recovery query opts in (still bounded by the 24h terminal TTL and excluding abandoned/expired).
+  const hidden = options.includeApplied === true
+    ? TERMINAL_HIDDEN_STATUSES.filter((status) => status !== 'applied')
+    : TERMINAL_HIDDEN_STATUSES;
   const rows = await db
     .select()
     .from(stepEditTasks)
@@ -159,7 +166,7 @@ export async function listActiveStepEditTasks(
       and(
         eq(stepEditTasks.workspaceId, workspaceId),
         eq(stepEditTasks.graphId, graphId),
-        notInArray(stepEditTasks.status, [...TERMINAL_HIDDEN_STATUSES]),
+        notInArray(stepEditTasks.status, [...hidden]),
         or(isNull(stepEditTasks.expiresAt), gt(stepEditTasks.expiresAt, now)),
       ),
     )

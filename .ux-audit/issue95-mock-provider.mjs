@@ -20,11 +20,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 const PORT = Number(process.env.PORT ?? 4597);
 
-const BASE_SKILL = readFileSync(join(REPO_ROOT, 'skills/browser-agent/SKILL.md'), 'utf8')
-  // The upstream skill body mentions two forbidden URL schemes on one line; card validation
-  // rejects those tokens, so the fixture variant keeps the contract but uses a neutral phrase.
-  .replace(/javascript:/gi, 'unsafe-scheme')
-  .replace(/data:/gi, 'unsafe-scheme');
+// Use the real upstream SKILL.md verbatim (it mentions javascript:/data: in a safety note).
+// WP6 D4 fixed interaction-card validation to allow scheme words inside plain prose excerpts.
+const BASE_SKILL = readFileSync(join(REPO_ROOT, 'skills/browser-agent/SKILL.md'), 'utf8');
 const BEFORE_MARKER = '\n<!-- issue95: 修复前：按列表页直接提取，未说明 frontmatter 缩进约束 -->\n';
 const AFTER_MARKER = '\n<!-- issue95: 修复后：已修正 frontmatter 缩进，并补齐 report 字段提取说明 -->\n';
 const AFTER_SKILL = `${BASE_SKILL}${AFTER_MARKER}`;

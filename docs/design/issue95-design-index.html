@@ -147,9 +147,9 @@
       </div>
       <div class="mapped">
         <h3>对应 Flow</h3>
-        <div class="flow fail">
+        <div class="flow">
           <code>issue95-step-diagnosis-apply-restore.json</code>
-          <p>完整链路：画布点诊断 → <code>awaiting_input</code> 方向单选卡（修改提取字段规则 / 改用翻页兜底）→ skill_diff_confirm 技能 Diff 卡（SKILL.md 改前/改后、四个动作按钮）→ 应用修改并单步重跑 → 新 run。末尾『恢复上一版』及『已应用并重跑』面板当前被已知缺陷挡住（D1/D2，见报告），此 flow 保留目标断言用于验收回归。</p>
+          <p>完整链路：画布点诊断 → <code>awaiting_input</code> 方向单选卡（修改提取字段规则 / 改用翻页兜底）→ skill_diff_confirm 技能 Diff 卡（真实 browser-agent SKILL.md 的改前/改后、四个动作按钮）→ 应用修改并单步重跑 → 新 run →『恢复上一版』（WP6 已修复 D1/D2/D4，全链路 PASS）。</p>
         </div>
         <div class="flow">
           <code>issue95-step-diff-discuss.json</code>

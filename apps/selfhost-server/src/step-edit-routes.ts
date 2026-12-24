@@ -10,6 +10,7 @@ import {
 import type { Dependencies } from './deps.js';
 import { runStepEditJob } from './step-edit-runner.js';
 import { FAILURE_DIAGNOSIS_INSTRUCTION, collectFailureEvidence } from './step-diagnosis.js';
+import { latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
 
 /**
  * The single-step edit REST + SSE surface (Issue #82 WP1).
@@ -69,6 +70,16 @@ interface StepEditTaskDetailView extends StepEditTaskListView {
   prevDraftSummary: unknown;
   /** Issue #95: the live pending card id (direction or skill-diff), so a refresh restores it. */
   interactionCardId?: string | null;
+  /**
+   * Issue #95 WP6 D1: rebuild an applied skill-fix panel after a drawer remount/refresh from
+   * persisted rows (task status + applied card + latest applied proposal), never local state.
+   */
+  appliedFix?: {
+    interactionCardId: string;
+    revision?: number;
+    proposalId?: string;
+    runId?: string;
+  } | null;
 }
 
 export function createStepEditRoutes(deps: Dependencies): Hono {
@@ -293,7 +304,13 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
     const graphId = (c.req.query('graphId') ?? '').trim();
     if (graphId === '') return c.json({ error: 'graphId required' }, 400);
-    const tasks = await deps.stepEditTasks.listActiveByGraph(deps.config.workspaceId, graphId);
+    const includeAppliedRaw = (c.req.query('includeApplied') ?? '').trim();
+    const includeApplied = includeAppliedRaw === '1' || includeAppliedRaw === 'true';
+    const tasks = await deps.stepEditTasks.listActiveByGraph(
+      deps.config.workspaceId,
+      graphId,
+      includeApplied ? { includeApplied: true } : undefined,
+    );
     return c.json(tasks.map(toList));
   });
 
@@ -303,14 +320,56 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     const task = await loadTask(c.req.param('id'));
     if (task === null) return c.json({ error: 'not found' }, 404);
     // Issue #95: surface the live pending card id so a refreshed drawer can re-open it.
+    // P0-3 (WP6 D3): the card row carries the step's `node_id`; passing it is required or the
+    // COALESCE comparison in the DB helper always misses and `interactionCardId` is null.
     const card = await findLiveInteractionCardForConversation(
       deps.db,
       deps.config.workspaceId,
       task.graphId,
       'step_edit',
       task.id,
+      task.nodeId,
     ).catch(() => null);
-    return c.json({ ...toDetail(task), interactionCardId: card === null ? null : card.id });
+    // Issue #95 WP6 D1: rebuild the applied fix panel from persisted rows after a remount.
+    let appliedFix: StepEditTaskDetailView['appliedFix'] = null;
+    if (task.status === 'applied') {
+      const cards =
+        (await deps.interactionCards
+          ?.list({
+            workspaceId: deps.config.workspaceId,
+            taskId: task.id,
+            status: 'all',
+          })
+          .catch(() => [])) ?? [];
+      const appliedCard =
+        cards.find((entry) => entry.kind === 'skill_diff_confirm' && entry.status === 'applied') ??
+        cards.find((entry) => entry.status === 'applied') ??
+        null;
+      const appliedProposal = await latestAppliedSkillEvolutionProposal(
+        deps,
+        deps.config.workspaceId,
+        task.graphId,
+        task.nodeId,
+      ).catch(() => null);
+      const proposalMatches =
+        appliedCard !== null &&
+        (appliedCard.proposalId === null ||
+          (appliedProposal !== null && appliedProposal.id === appliedCard.proposalId));
+      if (appliedCard !== null && proposalMatches) {
+        const revision = appliedCard.appliedRevision ?? (appliedProposal === null ? null : appliedProposal.preChangeRevision + 1);
+        appliedFix = {
+          interactionCardId: appliedCard.id,
+          ...(revision === null ? {} : { revision }),
+          ...(appliedProposal === null ? {} : { proposalId: appliedProposal.id }),
+          ...(appliedCard.rerunId === null ? {} : { runId: appliedCard.rerunId }),
+        };
+      }
+    }
+    return c.json({
+      ...toDetail(task),
+      interactionCardId: card === null ? null : card.id,
+      appliedFix,
+    });
   });
 
   api.get('/step-edit-tasks/:id/stream', async (c) => {
