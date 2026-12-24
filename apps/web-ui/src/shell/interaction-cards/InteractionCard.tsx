@@ -851,7 +851,7 @@ function ArchivedRow(
           {isSkipped ? (
             <Icon name="arrow_forward" size={15} className="shrink-0 text-skip-ink" />
           ) : (
-            <Icon name="check_circle" size={16} className="shrink-0 text-success" />
+            <Icon name="check_circle" size={16} className="shrink-0 text-text-secondary" />
           )}
           <span
             className={`truncate font-body-sm text-body-sm ${isSkipped ? 'text-skip-ink' : 'text-text-primary'}`}
