@@ -10,6 +10,7 @@ import { createDependencies } from './deps.js';
 import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
+import { createInteractionCardRoutes } from './interaction-card-routes.js';
 import { recoverStaleStepEditTasks } from './step-edit-recovery.js';
 import { createModelRoutes } from './model-routes.js';
 import { registerMcpRoutes } from './mcp-routes.js';
@@ -135,6 +136,8 @@ async function main(): Promise<void> {
   app.route('/api', createApiRoutes(deps));
   app.route('/api', createBuildRoutes(deps));
   app.route('/api', createStepEditRoutes(deps));
+  // Issue #95 WP1: interaction cards (chat + step-edit respond surface).
+  app.route('/api', createInteractionCardRoutes(deps));
   // The provider/model centre (Issue #62) is its own module: one registration point here,
   // injected with the same catalogue `createDependencies` already built for the runtime.
   app.route('/api', createModelRoutes(deps));
