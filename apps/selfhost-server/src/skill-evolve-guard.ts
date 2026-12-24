@@ -32,6 +32,7 @@ import type {
 import {
   createDockerEngine,
   createSelfhostSkillSelfTest,
+  type SelfhostSkillSelfTestOptions,
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
@@ -307,24 +308,46 @@ function runLocalCommand(command: string, args: string[], timeoutMs: number): Pr
 
 const SYNTAX_CHECK_TIMEOUT_MS = 10_000;
 
+export interface SyntaxGateOptions {
+  /**
+   * Evolution candidates must carry a complete, parseable frontmatter. Legacy private
+   * variants and run snapshots may be body-only, so the static write/linkage/accept paths
+   * leave this false and only validate a frontmatter that is actually present.
+   */
+  requireFrontmatter?: boolean;
+}
+
+function hasFrontmatter(skillMarkdown: string): boolean {
+  return (skillMarkdown.split(/\r?\n/u, 1)[0] ?? '').trim() === '---';
+}
+
 /** Gate 1: package structure, byte budgets, path safety and per-language syntax checks. */
 export async function evaluateSyntaxGate(
   proposed: SkillVariantPackage,
   known?: readonly string[],
+  options: SyntaxGateOptions = {},
 ): Promise<SkillEvolutionGateFailure[]> {
   const failures: SkillEvolutionGateFailure[] = [];
   const markdownBytes = Buffer.byteLength(proposed.skillMarkdown, 'utf8');
   let totalBytes = markdownBytes;
   const checkable: Array<{ name: string; source: string }> = [];
 
-  try {
-    parseSkillManifest(proposed.skillMarkdown, 'candidate/SKILL.md');
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+  const frontmatterPresent = hasFrontmatter(proposed.skillMarkdown);
+  if (!frontmatterPresent && options.requireFrontmatter === true) {
     failures.push({
       gate: 'syntax',
-      message: scrubGateText(`候选 SKILL.md frontmatter 解析失败：${detail}`, known),
+      message: scrubGateText('候选 SKILL.md 缺少 frontmatter：必须以 "---" 开头', known),
     });
+  } else if (frontmatterPresent) {
+    try {
+      parseSkillManifest(proposed.skillMarkdown, 'candidate/SKILL.md');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(`候选 SKILL.md frontmatter 解析失败：${detail}`, known),
+      });
+    }
   }
 
   for (const [name, source] of Object.entries(proposed.scripts)) {
@@ -705,7 +728,12 @@ export async function evaluateStaticGates(
   return failures;
 }
 
-function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRunner {
+export function defaultSelfTestRunner(
+  opts: SkillEvolutionGateOptions,
+  factory: (
+    options: SelfhostSkillSelfTestOptions,
+  ) => SkillSelfTestRunner = createSelfhostSkillSelfTest,
+): SkillSelfTestRunner {
   const config = opts.deps?.config;
   const socketPath =
     config?.dockerSocketPath ?? process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
@@ -719,7 +747,7 @@ function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRu
           pidsLimit: config.sandboxLimits?.pidsLimit,
         }
       : undefined;
-  return createSelfhostSkillSelfTest({
+  return factory({
     docker: createDockerEngine({ socketPath }),
     socketPath,
     image,
@@ -784,7 +812,7 @@ export async function evaluateSkillEvolutionGates(
     manifestChecked: false,
   });
 
-  failures.push(...(await evaluateSyntaxGate(proposed, known)));
+  failures.push(...(await evaluateSyntaxGate(proposed, known, { requireFrontmatter: true })));
   failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
   if (failures.length > 0) {
     return {
@@ -1948,6 +1976,16 @@ export async function applyOrStageSkillEvolution(
     };
   };
 
+  // Gates run before the optional output-contract comparison: a bad candidate markdown must
+  // surface as a structured syntax failure, never as a raw SkillManifestError thrown from a
+  // comparison helper. This also means the self-test cost is only paid for a candidate that
+  // already passed Gate 1/2.
+  const gateResult =
+    opts.gateResult?.ok === true
+      ? opts.gateResult
+      : await evaluateSkillEvolutionGates(candidate, opts);
+  if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
+
   // Hard red line (Issue #52 stage B): a batch's output data contract is frozen for as long as
   // it runs. A suggestion that would change media/cardinality/requiredFields is staged for the
   // operator instead of applied — no model retry can fix it, because the model does not author
@@ -1961,15 +1999,42 @@ export async function applyOrStageSkillEvolution(
   // An absent declaration means "keep the variant's ports", so the fallback is what the apply
   // would write; that keeps a candidate that never touches `outputs:` from reporting a change.
   const declarationFallback = candidate.proposedOutputs ?? nodeBefore.outputs;
+  let proposedDeclared: PortSpec[] | undefined;
+  try {
+    proposedDeclared = outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown);
+  } catch (error) {
+    // A caller that supplied an already-ok `gateResult` can still hand us an unparsable
+    // candidate. Report it through the same structured gate channel instead of letting the
+    // manifest exception bypass the apply/stage boundary.
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new SkillEvolutionGateError([
+      {
+        gate: 'syntax',
+        message: scrubGateText(`候选 SKILL.md frontmatter 解析失败：${detail}`, opts.knownOneTimeValues),
+      },
+    ]);
+  }
+  let baselineDeclared: PortSpec[] | undefined;
+  let baselineManifestUnparseable = false;
+  try {
+    baselineDeclared = outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown);
+  } catch {
+    // Legacy body-only snapshots are valid historical data. Skipping the declaration-to-
+    // declaration half still leaves the runtime-output comparison above active, and the
+    // candidate itself was already validated by Gate 1.
+    baselineManifestUnparseable = true;
+  }
   const contractChanges = [
     ...detectOutputContractChanges(
       candidate.runtimeOutputs ?? nodeBefore.outputs,
       candidate.proposedOutputs,
     ),
-    ...detectOutputContractChanges(
-      outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown) ?? declarationFallback,
-      outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown) ?? declarationFallback,
-    ),
+    ...(baselineManifestUnparseable
+      ? []
+      : detectOutputContractChanges(
+          baselineDeclared ?? declarationFallback,
+          proposedDeclared ?? declarationFallback,
+        )),
   ];
   if (contractChanges.length > 0) {
     return await stagePending(contractStagedSummary(candidate.summary, contractChanges));
@@ -1977,12 +2042,6 @@ export async function applyOrStageSkillEvolution(
   if (opts.manualEditDetected === true) {
     return await stagePending(candidate.summary);
   }
-
-  const gateResult =
-    opts.gateResult?.ok === true
-      ? opts.gateResult
-      : await evaluateSkillEvolutionGates(candidate, opts);
-  if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
 
   // Failure never silently overwrites the operator's draft: a candidate derived from a
   // `failed`/`timed_out` attempt (i.e. an internal skill/script failure; non-skill noise never

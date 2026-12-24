@@ -198,7 +198,13 @@ describe('writeSkillPackageFromNode', () => {
         dataType: {
           media: 'json',
           cardinality: 'single',
-          requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+          requiredFields: {
+            'videos[].link': 'string',
+            'videos[].likes': 'number',
+            'videos[].likeCount': 'number',
+            '2024.title': 'string',
+            'foo bar': 'string',
+          },
         },
       },
     ];
@@ -214,10 +220,16 @@ describe('writeSkillPackageFromNode', () => {
     expect(written).toContain('requiredFields:');
     expect(written).toContain('videos[].link: string');
     expect(written).toContain('videos[].likes: number');
+    expect(written).toContain('videos[].likeCount: number');
+    expect(written).toContain('"2024.title": string');
+    expect(written).toContain('"foo bar": string');
     const manifest = parseSkillManifest(written, 'SKILL.md');
     expect(manifest.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
       'videos[].link': 'string',
       'videos[].likes': 'number',
+      'videos[].likeCount': 'number',
+      '2024.title': 'string',
+      'foo bar': 'string',
     });
   });
 });

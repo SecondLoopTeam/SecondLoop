@@ -282,6 +282,11 @@ describe('external noise heuristic', () => {
     "CSV parse error at row 12: missing column 'link'",
     'Error: expected array but got object',
     'scroll action failed: selector not found',
+    // Near-misses that look like infra words but are real skill/script validation failures.
+    'Error: invalid model output: missing field link',
+    '模型输出中的字段 link 不存在',
+    'Error: failed to create image thumbnail: bad dimensions',
+    'Error: input too long for the table cell',
   ];
 
   it('classifies network/5xx/login/captcha/missing-param failures as external noise', () => {
@@ -294,6 +299,23 @@ describe('external noise heuristic', () => {
 
   it('leaves internal skill/script bugs as internal errors', () => {
     for (const text of internal) expect(isExternalNoiseText(text), text).toBe(false);
+  });
+
+  it('does not mark near-miss skill errors as non-skill infra or suppress evolution', () => {
+    const falsePositives = [
+      'Error: invalid model output: missing field link',
+      '模型输出中的字段 link 不存在',
+      'Error: failed to create image thumbnail: bad dimensions',
+      'Error: input too long for the table cell',
+    ];
+    for (const text of falsePositives) {
+      const draft = buildSkillRunInsights(
+        baseInput({ nodeOutcome: { status: 'failed', error: text } }),
+      );
+      expect(draft.signals.nonSkillFailure, text).toBeUndefined();
+      expect(draft.signals.externalNoise, text).toBe(false);
+      expect(draft.triggerReason, text).not.toBeNull();
+    }
   });
 
   it('never triggers evolution for a non-skill infrastructure failure (even failed outcome)', () => {

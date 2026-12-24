@@ -4,9 +4,6 @@ import type { Dependencies } from './deps.js';
 import { SkillEvolutionGateError } from './skill-evolve-guard.js';
 import { mutateDraft, undoDraft } from './workbench-routes.js';
 
-const validMarkdown = (body: string): string =>
-  ['---', 'name: scraper', 'description: 抓取', '---', '', body].join('\n');
-
 const jsonPort = (slot: string, requiredFields?: Record<string, FieldKind>) => ({
   slot,
   label: slot,
@@ -43,7 +40,7 @@ function variantStep(scripts: Record<string, string> = {}, outputs?: StepNode['o
         baseSkillId: 'scraper',
         baseSkillVersion: '1.0.0',
         variantId: 's-variant',
-        skillMarkdown: validMarkdown('# body'),
+        skillMarkdown: '# body',
         scripts,
         inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
         outputs: ports,
@@ -216,7 +213,7 @@ describe('mutateDraft deterministic field sync (Issue #83 2A)', () => {
               baseSkillId: 'scraper',
               baseSkillVersion: '1.0.0',
               variantId: 's-variant',
-              skillMarkdown: validMarkdown('# body'),
+              skillMarkdown: '# body',
               scripts: {},
               inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
               outputs: newOutputs,
@@ -242,7 +239,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
   it('merges a filename patch, preserving unmentioned scripts', async () => {
     const { deps } = harness(variantGraph({ 'a.mjs': 'export const a = 1;', 'keep.mjs': 'export const k = 2;' }));
     const result = await mutateDraft(deps, {
-      mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: validMarkdown('# new body') }],
+      mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# new body' }],
       scriptsPatches: [{ nodeId: 's', upsert: { 'a.mjs': 'export const a = 3;' } }],
       baseRevision: 1,
     });
@@ -257,7 +254,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
     const { deps, saved } = harness(variantGraph({ 'a.mjs': 'export const a = 1;' }));
     await expect(
       mutateDraft(deps, {
-        mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: validMarkdown('# body') }],
+        mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body' }],
         scriptsPatches: [{ nodeId: 's', upsert: { 'a.mjs': 'const broken = ;' } }],
         baseRevision: 1,
       }),
@@ -300,7 +297,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
               baseSkillId: 'scraper',
               baseSkillVersion: '1.0.0',
               variantId: 's-variant',
-              skillMarkdown: validMarkdown('# new'),
+              skillMarkdown: '# new',
               scripts: { 'a.mjs': 'export const a = 9;' },
               inputs: [{ slot: 'in', label: 'In', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
               outputs: [jsonPort('out', { title: 'string', videos: 'array' })],
@@ -322,7 +319,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
       baseRevision: 1,
     });
     const step = result.graph.nodes.find((node) => node.id === 's') as StepNode;
-    expect(step.skillRef?.variant?.skillMarkdown).toBe(validMarkdown('# body'));
+    expect(step.skillRef?.variant?.skillMarkdown).toBe('# body');
     expect(step.skillRef?.variant?.scripts).toEqual({
       'a.mjs': 'export const a = 5;',
       'keep.mjs': 'export const k = 2;',
@@ -333,7 +330,7 @@ describe('mutateDraft script patches + static gate (Issue #83 2A)', () => {
     const { deps } = harness(variantGraph({}));
     await expect(
       mutateDraft(deps, {
-        mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: validMarkdown('# body'), scripts: { 'x.mjs': 'x' } }],
+        mutations: [{ kind: 'forkSkillVariant', nodeId: 's', skillMarkdown: '# body', scripts: { 'x.mjs': 'x' } }],
         scriptsPatches: [{ nodeId: 's', upsert: { 'y.mjs': 'y' } }],
         baseRevision: 1,
       }),

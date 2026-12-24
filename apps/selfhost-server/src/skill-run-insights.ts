@@ -259,18 +259,23 @@ function normalizeProcessSummary(raw: unknown): NormalizedProcessSummary | null 
 }
 
 const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
-  // Model provider / credential / configuration faults.
+  // Model provider / credential / configuration faults. Provider messages must name a
+  // credential, a model identifier, or the provider service itself; a bare "invalid model
+  // output" or "模型输出中的字段不存在" is a skill/script validation error, not infra noise.
   /\b(?:invalid|incorrect|missing|expired|revoked|empty)\s+api[\s_-]?key\b/i,
   /\bapi[\s_-]?key\s+(?:is\s+)?(?:invalid|missing|required|expired|revoked|incorrect|not\s+(?:set|configured|valid))\b/i,
   /\b(?:incorrect|invalid)\s+api key provided\b/i,
-  /\b(?:invalid|unknown|unsupported|unrecognized)\s+model(?:\s+id)?\b/i,
+  /\b(?:invalid|unknown|unsupported|unrecognized)\s+model(?:\s+(?:id|name|identifier)|['"`][^'"`\n]+['"`])?\s*(?:$|[.,;:])/i,
   /\bmodel_not_found\b/i,
   /\bno\s+such\s+model\b/i,
-  /\bmodel\b[^\n]{0,60}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|not\s+supported|unsupported|invalid|unknown)\b/i,
+  /\bmodel(?!\s+(?:output|response|result)\b)(?:\s+(?:id|name|identifier))?\s+(?:['"`][^'"`\n]+['"`]|[\w./:-]+)\s+(?:was\s+)?(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|is\s+not\s+supported|is\s+unsupported|is\s+invalid|is\s+unknown)\b/i,
   /\b(?:maximum|max)\s+context\s+(?:length|window|tokens?)\b/i,
   /\bcontext\s+(?:length|window|token\s+limit|limit)\s+(?:exceeded|is\s+too\s+long|too\s+long)\b/i,
   /\bcontext_length_exceeded\b/i,
-  /\b(?:prompt|input|request)\s+(?:is\s+)?too\s+long\b/i,
+  // `input too long for the table cell` is a skill input-validation error: only prompt/context/
+  // token language marks a model-context overflow.
+  /\b(?:prompt|context|tokens?)\s+(?:is\s+)?too\s+long\b/i,
+  /\binput\b[^\n]{0,24}\b(?:prompt|context|tokens?)\b[^\n]{0,24}\btoo\s+long\b/i,
   /\btoo\s+many\s+tokens\b/i,
   /\b(?:token|context)\s+limit\s+(?:exceeded|reached)\b/i,
   /\b(?:exceeds?|exceeded)\s+(?:the\s+)?(?:maximum\s+)?context\b/i,
@@ -279,8 +284,10 @@ const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
   /\b(?:provider|upstream)\b[^\n]{0,30}\b(?:overloaded|unavailable|rate[\s_-]?limited|responded\s+5\d\d)\b/i,
   /\b(?:insufficient[_ ]quota|exceeded\s+(?:your\s+)?current\s+quota)\b/i,
   /\b(?:api_key_invalid|invalid_api_key|authentication_error|permission_error)\b/i,
-  /API\s*Key[^\n]{0,24}(?:无效|缺失|未配置|错误|过期)|(?:缺少|无效的?)\s*(?:API\s*Key|密钥)|模型[^\n]{0,24}(?:不存在|未找到|不可用|已停用|无效|不支持)|所选模型当前不可用|上下文[^\n]{0,12}(?:超长|过长|超限|超出)|模型服务[^\n]{0,20}(?:失败|不可用|异常|错误|超时)|模型调用失败|模型供应商/iu,
-  // Container / image / sandbox infrastructure failures.
+  /API\s*Key[^\n]{0,24}(?:无效|缺失|未配置|错误|过期)|(?:缺少|无效的?)\s*(?:API\s*Key|密钥)|模型(?!输出|响应|结果|生成)(?:服务|供应商|接口|调用|ID|id|名称)?[^\n]{0,12}(?:不存在|未找到|不可用|已停用|无效|不支持|失败|异常|错误|超时)|所选模型当前不可用|上下文[^\n]{0,12}(?:超长|过长|超限|超出)|模型服务[^\n]{0,20}(?:失败|不可用|异常|错误|超时)|模型调用失败|模型供应商/iu,
+  // Container / image / sandbox infrastructure failures. Bare `image` is a media kind in this
+  // project (`image thumbnail`), so image wording only counts alongside a docker/container/
+  // sandbox/镜像/pull context.
   /\b(?:out of memory|oom[- ]killed)\b/i,
   /\bSIGKILL\b/i,
   /\b(?:exit(?:ed)?\s*(?:with\s*)?(?:code|status)?\s*[:=]?\s*137|code\s*137|status\s*137)\b/i,
@@ -288,7 +295,8 @@ const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
   /\bcontainer\s+(?:produced no result JSON|disappeared before reporting|failed to start|start failed)\b/i,
   /\bcontainer\b[^\n]{0,40}\b(?:oom|out of memory|oom[- ]killed|start(?:ing|ed)? failed|failed to start|create failed|create(?:ing|d)? failed|cannot start|disappeared|exited with (?:code|status)\s*137)\b/i,
   /\b(?:docker|sandbox|job)\b[^\n]{0,40}\b(?:oom|out of memory|container (?:start|create|run)?\s*failed|image not found|no such image|pull access denied)\b/i,
-  /\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:container|sandbox|image)\b/i,
+  /\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:container|sandbox|docker)\b/i,
+  /\b(?:docker|container|sandbox)\b[^\n]{0,40}\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:image|container|sandbox)\b/i,
   /(?:容器|镜像|沙箱)[^\n]{0,24}(?:不存在|拉取失败|启动失败|创建失败|启动超时|已退出|未输出结果)|内存溢出|内存不足|容器\s*OOM|退出码\s*137/iu,
   // CDP / browser process / page crashes.
   /\b(?:Target|Page) crashed\b/i,

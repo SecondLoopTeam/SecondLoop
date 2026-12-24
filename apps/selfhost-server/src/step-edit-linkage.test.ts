@@ -67,8 +67,6 @@ async function withDb<T>(run: (db: PgDatabase<any>, sql: SqlClient) => Promise<T
   }
 }
 
-const validMarkdown = (body: string, name = 'scraper'): string =>
-  ['---', `name: ${name}`, 'description: 抓取步骤', '---', '', body].join('\n');
 const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
 const emptyUsage = { promptTokens: 0, completionTokens: 0, sandboxSeconds: 0, modelCalls: 1 };
 
@@ -108,7 +106,7 @@ function skillStep(
         baseSkillId: skillId,
         baseSkillVersion: '1.0.0',
         variantId: `${id}-variant`,
-        skillMarkdown: validMarkdown(`# ${id} body`, skillId),
+        skillMarkdown: `# ${id} body`,
         scripts,
         inputs: [md('in')],
         outputs: [json('out', fields)],
@@ -569,7 +567,7 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
                       baseSkillId: 'scraper',
                       baseSkillVersion: '1.0.0',
                       variantId: 's1-variant',
-                      skillMarkdown: validMarkdown('# 抓取 v2'),
+                      skillMarkdown: '# 抓取 v2',
                       inputs: [md('in')],
                       outputs: [json('out', { title: 'string' })],
                     },
@@ -717,7 +715,7 @@ describe('step-edit linkage runner (Issue #83 1B+2A)', () => {
                       baseSkillId: 'scraper',
                       baseSkillVersion: '1.0.0',
                       variantId: 's1-variant',
-                      skillMarkdown: validMarkdown('# 抓取 v3'),
+                      skillMarkdown: '# 抓取 v3',
                       inputs: [md('in')],
                       outputs: [json('out', { title: 'string' })],
                     },
@@ -822,7 +820,7 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
               baseSkillId: 'scraper',
               baseSkillVersion: '1.0.0',
               variantId: 'fetch-likes-variant',
-              skillMarkdown: validMarkdown('# scraper'),
+              skillMarkdown: '# scraper',
               scripts: { 'build_report.mjs': 'export const rows = [];' },
               inputs: [md('in')],
               outputs: [videosOut],
@@ -851,7 +849,7 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
               baseSkillId: 'formatter',
               baseSkillVersion: '1.0.0',
               variantId: 'to-markdown-table-variant',
-              skillMarkdown: validMarkdown('# formatter', 'formatter'),
+              skillMarkdown: '# formatter',
               inputs: [jsonList('videos')],
               outputs: [jsonSingle('table')],
             },
@@ -1566,7 +1564,7 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
           {
             kind: 'forkSkillVariant',
             nodeId: 'fetch-likes',
-            skillMarkdown: validMarkdown('# scraper v2'),
+            skillMarkdown: '# scraper v2',
             inputs: [md('in')],
             outputs: [videosOut],
           },
@@ -1628,7 +1626,7 @@ describe('step-edit linkage runner — field-alignment closure (Issue #83 regres
                 baseSkillId: 'scraper',
                 baseSkillVersion: '1.0.0',
                 variantId: 'fetch-likes-variant',
-                skillMarkdown: validMarkdown('# scraper v3'),
+                skillMarkdown: '# scraper v3',
                 inputs: [md('in')],
                 outputs: [videosOut],
                 scripts: { 'build_report.mjs': 'export const rows = [];' },

@@ -67,6 +67,42 @@ describe('skills palette provenance fallback (Issue #51 F1-B5)', () => {
     expect(manifest.frontmatter.executionTier).toBe('agentic');
     expect(manifest.frontmatter.configSchema.map((field) => field.key)).toEqual(['objective']);
   });
+
+  it('round-trips non-identifier requiredFields through the summary fallback markdown', () => {
+    const summary: SkillSummary = {
+      uri: 'skill://json-writer',
+      name: 'json-writer',
+      description: 'Writes JSON',
+      role: 'business',
+      allowedTools: [],
+      executionTier: 'fast',
+      inputs: [],
+      outputs: [
+        {
+          slot: 'table',
+          label: 'Table',
+          required: true,
+          dataType: {
+            media: 'json',
+            cardinality: 'single',
+            requiredFields: {
+              'videos[].likeCount': 'number',
+              '2024.title': 'string',
+              'foo bar': 'string',
+            },
+          },
+        },
+      ],
+      configSchema: [],
+    };
+    const [fallback] = provenanceSkillsFromSummaries([summary]);
+    const manifest = parseSkillManifest(fallback?.skillMarkdown ?? '', 'SKILL.md');
+    expect(manifest.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'videos[].likeCount': 'number',
+      '2024.title': 'string',
+      'foo bar': 'string',
+    });
+  });
 });
 
 describe('listProvenanceSkills — executionTier (Issue #51 F1-A5)', () => {

@@ -676,7 +676,7 @@ describe('requiredFields field-path keys (Issue #83 field contract)', () => {
     });
   });
 
-  it('normalizes requiredFields keys with trim + lowercase like core data-type', () => {
+  it('preserves original requiredFields spelling while normalizing for duplicate detection', () => {
     const parsed = parseSkillManifest(
       manifest(
         [
@@ -698,9 +698,67 @@ describe('requiredFields field-path keys (Issue #83 field contract)', () => {
     );
 
     expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
-      'videos[].link': 'string',
+      'Videos[].Link': 'string',
       'videos[].likes': 'number',
     });
+  });
+
+  it('reads quoted non-identifier core paths and Chinese nested blocks unchanged', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: 中文技能',
+          'description: 中文说明',
+          'outputs:',
+          '  - slot: 表格',
+          '    label: "中文表格"',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        "2024.title": string',
+          '        "foo bar": string',
+          '        "视频[].链接": string',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      '2024.title': 'string',
+      'foo bar': 'string',
+      '视频[].链接': 'string',
+    });
+  });
+
+  it('rejects malformed field paths and unterminated quoted keys', () => {
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        videos[.link: string'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/invalid frontmatter line|requiredFields/);
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        "unterminated: string'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/invalid frontmatter line|requiredFields|unterminated/);
+  });
+
+  it('rejects requiredFields keys that collide after normalization', () => {
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        Title: string', '        title: number'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/duplicate field key/);
   });
 
   it('parses the exact text renderPorts emits for path-key requiredFields', () => {

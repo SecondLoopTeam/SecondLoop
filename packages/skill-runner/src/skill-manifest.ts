@@ -610,6 +610,20 @@ function normalizeRequiredFieldKey(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+/**
+ * Plain field paths are the parser's unquoted key grammar. Anything else (digit-leading,
+ * spaces, colons, ...) is still a legal core path, so the renderers quote it and the parser
+ * decodes it back byte-for-byte instead of silently rejecting a valid contract.
+ */
+const PLAIN_FIELD_KEY_PATTERN =
+  /^[A-Za-z_][A-Za-z0-9_-]*(?:\[\])?(?:\.[A-Za-z_][A-Za-z0-9_-]*(?:\[\])?)*$/u;
+
+/** Render one `requiredFields` key in a spelling `parseSkillManifest` reads back unchanged. */
+export function formatSkillFieldKey(field: string): string {
+  const trimmed = field.trim();
+  return PLAIN_FIELD_KEY_PATTERN.test(trimmed) ? trimmed : JSON.stringify(trimmed);
+}
+
 function readRequiredFields(
   node: BlockValue,
   where: string,
@@ -618,22 +632,25 @@ function readRequiredFields(
   const scoped = `${where} requiredFields`;
   const mapping = mappingOf(node, scoped, filePath);
   const fields: Record<string, FieldKind> = {};
+  const seen = new Set<string>();
   for (const [field, fieldNode] of mapping) {
+    const fieldKey = field.trim();
     const normalizedField = normalizeRequiredFieldKey(field);
-    if (normalizedField === '') {
+    if (fieldKey === '') {
       throw new SkillManifestError(
         `${scoped} has an empty field key`,
         filePath,
         fieldNode.line,
       );
     }
-    if (Object.hasOwn(fields, normalizedField)) {
+    if (seen.has(normalizedField)) {
       throw new SkillManifestError(
-        `${scoped} has duplicate field key ${JSON.stringify(normalizedField)}`,
+        `${scoped} has duplicate field key ${JSON.stringify(fieldKey)}`,
         filePath,
         fieldNode.line,
       );
     }
+    seen.add(normalizedField);
     const value = scalarOf(fieldNode, `${scoped} ${JSON.stringify(field)}`, filePath).trim();
     const kind = FIELD_KINDS.find((candidate) => candidate === value);
     if (kind === undefined) {
@@ -643,7 +660,10 @@ function readRequiredFields(
         fieldNode.line,
       );
     }
-    fields[normalizedField] = kind;
+    // Keep the operator's spelling so `videos[].likeCount` survives a publish/parse round-trip;
+    // `normalizeRequiredFieldKey` above only governs duplicate detection (core compares paths
+    // case-insensitively too, but it writes the original spelling back).
+    fields[fieldKey] = kind;
   }
   return fields;
 }

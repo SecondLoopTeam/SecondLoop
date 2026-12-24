@@ -120,6 +120,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
         capturedEntrypointSource = await readFile(entrypoint[1] ?? '', 'utf8');
         return 'container-1';
       },
+      validateSkillMarkdown: () => {},
     });
 
     const result = await runner.run({
@@ -180,6 +181,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
       workdirRoot: root,
       pollIntervalMs: 5,
       createContainerWithEntrypoint: async () => 'container-2',
+      validateSkillMarkdown: () => {},
     });
     const result = await runner.run({
       skillMarkdown: '# Candidate',
@@ -203,6 +205,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
       timeoutMs: 40,
       pollIntervalMs: 5,
       createContainerWithEntrypoint: async () => 'container-hang',
+      validateSkillMarkdown: () => {},
     });
     const result = await runner.run({ skillMarkdown: '# Candidate', scripts: {} });
     expect(result.ok).toBe(false);
@@ -226,6 +229,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
         createCalls += 1;
         return 'x';
       },
+      validateSkillMarkdown: () => {},
     });
     const result = await runner.run({
       skillMarkdown: '# Candidate',
@@ -249,6 +253,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
       createContainerWithEntrypoint: async () => {
         throw new Error('image not found');
       },
+      validateSkillMarkdown: () => {},
     });
     const result = await runner.run({ skillMarkdown: '# Candidate', scripts: {} });
     expect(result.ok).toBe(false);
@@ -272,6 +277,7 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
         entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
         return 'container-cwd';
       },
+      validateSkillMarkdown: () => {},
     });
     await runner.run({
       skillMarkdown: '# C',
@@ -404,6 +410,7 @@ describe('createSelfhostSkillSelfTest replay and manifest (Issue #68)', () => {
         entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
         return 'container-replay';
       },
+      validateSkillMarkdown: () => {},
     });
 
     const result = await runner.run({
@@ -430,6 +437,7 @@ describe('createSelfhostSkillSelfTest replay and manifest (Issue #68)', () => {
       workdirRoot: root,
       pollIntervalMs: 5,
       createContainerWithEntrypoint: async () => 'container-missing-replay',
+      validateSkillMarkdown: () => {},
     });
     const result = await runner.run({
       skillMarkdown: '# Candidate',
@@ -456,6 +464,7 @@ describe('createSelfhostSkillSelfTest replay and manifest (Issue #68)', () => {
         entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
         return 'container-manifest';
       },
+      validateSkillMarkdown: () => {},
     });
     await runner.run({ skillMarkdown: '# C', scripts: {} });
 
@@ -526,6 +535,7 @@ describe.skipIf(!realReady)('createSelfhostSkillSelfTest (real offline container
         workdirRoot: root,
         timeoutMs: 30_000,
         pollIntervalMs: 100,
+        validateSkillMarkdown: () => {},
       });
 
       const good = await runner.run({
@@ -602,6 +612,7 @@ describe('createSelfhostSkillSelfTest replay input hardening (F1c P0-1)', () => 
         };
         return 'container-replay-hardened';
       },
+      validateSkillMarkdown: () => {},
     });
 
     const result = await runner.run({
