@@ -337,10 +337,86 @@ export interface McpOAuthStorePort {
  */
 export interface McpGatewayPort {
   capabilities(): McpRuntimeCapabilities;
-  /** Invoke a namespaced `mcp__<server>__<tool>` tool with already-resolved arguments. */
-  invoke(request: McpInvocationRequest): Promise<McpInvocationResult>;
-  /** Resolve a namespaced tool id back to `{ serverId, toolName }`. */
+  /** Enabled servers this caller scope may reach (already intersected with the operator's
+   *  per-tool/per-server switches and the token's server allowlist). No tool schemas. */
+  listServers(scope: McpGatewayScope): Promise<McpServerRecord[]>;
+  /** L2 directory search across the scope's servers: tool summaries only, no schemas. */
+  searchTools(
+    scope: McpGatewayScope,
+    query: string,
+    opts?: McpGatewaySearchOptions,
+  ): Promise<McpToolSummary[]>;
+  /** Tool summaries for one reachable server (L2). */
+  listTools(scope: McpGatewayScope, serverId: string): Promise<McpToolSummary[]>;
+  /** Full schema for one tool (L3); `null` when it no longer exists or is out of scope. */
+  getToolSchema(
+    scope: McpGatewayScope,
+    serverId: string,
+    toolName: string,
+  ): Promise<McpToolSchema | null>;
+  /** Invoke a tool with already-resolved arguments, under the caller's scope and abort signal. */
+  invoke(
+    request: McpInvocationRequest,
+    opts?: McpGatewayInvokeOptions,
+  ): Promise<McpInvocationResult>;
+  /** Resolve a namespaced tool id back to `{ serverId, toolName }`. Pure, no scope. */
   resolveNamespace(namespaced: string): { serverId: string; toolName: string } | null;
+}
+
+/**
+ * A mount scope carried into the gateway: which servers (and which of their tools) one caller
+ * token is allowed to reach. Resolved server-side from {@link McpGatewayTokenClaims} and further
+ * intersected with the operator's settings and the per-step `allowedTools` (Issue #93).
+ */
+export interface McpGatewayScope {
+  workspaceId: string;
+  actorId?: string;
+  runId?: string;
+  nodeId?: string;
+  /** 1-based attempt of the job (Issue #52 stage B); absent for a whole-step job. */
+  attempt?: number;
+  /** Per-item identity (Issue #52 stage B); absent for the whole-step case. */
+  itemKey?: string;
+  /** The server allowlist this scope may reach; absent/empty means no server at all. */
+  servers?: ReadonlyArray<{ serverId: string; allowedTools?: string[] }>;
+}
+
+/** Optional filters for {@link McpGatewayPort.searchTools}. */
+export interface McpGatewaySearchOptions {
+  /** Optional maximum result cap. */
+  limit?: number;
+  /** Only tools annotated read-only (MCP `readOnlyHint`). */
+  readOnlyOnly?: boolean;
+}
+
+/** Options for {@link McpGatewayPort.invoke}: an optional abort signal and caller scope. */
+export interface McpGatewayInvokeOptions {
+  signal?: AbortSignal;
+  scope?: McpGatewayScope;
+}
+
+/**
+ * The HMAC-signed token claims the sandbox presents to `POST /api/mcp/gateway` (Issue #93).
+ *
+ * Signed under an independent purpose subkey (`mcp-gateway`, never shared with `browser-mcp` or
+ * `sandbox-proxy-token`). `servers` is the step's frozen mount allowlist — the gateway
+ * fail-closes to `claims.servers ∩ per-tool enabled ∩ server enabled ∩ allowedTools ∩
+ * !isSkillForbiddenToolName`. Carries no credential, only ids and an expiry.
+ */
+export interface McpGatewayTokenClaims {
+  version: 1;
+  actorId: string;
+  workspaceId: string;
+  runId: string;
+  nodeId: string;
+  /** 1-based attempt of the job (Issue #52 stage B); required to isolate per-item tokens. */
+  attempt: number;
+  /** Per-item identity (Issue #52 stage B); absent for a whole-step job. */
+  itemKey?: string;
+  /** The server mount allowlist frozen for this step. */
+  servers: Array<{ serverId: string; allowedTools?: string[] }>;
+  /** Unix seconds. */
+  expiresAtSec: number;
 }
 
 /* ------------------------------------------------------------------ snapshots & drift */
@@ -355,7 +431,18 @@ export interface RunMcpSnapshotServer {
   name: string;
   transport: McpTransportKind;
   configVersion: number;
-  toolListHash: string;
+  /**
+   * Hash of the server's frozen tool list. For a deterministic `kind:'mcp'` step this is
+   * always written; for a `kind:'skill'` dynamic mount (Issue #93) only the server-level mount
+   * is frozen, so a `toolListHash` change there does NOT block a run. Optional only so a
+   * server-level mount that has no meaningful tool list can omit it — every existing writer
+   * still supplies it.
+   */
+  toolListHash?: string;
+  /**
+   * Per-tool schema facts. Empty for a server-level dynamic mount (per-tool schemas are
+   * deliberately not frozen there); populated for a deterministic `kind:'mcp'` step.
+   */
   tools: Array<{ name: string; schemaHash: string; requiredParamsHash: string }>;
 }
 

@@ -79,6 +79,25 @@ export interface McpPreflightStep {
   arguments: Record<string, unknown>;
 }
 
+/**
+ * One server-level dynamic mount read off a `kind:'skill'` step (Issue #93). Unlike a
+ * deterministic step it names no fixed tool: the model composes tools of the whole server at run
+ * time, so preflight can only judge availability, never per-tool structural drift.
+ */
+export interface McpPreflightServerMount {
+  nodeId: string;
+  nodeLabel?: string;
+  serverId: string;
+  /** The step's narrowed tool range; absent means every operator-enabled tool. */
+  allowedTools?: string[];
+}
+
+/** The full input to {@link evaluateAgenticMcpAvailability}. */
+export interface McpAgenticPreflightInput {
+  mounts: readonly McpPreflightServerMount[];
+  servers: readonly McpPreflightServerState[];
+}
+
 /** The full input to {@link evaluateMcpPreflight}. */
 export interface McpPreflightInput {
   steps: readonly McpPreflightStep[];
@@ -331,6 +350,78 @@ function blockItem(params: {
 }
 
 /**
+ * The availability-only verdict for one server, or `undefined` when it is reachable and ready.
+ *
+ * Pure and shared by both evaluators so the deterministic step path and the agentic dynamic
+ * mount path report the same availability failures with the same Chinese copy. `idPrefix`
+ * scopes the item id: the deterministic path passes `block:mcp:<nodeId>` (unchanged), while the
+ * agentic path adds the server id so two mounts of one node cannot collide.
+ */
+function serverAvailabilityItem(params: {
+  idPrefix: string;
+  label: string;
+  serverId: string;
+  server: McpPreflightServerState | undefined;
+}): PreflightItem | undefined {
+  const { idPrefix, label, serverId, server } = params;
+  if (server === undefined || server.missing === true) {
+    return blockItem({
+      id: `${idPrefix}:server-missing`,
+      title: 'MCP 服务器不可用',
+      message: `步骤「${label}」引用的 MCP 服务器已删除，请到设置中心重新配置后再运行`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  if (server.enabled === false) {
+    return blockItem({
+      id: `${idPrefix}:server-disabled`,
+      title: 'MCP 服务器已停用',
+      message: `步骤「${label}」引用的 MCP 服务器「${server.name ?? serverId}」已停用，请先在设置中心启用后再运行`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  if (server.oauthStatus === 'needs-auth' || server.oauthStatus === 'expired') {
+    return blockItem({
+      id: `${idPrefix}:oauth-${server.oauthStatus}`,
+      title: 'MCP 授权已失效',
+      message:
+        server.oauthStatus === 'expired'
+          ? `步骤「${label}」的 MCP 服务器「${server.name ?? serverId}」授权已过期，请到设置中心重新授权后再运行`
+          : `步骤「${label}」的 MCP 服务器「${server.name ?? serverId}」需要重新授权，请到设置中心完成授权后再运行`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  if ((server.missingEnvKeys?.length ?? 0) > 0) {
+    return blockItem({
+      id: `${idPrefix}:missing-env`,
+      title: '缺少引用的敏感环境变量',
+      message: `步骤「${label}」的 MCP 服务器缺少引用的敏感环境变量：${server.missingEnvKeys?.join('、')}，请到设置中心补齐后再运行`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  if ((server.missingCredentialSlots?.length ?? 0) > 0) {
+    return blockItem({
+      id: `${idPrefix}:missing-credential`,
+      title: '缺少 MCP 凭据',
+      message: `步骤「${label}」的 MCP 服务器有凭据未就绪：${server.missingCredentialSlots?.join('、')}，请到设置中心补齐后再运行`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  if (server.unreachable === true) {
+    return blockItem({
+      id: `${idPrefix}:server-unreachable`,
+      title: 'MCP 服务器不可达',
+      message:
+        server.unreachableReason === undefined || server.unreachableReason === ''
+          ? `步骤「${label}」的 MCP 服务器「${server.name ?? serverId}」探测不可达，请检查连接配置后再运行`
+          : `步骤「${label}」的 MCP 服务器「${server.name ?? serverId}」不可达：${server.unreachableReason}`,
+      action: { kind: 'open-mcp', serverId },
+    });
+  }
+  return undefined;
+}
+
+/**
  * Turn the graph's MCP steps plus the current server/tool state and the frozen snapshot into
  * blocking `PreflightItem[]`. Availability problems are reported first (they make the tool
  * impossible to reach at all); only a reachable step is then checked for structural drift.
@@ -347,76 +438,14 @@ export function evaluateMcpPreflight(input: McpPreflightInput): PreflightItem[] 
     const server = serverById.get(step.serverId);
 
     // --- Availability (non-drift) -------------------------------------------------------
-    if (server === undefined || server.missing === true) {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:server-missing`,
-          title: 'MCP 服务器不可用',
-          message: `步骤「${label}」引用的 MCP 服务器已删除，请到设置中心重新配置后再运行`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
-      continue;
-    }
-    if (server.enabled === false) {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:server-disabled`,
-          title: 'MCP 服务器已停用',
-          message: `步骤「${label}」引用的 MCP 服务器「${server.name ?? step.serverId}」已停用，请先在设置中心启用后再运行`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
-      continue;
-    }
-    if (server.oauthStatus === 'needs-auth' || server.oauthStatus === 'expired') {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:oauth-${server.oauthStatus}`,
-          title: 'MCP 授权已失效',
-          message:
-            server.oauthStatus === 'expired'
-              ? `步骤「${label}」的 MCP 服务器「${server.name ?? step.serverId}」授权已过期，请到设置中心重新授权后再运行`
-              : `步骤「${label}」的 MCP 服务器「${server.name ?? step.serverId}」需要重新授权，请到设置中心完成授权后再运行`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
-      continue;
-    }
-    if ((server.missingEnvKeys?.length ?? 0) > 0) {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:missing-env`,
-          title: '缺少引用的敏感环境变量',
-          message: `步骤「${label}」的 MCP 服务器缺少引用的敏感环境变量：${server.missingEnvKeys?.join('、')}，请到设置中心补齐后再运行`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
-      continue;
-    }
-    if ((server.missingCredentialSlots?.length ?? 0) > 0) {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:missing-credential`,
-          title: '缺少 MCP 凭据',
-          message: `步骤「${label}」的 MCP 服务器有凭据未就绪：${server.missingCredentialSlots?.join('、')}，请到设置中心补齐后再运行`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
-      continue;
-    }
-    if (server.unreachable === true) {
-      items.push(
-        blockItem({
-          id: `block:mcp:${step.nodeId}:server-unreachable`,
-          title: 'MCP 服务器不可达',
-          message:
-            server.unreachableReason === undefined || server.unreachableReason === ''
-              ? `步骤「${label}」的 MCP 服务器「${server.name ?? step.serverId}」探测不可达，请检查连接配置后再运行`
-              : `步骤「${label}」的 MCP 服务器「${server.name ?? step.serverId}」不可达：${server.unreachableReason}`,
-          action: { kind: 'open-mcp', serverId: step.serverId },
-        }),
-      );
+    const availability = serverAvailabilityItem({
+      idPrefix: `block:mcp:${step.nodeId}`,
+      label,
+      serverId: step.serverId,
+      server,
+    });
+    if (availability !== undefined) {
+      items.push(availability);
       continue;
     }
 
@@ -446,6 +475,36 @@ export function evaluateMcpPreflight(input: McpPreflightInput): PreflightItem[] 
         }),
       );
     }
+  }
+
+  return items;
+}
+
+/**
+ * Availability-only preflight for a `kind:'skill'` step's dynamic MCP mounts (Issue #93).
+ *
+ * A skill that mounts servers composes tools at run time, so there is no frozen per-tool schema to
+ * compare and — by design — structural drift is *not* classified here (a `toolListHash` change on
+ * a whole-server mount must not block a run). This evaluator therefore produces only the
+ * availability-class blocks — a deleted or disabled server, an expired / needs-auth OAuth
+ * connection, a missing env var or credential slot, or an unreachable server — reusing the exact
+ * copy and `open-mcp` action of {@link evaluateMcpPreflight}. A healthy mount contributes nothing.
+ */
+export function evaluateAgenticMcpAvailability(input: McpAgenticPreflightInput): PreflightItem[] {
+  const items: PreflightItem[] = [];
+  const serverById = new Map(input.servers.map((entry) => [entry.serverId, entry] as const));
+
+  for (const mount of input.mounts) {
+    const label = mount.nodeLabel ?? mount.nodeId;
+    // Include the server id in the id prefix: one skill step may mount several servers, so two
+    // failures of the same kind must not collapse into one id.
+    const item = serverAvailabilityItem({
+      idPrefix: `block:mcp:${mount.nodeId}:${mount.serverId}`,
+      label,
+      serverId: mount.serverId,
+      server: serverById.get(mount.serverId),
+    });
+    if (item !== undefined) items.push(item);
   }
 
   return items;
