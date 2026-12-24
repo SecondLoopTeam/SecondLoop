@@ -39,6 +39,7 @@ import {
 import type { Tool as McpProtocolTool } from '@modelcontextprotocol/sdk/types.js';
 import { McpClientError, McpError } from './mcp-errors.js';
 import { assertMcpUrlAllowed } from './mcp-url.js';
+import { registerRunSecret } from './secret-registry.js';
 
 export interface McpToolDefinition {
   name: string;
@@ -63,6 +64,8 @@ export interface SelfhostMcpClient {
     callOptions?: { signal?: AbortSignal },
   ): Promise<McpInvocationResult>;
   close(): Promise<void>;
+  /** Register every credential value this client resolved for one run's scrubbing registry. */
+  registerSecretsForRun?(runId: string): void;
   readonly serverInfo?: { name?: string; version?: string };
   readonly closed: boolean;
 }
@@ -72,6 +75,8 @@ export type McpEnvResolver = (workspaceId: string, key: string) => Promise<strin
 export interface SelfhostMcpClientOptions {
   server: McpServerRecord;
   vault: SecretVaultPort;
+  /** Job that resolved this connection's credentials (registered for scrubbing). */
+  runId?: string;
   environment?: EnvironmentStorePort;
   /** Override env-variable resolution (tests / custom stores); defaults to `environment`. */
   resolveEnvValue?: McpEnvResolver;
@@ -1384,7 +1389,12 @@ export async function createSelfhostMcpClient(
         const hasAuth = Object.keys(staticHeaders).some((name) => name.toLowerCase() === 'authorization');
         if (hasAuth) return {};
         const token = await resolveAuthorization(server);
-        return token === null || token === '' ? {} : { Authorization: `Bearer ${token}` };
+        if (token === null || token === '') return {};
+        secrets.push(token);
+        if (options.runId !== undefined && options.runId !== '') {
+          registerRunSecret(options.runId, token);
+        }
+        return { Authorization: `Bearer ${token}` };
       };
     }
     transport = new McpRemoteTransport({
@@ -1396,6 +1406,14 @@ export async function createSelfhostMcpClient(
       secrets,
       ...(options.blockedPorts === undefined ? {} : { blockedPorts: options.blockedPorts }),
     });
+  }
+
+  const registerSecretsForRun = (runId: string): void => {
+    if (typeof runId !== 'string' || runId === '') return;
+    for (const secret of secrets) registerRunSecret(runId, secret);
+  };
+  if (options.runId !== undefined && options.runId !== '') {
+    registerSecretsForRun(options.runId);
   }
 
   let mcpClient: MCPClient | null = null;
@@ -1527,6 +1545,7 @@ export async function createSelfhostMcpClient(
       );
       return normalizeCallToolResult(result);
     },
+    registerSecretsForRun,
     close,
   };
 }

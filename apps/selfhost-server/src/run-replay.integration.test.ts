@@ -430,3 +430,139 @@ describe('orchestration durable replay (ba9abf0b regression)', () => {
     });
   });
 });
+
+/* ------------------------------------------------------------------ Issue #93 1A cache policy */
+
+function mcpSkillGraph(graphId: string, allowCache?: boolean): GraphIR {
+  const base = skillStep('s-mcp');
+  const mounted: StepNode = {
+    ...base,
+    mcpServers: [{ serverId: 'srv-a' }],
+    ...(allowCache === undefined ? {} : { allowCache }),
+  };
+  return {
+    graphId,
+    version: 1,
+    nodes: [artifactNode('a-in'), mounted, artifactNode('a-out')],
+    edges: [into('e-in', 'a-in', 's-mcp'), produced('e-out', 's-mcp', 'a-out')],
+    blackboardSchemaVersion: 1,
+  };
+}
+
+async function completeSingleMcpRun(
+  h: ReturnType<typeof makeHarness>,
+  runId: string,
+): Promise<void> {
+  const driver = new DurableStepDriver();
+  const trigger = {
+    name: 'secondloop/run.requested',
+    data: { runId, workspaceId: 'ws-replay' },
+  };
+  const first = await driver.invoke(h.handler, trigger);
+  expect(first).toBe('suspended');
+  const artifact: ArtifactEnvelope = {
+    artifactId: `artifact-${runId}`,
+    runId,
+    nodeId: 'a-out',
+    attempt: 1,
+    inputHash: 'pending',
+    type: 'markdown',
+    summary: `${runId} summary`,
+    storageUri: `sl://local/${runId}.md`,
+    sizeBytes: 12,
+  };
+  await h.durableRunner.runner.sendSandboxResult({
+    runId,
+    nodeId: 's-mcp',
+    attempt: 1,
+    idempotencyKey: `sandbox-result:${runId}:s-mcp:1`,
+    status: 'succeeded',
+    artifacts: [artifact],
+    usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+  });
+  const resultEvent = h.sentEvents.find(
+    (event) =>
+      event.name === 'secondloop/sandbox.result' &&
+      event.data['runId'] === runId &&
+      event.data['nodeId'] === 's-mcp',
+  );
+  expect(resultEvent).toBeDefined();
+  driver.delivered.push({ name: resultEvent!.name, data: resultEvent!.data });
+  const second = await driver.invoke(h.handler, trigger);
+  expect(second).toBe('completed');
+}
+
+describe('mounted-MCP skill cache policy (Issue #93 1A)', () => {
+  it('re-executes a mounted-MCP skill step live when allowCache is omitted', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = mcpSkillGraph('graph-mcp-default');
+      const run1 = `run-mcp-default-1-${randomUUID()}`;
+      await insertRun(sqlClient, run1, graph);
+      const h = makeHarness(db, sqlClient);
+      await completeSingleMcpRun(h, run1);
+      expect(h.dispatches).toEqual([{ nodeId: 's-mcp', attempt: 1 }]);
+
+      const run2 = `run-mcp-default-2-${randomUUID()}`;
+      await insertRun(sqlClient, run2, graph);
+      const driver = new DurableStepDriver();
+      const second = await driver.invoke(h.handler, {
+        name: 'secondloop/run.requested',
+        data: { runId: run2, workspaceId: 'ws-replay' },
+      });
+      expect(second).toBe('suspended');
+      expect(h.dispatches).toHaveLength(2);
+      expect(h.dispatches[1]).toEqual({ nodeId: 's-mcp', attempt: 1 });
+    });
+  });
+
+  it('re-executes live when allowCache is explicitly false', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = mcpSkillGraph('graph-mcp-no-cache', false);
+      const run1 = `run-mcp-false-1-${randomUUID()}`;
+      await insertRun(sqlClient, run1, graph);
+      const h = makeHarness(db, sqlClient);
+      await completeSingleMcpRun(h, run1);
+      expect(h.dispatches).toEqual([{ nodeId: 's-mcp', attempt: 1 }]);
+
+      const run2 = `run-mcp-false-2-${randomUUID()}`;
+      await insertRun(sqlClient, run2, graph);
+      const driver = new DurableStepDriver();
+      const second = await driver.invoke(h.handler, {
+        name: 'secondloop/run.requested',
+        data: { runId: run2, workspaceId: 'ws-replay' },
+      });
+      expect(second).toBe('suspended');
+      expect(h.dispatches).toHaveLength(2);
+    });
+  });
+
+  it('reuses the cache when allowCache is true and the input is unchanged', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = mcpSkillGraph('graph-mcp-cache', true);
+      const run1 = `run-mcp-cache-1-${randomUUID()}`;
+      await insertRun(sqlClient, run1, graph);
+      const h = makeHarness(db, sqlClient);
+      await completeSingleMcpRun(h, run1);
+      expect(h.dispatches).toEqual([{ nodeId: 's-mcp', attempt: 1 }]);
+      expect(h.recordedArtifacts).toHaveLength(1);
+
+      const run2 = `run-mcp-cache-2-${randomUUID()}`;
+      await insertRun(sqlClient, run2, graph);
+      const driver = new DurableStepDriver();
+      const second = await driver.invoke(h.handler, {
+        name: 'secondloop/run.requested',
+        data: { runId: run2, workspaceId: 'ws-replay' },
+      });
+      expect(second).toBe('completed');
+      expect(h.dispatches).toEqual([{ nodeId: 's-mcp', attempt: 1 }]);
+      expect(h.recordedArtifacts).toHaveLength(1);
+      const cacheReady = h.events.find(
+        (event) =>
+          event.runId === run2 &&
+          event.kind === 'artifact_ready' &&
+          event.payload['fromCache'] === true,
+      );
+      expect(cacheReady).toBeDefined();
+    });
+  });
+});

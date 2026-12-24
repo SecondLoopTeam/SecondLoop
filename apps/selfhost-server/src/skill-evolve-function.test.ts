@@ -2273,3 +2273,44 @@ describe('F1c rework: unlock convergence and brake boundaries', () => {
     });
   });
 });
+
+describe('mounted MCP evolution gates (Issue #93 P2-4)', () => {
+  it('skips the offline Gate 3 replay and still stages a proposal-only pending row', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      const base = graphWith(previousPackage());
+      const mcpGraph: GraphIR = {
+        ...base,
+        nodes: base.nodes.map((node) =>
+          node.nodeType === 'step' && node.id === 's-1'
+            ? { ...node, mcpServers: [{ serverId: 'srv-a' }] }
+            : node,
+        ),
+      };
+      const runnerCalls: SkillSelfTestRequest[] = [];
+      const failingRunner: SkillSelfTestRunner = {
+        async run(request) {
+          runnerCalls.push(request);
+          throw new Error('Gate 3 must be skipped for mounted MCP servers');
+        },
+      };
+      await withEvolveHarness(
+        { replies: [candidateReply()], graph: mcpGraph },
+        async ({ deps, db, request }) => {
+          const result = await executeSkillEvolution(deps, request, {
+            selfTestRunner: failingRunner,
+          });
+          expect(result.status).toBe('pending');
+          expect(result.proposalId).toBeTruthy();
+          expect(runnerCalls).toHaveLength(0);
+          const rows = await db.select().from(skillEvolutionProposals);
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.status).toBe('pending');
+          expect(rows[0]?.summary).toContain('外部 MCP');
+        },
+      );
+    } finally {
+      log.mockRestore();
+    }
+  });
+});

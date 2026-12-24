@@ -1230,6 +1230,8 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (body.mode === 'hard') {
       await deps.sandbox.abortJob(jobId);
       await deps.sandbox.killJob(jobId);
+      // Issue #93 P0-5: the killed container's MCP stdio children belong to this step only.
+      await releaseItemMcpStdio(deps, runId, nodeId, undefined).catch(() => undefined);
     } else {
       // Soft steer: queue it for the container's next poll. The job keeps running, so
       // the work already done is not thrown away.
@@ -4315,6 +4317,9 @@ async function finalizeAbortedNodeOnce(
       params.itemKey,
     )
     .catch(() => undefined);
+  // Issue #93 P0-5: timeout/abort/run-stop close-out releases this owner's MCP stdio children
+  // too; remote HTTP/SSE connections and other owners/items stay untouched.
+  await releaseItemMcpStdio(deps, runId, nodeId, params.itemKey).catch(() => undefined);
 
   // Re-read the log before publishing: the container may have finished normally during the
   // SIGTERM grace (its `artifact_ready` arrived after the snapshot this close-out started
@@ -4685,14 +4690,13 @@ async function loadRunModelCatalog(
 }
 
 /**
- * Release the MCP stdio children one finished sandbox item opened (Issue #93 #52 follow-up).
+ * Release the MCP stdio children one finished sandbox job/item opened (Issue #93).
  *
- * A list-fanout item that mounts MCP servers gets its own stdio child per `(workspace, server,
- * itemKey)`; left open until the whole job ends, the next queued item would wait its full job
- * for a bounded-pool slot. For an item job we close by `itemKey` (all of that item's servers —
- * exactly the isolated children it owns). A whole-step job shares `(workspace, server)` stdio
- * connections, so it cannot be closed by item key; instead we read the frozen step mounts and
- * release each server. Best-effort: a stale handle must never fail the result write.
+ * The runtime now isolates every stdio child by its owner
+ * `(workspace, server, runId, nodeId, itemKey ?? '__step__')`; `closeStdioForJob` closes only
+ * those owner-owned stdio children. It never calls the administrative `close(serverId)`, which
+ * would kill remote HTTP/SSE connections shared across runs and other owners' stdio children.
+ * Best-effort: a stale handle must never fail the result write or abort response.
  */
 async function releaseItemMcpStdio(
   deps: Dependencies,
@@ -4702,22 +4706,14 @@ async function releaseItemMcpStdio(
 ): Promise<void> {
   const execution = deps.mcpExecution;
   if (execution === undefined) return;
-  if (itemKey !== undefined && itemKey !== '') {
-    await execution.close(undefined, itemKey).catch(() => undefined);
-    return;
-  }
-  const rows = await deps.db
-    .select({ graph: runs.graphSnapshot })
-    .from(runs)
-    .where(and(eq(runs.workspaceId, deps.config.workspaceId), eq(runs.id, runId)))
-    .limit(1);
-  const graph = rows[0]?.graph as GraphIR | undefined;
-  if (graph === undefined) return;
-  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
-  if (node === undefined || node.nodeType !== 'step' || node.kind !== 'skill') return;
-  for (const mount of node.mcpServers ?? []) {
-    await execution.close(mount.serverId).catch(() => undefined);
-  }
+  if (typeof execution.closeStdioForJob !== 'function') return;
+  await execution
+    .closeStdioForJob({
+      runId,
+      nodeId,
+      ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
+    })
+    .catch(() => undefined);
 }
 
 /* ------------------------------------------------------- MCP reachability probe (Issue #89 R1) */

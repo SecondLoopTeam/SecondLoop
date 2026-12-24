@@ -78,6 +78,23 @@ const BROWSER_MCP_TIMEOUT_MS =
  * sandbox injected its endpoint and job token. Returns undefined when either env is empty,
  * so browser-only runs and local-tool runs keep their existing behaviour.
  */
+/**
+ * How long one `/api/mcp/gateway` request may take (Issue #93 P2-3).
+ *
+ * The gateway itself enforces each mounted server's `timeoutSec` on the actual tool call;
+ * a 30s transport default cut off runs whose server timeout is longer, or whose stdio pool
+ * is still queuing. This bound only has to outlast the gateway's own wait, so the default
+ * sits at five minutes and the sandbox can override it via the env var.
+ */
+export const DEFAULT_MCP_GATEWAY_TIMEOUT_MS = 5 * 60 * 1000;
+
+export function resolveMcpGatewayTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const configured = Number(env.SECONDLOOP_MCP_GATEWAY_TIMEOUT_MS ?? '');
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_MCP_GATEWAY_TIMEOUT_MS;
+}
+
 export async function connectMcpGateway(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<McpServerConnection | undefined> {
@@ -92,7 +109,9 @@ export async function connectMcpGateway(
     url: gatewayUrl,
     headers: { Authorization: `Bearer ${token}` },
   });
-  return connectMcpServer('mcp', transport);
+  return connectMcpServer('mcp', transport, {
+    requestTimeoutMs: resolveMcpGatewayTimeoutMs(env),
+  });
 }
 
 /**

@@ -647,7 +647,7 @@ describe('selfhost MCP gateway — fail-closed three layers on call_mcp_tool', (
     expect(calls).toEqual([]);
   });
 
-  it('enforces the same rules on the port when called with a scope, and skips scope adjudication without one', async () => {
+  it('enforces the same rules on the port when called with a scope, and still rejects forbidden names without one', async () => {
     const { port, calls } = buildHarness();
     const scope: McpGatewayScope = {
       workspaceId: 'ws-1',
@@ -676,6 +676,24 @@ describe('selfhost MCP gateway — fail-closed three layers on call_mcp_tool', (
     await expect(
       port.invoke({ ...baseRequest, serverId: 'srv-off', toolName: 'ping', arguments: {} }),
     ).rejects.toMatchObject({ code: 'mcp_server_disabled' });
+    // Forbidden administration tool names stay denied even when no scope is passed.
+    await expect(
+      port.invoke({
+        serverId: 'srv-a',
+        toolName: 'list_environment_variables',
+        arguments: {},
+        workspaceId: 'ws-1',
+      }),
+    ).rejects.toMatchObject({ code: 'mcp_gateway_scope_denied', statusCode: 403 });
+    // `mcp__<serverId>` is not a whole-server wildcard for allowedTools.
+    const wildcardScope: McpGatewayScope = {
+      workspaceId: 'ws-1',
+      servers: [{ serverId: 'srv-a', allowedTools: ['mcp__srv-a'] }],
+    };
+    await expect(
+      port.invoke(baseRequest, { scope: wildcardScope }),
+    ).rejects.toMatchObject({ code: 'mcp_gateway_scope_denied', statusCode: 403 });
+    expect(calls).toHaveLength(1);
   });
 
   it('passes the abort signal through to the execution adapter', async () => {
@@ -761,6 +779,42 @@ describe('selfhost MCP gateway — JSON Schema validation of call_mcp_tool argum
       labels: ['mcp'],
     });
   });
+
+  it('evaluates both anyOf and oneOf when a schema declares both', async () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        v: {
+          anyOf: [{ type: 'string' }, { type: 'number' }],
+          oneOf: [{ type: 'number', minimum: 10 }, { type: 'string', minLength: 2 }],
+        },
+      },
+      required: ['v'],
+    };
+    const servers: FakeServer[] = [
+      {
+        record: serverRecord({ id: 'srv-a', name: '组合校验' }),
+        tools: [tool('check', schema)],
+      },
+    ];
+    const { gateway, calls } = buildHarness({ servers });
+    const { token } = gateway.issueToken(claims());
+    const bad = await callMeta(gateway, token, 'call_mcp_tool', {
+      serverId: 'srv-a',
+      toolName: 'check',
+      arguments: { v: 'a' },
+    });
+    expect(bad.isError).toBe(true);
+    expect(resultText(bad)).toContain('oneOf');
+    expect(calls).toEqual([]);
+    const good = await callMeta(gateway, token, 'call_mcp_tool', {
+      serverId: 'srv-a',
+      toolName: 'check',
+      arguments: { v: 'ab' },
+    });
+    expect(good.isError).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
 });
 
 describe('selfhost MCP gateway — zero-key payload, scrubbing, events and truncation', () => {
@@ -799,17 +853,38 @@ describe('selfhost MCP gateway — zero-key payload, scrubbing, events and trunc
       expect(JSON.stringify(result)).not.toContain(CREDENTIAL);
       expect(calls[0]?.request.arguments).toMatchObject({ repo: CREDENTIAL });
 
-      expect(events).toHaveLength(1);
-      const event = events[0] as McpToolEvent;
-      expect(event.serverName).toBe('GitHub 工具');
-      expect(event.toolName).toBe('read_issue');
-      expect(event.isError).toBe(false);
-      expect(typeof event.durationMs).toBe('number');
-      expect(event.durationMs).toBeGreaterThanOrEqual(0);
-      expect(JSON.stringify(event)).not.toContain(CREDENTIAL);
-      expect(event.inputSummary).not.toContain('\n');
-      expect(event.outputSummary).not.toContain('\n');
-      expect(event.outputSummary).toContain('row-1');
+      expect(events).toHaveLength(2);
+      const startEvent = events.find((event) => event.phase === 'start') as McpToolEvent;
+      const finishEvent = events.find((event) => event.phase === 'finish') as McpToolEvent;
+      expect(startEvent).toMatchObject({
+        phase: 'start',
+        runId,
+        nodeId: 'node-1',
+        attempt: 1,
+        toolName: 'read_issue',
+        readOnlyHint: true,
+      });
+      expect(startEvent.toolCallId).toBeTruthy();
+      expect(startEvent.outputSummary).toBeUndefined();
+      expect(startEvent.durationMs).toBeUndefined();
+      expect(finishEvent).toMatchObject({
+        phase: 'finish',
+        runId,
+        nodeId: 'node-1',
+        attempt: 1,
+        toolCallId: startEvent.toolCallId,
+        serverName: 'GitHub 工具',
+        toolName: 'read_issue',
+        isError: false,
+      });
+      expect(typeof finishEvent.durationMs).toBe('number');
+      expect(finishEvent.durationMs).toBeGreaterThanOrEqual(0);
+      for (const event of [startEvent, finishEvent]) {
+        expect(JSON.stringify(event)).not.toContain(CREDENTIAL);
+        expect(event.inputSummary).not.toContain('\n');
+      }
+      expect(finishEvent.outputSummary).not.toContain('\n');
+      expect(finishEvent.outputSummary).toContain('row-1');
     } finally {
       clearRunSecrets(runId);
     }
@@ -838,8 +913,9 @@ describe('selfhost MCP gateway — zero-key payload, scrubbing, events and trunc
     expect(saveOutput).toHaveBeenCalledTimes(1);
     expect(saveOutput.mock.calls[0]?.[0]).toBe(longText);
     // The event summary stays redacted, single-line and bounded.
-    expect(events[0]?.outputSummary.length).toBeLessThan(300);
-    expect(events[0]?.outputSummary).not.toContain('\n');
+    const finishEvent = events.find((event) => event.phase === 'finish') as McpToolEvent;
+    expect(finishEvent.outputSummary?.length ?? 0).toBeLessThan(300);
+    expect(finishEvent.outputSummary).not.toContain('\n');
   });
 
   it('reports a tool failure as a Chinese isError result and still emits the event', async () => {
@@ -856,8 +932,33 @@ describe('selfhost MCP gateway — zero-key payload, scrubbing, events and trunc
     });
     expect(result.isError).toBe(true);
     expect(resultText(result)).toContain('权限不足');
-    expect(events[0]?.isError).toBe(true);
-    expect(events[0]?.outputSummary).toContain('权限不足');
+    expect(events).toHaveLength(2);
+    expect(events[0]?.phase).toBe('start');
+    const finishEvent = events.find((event) => event.phase === 'finish') as McpToolEvent;
+    expect(finishEvent.isError).toBe(true);
+    expect(finishEvent.outputSummary).toContain('权限不足');
+    expect(finishEvent.errorMessage).toContain('权限不足');
+  });
+
+  it('omits oversized structuredContent and notes the truncation in the text result', async () => {
+    const { gateway, events } = buildHarness({
+      handler: () => ({
+        content: [{ type: 'text', text: 'ok' }],
+        isError: false,
+        structured: { blob: 'x'.repeat(25_000) },
+      }),
+    });
+    const { token } = gateway.issueToken(claims({ runId: `run-structured-${Date.now()}` }));
+    const result = await callMeta(gateway, token, 'call_mcp_tool', {
+      serverId: 'srv-a',
+      toolName: 'read_issue',
+      arguments: { repo: 'secondloop', number: 93 },
+    });
+    expect(result.isError).toBe(false);
+    expect(result.structuredContent).toBeUndefined();
+    expect(resultText(result)).toContain('structuredContent truncated');
+    expect(resultText(result)).toContain('结构化结果');
+    expect(events.find((event) => event.phase === 'finish')?.outputSummary).toContain('structuredContent');
   });
 
   it('forwards the HTTP request abort signal into the port invoke call', async () => {

@@ -188,6 +188,14 @@ export function stepPurpose(node: StepNode, skill: SkillSummary | undefined): st
     return '这一步用一条轻量提示词处理上游输入。';
   }
   const description = skill?.description?.trim();
+  const mountCount = node.mcpServers?.length ?? 0;
+  if (node.kind === 'skill' && mountCount > 0) {
+    const mcpNote = `已挂载 ${String(mountCount)} 个 MCP 服务器，运行时按需组合调用这些服务器的工具`;
+    if (description !== undefined && description !== '') {
+      return `${description}（自主技能步骤，${mcpNote}）`;
+    }
+    return `这一步是自主技能步骤，${mcpNote}完成任务。`;
+  }
   if (description !== undefined && description !== '') return description;
   return '这一步使用技能包处理上游输入并产出结果。';
 }

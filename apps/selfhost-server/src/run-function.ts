@@ -156,6 +156,7 @@ export function createRunFunction(deps: Dependencies) {
           ? undefined
           : new Set(data.forceExecuteNodeIds);
 
+      let runSettled = false;
       try {
       const row = await step.run('load-run', async () => {
         const found = await deps.db.select().from(runs).where(eq(runs.id, runId)).limit(1);
@@ -230,12 +231,25 @@ export function createRunFunction(deps: Dependencies) {
       const mcpNoCacheNodeIds = graph.nodes
         .filter((node) => node.nodeType === 'step' && node.kind === 'mcp' && node.mcp?.noCache === true)
         .map((node) => node.id);
+      // Issue #93 1A: a Skill step that mounts external MCP servers also re-executes live by
+      // default (`allowCache` omitted/false). Only an explicit `allowCache: true` lets it reuse
+      // a cross-run cache row when its input hash is unchanged.
+      const liveMcpSkillNodeIds = graph.nodes
+        .filter(
+          (node) =>
+            node.nodeType === 'step' &&
+            node.kind === 'skill' &&
+            (node.mcpServers?.length ?? 0) > 0 &&
+            node.allowCache !== true,
+        )
+        .map((node) => node.id);
+      const forcedLiveNodeIds = [...new Set([...mcpNoCacheNodeIds, ...liveMcpSkillNodeIds])];
       const effectiveForceExecuteNodeIds =
-        mcpNoCacheNodeIds.length === 0 && forceExecuteNodeIds === undefined
+        forcedLiveNodeIds.length === 0 && forceExecuteNodeIds === undefined
           ? undefined
           : new Set<string>([
               ...(forceExecuteNodeIds === undefined ? [] : [...forceExecuteNodeIds]),
-              ...mcpNoCacheNodeIds,
+              ...forcedLiveNodeIds,
             ]);
 
       // Everything a durable replay needs to re-enter the item pipeline without losing the
@@ -761,8 +775,14 @@ export function createRunFunction(deps: Dependencies) {
           .where(and(eq(runs.id, runId), ne(runs.status, 'aborted')));
       });
 
+      runSettled = true;
       return { runId, status: result.status, executed: result.executed.length };
       } finally {
+        // Issue #93 P0-5: a settled run releases any stdio children still owned by it (never
+        // remote HTTP/SSE connections). Suspended replays keep them for the live containers.
+        if (runSettled) {
+          await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+        }
         // Issue #33 WP5: the run is over (succeeded, failed or threw) — drop every decrypted
         // plaintext it registered so nothing lingers in memory beyond the run.
         clearRunSecrets(runId);

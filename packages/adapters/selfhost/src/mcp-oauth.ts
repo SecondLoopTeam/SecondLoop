@@ -752,6 +752,11 @@ export function createMcpOAuthClient(options: McpOAuthClientOptions): McpOAuthCl
       const config = server.config;
       if (config.transport === 'stdio' || config.oauthConnectionId === undefined) return null;
       const connectionId = config.oauthConnectionId;
+      const refreshKey = `${server.workspaceId}\u0000${server.id}`;
+      // Single-flight first: a refresh already running for this server is the freshest
+      // authority, so entering callers join it before reading a stale rotating token.
+      const inFlightAtEntry = refreshInFlight.get(refreshKey);
+      if (inFlightAtEntry !== undefined) return inFlightAtEntry;
       const connection = await store.describe(server.workspaceId, connectionId);
       if (connection === null) {
         throw new McpOAuthError(
@@ -791,83 +796,123 @@ export function createMcpOAuthClient(options: McpOAuthClientOptions): McpOAuthCl
         (bundle.expires_at !== undefined && bundle.expires_at <= currentMs + 5000);
       if (!expired) return bundle.access_token;
 
-      const refreshKey = `${server.workspaceId}\u0000${server.id}`;
+      // Re-check after the async reads: another caller may have started (or already finished)
+      // a refresh while this caller was reading the old bundle.
       const existingRefresh = refreshInFlight.get(refreshKey);
       if (existingRefresh !== undefined) return existingRefresh;
 
-      const refreshTask: Promise<string> = (async (): Promise<string> => {
-        if (
-          bundle.refresh_token !== undefined &&
-          bundle.refresh_token !== '' &&
-          bundle.token_endpoint !== undefined &&
-          bundle.client_id !== undefined
-        ) {
-          try {
-            const form = new URLSearchParams({
-              grant_type: 'refresh_token',
-              refresh_token: bundle.refresh_token,
-              client_id: bundle.client_id,
-            });
-            if (bundle.client_secret !== undefined) form.set('client_secret', bundle.client_secret);
-            const refreshed = await exchangeToken(bundle.token_endpoint, form, 'OAuth 刷新令牌');
-            const nextAccess = typeof refreshed['access_token'] === 'string' ? refreshed['access_token'] : '';
-            if (nextAccess === '') throw new McpOAuthError('OAuth 刷新令牌失败：响应缺少 access_token。', 'mcp_oauth_refresh_failed', 401);
-            const nextRefresh =
-              typeof refreshed['refresh_token'] === 'string' && refreshed['refresh_token'] !== ''
-                ? refreshed['refresh_token']
-                : bundle.refresh_token;
-            const expiresIn =
-              typeof refreshed['expires_in'] === 'number' && Number.isFinite(refreshed['expires_in'])
-                ? refreshed['expires_in']
-                : undefined;
-            const nextExpiresAt = expiresIn === undefined ? undefined : currentMs + expiresIn * 1000;
-            const nextBundle: TokenBundle = {
-              ...bundle,
-              access_token: nextAccess,
-              refresh_token: nextRefresh,
-              ...(nextExpiresAt === undefined ? {} : { expires_at: nextExpiresAt }),
-              ...(typeof refreshed['scope'] === 'string' ? { scope: refreshed['scope'] } : {}),
-            };
-            await vault.put({
-              workspaceId: server.workspaceId,
-              vaultId: tokenVaultId,
-              value: JSON.stringify(nextBundle),
-            });
-            await store.save({
-              ...connection,
-              status: 'authorized',
-              ...(nextExpiresAt === undefined ? {} : { expiresAt: new Date(nextExpiresAt).toISOString() }),
-              updatedAt: new Date(currentMs).toISOString(),
-            });
-            return nextAccess;
-          } catch (error) {
-            await store.markStatus(server.workspaceId, connectionId, 'needs-auth').catch(() => undefined);
-            const message = error instanceof Error ? error.message : String(error);
+      let refreshTask: Promise<string> | undefined;
+      refreshTask = (async (): Promise<string> => {
+        try {
+          // Double-checked re-read against store/vault: if a concurrent refresh completed
+          // between this caller's first read and the slot registration, return its fresh
+          // access token instead of reusing the rotated (now invalid) refresh_token.
+          const latestConnection = await store.describe(server.workspaceId, connectionId);
+          const activeConnection = latestConnection ?? connection;
+          if (activeConnection.status === 'needs-auth') {
             throw new McpOAuthError(
-              `OAuth 自动续期失败，请在设置中心重新授权（${message}）。`,
-              'mcp_oauth_refresh_failed',
+              'OAuth 授权已失效，请在设置中心重新完成网页授权。',
+              'mcp_oauth_needs_auth',
               401,
             );
           }
+          const activeTokenVaultId = activeConnection.tokenVaultId ?? tokenVaultId;
+          const latestBundle = (await readBundle(server.workspaceId, activeTokenVaultId)) ?? bundle;
+          const refreshAt = now();
+          if (
+            activeConnection.status === 'authorized' &&
+            (latestBundle.expires_at === undefined ||
+              latestBundle.expires_at > refreshAt + 5000)
+          ) {
+            return latestBundle.access_token;
+          }
+          if (
+            latestBundle.refresh_token !== undefined &&
+            latestBundle.refresh_token !== '' &&
+            latestBundle.token_endpoint !== undefined &&
+            latestBundle.client_id !== undefined
+          ) {
+            try {
+              const form = new URLSearchParams({
+                grant_type: 'refresh_token',
+                refresh_token: latestBundle.refresh_token,
+                client_id: latestBundle.client_id,
+              });
+              if (latestBundle.client_secret !== undefined) {
+                form.set('client_secret', latestBundle.client_secret);
+              }
+              const refreshed = await exchangeToken(
+                latestBundle.token_endpoint,
+                form,
+                'OAuth 刷新令牌',
+              );
+              const nextAccess =
+                typeof refreshed['access_token'] === 'string' ? refreshed['access_token'] : '';
+              if (nextAccess === '') {
+                throw new McpOAuthError(
+                  'OAuth 刷新令牌失败：响应缺少 access_token。',
+                  'mcp_oauth_refresh_failed',
+                  401,
+                );
+              }
+              const nextRefresh =
+                typeof refreshed['refresh_token'] === 'string' &&
+                refreshed['refresh_token'] !== ''
+                  ? refreshed['refresh_token']
+                  : latestBundle.refresh_token;
+              const expiresIn =
+                typeof refreshed['expires_in'] === 'number' &&
+                Number.isFinite(refreshed['expires_in'])
+                  ? refreshed['expires_in']
+                  : undefined;
+              const nextExpiresAt = expiresIn === undefined ? undefined : refreshAt + expiresIn * 1000;
+              const nextBundle: TokenBundle = {
+                ...latestBundle,
+                access_token: nextAccess,
+                refresh_token: nextRefresh,
+                ...(nextExpiresAt === undefined ? {} : { expires_at: nextExpiresAt }),
+                ...(typeof refreshed['scope'] === 'string' ? { scope: refreshed['scope'] } : {}),
+              };
+              await vault.put({
+                workspaceId: server.workspaceId,
+                vaultId: activeTokenVaultId,
+                value: JSON.stringify(nextBundle),
+              });
+              await store.save({
+                ...activeConnection,
+                status: 'authorized',
+                ...(nextExpiresAt === undefined
+                  ? {}
+                  : { expiresAt: new Date(nextExpiresAt).toISOString() }),
+                updatedAt: new Date(refreshAt).toISOString(),
+              });
+              return nextAccess;
+            } catch (error) {
+              await store
+                .markStatus(server.workspaceId, connectionId, 'needs-auth')
+                .catch(() => undefined);
+              const message = error instanceof Error ? error.message : String(error);
+              throw new McpOAuthError(
+                `OAuth 自动续期失败，请在设置中心重新授权（${message}）。`,
+                'mcp_oauth_refresh_failed',
+                401,
+              );
+            }
+          }
+          await store
+            .markStatus(server.workspaceId, connectionId, 'needs-auth')
+            .catch(() => undefined);
+          throw new McpOAuthError(
+            'OAuth 授权已过期，请在设置中心重新完成网页授权。',
+            'mcp_oauth_expired',
+            401,
+          );
+        } finally {
+          if (refreshInFlight.get(refreshKey) === refreshTask) {
+            refreshInFlight.delete(refreshKey);
+          }
         }
-        await store.markStatus(server.workspaceId, connectionId, 'needs-auth').catch(() => undefined);
-        throw new McpOAuthError(
-          'OAuth 授权已过期，请在设置中心重新完成网页授权。',
-          'mcp_oauth_expired',
-          401,
-        );
       })();
-      // Clear the slot once the shared promise settles. The `.then(onSettled, onSettled)` form
-      // also marks any rejection as observed, so a failed refresh shared by concurrent callers
-      // never surfaces as an unhandled-rejection warning.
-      void refreshTask
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-        .then(() => {
-          if (refreshInFlight.get(refreshKey) === refreshTask) refreshInFlight.delete(refreshKey);
-        });
       refreshInFlight.set(refreshKey, refreshTask);
       return refreshTask;
     },

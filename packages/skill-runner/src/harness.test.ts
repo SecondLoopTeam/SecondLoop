@@ -225,6 +225,46 @@ describe('SkillHarness.create', () => {
     await harness.close();
   });
 
+  it.each([
+    ['empty allowedTools', SKILL_MD.replace('allowedTools:\n  - read_file\n', '')],
+    [
+      'non-empty allowedTools',
+      SKILL_MD.replace(
+        'allowedTools:\n  - read_file\n',
+        'allowedTools:\n  - read_file\n  - write_file\n',
+      ),
+    ],
+  ])('exposes all four MCP gateway meta-tools with %s (Issue #93 P0-1)', async (_label, skill) => {
+    await writeFile(join(skillDir, 'SKILL.md'), skill, 'utf8');
+    const metaToolNames = [
+      'list_mcp_servers',
+      'search_mcp_tools',
+      'get_mcp_tool_schema',
+      'call_mcp_tool',
+    ];
+    const connection: McpServerConnection = {
+      server: 'mcp',
+      client: { callTool: async () => ({ content: [] }), close: async () => {} } as unknown as McpClient,
+      tools: [
+        ...metaToolNames.map((name) => ({ name, inputSchema: {} })),
+        // The gateway exemption must not bypass the forbidden admin-tool guard.
+        { name: 'list_environment_variables', inputSchema: {} },
+      ] as McpToolDefinition[],
+    };
+
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      streamFn: fakeStreamFn(),
+      mcpConnections: [connection],
+    });
+
+    const expected = metaToolNames.map((name) => `mcp__mcp__${name}`);
+    expect(harness.agent.state.tools.map((tool) => tool.name)).toEqual(expected);
+    expect(harness.mcpContributed).toEqual({ mcp: expected });
+
+    await harness.close();
+  });
+
   it('prepares /workspace/input before the agent can be prompted', async () => {
     const harness = await SkillHarness.create({
       workspaceDir,

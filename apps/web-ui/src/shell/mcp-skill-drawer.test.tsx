@@ -354,7 +354,7 @@ describe('NodeDetailDrawer — 设置与指令 · 已挂载 MCP', () => {
       <NodeDetailDrawer {...baseProps(node, { onApplyDirect })} />,
     );
 
-    const toggle = container.querySelector<HTMLButtonElement>('[data-mcp-allow-cache]');
+    const toggle = container.querySelector<HTMLButtonElement>('[data-mcp-allow-cache] button');
     expect(toggle?.getAttribute('aria-checked')).toBe('false');
     expect(container.textContent).toContain('默认每次运行实时调用外部 MCP 工具');
 

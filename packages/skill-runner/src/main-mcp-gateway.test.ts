@@ -2,7 +2,11 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { LATEST_PROTOCOL_VERSION, type JsonRpcMessage } from '@earendil-works/pi-mcp';
 import { describe, expect, it } from 'vitest';
-import { connectMcpGateway } from './main.js';
+import {
+  DEFAULT_MCP_GATEWAY_TIMEOUT_MS,
+  connectMcpGateway,
+  resolveMcpGatewayTimeoutMs,
+} from './main.js';
 import { toAgentTools } from './mcp-tools.js';
 
 /**
@@ -142,6 +146,17 @@ describe('main MCP gateway connection', () => {
       await connection?.client.close();
       await gateway.close();
     }
+  });
+
+  it('uses a five-minute default request timeout and honours the env override (P2-3)', () => {
+    expect(DEFAULT_MCP_GATEWAY_TIMEOUT_MS).toBe(5 * 60 * 1000);
+    expect(resolveMcpGatewayTimeoutMs({})).toBe(DEFAULT_MCP_GATEWAY_TIMEOUT_MS);
+    expect(resolveMcpGatewayTimeoutMs({ SECONDLOOP_MCP_GATEWAY_TIMEOUT_MS: 'not-a-number' })).toBe(
+      DEFAULT_MCP_GATEWAY_TIMEOUT_MS,
+    );
+    expect(resolveMcpGatewayTimeoutMs({ SECONDLOOP_MCP_GATEWAY_TIMEOUT_MS: '900000' })).toBe(
+      900_000,
+    );
   });
 
   it('stays disabled when either env value is empty', async () => {

@@ -1,7 +1,6 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import {
   createDatabase,
   createDockerEngine,
@@ -1075,29 +1074,41 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   // signs under the independent `mcp-gateway` purpose subkey, so a browser/proxy token never
   // reaches it. `isJobActive` keeps an active job's token live past the TTL and revokes a
   // finished one immediately, matching the browser gateway.
-  const mcpOutputDir = join(config.workdirRoot, 'mcp-output');
-  const saveMcpOutput = async (
-    data: string | Uint8Array,
-    extension: string,
-  ): Promise<string> => {
-    await mkdir(mcpOutputDir, { recursive: true });
-    const safeExt = extension === '' ? '' : extension.startsWith('.') ? extension : `.${extension}`;
-    const filePath = join(
-      mcpOutputDir,
-      `mcp-output-${String(Date.now())}-${randomUUID().slice(0, 8)}${safeExt}`,
-    );
-    await writeFile(filePath, data);
-    return filePath;
-  };
   const mcpGateway = createSelfhostMcpGateway({
     signingSecret: config.signingSecret,
     port: createSelfhostMcpGatewayPort({ catalog: mcpCatalog, execution: mcpExecution }),
     isJobActive,
-    saveOutput: saveMcpOutput,
-    // Redacted single-line telemetry only; a listener failure never changes a tool result.
-    onToolEvent: (event) => {
+    // The gateway only inline-truncates oversized results; it never receives a saveOutput
+    // saver, so no host path is written into or exposed to the sandbox (Issue #93 P0-4).
+    onToolEvent: async (event) => {
+      // Redacted single-line telemetry only; a listener failure never changes a tool result.
+      try {
+        await eventBus.publish(event.runId, {
+          runId: event.runId,
+          nodeId: event.nodeId,
+          attempt: event.attempt,
+          ...(event.itemKey === undefined ? {} : { itemKey: event.itemKey }),
+          seq: 0,
+          ts: Date.now(),
+          kind: event.phase === 'start' ? 'mcp_tool_started' : 'mcp_tool_finished',
+          payload: {
+            toolCallId: event.toolCallId,
+            serverName: event.serverName,
+            toolName: event.toolName,
+            ...(event.readOnlyHint === undefined ? {} : { readOnlyHint: event.readOnlyHint }),
+            inputSummary: event.inputSummary,
+            ...(event.outputSummary === undefined ? {} : { outputSummary: event.outputSummary }),
+            ...(event.durationMs === undefined ? {} : { durationMs: event.durationMs }),
+            ...(event.isError === undefined ? {} : { isError: event.isError }),
+            ...(event.errorMessage === undefined ? {} : { errorMessage: event.errorMessage }),
+          },
+        });
+      } catch (error) {
+        // Observability must never break the tool call it observes.
+        console.error('[mcp] failed to publish tool event', error);
+      }
       console.log(
-        `[mcp] ${event.serverName === '' ? event.toolName : event.serverName} · ${event.toolName} ${event.isError ? '失败' : '成功'} ${String(Math.round(event.durationMs))}ms`,
+        `[mcp] ${event.serverName === '' ? event.toolName : event.serverName} · ${event.toolName} ${event.phase === 'start' ? '开始' : event.isError === true ? '失败' : '成功'}${event.durationMs === undefined ? '' : ` ${String(Math.round(event.durationMs))}ms`}`,
       );
     },
   });
@@ -1703,6 +1714,16 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
           itemKey,
         )
         .catch(() => undefined);
+      // Issue #93 P0-5: a stopped/timed-out step releases only its own stdio children.
+      if (typeof mcpExecution.closeStdioForJob === 'function') {
+        await mcpExecution
+          .closeStdioForJob({
+            runId: location.runId,
+            nodeId: location.nodeId,
+            ...(itemKey === undefined ? {} : { itemKey }),
+          })
+          .catch(() => undefined);
+      }
     },
     listBrowserSessions: () => browserGateway.listSessions(),
     setBrowserSessionStatus: async (sessionId, status) => {

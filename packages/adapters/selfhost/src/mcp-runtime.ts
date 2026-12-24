@@ -9,12 +9,14 @@
  * Issue #93 concurrency model:
  *
  * - Remote (`streamable_http` / `sse`) connections stay shared per `(workspace, server)`.
- * - A `stdio` server reached by an item-scoped job (`request.itemKey` present) gets its own
- *   child per `(workspace, server, itemKey)`, so two list items can never cross over a shared
- *   stdin/stdout session.
+ * - A `stdio` server reached by a job gets its own child per owner
+ *   `(workspace, server, runId, nodeId, itemKey ?? '__step__')`, so two runs, two nodes or
+ *   two list items can never cross over a shared stdin/stdout session.
  * - Live `stdio` children are bounded by `SECONDLOOP_MCP_STDIO_POOL_MAX` (default 4). A
  *   connection beyond the cap waits in a FIFO queue until another child closes; the wait
- *   honours the caller's `AbortSignal`. `close()` (job teardown) releases the slots.
+ *   honours the caller's `AbortSignal`. `closeStdioForJob` / `closeStdioForRun` release only
+ *   the caller-owned stdio children (never shared HTTP/SSE connections or another owner's
+ *   stdio child), while the administrative `close(serverId?)` still tears a whole server down.
  */
 import type {
   EnvironmentStorePort,
@@ -49,7 +51,17 @@ export function resolveMcpStdioPoolMax(raw: unknown): number {
   return Number.isInteger(value) && value >= 1 ? value : DEFAULT_MCP_STDIO_POOL_MAX;
 }
 
+export interface McpJobOwner {
+  runId: string;
+  nodeId: string;
+  /** Absent / empty for a whole-step job (`__step__` in the connection key). */
+  itemKey?: string;
+}
+
 export interface McpConnectOptions {
+  /** Job owner identity; scopes an isolated stdio child when present (Issue #93). */
+  runId?: string;
+  nodeId?: string;
   /** Per-item identity (Issue #52 stage B); scopes an isolated stdio child when present. */
   itemKey?: string;
   /** Cancels waiting for a pool slot (and surfaces as `mcp_cancelled`). */
@@ -82,18 +94,35 @@ export interface SelfhostMcpExecutionAdapter extends McpExecutionAdapter {
   connect(server: McpServerRecord, options?: McpConnectOptions): Promise<SelfhostMcpClient>;
   call(request: McpInvocationRequest, options?: McpExecutionCallOptions): Promise<McpInvocationResult>;
   /**
-   * Close connections: all of them, every connection of one server, or (when `itemKey` is
-   * given) the isolated stdio child of one item. Preserves the `close(serverId?)` contract.
+   * Administrative close: all connections, every connection of one server, or (when
+   * `itemKey` is given) one legacy item-scoped connection. Preserves the `close(serverId?)`
+   * contract used by server delete/disable.
    */
   close(serverId?: string, itemKey?: string): Promise<void>;
+  /**
+   * Close ONLY the stdio children owned by one job/item (never shared HTTP/SSE connections
+   * and never another owner's stdio child). Matches the owner key built from
+   * `(runId, nodeId, itemKey ?? '__step__')`.
+   */
+  closeStdioForJob(owner: McpJobOwner, serverId?: string): Promise<void>;
+  /** Close every stdio child owned by a finished/aborted run (never remote HTTP/SSE). */
+  closeStdioForRun(runId: string): Promise<void>;
+}
+
+interface JobOwnerIdentity {
+  runId: string;
+  nodeId: string;
+  itemKey?: string;
 }
 
 interface CachedConnection {
-  /** Map key: `(workspace, server)` for shared connections, plus `itemKey` for stdio items. */
+  /** Map key: `(workspace, server)`, legacy item key, or the owner-level stdio key. */
   key: string;
   workspaceId: string;
   serverId: string;
   itemKey?: string;
+  owner?: JobOwnerIdentity;
+  isStdio: boolean;
   version: number;
   updatedAt?: string;
   oauthConnectionId?: string;
@@ -101,6 +130,21 @@ interface CachedConnection {
   holdsStdioSlot: boolean;
   client: SelfhostMcpClient;
   closePromise: Promise<void> | null;
+}
+
+interface InFlightConnection {
+  key: string;
+  workspaceId: string;
+  serverId: string;
+  itemKey?: string;
+  owner?: JobOwnerIdentity;
+  isStdio: boolean;
+  controller: AbortController;
+  cancelled: boolean;
+  settled: boolean;
+  /** Number of connect() callers currently awaiting this creation. */
+  waiters: number;
+  promise: Promise<SelfhostMcpClient>;
 }
 
 interface StdioSlotWaiter {
@@ -114,13 +158,59 @@ function cancelledError(): McpClientError {
   return new McpClientError('MCP 调用已取消。', 'mcp_cancelled', 499);
 }
 
+function normalizedItemKey(itemKey: string | undefined): string | undefined {
+  return itemKey === undefined || itemKey === '' ? undefined : itemKey;
+}
+
+function ownerKeyOf(workspaceId: string, serverId: string, owner: JobOwnerIdentity): string {
+  return `${workspaceId}\u0000${serverId}\u0000owner\u0000${owner.runId}\u0000${owner.nodeId}\u0000${owner.itemKey ?? '__step__'}`;
+}
+
+function normalizeOwner(options: McpConnectOptions): JobOwnerIdentity | undefined {
+  if (
+    typeof options.runId !== 'string' ||
+    options.runId === '' ||
+    typeof options.nodeId !== 'string' ||
+    options.nodeId === ''
+  ) {
+    return undefined;
+  }
+  const itemKey = normalizedItemKey(options.itemKey);
+  return {
+    runId: options.runId,
+    nodeId: options.nodeId,
+    ...(itemKey === undefined ? {} : { itemKey }),
+  };
+}
+
+function normalizeOwnerInput(owner: McpJobOwner): JobOwnerIdentity {
+  const itemKey = normalizedItemKey(owner.itemKey);
+  return {
+    runId: owner.runId,
+    nodeId: owner.nodeId,
+    ...(itemKey === undefined ? {} : { itemKey }),
+  };
+}
+
+function ownerMatches(
+  entryOwner: JobOwnerIdentity | undefined,
+  target: JobOwnerIdentity,
+): boolean {
+  return (
+    entryOwner !== undefined &&
+    entryOwner.runId === target.runId &&
+    entryOwner.nodeId === target.nodeId &&
+    (entryOwner.itemKey ?? '') === (target.itemKey ?? '')
+  );
+}
+
 export function createSelfhostMcpExecutionAdapter(
   options: SelfhostMcpExecutionAdapterOptions,
 ): SelfhostMcpExecutionAdapter {
   const { store, vault } = options;
   const connections = new Map<string, CachedConnection>();
-  /** In-flight connect per connection key: two concurrent calls share one spawn. */
-  const connecting = new Map<string, Promise<SelfhostMcpClient>>();
+  /** In-flight connects per connection key: two concurrent calls share one spawn. */
+  const connecting = new Map<string, InFlightConnection>();
   const stdioPoolMax = resolveMcpStdioPoolMax(
     options.stdioPoolMax ?? process.env['SECONDLOOP_MCP_STDIO_POOL_MAX'],
   );
@@ -178,17 +268,33 @@ export function createSelfhostMcpExecutionAdapter(
 
   const sharedKey = (workspaceId: string, serverId: string): string =>
     `${workspaceId}\u0000${serverId}`;
-  const itemKeyOf = (workspaceId: string, serverId: string, itemKey: string): string =>
+  const legacyItemKeyOf = (workspaceId: string, serverId: string, itemKey: string): string =>
     `${workspaceId}\u0000${serverId}\u0000item\u0000${itemKey}`;
-  const scopedItemKey = (server: McpServerRecord, itemKey?: string): string | undefined =>
-    server.config.transport === 'stdio' && itemKey !== undefined && itemKey !== ''
-      ? itemKey
-      : undefined;
-  const connectionKeyFor = (server: McpServerRecord, itemKey?: string): string => {
-    const scoped = scopedItemKey(server, itemKey);
-    return scoped === undefined
-      ? sharedKey(server.workspaceId, server.id)
-      : itemKeyOf(server.workspaceId, server.id, scoped);
+
+  interface ConnectionIdentity {
+    key: string;
+    owner?: JobOwnerIdentity;
+    itemKey?: string;
+  }
+
+  const connectionIdentityFor = (
+    server: McpServerRecord,
+    connectOptions: McpConnectOptions,
+  ): ConnectionIdentity => {
+    if (server.config.transport !== 'stdio') {
+      return { key: sharedKey(server.workspaceId, server.id) };
+    }
+    const owner = normalizeOwner(connectOptions);
+    if (owner !== undefined) {
+      return { key: ownerKeyOf(server.workspaceId, server.id, owner), owner };
+    }
+    // Legacy/direct callers without a full job owner keep the older isolation shape so
+    // preflight probes and direct adapter tests still work.
+    const itemKey = normalizedItemKey(connectOptions.itemKey);
+    if (itemKey !== undefined) {
+      return { key: legacyItemKeyOf(server.workspaceId, server.id, itemKey), itemKey };
+    }
+    return { key: sharedKey(server.workspaceId, server.id) };
   };
 
   /* ---------------------------------------------------------------- cache lifecycle */
@@ -206,15 +312,130 @@ export function createSelfhostMcpExecutionAdapter(
     return entry.closePromise;
   };
 
+  const cancelInFlight = (entry: InFlightConnection): void => {
+    entry.cancelled = true;
+    if (!entry.controller.signal.aborted) entry.controller.abort();
+    if (connecting.get(entry.key) === entry) connecting.delete(entry.key);
+  };
+
+  async function waitForInFlight(
+    entry: InFlightConnection,
+    signal: AbortSignal | undefined,
+    cancelWhenNoWaiters: boolean,
+  ): Promise<SelfhostMcpClient> {
+    if (signal?.aborted === true) throw cancelledError();
+    entry.waiters += 1;
+    let abortHandler: (() => void) | undefined;
+    let abortPromise: Promise<never> | undefined;
+    if (signal !== undefined) {
+      abortPromise = new Promise<never>((_resolve, reject) => {
+        abortHandler = () => reject(cancelledError());
+        signal.addEventListener('abort', abortHandler, { once: true });
+      });
+      // The race may be won by the creation promise; mark the abort rejection observed.
+      abortPromise.catch(() => undefined);
+    }
+    try {
+      if (abortPromise === undefined) return await entry.promise;
+      return await Promise.race([entry.promise, abortPromise]);
+    } finally {
+      entry.waiters = Math.max(0, entry.waiters - 1);
+      if (signal !== undefined && abortHandler !== undefined) {
+        signal.removeEventListener('abort', abortHandler);
+      }
+      if (
+        cancelWhenNoWaiters &&
+        entry.waiters === 0 &&
+        !entry.settled &&
+        connecting.get(entry.key) === entry
+      ) {
+        cancelInFlight(entry);
+      }
+    }
+  }
+
+  async function createConnection(
+    server: McpServerRecord,
+    identity: ConnectionIdentity,
+    entry: InFlightConnection,
+    runId: string | undefined,
+  ): Promise<SelfhostMcpClient> {
+    const usesPoolSlot = server.config.transport === 'stdio';
+    let slotHeld = false;
+    let client: SelfhostMcpClient | undefined;
+    const releaseSlot = (): void => {
+      if (!slotHeld) return;
+      slotHeld = false;
+      releaseStdioSlot();
+    };
+    const oauthConnectionId =
+      server.config.transport === 'stdio' ? undefined : server.config.oauthConnectionId;
+    try {
+      if (usesPoolSlot) {
+        await acquireStdioSlot(entry.controller.signal);
+        slotHeld = true;
+      }
+      if (entry.cancelled || entry.controller.signal.aborted) throw cancelledError();
+      client = await createSelfhostMcpClient({
+        server,
+        vault,
+        ...(runId === undefined || runId === '' ? {} : { runId }),
+        ...(options.environment === undefined ? {} : { environment: options.environment }),
+        ...(options.resolveEnvValue === undefined ? {} : { resolveEnvValue: options.resolveEnvValue }),
+        ...(options.resolveAuthorizationHeader === undefined
+          ? {}
+          : { resolveAuthorizationHeader: options.resolveAuthorizationHeader }),
+        ...(options.blockedPorts === undefined ? {} : { blockedPorts: options.blockedPorts }),
+        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+        ...(options.spawnEnv === undefined ? {} : { spawnEnv: options.spawnEnv }),
+        ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
+        ...(options.defaultTimeoutSec === undefined
+          ? {}
+          : { defaultTimeoutSec: options.defaultTimeoutSec }),
+      });
+      if (entry.cancelled || entry.controller.signal.aborted) throw cancelledError();
+      if (client.closed) {
+        throw new McpClientError(
+          'MCP 连接已关闭，请重试或在设置中心重新测试连接。',
+          'mcp_connection_closed',
+          502,
+        );
+      }
+      // A close* that raced the spawn already removed this entry from `connecting`; never
+      // write the late client back into the cache (that would strand its pool slot).
+      if (entry.cancelled || connecting.get(entry.key) !== entry) throw cancelledError();
+      connections.set(entry.key, {
+        key: entry.key,
+        workspaceId: server.workspaceId,
+        serverId: server.id,
+        ...(identity.itemKey === undefined ? {} : { itemKey: identity.itemKey }),
+        ...(identity.owner === undefined ? {} : { owner: identity.owner }),
+        isStdio: usesPoolSlot,
+        version: server.version,
+        ...(server.updatedAt === undefined ? {} : { updatedAt: server.updatedAt }),
+        ...(oauthConnectionId === undefined ? {} : { oauthConnectionId }),
+        holdsStdioSlot: usesPoolSlot,
+        client,
+        closePromise: null,
+      });
+      // The connection entry now owns the stdio slot and releases it through `closeEntry`.
+      slotHeld = false;
+      return client;
+    } catch (error) {
+      if (client !== undefined) await client.close().catch(() => undefined);
+      releaseSlot();
+      if (entry.cancelled || entry.controller.signal.aborted) throw cancelledError();
+      throw error;
+    }
+  }
+
   async function connect(
     server: McpServerRecord,
     connectOptions: McpConnectOptions = {},
   ): Promise<SelfhostMcpClient> {
-    const itemKey = scopedItemKey(server, connectOptions.itemKey);
-    const key =
-      itemKey === undefined
-        ? sharedKey(server.workspaceId, server.id)
-        : itemKeyOf(server.workspaceId, server.id, itemKey);
+    if (connectOptions.signal?.aborted === true) throw cancelledError();
+    const identity = connectionIdentityFor(server, connectOptions);
+    const key = identity.key;
     const oauthConnectionId =
       server.config.transport === 'stdio' ? undefined : server.config.oauthConnectionId;
     const existing = connections.get(key);
@@ -229,63 +450,41 @@ export function createSelfhostMcpExecutionAdapter(
       }
       await closeEntry(existing);
     }
-    const inFlight = connecting.get(key);
-    if (inFlight !== undefined) return inFlight;
-
-    const creation = (async (): Promise<SelfhostMcpClient> => {
-      const usesPoolSlot = server.config.transport === 'stdio';
-      if (usesPoolSlot) await acquireStdioSlot(connectOptions.signal);
-      if (connectOptions.signal?.aborted === true) {
-        if (usesPoolSlot) releaseStdioSlot();
-        throw cancelledError();
-      }
-      let client: SelfhostMcpClient;
-      try {
-        client = await createSelfhostMcpClient({
-          server,
-          vault,
-          ...(options.environment === undefined ? {} : { environment: options.environment }),
-          ...(options.resolveEnvValue === undefined ? {} : { resolveEnvValue: options.resolveEnvValue }),
-          ...(options.resolveAuthorizationHeader === undefined
-            ? {}
-            : { resolveAuthorizationHeader: options.resolveAuthorizationHeader }),
-          ...(options.blockedPorts === undefined ? {} : { blockedPorts: options.blockedPorts }),
-          ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-          ...(options.spawnEnv === undefined ? {} : { spawnEnv: options.spawnEnv }),
-          ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
-          ...(options.defaultTimeoutSec === undefined
-            ? {}
-            : { defaultTimeoutSec: options.defaultTimeoutSec }),
-        });
-      } catch (error) {
-        if (usesPoolSlot) releaseStdioSlot();
-        throw error;
-      }
-      if (client.closed) {
-        if (usesPoolSlot) releaseStdioSlot();
-        throw new McpClientError('MCP 连接已关闭，请重试或在设置中心重新测试连接。', 'mcp_connection_closed', 502);
-      }
-      connections.set(key, {
+    let entry = connecting.get(key);
+    if (entry === undefined) {
+      const controller = new AbortController();
+      const created: InFlightConnection = {
         key,
         workspaceId: server.workspaceId,
         serverId: server.id,
-        ...(itemKey === undefined ? {} : { itemKey }),
-        version: server.version,
-        ...(server.updatedAt === undefined ? {} : { updatedAt: server.updatedAt }),
-        ...(oauthConnectionId === undefined ? {} : { oauthConnectionId }),
-        holdsStdioSlot: usesPoolSlot,
-        client,
-        closePromise: null,
+        ...(identity.itemKey === undefined ? {} : { itemKey: identity.itemKey }),
+        ...(identity.owner === undefined ? {} : { owner: identity.owner }),
+        isStdio: server.config.transport === 'stdio',
+        controller,
+        cancelled: false,
+        settled: false,
+        waiters: 0,
+        promise: undefined as unknown as Promise<SelfhostMcpClient>,
+      };
+      const creation = createConnection(
+        server,
+        identity,
+        created,
+        connectOptions.runId,
+      ).finally(() => {
+        created.settled = true;
+        if (connecting.get(key) === created) connecting.delete(key);
       });
-      return client;
-    })();
-
-    connecting.set(key, creation);
-    try {
-      return await creation;
-    } finally {
-      if (connecting.get(key) === creation) connecting.delete(key);
+      // Keep a late rejection observed when every caller aborted and stopped awaiting it.
+      creation.catch(() => undefined);
+      created.promise = creation;
+      connecting.set(key, created);
+      entry = created;
     }
+    // Shared remote connections are never bound to one caller's AbortSignal: each caller
+    // races its own signal against the shared creation. Stdio owners cancel the creation only
+    // when every waiter has aborted (no one is waiting for that child anymore).
+    return waitForInFlight(entry, connectOptions.signal, entry.isStdio);
   }
 
   const adapter: SelfhostMcpExecutionAdapter = {
@@ -321,6 +520,12 @@ export function createSelfhostMcpExecutionAdapter(
       let client: SelfhostMcpClient;
       try {
         client = await connect(server, {
+          ...(request.runId === undefined || request.runId === ''
+            ? {}
+            : { runId: request.runId }),
+          ...(request.nodeId === undefined || request.nodeId === ''
+            ? {}
+            : { nodeId: request.nodeId }),
           ...(request.itemKey === undefined || request.itemKey === ''
             ? {}
             : { itemKey: request.itemKey }),
@@ -335,7 +540,18 @@ export function createSelfhostMcpExecutionAdapter(
         });
       }
       try {
-        return await client.callTool(request, signal === undefined ? undefined : { signal });
+        if (request.runId !== undefined && request.runId !== '') {
+          client.registerSecretsForRun?.(request.runId);
+        }
+        try {
+          return await client.callTool(request, signal === undefined ? undefined : { signal });
+        } finally {
+          // Dynamic OAuth tokens are resolved during the call; register everything the client
+          // holds for this run before its result/error reaches the scrubbing boundary.
+          if (request.runId !== undefined && request.runId !== '') {
+            client.registerSecretsForRun?.(request.runId);
+          }
+        }
       } catch (error) {
         if (error instanceof McpError && error.code === 'mcp_cancelled') throw error;
         if (signal?.aborted === true) throw cancelledError();
@@ -348,7 +564,7 @@ export function createSelfhostMcpExecutionAdapter(
             await options.onUnauthorized(server).catch(() => undefined);
           }
         }
-        const entry = connections.get(connectionKeyFor(server, request.itemKey));
+        const entry = connections.get(connectionIdentityFor(server, request).key);
         if (entry !== undefined) await closeEntry(entry);
         throw error;
       }
@@ -360,8 +576,55 @@ export function createSelfhostMcpExecutionAdapter(
           (serverId === undefined || entry.serverId === serverId) &&
           (itemKey === undefined || entry.itemKey === itemKey),
       );
+      for (const inFlight of [...connecting.values()]) {
+        if (
+          (serverId === undefined || inFlight.serverId === serverId) &&
+          (itemKey === undefined || inFlight.itemKey === itemKey)
+        ) {
+          cancelInFlight(inFlight);
+        }
+      }
       await Promise.all(entries.map((entry) => closeEntry(entry)));
       if (serverId === undefined && itemKey === undefined) killAllMcpStdioProcessGroups();
+    },
+
+    async closeStdioForJob(owner: McpJobOwner, serverId?: string): Promise<void> {
+      const target = normalizeOwnerInput(owner);
+      const entries = [...connections.values()].filter(
+        (entry) =>
+          entry.isStdio &&
+          ownerMatches(entry.owner, target) &&
+          (serverId === undefined || entry.serverId === serverId),
+      );
+      const inFlights = [...connecting.values()].filter(
+        (entry) =>
+          entry.isStdio &&
+          ownerMatches(entry.owner, target) &&
+          (serverId === undefined || entry.serverId === serverId),
+      );
+      await Promise.all([
+        ...entries.map((entry) => closeEntry(entry)),
+        ...inFlights.map((entry) => {
+          cancelInFlight(entry);
+          return entry.promise.catch(() => undefined);
+        }),
+      ]);
+    },
+
+    async closeStdioForRun(runId: string): Promise<void> {
+      const entries = [...connections.values()].filter(
+        (entry) => entry.isStdio && entry.owner?.runId === runId,
+      );
+      const inFlights = [...connecting.values()].filter(
+        (entry) => entry.isStdio && entry.owner?.runId === runId,
+      );
+      await Promise.all([
+        ...entries.map((entry) => closeEntry(entry)),
+        ...inFlights.map((entry) => {
+          cancelInFlight(entry);
+          return entry.promise.catch(() => undefined);
+        }),
+      ]);
     },
   };
 

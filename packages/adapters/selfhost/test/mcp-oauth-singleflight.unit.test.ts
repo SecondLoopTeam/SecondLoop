@@ -229,4 +229,73 @@ describe('MCP OAuth single-flight refresh (Issue #93)', () => {
     );
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('double-checks store/vault inside refreshTask so a stale-read caller never refreshes twice', async () => {
+    const nowMs = 1_800_000_000_000;
+    const vault = new MemoryVault();
+    await vault.put({
+      workspaceId: WORKSPACE_ID,
+      vaultId: TOKEN_VAULT_ID,
+      value: bundleFor(nowMs - 5_000),
+    });
+    const store = new MemoryOAuthStore({
+      connectionId: CONNECTION_ID,
+      workspaceId: WORKSPACE_ID,
+      serverId: SERVER_ID,
+      status: 'authorized',
+      tokenVaultId: TOKEN_VAULT_ID,
+      expiresAt: new Date(nowMs - 5_000).toISOString(),
+    });
+
+    let getCalls = 0;
+    let markSecondRead: () => void = () => undefined;
+    const secondReadStarted = new Promise<void>((resolve) => {
+      markSecondRead = resolve;
+    });
+    let releaseSecondRead: () => void = () => undefined;
+    const secondReadGate = new Promise<void>((resolve) => {
+      releaseSecondRead = resolve;
+    });
+    const originalGet = vault.get.bind(vault);
+    vault.get = async (workspaceId, vaultId) => {
+      getCalls += 1;
+      const call = getCalls;
+      const value = await originalGet(workspaceId, vaultId);
+      if (call === 2) {
+        markSecondRead();
+        await secondReadGate;
+      }
+      return value;
+    };
+
+    const fetchSpy = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return new Response(
+        JSON.stringify({
+          access_token: 'access-new',
+          refresh_token: 'refresh-new',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    const oauth = createMcpOAuthClient({
+      vault,
+      store,
+      fetch: fetchSpy as unknown as typeof fetch,
+      now: () => nowMs,
+      blockedPorts: [],
+    });
+    const server = serverRecord();
+
+    const first = oauth.resolveAuthorizationHeader(server);
+    const second = oauth.resolveAuthorizationHeader(server);
+    await secondReadStarted;
+    expect(await first).toBe('access-new');
+    releaseSecondRead();
+    expect(await second).toBe('access-new');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(store.saves).toBe(1);
+  });
 });

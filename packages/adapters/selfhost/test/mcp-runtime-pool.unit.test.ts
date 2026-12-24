@@ -106,12 +106,19 @@ function stdioServer(id = 'srv-stdio'): McpServerRecord {
   };
 }
 
-function requestFor(serverId: string, toolName: string, itemKey?: string): McpInvocationRequest {
+function requestFor(
+  serverId: string,
+  toolName: string,
+  itemKey?: string,
+  owner: { runId?: string; nodeId?: string } = {},
+): McpInvocationRequest {
   return {
     serverId,
     toolName,
     arguments: {},
     workspaceId: 'ws-1',
+    runId: owner.runId ?? 'run-1',
+    nodeId: owner.nodeId ?? 'node-1',
     ...(itemKey === undefined ? {} : { itemKey }),
   };
 }
@@ -204,7 +211,7 @@ describe('selfhost MCP stdio pool (Issue #93)', () => {
     expect(settled).toBe(false);
 
     // Closing item-1's connection releases one slot and wakes the queued item.
-    await adapter.close('srv-stdio', 'item-1');
+    await adapter.closeStdioForJob({ runId: 'run-1', nodeId: 'node-1', itemKey: 'item-1' });
     expect(await waitForDead(pid1)).toBe(true);
     const third = await withTimeout(thirdPromise, 8000, 'queued item-3 call');
     const pid3 = resultPid(third);
@@ -259,6 +266,70 @@ describe('selfhost MCP stdio pool (Issue #93)', () => {
     controller.abort();
     await assertion;
     expect(isAlive(pid1)).toBe(true);
+  });
+
+  it('isolates the same itemKey across two runs and closeStdioForJob kills only its own owner', async () => {
+    const adapter = createAdapter(stdioServer());
+    const pidA = resultPid(
+      await adapter.call(
+        requestFor('srv-stdio', 'pid', 'item-1', { runId: 'run-a', nodeId: 'node-1' }),
+      ),
+    );
+    const pidB = resultPid(
+      await adapter.call(
+        requestFor('srv-stdio', 'pid', 'item-1', { runId: 'run-b', nodeId: 'node-1' }),
+      ),
+    );
+    expect(pidB).not.toBe(pidA);
+    expect(isAlive(pidA)).toBe(true);
+    expect(isAlive(pidB)).toBe(true);
+
+    await adapter.closeStdioForJob({ runId: 'run-a', nodeId: 'node-1', itemKey: 'item-1' });
+    expect(await waitForDead(pidA)).toBe(true);
+    expect(isAlive(pidB)).toBe(true);
+    // The surviving run still reuses its own child.
+    expect(
+      resultPid(
+        await adapter.call(
+          requestFor('srv-stdio', 'pid', 'item-1', { runId: 'run-b', nodeId: 'node-1' }),
+        ),
+      ),
+    ).toBe(pidB);
+  });
+
+  it('cancels an in-flight connecting owner on close without leaking a pool slot', async () => {
+    process.env['SECONDLOOP_MCP_STDIO_POOL_MAX'] = '1';
+    const adapter = createAdapter(stdioServer());
+    const pid1 = resultPid(
+      await adapter.call(
+        requestFor('srv-stdio', 'pid', 'item-1', { runId: 'run-1', nodeId: 'node-1' }),
+      ),
+    );
+
+    const queued = adapter.call(
+      requestFor('srv-stdio', 'pid', 'item-2', { runId: 'run-1', nodeId: 'node-1' }),
+    );
+    const queuedRejected = expect(queued).rejects.toSatisfy(
+      (error: unknown) => error instanceof McpError && error.code === 'mcp_cancelled',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await adapter.closeStdioForJob({ runId: 'run-1', nodeId: 'node-1', itemKey: 'item-2' });
+    await queuedRejected;
+
+    // Releasing the holder frees the only slot; a new owner spawns instead of waiting forever.
+    await adapter.closeStdioForJob({ runId: 'run-1', nodeId: 'node-1', itemKey: 'item-1' });
+    expect(await waitForDead(pid1)).toBe(true);
+    const pid3 = resultPid(
+      await withTimeout(
+        adapter.call(
+          requestFor('srv-stdio', 'pid', 'item-3', { runId: 'run-1', nodeId: 'node-1' }),
+        ),
+        8000,
+        'post-cancel stdio call',
+      ),
+    );
+    expect(pid3).not.toBe(pid1);
+    expect(isAlive(pid3)).toBe(true);
   });
 });
 
@@ -368,6 +439,111 @@ describe('selfhost MCP runtime — HTTP transports stay shared across items (Iss
     expect((first.content[0] as { text?: string }).text).toBe('echo:one');
     expect((second.content[0] as { text?: string }).text).toBe('echo:two');
     // One shared remote client: initialized exactly once for both item keys.
+    expect(initializeCalls).toBe(1);
+
+    // Closing a job's stdio owner must never affect the shared HTTP/SSE connection.
+    await adapter.closeStdioForJob({ runId: 'run-1', nodeId: 'node-1', itemKey: 'item-1' });
+    const third = await callWithText('item-1', 'three');
+    expect((third.content[0] as { text?: string }).text).toBe('echo:three');
+    expect(initializeCalls).toBe(1);
+  });
+
+  it('binds a shared remote creation to no single caller AbortSignal (P1-3)', async () => {
+    let initializeCalls = 0;
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        if (req.method !== 'POST' || req.url !== '/mcp') {
+          res.statusCode = 404;
+          res.end();
+          return;
+        }
+        const message = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          id?: string | number;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        const respond = (): void => {
+          let response: Record<string, unknown> | null = null;
+          if (message.method === 'initialize') {
+            initializeCalls += 1;
+            response = {
+              jsonrpc: '2.0',
+              id: message.id,
+              result: {
+                protocolVersion: '2025-11-25',
+                capabilities: { tools: {} },
+                serverInfo: { name: 'slow-http-fake', version: '1.0.0' },
+              },
+            };
+          } else if (message.method === 'tools/call') {
+            response = {
+              jsonrpc: '2.0',
+              id: message.id,
+              result: { content: [{ type: 'text', text: 'echo:ok' }], isError: false },
+            };
+          } else if (message.method !== undefined && message.id !== undefined) {
+            response = {
+              jsonrpc: '2.0',
+              id: message.id,
+              error: { code: -32601, message: 'Method not found' },
+            };
+          }
+          if (response === null) {
+            res.statusCode = 202;
+            res.end();
+            return;
+          }
+          res.setHeader('content-type', 'application/json');
+          res.setHeader('Mcp-Session-Id', 'session-shared');
+          res.end(JSON.stringify(response));
+        };
+        if (message.method === 'initialize') setTimeout(respond, 120);
+        else respond();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(async () => {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const record: McpServerRecord = {
+      id: 'srv-shared-abort',
+      workspaceId: 'ws-1',
+      scope: 'workspace',
+      name: 'slow-remote',
+      enabled: true,
+      version: 1,
+      credentialRefs: [],
+      config: {
+        transport: 'streamable_http',
+        url: `http://127.0.0.1:${String(port)}/mcp`,
+        enabled: true,
+      },
+    };
+    const adapter = createSelfhostMcpExecutionAdapter({
+      store: new FixedServerStore(record),
+      vault: new MemoryVault(),
+      blockedPorts: [],
+    });
+    cleanups.push(() => adapter.close());
+
+    const controllerA = new AbortController();
+    const callA = adapter.call(requestFor('srv-shared-abort', 'echo', 'item-a'), {
+      signal: controllerA.signal,
+    });
+    const rejectedA = expect(callA).rejects.toSatisfy(
+      (error: unknown) => error instanceof McpError && error.code === 'mcp_cancelled',
+    );
+    const callB = adapter.call(requestFor('srv-shared-abort', 'echo', 'item-b'));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    controllerA.abort();
+    await rejectedA;
+    const resultB = await withTimeout(callB, 8000, 'shared remote call after sibling abort');
+    expect((resultB.content[0] as { text?: string }).text).toBe('echo:ok');
     expect(initializeCalls).toBe(1);
   });
 });

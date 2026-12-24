@@ -4,9 +4,10 @@
  * Mounted at `POST /api/mcp/gateway`, it is deliberately NOT behind the operator identity
  * guard — exactly like `/api/browser/mcp`: the sandboxed Skill authenticates with a short-lived
  * job-scoped `slpx.*` token (signed under the independent `mcp-gateway` purpose subkey), which
- * the gateway verifies itself. `GET` (no server-to-client stream → 405) and `DELETE` (transport
- * teardown) are mounted too so those protocol branches are reachable; every method validates
- * the token, so an unauthenticated caller gets a 401, never an empty stream.
+ * the gateway verifies itself. `GET` is mounted so the client's probe reaches the gateway's
+ * deliberate 405 (no server-to-client stream) without token verification, while `POST`
+ * (JSON-RPC) and `DELETE` (transport teardown) validate the token first and answer 401 to an
+ * unauthenticated caller, never an empty stream.
  */
 import { Hono } from 'hono';
 import type { Context } from 'hono';

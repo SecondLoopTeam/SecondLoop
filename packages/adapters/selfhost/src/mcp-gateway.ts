@@ -27,6 +27,7 @@
  * `limitMcpContent` (saving the full text where a `saveOutput` saver is wired to `mcp-output`).
  */
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import type {
   McpCatalogPort,
   McpExecutionAdapter,
@@ -43,6 +44,7 @@ import type {
 } from '@secondloop/core';
 import {
   limitMcpContent,
+  MCP_OUTPUT_MAX_BYTES,
   type LlmContent,
   type McpOutputSaver,
 } from '@earendil-works/pi-mcp';
@@ -90,12 +92,20 @@ export function isSkillForbiddenToolName(name: string): boolean {
  * argument object or a multi-line payload.
  */
 export interface McpToolEvent {
+  phase: 'start' | 'finish';
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  itemKey?: string;
+  toolCallId: string;
   serverName: string;
   toolName: string;
-  durationMs: number;
-  isError: boolean;
+  readOnlyHint?: boolean;
+  durationMs?: number;
+  isError?: boolean;
   inputSummary: string;
-  outputSummary: string;
+  outputSummary?: string;
+  errorMessage?: string;
 }
 
 /** Wire result of `tools/call` (only the fields pi-mcp / MCP clients consume). */
@@ -164,7 +174,7 @@ function toolAllowedByMount(
   if (allowedTools.length === 0) return false;
   const qualified = `mcp__${serverId}__${toolName}`;
   for (const allowed of allowedTools) {
-    if (allowed === toolName || allowed === qualified || allowed === `mcp__${serverId}`) {
+    if (allowed === toolName || allowed === qualified) {
       return true;
     }
   }
@@ -196,13 +206,13 @@ function scopeDenialReason(
   serverId: string,
   toolName: string,
 ): string | null {
+  if (isSkillForbiddenToolName(toolName)) {
+    return `MCP 工具「${toolName}」属于禁止在技能中调用的管理工具，已拒绝。`;
+  }
   if (scope === undefined) return null;
   const mount = scope.servers?.find((entry) => entry.serverId === serverId);
   if (mount === undefined) {
     return `MCP 服务器「${serverId}」不在本次允许的挂载范围内，已拒绝调用。`;
-  }
-  if (isSkillForbiddenToolName(toolName)) {
-    return `MCP 工具「${toolName}」属于禁止在技能中调用的管理工具，已拒绝。`;
   }
   if (!toolAllowedByMount(mount.allowedTools, serverId, toolName)) {
     return `MCP 工具「${toolName}」不在服务器「${serverId}」允许的工具范围内，已拒绝调用。`;
@@ -454,6 +464,32 @@ function deepEqualJson(left: unknown, right: unknown): boolean {
   return false;
 }
 
+function validateCombinedBranchConstraint(
+  key: 'anyOf' | 'oneOf',
+  branches: readonly unknown[],
+  value: unknown,
+  path: string,
+  violations: string[],
+  depth: number,
+): void {
+  const branchViolations = branches.map((branch) => {
+    const collected: string[] = [];
+    validateSchemaNode(branch, value, path, collected, depth + 1);
+    return collected;
+  });
+  const passing =
+    key === 'oneOf'
+      ? branchViolations.filter((entry) => entry.length === 0).length === 1
+      : branchViolations.some((entry) => entry.length === 0);
+  if (!passing) {
+    violations.push(`字段「${path}」不满足 ${key} 约束（没有任何一个允许的结构匹配）`);
+    const best = branchViolations
+      .filter((entry) => entry.length > 0)
+      .sort((a, b) => a.length - b.length)[0];
+    if (best !== undefined) violations.push(...best.slice(0, 3));
+  }
+}
+
 function validateSchemaNode(
   schema: unknown,
   value: unknown,
@@ -491,25 +527,25 @@ function validateSchemaNode(
   if (Array.isArray(schema['allOf'])) {
     for (const sub of schema['allOf']) validateSchemaNode(sub, value, path, violations, depth + 1);
   }
-  if (Array.isArray(schema['anyOf']) || Array.isArray(schema['oneOf'])) {
-    const key = Array.isArray(schema['anyOf']) ? 'anyOf' : 'oneOf';
-    const branches = schema[key] as unknown[];
-    const branchViolations = branches.map((branch) => {
-      const collected: string[] = [];
-      validateSchemaNode(branch, value, path, collected, depth + 1);
-      return collected;
-    });
-    const passing =
-      key === 'oneOf'
-        ? branchViolations.filter((entry) => entry.length === 0).length === 1
-        : branchViolations.some((entry) => entry.length === 0);
-    if (!passing) {
-      violations.push(`字段「${path}」不满足 ${key} 约束（没有任何一个允许的结构匹配）`);
-      const best = branchViolations
-        .filter((entry) => entry.length > 0)
-        .sort((a, b) => a.length - b.length)[0];
-      if (best !== undefined) violations.push(...best.slice(0, 3));
-    }
+  if (Array.isArray(schema['anyOf'])) {
+    validateCombinedBranchConstraint(
+      'anyOf',
+      schema['anyOf'],
+      value,
+      path,
+      violations,
+      depth,
+    );
+  }
+  if (Array.isArray(schema['oneOf'])) {
+    validateCombinedBranchConstraint(
+      'oneOf',
+      schema['oneOf'],
+      value,
+      path,
+      violations,
+      depth,
+    );
   }
 
   if (isPlainObject(value)) {
@@ -898,8 +934,22 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
       }
       blocks.push({ type: 'text', text: scrubRunText(runId, JSON.stringify(block)) });
     }
-    const structured =
+    let structured =
       result.structured === undefined ? undefined : scrubRunValue(runId, result.structured);
+    let structuredTruncatedNote: string | undefined;
+    if (structured !== undefined) {
+      let serialized = '';
+      try {
+        serialized = JSON.stringify(structured) ?? '';
+      } catch {
+        serialized = '';
+      }
+      const sizeBytes = Buffer.byteLength(serialized, 'utf8');
+      if (sizeBytes > MCP_OUTPUT_MAX_BYTES) {
+        structured = undefined;
+        structuredTruncatedNote = `Warning: structuredContent truncated (${String(sizeBytes)} bytes > ${String(MCP_OUTPUT_MAX_BYTES)} bytes); 结构化结果超出大小上限，已省略。`;
+      }
+    }
     if (blocks.length === 0 && structured !== undefined) {
       blocks.push({ type: 'text', text: scrubRunText(runId, JSON.stringify(structured)) });
     }
@@ -910,6 +960,9 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
         ? { type: 'text', text: block.text }
         : { type: 'image', data: block.data, mimeType: block.mimeType },
     );
+    if (structuredTruncatedNote !== undefined) {
+      content.push({ type: 'text', text: scrubRunText(runId, structuredTruncatedNote) });
+    }
     return {
       content,
       isError: result.isError === true,
@@ -1040,6 +1093,7 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
   ): Promise<McpCallToolResult> {
     const runId = claims.runId;
     const startedAt = now();
+    const toolCallId = randomUUID();
     const serverId = typeof args['serverId'] === 'string' ? args['serverId'].trim() : '';
     const toolName = typeof args['toolName'] === 'string' ? args['toolName'].trim() : '';
     const rawArguments = args['arguments'];
@@ -1048,21 +1102,40 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
       runId,
       JSON.stringify(rawArguments === undefined ? {} : rawArguments) ?? '',
     );
+    let readOnlyHint: boolean | undefined;
 
     const emitEvent = async (
+      phase: 'start' | 'finish',
       eventServerName: string,
-      isError: boolean,
-      outputSummary: string,
+      fields: { isError?: boolean; outputSummary?: string; errorMessage?: string },
     ): Promise<void> => {
       if (options.onToolEvent === undefined) return;
       try {
         await options.onToolEvent({
-          serverName: eventServerName,
-          toolName,
-          durationMs: Math.max(0, now() - startedAt),
-          isError,
+          phase,
+          runId,
+          nodeId: claims.nodeId,
+          attempt: claims.attempt,
+          ...(claims.itemKey === undefined || claims.itemKey === ''
+            ? {}
+            : { itemKey: claims.itemKey }),
+          toolCallId,
+          serverName: summarizeText(runId, eventServerName),
+          toolName: summarizeText(runId, toolName),
+          ...(readOnlyHint === undefined ? {} : { readOnlyHint }),
+          ...(phase === 'finish'
+            ? {
+                durationMs: Math.max(0, now() - startedAt),
+                isError: fields.isError === true,
+                ...(fields.outputSummary === undefined
+                  ? {}
+                  : { outputSummary: fields.outputSummary }),
+                ...(fields.errorMessage === undefined
+                  ? {}
+                  : { errorMessage: fields.errorMessage }),
+              }
+            : {}),
           inputSummary,
-          outputSummary,
         });
       } catch {
         // A listener failure must never change the tool result.
@@ -1071,9 +1144,12 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
 
     const fail = async (reason: string): Promise<McpCallToolResult> => {
       const text = scrubRunText(runId, reason);
-      const eventServerName =
-        serverId === '' ? '' : await serverNameFor(scope, serverId);
-      await emitEvent(eventServerName, true, summarizeText(runId, `错误：${text}`));
+      const eventServerName = serverId === '' ? '' : await serverNameFor(scope, serverId);
+      await emitEvent('finish', eventServerName, {
+        isError: true,
+        outputSummary: summarizeText(runId, `错误：${text}`),
+        errorMessage: summarizeText(runId, text),
+      });
       return textToolResult(text, true);
     };
 
@@ -1099,6 +1175,8 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
     if (schema === null) {
       return fail(await toolUnavailableReason(scope, serverId, toolName));
     }
+    const rawReadOnlyHint = schema.annotations?.['readOnlyHint'];
+    readOnlyHint = typeof rawReadOnlyHint === 'boolean' ? rawReadOnlyHint : undefined;
 
     const violations = validateMcpToolArguments(schema.inputSchema, invocationArguments);
     if (violations.length > 0) {
@@ -1106,6 +1184,9 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
         `调用 MCP 工具「${toolName}」的参数不符合其 JSON Schema，请修正后重试：\n- ${violations.join('\n- ')}`,
       );
     }
+
+    const eventServerName = await serverNameFor(scope, serverId);
+    await emitEvent('start', eventServerName, {});
 
     const request: McpInvocationRequest = {
       serverId,
@@ -1138,12 +1219,16 @@ export function createSelfhostMcpGateway(options: SelfhostMcpGatewayOptions): Se
       .map((block) => (typeof block['text'] === 'string' ? block['text'] : ''))
       .filter((text) => text !== '')
       .join('\n');
-    const eventServerName = await serverNameFor(scope, serverId);
-    await emitEvent(
-      eventServerName,
-      result.isError,
-      summarizeText(runId, result.isError ? `错误：${resultText}` : resultText),
-    );
+    await emitEvent('finish', eventServerName, {
+      isError: result.isError,
+      outputSummary: summarizeText(
+        runId,
+        result.isError ? `错误：${resultText}` : resultText,
+      ),
+      ...(result.isError
+        ? { errorMessage: summarizeText(runId, resultText === '' ? 'MCP 工具调用失败' : resultText) }
+        : {}),
+    });
     return result;
   }
 

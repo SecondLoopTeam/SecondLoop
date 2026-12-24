@@ -48,6 +48,7 @@ import { RunStepModelUsage } from './run-history-model/RunStepModelUsage.js';
 import type { ModelCatalog } from './model-badge/types.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
+import { Toggle } from './model-center/primitives.js';
 import { openSafeUrl } from './safe-url.js';
 import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
@@ -1048,10 +1049,7 @@ function StepOverview(
 
 type UpdateStepMutation = Extract<GraphMutation, { kind: 'updateStep' }>;
 
-type SkillMcpPatchFields = {
-  mcpServers?: McpServerMount[];
-  allowCache?: boolean;
-};
+type SkillMcpPatchFields = Pick<UpdateStepMutation['patch'], 'mcpServers' | 'allowCache'>;
 
 /**
  * Commit a manual edit through the existing `updateStep` seam (Issue #93). `onApplyDirect`
@@ -1063,12 +1061,10 @@ function applySkillMcpPatch(
   patch: SkillMcpPatchFields,
   label: string,
 ): void {
-  // TODO(Issue #93 WP5): UpdateStepPatch will type mcpServers/allowCache; until then the
-  // fields ride the existing updateStep seam through a narrow cast.
   const mutation: UpdateStepMutation = {
     kind: 'updateStep',
     nodeId,
-    patch: patch as unknown as UpdateStepMutation['patch'],
+    patch,
   };
   if (props.onApplyDirect !== undefined) props.onApplyDirect([mutation], label);
   else props.onPropose([mutation], label);
@@ -1514,22 +1510,14 @@ function SkillMcpMounts(props: NodeDetailDrawerProps & { node: StepNode }) {
           <span className="font-label-md text-label-md font-medium text-text-primary">
             允许复用缓存
           </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={allowCache}
-            aria-label="允许复用缓存"
-            data-mcp-allow-cache="true"
-            disabled={props.readOnly === true}
-            onClick={() => patch({ allowCache: !allowCache }, '切换允许复用缓存')}
-            className={`flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors disabled:opacity-40 ${
-              allowCache
-                ? 'justify-end bg-accent-solid'
-                : 'justify-start border border-border bg-surface-sunken'
-            }`}
-          >
-            <span className="h-4 w-4 rounded-full bg-white shadow-sm" />
-          </button>
+          <span data-mcp-allow-cache="true" className="inline-flex">
+            <Toggle
+              checked={allowCache}
+              onChange={(next) => patch({ allowCache: next }, '切换允许复用缓存')}
+              label="允许复用缓存"
+              disabled={props.readOnly === true}
+            />
+          </span>
         </div>
         <p className="font-body-sm text-body-sm leading-relaxed text-text-muted">
           默认每次运行实时调用外部 MCP 工具；调试时可开启以复用上次结果

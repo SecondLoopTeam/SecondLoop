@@ -110,6 +110,56 @@ describe('stepPurpose', () => {
     expect(text).toBe('这一步会直接调用所选 MCP 服务器的工具并输出结果，不消耗大模型 Token。');
     expect(text).not.toContain('技能包');
   });
+
+  it('describes a skill step with mounted MCP servers as an autonomous step composing them on demand', () => {
+    const text = stepPurpose(
+      {
+        id: 'skill-mcp-1',
+        nodeType: 'step',
+        label: '自主检索',
+        kind: 'skill',
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcpServers: [{ serverId: 'srv-1' }, { serverId: 'srv-2' }],
+      },
+      undefined,
+    );
+    expect(text).toContain('自主技能步骤');
+    expect(text).toContain('已挂载 2 个 MCP 服务器');
+    expect(text).toContain('运行时按需组合调用');
+  });
+
+  it('keeps the skill description and notes mounted MCP servers when both exist', () => {
+    const text = stepPurpose(
+      {
+        id: 'skill-mcp-2',
+        nodeType: 'step',
+        label: '自主检索',
+        kind: 'skill',
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcpServers: [{ serverId: 'srv-1' }],
+      },
+      {
+        uri: 'skill://search',
+        name: '检索技能',
+        description: '检索并整理资料',
+        role: 'business',
+        allowedTools: [],
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        configSchema: [],
+      },
+    );
+    expect(text).toContain('检索并整理资料');
+    expect(text).toContain('已挂载 1 个 MCP 服务器');
+    expect(text).toContain('运行时按需组合调用');
+  });
 });
 
 describe('status and formatting', () => {
