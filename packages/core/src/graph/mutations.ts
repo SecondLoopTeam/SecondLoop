@@ -416,13 +416,28 @@ function normalizeMcpServerMounts(mutation: GraphMutation, value: unknown): McpS
   return mounts;
 }
 
-/** Reject a `config.mcp` double-write: the only canonical home is `StepNode.mcp`. */
+/**
+ * Reject MCP-related double-writes in `config`: the only canonical homes are the top-level
+ * `StepNode.mcp` / `StepNode.mcpServers` / `StepNode.allowCache` fields.
+ */
 function rejectConfigMcp(mutation: GraphMutation, config: unknown): void {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) return;
   if (Object.prototype.hasOwnProperty.call(config, 'mcp')) {
     throw new MutationError(
       mutation,
       'MCP 配置只能写在步骤顶层的 mcp 字段（StepNode.mcp），禁止写入 config.mcp。',
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(config, 'mcpServers')) {
+    throw new MutationError(
+      mutation,
+      'MCP 服务器挂载只能写在步骤顶层的 mcpServers 字段（StepNode.mcpServers），禁止写入 config.mcpServers。',
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(config, 'allowCache')) {
+    throw new MutationError(
+      mutation,
+      '缓存开关只能写在步骤顶层的 allowCache 字段（StepNode.allowCache），禁止写入 config.allowCache。',
     );
   }
 }
@@ -468,6 +483,14 @@ function applyOne(
         // Issue #89: an MCP step's binding is canonical on the top-level `mcp` field.
         rejectConfigMcp(mutation, node.config);
         if (node.kind === 'mcp') {
+          // Issue #93: `mcp` (a single deterministic call) and `mcpServers` (dynamic skill
+          // mounts) are semantically exclusive; reject a new mcp step that carries mounts.
+          if (node.mcpServers !== undefined) {
+            throw new MutationError(
+              mutation,
+              'kind 为 "mcp" 的步骤不能挂载 mcpServers（请改用单动作 mcp 绑定）。',
+            );
+          }
           const binding = normalizeMcpBinding(mutation, node.mcp);
           node = { ...node, mcp: binding, config: node.config ?? {} };
           const { skillRef: _droppedSkill, lightSpec: _droppedLight, ...rest } = node;
@@ -477,6 +500,16 @@ function applyOne(
             mutation,
             `step "${node.id}" 带有 mcp 绑定但 kind 不是 "mcp"`,
           );
+        } else if (node.mcpServers !== undefined) {
+          // Issue #93: dynamic server mounts belong to a `kind:'skill'` step and must pass the
+          // same validation `updateStep` applies.
+          if (node.kind !== 'skill') {
+            throw new MutationError(
+              mutation,
+              '只有 kind 为 "skill" 的步骤才能挂载 mcpServers。',
+            );
+          }
+          node = { ...node, mcpServers: normalizeMcpServerMounts(mutation, node.mcpServers) };
         }
       }
       return {

@@ -503,6 +503,17 @@ export type CanvasStreamEventKind =
    * (Issue #57 M3a). Payload: `{ sessionId, siteDomain, fromNodeId?, toNodeId? }`.
    */
   | 'proxy_identity_changed'
+  /**
+   * A gateway-mediated MCP tool call started (Issue #93). Published before the tool runs so
+   * the step's execution record can render the call timeline; payload carries the scrubbed
+   * server/tool names and input summary. Paired with `mcp_tool_finished`.
+   */
+  | 'mcp_tool_started'
+  /**
+   * A gateway-mediated MCP tool call finished (Issue #93). Published after the tool returns
+   * or throws; payload carries the scrubbed output/error summary and `durationMs`/`isError`.
+   */
+  | 'mcp_tool_finished'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'
