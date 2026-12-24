@@ -136,11 +136,11 @@ export const SUBTREE_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
  */
 export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"mcpServers"?:[{"serverId","allowedTools"?}],"allowCache"?:false,"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"。kind:"skill" 挂载外部 MCP 时用顶层 node.mcpServers=[{serverId,allowedTools?}]（serverId 来自 list_mcp_servers，allowedTools 留空即开放该服务器已启用全部工具），allowCache 默认 false（实时不复用缓存；显式允许复用才设 true）；挂载外部 MCP 与顶层 mcp 互斥',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{}}}',
   '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"mcp","executionTier":"fast","mcp":{"serverId","toolName","arguments":{},"noCache"?},"inputs":[],"outputs":[],"config":{}}} // 确定性 MCP 步骤：绑定只能写在顶层 mcp（serverId 来自 list_mcp_servers，参数结构先 get_mcp_tool_schema）；严禁写 config.mcp，参数值可用 {{param:key}}/{{asset:name}}/{{env:KEY}} 插值',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
-  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?,"mcp"?}}',
+  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?,"mcp"?,"mcpServers"?,"allowCache"?}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}} // 必须传完整 dataType；可用 requiredFields 给产物补齐/新增字段声明',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
@@ -280,6 +280,74 @@ export function describeMcpDirectoryForAgent(
     '当用户提到外部系统 / 外部工具诉求时，先判断上方是否已有匹配的 MCP 服务器；需要具体工具时逐级探查（查服务器 → 检索/列工具 → 仅对最终要编排的 1~3 个工具加载完整参数结构），不要一次性索取全部工具定义。',
     '要新建确定性 MCP 步骤时，用 addStep 传 kind:"mcp" 与顶层 node.mcp = { serverId, toolName, arguments, noCache? }；参数值可用 {{param:key}} / {{asset:name}} / {{env:KEY}} 插值。切勿把 MCP 配置写进 node.config。',
   ].join('\n');
+}
+
+/**
+ * Issue #93: how a model should choose between the two MCP-backed step kinds. Shared verbatim
+ * by the streaming chat prompt (and available to the one-shot builder) so the selection guidance
+ * has a single definition and cannot drift.
+ */
+export const MCP_STEP_SELECTION_GUIDANCE: readonly string[] = [
+  'MCP 步骤选型指引（二选一，按任务形态判断；kind:"mcp" 与 mcpServers 互斥）：',
+  '- 固定单动作、已知参数、只需要一个固定工具的结果 → 用 kind:"mcp"，顶层 node.mcp = { serverId, toolName, arguments, noCache? }（确定性调用，零模型 token，参数结构先 get_mcp_tool_schema）。',
+  '- 开放式任务、需要按需自主组合多个工具／多台服务器的能力 → 用 kind:"skill" 并挂 node.mcpServers = [{ serverId, allowedTools? }]，由技能在运行时通过 MCP 元工具自主挑选与组合；allowCache 默认 false（实时调用、不复用缓存），仅当明确允许复用缓存时才设 true。',
+  '- 不要给 kind:"mcp" 写 mcpServers，也不要给 kind:"skill" 写顶层 mcp；固定单动作就用 mcp，开放多工具自主组合就用 mcpServers。',
+];
+
+/**
+ * Issue #93: describe a skill step's already-mounted MCP servers and cache switch, so an edit
+ * agent can see the current mount when planning a change. Returns `''` for a step with no mount.
+ */
+export function describeStepMcpMounts(node: StepNode): string {
+  const mounts = node.mcpServers;
+  if (mounts === undefined || mounts.length === 0) return '';
+  const servers = mounts
+    .map((mount) =>
+      mount.allowedTools === undefined || mount.allowedTools.length === 0
+        ? mount.serverId
+        : `${mount.serverId}[${mount.allowedTools.join(',')}]`,
+    )
+    .join('、');
+  return `已挂载 MCP：${servers}；allowCache=${node.allowCache === true ? 'true' : 'false'}`;
+}
+
+/**
+ * Issue #93: structural check of an `addStep` / `updateStep` `mcpServers` array plus the
+ * `allowCache` boolean. Returns an actionable Chinese message or `null`. The mutual exclusion
+ * with a top-level `mcp` and the skill/mcp kind split are enforced by the caller, which knows
+ * the step kind.
+ */
+export function validateMcpMountsShape(
+  mcpServers: unknown,
+  allowCache: unknown,
+  field: string,
+): string | null {
+  if (allowCache !== undefined && typeof allowCache !== 'boolean') {
+    return `${field}.allowCache 必须是布尔值。`;
+  }
+  if (mcpServers === undefined) return null;
+  if (!Array.isArray(mcpServers)) {
+    return `${field}.mcpServers 必须是 [{ serverId, allowedTools? }] 数组（serverId 来自 list_mcp_servers）。`;
+  }
+  for (const [index, mount] of mcpServers.entries()) {
+    if (!isPlainObject(mount)) {
+      return `${field}.mcpServers[${String(index)}] 必须是 { serverId, allowedTools? } 对象。`;
+    }
+    const serverId = mount['serverId'];
+    if (typeof serverId !== 'string' || serverId.trim() === '') {
+      return `${field}.mcpServers[${String(index)}].serverId 必须是非空字符串（来自 list_mcp_servers）。`;
+    }
+    const allowedTools = mount['allowedTools'];
+    if (allowedTools !== undefined) {
+      if (
+        !Array.isArray(allowedTools) ||
+        allowedTools.some((tool) => typeof tool !== 'string' || tool.trim() === '')
+      ) {
+        return `${field}.mcpServers[${String(index)}].allowedTools 若提供必须是非空字符串数组。`;
+      }
+    }
+  }
+  return null;
 }
 
 /**

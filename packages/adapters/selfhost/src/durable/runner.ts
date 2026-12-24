@@ -506,13 +506,22 @@ async function snapshotMcpForTrigger(params: {
   if (mcpStore === undefined || mcpCatalog === undefined) return null;
 
   const refs = new Map<string, Set<string>>();
+  // Issue #93: whole-server mounts on a `kind:'skill'` step. Their snapshot is server-level
+  // only (no per-tool schema), so a `toolListHash` change never blocks a run.
+  const skillMountServers = new Set<string>();
   for (const node of graphSnapshot.nodes) {
-    if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) continue;
-    const toolNames = refs.get(node.mcp.serverId) ?? new Set<string>();
-    toolNames.add(node.mcp.toolName);
-    refs.set(node.mcp.serverId, toolNames);
+    if (node.nodeType !== 'step') continue;
+    if (node.kind === 'mcp' && node.mcp !== undefined) {
+      const toolNames = refs.get(node.mcp.serverId) ?? new Set<string>();
+      toolNames.add(node.mcp.toolName);
+      refs.set(node.mcp.serverId, toolNames);
+      continue;
+    }
+    if (node.kind === 'skill' && node.mcpServers !== undefined) {
+      for (const mount of node.mcpServers) skillMountServers.add(mount.serverId);
+    }
   }
-  if (refs.size === 0) return null;
+  if (refs.size === 0 && skillMountServers.size === 0) return null;
 
   const workspaceId = workspaceIdFor(graphSnapshot);
 
@@ -527,27 +536,52 @@ async function snapshotMcpForTrigger(params: {
   }
 
   const servers: RunMcpSnapshotServer[] = [];
-  for (const [serverId, toolNames] of [...refs.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  const allServerIds = [
+    ...new Set([...refs.keys(), ...skillMountServers]),
+  ].sort((a, b) => a.localeCompare(b));
+  for (const serverId of allServerIds) {
     const server = await mcpStore.describe(workspaceId, serverId).catch(() => null);
-    const tools: RunMcpSnapshotServer['tools'] = [];
-    for (const toolName of [...toolNames].sort()) {
-      const schema = await mcpCatalog
-        .getToolSchema(workspaceId, serverId, toolName)
-        .catch(() => null);
-      if (schema === null) continue;
-      const signature = mcpToolSchemaSignature(schema.inputSchema);
-      tools.push({
-        name: toolName,
-        schemaHash: signature.schemaHash,
-        requiredParamsHash: signature.requiredParamsHash,
-      });
+    let toolListHash: string;
+    let tools: RunMcpSnapshotServer['tools'];
+    if (refs.has(serverId)) {
+      // Deterministic `kind:'mcp'`: freeze the exact referenced tools and their schemas.
+      tools = [];
+      for (const toolName of [...(refs.get(serverId) ?? [])].sort()) {
+        const schema = await mcpCatalog
+          .getToolSchema(workspaceId, serverId, toolName)
+          .catch(() => null);
+        if (schema === null) continue;
+        const signature = mcpToolSchemaSignature(schema.inputSchema);
+        tools.push({
+          name: toolName,
+          schemaHash: signature.schemaHash,
+          requiredParamsHash: signature.requiredParamsHash,
+        });
+      }
+      toolListHash = mcpToolListHash(tools);
+    } else {
+      // Skill whole-server mount: freeze only the server-level `toolListHash` over the enabled
+      // tools' name + schema hash; per-tool schemas stay out of the snapshot on purpose.
+      const summaries = await mcpCatalog.listTools(workspaceId, serverId).catch(() => []);
+      const hashed: Array<{ name: string; schemaHash: string }> = [];
+      for (const summary of summaries) {
+        const schema = await mcpCatalog
+          .getToolSchema(workspaceId, serverId, summary.name)
+          .catch(() => null);
+        hashed.push({
+          name: summary.name,
+          schemaHash: mcpToolSchemaSignature(schema?.inputSchema).schemaHash,
+        });
+      }
+      toolListHash = mcpToolListHash(hashed);
+      tools = [];
     }
     servers.push({
       serverId,
       name: server?.name ?? serverId,
       transport: server?.config.transport ?? 'stdio',
       configVersion: server?.version ?? 0,
-      toolListHash: mcpToolListHash(tools),
+      toolListHash,
       tools,
     });
   }

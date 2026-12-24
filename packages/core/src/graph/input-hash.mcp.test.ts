@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { ArtifactEnvelope, GraphIR, PortSpec, StepNode } from '../contracts/graph.js';
+import type {
+  ArtifactEnvelope,
+  GraphIR,
+  PortSpec,
+  SkillVariantOverride,
+  StepNode,
+} from '../contracts/graph.js';
 import { computeInputHash, stepSourceIdentity } from './input-hash.js';
 import { planExecution } from './plan.js';
 
@@ -155,5 +161,100 @@ describe('planExecution forced token (the noCache mechanism reuses #68 D1)', () 
     const run2 = forcedHash(true, 'run-2');
     expect(noForce).not.toBe(run1);
     expect(run1).not.toBe(run2);
+  });
+});
+
+describe('stepSourceIdentity — skill mcpServers mount scope (Issue #93)', () => {
+  function skillStep(overrides: Partial<StepNode> = {}): StepNode {
+    const inputs: PortSpec[] = [];
+    const outputs: PortSpec[] = [];
+    return {
+      id: 'sk1',
+      nodeType: 'step',
+      label: 'sk1',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+      inputs,
+      outputs,
+      config: {},
+      ...overrides,
+    };
+  }
+
+  it('a skill step without mcpServers keeps the legacy identity byte-for-byte', () => {
+    const legacy = 'skill:writer@1.0.0';
+    expect(stepSourceIdentity(skillStep())).toBe(legacy);
+    expect(stepSourceIdentity(skillStep({ mcpServers: [] }))).toBe(legacy);
+  });
+
+  it('mounting a server folds a #mcp suffix into the identity', () => {
+    const none = stepSourceIdentity(skillStep());
+    const one = stepSourceIdentity(skillStep({ mcpServers: [{ serverId: 'srv-a' }] }));
+    expect(one.startsWith('skill:writer@1.0.0#mcp:')).toBe(true);
+    expect(one).not.toBe(none);
+  });
+
+  it('changing the mount set or narrowing allowedTools changes the identity', () => {
+    const a = stepSourceIdentity(skillStep({ mcpServers: [{ serverId: 'srv-a' }] }));
+    const b = stepSourceIdentity(skillStep({ mcpServers: [{ serverId: 'srv-b' }] }));
+    const narrow = stepSourceIdentity(
+      skillStep({ mcpServers: [{ serverId: 'srv-a', allowedTools: ['read'] }] }),
+    );
+    const wide = stepSourceIdentity(skillStep({ mcpServers: [{ serverId: 'srv-a' }] }));
+    expect(a).not.toBe(b);
+    expect(narrow).not.toBe(wide);
+  });
+
+  it('mount order and allowedTools order are canonical (byte-identical)', () => {
+    const ordered = stepSourceIdentity(
+      skillStep({
+        mcpServers: [
+          { serverId: 'srv-a', allowedTools: ['x', 'y'] },
+          { serverId: 'srv-b' },
+        ],
+      }),
+    );
+    const reordered = stepSourceIdentity(
+      skillStep({
+        mcpServers: [
+          { serverId: 'srv-b' },
+          { serverId: 'srv-a', allowedTools: ['y', 'x'] },
+        ],
+      }),
+    );
+    expect(ordered).toBe(reordered);
+  });
+
+  it('a variant skill also folds the mount scope', () => {
+    const variant: SkillVariantOverride = {
+      baseSkillId: 'writer',
+      baseSkillVersion: '1.0.0',
+      variantId: 'sk1-variant',
+      skillMarkdown: '# Writer',
+      inputs: [],
+      outputs: [],
+    };
+    const bare = stepSourceIdentity(skillStep({ skillRef: { skillId: 'writer', skillVersion: '1.0.0', variant } }));
+    const mounted = stepSourceIdentity(
+      skillStep({
+        skillRef: { skillId: 'writer', skillVersion: '1.0.0', variant },
+        mcpServers: [{ serverId: 'srv-a' }],
+      }),
+    );
+    expect(bare.startsWith('variant:writer@1.0.0:')).toBe(true);
+    expect(mounted.startsWith('variant:writer@1.0.0:')).toBe(true);
+    expect(mounted).not.toBe(bare);
+  });
+
+  it('a mounted skill hashes differently from an unmounted one', () => {
+    const bare = skillStep();
+    const mounted = skillStep({ mcpServers: [{ serverId: 'srv-a' }] });
+    expect(hashOf(mounted)).not.toBe(hashOf(bare));
+  });
+
+  it('allowCache is an execution-time switch and never changes the inputHash', () => {
+    const base = skillStep({ mcpServers: [{ serverId: 'srv-a' }] });
+    expect(hashOf({ ...base, allowCache: true })).toBe(hashOf(base));
   });
 });

@@ -67,9 +67,11 @@ import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 import { SKILL_CREATOR_METHODOLOGY } from './skill-creator-rules.js';
 import {
   describeMcpDirectoryForAgent,
+  describeStepMcpMounts,
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   graphMutationShapesForScope,
+  MCP_STEP_SELECTION_GUIDANCE,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
   SUBTREE_LINKAGE_RULES,
@@ -159,6 +161,8 @@ export interface PromptInput {
   mcpBoundTool?: AgentMcpBoundTool;
   /** A scrubbed summary of the last valid draft, so a `continue` can repair the actual graph. */
   previousDraftSummary?: string;
+  /** Issue #95: the failure-diagnosis evidence section (see {@link RunBuildAgentParams.diagnosisContext}). */
+  diagnosisContext?: string;
 }
 
 /**
@@ -224,6 +228,12 @@ export interface RunBuildAgentParams {
   initialRepair?: string;
   /** A scrubbed summary of the last valid draft, injected into a `continue` prompt. */
   previousDraftSummary?: string;
+  /**
+   * Issue #95: the scrubbed failure-diagnosis evidence (error/logs/insights/port contracts/current
+   * SKILL.md+scripts + triage root cause + chosen direction). Injected as a dedicated prompt
+   * section so the repair agent fixes the real failure. Never carries credentials or binaries.
+   */
+  diagnosisContext?: string;
   onStage?: (
     phase: BuildPhase,
     status: 'started' | 'done' | 'error',
@@ -310,6 +320,9 @@ export async function runBuildAgent(params: RunBuildAgentParams): Promise<RunBui
     ...(params.previousDraftSummary === undefined
       ? {}
       : { previousDraftSummary: params.previousDraftSummary }),
+    ...(params.diagnosisContext === undefined
+      ? {}
+      : { diagnosisContext: params.diagnosisContext }),
   };
   const modelIndex = params.modelContext?.index;
   const context = describeScope({ graph: params.graph, scope });
@@ -1322,6 +1335,33 @@ export function describeStepModelBindings(graph: GraphIR): string {
 }
 
 /**
+ * The mounted-MCP现状 for the single step being edited (Issue #93): its external MCP servers
+ * (server id + allowed tool range) and the allowCache switch. Lets a step-edit agent see what a
+ * skill step currently mounts before it proposes a change. Empty when there is no scoped step or
+ * it mounts nothing.
+ */
+export function describeScopedStepMcpMount(params: PromptInput): string[] {
+  const nodeId =
+    params.scope.kind === 'node'
+      ? params.scope.nodeId
+      : params.scope.kind === 'subtree'
+        ? params.scope.rootNodeId
+        : undefined;
+  if (nodeId === undefined) return [];
+  const node = params.graph.nodes.find(
+    (candidate): candidate is StepNode => candidate.id === nodeId && isStepNode(candidate),
+  );
+  if (node === undefined) return [];
+  const mounts = describeStepMcpMounts(node);
+  if (mounts === '') return [];
+  return [
+    '',
+    '当前步骤的 MCP 挂载现状（改挂载用 updateStep 的 patch.mcpServers / patch.allowCache，改动会改变步骤定义并联动下游重算）：',
+    `- ${mounts}`,
+  ];
+}
+
+/**
  * The MCP context a single-step edit prompt injects (Issue #89): the compact enabled-server
  * directory plus the full schema of the tool the edited step already binds. Exported so its
  * units are easy to assert without running the whole build loop.
@@ -1922,6 +1962,23 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
           '',
         ];
 
+  // Issue #95: the failure-diagnosis evidence (root cause + real error/logs/insights + the
+  // current SKILL.md/scripts + chosen direction). The repair MUST preserve the port contract and
+  // may only rewrite the step's private skill/scripts — never other nodes or the frozen ports.
+  const diagnosisSection =
+    params.diagnosisContext === undefined || params.diagnosisContext === ''
+      ? []
+      : [
+          'The step failed at runtime. Fix the ROOT CAUSE below by only updating this step’s private skill (SKILL.md) and companion scripts:',
+          params.diagnosisContext,
+          '',
+          'Diagnosis repair rules:',
+          '- Only change THIS step’s private skill package (SKILL.md body and scripts/) via updateStep / scriptsPatches; never edit other nodes.',
+          '- Keep the input/output port contract unchanged (requiredFields, media, cardinality). If a contract change is truly required, explain why in the summary.',
+          '- Fix the real failure evidenced above; do not merely restate the same skill.',
+          '',
+        ];
+
   const palette = buildSkillPalette(params.skills, params.allowMeta);
 
   const nodes = params.graph.nodes.map((node) => `- ${describeNode(node)}`).join('\n');
@@ -1944,6 +2001,7 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     scopeLine,
     '',
     ...diagnosticsSection,
+    ...diagnosisSection,
     'Nodes:',
     nodes === '' ? '(none)' : nodes,
     '',
@@ -1977,6 +2035,9 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
           describeStepModelBindings(params.graph),
         ]),
     ...describeMcpForStepEdit(params.mcpServers, params.mcpBoundTool),
+    ...describeScopedStepMcpMount(params),
+    '',
+    ...MCP_STEP_SELECTION_GUIDANCE,
     neighbours,
     '',
     palette,

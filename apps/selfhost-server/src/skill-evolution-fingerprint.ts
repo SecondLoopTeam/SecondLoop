@@ -1,4 +1,21 @@
-import { canonicalJson, sha256Hex, type StepNode } from '@secondloop/core';
+import { canonicalJson, sha256Hex, type McpServerMount, type StepNode } from '@secondloop/core';
+
+/**
+ * Canonical order for the MCP mount scope: servers by `serverId`, each `allowedTools` list
+ * sorted, so merely reordering the mounts (or the narrowed tool range) hashes identically.
+ * Mirrors `mcpServersSuffix` in `@secondloop/core`'s `input-hash.ts` so the fingerprint and the
+ * cache identity agree about what a "mount change" is.
+ */
+function canonicalMcpMounts(servers: readonly McpServerMount[]): McpServerMount[] {
+  return [...servers]
+    .map((mount) => ({
+      serverId: mount.serverId,
+      ...(mount.allowedTools === undefined
+        ? {}
+        : { allowedTools: [...mount.allowedTools].sort() }),
+    }))
+    .sort((left, right) => left.serverId.localeCompare(right.serverId));
+}
 
 /**
  * Step-definition fingerprint (Issue #68).
@@ -33,6 +50,14 @@ export function computeStepDefinitionFingerprint(node: StepNode): string {
       // the server/tool/arguments/noCache unlocks an evolution and marks its artifacts stale.
       // Only folded for an MCP node, so every non-MCP fingerprint stays byte-identical.
       ...(node.mcp === undefined ? {} : { mcp: node.mcp }),
+      // Issue #93: a skill step's dynamic MCP mounts and its cache switch are part of what
+      // defines it, so changing either unlocks an evolution and marks its artifacts stale.
+      // Only folded when present (an empty mount list counts as absent), so every step without
+      // MCP keeps a byte-identical fingerprint to before #93.
+      ...(node.mcpServers === undefined || node.mcpServers.length === 0
+        ? {}
+        : { mcpServers: canonicalMcpMounts(node.mcpServers) }),
+      ...(node.allowCache === undefined ? {} : { allowCache: node.allowCache }),
       ...(variant === undefined
         ? {}
         : {

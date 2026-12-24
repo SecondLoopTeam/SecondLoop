@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 客户反馈自动化调研与建单</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container": "#eaedff",
+            "primary-fixed": "#dbe1ff",
+            "surface-variant": "#dae2fd",
+            "secondary": "#006e2d",
+            "surface-tint": "#0053db",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-container": "#a65900",
+            "on-surface": "#131b2e",
+            "primary-container": "#2563eb",
+            "error": "#ba1a1a",
+            "on-primary-container": "#eeefff",
+            "surface-container-high": "#e2e7ff",
+            "surface-container-lowest": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "primary": "#004ac6",
+            "outline": "#737686",
+            "on-background": "#131b2e",
+            "surface-container-highest": "#dae2fd",
+            "tertiary": "#824500",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-error": "#ffffff",
+            "surface-bright": "#faf8ff",
+            "error-container": "#ffdad6",
+            "secondary-container": "#7cf994",
+            "on-primary-fixed": "#00174b",
+            "surface-dim": "#d2d9f4",
+            "on-secondary-container": "#007230",
+            "outline-variant": "#c3c6d7",
+            "on-primary": "#ffffff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-secondary-fixed": "#002109",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary": "#ffffff",
+            "on-tertiary-container": "#ffede1",
+            "secondary-fixed": "#7ffc97",
+            "inverse-surface": "#283044",
+            "inverse-on-surface": "#eef0ff",
+            "on-tertiary-fixed": "#2f1500",
+            "on-error-container": "#93000a",
+            "background": "#faf8ff",
+            "surface-container-low": "#f2f3ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-surface-variant": "#434655",
+            "tertiary-fixed": "#ffdcc3",
+            "surface": "#faf8ff",
+            "on-secondary": "#ffffff",
+            "secondary-fixed-dim": "#62df7d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "title-md": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    :root {
+      --canvas-bg: #0b0f17;
+      --canvas-dot: #1e293b;
+      --drawer-bg: #111827;
+      --card-elevated: #1e293b;
+      --input-sunken: #0f172a;
+      --border-default: #263147;
+      --text-primary: #f1f5f9;
+      --text-secondary: #aebccd;
+      --text-muted: #8a97a8;
+      --node-artifact: #151c2c;
+      --node-ai-bg: #132038;
+      --node-ai-border: #2a436e;
+      --accent-blue: #2563eb;
+      --focus-blue: #3b82f6;
+      --bright-blue: #93c5fd;
+      --segment-active-bg: #172554;
+      --status-green: #4ade80;
+      --warn-bg: #2a1f10;
+      --warn-text: #fbbf24;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow: hidden;
+      background-color: var(--canvas-bg);
+      color: var(--text-primary);
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .dot-grid-canvas {
+      background-color: var(--canvas-bg);
+      background-image: radial-gradient(var(--canvas-dot) 1.25px, transparent 1.25px);
+      background-size: 16px 16px;
+    }
+
+    .drawer-scroll::-webkit-scrollbar {
+      width: 5px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 3px;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb:hover {
+      background: #364563;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="flex flex-col h-screen w-screen overflow-hidden select-none">
+<!-- 1. 顶部精简工作台顶栏 (48px) -->
+<header class="flex items-center justify-between w-full h-12 px-space-lg shrink-0 z-40" style="background-color: var(--drawer-bg); border-bottom: 1px solid var(--border-default);">
+<div class="flex items-center gap-3 min-w-0">
+<!-- SecondLoop 品牌标识 -->
+<div class="flex items-center gap-2 shrink-0">
+<div class="w-6 h-6 rounded-lg flex items-center justify-center" style="background-color: var(--accent-blue);">
+<span class="material-symbols-outlined text-[16px]" style="color: #ffffff; font-variation-settings: 'FILL' 1;">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm tracking-tight" style="color: var(--text-primary);">SecondLoop</span>
+</div>
+<span class="text-[14px]" style="color: var(--border-default);">/</span>
+<h1 class="font-title-md text-title-md truncate" style="color: var(--text-primary);">客户反馈自动化调研与建单</h1>
+</div>
+<div class="flex items-center shrink-0">
+<button class="h-7 px-3 rounded-lg flex items-center gap-1.5 font-label-md text-label-md transition-all duration-150 active:scale-95 hover:brightness-110" style="background-color: var(--accent-blue); color: #ffffff;" type="button">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧点阵画布 + 右侧 400px 抽屉 -->
+<main class="flex flex-1 min-h-0 w-full overflow-hidden">
+<!-- 2. 左侧深色点阵工作流画布 -->
+<section class="relative flex-1 min-w-0 h-full dot-grid-canvas overflow-hidden flex items-center justify-center">
+<!-- 串联流程图容器 -->
+<div class="relative flex flex-col items-center">
+<!-- 节点 1：上游产物卡 -->
+<div class="relative w-[320px] rounded-xl px-3.5 py-3 transition-colors" style="background-color: var(--node-artifact); border: 1px solid var(--border-default);">
+<div class="flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style="background-color: var(--card-elevated); border: 1px solid var(--border-default);">
+<span class="material-symbols-outlined text-[18px]" style="color: var(--text-secondary);">table_rows</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-title-md text-title-md truncate" style="color: var(--text-primary);">本周客户工单清单</div>
+<div class="font-body-sm text-body-sm mt-0.5" style="color: var(--text-secondary);">输入产物 · 18 条工单</div>
+</div>
+</div>
+<!-- 底部输出端口圆点 -->
+<div class="absolute left-1/2 -bottom-[5px] -translate-x-1/2 w-2.5 h-2.5 rounded-full" style="background-color: var(--node-artifact); border: 2px solid var(--focus-blue);"></div>
+</div>
+<!-- SVG 贝塞尔连线 1 (上游产物 -> AI 自主步骤) -->
+<svg aria-hidden="true" class="overflow-visible shrink-0" height="44" viewbox="0 0 24 44" width="24">
+<path d="M 12 0 C 12 18, 12 26, 12 44" fill="none" stroke="#3b82f6" stroke-width="1.75"></path>
+</svg>
+<!-- 节点 2：选中态 AI 自主步骤卡 -->
+<div class="relative w-[360px] rounded-xl px-4 py-3.5" style="background-color: var(--node-ai-bg); border: 1px solid var(--node-ai-border); box-shadow: 0 0 0 2px var(--focus-blue), 0 8px 24px rgba(0, 0, 0, 0.35);">
+<!-- 顶部输入端口圆点 -->
+<div class="absolute left-1/2 -top-[5px] -translate-x-1/2 w-2.5 h-2.5 rounded-full" style="background-color: var(--node-ai-bg); border: 2px solid var(--focus-blue);"></div>
+<div class="flex items-start gap-3">
+<!-- 36px 蓝色圆形星标图标 -->
+<div class="w-9 h-9 rounded-full flex items-center justify-center shrink-0 mt-0.5" style="background-color: var(--accent-blue);">
+<span class="material-symbols-outlined text-[19px]" style="color: #ffffff; font-variation-settings: 'FILL' 1;">auto_awesome</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-title-md text-title-md leading-snug" style="color: var(--text-primary);">跨源客户反馈调研与建单</div>
+<div class="flex items-center gap-2 mt-1 flex-wrap">
+<span class="font-body-sm text-body-sm" style="color: var(--text-secondary);">定制 · 就绪</span>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded font-mono-sm text-mono-sm" style="background-color: var(--segment-active-bg); color: var(--bright-blue); border: 1px solid var(--node-ai-border);">Claude Sonnet 4.5</span>
+</div>
+</div>
+</div>
+<!-- 卡片底部紧凑已挂载 MCP 徽标条 -->
+<div class="mt-3 pt-2.5 flex items-center gap-1.5 whitespace-nowrap" style="border-top: 1px solid var(--node-ai-border);">
+<span class="material-symbols-outlined text-[14px] shrink-0" style="color: var(--bright-blue);">hub</span>
+<span class="font-mono-sm text-mono-sm" style="color: var(--text-secondary);">MCP · Notion 官方 MCP · GitHub 本地 MCP</span>
+</div>
+<!-- 底部输出端口圆点 -->
+<div class="absolute left-1/2 -bottom-[5px] -translate-x-1/2 w-2.5 h-2.5 rounded-full" style="background-color: var(--node-ai-bg); border: 2px solid var(--focus-blue);"></div>
+</div>
+<!-- SVG 贝塞尔连线 2 (AI 自主步骤 -> 下游产物) -->
+<svg aria-hidden="true" class="overflow-visible shrink-0" height="44" viewbox="0 0 24 44" width="24">
+<path d="M 12 0 C 12 18, 12 26, 12 44" fill="none" stroke="#3b82f6" stroke-width="1.75"></path>
+</svg>
+<!-- 节点 3：下游产物卡 -->
+<div class="relative w-[320px] rounded-xl px-3.5 py-3" style="background-color: var(--node-artifact); border: 1px solid var(--border-default);">
+<!-- 顶部输入端口圆点 -->
+<div class="absolute left-1/2 -top-[5px] -translate-x-1/2 w-2.5 h-2.5 rounded-full" style="background-color: var(--node-artifact); border: 2px solid var(--focus-blue);"></div>
+<div class="flex items-center gap-3">
+<div class="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style="background-color: var(--card-elevated); border: 1px solid var(--border-default);">
+<span class="material-symbols-outlined text-[18px]" style="color: var(--text-secondary);">assignment_turned_in</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-title-md text-title-md truncate" style="color: var(--text-primary);">调研汇总与新建 Issue 列表</div>
+<div class="font-body-sm text-body-sm mt-0.5" style="color: var(--text-muted);">输出产物 · 待生成</div>
+</div>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. 右侧固定 400px 宽全高单层步骤详情抽屉 -->
+<aside class="w-[400px] shrink-0 h-full flex flex-col overflow-hidden" style="background-color: var(--drawer-bg); border-left: 1px solid var(--border-default);">
+<!-- 抽屉顶栏 -->
+<div class="flex items-center justify-between gap-2 px-4 py-3 shrink-0" style="border-bottom: 1px solid var(--border-default);">
+<h2 class="font-title-md text-title-md truncate" style="color: var(--text-primary);">跨源客户反馈调研与建单</h2>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="h-7 px-2.5 rounded-lg flex items-center gap-1 font-label-md text-label-md transition-colors hover:brightness-110" style="background-color: var(--card-elevated); color: var(--text-primary); border: 1px solid var(--border-default);" type="button">
+<span class="material-symbols-outlined text-[14px]" style="color: var(--bright-blue);">auto_fix_high</span>
+<span>AI 修改此步</span>
+</button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg flex items-center justify-center transition-colors hover:bg-[#1e293b]" style="color: var(--text-secondary);" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- 三栏 Tab 导航 -->
+<nav class="flex items-center px-4 gap-5 shrink-0" style="border-bottom: 1px solid var(--border-default);">
+<button class="py-2.5 font-label-md text-label-md border-b-2 border-transparent transition-colors hover:text-[#f1f5f9]" style="color: var(--text-secondary);" type="button">概览与运行</button>
+<button class="py-2.5 font-label-md text-label-md border-b-2 transition-colors" style="color: var(--bright-blue); border-color: var(--focus-blue);" type="button">设置与指令</button>
+<button class="py-2.5 font-label-md text-label-md border-b-2 border-transparent transition-colors hover:text-[#f1f5f9]" style="color: var(--text-secondary);" type="button">执行记录</button>
+</nav>
+<!-- 「设置与指令」内容区 -->
+<div class="flex-1 overflow-y-auto overflow-x-hidden drawer-scroll px-4 py-3.5 space-y-4">
+<!-- 技能指令预览区域 -->
+<div>
+<div class="flex items-center justify-between mb-1.5">
+<span class="font-label-md text-label-md" style="color: var(--text-secondary);">技能指令</span>
+</div>
+<div class="rounded-lg px-3 py-2.5" style="background-color: var(--input-sunken); border: 1px solid var(--border-default);">
+<p class="font-body-sm text-body-sm leading-relaxed line-clamp-2" style="color: var(--text-primary);">结合本周客户工单清单，检索 Notion 历史反馈并去重，针对高优缺陷在 GitHub 自动创建 Issue 并汇总调研报告。</p>
+</div>
+</div>
+<!-- 核心区块：已挂载 MCP 服务器 -->
+<div class="space-y-2.5">
+<div class="flex items-center justify-between">
+<span class="font-label-md text-label-md" style="color: var(--text-primary);">已挂载 MCP 服务器</span>
+<button class="h-7 px-2.5 rounded-lg flex items-center gap-1 font-label-sm text-label-sm transition-colors hover:brightness-110" style="background-color: var(--card-elevated); color: var(--text-primary); border: 1px solid var(--border-default);" type="button">
+<span>+ 添加 MCP 服务器</span>
+</button>
+</div>
+<!-- 已挂载卡片 1：Notion 官方 MCP (默认全开放态) -->
+<div class="rounded-xl p-3 space-y-2.5" style="background-color: var(--card-elevated); border: 1px solid var(--border-default);">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md truncate" style="color: var(--text-primary);">Notion 官方 MCP</span>
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm shrink-0" style="color: var(--status-green);">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: var(--status-green);"></span>
+<span>已就绪</span>
+</span>
+</div>
+<button aria-label="移除 Notion 官方 MCP" class="w-6 h-6 rounded flex items-center justify-center shrink-0 transition-colors hover:bg-[#263147]" style="color: var(--text-muted);" type="button">
+<span class="material-symbols-outlined text-[16px]">delete_outline</span>
+</button>
+</div>
+<!-- 工具范围双段切换 -->
+<div class="grid grid-cols-2 p-0.5 rounded-lg" data-toggle-group="notion" style="background-color: var(--input-sunken); border: 1px solid var(--border-default);">
+<button class="py-1 px-2 rounded font-label-sm text-label-sm text-center transition-colors" data-scope="all" style="background-color: var(--segment-active-bg); color: var(--bright-blue);" type="button">全部已启用工具（共 10 个）</button>
+<button class="py-1 px-2 rounded font-label-sm text-label-sm text-center transition-colors" data-scope="custom" style="color: var(--text-secondary);" type="button">仅限指定工具</button>
+</div>
+<p class="font-body-sm text-body-sm" style="color: var(--text-secondary);">AI 运行时可按需调用该服务器所有已启用工具</p>
+</div>
+<!-- 已挂载卡片 2：GitHub 本地 MCP (收窄白名单态) -->
+<div class="rounded-xl p-3 space-y-2.5" style="background-color: var(--card-elevated); border: 1px solid var(--border-default);">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="font-title-md text-title-md truncate" style="color: var(--text-primary);">GitHub 本地 MCP</span>
+<span class="inline-flex items-center gap-1.5 font-label-sm text-label-sm shrink-0" style="color: var(--status-green);">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: var(--status-green);"></span>
+<span>已就绪</span>
+</span>
+</div>
+<button aria-label="移除 GitHub 本地 MCP" class="w-6 h-6 rounded flex items-center justify-center shrink-0 transition-colors hover:bg-[#263147]" style="color: var(--text-muted);" type="button">
+<span class="material-symbols-outlined text-[16px]">delete_outline</span>
+</button>
+</div>
+<!-- 工具范围双段切换 -->
+<div class="grid grid-cols-2 p-0.5 rounded-lg" data-toggle-group="github" style="background-color: var(--input-sunken); border: 1px solid var(--border-default);">
+<button class="py-1 px-2 rounded font-label-sm text-label-sm text-center transition-colors" data-scope="all" style="color: var(--text-secondary);" type="button">全部已启用工具</button>
+<button class="py-1 px-2 rounded font-label-sm text-label-sm text-center transition-colors" data-scope="custom" style="background-color: var(--segment-active-bg); color: var(--bright-blue);" type="button">仅限指定工具（已选 2 / 8）</button>
+</div>
+<!-- 关键词搜索框 -->
+<div class="relative">
+<span class="material-symbols-outlined text-[15px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--text-muted);">search</span>
+<input class="w-full h-[30px] pl-8 pr-2.5 rounded-lg font-body-sm text-body-sm focus:outline-none focus:ring-1 focus:ring-[#3b82f6]" id="tool-search" placeholder="搜索工具名称…" style="background-color: var(--input-sunken); border: 1px solid var(--border-default); color: var(--text-primary);" type="text"/>
+</div>
+<!-- 紧凑工具勾选列表 -->
+<div class="space-y-1" id="tool-list">
+<!-- 工具 1：search_issues -->
+<label class="tool-item flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[#263147]/50" data-tool-name="search_issues">
+<div class="flex items-center gap-2 min-w-0">
+<input checked="" class="w-3.5 h-3.5 rounded border-[#475569] bg-[#0f172a] text-[#2563eb] focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<span class="font-mono-md text-mono-md truncate" style="color: var(--text-primary);">search_issues</span>
+</div>
+<span class="px-1.5 py-0.5 rounded font-label-sm text-label-sm shrink-0" style="background-color: var(--segment-active-bg); color: var(--bright-blue);">只读</span>
+</label>
+<!-- 工具 2：create_issue -->
+<label class="tool-item flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[#263147]/50" data-tool-name="create_issue">
+<div class="flex items-center gap-2 min-w-0">
+<input checked="" class="w-3.5 h-3.5 rounded border-[#475569] bg-[#0f172a] text-[#2563eb] focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<span class="font-mono-md text-mono-md truncate" style="color: var(--text-primary);">create_issue</span>
+</div>
+<span class="px-1.5 py-0.5 rounded font-label-sm text-label-sm shrink-0" style="background-color: var(--warn-bg); color: var(--warn-text);">可能修改数据</span>
+</label>
+<!-- 工具 3：delete_comment -->
+<label class="tool-item flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition-colors hover:bg-[#263147]/50" data-tool-name="delete_comment">
+<div class="flex items-center gap-2 min-w-0">
+<input class="w-3.5 h-3.5 rounded border-[#475569] bg-[#0f172a] text-[#2563eb] focus:ring-0 focus:ring-offset-0" type="checkbox"/>
+<span class="font-mono-md text-mono-md truncate" style="color: var(--text-secondary);">delete_comment</span>
+</div>
+<span class="px-1.5 py-0.5 rounded font-label-sm text-label-sm shrink-0" style="background-color: var(--warn-bg); color: var(--warn-text);">可能修改数据</span>
+</label>
+</div>
+</div>
+<!-- 区块底部缓存控制条 -->
+<div class="rounded-xl px-3 py-2.5 flex items-start justify-between gap-3" style="background-color: var(--input-sunken); border: 1px solid var(--border-default);">
+<div class="min-w-0">
+<div class="font-label-md text-label-md" style="color: var(--text-primary);">允许复用缓存</div>
+<p class="font-body-sm text-body-sm mt-0.5 leading-snug" style="color: var(--text-secondary);">默认每次运行实时调用外部 MCP 工具；调试时可开启以复用上次结果</p>
+</div>
+<button aria-checked="false" aria-label="允许复用缓存" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors duration-150 mt-0.5" id="cache-toggle" role="switch" style="background-color: #334155;" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 translate-x-0.5 translate-y-0.5 rounded-full bg-white transition-transform duration-150" id="cache-toggle-knob"></span>
+</button>
+</div>
+</div>
+</div>
+</aside>
+</main>
+<script>
+    // 工具搜索过滤
+    const searchInput = document.getElementById('tool-search');
+    const toolItems = document.querySelectorAll('.tool-item');
+    if (searchInput) {
+      searchInput.addEventListener('input', (e) => {
+        const query = e.target.value.trim().toLowerCase();
+        toolItems.forEach((item) => {
+          const name = item.getAttribute('data-tool-name') || '';
+          item.style.display = name.toLowerCase().includes(query) ? 'flex' : 'none';
+        });
+      });
+    }
+
+    // 缓存开关微交互
+    const cacheToggle = document.getElementById('cache-toggle');
+    const cacheKnob = document.getElementById('cache-toggle-knob');
+    if (cacheToggle && cacheKnob) {
+      cacheToggle.addEventListener('click', () => {
+        const isChecked = cacheToggle.getAttribute('aria-checked') === 'true';
+        const nextState = !isChecked;
+        cacheToggle.setAttribute('aria-checked', String(nextState));
+        cacheToggle.style.backgroundColor = nextState ? '#2563eb' : '#334155';
+        cacheKnob.style.transform = nextState ? 'translate(18px, 2px)' : 'translate(2px, 2px)';
+      });
+    }
+  </script>
+</body></html>

@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 客户反馈自动化调研与建单</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-fixed": "#00174b",
+            "inverse-primary": "#b4c5ff",
+            "surface-dim": "#d2d9f4",
+            "secondary-container": "#7cf994",
+            "surface-bright": "#faf8ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-primary-container": "#eeefff",
+            "outline": "#737686",
+            "primary-fixed": "#dbe1ff",
+            "inverse-surface": "#283044",
+            "on-secondary": "#ffffff",
+            "secondary": "#006e2d",
+            "surface-container-high": "#e2e7ff",
+            "outline-variant": "#c3c6d7",
+            "surface-container-low": "#f2f3ff",
+            "surface-container": "#eaedff",
+            "surface-tint": "#0053db",
+            "on-primary": "#ffffff",
+            "on-error-container": "#93000a",
+            "error": "#ba1a1a",
+            "on-background": "#131b2e",
+            "inverse-on-surface": "#eef0ff",
+            "on-error": "#ffffff",
+            "primary-container": "#2563eb",
+            "surface-container-highest": "#dae2fd",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-variant": "#dae2fd",
+            "secondary-fixed-dim": "#62df7d",
+            "tertiary-fixed": "#ffdcc3",
+            "secondary-fixed": "#7ffc97",
+            "on-primary-fixed-variant": "#003ea8",
+            "tertiary": "#824500",
+            "on-tertiary-container": "#ffede1",
+            "on-secondary-fixed-variant": "#005320",
+            "on-secondary-fixed": "#002109",
+            "error-container": "#ffdad6",
+            "on-surface": "#131b2e",
+            "on-tertiary": "#ffffff",
+            "on-surface-variant": "#434655",
+            "background": "#faf8ff",
+            "primary": "#004ac6",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-secondary-container": "#007230",
+            "tertiary-container": "#a65900",
+            "surface": "#faf8ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-lowest": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "headline-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      width: 100%;
+      overflow-x: hidden;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .dot-grid-canvas {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1.25px, transparent 1.25px);
+      background-size: 20px 20px;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #111827;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 3px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: #334155;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col overflow-hidden bg-[#0b0f17] text-[#f1f5f9]">
+<!-- 1. 顶部精简工作台顶栏 -->
+<header class="h-12 w-full shrink-0 bg-[#111827] border-b border-[#263147] px-4 flex items-center justify-between z-40">
+<div class="flex items-center gap-3 min-w-0">
+<div class="flex items-center gap-2 shrink-0">
+<div class="w-6 h-6 rounded bg-[#2563eb] flex items-center justify-center">
+<span class="material-symbols-outlined text-[#ffffff] text-[16px]" data-icon="hub">hub</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<span class="text-[#263147] select-none">/</span>
+<h1 class="font-title-md text-title-md text-[#f1f5f9] truncate">客户反馈自动化调研与建单</h1>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-8 px-3.5 rounded bg-[#2563eb] hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150 text-[#ffffff] font-label-md text-label-md flex items-center gap-1.5 cursor-pointer" id="run-workflow-btn" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="play_arrow" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+</header>
+<!-- 主工作区：左侧点阵画布 + 右侧固定 400px 抽屉 -->
+<div class="flex-1 flex min-h-0 w-full overflow-hidden">
+<!-- 2. 左侧深色点阵工作流画布 -->
+<main class="flex-1 relative dot-grid-canvas overflow-hidden flex items-center justify-center p-6">
+<!-- 画布顶部状态角标 -->
+<div class="absolute top-4 left-4 flex items-center gap-2 px-2.5 py-1 rounded bg-[#111827] border border-[#263147] text-[#8a97a8] font-label-sm text-label-sm">
+<span class="w-2 h-2 rounded-full bg-[#4ade80]"></span>
+<span>工作流画布 · 100%</span>
+</div>
+<!-- 工作流节点横向排布容器 -->
+<div class="relative flex items-center justify-center gap-0 max-w-full">
+<!-- 节点 1：输入产物卡 -->
+<div class="w-[216px] shrink-0 rounded-xl bg-[#111827] border border-[#263147] p-3.5 relative">
+<div class="flex items-center justify-between mb-2">
+<span class="px-2 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm">输入产物</span>
+<span class="material-symbols-outlined text-[#8a97a8] text-[16px]" data-icon="description">description</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">本周客户工单清单</div>
+<div class="font-body-sm text-body-sm text-[#8a97a8]">CSV / Notion 数据源 · 42 条记录</div>
+<!-- 右侧输出端口 -->
+<div class="absolute -right-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#1e293b] border-2 border-[#3b82f6] z-10"></div>
+</div>
+<!-- 连线 1：输入产物 -> AI 自主步骤 -->
+<svg class="w-12 h-6 shrink-0 overflow-visible" fill="none" viewbox="0 0 48 24">
+<path d="M 0 12 L 42 12" stroke="#3b82f6" stroke-width="1.75"></path>
+<path d="M 38 7 L 45 12 L 38 17" stroke="#3b82f6" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"></path>
+</svg>
+<!-- 节点 2：选中态 AI 自主步骤卡 -->
+<div class="w-[312px] shrink-0 rounded-xl bg-[#132038] border border-[#2a436e] ring-2 ring-[#3b82f6] p-4 relative">
+<!-- 左侧输入端口 -->
+<div class="absolute -left-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#132038] border-2 border-[#3b82f6] z-10"></div>
+<!-- 右侧输出端口 -->
+<div class="absolute -right-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#132038] border-2 border-[#3b82f6] z-10"></div>
+<div class="flex items-start gap-3">
+<!-- 36px 绿色已完成图标 -->
+<div class="w-9 h-9 rounded-lg bg-[#15803d] shrink-0 flex items-center justify-center">
+<span class="material-symbols-outlined text-[#ffffff] text-[20px]" data-icon="check">check</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug">跨源客户反馈调研与建单</div>
+<div class="font-body-sm text-body-sm text-[#aebccd] mt-1 flex items-center gap-1.5">
+<span>定制</span>
+<span class="text-[#8a97a8]">·</span>
+<span class="text-[#4ade80]">已完成</span>
+<span class="text-[#8a97a8]">·</span>
+<span class="font-mono-sm text-mono-sm text-[#aebccd]">4.2s</span>
+</div>
+</div>
+</div>
+<!-- 底部紧凑已挂载 MCP 徽标条 -->
+<div class="mt-3.5 pt-2.5 border-t border-[#2a436e] flex items-center gap-1.5 flex-wrap">
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] border border-[#2a436e] text-[#93c5fd] font-mono-sm text-mono-sm">MCP</span>
+<span class="text-[#8a97a8] text-[11px]">·</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm">Notion 官方 MCP</span>
+<span class="text-[#8a97a8] text-[11px]">·</span>
+<span class="px-1.5 py-0.5 rounded bg-[#1e293b] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm">GitHub 本地 MCP</span>
+</div>
+</div>
+<!-- 连线 2：AI 自主步骤 -> 输出产物 -->
+<svg class="w-12 h-6 shrink-0 overflow-visible" fill="none" viewbox="0 0 48 24">
+<path d="M 0 12 L 42 12" stroke="#3b82f6" stroke-width="1.75"></path>
+<path d="M 38 7 L 45 12 L 38 17" stroke="#3b82f6" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75"></path>
+</svg>
+<!-- 节点 3：输出产物卡 -->
+<div class="w-[216px] shrink-0 rounded-xl bg-[#111827] border border-[#263147] p-3.5 relative">
+<!-- 左侧输入端口 -->
+<div class="absolute -left-[5px] top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-[#1e293b] border-2 border-[#3b82f6] z-10"></div>
+<div class="flex items-center justify-between mb-2">
+<span class="px-2 py-0.5 rounded bg-[#0d261a] border border-[#15803d]/40 text-[#4ade80] font-label-sm text-label-sm">输出产物</span>
+<span class="material-symbols-outlined text-[#8a97a8] text-[16px]" data-icon="fact_check">fact_check</span>
+</div>
+<div class="font-title-md text-title-md text-[#f1f5f9] leading-snug mb-1">调研汇总与新建 Issue 列表</div>
+<div class="font-body-sm text-body-sm text-[#8a97a8]">已生成 1 份汇总 · 2 条 Issue</div>
+</div>
+</div>
+</main>
+<!-- 3. 右侧固定 400px 宽全高单层步骤详情抽屉 -->
+<aside class="w-[400px] shrink-0 h-full bg-[#111827] border-l border-[#263147] flex flex-col overflow-hidden">
+<!-- 抽屉顶栏 -->
+<div class="px-4 py-3 border-b border-[#263147] flex items-center justify-between gap-2 shrink-0">
+<h2 class="font-title-md text-title-md text-[#f1f5f9] truncate">跨源客户反馈调研与建单</h2>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="h-7 px-2.5 rounded bg-[#1e293b] hover:bg-[#263147] border border-[#263147] text-[#f1f5f9] font-label-sm text-label-sm flex items-center gap-1 transition-colors cursor-pointer" type="button">
+<span class="material-symbols-outlined text-[14px] text-[#93c5fd]" data-icon="auto_fix_high">auto_fix_high</span>
+<span>AI 修改此步</span>
+</button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded hover:bg-[#1e293b] text-[#8a97a8] hover:text-[#f1f5f9] flex items-center justify-center transition-colors cursor-pointer" type="button">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+</div>
+<!-- 三栏 Tab 导航 -->
+<nav class="px-4 border-b border-[#263147] flex items-center gap-6 shrink-0">
+<button class="py-2.5 font-label-md text-label-md text-[#8a97a8] hover:text-[#f1f5f9] border-b-2 border-transparent transition-colors cursor-pointer" type="button">概览与运行</button>
+<button class="py-2.5 font-label-md text-label-md text-[#8a97a8] hover:text-[#f1f5f9] border-b-2 border-transparent transition-colors cursor-pointer" type="button">设置与指令</button>
+<button class="py-2.5 font-label-md text-label-md text-[#93c5fd] font-semibold border-b-2 border-[#3b82f6] cursor-pointer" type="button">执行记录</button>
+</nav>
+<!-- 「执行记录」内容区 -->
+<div class="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar p-4 space-y-4">
+<!-- 顶部运行摘要条 -->
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] px-3 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm inline-flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+              成功
+            </span>
+<span class="text-[#8a97a8] text-[12px]">·</span>
+<span class="font-mono-sm text-mono-sm text-[#aebccd]">耗时 4.2s</span>
+</div>
+<span class="font-body-sm text-body-sm text-[#aebccd]">共调用 3 次 MCP 工具</span>
+</div>
+<!-- 区块标题 -->
+<div class="flex items-center justify-between">
+<h3 class="font-label-md text-label-md text-[#f1f5f9]">MCP 工具调用明细（已脱敏）</h3>
+</div>
+<!-- 时间线与可折叠卡片 -->
+<div class="relative pl-4 space-y-3 before:content-[''] before:absolute before:left-[5px] before:top-2 before:bottom-2 before:w-px before:bg-[#263147]">
+<!-- 调用 1（折叠态 · 成功） -->
+<div class="relative">
+<span class="absolute -left-4 top-3.5 w-2.5 h-2.5 rounded-full bg-[#0d261a] border border-[#4ade80]"></span>
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] overflow-hidden">
+<button class="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#263147]/40 transition-colors cursor-pointer" onclick="toggleCall('call-1', this)" type="button">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-[#8a97a8] shrink-0 transition-transform" data-icon="chevron_right">chevron_right</span>
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm shrink-0">Notion 官方 MCP</span>
+<code class="font-mono-sm text-mono-sm text-[#f1f5f9] truncate">query_database</code>
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm shrink-0">只读</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm shrink-0">210ms</span>
+</button>
+<div class="hidden px-3 pb-3 pt-1 border-t border-[#263147] space-y-2" id="call-1">
+<div class="font-label-sm text-label-sm text-[#8a97a8]">脱敏入参</div>
+<pre class="p-2.5 rounded bg-[#0f172a] border border-[#263147] font-mono-sm text-mono-sm text-[#e2e8f0] whitespace-pre-wrap break-all">{"database_id": "db_***9a2f", "filter": "this_week"}</pre>
+<div class="font-label-sm text-label-sm text-[#8a97a8]">脱敏输出摘要</div>
+<p class="font-body-sm text-body-sm text-[#aebccd] leading-relaxed">已读取 42 条本周客户工单记录，敏感联系方式已自动脱敏。</p>
+</div>
+</div>
+</div>
+<!-- 调用 2（展开态 · 成功） -->
+<div class="relative">
+<span class="absolute -left-4 top-3.5 w-2.5 h-2.5 rounded-full bg-[#0d261a] border border-[#4ade80]"></span>
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] overflow-hidden">
+<button class="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#263147]/40 transition-colors cursor-pointer" onclick="toggleCall('call-2', this)" type="button">
+<div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+<span class="material-symbols-outlined text-[16px] text-[#8a97a8] shrink-0 transition-transform" data-icon="expand_more">expand_more</span>
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm shrink-0">GitHub 本地 MCP</span>
+<code class="font-mono-sm text-mono-sm text-[#f1f5f9] truncate">search_issues</code>
+<span class="px-1.5 py-0.5 rounded bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm shrink-0">只读</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm shrink-0">340ms</span>
+</button>
+<div class="px-3 pb-3 pt-2 border-t border-[#263147] space-y-2.5" id="call-2">
+<div>
+<div class="font-label-sm text-label-sm text-[#8a97a8] mb-1">脱敏入参</div>
+<pre class="p-2.5 rounded bg-[#0f172a] border border-[#263147] font-mono-sm text-mono-sm text-[#e2e8f0] whitespace-pre-wrap break-words">{
+  "query": "label:feedback is:open",
+  "limit": 10
+}</pre>
+</div>
+<div>
+<div class="font-label-sm text-label-sm text-[#8a97a8] mb-1">脱敏输出摘要</div>
+<p class="font-body-sm text-body-sm text-[#aebccd] leading-relaxed">共返回 6 条相关 Issue 摘要，已过滤敏感字段…</p>
+</div>
+</div>
+</div>
+</div>
+<!-- 调用 3（展开态 · 失败可观测） -->
+<div class="relative">
+<span class="absolute -left-4 top-3.5 w-2.5 h-2.5 rounded-full bg-[#2c1518] border border-[#fca5a5]"></span>
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] overflow-hidden">
+<button class="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#263147]/40 transition-colors cursor-pointer" onclick="toggleCall('call-3', this)" type="button">
+<div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+<span class="material-symbols-outlined text-[16px] text-[#8a97a8] shrink-0 transition-transform" data-icon="expand_more">expand_more</span>
+<span class="px-1.5 py-0.5 rounded bg-[#0f172a] border border-[#263147] text-[#aebccd] font-label-sm text-label-sm shrink-0">GitHub 本地 MCP</span>
+<code class="font-mono-sm text-mono-sm text-[#f1f5f9] truncate">create_issue</code>
+<span class="px-1.5 py-0.5 rounded bg-[#2a1f10] text-[#fbbf24] font-label-sm text-label-sm shrink-0">可能修改数据</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#2c1518] text-[#fca5a5] font-mono-sm text-mono-sm shrink-0">失败 · 85ms</span>
+</button>
+<div class="px-3 pb-3 pt-2 border-t border-[#263147]" id="call-3">
+<div class="p-2.5 rounded bg-[#2c1518] border border-[#7f1d1d] flex items-start gap-2">
+<span class="material-symbols-outlined text-[16px] text-[#fca5a5] shrink-0 mt-0.5" data-icon="error">error</span>
+<p class="font-body-sm text-body-sm text-[#fca5a5] leading-relaxed break-words">参数校验未通过：缺少必填字段 title（AI 已自动修正重试）</p>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    function toggleCall(id, btn) {
+      const panel = document.getElementById(id);
+      const icon = btn.querySelector('.material-symbols-outlined');
+      if (!panel) return;
+      const isHidden = panel.classList.contains('hidden');
+      if (isHidden) {
+        panel.classList.remove('hidden');
+        if (icon) icon.textContent = 'expand_more';
+      } else {
+        panel.classList.add('hidden');
+        if (icon) icon.textContent = 'chevron_right';
+      }
+    }
+  </script>
+</body></html>

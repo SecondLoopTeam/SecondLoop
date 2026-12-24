@@ -11,6 +11,7 @@ import {
   runNodeAutoRelease,
   runs,
   sandboxResults,
+  skillRunInsights,
 } from '@secondloop/db/schema';
 import {
   RUN_ABORTED_EVENT,
@@ -64,8 +65,10 @@ import type {
   RunNodeView,
   RunView,
   RunMcpSnapshotV1,
+  McpAgenticPreflightInput,
   McpClientPort,
   McpPreflightInput,
+  McpPreflightServerMount,
   McpPreflightServerState,
   McpPreflightStep,
   McpPreflightToolState,
@@ -85,10 +88,10 @@ import type {
 import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
-  affectedSubtree,
   applyModelOverridesToSteps,
   canRun,
   computeBlackboardContentHash,
+  evaluateAgenticMcpAvailability,
   evaluateModelPreflight,
   evaluateMcpPreflight,
   mcpToolSchemaSignature,
@@ -101,11 +104,22 @@ import {
   relayInputHash,
   resolveRunModels,
   sourceInputAttachments,
+  classifyStepFailure,
 } from '@secondloop/core';
+import type { SandboxResultStatus, SkillRunSignals } from '@secondloop/core';
+import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
 import type { Dependencies } from './deps.js';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
 import { listSkills } from './skills.js';
-import { parseSkillManifest } from '@secondloop/skill-runner';
+import {
+  artifactsForSeed,
+  deriveRunModelStepNeeds,
+  resolveRerunGraph,
+  type SkillDerivedStepNeeds,
+} from './run-graph-helpers.js';
+
+// Re-exported so existing `import { resolveRerunGraph } from './routes.js'` call sites/tests keep working.
+export { resolveRerunGraph, artifactsForSeed } from './run-graph-helpers.js';
 import {
   DraftMissing,
   RevisionConflict,
@@ -901,13 +915,22 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json(payload, 409);
     }
 
-    // Issue #89 3A: MCP preflight runs beside the model gate. It blocks on availability
-    // failures (server disabled/deleted, OAuth expired, missing env, unreachable) and on a
-    // destructive tool-structure drift, while a compatible upgrade passes silently. The
-    // baseline compared against is the last run's frozen `mcp_snapshot` for this graph.
+    // Issue #89 3A + Issue #93: MCP preflight runs beside the model gate. It blocks on
+    // availability failures (server disabled/deleted, OAuth expired, missing env, unreachable)
+    // for both deterministic `kind:'mcp'` steps and `kind:'skill'` dynamic mounts, and — for
+    // the deterministic path only — on a destructive tool-structure drift, while a compatible
+    // upgrade passes silently. A skill mount's `toolListHash` change never blocks. The baseline
+    // compared against is the last run's frozen `mcp_snapshot` for this graph.
     const mcpPreflight = await loadMcpPreflightInput(deps, draft.graph);
     if (mcpPreflight !== null) {
-      const mcpBlocks = evaluateMcpPreflight(mcpPreflight);
+      const mcpBlocks = [
+        ...(mcpPreflight.deterministic === null
+          ? []
+          : evaluateMcpPreflight(mcpPreflight.deterministic)),
+        ...(mcpPreflight.agentic === null
+          ? []
+          : evaluateAgenticMcpAvailability(mcpPreflight.agentic)),
+      ];
       if (mcpBlocks.length > 0) {
         return c.json(
           {
@@ -1218,6 +1241,8 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (body.mode === 'hard') {
       await deps.sandbox.abortJob(jobId);
       await deps.sandbox.killJob(jobId);
+      // Issue #93 P0-5: the killed container's MCP stdio children belong to this step only.
+      await releaseItemMcpStdio(deps, runId, nodeId, undefined).catch(() => undefined);
     } else {
       // Soft steer: queue it for the container's next poll. The job keeps running, so
       // the work already done is not thrown away.
@@ -1234,6 +1259,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
+    // Preserve the historical ordering: run/node existence is reported before body validation.
     const found = await deps.db
       .select()
       .from(runs)
@@ -1241,13 +1267,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
-
     const graph = row.graphSnapshot as GraphIR;
     if (!graph.nodes.some((node) => node.id === nodeId)) {
       return c.json({ error: 'unknown node' }, 404);
     }
-
-    const nextRunId = randomUUID();
 
     // Absent means `downstream`: the behaviour this route had before the field existed, so
     // an older client that never sends it keeps re-running the whole subtree.
@@ -1263,63 +1286,26 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ? body.revisionInstruction.trim()
         : undefined;
 
-    // Issue #68 D1: run with the latest draft definition of the target step (and its downstream
-    // subtree), not just the frozen bytes of the source run. A draft whose port shape no longer
-    // matches the snapshot edges is rejected before any run row is created.
-    const resolved = await resolveRerunGraph(deps, { sourceRunId: runId, nodeId, scope });
-    if (resolved.status === 'not_found') return c.json({ error: 'not found' }, 404);
-    if (resolved.status === 'unknown_node') return c.json({ error: 'unknown node' }, 404);
-    if (resolved.status === 'step_ports_changed') {
-      return c.json({ error: 'step_ports_changed', message: resolved.message }, 400);
+    // Issue #68 D1 / Issue #95 WP2: run with the latest draft definition of the target step,
+    // reusing the shared trigger helper so the skill-fix apply path behaves identically.
+    try {
+      const result = await triggerNodeRerun(deps, {
+        sourceRunId: runId,
+        nodeId,
+        scope,
+        ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+      });
+      return c.json(result, 201);
+    } catch (error: unknown) {
+      if (error instanceof NodeRerunError) {
+        if (error.code === 'step_ports_changed') {
+          return c.json({ error: 'step_ports_changed', message: error.message }, 400);
+        }
+        if (error.code === 'unknown_node') return c.json({ error: 'unknown node' }, 404);
+        return c.json({ error: 'not found' }, 404);
+      }
+      throw error;
     }
-    const rerunGraph = resolved.graph;
-
-    // A manual version describes the output of the run being replaced: leaving it in place
-    // would make the fresh AI row lose the selection rule to a stale edit, so the rerun
-    // would appear to change nothing. Deleting it is what makes "restore the AI original"
-    // and "rerun" mean the same thing: the AI row is all that is left.
-    //
-    // A `human_relay` row is deliberately *not* deleted. A relayed step is re-run by the
-    // interpreter's own `runId` guard, which refuses to skip a cross-run relay row
-    // (`interpreter.ts`, P0-1): re-entering the step therefore re-computes it and writes a
-    // fresh AI row, so a stale relay can no longer outrank the new output. Deleting the old
-    // relay row would only erase the sole artifact of a historical relay run, breaking that
-    // run's immutability, without gaining anything the guard does not already give us.
-    await deps.db
-      .delete(artifactsTable)
-      .where(
-        and(
-          eq(artifactsTable.runId, runId),
-          inArray(artifactsTable.nodeId, artifactsForSeed(rerunGraph, resolved.seedId)),
-          eq(artifactsTable.origin, 'manual'),
-        ),
-      );
-
-    // P2-5(a): a rerun that continues a pre-0022 run has no frozen snapshot to inherit, so the
-    // fresh rebuild needs the same skill-derived image steps the primary trigger passes; without
-    // them a `generate_image` step would rebuild without an image slot.
-    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
-
-    await deps.durableRunner.runner.triggerRun({
-      runId: nextRunId,
-      graphSnapshot: rerunGraph,
-      blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
-      startNodeIds: [resolved.seedId],
-      scope,
-      // Everything upstream of the seed keeps the bytes this run produced. Without the
-      // link the new run loaded only its own (empty) artifact set, so a re-run of a sandbox
-      // step dispatched with an empty `/workspace/input` and the container failed on
-      // `cannot read output manifest` rather than on anything the operator could act on.
-      baseRunId: runId,
-      // The seeded step must actually re-execute: its ordered definitions come from the draft,
-      // and without this flag an unchanged input hash would just hit the cache and change
-      // nothing (Issue #68 D1).
-      forceExecuteNodeIds: resolved.forceExecuteNodeIds,
-      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
-      ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
-    });
-
-    return c.json({ runId: nextRunId, status: 'queued' }, 201);
   });
 
   /**
@@ -2664,6 +2650,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // Broadcast the cancel event the function's `cancelOn` matches on.
     await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
 
+    // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
+    // run's stdio children here; remote HTTP/SSE connections and other runs stay untouched.
+    await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+
     // Issue #33 WP5: `cancelOn` halts the run function without running its own handler, so its
     // `finally` may never clear the registry. Drop this run's decrypted secrets here, now that
     // every node has been finalised and no further plaintext-bearing event can be produced.
@@ -3253,6 +3243,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
       )
       .catch(() => undefined);
 
+    // Issue #93: release the stdio children this item opened. A list-fanout item otherwise
+    // keeps its per-item child alive until the whole job finishes, so the next queued item
+    // waits its full job for a pool slot (#52). Closing is best-effort: a stale handle must
+    // never fail the result write.
+    await releaseItemMcpStdio(deps, body.runId, body.nodeId, body.itemKey).catch(() => undefined);
+
     return c.json({ ok: true });
   });
 
@@ -3321,6 +3317,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     .select()
     .from(sandboxResults)
     .where(eq(sandboxResults.runId, runId));
+
+  // Issue #95 WP2: the per-attempt failure signals feed the read-only `failureClass` projection.
+  const insightRows = await deps.db
+    .select()
+    .from(skillRunInsights)
+    .where(eq(skillRunInsights.runId, runId));
 
   const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
 
@@ -3708,6 +3710,25 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     const nodeLogs = logResult?.logs ?? undefined;
     const nodeToolResultSummary = toolResultSummaryFromEvents(events, node.id);
 
+    // Issue #95 WP2: read-only failure attribution for a failed step, from the same single-source
+    // classifier the diagnosis entry and the runtime use. External failures hide the
+    // 「AI 诊断并修复」 entry in the UI; skill/unknown allow it. Never writes the row.
+    const insight = insightRows
+      .filter((entry) => entry.nodeId === node.id)
+      .sort((a, b) => b.attempt - a.attempt)
+      .find((entry) => entry.attempt === attemptForNode) ??
+      insightRows.filter((entry) => entry.nodeId === node.id).sort((a, b) => b.attempt - a.attempt)[0];
+    const failureClass = deriveStepFailureClassForView({
+      nodeType: node.nodeType,
+      state,
+      ...(error === undefined ? {} : { error }),
+      ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
+      ...(logResult?.status === undefined
+        ? {}
+        : { sandboxStatus: logResult.status as SandboxResultStatus }),
+      ...(insight?.signals === undefined ? {} : { signals: insight.signals }),
+    });
+
     return {
       nodeId: node.id,
       nodeType: node.nodeType,
@@ -3716,6 +3737,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(usage === undefined ? {} : { usage }),
       ...(skipReason === undefined ? {} : { skipReason }),
       ...(error === undefined ? {} : { error }),
+      ...(failureClass === undefined ? {} : { failureClass }),
       ...(primary === undefined ? {} : { artifact: primary }),
       ...(artifactUrl === undefined ? {} : { artifactUrl }),
       ...(downloadUrl === undefined ? {} : { downloadUrl }),
@@ -3810,6 +3832,29 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 }
 
 
+
+/**
+ * Issue #95 WP2: read-only `failureClass` projection for a run-view node. Only a *failed step*
+ * gets a class; artifact/succeeded nodes return `undefined`. Delegates to the single-source
+ * `classifyStepFailure` so the UI entrance and the server-side diagnosis agree exactly.
+ */
+export function deriveStepFailureClassForView(input: {
+  nodeType?: 'artifact' | 'step';
+  state: string;
+  error?: string;
+  logs?: string;
+  sandboxStatus?: SandboxResultStatus;
+  signals?: Partial<SkillRunSignals>;
+}): 'skill' | 'external' | 'unknown' | undefined {
+  if (input.nodeType !== 'step' || input.state !== 'failed') return undefined;
+  return classifyStepFailure({
+    outcome: 'failed',
+    ...(input.error === undefined ? {} : { errorText: input.error }),
+    ...(input.logs === undefined ? {} : { logsTail: input.logs }),
+    ...(input.sandboxStatus === undefined ? {} : { sandboxStatus: input.sandboxStatus }),
+    ...(input.signals === undefined ? {} : { signals: input.signals }),
+  });
+}
 
 /**
  * Why a node failed, in the words the executor or the sandbox reported.
@@ -4297,6 +4342,9 @@ async function finalizeAbortedNodeOnce(
       params.itemKey,
     )
     .catch(() => undefined);
+  // Issue #93 P0-5: timeout/abort/run-stop close-out releases this owner's MCP stdio children
+  // too; remote HTTP/SSE connections and other owners/items stay untouched.
+  await releaseItemMcpStdio(deps, runId, nodeId, params.itemKey).catch(() => undefined);
 
   // Re-read the log before publishing: the container may have finished normally during the
   // SIGTERM grace (its `artifact_ready` arrived after the snapshot this close-out started
@@ -4542,81 +4590,6 @@ export function applyEntryInputs(
   return { ...graph, nodes };
 }
 
-/** Steps whose effective skill grants make the run resolve an image slot, and ones that read images. */
-interface SkillDerivedStepNeeds {
-  imageStepIds: string[];
-  visionStepIds: string[];
-}
-
-/** Tools that only make sense with a model that can actually see the page (drawer semantics). */
-const VISION_ONLY_TOOLS: ReadonlySet<string> = new Set(['browser_screenshot', 'browser_click_at']);
-
-/** Whether a variant's SKILL.md frontmatter declares `allowedTools` at a top level. */
-function declaresAllowedTools(markdown: string): boolean {
-  const lines = markdown.split(/\r?\n/u);
-  if ((lines[0] ?? '').trim() !== '---') return false;
-  for (let index = 1; index < lines.length; index += 1) {
-    const line = lines[index] ?? '';
-    if (line.trim() === '---') return false;
-    if (!/^\s/u.test(line) && /^allowedTools\s*:/u.test(line)) return true;
-  }
-  return false;
-}
-
-/**
- * The `allowedTools` a draft-private variant's SKILL.md declares, or `undefined` when it declares
- * none / cannot be parsed — the caller then falls back to the base skill's grants, exactly as the
- * drawer's `variantAllowedTools` and the executor's manifest read do.
- */
-function variantAllowedTools(markdown: string): readonly string[] | undefined {
-  if (!declaresAllowedTools(markdown)) return undefined;
-  try {
-    return parseSkillManifest(markdown, 'SKILL.md').frontmatter.allowedTools;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Derive the image/vision step sets the run gate and snapshot need, from the skills that actually
- * govern each step.
- *
- * `imageStepIds` = a skill step whose effective `allowedTools` (variant frontmatter first, else the
- * base SKILL.md) include `generate_image`. `visionStepIds` = a browser step or one whose tools need
- * a model that can see the page. Passing these keeps the server's hard gate, `validateModelOverrides`
- * and the frozen snapshot consistent with the frontend's `buildRunModelPreflightInput`.
- */
-async function deriveRunModelStepNeeds(
-  skillsRoot: string | undefined,
-  graph: GraphIR,
-): Promise<SkillDerivedStepNeeds> {
-  const skillSteps = graph.nodes.filter((node) => node.nodeType === 'step');
-  if (skillSteps.length === 0) return { imageStepIds: [], visionStepIds: [] };
-  const skills =
-    typeof skillsRoot === 'string' && skillsRoot !== ''
-      ? await listSkills(skillsRoot).catch(() => [])
-      : [];
-  const byName = new Map(skills.map((skill) => [skill.name, skill]));
-  const imageStepIds: string[] = [];
-  const visionStepIds: string[] = [];
-  for (const step of skillSteps) {
-    if (step.kind !== 'skill') continue;
-    const skillId = step.skillRef?.skillId;
-    const base = skillId === undefined ? undefined : byName.get(skillId);
-    const variantMarkdown = step.skillRef?.variant?.skillMarkdown;
-    const tools =
-      (variantMarkdown === undefined ? undefined : variantAllowedTools(variantMarkdown)) ??
-      base?.allowedTools;
-    if (tools !== undefined && tools.includes('generate_image')) imageStepIds.push(step.id);
-    const needsVision =
-      skillId === 'browser-agent' ||
-      (tools !== undefined &&
-        tools.some((tool) => VISION_ONLY_TOOLS.has(tool) || tool.startsWith('mcp__browser')));
-    if (needsVision) visionStepIds.push(step.id);
-  }
-  return { imageStepIds, visionStepIds };
-}
-
 /** One batched snapshot of the model catalogue and readiness the run gate reasons about. */
 async function loadRunModelCatalog(
   catalog: NonNullable<Dependencies['catalog']>,
@@ -4664,6 +4637,33 @@ async function loadRunModelCatalog(
     },
     readySet,
   };
+}
+
+/**
+ * Release the MCP stdio children one finished sandbox job/item opened (Issue #93).
+ *
+ * The runtime now isolates every stdio child by its owner
+ * `(workspace, server, runId, nodeId, itemKey ?? '__step__')`; `closeStdioForJob` closes only
+ * those owner-owned stdio children. It never calls the administrative `close(serverId)`, which
+ * would kill remote HTTP/SSE connections shared across runs and other owners' stdio children.
+ * Best-effort: a stale handle must never fail the result write or abort response.
+ */
+async function releaseItemMcpStdio(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  itemKey: string | undefined,
+): Promise<void> {
+  const execution = deps.mcpExecution;
+  if (execution === undefined) return;
+  if (typeof execution.closeStdioForJob !== 'function') return;
+  await execution
+    .closeStdioForJob({
+      runId,
+      nodeId,
+      ...(itemKey === undefined || itemKey === '' ? {} : { itemKey }),
+    })
+    .catch(() => undefined);
 }
 
 /* ------------------------------------------------------- MCP reachability probe (Issue #89 R1) */
@@ -4793,35 +4793,63 @@ async function probeMcpServerReachability(
 }
 
 /**
- * Assemble the MCP preflight input for the `POST /api/runs` gate (Issue #89 3A).
- *
- * Returns `null` when MCP is not wired or the graph references no MCP step, so the gate is a
- * no-op for every pre-#89 graph. The baseline is the last run's frozen `mcp_snapshot` for this
- * graph; when none exists the current state doubles as baseline (no phantom drift).
+ * The assembled inputs for both halves of the `POST /api/runs` MCP gate: deterministic
+ * `kind:'mcp'` steps (availability + structural drift against the frozen snapshot) and
+ * `kind:'skill'` dynamic server mounts (availability only — a whole-server mount has no frozen
+ * per-tool schema, so a `toolListHash` change never blocks).
  */
-async function loadMcpPreflightInput(
+interface LoadedMcpPreflight {
+  deterministic: McpPreflightInput | null;
+  agentic: McpAgenticPreflightInput | null;
+}
+
+/**
+ * Assemble the MCP preflight input for the `POST /api/runs` gate (Issue #89 3A / Issue #93).
+ *
+ * Returns `null` when MCP is not wired or the graph references no MCP step or mount, so the gate
+ * is a no-op for every graph without MCP. The baseline is the last run's frozen `mcp_snapshot`
+ * for this graph; when none exists the current state doubles as baseline (no phantom drift).
+ */
+export async function loadMcpPreflightInput(
   deps: Dependencies,
   graph: GraphIR,
-): Promise<McpPreflightInput | null> {
+): Promise<LoadedMcpPreflight | null> {
   const store = deps.mcpServerStore;
   const catalog = deps.mcpCatalog;
   if (store === undefined || catalog === undefined) return null;
 
   const steps: McpPreflightStep[] = [];
+  const mounts: McpPreflightServerMount[] = [];
   for (const node of graph.nodes) {
-    if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) continue;
-    steps.push({
-      nodeId: node.id,
-      nodeLabel: node.label,
-      serverId: node.mcp.serverId,
-      toolName: node.mcp.toolName,
-      arguments: node.mcp.arguments ?? {},
-    });
+    if (node.nodeType !== 'step') continue;
+    if (node.kind === 'mcp' && node.mcp !== undefined) {
+      steps.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        serverId: node.mcp.serverId,
+        toolName: node.mcp.toolName,
+        arguments: node.mcp.arguments ?? {},
+      });
+      continue;
+    }
+    // Issue #93: a skill step's dynamic mounts are availability-checked, never drift-checked.
+    if (node.kind === 'skill' && node.mcpServers !== undefined && node.mcpServers.length > 0) {
+      for (const mount of node.mcpServers) {
+        mounts.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          serverId: mount.serverId,
+          ...(mount.allowedTools === undefined ? {} : { allowedTools: [...mount.allowedTools] }),
+        });
+      }
+    }
   }
-  if (steps.length === 0) return null;
+  if (steps.length === 0 && mounts.length === 0) return null;
 
   const workspaceId = deps.config.workspaceId;
-  const serverIds = [...new Set(steps.map((step) => step.serverId))];
+  const serverIds = [
+    ...new Set([...steps.map((step) => step.serverId), ...mounts.map((mount) => mount.serverId)]),
+  ];
   const records = new Map<string, McpServerRecord | null>();
   await Promise.all(
     serverIds.map(async (serverId) => {
@@ -4993,8 +5021,14 @@ async function loadMcpPreflightInput(
     }
   }
 
-  const snapshot = await loadLatestMcpSnapshot(deps, graph.graphId);
-  return { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) };
+  const snapshot = steps.length === 0 ? null : await loadLatestMcpSnapshot(deps, graph.graphId);
+  return {
+    deterministic:
+      steps.length === 0
+        ? null
+        : { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) },
+    agentic: mounts.length === 0 ? null : { mounts, servers },
+  };
 }
 
 /** The most recent run's frozen `mcp_snapshot` for a graph, or null when none exists yet. */
@@ -5387,163 +5421,6 @@ export async function encodeEntryBody(
 
 
 /**
- * The graph a single-node / downstream re-run starts from (Issue #68 D1).
- *
- * The source run's snapshot stays the base — upstream definitions and all artifact nodes and
- * edges are copied byte for byte — and only the target step (`scope: 'single'`) or the target
- * plus its downstream subtree (`scope: 'downstream'`) is replaced with the same-id step from
- * the current draft. `graph.version` is aligned with the draft revision so `runs.graph_version`
- * matches the frozen snapshot. When the draft's port shape for a replaced step no longer matches
- * the snapshot's edges, the rerun is refused before any run row is written.
- */
-export async function resolveRerunGraph(
-  deps: Dependencies,
-  input: { sourceRunId: string; nodeId: string; scope: RerunScope },
-):
-  Promise<
-    | {
-        status: 'ok';
-        graph: GraphIR;
-        seedId: string;
-        forceExecuteNodeIds: string[];
-      }
-    | { status: 'not_found' }
-    | { status: 'unknown_node' }
-    | { status: 'step_ports_changed'; message: string }
-  > {
-  const found = await deps.db
-    .select()
-    .from(runs)
-    .where(and(eq(runs.id, input.sourceRunId), eq(runs.workspaceId, deps.config.workspaceId)))
-    .limit(1);
-  const row = found[0];
-  if (row === undefined) return { status: 'not_found' };
-
-  const snapshot = row.graphSnapshot as GraphIR;
-  if (!snapshot.nodes.some((node) => node.id === input.nodeId)) {
-    return { status: 'unknown_node' };
-  }
-  // Re-running a card is re-running its producer; clicking a step targets the step itself.
-  const producer = snapshot.edges.find(
-    (edge) => edge.target === input.nodeId && edge.direction === 'step_to_artifact',
-  )?.source;
-  const seedId = producer ?? input.nodeId;
-  // An entry artifact (artifact id, not a step) has no step to force: keep the set empty so
-  // the artifact id is never mistaken for a step id (P2-4).
-  const seedNode = snapshot.nodes.find((node) => node.id === seedId);
-  const forceExecuteNodeIds = seedNode?.nodeType === 'step' ? [seedId] : [];
-
-  const draft =
-    deps.workbench === undefined
-      ? null
-      : await deps.workbench.load(row.workspaceId, snapshot.graphId);
-  if (draft === null) {
-    return { status: 'ok', graph: snapshot, seedId, forceExecuteNodeIds };
-  }
-
-  const replaceIds = new Set<string>();
-  if (input.scope === 'single') {
-    const target = snapshot.nodes.find((node) => node.id === seedId);
-    if (target?.nodeType === 'step') replaceIds.add(seedId);
-  } else {
-    for (const id of affectedSubtree(snapshot, [seedId])) {
-      const node = snapshot.nodes.find((candidate) => candidate.id === id);
-      if (node?.nodeType === 'step') replaceIds.add(id);
-    }
-  }
-
-  const draftNodes = new Map(draft.graph.nodes.map((node) => [node.id, node]));
-  // Issue #83 3A: same-id artifacts inside the seed closure take their `dataType` from the
-  // current draft (fields/contract drift), while nodes and edges stay byte-identical. For a
-  // single-step rerun only the seed's *direct* products may be touched; a downstream product
-  // belongs to a step we are not re-running and must keep its snapshot bytes.
-  const artifactReplaceIds = new Set<string>();
-  if (input.scope === 'single') {
-    for (const edge of snapshot.edges) {
-      if (edge.source !== seedId || edge.direction !== 'step_to_artifact' || edge.kind !== 'data') {
-        continue;
-      }
-      const node = snapshot.nodes.find((candidate) => candidate.id === edge.target);
-      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
-    }
-  } else {
-    // Issue #83 P2-4: use the SAME reachability closure as `replaceIds` (the plan's
-    // `affectedSubtree`), so in a loop graph a side-branch artifact reached via the loop back-edge
-    // is refreshed alongside its step instead of silently keeping stale `dataType`.
-    for (const id of affectedSubtree(snapshot, [seedId])) {
-      const node = snapshot.nodes.find((candidate) => candidate.id === id);
-      if (node?.nodeType === 'artifact') artifactReplaceIds.add(node.id);
-    }
-  }
-  const samePorts = (
-    left: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
-    right: readonly { slot: string; dataType: { media: string; cardinality: string } }[],
-  ): boolean => {
-    if (left.length !== right.length) return false;
-    const rightBySlot = new Map(right.map((port) => [port.slot, port]));
-    return left.every((port) => {
-      const other = rightBySlot.get(port.slot);
-      return (
-        other !== undefined &&
-        other.dataType.media === port.dataType.media &&
-        other.dataType.cardinality === port.dataType.cardinality
-      );
-    });
-  };
-  let stepPortsChanged = false;
-  // Issue #83 P2-4: an artifact inside the closure whose own media/cardinality drifted from the
-  // snapshot cannot be patched field-by-field — the whole graph has to be re-run.
-  let artifactTypeChanged = false;
-  for (const id of artifactReplaceIds) {
-    const node = snapshot.nodes.find((candidate) => candidate.id === id);
-    const draftNode = draftNodes.get(id);
-    if (node?.nodeType !== 'artifact' || draftNode === undefined || draftNode.nodeType !== 'artifact') {
-      continue;
-    }
-    if (
-      node.dataType.media !== draftNode.dataType.media ||
-      node.dataType.cardinality !== draftNode.dataType.cardinality
-    ) {
-      artifactTypeChanged = true;
-      break;
-    }
-  }
-  const nodes = snapshot.nodes.map((node) => {
-    if (node.nodeType === 'artifact') {
-      if (!artifactReplaceIds.has(node.id)) return node;
-      const draftNode = draftNodes.get(node.id);
-      if (draftNode === undefined || draftNode.nodeType !== 'artifact') return node;
-      return { ...node, dataType: draftNode.dataType };
-    }
-    if (node.nodeType !== 'step' || !replaceIds.has(node.id)) return node;
-    const draftNode = draftNodes.get(node.id);
-    if (draftNode === undefined || draftNode.nodeType !== 'step') return node;
-    // The snapshot edges are frozen, so the replacement step's ports have to bind the same
-    // slots the edges already name.
-    if (!samePorts(node.inputs, draftNode.inputs) || !samePorts(node.outputs, draftNode.outputs)) {
-      stepPortsChanged = true;
-      return node;
-    }
-    return { ...draftNode, id: node.id, nodeType: 'step' as const };
-  });
-  if (stepPortsChanged || artifactTypeChanged) {
-    return {
-      status: 'step_ports_changed',
-      message: artifactTypeChanged
-        ? '产物类型已变化，请先保存并重跑整图'
-        : '步骤端口已变化，请先保存并重跑整图',
-    };
-  }
-
-  return {
-    status: 'ok',
-    graph: { ...snapshot, nodes, version: draft.revision },
-    seedId,
-    forceExecuteNodeIds,
-  };
-}
-
-/**
  * The run a cached artifact row came from, for a node whose artifact hit the cache.
  *
  * The `artifact_ready` event names the source artifact id; its row still carries the `run_id`
@@ -5639,20 +5516,6 @@ export function cachedArtifactIdFromEvents(
 }
 
 /** A stored artifact row as the envelope the client renders. */
-
-/**
- * The artifact nodes a rerun of `seedId` will overwrite.
- *
- * Re-running a step rewrites the artifacts it produces, and re-running an artifact
- * re-runs its producer — which rewrites that artifact. Both spellings have to clear the
- * manual row, or one of the two entry points would keep a stale edit alive.
- */
-function artifactsForSeed(graph: GraphIR, seedId: string): string[] {
-  const produced = graph.edges
-    .filter((edge) => edge.source === seedId && edge.direction === 'step_to_artifact')
-    .map((edge) => edge.target);
-  return produced.length > 0 ? produced : [seedId];
-}
 
 function toEnvelope(row: typeof artifactsTable.$inferSelect): ArtifactEnvelope {
   return {

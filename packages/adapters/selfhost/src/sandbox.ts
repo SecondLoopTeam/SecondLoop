@@ -820,6 +820,10 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
               // Long enough to cover an attended takeover plus margin; the skill-runner reads
               // this instead of its old 6-minute default.
               SECONDLOOP_BROWSER_MCP_TIMEOUT_MS: String(browserMcpTimeoutMs),
+              // MCP runtime gateway (Issue #93), only for steps that mount MCP servers. Empty
+              // strings keep a step without mounts byte-for-byte unchanged.
+              SECONDLOOP_MCP_GATEWAY_URL: params.mcpGatewayUrl ?? '',
+              SECONDLOOP_MCP_GATEWAY_TOKEN: params.mcpGatewayToken ?? '',
             },
             user: containerUser,
             memoryMb: options.limits.memoryMb,

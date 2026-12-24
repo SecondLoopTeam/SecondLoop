@@ -450,9 +450,29 @@ export {
 
 export {
   createSelfhostMcpExecutionAdapter,
+  DEFAULT_MCP_STDIO_POOL_MAX,
+  resolveMcpStdioPoolMax,
+  type McpConnectOptions,
+  type McpExecutionCallOptions,
   type SelfhostMcpExecutionAdapter,
   type SelfhostMcpExecutionAdapterOptions,
 } from './mcp-runtime.js';
+
+export {
+  createSelfhostMcpGateway,
+  createSelfhostMcpGatewayPort,
+  isSkillForbiddenToolName,
+  MCP_GATEWAY_FORBIDDEN_TOOL_NAMES,
+  MCP_GATEWAY_PROTOCOL_VERSION,
+  MCP_GATEWAY_TOKEN_PURPOSE,
+  validateMcpToolArguments,
+  type McpCallToolResult,
+  type McpToolEvent,
+  type SelfhostMcpGateway,
+  type SelfhostMcpGatewayOptions,
+  type SelfhostMcpGatewayPortOptions,
+  type SelfhostMcpGatewaySearchTool,
+} from './mcp-gateway.js';
 
 export {
   createSelfhostMcpCatalog,

@@ -2029,6 +2029,16 @@ export async function applyOrStageSkillEvolution(
   if (opts.manualEditDetected === true) {
     return await stagePending(candidate.summary);
   }
+  // Issue #93: a skill step that mounts external MCP servers is force-staged proposal-only.
+  // Gate 3 is an offline replay that cannot re-run a live external MCP call, so an automated
+  // apply would ship a variant the gates could not actually validate. Stage it for the operator
+  // (no draft write, no auto-apply) instead of silently applying it. Non-MCP skills keep the
+  // existing contract/manual-edit/gate/apply behaviour untouched.
+  if (nodeBefore.mcpServers !== undefined && nodeBefore.mcpServers.length > 0) {
+    return await stagePending(
+      `${candidate.summary}（该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
+    );
+  }
 
   // Gates run after the cheap contract/manual-edit checks: a contract change or an operator
   // edit is staged pending without paying for Gate 3's container boot. A malformed candidate

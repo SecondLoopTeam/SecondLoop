@@ -303,6 +303,21 @@ export interface McpStepBinding {
 }
 
 /**
+ * One dynamic MCP server mounted on a `kind: 'skill'` step (Issue #93).
+ *
+ * A skill step with `mcpServers` lets the model compose several tools of those servers via the
+ * runtime's constant meta-tools, rather than a single fixed `kind: 'mcp'` call. `allowedTools`
+ * narrows the server down to a subset of its tools; absent means "every operator-enabled tool".
+ * The mount is a *top-level* field (never in `config` / `effectiveConfig`) so it cannot leak
+ * into a prompt, and `kind: 'mcp'` uses `mcp` instead — the two are mutually exclusive.
+ */
+export interface McpServerMount {
+  serverId: string;
+  /** Tool names the step may call on this server; absent means all enabled tools. */
+  allowedTools?: string[];
+}
+
+/**
  * A step: the only executable node kind.
  *
  * `kind: 'skill'` binds a public skill or a draft-private variant of one.
@@ -347,6 +362,18 @@ export interface StepNode {
    * canonical home for a MCP step's server/tool/arguments (see {@link McpStepBinding}).
    */
   mcp?: McpStepBinding;
+  /**
+   * Dynamic MCP servers mounted on a `kind: 'skill'` step (Issue #93). Present only when
+   * `kind === 'skill'`; at most one of `mcp`/`mcpServers` is ever set. Folded into the step's
+   * cache identity (the mount scope), never into `config` (see {@link McpServerMount}).
+   */
+  mcpServers?: McpServerMount[];
+  /**
+   * Whether this step may reuse a cached result (Issue #93). An execution-time switch only —
+   * it is deliberately NOT folded into `inputHash`, because toggling it must not invalidate the
+   * cache it controls. Optional and absent on every legacy graph; defaults to not-allowed.
+   */
+  allowCache?: boolean;
   /** Optional; legacy graphs may omit it and the runtime falls back to defaults. */
   budget?: NodeBudget;
 }
@@ -476,6 +503,17 @@ export type CanvasStreamEventKind =
    * (Issue #57 M3a). Payload: `{ sessionId, siteDomain, fromNodeId?, toNodeId? }`.
    */
   | 'proxy_identity_changed'
+  /**
+   * A gateway-mediated MCP tool call started (Issue #93). Published before the tool runs so
+   * the step's execution record can render the call timeline; payload carries the scrubbed
+   * server/tool names and input summary. Paired with `mcp_tool_finished`.
+   */
+  | 'mcp_tool_started'
+  /**
+   * A gateway-mediated MCP tool call finished (Issue #93). Published after the tool returns
+   * or throws; payload carries the scrubbed output/error summary and `durationMs`/`isError`.
+   */
+  | 'mcp_tool_finished'
   | 'artifact_ready'
   | 'artifact_edited'
   | 'node_failed'

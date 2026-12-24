@@ -188,13 +188,16 @@ export type { EvaluatePreflightInput } from './preflight.js';
 
 export {
   classifyMcpDrift,
+  evaluateAgenticMcpAvailability,
   evaluateMcpPreflight,
   mcpToolListHash,
   mcpToolSchemaSignature,
 } from './mcp-preflight.js';
 export type {
+  McpAgenticPreflightInput,
   McpDriftClassification,
   McpPreflightInput,
+  McpPreflightServerMount,
   McpPreflightServerState,
   McpPreflightSnapshotTool,
   McpPreflightStep,

@@ -94,3 +94,62 @@ describe('computeStepDefinitionFingerprint', () => {
     ).not.toBe(base);
   });
 });
+
+describe('computeStepDefinitionFingerprint — MCP mounts (Issue #93)', () => {
+  it('folds mcpServers in sorted order and changes when the mount scope changes', () => {
+    const base = node({ mcpServers: [{ serverId: 'srv-a' }, { serverId: 'srv-b' }] });
+    const baseFp = computeStepDefinitionFingerprint(base);
+
+    // Reordering the mounts is byte-identical.
+    expect(
+      computeStepDefinitionFingerprint(
+        node({ mcpServers: [{ serverId: 'srv-b' }, { serverId: 'srv-a' }] }),
+      ),
+    ).toBe(baseFp);
+
+    // A different server, a narrowed tool range, or a reordered allowedTools list every one
+    // of which changes the mount scope.
+    expect(
+      computeStepDefinitionFingerprint(node({ mcpServers: [{ serverId: 'srv-c' }] })),
+    ).not.toBe(baseFp);
+    expect(
+      computeStepDefinitionFingerprint(
+        node({ mcpServers: [{ serverId: 'srv-a', allowedTools: ['read'] }] }),
+      ),
+    ).not.toBe(baseFp);
+    expect(
+      computeStepDefinitionFingerprint(
+        node({
+          mcpServers: [
+            { serverId: 'srv-a', allowedTools: ['read', 'write'] },
+            { serverId: 'srv-b' },
+          ],
+        }),
+      ),
+    ).toBe(
+      computeStepDefinitionFingerprint(
+        node({
+          mcpServers: [
+            { serverId: 'srv-a', allowedTools: ['write', 'read'] },
+            { serverId: 'srv-b' },
+          ],
+        }),
+      ),
+    );
+  });
+
+  it('changes the fingerprint when allowCache is present', () => {
+    const without = computeStepDefinitionFingerprint(node());
+    expect(computeStepDefinitionFingerprint(node({ allowCache: false }))).not.toBe(without);
+    expect(computeStepDefinitionFingerprint(node({ allowCache: true }))).not.toBe(without);
+    expect(computeStepDefinitionFingerprint(node({ allowCache: true }))).not.toBe(
+      computeStepDefinitionFingerprint(node({ allowCache: false })),
+    );
+  });
+
+  it('leaves a non-MCP step fingerprint byte-identical (absent and empty mount list)', () => {
+    const plain = computeStepDefinitionFingerprint(node());
+    // An empty mount list is normalised to "no mount", so it must not perturb the hash.
+    expect(computeStepDefinitionFingerprint(node({ mcpServers: [] }))).toBe(plain);
+  });
+});

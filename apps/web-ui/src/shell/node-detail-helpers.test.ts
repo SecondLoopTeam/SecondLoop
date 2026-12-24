@@ -6,7 +6,9 @@ import {
   TRANSFORM_OP_LABEL,
   TRANSFORM_OPS,
   artifactFailureMessage,
+  buildMcpToolCalls,
   buildTraceTimeline,
+  mcpMountStatusView,
   consumerStepsOf,
   downstreamArtifactsOf,
   formatDurationZh,
@@ -107,6 +109,56 @@ describe('stepPurpose', () => {
     );
     expect(text).toBe('这一步会直接调用所选 MCP 服务器的工具并输出结果，不消耗大模型 Token。');
     expect(text).not.toContain('技能包');
+  });
+
+  it('describes a skill step with mounted MCP servers as an autonomous step composing them on demand', () => {
+    const text = stepPurpose(
+      {
+        id: 'skill-mcp-1',
+        nodeType: 'step',
+        label: '自主检索',
+        kind: 'skill',
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcpServers: [{ serverId: 'srv-1' }, { serverId: 'srv-2' }],
+      },
+      undefined,
+    );
+    expect(text).toContain('自主技能步骤');
+    expect(text).toContain('已挂载 2 个 MCP 服务器');
+    expect(text).toContain('运行时按需组合调用');
+  });
+
+  it('keeps the skill description and notes mounted MCP servers when both exist', () => {
+    const text = stepPurpose(
+      {
+        id: 'skill-mcp-2',
+        nodeType: 'step',
+        label: '自主检索',
+        kind: 'skill',
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcpServers: [{ serverId: 'srv-1' }],
+      },
+      {
+        uri: 'skill://search',
+        name: '检索技能',
+        description: '检索并整理资料',
+        role: 'business',
+        allowedTools: [],
+        executionTier: 'fast',
+        inputs: [],
+        outputs: [],
+        configSchema: [],
+      },
+    );
+    expect(text).toContain('检索并整理资料');
+    expect(text).toContain('已挂载 1 个 MCP 服务器');
+    expect(text).toContain('运行时按需组合调用');
   });
 });
 
@@ -603,5 +655,76 @@ describe('buildTraceTimeline — vision downgrade (Issue #25 Cap1)', () => {
     const timeline = buildTraceTimeline([event(1, 'vision_downgraded')]);
     expect(timeline[0]?.title).toBe('已切换纯结构化模式');
     expect(timeline[0]?.detail).toBeUndefined();
+  });
+});
+
+describe('dynamic MCP mounts and tool-call events (Issue #93)', () => {
+  it('maps mounted server states to ready / abnormal / disabled tones', () => {
+    expect(mcpMountStatusView({ enabled: true, status: 'ready' })).toEqual({
+      tone: 'success',
+      label: '已就绪',
+    });
+    expect(mcpMountStatusView({ enabled: true, status: 'error' })).toEqual({
+      tone: 'danger',
+      label: '连接异常',
+    });
+    expect(
+      mcpMountStatusView({ enabled: true, status: 'ready', authorization: { status: 'expired' } }),
+    ).toEqual({ tone: 'danger', label: '授权异常' });
+    expect(mcpMountStatusView({ enabled: false, status: 'disabled' })).toEqual({
+      tone: 'muted',
+      label: '已停用',
+    });
+    expect(mcpMountStatusView(undefined).tone).toBe('danger');
+  });
+
+  it('folds started/finished events into one call row with duration, summaries and failure', () => {
+    const events: CanvasStreamEvent[] = [
+      {
+        ...event(1, 'mcp_tool_started' as CanvasStreamEvent['kind'], {
+          serverName: 'Notion 官方 MCP',
+          toolName: 'query_database',
+          readOnly: true,
+          inputSummary: '{"database_id":"db_***"}',
+        }, 'step-1'),
+      },
+      {
+        ...event(2, 'mcp_tool_finished' as CanvasStreamEvent['kind'], {
+          serverName: 'Notion 官方 MCP',
+          toolName: 'query_database',
+          durationMs: 210,
+          isError: false,
+          outputSummary: '返回 12 条记录',
+        }, 'step-1'),
+      },
+      {
+        ...event(3, 'mcp_tool_finished' as CanvasStreamEvent['kind'], {
+          serverName: 'GitHub 本地 MCP',
+          toolName: 'create_issue',
+          readOnly: false,
+          durationMs: 85,
+          isError: true,
+          errorMessage: '参数校验未通过',
+        }, 'step-1'),
+      },
+    ];
+    const calls = buildMcpToolCalls(events);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({
+      serverName: 'Notion 官方 MCP',
+      toolName: 'query_database',
+      readOnly: true,
+      status: 'success',
+      durationMs: 210,
+      inputSummary: '{"database_id":"db_***"}',
+      outputSummary: '返回 12 条记录',
+    });
+    expect(calls[1]).toMatchObject({
+      toolName: 'create_issue',
+      readOnly: false,
+      status: 'failed',
+      durationMs: 85,
+      errorMessage: '参数校验未通过',
+    });
   });
 });

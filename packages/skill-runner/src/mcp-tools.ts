@@ -127,6 +127,12 @@ export function toAgentTools(
 
   for (const connection of connections) {
     const names: string[] = [];
+    // The control plane injects the constant four-meta-tool gateway under the reserved
+    // server name `mcp` (Issue #93). That connection is already scoped by the job token's
+    // `claims.servers` and the gateway's fail-closed layers, and the model needs its
+    // meta-tools to reach any mounted server at all — so a `SKILL.md` allow-list must not
+    // filter it out. Forbidden admin tools are still dropped below.
+    const isGatewayConnection = connection.server === 'mcp';
     for (const definition of connection.tools) {
       const qualified = createMcpToolName(connection.server, definition.name, (name) =>
         taken.has(name),
@@ -148,7 +154,11 @@ export function toAgentTools(
       if (isSkillForbiddenToolName(definition.name) || isSkillForbiddenToolName(registered)) {
         continue;
       }
-      if (allow !== null && !isAllowed(allow, connection.server, definition.name, registered)) {
+      if (
+        !isGatewayConnection &&
+        allow !== null &&
+        !isAllowed(allow, connection.server, definition.name, registered)
+      ) {
         continue;
       }
       taken.add(registered);

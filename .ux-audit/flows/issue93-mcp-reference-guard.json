@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "issue93-mcp-reference-guard",
+  "description": "Issue #93 独立验收：设置中心 MCP 服务器中删除被 s-ai 挂载的「示例·只读文档服务」，服务端 409 引用保护居中阻断弹窗，精确列出受影响工作流「Issue #93 演示工作流 · MCP 自主编排」，无强制删除，知道了/Esc 关闭，服务器未被删除。只读式（删除被拦截），可复跑。",
+  "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "open-settings", "action": "click", "target": "设置" },
+    { "name": "settings-settle", "action": "wait", "ms": 1000 },
+    { "name": "go-mcp", "action": "click", "target": "MCP 服务器" },
+    { "name": "mcp-settle", "action": "wait", "ms": 1200 },
+    { "name": "list-a", "action": "assert", "expect": { "text": "示例·只读文档服务" } },
+    { "name": "click-delete", "action": "click", "target": "[aria-label=\"删除 示例·只读文档服务\"]" },
+    { "name": "confirm-settle", "action": "wait", "ms": 800 },
+    { "name": "confirm-title", "action": "assert", "expect": { "text": "确认删除 MCP 服务器" } },
+    { "name": "confirm-delete", "action": "click", "target": "div[aria-modal=\"true\"] button:last-of-type" },
+    { "name": "blocked-settle", "action": "wait", "ms": 1600 },
+    { "name": "blocked-title", "action": "assert", "expect": { "text": "无法删除 MCP 服务器" }, "screenshot": "viewport" },
+    { "name": "blocked-heading", "action": "assert", "expect": { "text": "受影响的工作流" } },
+    { "name": "blocked-workflow", "action": "assert", "expect": { "text": "Issue #93 演示工作流 · MCP 自主编排" } },
+    { "name": "acknowledge", "action": "click", "target": "知道了" },
+    { "name": "ack-settle", "action": "wait", "ms": 600 },
+    { "name": "server-still-there", "action": "assert", "expect": { "text": "示例·只读文档服务" } }
+  ]
+}

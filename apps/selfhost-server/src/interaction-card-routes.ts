@@ -12,6 +12,7 @@ import {
 } from '@secondloop/core';
 import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
+import { SkillFixApplyError } from './step-fix-apply.js';
 
 /**
  * Issue #95 WP1: the interaction-card REST surface.
@@ -46,6 +47,34 @@ function scrubScope(record: InteractionCardRecord): string {
 function answersEqual(a: InteractionAnswerV1 | null, b: InteractionAnswerV1): boolean {
   if (a === null) return false;
   return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Map a step-edit seam failure to its HTTP status + a human body (review P2-a).
+ *
+ * The WP2 seam throws {@link SkillFixApplyError} with an explicit `httpStatus` (400/409/422) and a
+ * Chinese `message` that is already safe to show; an unexpected error stays a generic 500. Either
+ * way the raw error/stack never reaches the client — only the curated `code`, `message` and the
+ * optional structured gate failures are surfaced.
+ */
+function stepEditErrorResponse(
+  error: unknown,
+  fallbackMessage: string,
+): { status: 400 | 404 | 409 | 422 | 500; body: Record<string, unknown> } {
+  if (error instanceof SkillFixApplyError) {
+    return {
+      status: error.httpStatus,
+      body: {
+        error: error.code,
+        message: error.message,
+        ...(error.details?.failures === undefined ? {} : { failures: error.details.failures }),
+        ...(error.details?.currentRevision === undefined
+          ? {}
+          : { currentRevision: error.details.currentRevision }),
+      },
+    };
+  }
+  return { status: 500, body: { error: 'step_edit_handler_failed', message: fallbackMessage } };
 }
 
 /** Project a persisted record into the public view, re-validating the payload on the way out. */
@@ -244,17 +273,15 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
             nowMs,
           });
         } catch (error: unknown) {
+          const mapped = stepEditErrorResponse(error, '处理跳过时出错，请稍后重试。');
           await interactionCards
-            .revertToPending(id, '处理跳过时出错，请稍后重试。', nowMs)
+            .revertToPending(id, String(mapped.body['message']), nowMs)
             .catch(() => undefined);
           console.error('[interaction-card] step_edit skip responder failed', {
             id,
             error: error instanceof Error ? error.message : String(error),
           });
-          return c.json(
-            { error: 'step_edit_handler_failed', message: '处理跳过时出错，请稍后重试。' },
-            500,
-          );
+          return c.json(mapped.body, mapped.status);
         }
         const skipped = await interactionCards.skip(id, nowMs);
         if (skipped === null) {
@@ -400,14 +427,15 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
         nowMs,
       });
     } catch (error: unknown) {
+      const mapped = stepEditErrorResponse(error, '处理作答时出错，请稍后重试。');
       await interactionCards
-        .revertToPending(id, '处理作答时出错，请稍后重试。', nowMs)
+        .revertToPending(id, String(mapped.body['message']), nowMs)
         .catch(() => undefined);
       console.error('[interaction-card] step_edit responder failed', {
         id,
         error: error instanceof Error ? error.message : String(error),
       });
-      return c.json({ error: 'step_edit_handler_failed', message: '处理作答时出错，请稍后重试。' }, 500);
+      return c.json(mapped.body, mapped.status);
     }
 
     const finalCard = await interactionCards.load(deps.config.workspaceId, id);

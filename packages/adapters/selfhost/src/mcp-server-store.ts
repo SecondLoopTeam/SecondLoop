@@ -331,15 +331,31 @@ function collectServerReferences(
     let matched = false;
     for (const node of nodes) {
       if (node === null || typeof node !== 'object') continue;
-      const record = node as { nodeType?: unknown; mcp?: unknown };
+      const record = node as { nodeType?: unknown; mcp?: unknown; mcpServers?: unknown };
       if (record.nodeType !== undefined && record.nodeType !== 'step') continue;
+      // Deterministic `kind:'mcp'` binding: `node.mcp.serverId`.
       const binding = record.mcp;
-      if (binding === null || typeof binding !== 'object') continue;
-      const boundServerId = (binding as { serverId?: unknown }).serverId;
-      if (typeof boundServerId === 'string' && boundServerId === serverId) {
-        matched = true;
-        break;
+      if (binding !== null && typeof binding === 'object') {
+        const boundServerId = (binding as { serverId?: unknown }).serverId;
+        if (typeof boundServerId === 'string' && boundServerId === serverId) {
+          matched = true;
+          break;
+        }
       }
+      // Issue #93: a `kind:'skill'` step mounts servers via `node.mcpServers[].serverId`.
+      // The delete/disable guard and the reference badge must count those too.
+      const mounts = record.mcpServers;
+      if (Array.isArray(mounts)) {
+        for (const mount of mounts) {
+          if (mount === null || typeof mount !== 'object') continue;
+          const mountedServerId = (mount as { serverId?: unknown }).serverId;
+          if (typeof mountedServerId === 'string' && mountedServerId === serverId) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) break;
     }
     if (matched) {
       seen.add(row.graphId);

@@ -151,6 +151,28 @@ export function isScrollToolName(name: string): boolean {
   return bareToolName(name) === 'browser_scroll';
 }
 
+/** Bare names of the constant MCP gateway read-only discovery tools. */
+const MCP_READONLY_META_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  'list_mcp_servers',
+  'search_mcp_tools',
+  'get_mcp_tool_schema',
+]);
+
+/**
+ * True for a read-only MCP discovery call (`list_mcp_servers` / `search_mcp_tools` /
+ * `get_mcp_tool_schema`), bare or `mcp__<server>__`-qualified. These are neutral for the
+ * progress guards: seeing the same listing twice is not loop evidence, and learning about
+ * servers is not task progress.
+ */
+export function isMcpReadOnlyMetaToolName(name: string): boolean {
+  return MCP_READONLY_META_TOOL_NAMES.has(bareToolName(name));
+}
+
+/** True for the MCP gateway's `call_mcp_tool` proxy, bare or namespaced. */
+export function isMcpCallToolName(name: string): boolean {
+  return bareToolName(name) === 'call_mcp_tool';
+}
+
 /**
  * The result-state signal the harness reports for one completed tool call (Issue #25 Cap3).
  *
@@ -295,6 +317,13 @@ export class ProgressTracker {
   }
 
   record(params: RecordProgressParams): ProgressOutcome {
+    // Read-only MCP discovery calls are neutral: they neither prove task progress (must not
+    // refresh the stall window) nor indicate a loop when repeated (must not trip the
+    // no-progress streak). Errors still feed the error streak below.
+    if (!params.isError && isMcpReadOnlyMetaToolName(params.toolName)) {
+      return { tripped: false, streak: 0 };
+    }
+
     // The sliding window is judged first, independently of the streaks: it is the only guard
     // that can catch a model alternating tools/selectors on one blocked page.
     if (params.observation !== undefined) {
@@ -385,8 +414,14 @@ export class ProgressTracker {
     const hasUrl = obs.url !== undefined && obs.url !== '';
     if (!hasUrl) {
       // Non-browser step. It never advances the browser window (a file read is not circling
-      // a page), but a freshly produced artifact does reset it.
-      if (artifactProgress && this.windowActive) this.restartWindowTimer(now, stepKey);
+      // a page), but a freshly produced artifact or a new MCP result content fingerprint is
+      // real progress and resets the window clock.
+      if (this.windowActive) {
+        const mcpProgress =
+          windowFingerprint !== undefined &&
+          this.recordWindowFingerprint(toolName, windowFingerprint);
+        if (artifactProgress || mcpProgress) this.restartWindowTimer(now, stepKey);
+      }
       return undefined;
     }
 
@@ -438,16 +473,7 @@ export class ProgressTracker {
       // fingerprint already seen (A↔B oscillation) proves the page is not moving on, so it
       // must not reset the window. This is an extra channel on top of the monotonic
       // high-water marks above, never a replacement for them.
-      const toolKey = bareToolName(toolName);
-      let seen = this.winSeenFingerprintsByTool.get(toolKey);
-      if (seen === undefined) {
-        seen = new Set<string>();
-        this.winSeenFingerprintsByTool.set(toolKey, seen);
-      }
-      if (!seen.has(windowFingerprint)) {
-        seen.add(windowFingerprint);
-        progressed = true;
-      }
+      if (this.recordWindowFingerprint(toolName, windowFingerprint)) progressed = true;
     }
 
     if (progressed) {
@@ -478,6 +504,19 @@ export class ProgressTracker {
       };
     }
     return undefined;
+  }
+
+  /** Record a content fingerprint for a tool in this window; true only for a first sighting. */
+  private recordWindowFingerprint(toolName: string, windowFingerprint: string): boolean {
+    const toolKey = bareToolName(toolName);
+    let seen = this.winSeenFingerprintsByTool.get(toolKey);
+    if (seen === undefined) {
+      seen = new Set<string>();
+      this.winSeenFingerprintsByTool.set(toolKey, seen);
+    }
+    if (seen.has(windowFingerprint)) return false;
+    seen.add(windowFingerprint);
+    return true;
   }
 
   /** Open (or re-open) the window with this step's values as the new per-dimension baselines. */

@@ -39,6 +39,7 @@ import {
 import type { Tool as McpProtocolTool } from '@modelcontextprotocol/sdk/types.js';
 import { McpClientError, McpError } from './mcp-errors.js';
 import { assertMcpUrlAllowed } from './mcp-url.js';
+import { registerRunSecret } from './secret-registry.js';
 
 export interface McpToolDefinition {
   name: string;
@@ -53,8 +54,18 @@ export interface SelfhostMcpClient {
   listTools(): Promise<McpToolSummary[]>;
   /** Full tool definitions for the `mcp_tools` catalogue refresh (extra beyond the port). */
   listToolsDetailed(): Promise<McpToolDefinition[]>;
-  callTool(request: McpInvocationRequest): Promise<McpInvocationResult>;
+  /**
+   * Invoke one tool. An optional `signal` cancels the in-flight request (Issue #93): the
+   * transport aborts its fetch / sends the MCP cancellation notification while the configured
+   * per-call timeout is preserved untouched.
+   */
+  callTool(
+    request: McpInvocationRequest,
+    callOptions?: { signal?: AbortSignal },
+  ): Promise<McpInvocationResult>;
   close(): Promise<void>;
+  /** Register every credential value this client resolved for one run's scrubbing registry. */
+  registerSecretsForRun?(runId: string): void;
   readonly serverInfo?: { name?: string; version?: string };
   readonly closed: boolean;
 }
@@ -64,6 +75,8 @@ export type McpEnvResolver = (workspaceId: string, key: string) => Promise<strin
 export interface SelfhostMcpClientOptions {
   server: McpServerRecord;
   vault: SecretVaultPort;
+  /** Job that resolved this connection's credentials (registered for scrubbing). */
+  runId?: string;
   environment?: EnvironmentStorePort;
   /** Override env-variable resolution (tests / custom stores); defaults to `environment`. */
   resolveEnvValue?: McpEnvResolver;
@@ -1349,11 +1362,17 @@ export async function createSelfhostMcpClient(
   let secrets: string[] = [];
   let staticHeaders: Record<string, string> = {};
   let dynamicHeaders: (() => Promise<Record<string, string>>) | undefined;
+  /** Deduplicate credential values so a long-lived client never grows per request. */
+  const rememberSecret = (value: string): void => {
+    if (typeof value !== 'string' || value === '') return;
+    if (!secrets.includes(value)) secrets.push(value);
+  };
 
   if (config.transport === 'stdio') {
     const stdio = config as McpStdioServerConfig;
     const resolved = await resolveStdioEnvironment(server, options, resolveEnv);
-    secrets = resolved.secrets;
+    secrets = [];
+    for (const value of resolved.secrets) rememberSecret(value);
     transport = new McpStdioTransport({
       command: stdio.command,
       ...(stdio.args === undefined ? {} : { args: stdio.args }),
@@ -1369,14 +1388,19 @@ export async function createSelfhostMcpClient(
     });
     const resolvedHeaders = await resolveHttpHeaders(server, options, resolveEnv);
     staticHeaders = resolvedHeaders.headers;
-    secrets.push(...resolvedHeaders.secrets);
+    for (const value of resolvedHeaders.secrets) rememberSecret(value);
     if (httpConfig.oauthConnectionId !== undefined && options.resolveAuthorizationHeader !== undefined) {
       const resolveAuthorization = options.resolveAuthorizationHeader;
       dynamicHeaders = async (): Promise<Record<string, string>> => {
         const hasAuth = Object.keys(staticHeaders).some((name) => name.toLowerCase() === 'authorization');
         if (hasAuth) return {};
         const token = await resolveAuthorization(server);
-        return token === null || token === '' ? {} : { Authorization: `Bearer ${token}` };
+        if (token === null || token === '') return {};
+        // Only remember the value locally; the caller (mcp-runtime) registers it for the
+        // CURRENT run after each call. Never rewrite it onto the connection's creation runId,
+        // which may already be cleared while this shared client serves later runs.
+        rememberSecret(token);
+        return { Authorization: `Bearer ${token}` };
       };
     }
     transport = new McpRemoteTransport({
@@ -1388,6 +1412,14 @@ export async function createSelfhostMcpClient(
       secrets,
       ...(options.blockedPorts === undefined ? {} : { blockedPorts: options.blockedPorts }),
     });
+  }
+
+  const registerSecretsForRun = (runId: string): void => {
+    if (typeof runId !== 'string' || runId === '') return;
+    for (const secret of secrets) registerRunSecret(runId, secret);
+  };
+  if (options.runId !== undefined && options.runId !== '') {
+    registerSecretsForRun(options.runId);
   }
 
   let mcpClient: MCPClient | null = null;
@@ -1433,13 +1465,19 @@ export async function createSelfhostMcpClient(
     return closePromise;
   };
 
-  const invoke = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const invoke = async <T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (closed) {
       throw new McpClientError('MCP 连接已关闭，请重试或在设置中心重新测试连接。', 'mcp_connection_closed', 502);
     }
     try {
       return await operation();
     } catch (error) {
+      if (signal?.aborted === true) {
+        // Caller-initiated cancellation (Issue #93): report it as a cancellation instead of a
+        // timeout, and keep the connection alive so a shared HTTP/SSE client is not torn down
+        // by one aborted request.
+        throw new McpClientError('MCP 调用已取消。', 'mcp_cancelled', 499);
+      }
       const mapped = mapMcpClientError(error, {
         timeoutSec,
         ...(command === undefined ? {} : { command }),
@@ -1491,16 +1529,29 @@ export async function createSelfhostMcpClient(
       return (await listToolsDetailed()).map(deriveToolSummary);
     },
     listToolsDetailed,
-    async callTool(request: McpInvocationRequest): Promise<McpInvocationResult> {
-      const result = await invoke(() =>
-        mcpClient!.callTool({
-          name: request.toolName,
-          arguments: request.arguments,
-          options: { timeout: timeoutMs },
-        }),
+    async callTool(
+      request: McpInvocationRequest,
+      callOptions?: { signal?: AbortSignal },
+    ): Promise<McpInvocationResult> {
+      const signal = callOptions?.signal;
+      if (signal?.aborted === true) {
+        throw new McpClientError('MCP 调用已取消。', 'mcp_cancelled', 499);
+      }
+      const result = await invoke(
+        () =>
+          mcpClient!.callTool({
+            name: request.toolName,
+            arguments: request.arguments,
+            options: {
+              timeout: timeoutMs,
+              ...(signal === undefined ? {} : { signal }),
+            },
+          }),
+        signal,
       );
       return normalizeCallToolResult(result);
     },
+    registerSecretsForRun,
     close,
   };
 }

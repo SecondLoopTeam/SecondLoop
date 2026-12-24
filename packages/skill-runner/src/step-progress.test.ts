@@ -8,6 +8,8 @@ import {
   MIN_STALL_WINDOW_MS,
   MIN_STALL_WINDOW_STEPS,
   ProgressTracker,
+  isMcpCallToolName,
+  isMcpReadOnlyMetaToolName,
   isScrollToolName,
   normalizeErrorFingerprint,
   resolveProgressLimits,
@@ -730,5 +732,183 @@ describe('ProgressTracker sliding window (same-page stall)', () => {
   it('exposes StepObservation as the result-state signal shape', () => {
     const obs: StepObservation = { url: 'https://a.example.com', snapshotElementCount: 1, nowMs: 0 };
     expect(obs.url).toBe('https://a.example.com');
+  });
+});
+
+/**
+ * MCP gateway progress semantics (Issue #93): a new `call_mcp_tool` result is real work,
+ * read-only discovery meta calls are neutral, and long MCP work must not be soft-paused for
+ * lacking browser progress.
+ */
+describe('ProgressTracker MCP meta calls and call_mcp_tool progress', () => {
+  const WINDOW: ProgressLimits = {
+    errRepeat: 5,
+    noProgress: 6,
+    scrollNoProgress: 8,
+    stallWindowSteps: 4,
+    stallWindowMs: 45_000,
+  };
+  const url = 'https://example.com/list';
+
+  it('never trips on consecutive read-only MCP meta calls (bare or qualified)', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    let now = 1_000_000;
+    const names = [
+      'list_mcp_servers',
+      'mcp__mcp__search_mcp_tools',
+      'mcp__mcp__get_mcp_tool_schema',
+    ];
+    for (let i = 0; i < 20; i += 1) {
+      now += 1000;
+      const outcome = tracker.record({
+        toolName: names[i % names.length]!,
+        isError: false,
+        fingerprint: 'same-discovery-output',
+        observation: { nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+    expect(isMcpReadOnlyMetaToolName('list_mcp_servers')).toBe(true);
+    expect(isMcpReadOnlyMetaToolName('mcp__mcp__search_mcp_tools')).toBe(true);
+    expect(isMcpReadOnlyMetaToolName('mcp__mcp__call_mcp_tool')).toBe(false);
+    expect(isMcpCallToolName('call_mcp_tool')).toBe(true);
+    expect(isMcpCallToolName('mcp__mcp__call_mcp_tool')).toBe(true);
+  });
+
+  it('does not let read-only meta calls refresh an open browser stall window', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    let now = 1_000_000;
+    tracker.record({
+      toolName: 'browser_snapshot',
+      isError: false,
+      fingerprint: 'open',
+      observation: { url, snapshotElementCount: 1, nowMs: now },
+    });
+    for (let i = 0; i < 2; i += 1) {
+      now += 100;
+      expect(
+        tracker.record({
+          toolName: 'browser_wait',
+          isError: false,
+          fingerprint: `wait#${String(i)}`,
+          observation: { url, nowMs: now },
+        }).tripped,
+      ).toBe(false);
+    }
+    // Repeated discovery calls between browser steps must neither refresh nor increment.
+    for (let i = 0; i < 8; i += 1) {
+      now += 100;
+      expect(
+        tracker.record({
+          toolName: 'mcp__mcp__list_mcp_servers',
+          isError: false,
+          observation: { nowMs: now },
+        }).tripped,
+      ).toBe(false);
+    }
+    now += 100;
+    expect(
+      tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: 'wait#2',
+        observation: { url, nowMs: now },
+      }).tripped,
+    ).toBe(false);
+    now += 100;
+    const tripped = tracker.record({
+      toolName: 'browser_wait',
+      isError: false,
+      fingerprint: 'wait#3',
+      observation: { url, nowMs: now },
+    });
+    expect(tripped.tripped).toBe(true);
+    expect(tripped.kind).toBe('same_page_stall');
+  });
+
+  it('counts a new call_mcp_tool result content hash as window progress', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    let now = 1_000_000;
+    tracker.record({
+      toolName: 'browser_snapshot',
+      isError: false,
+      fingerprint: 'open',
+      observation: { url, snapshotElementCount: 1, nowMs: now },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      now += 100;
+      expect(
+        tracker.record({
+          toolName: 'browser_wait',
+          isError: false,
+          fingerprint: `wait#${String(i)}`,
+          observation: { url, nowMs: now },
+        }).tripped,
+      ).toBe(false);
+    }
+    // A long MCP call (> stallWindowMs) returns new content: that is progress and restarts
+    // the window clock instead of tripping it.
+    now += 120_000;
+    expect(
+      tracker.record({
+        toolName: 'mcp__mcp__call_mcp_tool',
+        isError: false,
+        fingerprint: 'mcp-result-new',
+        windowFingerprint: 'mcp-content-hash-1',
+        observation: { nowMs: now },
+      }).tripped,
+    ).toBe(false);
+    now += 100;
+    // One fresh no-progress browser step follows; without the MCP refresh this fourth step
+    // plus the elapsed window would have tripped.
+    expect(
+      tracker.record({
+        toolName: 'browser_wait',
+        isError: false,
+        fingerprint: 'after-mcp',
+        observation: { url, nowMs: now },
+      }).tripped,
+    ).toBe(false);
+  });
+
+  it('never soft-pauses a long call_mcp_tool sequence for lacking browser progress', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    let now = 1_000_000;
+    tracker.record({
+      toolName: 'browser_snapshot',
+      isError: false,
+      fingerprint: 'open',
+      observation: { url, snapshotElementCount: 1, nowMs: now },
+    });
+    for (let i = 0; i < 20; i += 1) {
+      now += 60_000;
+      const outcome = tracker.record({
+        toolName: i % 2 === 0 ? 'call_mcp_tool' : 'mcp__mcp__call_mcp_tool',
+        isError: false,
+        fingerprint: `mcp-result#${String(i)}`,
+        windowFingerprint: `mcp-content-hash#${String(i)}`,
+        observation: { nowMs: now },
+      });
+      expect(outcome.tripped).toBe(false);
+    }
+  });
+
+  it('still trips the no-progress streak when call_mcp_tool repeats one result', () => {
+    const tracker = new ProgressTracker(WINDOW);
+    const outcomes: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      outcomes.push(
+        tripOf(
+          tracker.record({
+            toolName: 'mcp__mcp__call_mcp_tool',
+            isError: false,
+            fingerprint: 'same-result',
+            windowFingerprint: 'same-content-hash',
+            observation: { nowMs: 1_000_000 + i },
+          }),
+        ),
+      );
+    }
+    expect(outcomes).toEqual(['none', 'none', 'none', 'none', 'none', 'no_progress']);
   });
 });

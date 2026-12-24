@@ -78,6 +78,72 @@ describe('graphToFlow — MCP step', () => {
   });
 });
 
+describe('graphToFlow — skill step mounted MCP servers', () => {
+  function skillStep(mcpServers: StepNode['mcpServers']): StepNode {
+    return {
+      id: 'skill-1',
+      nodeType: 'step',
+      label: '跨源客户反馈调研与建单',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: { skillId: 'feedback-research', skillVersion: '1' },
+      ...(mcpServers === undefined ? {} : { mcpServers }),
+      inputs: [{ slot: 'in', label: 'in', required: true, dataType: { media: 'markdown', cardinality: 'single' } }],
+      outputs: [{ slot: 'out', label: 'out', required: true, dataType: { media: 'json', cardinality: 'list' } }],
+      config: {},
+    };
+  }
+
+  function graphWith(node: StepNode): GraphIR {
+    return {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'entry', nodeType: 'artifact', label: '入口', dataType: { media: 'markdown', cardinality: 'single' } },
+        node,
+      ],
+      edges: [
+        { id: 'e1', source: 'entry', target: node.id, direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+      ],
+    };
+  }
+
+  it('passes mounted servers with display names resolved from the catalogue map', () => {
+    const { nodes } = graphToFlow(
+      graphWith(
+        skillStep([
+          { serverId: 'srv-notion' },
+          { serverId: 'srv-github', allowedTools: ['search_issues'] },
+        ]),
+      ),
+      {},
+      {
+        mcpServerNames: {
+          'srv-notion': 'Notion 官方 MCP',
+          'srv-github': 'GitHub 本地 MCP',
+        },
+      },
+    );
+    const data = nodes.find((node) => node.id === 'skill-1')?.data as StepFlowData;
+    expect(data.kind).toBe('skill');
+    expect(data.mcpServers).toEqual([
+      { serverId: 'srv-notion', name: 'Notion 官方 MCP' },
+      { serverId: 'srv-github', name: 'GitHub 本地 MCP', allowedTools: ['search_issues'] },
+    ]);
+  });
+
+  it('falls back to the server id and omits the field when no servers are mounted', () => {
+    const { nodes } = graphToFlow(graphWith(skillStep([{ serverId: 'srv-raw' }])), {});
+    const data = nodes.find((node) => node.id === 'skill-1')?.data as StepFlowData;
+    expect(data.mcpServers).toEqual([{ serverId: 'srv-raw', name: 'srv-raw' }]);
+
+    const empty = graphToFlow(graphWith(skillStep([])), {});
+    const emptyData = empty.nodes.find((node) => node.id === 'skill-1')?.data as StepFlowData;
+    expect(emptyData.mcpServers).toBeUndefined();
+  });
+});
+
 describe('skill-variant — MCP source', () => {
   it('classifies an mcp step with a dedicated source, label and badge', () => {
     expect(stepSource(mcpStep())).toBe('mcp');

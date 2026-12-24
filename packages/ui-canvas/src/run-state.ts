@@ -427,6 +427,12 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'challenge_resolution':
     case 'proxy_identity_changed':
       return { ...stream, lastSeq: event.seq };
+
+    // Issue #93: gateway MCP tool events feed the execution record's call timeline; the
+    // card stream has no projection for them, but the exhaustive switch must stay total.
+    case 'mcp_tool_started':
+    case 'mcp_tool_finished':
+      return { ...stream, lastSeq: event.seq };
   }
 }
 

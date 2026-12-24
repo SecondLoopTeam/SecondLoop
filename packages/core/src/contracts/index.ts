@@ -22,6 +22,7 @@ export type {
   LifecycleMode,
   LightTransformOp,
   MediaKind,
+  McpServerMount,
   McpStepBinding,
   NodeBudget,
   OutputManifest,

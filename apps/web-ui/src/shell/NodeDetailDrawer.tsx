@@ -8,6 +8,7 @@ import type {
   GraphMutation,
   GraphNode,
   LightTransformOp,
+  McpServerMount,
   PortSpec,
   RerunScope,
   RunView,
@@ -47,6 +48,7 @@ import { RunStepModelUsage } from './run-history-model/RunStepModelUsage.js';
 import type { ModelCatalog } from './model-badge/types.js';
 import type { RelayPayload } from '../lib/useRelay.js';
 import { Icon } from '../icons/Icon.js';
+import { Toggle } from './model-center/primitives.js';
 import { openSafeUrl } from './safe-url.js';
 import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
@@ -66,11 +68,13 @@ import {
   TRANSFORM_OP_LABEL,
   artifactFailureMessage,
   attachmentName,
+  buildMcpToolCalls,
   buildTraceTimeline,
   consumerStepsOf,
   downstreamArtifactsOf,
   formatDurationZh,
   isArtifact,
+  mcpMountStatusView,
   isStep,
   producerStepOf,
   producedArtifactIdsOf,
@@ -78,6 +82,7 @@ import {
   stepStatusKey,
   upstreamArtifactsOf,
   usageLine,
+  type McpToolCallView,
   type StepStatusKey,
   type TimelineEntry,
   type UsageLike,
@@ -1069,6 +1074,692 @@ function StepOverview(
   );
 }
 
+type UpdateStepMutation = Extract<GraphMutation, { kind: 'updateStep' }>;
+
+type SkillMcpPatchFields = Pick<UpdateStepMutation['patch'], 'mcpServers' | 'allowCache'>;
+
+/**
+ * Commit a manual edit through the existing `updateStep` seam (Issue #93). `onApplyDirect`
+ * lands it straight in the undo stack; `onPropose` keeps the preview fallback.
+ */
+function applySkillMcpPatch(
+  props: Pick<NodeDetailDrawerProps, 'onApplyDirect' | 'onPropose'>,
+  nodeId: string,
+  patch: SkillMcpPatchFields,
+  label: string,
+): void {
+  const mutation: UpdateStepMutation = {
+    kind: 'updateStep',
+    nodeId,
+    patch,
+  };
+  if (props.onApplyDirect !== undefined) props.onApplyDirect([mutation], label);
+  else props.onPropose([mutation], label);
+}
+
+const MCP_MOUNT_TONE_DOT: Record<ReturnType<typeof mcpMountStatusView>['tone'], string> = {
+  success: 'bg-success',
+  danger: 'bg-danger',
+  muted: 'bg-text-muted',
+};
+
+const MCP_MOUNT_TONE_TEXT: Record<ReturnType<typeof mcpMountStatusView>['tone'], string> = {
+  success: 'text-success-ink',
+  danger: 'text-danger-ink',
+  muted: 'text-text-muted',
+};
+
+function McpMountCard(props: {
+  mounts: readonly McpServerMount[];
+  mount: McpServerMount;
+  server: McpServerOption | undefined;
+  tools: readonly McpToolOption[];
+  toolsState: 'loading' | 'ready' | 'error' | undefined;
+  toolsError?: string;
+  readOnly: boolean;
+  onPatch(patch: SkillMcpPatchFields, label: string): void;
+}) {
+  const { mount, server, tools, toolsState, readOnly, onPatch } = props;
+  const [search, setSearch] = useState('');
+  const customMode = mount.allowedTools !== undefined;
+  const selectedTools = mount.allowedTools ?? [];
+  const displayName = server?.name ?? mount.serverId;
+  const statusView = mcpMountStatusView(server);
+  const query = search.trim().toLowerCase();
+  const visibleTools =
+    query === ''
+      ? tools
+      : tools.filter(
+          (tool) =>
+            tool.name.toLowerCase().includes(query) ||
+            (tool.title ?? '').toLowerCase().includes(query) ||
+            (tool.description ?? '').toLowerCase().includes(query),
+        );
+  const patchMount = (nextMount: McpServerMount, label: string): void => {
+    onPatch(
+      {
+        mcpServers: props.mounts.map((candidate) =>
+          candidate.serverId === mount.serverId ? nextMount : candidate,
+        ),
+      },
+      label,
+    );
+  };
+  const toggleTool = (name: string, checked: boolean): void => {
+    const next = checked
+      ? selectedTools.includes(name)
+        ? selectedTools
+        : [...selectedTools, name]
+      : selectedTools.filter((item) => item !== name);
+    patchMount({ serverId: mount.serverId, allowedTools: next }, '收窄 MCP 工具范围');
+  };
+
+  return (
+    <div
+      data-mcp-mount={mount.serverId}
+      className="space-y-2.5 rounded-xl border border-border bg-surface-raised p-space-md"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 truncate font-title-md text-title-md text-text-primary">
+            {displayName}
+          </span>
+          <span
+            data-mcp-mount-status={statusView.tone}
+            className={`inline-flex shrink-0 items-center gap-1 font-label-sm text-label-sm ${MCP_MOUNT_TONE_TEXT[statusView.tone]}`}
+          >
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${MCP_MOUNT_TONE_DOT[statusView.tone]}`}
+              aria-hidden="true"
+            />
+            {statusView.label}
+          </span>
+        </div>
+        <button
+          type="button"
+          aria-label={`移除 ${displayName}`}
+          data-mcp-remove={mount.serverId}
+          disabled={readOnly}
+          onClick={() =>
+            onPatch(
+              {
+                mcpServers: props.mounts.filter(
+                  (candidate) => candidate.serverId !== mount.serverId,
+                ),
+              },
+              '移除 MCP 服务器',
+            )
+          }
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-danger-ink disabled:opacity-40"
+        >
+          <Icon name="delete" size={16} />
+        </button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5">
+        <button
+          type="button"
+          aria-pressed={!customMode}
+          data-mcp-scope="all"
+          data-mcp-scope-server={mount.serverId}
+          disabled={readOnly}
+          onClick={() => {
+            if (!customMode) return;
+            patchMount({ serverId: mount.serverId }, '切换为全部已启用工具');
+          }}
+          className={`truncate rounded-md px-1.5 py-1 font-label-sm text-label-sm transition-colors disabled:opacity-40 ${
+            !customMode
+              ? 'bg-surface-raised text-text-primary shadow-sm'
+              : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          {toolsState === 'ready'
+            ? `全部已启用工具（共 ${String(tools.length)} 个）`
+            : '全部已启用工具'}
+        </button>
+        <button
+          type="button"
+          aria-pressed={customMode}
+          data-mcp-scope="custom"
+          data-mcp-scope-server={mount.serverId}
+          disabled={readOnly || (!customMode && toolsState !== 'ready')}
+          onClick={() => {
+            if (customMode) return;
+            patchMount(
+              { serverId: mount.serverId, allowedTools: tools.map((tool) => tool.name) },
+              '切换为仅限指定工具',
+            );
+          }}
+          className={`truncate rounded-md px-1.5 py-1 font-label-sm text-label-sm transition-colors disabled:opacity-40 ${
+            customMode
+              ? 'bg-surface-raised text-text-primary shadow-sm'
+              : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          {customMode
+            ? `仅限指定工具（已选 ${String(selectedTools.length)} / ${String(tools.length)}）`
+            : '仅限指定工具'}
+        </button>
+      </div>
+
+      <p className="font-body-sm text-body-sm text-text-muted">
+        {customMode
+          ? '仅可调用勾选的工具；未勾选的工具不会暴露给 AI 运行时'
+          : 'AI 运行时可按需调用该服务器所有已启用工具'}
+      </p>
+
+      {customMode ? (
+        <div className="space-y-2" data-mcp-tool-scope-list={mount.serverId}>
+          <div className="relative">
+            <Icon
+              name="hub"
+              size={15}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-text-muted"
+            />
+            <input
+              type="text"
+              aria-label={`搜索 ${displayName} 的工具`}
+              data-mcp-tool-search={mount.serverId}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="搜索工具名称…"
+              className={`${INPUT_CLASS} pl-8`}
+            />
+          </div>
+          {toolsState === 'loading' ? (
+            <p className="font-body-sm text-body-sm text-text-muted">读取工具列表…</p>
+          ) : null}
+          {toolsState === 'error' ? (
+            <p className="font-body-sm text-body-sm text-danger-ink">
+              {props.toolsError ?? '读取工具列表失败，请稍后重试。'}
+            </p>
+          ) : null}
+          {toolsState === 'ready' && tools.length === 0 ? (
+            <p className="font-body-sm text-body-sm text-text-muted">该服务器暂无已启用的工具。</p>
+          ) : null}
+          {tools.length > 0 ? (
+            <div className="max-h-56 divide-y divide-border/60 overflow-y-auto rounded-lg border border-border">
+              {visibleTools.length === 0 ? (
+                <p className="px-2.5 py-2 font-body-sm text-body-sm text-text-muted">
+                  没有匹配的工具
+                </p>
+              ) : (
+                visibleTools.map((tool) => {
+                  const readOnlyTool =
+                    tool.readOnlyHint === true && tool.dangerousHint !== true;
+                  const checked = selectedTools.includes(tool.name);
+                  return (
+                    <label
+                      key={tool.name}
+                      className={`flex cursor-pointer items-center justify-between gap-2 px-2.5 py-2 ${
+                        readOnly ? 'cursor-not-allowed opacity-60' : 'hover:bg-surface-sunken/60'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          data-mcp-tool-check={`${mount.serverId}:${tool.name}`}
+                          aria-label={`选择工具 ${tool.name}`}
+                          checked={checked}
+                          disabled={readOnly}
+                          onChange={(event) => toggleTool(tool.name, event.target.checked)}
+                          className="h-3.5 w-3.5 shrink-0 rounded border-border accent-accent"
+                        />
+                        <span className="min-w-0 truncate font-mono-sm text-mono-sm text-text-primary">
+                          {tool.name}
+                        </span>
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${
+                          readOnlyTool
+                            ? 'bg-surface-sunken text-text-secondary'
+                            : 'bg-warning-soft text-warning-ink'
+                        }`}
+                      >
+                        {readOnlyTool ? '只读' : '可能修改数据'}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 「设置与指令 · 已挂载 MCP 服务器」 for a skill step (Issue #93).
+ *
+ * Mounts are read from `node.mcpServers`; the server catalogue is only loaded when there is a
+ * mount to show or the operator opens the add picker, so an ordinary skill step never pays
+ * for an MCP request. Every edit is one `updateStep` mutation on the top-level field.
+ */
+function SkillMcpMounts(props: NodeDetailDrawerProps & { node: StepNode }) {
+  const { node } = props;
+  const mounts = node.mcpServers ?? [];
+  const [servers, setServers] = useState<McpServerOption[]>([]);
+  const [serversState, setServersState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [serversError, setServersError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [toolsByServer, setToolsByServer] = useState<
+    Record<
+      string,
+      { state: 'loading' | 'ready' | 'error'; tools: McpToolOption[]; error?: string }
+    >
+  >({});
+  const requestedRef = useRef<Set<string>>(new Set());
+  const serversRequestedRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const mountedServerIds = mounts.map((mount) => mount.serverId);
+  const mountedKey = mountedServerIds.join('|');
+  const needsCatalogue = mounts.length > 0 || pickerOpen;
+
+  useEffect(() => {
+    if (!needsCatalogue || serversRequestedRef.current) return;
+    serversRequestedRef.current = true;
+    setServersState('loading');
+    setServersError(null);
+    mcpGet<{ servers: McpServerOption[] }>('/mcp/servers')
+      .then((data) => {
+        if (!mountedRef.current) return;
+        setServers(data.servers ?? []);
+        setServersState('ready');
+      })
+      .catch((cause: unknown) => {
+        if (!mountedRef.current) return;
+        setServersState('error');
+        setServersError(cause instanceof Error ? cause.message : '读取 MCP 服务器失败');
+      });
+  }, [needsCatalogue]);
+
+  useEffect(() => {
+    for (const serverId of mountedServerIds) {
+      const requestKey = `${node.id}:${serverId}`;
+      if (requestedRef.current.has(requestKey)) continue;
+      requestedRef.current.add(requestKey);
+      setToolsByServer((current) => ({
+        ...current,
+        [serverId]: { state: 'loading', tools: [] },
+      }));
+      mcpGet<{ tools: McpToolOption[] }>(`/mcp/servers/${encodeURIComponent(serverId)}/tools`)
+        .then((data) => {
+          if (!mountedRef.current) return;
+          setToolsByServer((current) => ({
+            ...current,
+            [serverId]: {
+              state: 'ready',
+              tools: (data.tools ?? []).filter((tool) => tool.enabled !== false),
+            },
+          }));
+        })
+        .catch((cause: unknown) => {
+          if (!mountedRef.current) return;
+          setToolsByServer((current) => ({
+            ...current,
+            [serverId]: {
+              state: 'error',
+              tools: [],
+              error: cause instanceof Error ? cause.message : '读取工具列表失败',
+            },
+          }));
+        });
+    }
+    // `mountedKey` captures the mounted server ids; `node.id` scopes the request cache.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node.id, mountedKey]);
+
+  const serverById = useMemo(
+    () => new Map(servers.map((server) => [server.id, server])),
+    [servers],
+  );
+  const availableServers = servers.filter(
+    (server) =>
+      server.enabled !== false &&
+      server.status !== 'disabled' &&
+      !mounts.some((mount) => mount.serverId === server.id),
+  );
+  const allowCache = node.allowCache === true;
+  const patch = (fields: SkillMcpPatchFields, label: string): void => {
+    applySkillMcpPatch(props, node.id, fields, label);
+  };
+
+  return (
+    <section className="space-y-2.5" data-mcp-mounts="true">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-label-md text-label-md font-semibold text-text-primary">
+          已挂载 MCP 服务器
+        </span>
+        <button
+          type="button"
+          data-mcp-add-open="true"
+          disabled={props.readOnly === true}
+          onClick={() => setPickerOpen((open) => !open)}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
+        >
+          + 添加 MCP 服务器
+        </button>
+      </div>
+
+      {pickerOpen ? (
+        <div
+          data-mcp-add-picker="true"
+          className="space-y-1.5 rounded-xl border border-border bg-surface-raised p-2.5"
+        >
+          {serversState === 'loading' || serversState === 'idle' ? (
+            <p className="font-body-sm text-body-sm text-text-muted">读取 MCP 服务器…</p>
+          ) : null}
+          {serversState === 'error' ? (
+            <p className="font-body-sm text-body-sm text-danger-ink">
+              {serversError ?? '读取 MCP 服务器失败'}
+            </p>
+          ) : null}
+          {serversState === 'ready' && availableServers.length === 0 ? (
+            <p className="font-body-sm text-body-sm text-text-muted">
+              暂无可添加的已启用 MCP 服务器，请先在设置中心启用。
+            </p>
+          ) : null}
+          {serversState === 'ready'
+            ? availableServers.map((server) => (
+                <button
+                  key={server.id}
+                  type="button"
+                  data-mcp-add-server={server.id}
+                  disabled={props.readOnly === true}
+                  onClick={() => {
+                    patch(
+                      { mcpServers: [...mounts, { serverId: server.id }] },
+                      '挂载 MCP 服务器',
+                    );
+                    setPickerOpen(false);
+                  }}
+                  className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface px-2.5 text-left transition-colors hover:bg-surface-sunken disabled:opacity-40"
+                >
+                  <span className="min-w-0 truncate font-label-md text-label-md text-text-primary">
+                    {server.name}
+                  </span>
+                  <span className="shrink-0 font-label-sm text-label-sm text-accent-ink">
+                    + 添加
+                  </span>
+                </button>
+              ))
+            : null}
+        </div>
+      ) : null}
+
+      {mounts.length === 0 ? (
+        <div
+          data-mcp-mounts-empty="true"
+          className="space-y-1 rounded-xl border border-dashed border-border bg-surface-sunken/60 px-3 py-3"
+        >
+          <p className="font-body-sm text-body-sm text-text-secondary">
+            这一步还没有挂载 MCP 服务器。挂载后 AI 可在运行时按需调用服务器工具，不挂载则只执行技能本身。
+          </p>
+          <p className="font-label-sm text-label-sm text-text-muted">
+            点击右上角「+ 添加 MCP 服务器」选择设置中心已启用的服务器。
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {mounts.map((mount) => {
+            const toolState = toolsByServer[mount.serverId];
+            return (
+              <McpMountCard
+                key={mount.serverId}
+                mounts={mounts}
+                mount={mount}
+                server={serverById.get(mount.serverId)}
+                tools={toolState?.tools ?? []}
+                toolsState={toolState?.state}
+                {...(toolState?.error === undefined ? {} : { toolsError: toolState.error })}
+                readOnly={props.readOnly === true}
+                onPatch={patch}
+              />
+            );
+          })}
+        </div>
+      )}
+
+      <div
+        data-mcp-cache-section="true"
+        className="space-y-1.5 rounded-xl border border-border bg-surface p-space-md"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <span className="font-label-md text-label-md font-medium text-text-primary">
+            允许复用缓存
+          </span>
+          <span data-mcp-allow-cache="true" className="inline-flex">
+            <Toggle
+              checked={allowCache}
+              onChange={(next) => patch({ allowCache: next }, '切换允许复用缓存')}
+              label="允许复用缓存"
+              disabled={props.readOnly === true}
+            />
+          </span>
+        </div>
+        <p className="font-body-sm text-body-sm leading-relaxed text-text-muted">
+          默认每次运行实时调用外部 MCP 工具；调试时可开启以复用上次结果
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function formatMcpMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${String(Math.round(ms))}ms`;
+}
+
+function McpToolCallsSection(props: { calls: readonly McpToolCallView[] }) {
+  const { calls } = props;
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
+  if (calls.length === 0) return null;
+  const failedCount = calls.filter((call) => call.status === 'failed').length;
+  const running = calls.some((call) => call.status === 'running');
+  const summaryTone = failedCount > 0 ? 'danger' : running ? 'accent' : 'success';
+  const summaryLabel = failedCount > 0 ? '失败' : running ? '执行中' : '成功';
+  const summaryClass =
+    summaryTone === 'danger'
+      ? 'bg-danger-soft text-danger-ink'
+      : summaryTone === 'accent'
+        ? 'bg-accent-soft text-accent-ink'
+        : 'bg-success-soft text-success-ink';
+  const summaryDot =
+    summaryTone === 'danger'
+      ? 'bg-danger'
+      : summaryTone === 'accent'
+        ? 'bg-accent'
+        : 'bg-success';
+  const durations = calls
+    .map((call) => call.durationMs)
+    .filter((value): value is number => value !== undefined);
+  const totalDurationMs = durations.reduce((sum, value) => sum + value, 0);
+  const toggle = (key: string): void => {
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  return (
+    <section className="space-y-2.5" data-mcp-tool-calls="true">
+      <div
+        data-mcp-calls-summary="true"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-surface-sunken px-3 py-2"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-label-sm text-label-sm font-semibold ${summaryClass}`}
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${summaryDot}`} aria-hidden="true" />
+            {summaryLabel}
+          </span>
+          {durations.length === 0 ? null : (
+            <>
+              <span className="text-text-muted" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-body-sm text-body-sm text-text-primary">
+                耗时{' '}
+                <span className="font-mono-sm text-mono-sm font-medium">
+                  {formatMcpMs(totalDurationMs)}
+                </span>
+              </span>
+            </>
+          )}
+        </div>
+        <span className="font-body-sm text-body-sm text-text-secondary">
+          共调用 {String(calls.length)} 次 MCP 工具
+        </span>
+      </div>
+
+      <div className="space-y-2">
+        <h3 className="font-label-md text-label-md font-semibold text-text-primary">
+          MCP 工具调用明细（已脱敏）
+        </h3>
+        <div className="relative pl-4">
+          <div
+            aria-hidden="true"
+            className="absolute bottom-3 left-[5px] top-3 w-[1.5px] bg-border"
+          />
+          <ol className="space-y-2">
+            {calls.map((call) => {
+              const open = expanded.has(call.key);
+              const durationLabel =
+                call.durationMs === undefined ? '' : formatMcpMs(call.durationMs);
+              const statusClass =
+                call.status === 'failed'
+                  ? 'bg-danger-soft text-danger-ink'
+                  : call.status === 'running'
+                    ? 'bg-accent-soft text-accent-ink'
+                    : 'bg-success-soft text-success-ink';
+              const statusLabel =
+                call.status === 'failed'
+                  ? `失败${durationLabel === '' ? '' : ` · ${durationLabel}`}`
+                  : call.status === 'running'
+                    ? '运行中'
+                    : durationLabel === ''
+                      ? '成功'
+                      : durationLabel;
+              const dotClass =
+                call.status === 'failed'
+                  ? 'bg-danger'
+                  : call.status === 'running'
+                    ? 'bg-accent'
+                    : 'bg-success';
+              return (
+                <li
+                  key={call.key}
+                  data-mcp-call={call.toolName}
+                  data-mcp-call-status={call.status}
+                  className="relative"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`absolute -left-[15px] top-3.5 h-2 w-2 rounded-full ring-2 ring-surface ${dotClass}`}
+                  />
+                  <div className="overflow-hidden rounded-xl border border-border bg-card-artifact">
+                    <button
+                      type="button"
+                      aria-expanded={open}
+                      data-mcp-call-toggle={call.key}
+                      onClick={() => toggle(call.key)}
+                      className="flex w-full min-w-0 items-center justify-between gap-1.5 px-2.5 py-2.5 text-left transition-colors hover:bg-surface-sunken/60"
+                    >
+                      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 overflow-hidden">
+                        <Icon
+                          name={open ? 'expand_more' : 'chevron_right'}
+                          size={16}
+                          className="shrink-0 text-text-muted"
+                        />
+                        <span className="shrink-0 rounded border border-border bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
+                          {call.serverName}
+                        </span>
+                        <code
+                          title={call.toolName}
+                          className="min-w-0 truncate font-mono-sm text-mono-sm font-medium text-text-primary"
+                        >
+                          {call.toolName}
+                        </code>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm font-medium ${
+                            call.readOnly
+                              ? 'bg-surface-sunken text-text-secondary'
+                              : 'bg-warning-soft text-warning-ink'
+                          }`}
+                        >
+                          {call.readOnly ? '只读' : '可能修改数据'}
+                        </span>
+                      </span>
+                      <span
+                        className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 font-mono-sm text-mono-sm font-medium ${statusClass}`}
+                      >
+                        {statusLabel}
+                      </span>
+                    </button>
+                    {open ? (
+                      <div
+                        data-mcp-call-panel="true"
+                        className="space-y-2 border-t border-border/60 px-3 pb-3 pt-2"
+                      >
+                        {call.inputSummary === undefined ? null : (
+                          <div>
+                            <div className="mb-1 font-label-sm text-label-sm text-text-muted">
+                              脱敏入参
+                            </div>
+                            <pre
+                              data-mcp-call-input="true"
+                              className="overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-surface-sunken p-2 font-mono-sm text-mono-sm text-text-primary"
+                            >
+                              {call.inputSummary}
+                            </pre>
+                          </div>
+                        )}
+                        {call.outputSummary === undefined ? null : (
+                          <div>
+                            <div className="mb-1 font-label-sm text-label-sm text-text-muted">
+                              脱敏输出摘要
+                            </div>
+                            <p className="break-words font-body-sm text-body-sm leading-relaxed text-text-primary">
+                              {call.outputSummary}
+                            </p>
+                          </div>
+                        )}
+                        {call.status === 'failed' ? (
+                          <div
+                            data-mcp-call-error="true"
+                            className="flex items-start gap-2 rounded-lg bg-danger-soft p-2 font-body-sm text-body-sm leading-relaxed text-danger-ink"
+                          >
+                            <Icon name="error" size={16} className="mt-0.5 shrink-0" />
+                            <p className="min-w-0 break-words">
+                              {call.errorMessage ?? 'MCP 工具调用失败，请查看执行日志'}
+                            </p>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: SkillSummary | undefined }) {
   const { node } = props;
   // A builtin transform runs deterministically, so it has no model block at all
@@ -1221,6 +1912,8 @@ interface McpServerOption {
   name: string;
   description?: string;
   status: string;
+  enabled?: boolean;
+  authorization?: { status?: string } | null;
   toolCount?: { total?: number; enabled?: number };
 }
 
@@ -2210,6 +2903,8 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
       </section>
       ) : null}
 
+      <SkillMcpMounts {...props} node={node} />
+
       <section className="space-y-1.5">
         <label className="block font-label-md text-label-md text-text-primary">更换技能</label>
         <select
@@ -2380,18 +3075,24 @@ function StepHistory(props: {
     };
   }, [runId, node.id]);
 
-  const timeline = useMemo(() => {
+  const mergedEvents = useMemo(() => {
     const bySeq = new Map<number, CanvasStreamEvent>();
     for (const event of fetched) bySeq.set(event.seq, event);
     for (const event of props.liveEvents) {
       if (relevantIds.has(event.nodeId)) bySeq.set(event.seq, event);
     }
-    return buildTraceTimeline([...bySeq.values()]);
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }, [fetched, props.liveEvents, relevantIds]);
+  const timeline = useMemo(() => buildTraceTimeline(mergedEvents), [mergedEvents]);
+  const mcpCalls = useMemo(
+    () => buildMcpToolCalls(mergedEvents.filter((event) => event.nodeId === node.id)),
+    [mergedEvents, node.id],
+  );
 
   return (
     <div className="flex flex-col gap-3" data-step-process="true">
       <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
+      <McpToolCallsSection calls={mcpCalls} />
       <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />
       <ProcessLogs
         nodeId={node.id}
