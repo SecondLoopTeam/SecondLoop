@@ -11,6 +11,7 @@ import {
   runNodeAutoRelease,
   runs,
   sandboxResults,
+  skillRunInsights,
 } from '@secondloop/db/schema';
 import {
   RUN_ABORTED_EVENT,
@@ -101,7 +102,10 @@ import {
   relayInputHash,
   resolveRunModels,
   sourceInputAttachments,
+  classifyStepFailure,
 } from '@secondloop/core';
+import type { SandboxResultStatus, SkillRunSignals } from '@secondloop/core';
+import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
 import type { Dependencies } from './deps.js';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
 import { listSkills } from './skills.js';
@@ -1234,6 +1238,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
 
+    // Preserve the historical ordering: run/node existence is reported before body validation.
     const found = await deps.db
       .select()
       .from(runs)
@@ -1241,13 +1246,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
       .limit(1);
     const row = found[0];
     if (row === undefined) return c.json({ error: 'not found' }, 404);
-
     const graph = row.graphSnapshot as GraphIR;
     if (!graph.nodes.some((node) => node.id === nodeId)) {
       return c.json({ error: 'unknown node' }, 404);
     }
-
-    const nextRunId = randomUUID();
 
     // Absent means `downstream`: the behaviour this route had before the field existed, so
     // an older client that never sends it keeps re-running the whole subtree.
@@ -1263,63 +1265,26 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ? body.revisionInstruction.trim()
         : undefined;
 
-    // Issue #68 D1: run with the latest draft definition of the target step (and its downstream
-    // subtree), not just the frozen bytes of the source run. A draft whose port shape no longer
-    // matches the snapshot edges is rejected before any run row is created.
-    const resolved = await resolveRerunGraph(deps, { sourceRunId: runId, nodeId, scope });
-    if (resolved.status === 'not_found') return c.json({ error: 'not found' }, 404);
-    if (resolved.status === 'unknown_node') return c.json({ error: 'unknown node' }, 404);
-    if (resolved.status === 'step_ports_changed') {
-      return c.json({ error: 'step_ports_changed', message: resolved.message }, 400);
+    // Issue #68 D1 / Issue #95 WP2: run with the latest draft definition of the target step,
+    // reusing the shared trigger helper so the skill-fix apply path behaves identically.
+    try {
+      const result = await triggerNodeRerun(deps, {
+        sourceRunId: runId,
+        nodeId,
+        scope,
+        ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+      });
+      return c.json(result, 201);
+    } catch (error: unknown) {
+      if (error instanceof NodeRerunError) {
+        if (error.code === 'step_ports_changed') {
+          return c.json({ error: 'step_ports_changed', message: error.message }, 400);
+        }
+        if (error.code === 'unknown_node') return c.json({ error: 'unknown node' }, 404);
+        return c.json({ error: 'not found' }, 404);
+      }
+      throw error;
     }
-    const rerunGraph = resolved.graph;
-
-    // A manual version describes the output of the run being replaced: leaving it in place
-    // would make the fresh AI row lose the selection rule to a stale edit, so the rerun
-    // would appear to change nothing. Deleting it is what makes "restore the AI original"
-    // and "rerun" mean the same thing: the AI row is all that is left.
-    //
-    // A `human_relay` row is deliberately *not* deleted. A relayed step is re-run by the
-    // interpreter's own `runId` guard, which refuses to skip a cross-run relay row
-    // (`interpreter.ts`, P0-1): re-entering the step therefore re-computes it and writes a
-    // fresh AI row, so a stale relay can no longer outrank the new output. Deleting the old
-    // relay row would only erase the sole artifact of a historical relay run, breaking that
-    // run's immutability, without gaining anything the guard does not already give us.
-    await deps.db
-      .delete(artifactsTable)
-      .where(
-        and(
-          eq(artifactsTable.runId, runId),
-          inArray(artifactsTable.nodeId, artifactsForSeed(rerunGraph, resolved.seedId)),
-          eq(artifactsTable.origin, 'manual'),
-        ),
-      );
-
-    // P2-5(a): a rerun that continues a pre-0022 run has no frozen snapshot to inherit, so the
-    // fresh rebuild needs the same skill-derived image steps the primary trigger passes; without
-    // them a `generate_image` step would rebuild without an image slot.
-    const stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
-
-    await deps.durableRunner.runner.triggerRun({
-      runId: nextRunId,
-      graphSnapshot: rerunGraph,
-      blackboardSnapshot: row.blackboardSnapshot as WorkbenchState['blackboard'],
-      startNodeIds: [resolved.seedId],
-      scope,
-      // Everything upstream of the seed keeps the bytes this run produced. Without the
-      // link the new run loaded only its own (empty) artifact set, so a re-run of a sandbox
-      // step dispatched with an empty `/workspace/input` and the container failed on
-      // `cannot read output manifest` rather than on anything the operator could act on.
-      baseRunId: runId,
-      // The seeded step must actually re-execute: its ordered definitions come from the draft,
-      // and without this flag an unchanged input hash would just hit the cache and change
-      // nothing (Issue #68 D1).
-      forceExecuteNodeIds: resolved.forceExecuteNodeIds,
-      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
-      ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
-    });
-
-    return c.json({ runId: nextRunId, status: 'queued' }, 201);
   });
 
   /**
@@ -3322,6 +3287,12 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     .from(sandboxResults)
     .where(eq(sandboxResults.runId, runId));
 
+  // Issue #95 WP2: the per-attempt failure signals feed the read-only `failureClass` projection.
+  const insightRows = await deps.db
+    .select()
+    .from(skillRunInsights)
+    .where(eq(skillRunInsights.runId, runId));
+
   const approvalRows = await deps.db.select().from(approvals).where(eq(approvals.runId, runId));
 
   // A fast node's artifact row is written inside a memoized Inngest step. If that step
@@ -3708,6 +3679,25 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     const nodeLogs = logResult?.logs ?? undefined;
     const nodeToolResultSummary = toolResultSummaryFromEvents(events, node.id);
 
+    // Issue #95 WP2: read-only failure attribution for a failed step, from the same single-source
+    // classifier the diagnosis entry and the runtime use. External failures hide the
+    // 「AI 诊断并修复」 entry in the UI; skill/unknown allow it. Never writes the row.
+    const insight = insightRows
+      .filter((entry) => entry.nodeId === node.id)
+      .sort((a, b) => b.attempt - a.attempt)
+      .find((entry) => entry.attempt === attemptForNode) ??
+      insightRows.filter((entry) => entry.nodeId === node.id).sort((a, b) => b.attempt - a.attempt)[0];
+    const failureClass = deriveStepFailureClassForView({
+      nodeType: node.nodeType,
+      state,
+      ...(error === undefined ? {} : { error }),
+      ...(nodeLogs === undefined ? {} : { logs: nodeLogs }),
+      ...(logResult?.status === undefined
+        ? {}
+        : { sandboxStatus: logResult.status as SandboxResultStatus }),
+      ...(insight?.signals === undefined ? {} : { signals: insight.signals }),
+    });
+
     return {
       nodeId: node.id,
       nodeType: node.nodeType,
@@ -3716,6 +3706,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
       ...(usage === undefined ? {} : { usage }),
       ...(skipReason === undefined ? {} : { skipReason }),
       ...(error === undefined ? {} : { error }),
+      ...(failureClass === undefined ? {} : { failureClass }),
       ...(primary === undefined ? {} : { artifact: primary }),
       ...(artifactUrl === undefined ? {} : { artifactUrl }),
       ...(downloadUrl === undefined ? {} : { downloadUrl }),
@@ -3810,6 +3801,29 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
 }
 
 
+
+/**
+ * Issue #95 WP2: read-only `failureClass` projection for a run-view node. Only a *failed step*
+ * gets a class; artifact/succeeded nodes return `undefined`. Delegates to the single-source
+ * `classifyStepFailure` so the UI entrance and the server-side diagnosis agree exactly.
+ */
+export function deriveStepFailureClassForView(input: {
+  nodeType?: 'artifact' | 'step';
+  state: string;
+  error?: string;
+  logs?: string;
+  sandboxStatus?: SandboxResultStatus;
+  signals?: Partial<SkillRunSignals>;
+}): 'skill' | 'external' | 'unknown' | undefined {
+  if (input.nodeType !== 'step' || input.state !== 'failed') return undefined;
+  return classifyStepFailure({
+    outcome: 'failed',
+    ...(input.error === undefined ? {} : { errorText: input.error }),
+    ...(input.logs === undefined ? {} : { logsTail: input.logs }),
+    ...(input.sandboxStatus === undefined ? {} : { sandboxStatus: input.sandboxStatus }),
+    ...(input.signals === undefined ? {} : { signals: input.signals }),
+  });
+}
 
 /**
  * Why a node failed, in the words the executor or the sandbox reported.
@@ -4586,7 +4600,7 @@ function variantAllowedTools(markdown: string): readonly string[] | undefined {
  * a model that can see the page. Passing these keeps the server's hard gate, `validateModelOverrides`
  * and the frozen snapshot consistent with the frontend's `buildRunModelPreflightInput`.
  */
-async function deriveRunModelStepNeeds(
+export async function deriveRunModelStepNeeds(
   skillsRoot: string | undefined,
   graph: GraphIR,
 ): Promise<SkillDerivedStepNeeds> {
@@ -5647,7 +5661,7 @@ export function cachedArtifactIdFromEvents(
  * re-runs its producer — which rewrites that artifact. Both spellings have to clear the
  * manual row, or one of the two entry points would keep a stale edit alive.
  */
-function artifactsForSeed(graph: GraphIR, seedId: string): string[] {
+export function artifactsForSeed(graph: GraphIR, seedId: string): string[] {
   const produced = graph.edges
     .filter((edge) => edge.source === seedId && edge.direction === 'step_to_artifact')
     .map((edge) => edge.target);

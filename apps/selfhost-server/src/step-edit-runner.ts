@@ -10,16 +10,41 @@ import type {
   StepEditPhase,
   StepEditScriptGateFailure,
   StepEditTask,
+  StepNode,
 } from '@secondloop/core';
 import { scrubRunText, scrubRunValue } from '@secondloop/adapters-selfhost';
-import { applyMutationsLenient, buildAlignmentItems } from '@secondloop/core';
-import { STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
+import {
+  INTERACTION_CARD_VERSION,
+  INTERACTION_CARD_MAX_DIFF_FILES,
+  INTERACTION_CARD_MAX_EXCERPT,
+  applyMutationsLenient,
+  buildAlignmentItems,
+  diffSkillVariants,
+  validateInteractionCard,
+} from '@secondloop/core';
+import type {
+  InteractionCardV1,
+  SingleChoiceCardV1,
+  SkillDiffAction,
+  SkillDiffConfirmCardV1,
+  SkillDiffFile,
+  SkillVariantOverride,
+  SkillVariantPackage,
+} from '@secondloop/core';
+import { STEP_EDIT_TASK_TTL_MS, createPendingInteractionCard, expireCardsForTask } from '@secondloop/db';
 import { humanizeAgentError, loadMcpDirectory } from './agent-chat.js';
 import { loadAgentModelContext, runBuildAgent, subtreeEditableNodeIds } from './agent.js';
 import type { AgentMcpBoundTool } from './agent.js';
 import { applyScriptsPatches, variantGateCandidates } from './linkage-scripts.js';
 import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { listSkillCatalog } from './skills.js';
+import {
+  FAILURE_DIAGNOSIS_INSTRUCTION,
+  buildTriagePrompt,
+  collectFailureEvidence,
+  parseTriageResult,
+  renderFailureEvidence,
+} from './step-diagnosis.js';
 import {
   evaluateStaticGates,
   SkillEvolutionGateError,
@@ -164,7 +189,7 @@ function alignmentGapSnapshot(
  *   right graph for the field-gap check, so a legitimate step→artifact fix completed by that
  *   deterministic sync is not falsely rejected.
  */
-function buildAppliedGraphs(
+export function buildAppliedGraphs(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
   scriptsPatches: readonly ScriptsPatch[],
@@ -260,7 +285,7 @@ function requiredFieldsSnapshot(
  * otherwise deleting an upstream step's output declarations or a downstream input's fields
  * would make the gap count drop to 0 without actually补齐 anything. Case-insensitive on keys.
  */
-function checkRequiredFieldsPreserved(
+export function checkRequiredFieldsPreserved(
   beforeGraph: GraphIR,
   candidateGraph: GraphIR,
   editable: ReadonlySet<string>,
@@ -297,7 +322,7 @@ function checkRequiredFieldsPreserved(
  *   warning still passes, otherwise a normal edit gets falsely paused after two repair rounds.
  * A failure is a repairable Chinese reason, never a silent pass.
  */
-function evaluateFieldAlignmentGate(
+export function evaluateFieldAlignmentGate(
   beforeGraph: GraphIR,
   candidateGraph: GraphIR,
   rootNodeId: string,
@@ -392,6 +417,10 @@ export interface RunStepEditJobParams {
    * is asked to fix the recorded failure instead of starting blind.
    */
   initialRepair?: string;
+  /** Issue #95: resume Phase C with the instruction chosen on the direction card (overrides `task.instruction`). */
+  instructionOverride?: string;
+  /** Issue #95: the failure-diagnosis evidence section to inject into the repair prompt. */
+  diagnosisContext?: string;
 }
 
 /** The number of nodes directly connected to `nodeId` (either direction) — the "相邻节点" count. */
@@ -407,6 +436,199 @@ function neighborCount(graph: GraphIR, nodeId: string): number {
 /** Map a build-agent stage phase onto the step-edit phase vocabulary (`done` → `ready`). */
 function phaseForStage(phase: BuildPhase): StepEditPhase {
   return phase === 'done' ? 'ready' : phase;
+}
+
+/** One triage model call. Returns the raw output text, or `null` when the call failed/was aborted. */
+async function invokeTriage(
+  deps: Dependencies,
+  taskId: string,
+  prompt: string,
+  signal: AbortSignal | undefined,
+  emit: (kind: StepEditEventKind, phase: StepEditPhase, payload: unknown) => Promise<number>,
+): Promise<string | null> {
+  try {
+    const reply = await deps.llmGateway.invokeFastNode({
+      actorId: deps.config.actorId ?? 'operator',
+      modelRef: '',
+      profile: 'light',
+      messages: [{ role: 'user', content: prompt }],
+      budget: {},
+      onDelta: async () => {},
+      onReasoning: async (text: string) => {
+        await emit('reasoning_delta', 'diagnosing', { text: scrubRunText(taskId, text) });
+      },
+      ...(signal === undefined ? {} : { signal }),
+    });
+    return reply.outputText;
+  } catch {
+    return null;
+  }
+}
+
+type DiagnosisPhaseOutcome =
+  | { kind: 'external'; message: string }
+  | { kind: 'awaiting' }
+  | { kind: 'proceed'; instruction: string; context: string };
+
+interface DiagnosisPhaseArgs {
+  deps: Dependencies;
+  task: StepEditTask;
+  taskId: string;
+  signal: AbortSignal;
+  emit: (kind: StepEditEventKind, phase: StepEditPhase, payload: unknown) => Promise<number>;
+  aborted: () => boolean;
+}
+
+/**
+ * Phase A of the failure-diagnosis chain: gather server-side evidence, run ONE strict-JSON triage
+ * model call (with a single self-repair retry), then either
+ * - classify it as external (never enter Phase C), or
+ * - persist a `single_choice` direction card and park the task at `awaiting_input`, or
+ * - return the chosen/fixed instruction + evidence so Phase C can repair.
+ *
+ * A malformed triage never leaks a JSON error: it degrades to the fixed Chinese repair instruction.
+ */
+async function runFailureDiagnosisPhase(args: DiagnosisPhaseArgs): Promise<DiagnosisPhaseOutcome> {
+  const { deps, task, taskId, signal, emit, aborted } = args;
+  const evidence =
+    task.sourceRunId === null || task.sourceRunId === undefined
+      ? null
+      : await collectFailureEvidence(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId: task.graphId,
+          nodeId: task.nodeId,
+          runId: task.sourceRunId,
+          ...(task.sourceAttempt === null || task.sourceAttempt === undefined
+            ? {}
+            : { attempt: task.sourceAttempt }),
+        }).catch(() => null);
+
+  await emit('stage', 'diagnosing', { status: 'started' });
+  const evidenceText =
+    evidence === null
+      ? '（无法读取本次失败证据，请依据固定指令修复该步骤的私有技能规范或伴随脚本）'
+      : renderFailureEvidence(evidence);
+
+  let triage: ReturnType<typeof parseTriageResult> | null = null;
+  if (evidence !== null) {
+    const first = await invokeTriage(deps, taskId, buildTriagePrompt(evidence), signal, emit);
+    if (first !== null) {
+      triage = parseTriageResult(first);
+      if (!triage.ok) {
+        // One self-repair retry: feed the fixed Chinese validation reason back, restate JSON-only.
+        const retry = await invokeTriage(
+          deps,
+          taskId,
+          `${buildTriagePrompt(evidence)}\n\n${triage.reason}`,
+          signal,
+          emit,
+        );
+        if (retry !== null) triage = parseTriageResult(retry);
+      }
+    }
+  }
+
+  if (aborted()) {
+    return { kind: 'proceed', instruction: FAILURE_DIAGNOSIS_INSTRUCTION, context: evidenceText };
+  }
+
+  // External failure (deterministic classifier or triage verdict) never enters Phase C.
+  const deterministicExternal = evidence !== null && evidence.failureClass === 'external';
+  const triageValue = triage !== null && triage.ok ? triage.value : null;
+  if (deterministicExternal || triageValue?.failureClass === 'external') {
+    return {
+      kind: 'external',
+      message:
+        '这是模型服务、网络、浏览器环境或容器等外部故障，通常不需要修改技能。请先重试该步骤；如持续失败，请检查模型、网络或运行环境。',
+    };
+  }
+
+  // Malformed triage (still not valid JSON/fields) -> degrade to the fixed instruction.
+  if (triageValue === null) {
+    return { kind: 'proceed', instruction: FAILURE_DIAGNOSIS_INSTRUCTION, context: evidenceText };
+  }
+
+  const { rootCause, summary, directions } = triageValue;
+
+  if (directions.length >= 2) {
+    const options = directions.slice(0, 5).map((direction, index) => ({
+      id: `dir-${index}`,
+      label: direction.label,
+      ...(direction.description === undefined ? {} : { description: direction.description }),
+      ...(direction.recommended === true ? { recommended: true } : {}),
+    }));
+    const card: SingleChoiceCardV1 = {
+      version: INTERACTION_CARD_VERSION,
+      kind: 'single_choice',
+      title: '选择修复方向',
+      description: summary,
+      options,
+      allowOther: true,
+      otherPlaceholder: '其他修复方向补充说明',
+    };
+    const validation = validateInteractionCard(card);
+    if (!validation.ok) {
+      return { kind: 'proceed', instruction: FAILURE_DIAGNOSIS_INSTRUCTION, context: evidenceText };
+    }
+    const diagnosisPlan = {
+      rootCause,
+      summary,
+      directions: directions.slice(0, 5).map((direction, index) => ({
+        id: `dir-${index}`,
+        label: direction.label,
+        instruction: direction.instruction,
+      })),
+    };
+    const now = Date.now();
+    const created = await createPendingInteractionCard(
+      deps.db,
+      {
+        workspaceId: deps.config.workspaceId,
+        graphId: task.graphId,
+        scope: 'step_edit',
+        conversationKey: taskId,
+        nodeId: task.nodeId,
+        taskId,
+        ...(task.sourceRunId === null || task.sourceRunId === undefined
+          ? {}
+          : { runId: task.sourceRunId }),
+        payload: validation.card,
+      },
+      now,
+    );
+    const updated = await deps.stepEditTasks.updateStatusIfActive(taskId, 'awaiting_input', {
+      round: task.round,
+      prevDraftSummary: { round: task.round, summary: rootCause, instruction: task.instruction },
+      errorCode: null,
+      expiresAt: null,
+      diagnosisPlan,
+    });
+    if (!updated) {
+      // Task was stopped/abandoned while triaging: never leave an orphan live card behind.
+      await expireCardsForTask(deps.db, taskId, now).catch(() => undefined);
+      return { kind: 'awaiting' };
+    }
+    await emit('interaction_requested', 'awaiting_input', {
+      cardId: created.id,
+      kind: 'single_choice',
+    });
+    return { kind: 'awaiting' };
+  }
+
+  // 0 or 1 direction -> straight to Phase C.
+  if (directions.length === 1 && directions[0] !== undefined) {
+    const only = directions[0];
+    return {
+      kind: 'proceed',
+      instruction: only.instruction,
+      context: `${evidenceText}\n\n## 分诊根因\n${rootCause}\n\n## 采用修复方向\n${only.label}：${only.instruction}`,
+    };
+  }
+  return {
+    kind: 'proceed',
+    instruction: `${FAILURE_DIAGNOSIS_INSTRUCTION}\n根因：${rootCause}`,
+    context: `${evidenceText}\n\n## 分诊根因\n${rootCause}\n\n## 分诊结论\n${summary}`,
+  };
 }
 
 /**
@@ -577,6 +799,36 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
     });
     await emit('stage', 'loading_capabilities', { status: 'done', durationMs: capDuration });
 
+    // Issue #95: failure-diagnosis tasks run Phase A triage first. A resume supplies
+    // `instructionOverride`/`diagnosisContext`; a fresh task triages here. The triage may park
+    // the task at `awaiting_input` (direction card) or refuse an external failure — both end
+    // this runner without entering Phase C.
+    let effectiveInstruction = params.instructionOverride ?? task.instruction;
+    let diagnosisContext = params.diagnosisContext;
+    if (task.triggerKind === 'failure_diagnosis' && diagnosisContext === undefined) {
+      if (task.diagnosisPlan === null || task.diagnosisPlan === undefined) {
+        const outcome = await runFailureDiagnosisPhase({
+          deps,
+          task,
+          taskId,
+          signal: controller.signal,
+          emit,
+          aborted,
+        });
+        if (outcome.kind === 'external') {
+          await failTask('external_failure', outcome.message);
+          return;
+        }
+        if (outcome.kind === 'awaiting') return;
+        effectiveInstruction = outcome.instruction;
+        diagnosisContext = outcome.context;
+      } else {
+        // A retry reached here with a stored plan but no explicit choice: repair from the root cause.
+        effectiveInstruction = `${FAILURE_DIAGNOSIS_INSTRUCTION}\n根因：${task.diagnosisPlan.rootCause}`;
+        diagnosisContext = `## 分诊根因\n${task.diagnosisPlan.rootCause}\n\n## 分诊结论\n${task.diagnosisPlan.summary}`;
+      }
+    }
+
     // --- Heartbeat: 2s real-activity pulse, never a fake percentage/ETA ---
     heartbeat = setInterval(() => {
       if (aborted()) return;
@@ -623,7 +875,7 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         blackboard: draft.blackboard,
         skills,
         provenanceSkills,
-        instruction: task.instruction,
+        instruction: effectiveInstruction,
         scope,
         browserProfiles: profiles,
         ...(envAccount.environment === undefined ? {} : { environment: envAccount.environment }),
@@ -642,6 +894,9 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
         ...(extra.previousDraftSummary === undefined || extra.previousDraftSummary === ''
           ? {}
           : { previousDraftSummary: scrubRunText(taskId, extra.previousDraftSummary) }),
+        ...(diagnosisContext === undefined
+          ? {}
+          : { diagnosisContext: scrubRunText(taskId, diagnosisContext) }),
         onRoundStarted: async (round) => {
           if (aborted()) return;
           await deps.stepEditTasks.updateStatusIfActive(taskId, 'running', { round });
@@ -1140,6 +1395,117 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
  * Persist a successful cycle: publish the terminal `draft_ready`, store the (scrubbed) draft +
  * summary for the preview / continue, and mark the task `ready`. The task never writes the draft.
  */
+/** Reduce a step's private variant to the `{ skillMarkdown, scripts }` package the diff compares. */
+function variantPackage(variant: SkillVariantOverride | undefined): SkillVariantPackage | undefined {
+  if (variant === undefined || variant === null) return undefined;
+  return { skillMarkdown: variant.skillMarkdown ?? '', scripts: { ...(variant.scripts ?? {}) } };
+}
+
+function excerptOf(taskId: string, text: string | undefined): string | undefined {
+  if (text === undefined) return undefined;
+  const chars = [...scrubRunText(taskId, text)];
+  return chars.length <= INTERACTION_CARD_MAX_EXCERPT ? chars.join('') : chars.slice(0, INTERACTION_CARD_MAX_EXCERPT).join('');
+}
+
+function byteLen(text: string | undefined): number {
+  return typeof text === 'string' ? Buffer.byteLength(text, 'utf8') : 0;
+}
+
+/**
+ * Issue #95 Phase C: build + persist the `skill_diff_confirm` card for a failure-diagnosis task.
+ * The diff is computed server-side from before/after variant packages (never model-authored).
+ * Returns the card id, or `undefined` when there is nothing to show (no draft/variant change).
+ */
+async function createSkillDiffConfirmCard(
+  deps: Dependencies,
+  taskId: string,
+  task: StepEditTask,
+  mutations: readonly GraphMutation[],
+  scriptsPatches: readonly ScriptsPatch[],
+  summary: string,
+): Promise<string | undefined> {
+  const draft = await deps.workbench.load(deps.config.workspaceId, task.graphId).catch(() => null);
+  if (draft === null) return undefined;
+  const node = draft.graph.nodes.find((candidate) => candidate.id === task.nodeId);
+  if (node === undefined || node.nodeType !== 'step') return undefined;
+  const before = variantPackage(node.skillRef?.variant);
+  const { candidateGraph } = buildAppliedGraphs(draft.graph, mutations, scriptsPatches);
+  const afterNode = candidateGraph.nodes.find((candidate) => candidate.id === task.nodeId);
+  const after =
+    afterNode !== undefined && afterNode.nodeType === 'step'
+      ? variantPackage(afterNode.skillRef?.variant)
+      : undefined;
+  if (before === undefined || after === undefined) return undefined;
+
+  const diff = diffSkillVariants(before, after);
+  const files: SkillDiffFile[] = [];
+  if (diff.skillMarkdownChanged) {
+    files.push({
+      path: 'SKILL.md',
+      change: 'modified',
+      beforeExcerpt: excerptOf(taskId, before.skillMarkdown),
+      afterExcerpt: excerptOf(taskId, after.skillMarkdown),
+      byteDelta: byteLen(after.skillMarkdown) - byteLen(before.skillMarkdown),
+    });
+  }
+  for (const name of diff.scripts.added) {
+    files.push({
+      path: `scripts/${name}`,
+      change: 'added',
+      afterExcerpt: excerptOf(taskId, after.scripts[name]),
+      byteDelta: byteLen(after.scripts[name]),
+    });
+  }
+  for (const name of diff.scripts.updated) {
+    files.push({
+      path: `scripts/${name}`,
+      change: 'modified',
+      beforeExcerpt: excerptOf(taskId, before.scripts[name]),
+      afterExcerpt: excerptOf(taskId, after.scripts[name]),
+      byteDelta: byteLen(after.scripts[name]) - byteLen(before.scripts[name]),
+    });
+  }
+  for (const name of diff.scripts.removed) {
+    files.push({
+      path: `scripts/${name}`,
+      change: 'removed',
+      beforeExcerpt: excerptOf(taskId, before.scripts[name]),
+      byteDelta: -byteLen(before.scripts[name]),
+    });
+  }
+  if (files.length === 0) return undefined;
+
+  const reason = [...summary].slice(0, 300).join('') || '按本次报错修复该步骤的技能规范';
+  const card: SkillDiffConfirmCardV1 = {
+    version: INTERACTION_CARD_VERSION,
+    kind: 'skill_diff_confirm',
+    title: '技能改动确认',
+    stepLabel: [...node.label].slice(0, 80).join('') || node.id,
+    nodeId: node.id,
+    reason,
+    diff: { files: files.slice(0, INTERACTION_CARD_MAX_DIFF_FILES) },
+    actions: ['apply_and_rerun', 'apply_only', 'discuss', 'skip'],
+    defaultAction: 'apply_and_rerun',
+  };
+  const validation = validateInteractionCard(card);
+  if (!validation.ok) return undefined;
+  const created = await createPendingInteractionCard(
+    deps.db,
+    {
+      workspaceId: deps.config.workspaceId,
+      graphId: task.graphId,
+      scope: 'step_edit',
+      conversationKey: taskId,
+      nodeId: task.nodeId,
+      taskId,
+      ...(task.sourceRunId === null || task.sourceRunId === undefined ? {} : { runId: task.sourceRunId }),
+      payload: validation.card,
+    },
+    Date.now(),
+  );
+  return created.id;
+}
+
 async function finishReady(
   deps: Dependencies,
   taskId: string,
@@ -1167,6 +1533,28 @@ async function finishReady(
     outcome.scriptsPatches ?? [],
   ) as ScriptsPatch[];
   const summary = scrubRunText(taskId, outcome.summary);
+
+  // Issue #95 Phase C: a failure-diagnosis task always touches the skill, so build the
+  // `skill_diff_confirm` card from the before/after variant package. A card build failure must
+  // never block the `ready` preview (drawer falls back to the plain apply button).
+  let cardId: string | undefined;
+  if (current.triggerKind === 'failure_diagnosis') {
+    cardId = await createSkillDiffConfirmCard(
+      deps,
+      taskId,
+      current,
+      safeMutations,
+      safeScriptsPatches,
+      summary,
+    ).catch((error: unknown) => {
+      console.error('[step-edit] failed to build skill diff card', {
+        taskId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    });
+  }
+
   const ready = await deps.stepEditTasks.updateStatusIfActive(taskId, 'ready', {
     round: outcome.round,
     lastValidDraft: safeMutations,
@@ -1177,7 +1565,10 @@ async function finishReady(
     // `ready` keeps NO TTL: it is a recoverable pending preview (refresh must resurrect it).
     expiresAt: null,
   });
-  if (!ready) return;
+  if (!ready) {
+    if (cardId !== undefined) await expireCardsForTask(deps.db, taskId, Date.now()).catch(() => undefined);
+    return;
+  }
   await deps.stepEditEvents.append(taskId, {
     kind: 'draft_ready',
     phase: 'ready',
@@ -1185,6 +1576,12 @@ async function finishReady(
       mutations: safeMutations,
       summary,
       ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
+      ...(cardId === undefined ? {} : { cardId }),
     },
   });
+  if (cardId !== undefined) {
+    await deps.stepEditEvents
+      .append(taskId, { kind: 'interaction_requested', phase: 'ready', payload: { cardId, kind: 'skill_diff_confirm' } })
+      .catch(() => undefined);
+  }
 }

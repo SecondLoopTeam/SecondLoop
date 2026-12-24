@@ -1,9 +1,14 @@
 import { Hono } from 'hono';
 import type { StepEditStreamEvent, StepEditTask } from '@secondloop/core';
 import { scrubRunText } from '@secondloop/adapters-selfhost';
-import { STEP_EDIT_ACTIVE_STATUSES, STEP_EDIT_TASK_TTL_MS } from '@secondloop/db';
+import {
+  STEP_EDIT_ACTIVE_STATUSES,
+  STEP_EDIT_TASK_TTL_MS,
+  findLiveInteractionCardForConversation,
+} from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { runStepEditJob } from './step-edit-runner.js';
+import { FAILURE_DIAGNOSIS_INSTRUCTION, collectFailureEvidence } from './step-diagnosis.js';
 
 /**
  * The single-step edit REST + SSE surface (Issue #82 WP1).
@@ -23,6 +28,8 @@ interface CreateStepEditTaskBody {
   syncDownstream?: unknown;
   /** Issue #83 1B: auto-apply a clean batch (default false = #82 preview). */
   autoApply?: unknown;
+  /** Issue #95: failure-diagnosis entry — carries the failed run id. */
+  diagnose?: unknown;
 }
 
 /**
@@ -46,6 +53,9 @@ interface StepEditTaskListView {
   syncDownstream: boolean;
   autoApply: boolean;
   errorCode: string | null;
+  /** Issue #95: task origin + failure-diagnosis source run. */
+  triggerKind: 'manual' | 'failure_diagnosis';
+  sourceRunId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -56,6 +66,8 @@ interface StepEditTaskDetailView extends StepEditTaskListView {
   /** Issue #83 2A: filename-scoped script patches for the pending preview. */
   lastValidScriptsPatches: unknown;
   prevDraftSummary: unknown;
+  /** Issue #95: the live pending card id (direction or skill-diff), so a refresh restores it. */
+  interactionCardId?: string | null;
 }
 
 export function createStepEditRoutes(deps: Dependencies): Hono {
@@ -118,6 +130,8 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     syncDownstream: task.syncDownstream,
     autoApply: task.autoApply,
     errorCode: task.errorCode,
+    triggerKind: task.triggerKind ?? 'manual',
+    sourceRunId: task.sourceRunId ?? null,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   });
@@ -137,20 +151,38 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     const graphId = typeof body.graphId === 'string' ? body.graphId.trim() : '';
     const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : '';
     const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : '';
-    const baseRevision =
+    const inputBaseRevision =
       typeof body.baseRevision === 'number' && Number.isInteger(body.baseRevision)
         ? body.baseRevision
         : Number.NaN;
     const syncDownstream = body.syncDownstream === true;
     const autoApply = body.autoApply === true;
     if (graphId === '' || nodeId === '') return c.json({ error: 'graphId and nodeId required' }, 400);
-    if (instruction === '') return c.json({ error: 'instruction required' }, 400);
-    if (!Number.isInteger(baseRevision)) return c.json({ error: 'baseRevision required' }, 400);
     if (body.syncDownstream !== undefined && typeof body.syncDownstream !== 'boolean') {
       return c.json({ error: 'syncDownstream must be a boolean' }, 400);
     }
     if (body.autoApply !== undefined && typeof body.autoApply !== 'boolean') {
       return c.json({ error: 'autoApply must be a boolean' }, 400);
+    }
+
+    // Issue #95: parse the optional failure-diagnosis directive. A diagnosis task needs no user
+    // instruction (the server supplies the fixed Chinese one) but requires a failed-run id.
+    const diagnoseRaw = body.diagnose;
+    const isDiagnose = diagnoseRaw !== undefined && diagnoseRaw !== null;
+    let diagnoseRunId = '';
+    if (isDiagnose) {
+      if (typeof diagnoseRaw !== 'object' || Array.isArray(diagnoseRaw)) {
+        return c.json({ error: 'diagnose must be an object' }, 400);
+      }
+      const rawRunId = (diagnoseRaw as { runId?: unknown }).runId;
+      if (typeof rawRunId !== 'string' || rawRunId.trim() === '') {
+        return c.json({ error: 'diagnose.runId required' }, 400);
+      }
+      diagnoseRunId = rawRunId.trim();
+    }
+    if (!isDiagnose && instruction === '') return c.json({ error: 'instruction required' }, 400);
+    if (!isDiagnose && !Number.isInteger(inputBaseRevision)) {
+      return c.json({ error: 'baseRevision required' }, 400);
     }
 
     // Idempotent focus (never a 409): one active task per (graph, node) — reuse the running one.
@@ -161,16 +193,60 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     );
     if (existing !== null) return c.json({ taskId: existing.id, status: existing.status }, 202);
 
+    let effectiveInstruction = instruction;
+    let effectiveBaseRevision = inputBaseRevision;
+    let triggerKind: 'manual' | 'failure_diagnosis' = 'manual';
+    let sourceRunId: string | undefined;
+    let sourceAttempt: number | undefined;
+
+    if (isDiagnose) {
+      const workspaceId = deps.config.workspaceId;
+      const draft = await deps.workbench.load(workspaceId, graphId).catch(() => null);
+      if (draft === null) return c.json({ error: 'node_not_found', message: '当前工作流草稿不存在' }, 404);
+      const node = draft.graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (node === undefined) return c.json({ error: 'node_not_found' }, 404);
+      if (node.nodeType !== 'step' || node.kind !== 'skill') {
+        return c.json(
+          { error: 'step_kind_not_diagnosable', message: '仅技能步骤支持按报错诊断修复' },
+          422,
+        );
+      }
+      const evidence = await collectFailureEvidence(deps, {
+        workspaceId,
+        graphId,
+        nodeId,
+        runId: diagnoseRunId,
+      }).catch(() => null);
+      if (evidence === null) return c.json({ error: 'run_not_found' }, 404);
+      if (evidence.failureClass === 'external') {
+        return c.json(
+          {
+            error: 'external_failure_not_diagnosable',
+            message: '这是模型/网络/容器等外部故障，通常不需要修改技能，请先重试该步骤',
+          },
+          422,
+        );
+      }
+      triggerKind = 'failure_diagnosis';
+      sourceRunId = diagnoseRunId;
+      sourceAttempt = evidence.attempt ?? undefined;
+      effectiveInstruction = FAILURE_DIAGNOSIS_INSTRUCTION;
+      if (!Number.isInteger(effectiveBaseRevision)) effectiveBaseRevision = draft.revision;
+    }
+
     let task: StepEditTask;
     try {
       task = await deps.stepEditTasks.create({
         workspaceId: deps.config.workspaceId,
         graphId,
         nodeId,
-        instruction,
-        baseRevision,
+        instruction: effectiveInstruction,
+        baseRevision: effectiveBaseRevision,
         syncDownstream,
         autoApply,
+        ...(triggerKind === 'manual' ? {} : { triggerKind }),
+        ...(sourceRunId === undefined ? {} : { sourceRunId }),
+        ...(sourceAttempt === undefined ? {} : { sourceAttempt }),
       });
     } catch (error: unknown) {
       // A concurrent create won the partial-unique-index race: focus its task instead of erroring.
@@ -211,7 +287,15 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
     const task = await loadTask(c.req.param('id'));
     if (task === null) return c.json({ error: 'not found' }, 404);
-    return c.json(toDetail(task));
+    // Issue #95: surface the live pending card id so a refreshed drawer can re-open it.
+    const card = await findLiveInteractionCardForConversation(
+      deps.db,
+      deps.config.workspaceId,
+      task.graphId,
+      'step_edit',
+      task.id,
+    ).catch(() => null);
+    return c.json({ ...toDetail(task), interactionCardId: card === null ? null : card.id });
   });
 
   api.get('/step-edit-tasks/:id/stream', async (c) => {
