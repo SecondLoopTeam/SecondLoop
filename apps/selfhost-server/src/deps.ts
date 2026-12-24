@@ -92,6 +92,7 @@ import type {
   AccessAuditPort,
   ArtifactEnvelope,
   BrowserAccountEnvironmentPort,
+  BrowserCheckpoint,
   BrowserCheckpointKind,
   BrowserProfileStorePort,
   CanvasStreamEvent,
@@ -110,7 +111,12 @@ import type {
   SecretVaultPort,
   StallReport,
 } from '@secondloop/core';
-import { matchSharedAssetByFileName, normalizeBlackboard, registrableDomain } from '@secondloop/core';
+import {
+  matchSharedAssetByFileName,
+  normalizeBlackboard,
+  registrableDomain,
+  sanitizeAuthWallEvidence,
+} from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
 import { activeJobs, artifacts, proxyNodes, runs } from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
@@ -624,6 +630,64 @@ export async function resolveSiteSessionState(
  */
 export function explicitProfileKeyForCheckpoint(key: string | undefined): string | undefined {
   return key !== undefined && /^auto\./u.test(key) ? undefined : key;
+}
+
+/** A resolved browser profile's display material for a login checkpoint. */
+export interface CheckpointProfileInfo {
+  startUrl?: string;
+  displayName?: string;
+}
+
+/**
+ * Build the kind-specific fields spread into a `checkpoint_waiting` payload (Issue #107 Wave 0).
+ *
+ * Pure so tests can drive the exact object the deps callback publishes: the `authWallEvidence`
+ * field can ONLY be the sanitized object, and only for the `browser_login` / `challenge` kinds.
+ * Every other kind never carries evidence, so an out-of-kind payload cannot smuggle one in.
+ */
+export function buildCheckpointKindFields(
+  checkpoint: BrowserCheckpoint,
+  options: { explicitProfileKey?: string; profile?: CheckpointProfileInfo | null } = {},
+): Record<string, unknown> {
+  const kindFields: Record<string, unknown> = {};
+  if (checkpoint.checkpointKind === 'browser_login') {
+    if (options.explicitProfileKey !== undefined && options.profile != null) {
+      if (options.profile.startUrl !== undefined) kindFields['loginUrl'] = options.profile.startUrl;
+      if (options.profile.displayName !== undefined) {
+        kindFields['profileDisplayName'] = options.profile.displayName;
+      }
+    }
+    if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
+    if (checkpoint.authWallEvidence !== undefined) {
+      const evidence = sanitizeAuthWallEvidence(checkpoint.authWallEvidence);
+      if (evidence !== undefined) kindFields['authWallEvidence'] = evidence;
+    }
+  } else if (checkpoint.checkpointKind === 'local_network_access') {
+    kindFields['origin'] = checkpoint.origin;
+    kindFields['host'] = checkpoint.host;
+    kindFields['port'] = checkpoint.port;
+    kindFields['protocol'] = checkpoint.protocol;
+  } else if (checkpoint.checkpointKind === 'account_selection') {
+    kindFields['candidates'] = checkpoint.candidates;
+  } else if (checkpoint.checkpointKind === 'challenge') {
+    kindFields['challengeKind'] = checkpoint.challengeKind;
+    if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
+    if (checkpoint.vendor !== undefined) kindFields['vendor'] = checkpoint.vendor;
+    if (checkpoint.confidence !== undefined) kindFields['confidence'] = checkpoint.confidence;
+    if (checkpoint.frameUrl !== undefined) kindFields['frameUrl'] = checkpoint.frameUrl;
+    if (checkpoint.authWallEvidence !== undefined) {
+      const evidence = sanitizeAuthWallEvidence(checkpoint.authWallEvidence);
+      if (evidence !== undefined) kindFields['authWallEvidence'] = evidence;
+    }
+  } else {
+    kindFields['action'] = checkpoint.action;
+    if (checkpoint.targetSite !== undefined) kindFields['targetSite'] = checkpoint.targetSite;
+    if (checkpoint.intent !== undefined) kindFields['intent'] = checkpoint.intent;
+    if (checkpoint.elementSummary !== undefined) {
+      kindFields['elementSummary'] = checkpoint.elementSummary;
+    }
+  }
+  return kindFields;
 }
 
 /** Identity a `checkpoint_resolved` publish needs, captured when the checkpoint was announced. */
@@ -1514,41 +1578,21 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         // into the checkpoint would mislabel a cross-site login as belonging to the old site.
         const explicitProfileKey = explicitProfileKeyForCheckpoint(checkpoint.profileKey);
 
-        const kindFields: Record<string, unknown> = {};
-        if (checkpoint.checkpointKind === 'browser_login') {
-          if (explicitProfileKey !== undefined) {
-            const profile = await browserProfileStore
-              .getProfile(config.workspaceId, config.actorId, explicitProfileKey)
-              .catch(() => null);
-            if (profile?.startUrl !== undefined) kindFields['loginUrl'] = profile.startUrl;
-            if (profile?.displayName !== undefined) kindFields['profileDisplayName'] = profile.displayName;
-          }
-          if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
-        } else if (checkpoint.checkpointKind === 'local_network_access') {
-          kindFields['origin'] = checkpoint.origin;
-          kindFields['host'] = checkpoint.host;
-          kindFields['port'] = checkpoint.port;
-          kindFields['protocol'] = checkpoint.protocol;
-        } else if (checkpoint.checkpointKind === 'account_selection') {
-          // The picker needs the real candidates (alias / profileKey / status) to let the
-          // operator choose which account this step should bind to (Issue #47 3A).
-          kindFields['candidates'] = checkpoint.candidates;
-        } else if (checkpoint.checkpointKind === 'challenge') {
-          // Issue #57 M5: the amber "安全验证接管" bar reads these from the waiting event itself,
-          // so the takeover dialog opens straight from the stream without a second round trip.
-          kindFields['challengeKind'] = checkpoint.challengeKind;
-          if (checkpoint.hint !== undefined) kindFields['hint'] = checkpoint.hint;
-          if (checkpoint.vendor !== undefined) kindFields['vendor'] = checkpoint.vendor;
-          if (checkpoint.confidence !== undefined) kindFields['confidence'] = checkpoint.confidence;
-          if (checkpoint.frameUrl !== undefined) kindFields['frameUrl'] = checkpoint.frameUrl;
-        } else {
-          kindFields['action'] = checkpoint.action;
-          if (checkpoint.targetSite !== undefined) kindFields['targetSite'] = checkpoint.targetSite;
-          if (checkpoint.intent !== undefined) kindFields['intent'] = checkpoint.intent;
-          if (checkpoint.elementSummary !== undefined) {
-            kindFields['elementSummary'] = checkpoint.elementSummary;
-          }
+        // Only a browser_login checkpoint consults the profile store, and only for an explicit
+        // profile binding — exactly the pre-refactor guard, so no extra DB query is issued for
+        // any other checkpoint kind.
+        let resolvedProfile: CheckpointProfileInfo | null = null;
+        if (checkpoint.checkpointKind === 'browser_login' && explicitProfileKey !== undefined) {
+          resolvedProfile = await browserProfileStore
+            .getProfile(config.workspaceId, config.actorId, explicitProfileKey)
+            .catch(() => null);
         }
+        // Issue #107 Wave 0: the sanitized-evidence transport lives in one pure helper so the
+        // published event payload and its test drive exactly the same object.
+        const kindFields = buildCheckpointKindFields(checkpoint, {
+          ...(explicitProfileKey === undefined ? {} : { explicitProfileKey }),
+          profile: resolvedProfile,
+        });
 
         // The interpreter owns its own in-run seq counter and is suspended inside the sandbox
         // wait while this fires, so publish at max+1 the same way the abort routes do; the

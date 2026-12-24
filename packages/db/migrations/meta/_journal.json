@@ -211,6 +211,20 @@
 			"when": 1796307200000,
 			"tag": "0029_interaction_cards_and_failure_diagnosis",
 			"breakpoints": true
+		},
+		{
+			"idx": 30,
+			"version": "7",
+			"when": 1796310800000,
+			"tag": "0030_skill_evolution_versions",
+			"breakpoints": true
+		},
+		{
+			"idx": 31,
+			"version": "7",
+			"when": 1796314400000,
+			"tag": "0031_authwall_evidence",
+			"breakpoints": true
 		}
 	]
 }

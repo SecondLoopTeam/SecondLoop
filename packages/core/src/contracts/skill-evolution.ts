@@ -17,6 +17,7 @@
  */
 import type { BlackboardSnapshot, GraphIR } from './graph.js';
 import type { GraphDiff } from './mutation.js';
+import { canonicalJson, sha256Hex } from '../crypto/index.js';
 
 /**
  * The single tool a Skill script is run through.
@@ -436,6 +437,22 @@ export interface SkillEvolutionNodeState {
    * `acknowledgedAt`, plus `failed` attempts with no `acknowledgedAt`.
    */
   unreadCount?: number;
+  /**
+   * Issue #107 Wave 0: the node's current immutable active version (from the pointer table).
+   * Present only when a `skill_version_pointers` row names an `active_version_id`.
+   */
+  activeVersion?: SkillVersionView;
+  /**
+   * Issue #107 Wave 0: the node's registered immutable versions, newest first. Bounded by the
+   * route, absent when the node has none.
+   */
+  versions?: SkillVersionView[];
+  /** Issue #107 Wave 0: the node's newest controlled trial, when one exists. */
+  trial?: SkillVersionTrialView;
+  /** Issue #107 Wave 0: the node's most recent rollback event, when one exists. */
+  lastRollback?: SkillVersionEvent;
+  /** Issue #107 Wave 0: the evolution anti-oscillation freeze window, when currently frozen. */
+  frozen?: SkillEvolutionFrozenState;
 }
 
 /**
@@ -470,6 +487,18 @@ export const SKILL_EVOLUTION_ROUTES = {
   record: '/workbench/evolution/records/proposal',
   /** `POST`, body {@link MarkSkillEvolutionRecordsReadRequest}; batch mark-as-read. */
   markRecordsRead: '/workbench/evolution/records/read',
+  /** Issue #107 Wave 0: `GET`, query `graphId` + node; list a node's immutable versions. */
+  versions: '/workbench/evolution/versions',
+  /** Issue #107 Wave 0: `POST`, `:id` is the version id to promote to active. */
+  promote: '/workbench/evolution/versions/:id/promote',
+  /** Issue #107 Wave 0: `POST`, `:id` is the version id to retire. */
+  retire: '/workbench/evolution/versions/:id/retire',
+  /** Issue #107 Wave 0: `POST`, body names the node + target version id to roll back to. */
+  rollbackTo: '/workbench/evolution/versions/rollback-to',
+  /** Issue #107 Wave 0: `GET`, `:id` is the trial id; one controlled trial view. */
+  trial: '/workbench/evolution/trials/:id',
+  /** Issue #107 Wave 0: `GET`, query `graphId` + node; list a node's trials. */
+  trials: '/workbench/evolution/trials',
 } as const;
 
 /** `GET /workbench/evolution?graphId=<graphId>`. */
@@ -586,4 +615,299 @@ export interface RestoreSkillEvolutionResponse {
   canRedo: boolean;
   /** The node's evolution state after the restore. */
   node: SkillEvolutionNodeState;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #107 Wave 0 — immutable skill versions, long-term samples, pointers and trials
+// ---------------------------------------------------------------------------
+
+/**
+ * Lifecycle of one immutable `skill_versions` row (closed set).
+ *
+ * A version is content-addressed and never mutated; only its `status` moves through this
+ * machine as it is trialled, promoted, canaried, retired or rolled back.
+ */
+export const SKILL_VERSION_STATUSES = [
+  'candidate',
+  'trial',
+  'canary',
+  'active',
+  'retired',
+  'rolled_back',
+] as const;
+export type SkillVersionStatus = (typeof SKILL_VERSION_STATUSES)[number];
+
+/** Why one long-term sample attempt failed (closed set). */
+export const SKILL_SAMPLE_FAILURE_CATEGORIES = [
+  'upstream_noise',
+  'tool_error',
+  'script_error',
+  'timeout',
+  'stalled',
+  'takeover',
+  'aborted',
+  'validation',
+  'budget',
+  'infra',
+  'other',
+] as const;
+export type SkillSampleFailureCategory = (typeof SKILL_SAMPLE_FAILURE_CATEGORIES)[number];
+
+/** One audit event on a node's version timeline (closed set). */
+export const SKILL_VERSION_EVENT_KINDS = [
+  'registered',
+  'trial_started',
+  'trial_passed',
+  'trial_failed',
+  'promoted',
+  'canary_started',
+  'degraded',
+  'rolled_back',
+  'retired',
+] as const;
+export type SkillVersionEventKind = (typeof SKILL_VERSION_EVENT_KINDS)[number];
+
+/** Which kind of artifact a version candidate changes (closed set). */
+export const SKILL_EVOLUTION_CANDIDATE_KINDS = ['prompt', 'script', 'both'] as const;
+export type SkillEvolutionCandidateKind = (typeof SKILL_EVOLUTION_CANDIDATE_KINDS)[number];
+
+/** How a controlled trial runs candidate work against the live graph (closed set). */
+export const SKILL_VERSION_TRIAL_MODES = ['shadow', 'nextN'] as const;
+export type SkillVersionTrialMode = (typeof SKILL_VERSION_TRIAL_MODES)[number];
+
+/** Lifecycle of one `skill_version_trials` row (closed set). */
+export const SKILL_VERSION_TRIAL_STATUSES = [
+  'pending',
+  'running',
+  'succeeded',
+  'failed',
+  'timed_out',
+  'budget_exceeded',
+  'cancelled',
+  'expired',
+] as const;
+export type SkillVersionTrialStatus = (typeof SKILL_VERSION_TRIAL_STATUSES)[number];
+
+/**
+ * Compute the deterministic id of one immutable skill version.
+ *
+ * Content-addressed: the same `(graphId, nodeId, contentHash)` always produces the same id,
+ * so re-registering an identical variant is an idempotent upsert, and two different bodies
+ * never collide. `contentHash` is `skillVariantHash(variant)` — the same digest the cache and
+ * `run_items.variant_hash` already record — so a version id names exactly the body that ran.
+ */
+export function computeSkillVersionId(
+  graphId: string,
+  nodeId: string,
+  contentHash: string,
+): string {
+  return `skv_${sha256Hex(canonicalJson({ graphId, nodeId, contentHash })).slice(0, 32)}`;
+}
+
+/** One immutable `skill_versions` row (DB shape; timestamps are `Date`). */
+export interface SkillVersionRecord {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  contentHash: string;
+  parentVersionId?: string;
+  status: SkillVersionStatus;
+  skillId?: string;
+  baseSkillVersion?: string;
+  variant?: SkillVariantPackage;
+  summary?: string;
+  sourceProposalId?: string;
+  createdAt: Date;
+  activatedAt?: Date;
+  retiredAt?: Date;
+}
+
+/** One immutable version as the HTTP surface returns it (timestamps ISO strings). */
+export interface SkillVersionView {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  contentHash: string;
+  parentVersionId?: string;
+  status: SkillVersionStatus;
+  skillId?: string;
+  baseSkillVersion?: string;
+  variant?: SkillVariantPackage;
+  summary?: string;
+  sourceProposalId?: string;
+  createdAt: string;
+  activatedAt?: string;
+  retiredAt?: string;
+}
+
+/**
+ * The single-active pointer for one `(workspace, graph, node)`.
+ *
+ * `activeVersionId` is the one authority on "which version is live"; `epoch` is the CAS token
+ * that makes a pointer advance atomic without a transaction. The anti-oscillation freeze
+ * fields and `rolledBackToVersionId` let the runtime stop evolving a node that keeps
+ * regressing, all in the same row.
+ */
+export interface SkillVersionPointer {
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  activeVersionId?: string;
+  epoch: number;
+  evolutionFrozenAt?: Date;
+  evolutionFrozenUntil?: Date;
+  evolutionFrozenReason?: string;
+  rolledBackToVersionId?: string;
+  updatedAt: Date;
+}
+
+/** The freeze window of a node, as the canvas shows it. */
+export interface SkillEvolutionFrozenState {
+  /** ISO timestamp the freeze began. */
+  frozenAt: string;
+  /** ISO timestamp the freeze lifts; absent for an indefinite freeze. */
+  frozenUntil?: string;
+  reason?: string;
+  /** Pointer epoch at the moment the freeze was observed. */
+  epoch: number;
+}
+
+/**
+ * One long-term `skill_version_samples` row: an attempt-level outcome kept independently of
+ * `run-cleanup`. `contentHash`/`versionId` and the usage metrics are nullable so a public skill
+ * that ran directly (no private variant, older run) still records.
+ */
+export interface SkillVersionSample {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  contentHash?: string;
+  versionId?: string;
+  /** Provenance only — never a deletion key (samples outlive run cleanup). */
+  runId: string;
+  itemKey: string;
+  attempt: number;
+  skillId: string;
+  skillVersion: string;
+  outcome: SkillRunOutcome;
+  failureCategory?: SkillSampleFailureCategory;
+  durationMs?: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  sandboxSeconds?: number;
+  modelCalls?: number;
+  stepCount?: number;
+  retries?: number;
+  signals?: SkillRunSignals;
+  createdAt: Date;
+}
+
+/** One row of the read-only `skill_version_stats` view (aggregated per version). */
+export interface SkillVersionStats {
+  versionId: string;
+  graphId: string;
+  nodeId: string;
+  contentHash?: string;
+  sampleCount: number;
+  successCount: number;
+  /** `successCount / sampleCount`, 0 when there are no samples (view excludes null versions). */
+  successRate: number;
+  avgDurationMs?: number;
+  avgPromptTokens?: number;
+  avgCompletionTokens?: number;
+  avgModelCalls?: number;
+  avgStepCount?: number;
+  lastSampleAt?: Date;
+}
+
+/** A compact scoring summary of one version, for candidate-vs-baseline comparison. */
+export interface SkillVersionScoreSummary {
+  versionId: string;
+  sampleCount: number;
+  successCount: number;
+  successRate: number;
+  avgDurationMs?: number;
+  avgModelCalls?: number;
+}
+
+/** One `skill_version_trials` row as the HTTP surface returns it (timestamps ISO strings). */
+export interface SkillVersionTrialView {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  candidateVersionId: string;
+  baselineVersionId?: string;
+  sourceRunId?: string;
+  mode: SkillVersionTrialMode;
+  status: SkillVersionTrialStatus;
+  targetSamples: number;
+  completedSamples: number;
+  runIds: string[];
+  budget?: Record<string, unknown>;
+  safety?: Record<string, unknown>;
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+/** Aggregated metrics for one side of a controlled trial. */
+export interface SkillVersionTrialMetrics {
+  versionId: string;
+  sampleCount: number;
+  successCount: number;
+  successRate: number;
+  avgDurationMs?: number;
+  avgModelCalls?: number;
+}
+
+/** Candidate-vs-baseline comparison produced for a controlled trial. */
+export interface SkillVersionTrialComparison {
+  mode: SkillVersionTrialMode;
+  candidate: SkillVersionTrialMetrics;
+  baseline?: SkillVersionTrialMetrics;
+  /** `candidate.successRate - baseline.successRate`; absent when there is no baseline. */
+  successRateDelta?: number;
+  /** `candidate.avgDurationMs - baseline.avgDurationMs`; absent without a baseline or metric. */
+  avgDurationMsDelta?: number;
+}
+
+/** One `skill_version_events` row: the append-only version audit timeline. */
+export interface SkillVersionEvent {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  versionId?: string;
+  baselineVersionId?: string;
+  kind: SkillVersionEventKind;
+  actor?: 'auto' | 'manual';
+  detail?: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** `POST /workbench/evolution/versions/:id/promote` (optional CAS on the pointer epoch). */
+export interface PromoteSkillVersionRequest {
+  graphId: string;
+  nodeId: string;
+  /** Expected pointer epoch; a stale value answers 409 instead of advancing the pointer. */
+  epoch?: number;
+}
+
+/** `POST /workbench/evolution/versions/:id/retire`. */
+export interface RetireSkillVersionRequest {
+  graphId: string;
+  nodeId: string;
+  reason?: string;
+}
+
+/** `POST /workbench/evolution/versions/rollback-to`. */
+export interface RollbackSkillVersionRequest {
+  graphId: string;
+  nodeId: string;
+  targetVersionId: string;
+  reason?: string;
 }

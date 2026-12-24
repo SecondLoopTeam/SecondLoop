@@ -176,6 +176,8 @@ describe('item-dimension migration on a fresh empty database', () => {
           'skill_evolution_absorb_pool',
           'skill_evolution_attempts',
           'skill_run_insights',
+          // Issue #107 Wave 0: long-term samples key on the item too.
+          'skill_version_samples',
         ],
       );
 

@@ -1,6 +1,7 @@
 import {
   bigint,
   boolean,
+  doublePrecision,
   index,
   integer,
   jsonb,
@@ -32,8 +33,14 @@ import type {
   SkillProcessSummary,
   SkillRunOutcome,
   SkillRunSignals,
+  SkillSampleFailureCategory,
   SkillVariantOverride,
   SkillVariantPackage,
+  SkillVersionEventKind,
+  SkillVersionStatus,
+  SkillVersionTrialMode,
+  SkillVersionTrialStatus,
+  AuthWallEvidence,
   InteractionAnswerV1,
   InteractionCardV1,
   StepEditDiagnosisPlan,
@@ -600,6 +607,12 @@ export const browserSessions = pgTable(
     allowedDomains: jsonb('allowed_domains').$type<string[]>().notNull().default([]),
     /** Optional reason / current URL while parked in `awaiting_human_login`. */
     checkpointMeta: jsonb('checkpoint_meta'),
+    /**
+     * Issue #107 Wave 0: the desensitised four-segment auth-wall evidence for the pause that
+     * parked this session. Nullable and additive — older sessions and public skills that ran
+     * directly have no evidence. Never raw page text or input values (sanitised upstream).
+     */
+    authWallEvidence: jsonb('auth_wall_evidence').$type<AuthWallEvidence>(),
     lastActivityAt: timestamp('last_activity_at', { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     closedAt: timestamp('closed_at', { withTimezone: true }),
@@ -1673,4 +1686,180 @@ export const mcpTools = pgTable(
     lastError: text('last_error'),
   },
   (table) => [primaryKey({ columns: [table.workspaceId, table.serverId, table.toolName] })],
+);
+
+/**
+ * Issue #107 Wave 0: one immutable, content-addressed skill version.
+ *
+ * `id` is `computeSkillVersionId(graphId, nodeId, contentHash)` and `contentHash` is
+ * `skillVariantHash(variant)`, so the same body always maps to the same row and registering it
+ * twice is an idempotent no-op. A version is never mutated — only its `status` advances through
+ * `candidate → trial → canary → active → retired/rolled_back`. `variant` may be absent for a
+ * public skill that ran directly (older runs), matching the nullable long-term-sample columns.
+ */
+export const skillVersions = pgTable(
+  'skill_versions',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    contentHash: text('content_hash').notNull(),
+    parentVersionId: text('parent_version_id'),
+    /** candidate | trial | canary | active | retired | rolled_back */
+    status: text('status').$type<SkillVersionStatus>().notNull().default('candidate'),
+    skillId: text('skill_id'),
+    baseSkillVersion: text('base_skill_version'),
+    variant: jsonb('variant').$type<SkillVariantPackage>(),
+    summary: text('summary'),
+    sourceProposalId: text('source_proposal_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    activatedAt: timestamp('activated_at', { withTimezone: true }),
+    retiredAt: timestamp('retired_at', { withTimezone: true }),
+  },
+  (table) => [
+    // Content-addressing: one row per concrete body on a node.
+    uniqueIndex('skill_versions_content_idx').on(table.graphId, table.nodeId, table.contentHash),
+    index('skill_versions_node_status_idx').on(table.graphId, table.nodeId, table.status),
+  ],
+);
+
+/**
+ * Issue #107 Wave 0: the single-active pointer for one `(workspace, graph, node)`.
+ *
+ * `active_version_id` is the sole authority on "which version is live"; `epoch` is the CAS
+ * token that makes a pointer advance atomic without a transaction. The anti-oscillation freeze
+ * fields and `rolled_back_to_version_id` live here too, so a node's whole evolution control
+ * state is one row — no more ambiguous multi-`applied` competition.
+ */
+export const skillVersionPointers = pgTable(
+  'skill_version_pointers',
+  {
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    activeVersionId: text('active_version_id'),
+    epoch: integer('epoch').notNull().default(0),
+    evolutionFrozenAt: timestamp('evolution_frozen_at', { withTimezone: true }),
+    evolutionFrozenUntil: timestamp('evolution_frozen_until', { withTimezone: true }),
+    evolutionFrozenReason: text('evolution_frozen_reason'),
+    rolledBackToVersionId: text('rolled_back_to_version_id'),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workspaceId, table.graphId, table.nodeId] }),
+  ],
+);
+
+/**
+ * Issue #107 Wave 0: long-term, attempt-level outcome samples, exempt from `run-cleanup`.
+ *
+ * `run_id` is provenance only — never a deletion key — so a version's sample history survives
+ * the runs that produced it. `content_hash`/`version_id` and every usage metric are nullable so
+ * a public skill that ran directly (no private variant, older run) still records. `id` is the
+ * deterministic `svs:<runId>:<nodeId>:<itemKey>:<attempt>` key, so a replayed callback cannot
+ * double-count.
+ */
+export const skillVersionSamples = pgTable(
+  'skill_version_samples',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    contentHash: text('content_hash'),
+    versionId: text('version_id'),
+    runId: text('run_id').notNull(),
+    itemKey: text('item_key').notNull().default(''),
+    attempt: integer('attempt').notNull(),
+    skillId: text('skill_id').notNull(),
+    skillVersion: text('skill_version').notNull(),
+    outcome: text('outcome').$type<SkillRunOutcome>().notNull(),
+    failureCategory: text('failure_category').$type<SkillSampleFailureCategory>(),
+    durationMs: integer('duration_ms'),
+    promptTokens: integer('prompt_tokens'),
+    completionTokens: integer('completion_tokens'),
+    sandboxSeconds: doublePrecision('sandbox_seconds'),
+    modelCalls: integer('model_calls'),
+    stepCount: integer('step_count'),
+    retries: integer('retries'),
+    signals: jsonb('signals').$type<SkillRunSignals>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex('skill_version_samples_attempt_idx').on(
+      table.runId,
+      table.nodeId,
+      table.itemKey,
+      table.attempt,
+    ),
+    index('skill_version_samples_version_idx').on(table.versionId, table.createdAt),
+    index('skill_version_samples_node_idx').on(table.graphId, table.nodeId, table.createdAt),
+  ],
+);
+
+/**
+ * Issue #107 Wave 0: one controlled trial of a candidate version against the live graph.
+ *
+ * `mode` is `shadow` (observe only) or `nextN` (run the candidate on the next N items);
+ * `status` runs `pending → running → succeeded|failed|timed_out|budget_exceeded|cancelled|expired`.
+ * `budget`/`safety` snapshot the guardrails the trial ran under; `run_ids` lists the runs it
+ * consumed. The route layer (A3) drives the status machine — this table only persists it.
+ */
+export const skillVersionTrials = pgTable(
+  'skill_version_trials',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    candidateVersionId: text('candidate_version_id').notNull(),
+    baselineVersionId: text('baseline_version_id'),
+    sourceRunId: text('source_run_id'),
+    mode: text('mode').$type<SkillVersionTrialMode>().notNull(),
+    status: text('status').$type<SkillVersionTrialStatus>().notNull(),
+    targetSamples: integer('target_samples').notNull(),
+    completedSamples: integer('completed_samples').notNull().default(0),
+    runIds: jsonb('run_ids').$type<string[]>().notNull().default([]),
+    budget: jsonb('budget').$type<Record<string, unknown>>(),
+    safety: jsonb('safety').$type<Record<string, unknown>>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    startedAt: timestamp('started_at', { withTimezone: true }),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('skill_version_trials_node_status_idx').on(table.graphId, table.nodeId, table.status),
+  ],
+);
+
+/**
+ * Issue #107 Wave 0: the append-only version audit timeline.
+ *
+ * `kind` is the closed event set (`registered|trial_started|trial_passed|trial_failed|promoted|
+ * canary_started|degraded|rolled_back|retired`); `actor` records whether it was automatic or a
+ * manual operator action, and `detail` carries the desensitised context. No foreign keys, like
+ * the rest of the schema.
+ */
+export const skillVersionEvents = pgTable(
+  'skill_version_events',
+  {
+    id: text('id').primaryKey(),
+    workspaceId: text('workspace_id').notNull(),
+    graphId: text('graph_id').notNull(),
+    nodeId: text('node_id').notNull(),
+    versionId: text('version_id'),
+    baselineVersionId: text('baseline_version_id'),
+    kind: text('kind').$type<SkillVersionEventKind>().notNull(),
+    actor: text('actor').$type<'auto' | 'manual'>(),
+    detail: jsonb('detail').$type<Record<string, unknown>>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('skill_version_events_node_created_idx').on(
+      table.graphId,
+      table.nodeId,
+      table.createdAt,
+    ),
+    index('skill_version_events_version_created_idx').on(table.versionId, table.createdAt),
+  ],
 );

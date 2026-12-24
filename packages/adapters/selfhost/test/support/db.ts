@@ -79,6 +79,13 @@ const MIGRATIONS = [
   // failure-diagnosis columns + rebuilt active-node index (awaiting_input). Registered here so
   // every adapter suite bootstrapping this shared schema gets the table and columns.
   '0029_interaction_cards_and_failure_diagnosis.sql',
+  // Issue #107 Wave 0: immutable skill versions / pointers / long-term samples / trials /
+  // events + the read-only skill_version_stats view. Registered so every adapter suite
+  // bootstrapping this shared schema gets the tables.
+  '0030_skill_evolution_versions.sql',
+  // Issue #107 Wave 0: browser_sessions.auth_wall_evidence (nullable jsonb) for the unified
+  // login-intercept evidence column.
+  '0031_authwall_evidence.sql',
 ];
 
 export interface TestDatabase {
@@ -217,6 +224,12 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // `step_edit_tasks`; guard on the new table so a re-run of the whole file (every statement is
   // IF NOT EXISTS / idempotent) is a no-op and the shared suite database gets the table.
   '0029_interaction_cards_and_failure_diagnosis.sql': 'agent_interaction_cards',
+  // 0030 creates the five skill-version tables and the stats view; guard on `skill_versions` so
+  // a re-run of the whole file (every statement is IF NOT EXISTS / CREATE OR REPLACE) is a no-op.
+  '0030_skill_evolution_versions.sql': 'skill_versions',
+  // 0031 only adds `browser_sessions.auth_wall_evidence`; guard on the column so a re-run is a
+  // no-op.
+  '0031_authwall_evidence.sql': { table: 'browser_sessions', column: 'auth_wall_evidence' },
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
