@@ -114,3 +114,53 @@ describe('StepCard — MCP step', () => {
     expect(html).not.toContain('data-mcp-binding');
   });
 });
+
+describe('StepCard — skill step mounted MCP badge', () => {
+  function skillData(servers: StepFlowData['mcpServers']): Partial<StepFlowData> {
+    return {
+      kind: 'skill',
+      mcpServerId: undefined,
+      mcpServerName: undefined,
+      mcpToolName: undefined,
+      mcpServers: servers,
+    };
+  }
+
+  it('prints one server name in the bottom strip with data-mcp-servers', () => {
+    const html = render(
+      skillData([{ serverId: 'srv-notion', name: 'Notion 官方 MCP' }]),
+    );
+    expect(html).toContain('data-mcp-servers="Notion 官方 MCP"');
+    expect(html).toContain('MCP · Notion 官方 MCP');
+    expect(html).toContain('min-w-0 truncate');
+  });
+
+  it('prints two server names joined by dots', () => {
+    const html = render(
+      skillData([
+        { serverId: 'srv-notion', name: 'Notion 官方 MCP' },
+        { serverId: 'srv-github', name: 'GitHub 本地 MCP' },
+      ]),
+    );
+    expect(html).toContain('MCP · Notion 官方 MCP · GitHub 本地 MCP');
+  });
+
+  it('folds a third server to +1 while keeping the full list in the title', () => {
+    const html = render(
+      skillData([
+        { serverId: 'srv-notion', name: 'Notion 官方 MCP' },
+        { serverId: 'srv-github', name: 'GitHub 本地 MCP' },
+        { serverId: 'srv-feishu', name: '飞书文档 MCP' },
+      ]),
+    );
+    expect(html).toContain('MCP · Notion 官方 MCP · GitHub 本地 MCP +1');
+    expect(html).toContain(
+      'title="MCP · Notion 官方 MCP · GitHub 本地 MCP · 飞书文档 MCP"',
+    );
+  });
+
+  it('draws no MCP strip when the skill step has no mounted servers', () => {
+    const html = render(skillData(undefined));
+    expect(html).not.toContain('data-mcp-servers');
+  });
+});

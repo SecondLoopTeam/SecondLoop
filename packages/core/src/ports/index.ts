@@ -164,6 +164,17 @@ export interface DispatchSkillJobParams {
    */
   browserMcpToken?: string;
   /**
+   * MCP runtime gateway URL, injected only for skill steps that mount MCP servers
+   * (Issue #93). Carries no credential — just the authenticated meta-tool surface.
+   */
+  mcpGatewayUrl?: string;
+  /**
+   * Short-lived, job-scoped `slpx.*` bearer token for the MCP gateway (signed under the
+   * independent `mcp-gateway` purpose subkey). Absent for every step without mounts, which
+   * keeps a normal sandbox job byte-for-byte unchanged.
+   */
+  mcpGatewayToken?: string;
+  /**
    * Operator corrections from "retry with a revision note". Carried onto the dispatch
    * payload so the sandbox tier can apply them the way the fast tier already does; without
    * this field the instruction was silently dropped for `agentic` steps (P1-12). Optional so

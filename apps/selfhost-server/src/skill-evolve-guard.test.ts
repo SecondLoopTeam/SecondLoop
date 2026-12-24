@@ -978,3 +978,61 @@ describe('Gate 3 replay and manifest summary (Issue #68)', () => {
     expect(pass.summary).toEqual({ manifestChecked: true });
   });
 });
+
+describe('applyOrStageSkillEvolution — MCP mount forces proposal-only (Issue #93)', () => {
+  it('stages a skill step that mounts external MCP servers instead of auto-applying', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      // Add an external MCP mount to the target step and persist it.
+      const mounted = graphWith(previousPackage());
+      (mounted.nodes.find((node) => node.id === 's-1') as StepNode).mcpServers = [
+        { serverId: 'srv-external' },
+      ];
+      const saved = await workbench.save({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        graph: mounted,
+        blackboard: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        positions: {},
+        baseRevision: 1,
+        pushUndo: true,
+        undoLabel: 'mount mcp',
+      });
+      expect(saved.ok).toBe(true);
+
+      const calls: SkillSelfTestRequest[] = [];
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: okRunner(calls),
+      });
+
+      // Forced proposal-only: no auto-apply, no gate replay against an unrepeatable live call.
+      expect(result.status).toBe('pending');
+      expect(calls).toHaveLength(0);
+
+      // The draft the operator saw is untouched (still the mounted revision, no variant rewrite).
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+      const node = draft?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+      expect(node.skillRef?.variant?.skillMarkdown).toBe(previousPackage().skillMarkdown);
+      expect(node.mcpServers).toEqual([{ serverId: 'srv-external' }]);
+
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('pending');
+      expect(row?.summary).toContain('外部 MCP');
+    });
+  });
+
+  it('keeps auto-applying a skill step without any MCP mount', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('applied');
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(2);
+    });
+  });
+});

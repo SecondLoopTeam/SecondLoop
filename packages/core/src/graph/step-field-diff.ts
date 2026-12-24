@@ -123,7 +123,32 @@ function configView(node: StepNode | undefined): Record<string, unknown> {
     base['mcp.arguments'] = node.mcp.arguments;
     base['mcp.noCache'] = node.mcp.noCache === true;
   }
+  // Issue #93: a skill step's dynamic server mounts and cache switch are configuration edits too.
+  // Only emitted when actually set, so a plain skill step keeps a byte-identical config view.
+  if (node?.kind === 'skill' && node.mcpServers !== undefined && node.mcpServers.length > 0) {
+    base['mcpServers'] = canonicalMounts(node.mcpServers);
+  }
+  if (node?.allowCache === true) {
+    base['allowCache'] = true;
+  }
   return base;
+}
+
+/**
+ * Canonical projection of dynamic MCP mounts for diffing: sorted by `serverId`, each
+ * `allowedTools` list sorted, so a mere reorder reads as no change (Issue #93).
+ */
+function canonicalMounts(
+  mounts: readonly { serverId: string; allowedTools?: string[] }[],
+): Array<{ serverId: string; allowedTools?: string[] }> {
+  return [...mounts]
+    .map((mount) => ({
+      serverId: mount.serverId,
+      ...(mount.allowedTools === undefined
+        ? {}
+        : { allowedTools: [...mount.allowedTools].sort() }),
+    }))
+    .sort((left, right) => left.serverId.localeCompare(right.serverId));
 }
 
 function portSummary(port: PortSpec): Record<string, unknown> {

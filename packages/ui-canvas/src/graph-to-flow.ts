@@ -117,6 +117,14 @@ export type StepFlowData = {
   mcpServerId?: string;
   mcpServerName?: string;
   mcpToolName?: string;
+  /**
+   * Dynamic MCP servers mounted on a kind:'skill' step (Issue #93).
+   *
+   * Always absent for a legacy step and for a step whose `mcpServers` is empty. Names are
+   * resolved through the shell's server-name map in `graphToFlow`, falling back to the id,
+   * so the canvas never looks up a catalogue itself.
+   */
+  mcpServers?: readonly MountedMcpServer[];
   budget?: NodeBudget;
   inputPorts: readonly PortSpec[];
   outputPorts: readonly PortSpec[];
@@ -151,6 +159,13 @@ export type StepFlowData = {
    */
   fieldFocus?: FieldFocus;
 };
+
+/** One MCP server mounted on a skill step, with its resolved display name (Issue #93). */
+export interface MountedMcpServer {
+  serverId: string;
+  name: string;
+  allowedTools?: string[];
+}
 
 export type BranchTone = 'success' | 'danger' | 'neutral';
 
@@ -487,6 +502,15 @@ function stepData(
             : { mcpServerName: serverNames?.[node.mcp.serverId] ?? node.mcp.serverId }),
           mcpToolName: node.mcp.toolName,
         }),
+    ...(node.kind === 'skill' && (node.mcpServers?.length ?? 0) > 0
+      ? {
+          mcpServers: node.mcpServers!.map((mount) => ({
+            serverId: mount.serverId,
+            name: serverNames?.[mount.serverId] ?? mount.serverId,
+            ...(mount.allowedTools === undefined ? {} : { allowedTools: mount.allowedTools }),
+          })),
+        }
+      : {}),
     ...(node.budget === undefined ? {} : { budget: node.budget }),
     inputPorts: node.inputs,
     outputPorts: node.outputs,

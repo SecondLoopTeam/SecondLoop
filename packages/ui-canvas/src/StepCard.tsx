@@ -238,6 +238,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     else runtime.onSelectNode(id);
   };
   const fieldGap = data.typeState === 'warning';
+  const mountedMcpServers = data.kind === 'skill' ? (data.mcpServers ?? []) : [];
+  const mountedMcpNames = mountedMcpServers.map((server) => server.name);
+  const hasMountedMcp = mountedMcpServers.length > 0;
+  const mountedMcpVisibleNames = mountedMcpNames.slice(0, 2);
+  const mountedMcpOverflow = Math.max(0, mountedMcpNames.length - mountedMcpVisibleNames.length);
+  const mountedMcpLabel = `MCP · ${mountedMcpVisibleNames.join(' · ')}${
+    mountedMcpOverflow > 0 ? ` +${String(mountedMcpOverflow)}` : ''
+  }`;
+  const mountedMcpTitle = `MCP · ${mountedMcpNames.join(' · ')}`;
   // The AI single-step edit badge for this node (Issue #82 WP2B). It rides the subtitle/corner
   // and never the card's ring/border/ground, which stay the run state's — so「AI 修改中」can
   // never be mistaken for「运行中」.
@@ -394,7 +403,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   // otherwise-idle/completed step must switch to the vertical card layout. Left in the
   // horizontal `items-center` row it was squeezed into a one-character-wide column and blew
   // the card height past 700px.
-  const stacked = expandedCard || showItemProgress || fieldGap;
+  const stacked = expandedCard || showItemProgress || fieldGap || hasMountedMcp;
 
   /*
    * The single line under the title. It answers "where does this definition live, and what is
@@ -499,6 +508,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     evolutionUnread,
     fromCache,
     fieldGap,
+    hasMountedMcp,
+    mountedMcpNames.join('|'),
   ]);
 
   const iconBg =
@@ -663,6 +674,21 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           )}
         </div>
       </div>
+
+      {hasMountedMcp ? (
+        <div
+          data-mcp-servers={mountedMcpNames.join(' · ')}
+          className="flex w-full min-w-0 items-center border-t border-border-step/70 pt-2"
+        >
+          <div
+            title={mountedMcpTitle}
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-border-step/80 bg-card-artifact px-2 py-1 font-label-sm text-label-sm text-accent-ink"
+          >
+            <CardIcon name="travel_explore" size={13} className="shrink-0" />
+            <span className="min-w-0 truncate">{mountedMcpLabel}</span>
+          </div>
+        </div>
+      ) : null}
 
       {forked ? (
         <div

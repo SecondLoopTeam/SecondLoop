@@ -2768,3 +2768,185 @@ describe('context folding (harness side)', () => {
     expect(saved.filter((name) => name.startsWith('folded-'))).toHaveLength(6);
   });
 });
+
+/**
+ * MCP gateway progress (Issue #93): read-only discovery calls must not false-kill a run,
+ * while new `call_mcp_tool` results are real progress that keeps a browser stall window
+ * from firing during long MCP work.
+ */
+describe('MCP gateway progress (Issue #93)', () => {
+  function toolCallStep(name: string, args: Record<string, unknown> = {}) {
+    return { kind: 'tool' as const, name, args };
+  }
+
+  function scriptedSteps(steps: Array<{ kind: 'tool'; name: string; args: Record<string, unknown> } | { kind: 'text'; text: string }>): StreamFn {
+    let turn = 0;
+    return (() => {
+      const index = turn;
+      turn += 1;
+      const step = steps[index] ?? { kind: 'text' as const, text: 'done' };
+      if (step.kind === 'text') return fakeStream(assistantMessage(step.text));
+      const message = {
+        role: 'assistant' as const,
+        content: [
+          {
+            type: 'toolCall' as const,
+            id: `mcp-call-${String(index)}`,
+            name: step.name,
+            arguments: step.args,
+          },
+        ],
+        api: 'faux',
+        provider: 'faux',
+        model: 'faux-1',
+        usage: {
+          input: 1,
+          output: 1,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: 'toolUse' as const,
+        timestamp: Date.now(),
+      };
+      return fakeStream(message as unknown as ReturnType<typeof assistantMessage>);
+    }) as unknown as StreamFn;
+  }
+
+  async function writeSkill(dirName: string, allowedTools: readonly string[]): Promise<string> {
+    const dir = join(workspaceDir, dirName);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, 'SKILL.md'),
+      [
+        '---',
+        `name: ${dirName}`,
+        'description: uses MCP gateway progress',
+        'prefetchInputs: false',
+        'allowedTools:',
+        ...allowedTools.map((tool) => `  - ${tool}`),
+        '---',
+        '',
+        '# Role',
+        'work.',
+      ].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  it('does not false-kill repeated read-only MCP meta calls', async () => {
+    const dir = await writeSkill('mcp-meta', ['mcp__mcp__list_mcp_servers']);
+    let calls = 0;
+    const connection: McpServerConnection = {
+      server: 'mcp',
+      client: {
+        callTool: async () => {
+          calls += 1;
+          return { content: [{ type: 'text', text: '{"servers":[]}' }] };
+        },
+        close: async () => {},
+      } as unknown as McpClient,
+      tools: [
+        { name: 'list_mcp_servers', inputSchema: { type: 'object', properties: {} } },
+      ] as McpToolDefinition[],
+    };
+    const steps = [
+      ...Array.from({ length: 12 }, () => toolCallStep('mcp__mcp__list_mcp_servers')),
+      { kind: 'text' as const, text: 'done' },
+    ];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: scriptedSteps(steps),
+      mcpConnections: [connection],
+    });
+    const result = await harness.run('discover MCP servers');
+    expect(result.outputText).toBe('done');
+    expect(calls).toBe(12);
+    await harness.close();
+  });
+
+  it('treats new call_mcp_tool results as progress during a long MCP sequence', async () => {
+    const dir = await writeSkill('mcp-call', [
+      'browser_snapshot',
+      'browser_wait',
+      'mcp__mcp__call_mcp_tool',
+    ]);
+    let mcpCalls = 0;
+    const connection: McpServerConnection = {
+      server: 'mcp',
+      client: {
+        callTool: async () => {
+          mcpCalls += 1;
+          return { content: [{ type: 'text', text: `mcp-result-${String(mcpCalls)}` }] };
+        },
+        close: async () => {},
+      } as unknown as McpClient,
+      tools: [
+        { name: 'call_mcp_tool', inputSchema: { type: 'object', properties: {} } },
+      ] as McpToolDefinition[],
+    };
+    const fixedSnapshot = {
+      name: 'browser_snapshot',
+      label: 'Snapshot',
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({
+              url: 'https://example.com/x',
+              title: 'same',
+              elements: [{ ref: 'e1', role: 'link', name: 'fixed' }],
+              visibleText: 'fixed',
+            }),
+          },
+        ],
+        details: undefined,
+      }),
+    } as never;
+    const fixedWait = {
+      name: 'browser_wait',
+      label: 'Wait',
+      description: 'fake',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({ url: 'https://example.com/x', title: 'same', ok: true }),
+          },
+        ],
+        details: undefined,
+      }),
+    } as never;
+    const steps = [
+      toolCallStep('browser_snapshot'),
+      ...Array.from({ length: 3 }, () => toolCallStep('browser_wait')),
+      ...Array.from({ length: 12 }, () => toolCallStep('mcp__mcp__call_mcp_tool')),
+      ...Array.from({ length: 3 }, () => toolCallStep('browser_wait')),
+      { kind: 'text' as const, text: 'done' },
+    ];
+    const harness = await SkillHarness.create({
+      workspaceDir,
+      skillDir: dir,
+      streamFn: scriptedSteps(steps),
+      mcpConnections: [connection],
+      extraTools: [fixedSnapshot, fixedWait],
+      progressLimits: {
+        errRepeat: 5,
+        noProgress: 100,
+        scrollNoProgress: 8,
+        stallWindowSteps: 4,
+        stallWindowMs: 45_000,
+      },
+    });
+    const result = await harness.run('browse and call MCP tools');
+    expect(result.outputText).toBe('done');
+    expect(mcpCalls).toBe(12);
+    await harness.close();
+  });
+});

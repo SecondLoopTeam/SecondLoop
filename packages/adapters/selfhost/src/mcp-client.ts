@@ -53,7 +53,15 @@ export interface SelfhostMcpClient {
   listTools(): Promise<McpToolSummary[]>;
   /** Full tool definitions for the `mcp_tools` catalogue refresh (extra beyond the port). */
   listToolsDetailed(): Promise<McpToolDefinition[]>;
-  callTool(request: McpInvocationRequest): Promise<McpInvocationResult>;
+  /**
+   * Invoke one tool. An optional `signal` cancels the in-flight request (Issue #93): the
+   * transport aborts its fetch / sends the MCP cancellation notification while the configured
+   * per-call timeout is preserved untouched.
+   */
+  callTool(
+    request: McpInvocationRequest,
+    callOptions?: { signal?: AbortSignal },
+  ): Promise<McpInvocationResult>;
   close(): Promise<void>;
   readonly serverInfo?: { name?: string; version?: string };
   readonly closed: boolean;
@@ -1433,13 +1441,19 @@ export async function createSelfhostMcpClient(
     return closePromise;
   };
 
-  const invoke = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const invoke = async <T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
     if (closed) {
       throw new McpClientError('MCP 连接已关闭，请重试或在设置中心重新测试连接。', 'mcp_connection_closed', 502);
     }
     try {
       return await operation();
     } catch (error) {
+      if (signal?.aborted === true) {
+        // Caller-initiated cancellation (Issue #93): report it as a cancellation instead of a
+        // timeout, and keep the connection alive so a shared HTTP/SSE client is not torn down
+        // by one aborted request.
+        throw new McpClientError('MCP 调用已取消。', 'mcp_cancelled', 499);
+      }
       const mapped = mapMcpClientError(error, {
         timeoutSec,
         ...(command === undefined ? {} : { command }),
@@ -1491,13 +1505,25 @@ export async function createSelfhostMcpClient(
       return (await listToolsDetailed()).map(deriveToolSummary);
     },
     listToolsDetailed,
-    async callTool(request: McpInvocationRequest): Promise<McpInvocationResult> {
-      const result = await invoke(() =>
-        mcpClient!.callTool({
-          name: request.toolName,
-          arguments: request.arguments,
-          options: { timeout: timeoutMs },
-        }),
+    async callTool(
+      request: McpInvocationRequest,
+      callOptions?: { signal?: AbortSignal },
+    ): Promise<McpInvocationResult> {
+      const signal = callOptions?.signal;
+      if (signal?.aborted === true) {
+        throw new McpClientError('MCP 调用已取消。', 'mcp_cancelled', 499);
+      }
+      const result = await invoke(
+        () =>
+          mcpClient!.callTool({
+            name: request.toolName,
+            arguments: request.arguments,
+            options: {
+              timeout: timeoutMs,
+              ...(signal === undefined ? {} : { signal }),
+            },
+          }),
+        signal,
       );
       return normalizeCallToolResult(result);
     },

@@ -5,6 +5,7 @@ import type {
   GraphIR,
   GraphNode,
   LightTransformOp,
+  McpServerMount,
   McpStepBinding,
   PortSpec,
   SkillVariantOverride,
@@ -372,6 +373,49 @@ function normalizeMcpBinding(
   };
 }
 
+/**
+ * Validate and normalise a `kind:'skill'` step's dynamic MCP mounts (Issue #93).
+ *
+ * A mount is `{ serverId, allowedTools? }`. The server id must be a non-empty string and, when
+ * present, `allowedTools` must be a list of non-empty strings. Two mounts for the same server are
+ * rejected (one mount per server) so a step can never declare the same server twice with
+ * conflicting tool ranges.
+ */
+function normalizeMcpServerMounts(mutation: GraphMutation, value: unknown): McpServerMount[] {
+  if (!Array.isArray(value)) {
+    throw new MutationError(mutation, 'mcpServers 必须是数组。');
+  }
+  const seen = new Set<string>();
+  const mounts: McpServerMount[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new MutationError(mutation, 'mcpServers 的每一项必须是对象（serverId / allowedTools）。');
+    }
+    const record = entry as Record<string, unknown>;
+    const serverId = typeof record['serverId'] === 'string' ? record['serverId'].trim() : '';
+    if (serverId === '') {
+      throw new MutationError(mutation, 'mcpServers.serverId 必须是非空字符串。');
+    }
+    if (seen.has(serverId)) {
+      throw new MutationError(mutation, `mcpServers 中服务器 "${serverId}" 重复挂载。`);
+    }
+    seen.add(serverId);
+    const rawAllowed = record['allowedTools'];
+    let allowedTools: string[] | undefined;
+    if (rawAllowed !== undefined) {
+      if (
+        !Array.isArray(rawAllowed) ||
+        rawAllowed.some((tool) => typeof tool !== 'string' || tool.trim() === '')
+      ) {
+        throw new MutationError(mutation, 'mcpServers.allowedTools 必须是非空字符串数组。');
+      }
+      allowedTools = rawAllowed.map((tool) => tool.trim());
+    }
+    mounts.push({ serverId, ...(allowedTools === undefined ? {} : { allowedTools }) });
+  }
+  return mounts;
+}
+
 /** Reject a `config.mcp` double-write: the only canonical home is `StepNode.mcp`. */
 function rejectConfigMcp(mutation: GraphMutation, config: unknown): void {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) return;
@@ -484,6 +528,15 @@ function applyOne(
       const patch = mutation.patch;
       let after: StepNode = { ...node };
 
+      // Issue #93: `mcp` (a single deterministic call) and `mcpServers` (dynamic skill mounts)
+      // are semantically exclusive; reject a patch that tries to set both at once.
+      if (patch.mcp !== undefined && patch.mcpServers !== undefined) {
+        throw new MutationError(
+          mutation,
+          'mcp 与 mcpServers 互斥，不能在同一次 updateStep 中同时提供。',
+        );
+      }
+
       if (patch.label !== undefined) after = { ...after, label: patch.label };
       if (patch.config !== undefined) {
         rejectConfigMcp(mutation, patch.config);
@@ -563,8 +616,37 @@ function applyOne(
         // runtime cannot mistake it for a skill step.
         const binding = normalizeMcpBinding(mutation, patch.mcp);
         after = { ...after, kind: 'mcp', executionTier: 'fast', mcp: binding };
-        const { skillRef: _droppedSkill, lightSpec: _droppedLight, ...rest } = after;
+        // Issue #93: a deterministic `mcp` step never keeps dynamic mounts, so drop any that
+        // were carried over from a former skill step.
+        const {
+          skillRef: _droppedSkill,
+          lightSpec: _droppedLight,
+          mcpServers: _droppedMcpServers,
+          ...rest
+        } = after;
         after = rest;
+      }
+
+      if (patch.mcpServers !== undefined) {
+        // Issue #93: dynamic server mounts belong to a `kind:'skill'` step and live only on the
+        // top-level `mcpServers` field (never `config`). A deterministic `mcp` step rejects them
+        // outright — the two modes are mutually exclusive.
+        if (after.kind === 'mcp') {
+          throw new MutationError(
+            mutation,
+            'kind 为 "mcp" 的步骤不能挂载 mcpServers（请改用单动作 mcp 绑定）。',
+          );
+        }
+        const mounts = normalizeMcpServerMounts(mutation, patch.mcpServers);
+        after = { ...after, mcpServers: mounts };
+        // Defensive: an `mcpServers` write never coexists with an `mcp` binding.
+        const { mcp: _droppedMcp, ...rest } = after;
+        after = rest;
+      }
+
+      if (patch.allowCache !== undefined) {
+        // Issue #93: an execution-time cache switch, stored on the top-level `allowCache` field.
+        after = { ...after, allowCache: patch.allowCache };
       }
 
       return {

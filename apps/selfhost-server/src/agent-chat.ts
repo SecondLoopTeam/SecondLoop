@@ -83,11 +83,13 @@ import {
 } from './agent.js';
 import {
   describeMcpDirectoryForAgent,
+  describeStepMcpMounts,
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_KINDS,
   graphMutationShapesForScope,
   isBrowserStepNode,
+  MCP_STEP_SELECTION_GUIDANCE,
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
   NODE_SCOPED_MUTATION_KINDS,
@@ -99,6 +101,7 @@ import {
   renderGraphMutationExample,
   truncateMcpInstructions,
   validateEnvBindingKinds,
+  validateMcpMountsShape,
   validateProposalAccountBindings,
   validateSetBlackboardShape,
   validateStepConfigForAgent,
@@ -184,7 +187,10 @@ export function inspectWorkflow(snapshot: ChatSnapshot): Record<string, unknown>
     nodes: snapshot.graph.nodes.map((node) => ({
       id: node.id,
       kind: node.nodeType,
-      summary: describeNode(node),
+      summary:
+        node.nodeType === 'step'
+          ? [describeNode(node), describeStepMcpMounts(node)].filter((part) => part !== '').join(' | ')
+          : describeNode(node),
       // Issue #63: which model slots this step already pins, and who chose them. Without
       // `source` the agent cannot know a `user_selected` slot is off limits; a model id and a
       // source label are the whole payload, never a credential.
@@ -469,6 +475,18 @@ export function validateMutationStructure(
         ) {
           return `第 ${position} 条 addStep 禁止把 MCP 配置写进 node.config，请改用顶层 node.mcp。`;
         }
+        const mountError = validateMcpMountsShape(
+          nodeRecord['mcpServers'],
+          nodeRecord['allowCache'],
+          `第 ${position} 条 addStep 的 node`,
+        );
+        if (mountError !== null) return mountError;
+        if (stepKind === 'mcp' && nodeRecord['mcpServers'] !== undefined) {
+          return `第 ${position} 条 addStep 的 kind:"mcp" 使用顶层 mcp，不得同时提供 mcpServers（二者互斥）；需要运行时自主组合多个工具请改用 kind:"skill" + mcpServers。`;
+        }
+        if (stepKind === 'skill' && nodeRecord['mcp'] !== undefined) {
+          return `第 ${position} 条 addStep 的 kind:"skill" 挂载外部 MCP 只能用顶层 mcpServers，请勿写顶层 mcp（二者互斥）；固定单动作请改用 kind:"mcp"。`;
+        }
         if (stepKind === 'mcp') {
           const mcpError = validateMcpBindingShape(nodeRecord['mcp']);
           if (mcpError !== null) return `第 ${position} 条 ${mcpError}`;
@@ -521,6 +539,15 @@ export function validateMutationStructure(
         const mcpError = validateMcpBindingShape(patchRecord['mcp']);
         if (mcpError !== null) return `第 ${position} 条 ${mcpError}`;
       }
+      if (patchRecord['mcp'] !== undefined && patchRecord['mcpServers'] !== undefined) {
+        return `第 ${position} 条 updateStep 不能同时提供 patch.mcp 与 patch.mcpServers（二者互斥）。`;
+      }
+      const patchMountError = validateMcpMountsShape(
+        patchRecord['mcpServers'],
+        patchRecord['allowCache'],
+        `第 ${position} 条 updateStep 的 patch`,
+      );
+      if (patchMountError !== null) return patchMountError;
     }
     if (kind === 'setApproval' && typeof record['requiresApproval'] !== 'boolean') {
       return `第 ${position} 条 setApproval 必须包含布尔字段 requiresApproval。`;
@@ -2186,6 +2213,9 @@ export function buildSystemPrompt(
           '',
         ]),
     ...(mcpServers === undefined ? [] : [describeMcpDirectoryForAgent(mcpServers), '']),
+    '## MCP 步骤选型（固定单动作 vs 开放多工具组合）',
+    ...MCP_STEP_SELECTION_GUIDANCE,
+    '',
     '## 共享设定感知与主动规划（setBlackboard）',
     ...(sharedContext === undefined
       ? []

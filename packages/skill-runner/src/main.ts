@@ -74,6 +74,28 @@ const BROWSER_MCP_TIMEOUT_MS =
   Number(process.env.SECONDLOOP_BROWSER_MCP_TIMEOUT_MS ?? '') || DEFAULT_BROWSER_MCP_TIMEOUT_MS;
 
 /**
+ * Connect the constant four-meta-tool MCP gateway (`/api/mcp/gateway`, Issue #93) when the
+ * sandbox injected its endpoint and job token. Returns undefined when either env is empty,
+ * so browser-only runs and local-tool runs keep their existing behaviour.
+ */
+export async function connectMcpGateway(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<McpServerConnection | undefined> {
+  const url = env.SECONDLOOP_MCP_GATEWAY_URL ?? '';
+  const token = env.SECONDLOOP_MCP_GATEWAY_TOKEN ?? '';
+  if (url === '' || token === '') return undefined;
+  const trimmed = url.replace(/\/+$/u, '');
+  const gatewayUrl = trimmed.endsWith('/api/mcp/gateway')
+    ? trimmed
+    : `${trimmed}/api/mcp/gateway`;
+  const transport = new StreamableHttpTransport({
+    url: gatewayUrl,
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return connectMcpServer('mcp', transport);
+}
+
+/**
  * The one correction turn after `/workspace/output/manifest.json` failed validation.
  *
  * Generated from {@link OUTPUT_MANIFEST_CONTRACT} rather than duplicated here: every key,
@@ -294,6 +316,8 @@ async function main(): Promise<void> {
         await connectMcpServer('browser', transport, { requestTimeoutMs: BROWSER_MCP_TIMEOUT_MS }),
       );
     }
+    const mcpGateway = await connectMcpGateway();
+    if (mcpGateway !== undefined) mcpConnections.push(mcpGateway);
     harness = await SkillHarness.create({
       workspaceDir: WORKSPACE_DIR,
       streamFn,

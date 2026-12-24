@@ -144,6 +144,9 @@ const FIXED_CONTAINER_RUNTIME_ENV_KEYS: ReadonlySet<string> = new Set([
   'SECONDLOOP_BROWSER_MCP_URL',
   'SECONDLOOP_BROWSER_MCP_TOKEN',
   'SECONDLOOP_BROWSER_MCP_TIMEOUT_MS',
+  // Issue #93 MCP runtime gateway URL + job-scoped token for skill steps with MCP mounts.
+  'SECONDLOOP_MCP_GATEWAY_URL',
+  'SECONDLOOP_MCP_GATEWAY_TOKEN',
   // Browser-session containers only: per-session CDP forwarder bearer token.
   'BROWSER_CDP_TOKEN',
   // Browser-session containers only: presentation mode (`headless` | `headful`, Issue #57 M2).

@@ -408,10 +408,10 @@ export function McpServerDrawer(props: McpServerDrawerProps) {
           <label htmlFor="mcp-desc" className="font-label-md text-label-md text-text-primary">
             用途说明（供 AI 选型参考）
           </label>
-          <input
+          <textarea
             id="mcp-desc"
-            type="text"
-            className={FIELD_CLASS}
+            rows={3}
+            className={`${FIELD_CLASS} min-h-[72px] resize-y py-1.5 leading-relaxed`}
             value={description}
             placeholder="一句话说明这个服务器能做什么"
             onChange={(event) => setDescription(event.target.value)}

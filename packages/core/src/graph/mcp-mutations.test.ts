@@ -170,3 +170,98 @@ describe('validateGraph — MCP topology', () => {
     expect(issues.some((issue) => issue.code === 'mcp_step_config_duplicate')).toBe(false);
   });
 });
+
+/**
+ * Issue #93: a `kind:'skill'` step may dynamically mount MCP servers on the top-level
+ * `mcpServers` field, plus an execution-time `allowCache` switch. Both are written only through
+ * `updateStep`, and are mutually exclusive with a deterministic `mcp` binding.
+ */
+describe('applyMutations — dynamic mcpServers / allowCache (Issue #93)', () => {
+  it('writes mcpServers onto a skill step, normalising serverId and allowedTools', () => {
+    const { graph } = applyMutations(
+      baseGraph(),
+      [
+        {
+          kind: 'updateStep',
+          nodeId: 'step',
+          patch: {
+            mcpServers: [
+              { serverId: ' srv-a ' },
+              { serverId: 'srv-b', allowedTools: ['read', 'write'] },
+            ],
+          },
+        },
+      ],
+      { validate: false },
+    );
+    const after = graph.nodes.find((candidate) => candidate.id === 'step') as StepNode;
+    expect(after.kind).toBe('skill');
+    expect(after.mcpServers).toEqual([
+      { serverId: 'srv-a' },
+      { serverId: 'srv-b', allowedTools: ['read', 'write'] },
+    ]);
+  });
+
+  it('writes allowCache onto the step', () => {
+    const { graph } = applyMutations(
+      baseGraph(),
+      [{ kind: 'updateStep', nodeId: 'step', patch: { allowCache: true } }],
+      { validate: false },
+    );
+    const after = graph.nodes.find((candidate) => candidate.id === 'step') as StepNode;
+    expect(after.allowCache).toBe(true);
+  });
+
+  it('rejects mcpServers on a kind:"mcp" step', () => {
+    expect(() =>
+      applyMutations(
+        baseGraph(),
+        [
+          { kind: 'updateStep', nodeId: 'step', patch: { mcp: binding } },
+          { kind: 'updateStep', nodeId: 'step', patch: { mcpServers: [{ serverId: 'srv-a' }] } },
+        ],
+        { validate: false },
+      ),
+    ).toThrow(/mcpServers/);
+  });
+
+  it('rejects a patch that supplies both mcp and mcpServers', () => {
+    expect(() =>
+      applyMutations(
+        baseGraph(),
+        [
+          {
+            kind: 'updateStep',
+            nodeId: 'step',
+            patch: { mcp: binding, mcpServers: [{ serverId: 'srv-a' }] },
+          },
+        ],
+        { validate: false },
+      ),
+    ).toThrow(/互斥/);
+  });
+
+  it('converting a mounted skill step to mcp drops the carry-over mcpServers', () => {
+    const { graph } = applyMutations(
+      baseGraph(),
+      [
+        { kind: 'updateStep', nodeId: 'step', patch: { mcpServers: [{ serverId: 'srv-a' }] } },
+        { kind: 'updateStep', nodeId: 'step', patch: { mcp: binding } },
+      ],
+      { validate: false },
+    );
+    const after = graph.nodes.find((candidate) => candidate.id === 'step') as StepNode;
+    expect(after.kind).toBe('mcp');
+    expect(after.mcpServers).toBeUndefined();
+  });
+
+  it('rejects a malformed mcpServers entry (empty serverId)', () => {
+    expect(() =>
+      applyMutations(
+        baseGraph(),
+        [{ kind: 'updateStep', nodeId: 'step', patch: { mcpServers: [{ serverId: '  ' }] } }],
+        { validate: false },
+      ),
+    ).toThrow(/serverId/);
+  });
+});

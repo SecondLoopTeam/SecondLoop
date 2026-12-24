@@ -17,7 +17,8 @@ import {
 } from './agent-chat.js';
 import type { ChatSnapshot, McpSearchTool, WorkflowAgentToolRuntime } from './agent-chat.js';
 import { describeMcpDirectoryForAgent, MCP_INSTRUCTIONS_MAX_CHARS, truncateMcpInstructions } from './graph-mutation-contract.js';
-import { describeMcpForStepEdit } from './agent.js';
+import { describeMcpForStepEdit, describeScopedStepMcpMount } from './agent.js';
+import type { PromptInput } from './agent.js';
 
 /**
  * Issue #89 §6 — the three-layer progressive-disclosure MCP directory.
@@ -280,5 +281,190 @@ describe('validateMutationStructure — MCP steps', () => {
         { kind: 'graph' },
       ),
     ).toBeNull();
+  });
+});
+
+describe('validateMutationStructure — skill MCP mounts (Issue #93)', () => {
+  const ports = [
+    { slot: 'in', label: 'in', required: true, dataType: { media: 'markdown', cardinality: 'single' } },
+  ];
+  const outputs = [
+    { slot: 'out', label: 'out', required: true, dataType: { media: 'json', cardinality: 'list' } },
+  ];
+  const skillNode = (overrides: Record<string, unknown> = {}) => ({
+    id: 'sk1',
+    nodeType: 'step',
+    label: '自主检索',
+    kind: 'skill',
+    executionTier: 'agentic',
+    skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+    inputs: ports,
+    outputs,
+    config: {},
+    ...overrides,
+  });
+
+  it('accepts a skill addStep with mcpServers + allowCache', async () => {
+    const { validateMutationStructure } = await import('./agent-chat.js');
+    expect(
+      validateMutationStructure(
+        [
+          {
+            kind: 'addStep',
+            node: skillNode({
+              mcpServers: [{ serverId: 'srv-a' }, { serverId: 'srv-b', allowedTools: ['read'] }],
+              allowCache: true,
+            }),
+          },
+        ],
+        { kind: 'graph' },
+      ),
+    ).toBeNull();
+  });
+
+  it('rejects an mcp addStep that also carries mcpServers (mutually exclusive)', async () => {
+    const { validateMutationStructure } = await import('./agent-chat.js');
+    const error = validateMutationStructure(
+      [
+        {
+          kind: 'addStep',
+          node: {
+            id: 'm1',
+            nodeType: 'step',
+            label: '检索',
+            kind: 'mcp',
+            executionTier: 'fast',
+            mcp: { serverId: 's1', toolName: 'query_database', arguments: {} },
+            mcpServers: [{ serverId: 's1' }],
+            inputs: ports,
+            outputs,
+            config: {},
+          },
+        },
+      ],
+      { kind: 'graph' },
+    );
+    expect(error).not.toBeNull();
+    expect(error).toContain('mcpServers');
+  });
+
+  it('rejects a skill addStep that carries a top-level mcp (mutually exclusive)', async () => {
+    const { validateMutationStructure } = await import('./agent-chat.js');
+    const error = validateMutationStructure(
+      [
+        {
+          kind: 'addStep',
+          node: skillNode({ mcp: { serverId: 's1', toolName: 't', arguments: {} } }),
+        },
+      ],
+      { kind: 'graph' },
+    );
+    expect(error).not.toBeNull();
+    expect(error).toContain('mcp');
+  });
+
+  it('rejects an mcpServers entry whose serverId is empty', async () => {
+    const { validateMutationStructure } = await import('./agent-chat.js');
+    const error = validateMutationStructure(
+      [{ kind: 'addStep', node: skillNode({ mcpServers: [{ serverId: '  ' }] }) }],
+      { kind: 'graph' },
+    );
+    expect(error).not.toBeNull();
+    expect(error).toContain('serverId');
+  });
+
+  it('accepts an updateStep patch.mcpServers + patch.allowCache and rejects mixing mcp with mcpServers', async () => {
+    const { validateMutationStructure } = await import('./agent-chat.js');
+    expect(
+      validateMutationStructure(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: 'sk1',
+            patch: { mcpServers: [{ serverId: 'srv-a' }], allowCache: false },
+          },
+        ],
+        { kind: 'graph' },
+      ),
+    ).toBeNull();
+    expect(
+      validateMutationStructure(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: 'sk1',
+            patch: { mcp: { serverId: 's1', toolName: 't', arguments: {} }, mcpServers: [{ serverId: 's1' }] },
+          },
+        ],
+        { kind: 'graph' },
+      ),
+    ).toContain('互斥');
+  });
+});
+
+describe('MCP selection guidance and mount visibility (Issue #93)', () => {
+  it('buildSystemPrompt injects the mcp vs skill+mcpServers selection guidance', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).toContain('MCP 步骤选型');
+    expect(prompt).toContain('kind:"mcp"');
+    expect(prompt).toContain('mcpServers');
+    expect(prompt).toContain('allowCache 默认 false');
+  });
+
+  it('describeScopedStepMcpMount surfaces the current mounts and allowCache of the edited step', () => {
+    const params = {
+      scope: { kind: 'node', nodeId: 's1', mode: 'design' },
+      graph: {
+        graphId: 'g',
+        version: 1,
+        blackboardSchemaVersion: 1,
+        nodes: [
+          {
+            id: 's1',
+            nodeType: 'step',
+            label: '自主检索',
+            kind: 'skill',
+            executionTier: 'agentic',
+            skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+            inputs: [],
+            outputs: [],
+            config: {},
+            mcpServers: [{ serverId: 'srv-a', allowedTools: ['read'] }, { serverId: 'srv-b' }],
+            allowCache: true,
+          },
+        ],
+        edges: [],
+      },
+    } as unknown as PromptInput;
+    const text = describeScopedStepMcpMount(params).join('\n');
+    expect(text).toContain('srv-a[read]');
+    expect(text).toContain('srv-b');
+    expect(text).toContain('allowCache=true');
+  });
+
+  it('describeScopedStepMcpMount is empty for a step with no mount', () => {
+    const params = {
+      scope: { kind: 'node', nodeId: 's1', mode: 'design' },
+      graph: {
+        graphId: 'g',
+        version: 1,
+        blackboardSchemaVersion: 1,
+        nodes: [
+          {
+            id: 's1',
+            nodeType: 'step',
+            label: 'writer',
+            kind: 'skill',
+            executionTier: 'agentic',
+            skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+            inputs: [],
+            outputs: [],
+            config: {},
+          },
+        ],
+        edges: [],
+      },
+    } as unknown as PromptInput;
+    expect(describeScopedStepMcpMount(params)).toEqual([]);
   });
 });
