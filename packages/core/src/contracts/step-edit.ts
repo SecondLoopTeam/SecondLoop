@@ -336,14 +336,17 @@ export interface StepEditTask {
   graphId: string;
   nodeId: string;
   status: StepEditTaskStatus;
-  /** Issue #95: 任务来源。`failure_diagnosis` 为「按本次报错 AI 诊断并修复」创建的诊断任务。 */
-  triggerKind: 'manual' | 'failure_diagnosis';
+  /**
+   * Issue #95: 任务来源（默认 `'manual'`）。`failure_diagnosis` 为「按本次报错 AI 诊断并修复」
+   * 创建的诊断任务。新增字段全部可选，保持 #82/#83 既有 `StepEditTask` 字面量向后兼容（P2-7）。
+   */
+  triggerKind?: 'manual' | 'failure_diagnosis';
   /** Issue #95: 失败诊断来源 run（`manual` 任务为 null）。 */
-  sourceRunId: string | null;
+  sourceRunId?: string | null;
   /** Issue #95: 失败诊断来源 attempt（`manual` 任务为 null）。 */
-  sourceAttempt: number | null;
+  sourceAttempt?: number | null;
   /** Issue #95: 分诊结论快照（仅失败诊断任务在进入 awaiting_input 后写入，其余为 null）。 */
-  diagnosisPlan: StepEditDiagnosisPlan | null;
+  diagnosisPlan?: StepEditDiagnosisPlan | null;
   /** 零基修复轮次计数。 */
   round: number;
   /** 生成时对照的草稿 revision，用于应用期 CAS 冲突检测（409）。 */

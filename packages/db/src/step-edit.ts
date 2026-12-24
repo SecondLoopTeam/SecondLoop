@@ -360,6 +360,11 @@ export async function claimStepEditTaskForRetry(
  * `cardId` is accepted so the caller's contract mirrors the spec (`claimAwaitingInputForAnswer(taskId,
  * cardId)`); the durable card→task link lives on `agent_interaction_cards.task_id`, so this store
  * only needs the task-side CAS.
+ *
+ * P2-6: the CALLER (WP2 respond branch) must (a) verify the answered card's `task_id`/`node_id`
+ * belongs to this task, and (b) refresh `base_revision` to the latest draft revision before
+ * resuming Phase C — otherwise apply-time CAS may 409 on a stale revision. This store deliberately
+ * stays a single-purpose CAS and does not read the draft.
  */
 export async function claimAwaitingInputForAnswer(
   db: StepEditDb,

@@ -17,6 +17,7 @@ import {
   supersedePendingForConversation,
   expireCardsForTask,
   pruneInteractionCards,
+  listInteractionCards,
 } from './interaction-cards.js';
 import { agentInteractionCards } from './schema.js';
 import { testDatabaseUrl } from './test-support.js';
@@ -146,6 +147,11 @@ describe('interaction card schema (Issue #95 WP0)', () => {
       const live = await findLiveInteractionCardForConversation(db, 'ws-1', 'graph-1', 'chat', 'graph-1');
       expect(live?.id).toBe(second.id);
 
+      // P1-1: the superseded card carries a terminal TTL and is removed by prune past that TTL.
+      const prunedSuperseded = await pruneInteractionCards(db, 2000 + 24 * 60 * 60 * 1000 + 1);
+      expect(prunedSuperseded).toBeGreaterThanOrEqual(1);
+      expect(await getInteractionCard(db, 'ws-1', first.id)).toBeNull();
+
       // (3) CAS: pending → submitting → answered; a second claim from pending fails (null).
       const claimed = await claimInteractionCardForSubmit(db, second.id, 3000);
       expect(claimed?.status).toBe('submitting');
@@ -230,6 +236,25 @@ describe('interaction card schema (Issue #95 WP0)', () => {
           values ('t2', 'ws-1', 'graph-1', 'node-1', 'awaiting_input', 1, '诊断', 1, 1)
         `,
       ).rejects.toMatchObject({ code: '23505' });
+
+      // (10) workspace isolation + list filtering.
+      const ws2Card = await createPendingInteractionCard(
+        db,
+        { workspaceId: 'ws-2', graphId: 'graph-1', scope: 'chat', conversationKey: 'graph-1', payload: CONFIRM_CARD },
+        9000,
+      );
+      const ws1Card = await createPendingInteractionCard(
+        db,
+        { workspaceId: 'ws-1', graphId: 'graph-1', scope: 'chat', conversationKey: 'graph-1', payload: CONFIRM_CARD },
+        9001,
+      );
+      expect(await getInteractionCard(db, 'ws-1', ws2Card.id)).toBeNull();
+      const ws2List = await listInteractionCards(db, { workspaceId: 'ws-2' }, 9002);
+      expect(ws2List.map((card) => card.id)).toEqual([ws2Card.id]);
+      const ws1Pending = await listInteractionCards(db, { workspaceId: 'ws-1', status: 'pending' }, 9002);
+      expect(ws1Pending.map((card) => card.id)).toEqual([ws1Card.id]);
+      const ws1All = await listInteractionCards(db, { workspaceId: 'ws-1', status: 'all' }, 9002);
+      expect(ws1All.length).toBeGreaterThanOrEqual(1);
     } finally {
       await sql.end({ timeout: 5 });
       if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);

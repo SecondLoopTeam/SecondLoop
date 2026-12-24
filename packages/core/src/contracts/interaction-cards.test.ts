@@ -265,3 +265,61 @@ describe('parseInteractionCardCandidate', () => {
     expect(String(parsed)).not.toContain('Unexpected');
   });
 });
+
+describe('validateInteractionCard · review P2 hardening', () => {
+  it('rejects a missing version (not silently coerced to V1)', () => {
+    const result = validateInteractionCard({ kind: 'confirm', title: 'x' });
+    expect(result).toMatchObject({ ok: false, recoverable: false });
+  });
+
+  it('rejects control characters including carriage return', () => {
+    const result = validateInteractionCard({ version: 1, kind: 'confirm', title: 'a\rb' });
+    expect(result).toMatchObject({ ok: false, recoverable: false });
+  });
+
+  it('treats explicitly empty optional text as absent', () => {
+    const result = validateInteractionCard({
+      version: 1,
+      kind: 'confirm',
+      title: 'x',
+      description: '',
+      confirmLabel: '',
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.card.description).toBeUndefined();
+      expect(result.card.kind === 'confirm' ? result.card.confirmLabel : 'wrong').toBeUndefined();
+    }
+  });
+
+  it('rejects nesting deeper than 6 levels', () => {
+    const deep = { version: 1, kind: 'confirm', title: 'x', junk: { a: { b: { c: { d: { e: { f: 1 } } } } } } };
+    const result = validateInteractionCard(deep);
+    expect(result).toMatchObject({ ok: false, recoverable: false });
+  });
+
+  it('rejects extensions larger than 2 KiB', () => {
+    const result = validateInteractionCard({
+      version: 1,
+      kind: 'confirm',
+      title: 'x',
+      extensions: { blob: 'a'.repeat(3 * 1024) },
+    });
+    expect(result).toMatchObject({ ok: false, recoverable: false });
+  });
+
+  it('rejects non-scalar extensions values', () => {
+    const result = validateInteractionCard({
+      version: 1,
+      kind: 'confirm',
+      title: 'x',
+      extensions: { nested: { a: 1 } as unknown as string },
+    });
+    expect(result).toMatchObject({ ok: false });
+  });
+
+  it('rejects a missing title', () => {
+    const result = validateInteractionCard({ version: 1, kind: 'confirm' });
+    expect(result.ok).toBe(false);
+  });
+});

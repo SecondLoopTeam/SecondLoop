@@ -61,3 +61,26 @@ describe('classifyStepFailure', () => {
     expect(classifyStepFailure(evidence({ errorText: 'script timeout while normalizing data' }))).toBe('skill');
   });
 });
+
+describe('classifyStepFailure · review P1-2 regex tightening', () => {
+  it('does NOT treat a bare count number as an external HTTP status', () => {
+    const result = classifyStepFailure(evidence({ errorText: '提取到 500 条记录，输出不符合契约' }));
+    expect(result).not.toBe('external');
+    expect(['skill', 'unknown']).toContain(result);
+  });
+
+  it('does NOT treat a bare node count as an external auth status', () => {
+    expect(classifyStepFailure(evidence({ errorText: '已处理 401 个节点' }))).not.toBe('external');
+    expect(classifyStepFailure(evidence({ errorText: '共 403 个条目待校验' }))).not.toBe('external');
+  });
+
+  it('does NOT treat a bare tool timeout as external (conservative)', () => {
+    expect(classifyStepFailure(evidence({ errorText: '工具调用超时' }))).not.toBe('external');
+  });
+
+  it('still classifies real HTTP status errors as external', () => {
+    expect(classifyStepFailure(evidence({ errorText: 'upstream returned status 503' }))).toBe('external');
+    expect(classifyStepFailure(evidence({ errorText: 'HTTP 429 Too Many Requests' }))).toBe('external');
+    expect(classifyStepFailure(evidence({ errorText: '返回码 401' }))).toBe('external');
+  });
+});

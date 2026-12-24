@@ -88,7 +88,14 @@ async function supersedeLiveCards(
 ): Promise<void> {
   await tx
     .update(agentInteractionCards)
-    .set({ status: 'superseded', updatedAt: nowMs })
+    .set({
+      status: 'superseded',
+      updatedAt: nowMs,
+      // P1-1: a superseded card is terminal and MUST carry a TTL so `pruneInteractionCards`
+      // eventually removes it; otherwise every "new card replaces old" / free-text interrupt
+      // leaves an immortal row and the card table grows without bound.
+      expiresAt: nowMs + INTERACTION_CARD_TERMINAL_TTL_MS,
+    })
     .where(
       and(
         eq(agentInteractionCards.workspaceId, params.workspaceId),
@@ -104,6 +111,11 @@ async function supersedeLiveCards(
 /**
  * Create a new `pending` card, superseding the previous live card for the same conversation/node
  * in the same transaction. Retries once on a 23505 race (a concurrent insert won the unique index).
+ *
+ * P2-5: on the retry path the whole transaction (including `supersedeLiveCards`) re-runs, so a
+ * concurrent card that just won the index is also superseded — final state is this transaction's
+ * card (the documented "new replaces old" semantics). This is intentional; callers must not treat
+ * a concurrent create as a durable second card.
  */
 export async function createPendingInteractionCard(
   db: InteractionCardDb,
@@ -335,7 +347,12 @@ export async function supersedePendingForConversation(
 ): Promise<number> {
   const changed = await db
     .update(agentInteractionCards)
-    .set({ status: 'superseded', updatedAt: nowMs })
+    .set({
+      status: 'superseded',
+      updatedAt: nowMs,
+      // P1-1: supersede is terminal — stamp a TTL so `pruneInteractionCards` can remove it.
+      expiresAt: nowMs + INTERACTION_CARD_TERMINAL_TTL_MS,
+    })
     .where(
       and(
         eq(agentInteractionCards.workspaceId, workspaceId),

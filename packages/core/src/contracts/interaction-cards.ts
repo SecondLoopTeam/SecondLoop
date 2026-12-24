@@ -215,7 +215,7 @@ export const INTERACTION_CARD_PARSE_ERROR =
 // 纯校验基础设施
 // ---------------------------------------------------------------------------
 
-const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u000D\u000E-\u001F\u007F]/;
 const FORBIDDEN_TOKENS = ['<script', '<img', '<iframe', 'javascript:', 'data:', 'vbscript:'];
 const SAFE_ID = /^[A-Za-z0-9_-]{1,32}$/;
 
@@ -307,6 +307,9 @@ function checkText(ctx: Ctx, value: unknown, path: string, opts: TextOptions): s
   }
   const trimmed = value.trim();
   const len = codePointLength(trimmed);
+  // P2-3: an explicitly empty optional string is equivalent to "not provided" (a weak model may
+  // emit "" for a label/description it has nothing to say about). Only required fields reject it.
+  if (opts.optional === true && len === 0) return undefined;
   const min = opts.min ?? 1;
   if (len < min) {
     addIssue(ctx, path, 'out_of_range', `文本长度不足（至少 ${min} 个字符）。`);
@@ -659,8 +662,10 @@ export function validateInteractionCard(raw: unknown): InteractionCardValidation
     addIssue(ctx, '', 'not_object', '卡片必须是一个对象。');
     return { ok: false, recoverable: true, issues: ctx.issues };
   }
-  if ('version' in raw && raw['version'] !== INTERACTION_CARD_VERSION) {
-    addIssue(ctx, 'version', 'unknown_version', '未知的卡片版本，已降级为纯文本。', true);
+  // P2-1: a missing version must NOT be silently coerced to V1 — unknown/absent version both
+  // degrade to plain text (Spec §2.5 rule 4).
+  if (raw['version'] !== INTERACTION_CARD_VERSION) {
+    addIssue(ctx, 'version', 'unknown_version', '未知或缺失的卡片版本，已降级为纯文本。', true);
     return { ok: false, recoverable: false, issues: ctx.issues };
   }
   const kind = raw['kind'];
@@ -824,6 +829,7 @@ export function validateInteractionCard(raw: unknown): InteractionCardValidation
         }
       }
       if (
+        title !== undefined &&
         nodeId !== undefined &&
         stepLabel !== undefined &&
         reason !== undefined &&
@@ -833,7 +839,7 @@ export function validateInteractionCard(raw: unknown): InteractionCardValidation
         card = {
           ...base,
           kind: 'skill_diff_confirm',
-          title: title ?? stepLabel,
+          title,
           nodeId,
           stepLabel,
           reason,

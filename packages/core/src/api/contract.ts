@@ -1214,6 +1214,13 @@ export interface InteractionCardView {
   runId?: string | null;
   /** 最近一次动作失败的人话原因（绝不含原始 JSON/堆栈/密钥）。 */
   errorMessage?: string | null;
+  /**
+   * P2-9: `chat` 续跑消费标记（`answered && !consumedAt` 时前端应自动重试续跑，Spec §3.3(b)/§3.6）。
+   * `null` 表示尚未消费；终态卡非 chat 场景缺省。
+   */
+  consumedAt?: number | null;
+  /** P2-9: `submitting` 提交租约时间戳；前端据此展示「提交中」或判定陈旧可重试（>60s）。 */
+  submittingAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1247,8 +1254,11 @@ export interface RespondInteractionCardResponse {
 }
 
 /**
- * Issue #95: `POST /api/step-edit-tasks` 的请求体契约（与自部署路由的本地接口对齐）。
+ * Issue #95: `POST /api/step-edit-tasks` 的请求体契约。
  * `diagnose` 与 `instruction` 可互斥：诊断任务无需用户输入 instruction，服务端生成固定中文指令。
+ *
+ * P2-8: WP2 应让 `apps/selfhost-server/src/step-edit-routes.ts` 改为
+ * `import type { CreateStepEditTaskBody } from '@secondloop/core'`，消除本地同名接口双源漂移。
  */
 export interface CreateStepEditTaskBody {
   graphId: string;

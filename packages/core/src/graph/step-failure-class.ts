@@ -58,9 +58,13 @@ const SKILL_MARKERS: readonly RegExp[] = [
  */
 const EXTERNAL_MARKERS: readonly RegExp[] = [
   /\bnetwork\b|ネット|网络|连接|dns|enotfound|econnrefused|econnreset|etimedout|socket hang up/i,
-  /(?:request|connection|read)[^\n]*time(?:d)?[ -]?out|请求超时|超时/i,
-  /(?:^|[^0-9])5\d{2}(?:[^0-9]|$)/,
-  /\b429\b|\b401\b|\b403\b/,
+  // P1-2: require transport context before "timeout", so a bare "超时" (e.g. 工具调用超时) is not
+  // misclassified as external. Container/runtime timeouts are covered by `sandboxStatus`.
+  /(?:request|connection|read|network|api|http|接口|网络|连接|服务|请求)[^\n]{0,12}(?:time(?:d)?[ -]?out|超时)|请求超时|响应超时/i,
+  // P1-2: require HTTP/status-code context before a 4xx/5xx token. A bare "500"/"401" in a
+  // count/label must NOT match, otherwise a real skill error ("提取到 500 条记录，输出不符合契约")
+  // would hide the diagnosis entrance.
+  /(?:status(?:\s*code)?|http|返回|响应|响应码|状态码|server error|返回码)[^\n]{0,12}(?:4\d{2}|5\d{2})/i,
   /login wall|auth wall|登录墙|验证码|captcha|未登录|登录失败/i,
   /model not found|模型不可用|model unavailable|api[ _-]?key|apikey|quota|配额|rate limit|too many requests/i,
   /context length|上下文超长|maximum context|context window/i,
