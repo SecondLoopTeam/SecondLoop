@@ -3,7 +3,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import type { GraphIR, RerunScope, WorkbenchState } from '@secondloop/core';
 import { artifacts as artifactsTable, runs } from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
-import { artifactsForSeed, deriveRunModelStepNeeds, resolveRerunGraph } from './routes.js';
+import { artifactsForSeed, deriveRunModelStepNeeds, resolveRerunGraph } from './run-graph-helpers.js';
 
 /**
  * Issue #95 WP2: the single-node rerun trigger, extracted verbatim from the

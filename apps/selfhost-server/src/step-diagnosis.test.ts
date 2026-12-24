@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+// Each DB half creates-and-migrates a throwaway database; under full-suite parallelism that migration
+// can exceed vitest's 5s default. Give the cases room so the assertion never races the migration.
+vi.setConfig({ testTimeout: 30000 });
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';

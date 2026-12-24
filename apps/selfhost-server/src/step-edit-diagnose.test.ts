@@ -26,8 +26,14 @@ import {
   type SelfhostStepEditTaskStore,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
-import { createPendingInteractionCard, findLiveInteractionCardForConversation, getInteractionCard } from '@secondloop/db';
-import type { Dependencies } from './deps.js';
+import {
+  claimInteractionCardForSubmit,
+  createPendingInteractionCard,
+  findLiveInteractionCardForConversation,
+  getInteractionCard,
+  skipInteractionCard,
+} from '@secondloop/db';
+import { createInteractionCardStore, type Dependencies } from './deps.js';
 import { runStepEditJob } from './step-edit-runner.js';
 import { FAILURE_DIAGNOSIS_INSTRUCTION } from './step-diagnosis.js';
 import { applySkillFix, respondStepEditInteraction } from './step-fix-apply.js';
@@ -245,6 +251,7 @@ function makeDeps(args: {
     workbench,
     stepEditTasks: store,
     stepEditEvents: bus,
+    interactionCards: createInteractionCardStore(args.db as never),
     llmGateway: args.gateway,
     eventBus: { replayAfterSeq: async () => args.events ?? [] },
     durableRunner: { runner: { triggerRun } },
@@ -270,6 +277,12 @@ function nodeFailed(error: string, attempt = 1): CanvasStreamEvent {
     kind: 'node_failed',
     payload: { error },
   } as CanvasStreamEvent;
+}
+
+async function claimCard(db: any, cardId: string) {
+  const claimed = await claimInteractionCardForSubmit(db, cardId, Date.now());
+  if (claimed === null) throw new Error('claim failed');
+  return claimed;
 }
 
 async function waitFor(
@@ -350,6 +363,31 @@ function diffCard(nodeId: string): InteractionCardV1 {
 }
 
 const FORK_V2 = { kind: 'forkSkillVariant', nodeId: NODE_ID, skillMarkdown: SKILL_V2 } as const;
+
+/** A skill step whose output port (and its variant port) declares a `requiredFields` key. */
+function fieldedSkillStep(): StepNode {
+  const base = skillStep();
+  const outputs = [
+    {
+      slot: 'result',
+      label: 'Result',
+      required: true,
+      dataType: { media: 'json', cardinality: 'single', requiredFields: { likes: 'number' } },
+    },
+  ] as StepNode['outputs'];
+  const variant = base.skillRef?.variant;
+  if (variant === undefined) throw new Error('fixture variant missing');
+  return { ...base, outputs, skillRef: { ...base.skillRef!, variant: { ...variant, outputs } } };
+}
+
+/** An `updateStep` that drops the `requiredFields` from the node's output port (P1-1 fixture). */
+const DROP_REQUIRED_FIELDS = {
+  kind: 'updateStep',
+  nodeId: NODE_ID,
+  patch: {
+    outputs: [{ slot: 'result', label: 'Result', required: true, dataType: { media: 'json', cardinality: 'single' } }],
+  },
+} as const;
 
 describe('failure-diagnosis runner (Phase A)', () => {
   it('parks at awaiting_input with a single_choice card when triage finds 2+ directions', async () => {
@@ -599,6 +637,30 @@ describe('applySkillFix', () => {
       expect(workbench.saves).toHaveLength(1);
     });
   });
+
+  it('blocks an apply that deletes an existing requiredFields key (P1-1)', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph(fieldedSkillStep());
+      await insertRun(sql, RUN_ID, graph);
+      const { deps, store, workbench } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const task = await createReadyTask(store, 1, [DROP_REQUIRED_FIELDS]);
+      await expect(
+        applySkillFix(deps, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          taskId: task.id,
+          cardId: 'c',
+          action: 'apply_only',
+          sourceRunId: RUN_ID,
+          selfTestRunner: okRunner,
+        }),
+      ).rejects.toMatchObject({ httpStatus: 422, code: 'gate_failed' });
+      // The draft was never written and the preview task is untouched.
+      expect(workbench.saves).toHaveLength(0);
+      expect((await store.load(task.id))?.status).toBe('ready');
+    });
+  });
 });
 
 describe('respondStepEditInteraction (step_edit seam)', () => {
@@ -613,27 +675,30 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
         { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: diffCard(NODE_ID) },
         Date.now(),
       );
+      const claimed = await claimCard(db, card.id);
       const outcome = await respondStepEditInteraction(deps, {
         workspaceId: 'ws-1',
+        action: 'answer',
         cardId: card.id,
-        request: { answer: { kind: 'skill_diff_confirm', action: 'apply_only' } },
+        taskId: claimed.taskId,
+        scope: 'step_edit',
+        answer: { kind: 'skill_diff_confirm', action: 'apply_only' },
+        card: claimed,
+        nowMs: Date.now(),
         selfTestRunner: okRunner,
       });
-      expect(outcome.ok).toBe(true);
-      if (outcome.ok) {
-        expect(outcome.response.result?.revision).toBe(2);
-        expect(outcome.response.continuation).toMatchObject({ kind: 'step_edit_resume', taskId: task.id });
-      }
+      expect(outcome.status).toBe('applied');
+      expect(outcome.result?.revision).toBe(2);
       expect((await getInteractionCard(db, 'ws-1', card.id))?.status).toBe('applied');
       expect((await store.load(task.id))?.status).toBe('applied');
     });
   });
 
-  it('reverts the card to pending on a CAS 409', async () => {
+  it('throws a 409-class error and leaves no draft write on a stale baseRevision', async () => {
     await withMigratedDb(async (db, sql) => {
       const graph = fixtureGraph();
       await insertRun(sql, RUN_ID, graph);
-      const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const { deps, store, workbench } = makeDeps({ db, graph, gateway: makeGateway({}) });
       const task = await createReadyTask(store, 1, [FORK_V2]);
       await store.updateStatus(task.id, 'ready', { baseRevision: 99 });
       const card = await createPendingInteractionCard(
@@ -641,21 +706,26 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
         { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: diffCard(NODE_ID) },
         Date.now(),
       );
-      const outcome = await respondStepEditInteraction(deps, {
-        workspaceId: 'ws-1',
-        cardId: card.id,
-        request: { answer: { kind: 'skill_diff_confirm', action: 'apply_only' } },
-        selfTestRunner: okRunner,
-      });
-      expect(outcome.ok).toBe(false);
-      if (!outcome.ok) expect(outcome.httpStatus).toBe(409);
-      const reverted = await getInteractionCard(db, 'ws-1', card.id);
-      expect(reverted?.status).toBe('pending');
-      expect(reverted?.errorMessage).toBeTruthy();
+      const claimed = await claimCard(db, card.id);
+      await expect(
+        respondStepEditInteraction(deps, {
+          workspaceId: 'ws-1',
+          action: 'answer',
+          cardId: card.id,
+          taskId: claimed.taskId,
+          scope: 'step_edit',
+          answer: { kind: 'skill_diff_confirm', action: 'apply_only' },
+          card: claimed,
+          nowMs: Date.now(),
+          selfTestRunner: okRunner,
+        }),
+      ).rejects.toMatchObject({ httpStatus: 409, code: 'revision_conflict' });
+      expect(workbench.saves).toHaveLength(0);
+      expect((await store.load(task.id))?.status).toBe('ready');
     });
   });
 
-  it('skips a direction card and stops its awaiting task', async () => {
+  it('skips a direction card: releases the awaiting task to stopped (WP1 marks the card skipped)', async () => {
     await withMigratedDb(async (db, sql) => {
       const graph = fixtureGraph();
       await insertRun(sql, RUN_ID, graph);
@@ -667,13 +737,19 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
         { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: singleChoiceCard() },
         Date.now(),
       );
+      const claimed = await claimCard(db, card.id);
       const outcome = await respondStepEditInteraction(deps, {
         workspaceId: 'ws-1',
+        action: 'skip',
         cardId: card.id,
-        request: { skip: true },
+        taskId: claimed.taskId,
+        scope: 'step_edit',
+        card: claimed,
+        nowMs: Date.now(),
       });
-      expect(outcome.ok).toBe(true);
-      expect((await getInteractionCard(db, 'ws-1', card.id))?.status).toBe('skipped');
+      expect(outcome.status).toBe('skipped');
+      // WP1 sets the card `skipped` only after the seam succeeds.
+      expect((await skipInteractionCard(db, card.id, Date.now()))?.status).toBe('skipped');
       expect((await store.load(task.id))?.status).toBe('stopped');
     });
   });
@@ -689,12 +765,45 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
         { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: diffCard(NODE_ID) },
         Date.now(),
       );
+      const claimed = await claimCard(db, card.id);
       const outcome = await respondStepEditInteraction(deps, {
         workspaceId: 'ws-1',
+        action: 'skip',
         cardId: card.id,
-        request: { skip: true },
+        taskId: claimed.taskId,
+        scope: 'step_edit',
+        card: claimed,
+        nowMs: Date.now(),
       });
-      expect(outcome.ok).toBe(true);
+      expect(outcome.status).toBe('skipped');
+      expect((await skipInteractionCard(db, card.id, Date.now()))?.status).toBe('skipped');
+      expect((await store.load(task.id))?.status).toBe('ready');
+    });
+  });
+
+  it('treats an answer {action: skip} the same as a universal skip (P2-5)', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const task = await createReadyTask(store, 1, [FORK_V2]);
+      const card = await createPendingInteractionCard(
+        db,
+        { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: diffCard(NODE_ID) },
+        Date.now(),
+      );
+      const claimed = await claimCard(db, card.id);
+      const outcome = await respondStepEditInteraction(deps, {
+        workspaceId: 'ws-1',
+        action: 'answer',
+        cardId: card.id,
+        taskId: claimed.taskId,
+        scope: 'step_edit',
+        answer: { kind: 'skill_diff_confirm', action: 'skip' },
+        card: claimed,
+        nowMs: Date.now(),
+      });
+      expect(outcome.status).toBe('skipped');
       expect((await getInteractionCard(db, 'ws-1', card.id))?.status).toBe('skipped');
       expect((await store.load(task.id))?.status).toBe('ready');
     });
@@ -722,13 +831,18 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
         { workspaceId: 'ws-1', graphId: 'g-1', scope: 'step_edit', conversationKey: task.id, nodeId: NODE_ID, taskId: task.id, runId: RUN_ID, payload: singleChoiceCard() },
         Date.now(),
       );
+      const claimed = await claimCard(db, card.id);
       const outcome = await respondStepEditInteraction(deps, {
         workspaceId: 'ws-1',
+        action: 'answer',
         cardId: card.id,
-        request: { answer: { kind: 'single_choice', optionId: 'dir-0' } },
+        taskId: claimed.taskId,
+        scope: 'step_edit',
+        answer: { kind: 'single_choice', optionId: 'dir-0' },
+        card: claimed,
+        nowMs: Date.now(),
       });
-      expect(outcome.ok).toBe(true);
-      if (outcome.ok) expect(outcome.response.continuation).toMatchObject({ kind: 'step_edit_resume', taskId: task.id });
+      expect(outcome.status).toBe('answered');
       expect((await getInteractionCard(db, 'ws-1', card.id))?.status).toBe('answered');
       await waitFor(store, task.id, (t) => t.status === 'ready', 12000);
     });

@@ -1,42 +1,50 @@
 import type {
-  GraphIR,
   InteractionAnswerV1,
   InteractionCardRecord,
   InteractionCardV1,
-  InteractionCardView,
-  RespondInteractionCardResponse,
   SkillVariantOverride,
   SkillVariantPackage,
   StepEditTask,
   StepNode,
 } from '@secondloop/core';
-import { validateInteractionAnswer, validateInteractionCard, validateTypes } from '@secondloop/core';
-import { scrubRunText } from '@secondloop/adapters-selfhost';
+import { summarizeInteractionAnswer, validateTypes } from '@secondloop/core';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import {
   STEP_EDIT_ACTIVE_STATUSES,
   STEP_EDIT_TASK_TTL_MS,
   claimAwaitingInputForAnswer,
-  claimInteractionCardForSubmit,
-  getInteractionCard,
   getStepEditTask,
-  markInteractionCardApplied,
-  revertInteractionCardToPending,
-  settleInteractionCardAnswer,
-  skipInteractionCard,
   updateStepEditTask,
   updateStepEditTaskStatusIf,
 } from '@secondloop/db';
-import type { InteractionIssue } from '@secondloop/core';
-import type { Dependencies } from './deps.js';
+import type {
+  Dependencies,
+  StepEditInteractionResponder,
+  StepEditInteractionRespondParams,
+  StepEditInteractionRespondResult,
+} from './deps.js';
+import { subtreeEditableNodeIds } from './agent.js';
 import { applyScriptsPatches } from './linkage-scripts.js';
-import { buildAppliedGraphs, evaluateFieldAlignmentGate, runStepEditJob } from './step-edit-runner.js';
-import { FAILURE_DIAGNOSIS_INSTRUCTION } from './step-diagnosis.js';
+import {
+  buildAppliedGraphs,
+  checkRequiredFieldsPreserved,
+  evaluateFieldAlignmentGate,
+  runStepEditJob,
+} from './step-edit-runner.js';
+import {
+  FAILURE_DIAGNOSIS_INSTRUCTION,
+  collectFailureEvidence,
+  renderFailureEvidence,
+} from './step-diagnosis.js';
 import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
 import { RevisionConflict, mutateDraft } from './workbench-routes.js';
-import { evaluateSkillEvolutionGates, insertSkillEvolutionProposal } from './skill-evolve-guard.js';
+import {
+  detectOutputContractChanges,
+  evaluateSkillEvolutionGates,
+  insertSkillEvolutionProposal,
+} from './skill-evolve-guard.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
-import { resolveRerunGraph } from './routes.js';
+import { resolveRerunGraph } from './run-graph-helpers.js';
 
 /**
  * Issue #95 WP2: applying a `skill_diff_confirm` decision atomically (draft + recovery snapshot +
@@ -109,9 +117,10 @@ function gateFailureMessage(failures: readonly { gate: string; script?: string; 
  * Run the FULL write-time safety chain, then atomically apply the pending skill fix.
  *
  * Order (Spec §4.5): gates (Gate1 real-manifest syntax / Gate2 sensitive / Gate3 offline self-test
- * / field-alignment / type validity) → for `apply_and_rerun`, a non-writing `resolveRerunGraph`
- * port check → `mutateDraft` (one revision, one undo) → applied proposal row (best-effort) →
- * `triggerNodeRerun`. Throws {@link SkillFixApplyError} for every pre-write failure.
+ * / field-alignment / port-contract retention / type validity) → for `apply_and_rerun`, a
+ * non-writing `resolveRerunGraph` port check → `mutateDraft` (one revision, one undo) → applied
+ * proposal row (best-effort) → `triggerNodeRerun`. Throws {@link SkillFixApplyError} for every
+ * pre-write failure.
  */
 export async function applySkillFix(
   deps: Dependencies,
@@ -178,7 +187,7 @@ export async function applySkillFix(
     });
   }
 
-  // --- Field alignment / output-contract gate + type validity ---
+  // --- Field alignment / no-new-gap (always-on) + type validity ---
   const alignment = evaluateFieldAlignmentGate(draft.graph, candidateGraph, task.nodeId, {
     requireReduction: false,
     modelGraph,
@@ -188,6 +197,32 @@ export async function applySkillFix(
       failures: [{ gate: 'alignment', message: alignment.reason }],
     });
   }
+
+  // --- P1-1: the port contract is frozen during a fix. Decoupled from `requireReduction` (which is
+  // only for alignment tasks), the model may NOT delete or re-type a pre-existing `requiredFields`
+  // key (step ports or their variant ports), nor narrow a frozen output port's media/cardinality/
+  // requiredFields. Without this a fix could silently shrink a port contract that the diff card
+  // never showed and `validateTypes` only warns about. Retention is checked against `modelGraph`
+  // (the model's own edits before the server's corrective syncs), so a server-side sync never
+  // reads as a model deletion.
+  const editable = subtreeEditableNodeIds(draft.graph, task.nodeId);
+  const removedFields = checkRequiredFieldsPreserved(draft.graph, modelGraph, editable);
+  if (removedFields.length > 0) {
+    const message = `不得删除或改动既有端口字段：${removedFields.join('；')}`;
+    throw new SkillFixApplyError(422, 'gate_failed', message, {
+      failures: [{ gate: 'alignment', message }],
+    });
+  }
+  const contractChanges = detectOutputContractChanges(nodeBefore.outputs, nodeAfter?.outputs);
+  if (contractChanges.length > 0) {
+    const message = `输出端口契约发生变化（${contractChanges
+      .map((change) => `${change.slot}.${change.field}: ${change.before || '∅'} → ${change.after || '∅'}`)
+      .join('；')}），修复必须保持端口契约不变。`;
+    throw new SkillFixApplyError(422, 'gate_failed', message, {
+      failures: [{ gate: 'contract', message }],
+    });
+  }
+
   const incompatible = validateTypes(candidateGraph).filter((diagnostic) => diagnostic.state === 'incompatible');
   if (incompatible.length > 0) {
     const message = `改动后的工作流存在类型不兼容：${incompatible.map((diagnostic) => diagnostic.message).join('；')}`;
@@ -296,93 +331,49 @@ export async function applySkillFix(
 }
 
 // ---------------------------------------------------------------------------
-// Respond seam for step_edit-scope cards
+// Respond seam for step_edit-scope cards (frozen WP1 contract in `deps.ts`)
 // ---------------------------------------------------------------------------
 
-export interface RespondStepEditParams {
-  workspaceId: string;
-  cardId: string;
-  request: { answer?: unknown; skip?: boolean };
-  /** Test seam: forwarded to Gate 3 so a unit test never boots a container. */
-  selfTestRunner?: SkillSelfTestRunner;
-}
-
-export type RespondStepEditOutcome =
-  | { ok: true; response: RespondInteractionCardResponse }
-  | { ok: false; httpStatus: 400 | 404 | 409 | 422; body: Record<string, unknown> };
-
-function ok(response: Omit<RespondInteractionCardResponse, 'ok'>): RespondStepEditOutcome {
-  return { ok: true, response: { ok: true, ...response } };
-}
-
-function err(
-  httpStatus: 400 | 404 | 409 | 422,
-  body: Record<string, unknown>,
-): RespondStepEditOutcome {
-  return { ok: false, httpStatus, body };
-}
-
-/** Map a persisted card to the wire view, re-validating its payload at the exit (never leaks bad data). */
-function toView(record: InteractionCardRecord): InteractionCardView {
-  const validation = validateInteractionCard(record.payload);
-  return {
-    id: record.id,
-    graphId: record.graphId,
-    scope: record.scope,
-    kind: record.kind,
-    version: record.version,
-    status: record.status,
-    ...(validation.ok ? { card: validation.card } : {}),
-    response: record.response,
-    answerSummary: record.answerSummary,
-    nodeId: record.nodeId,
-    taskId: record.taskId,
-    runId: record.runId,
-    errorMessage: record.errorMessage,
-    consumedAt: record.consumedAt,
-    submittingAt: record.submittingAt,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-  };
-}
-
-type ClaimOutcome =
-  | { kind: 'claimed' }
-  | { kind: 'replayed'; view: InteractionCardView }
-  | { kind: 'error'; outcome: RespondStepEditOutcome };
-
-/** CAS the card `pending → submitting`; classify the reject so a double-submit is honest. */
-async function claimCardForAnswer(
-  deps: Dependencies,
-  record: InteractionCardRecord,
-  answer: InteractionAnswerV1,
-): Promise<ClaimOutcome> {
-  const claimed = await claimInteractionCardForSubmit(deps.db, record.id, Date.now());
-  if (claimed !== null) return { kind: 'claimed' };
-  const current = await getInteractionCard(deps.db, record.workspaceId, record.id);
-  if (current === null) return { kind: 'error', outcome: err(404, { error: 'not_found' }) };
-  if (current.status === 'submitting') {
-    return { kind: 'error', outcome: err(409, { error: 'interaction_submitting' }) };
+function requireCardStore(deps: Dependencies) {
+  const store = deps.interactionCards;
+  if (store === undefined) {
+    throw new SkillFixApplyError(422, 'not_ready', '交互卡片功能暂不可用，请稍后重试。');
   }
-  if (current.status === 'answered' || current.status === 'applied' || current.status === 'skipped') {
-    if (JSON.stringify(current.response) === JSON.stringify(answer)) {
-      return { kind: 'replayed', view: toView(current) };
+  return store;
+}
+
+/**
+ * Skip the task bound to a skipped card, releasing (or preserving) the single-active slot.
+ *
+ * - direction card (`single_choice`) → the task MUST still be `awaiting_input`; stop it.
+ * - `skill_diff_confirm` → the task MUST still be `ready`; keep it `ready` (the user declined to
+ *   apply this round, but the preview stays reopenable).
+ *
+ * Requiring the expected status (P2-3) turns a concurrent answer/apply into a throw the WP1 route
+ * turns into a revert-to-pending, instead of stranding a `running` task with no runner or showing
+ * "skipped" over an already-applied draft.
+ */
+async function handleSkipTask(deps: Dependencies, record: InteractionCardRecord): Promise<void> {
+  if (record.taskId === null) return;
+  const task = await deps.stepEditTasks.load(record.taskId).catch(() => null);
+  if (record.kind === 'single_choice') {
+    if (task === null || task.status !== 'awaiting_input') {
+      throw new SkillFixApplyError(409, 'not_ready', '该方向卡对应的诊断任务已不在等待作答状态，无法跳过。');
     }
-    return { kind: 'error', outcome: err(409, { error: 'interaction_already_settled' }) };
+    await updateStepEditTaskStatusIf(
+      deps.db,
+      record.taskId,
+      'stopped',
+      ['awaiting_input'],
+      { expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS },
+      Date.now(),
+    );
+    return;
   }
-  return { kind: 'error', outcome: err(409, { error: 'interaction_not_pending' }) };
-}
-
-/** Stop a task bound to a skipped *direction* card so the single-active slot is released. */
-async function stopTaskForSkip(deps: Dependencies, taskId: string): Promise<void> {
-  await updateStepEditTaskStatusIf(
-    deps.db,
-    taskId,
-    'stopped',
-    STEP_EDIT_ACTIVE_STATUSES,
-    { expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS },
-    Date.now(),
-  ).catch(() => undefined);
+  if (task === null || task.status !== 'ready') {
+    throw new SkillFixApplyError(409, 'not_ready', '该技能改动卡对应的任务已不在待确认状态，无法跳过。');
+  }
+  // skill_diff_confirm: keep `ready`.
 }
 
 /** Compose the Phase C instruction + diagnosis context from the stored plan + the chosen answer. */
@@ -412,6 +403,34 @@ function composeResume(
     ...(other === undefined ? [] : ['', '## 用户补充', other]),
   ].join('\n');
   return { instruction, context };
+}
+
+/**
+ * Resume Phase C with a diagnosis context that keeps THIS failure's evidence (P2-1). A discuss
+ * follow-up must not shrink the model's view to the user's note alone.
+ */
+async function buildDiscussContext(
+  deps: Dependencies,
+  task: StepEditTask,
+  note: string,
+): Promise<string> {
+  const parts: string[] = [];
+  if (task.sourceRunId !== null && task.sourceRunId !== undefined) {
+    const evidence = await collectFailureEvidence(deps, {
+      workspaceId: deps.config.workspaceId,
+      graphId: task.graphId,
+      nodeId: task.nodeId,
+      runId: task.sourceRunId,
+      ...(task.sourceAttempt === null || task.sourceAttempt === undefined
+        ? {}
+        : { attempt: task.sourceAttempt }),
+    }).catch(() => null);
+    if (evidence !== null) parts.push(renderFailureEvidence(evidence));
+  }
+  const rootCause = task.diagnosisPlan?.rootCause;
+  if (rootCause !== undefined && rootCause !== '') parts.push(`## 分诊根因\n${rootCause}`);
+  parts.push(`## 用户补充讨论\n${note}`);
+  return parts.join('\n\n');
 }
 
 async function resumePhaseC(
@@ -450,37 +469,28 @@ async function respondSingleChoice(
   record: InteractionCardRecord,
   answer: InteractionAnswerV1,
   summary: string,
-): Promise<RespondStepEditOutcome> {
-  const claim = await claimCardForAnswer(deps, record, answer);
-  if (claim.kind === 'replayed') return ok({ replayed: true, card: claim.view });
-  if (claim.kind === 'error') return claim.outcome;
-
+  nowMs: number,
+): Promise<StepEditInteractionRespondResult> {
+  const store = requireCardStore(deps);
   const taskId = record.taskId;
   if (taskId === null) {
-    await revertInteractionCardToPending(deps.db, record.id, '任务已失效', Date.now()).catch(() => undefined);
-    return err(409, { error: 'task_not_awaiting_input' });
+    throw new SkillFixApplyError(422, 'not_ready', '任务已失效，请刷新后重试。');
   }
-  const claimedTask = await claimAwaitingInputForAnswer(deps.db, taskId, record.id, Date.now());
+  const claimedTask = await claimAwaitingInputForAnswer(deps.db, taskId, record.id, nowMs);
   if (claimedTask === null) {
-    await revertInteractionCardToPending(deps.db, record.id, '任务已不在等待作答状态，请刷新后重试。', Date.now()).catch(
-      () => undefined,
-    );
-    return err(409, { error: 'task_not_awaiting_input' });
+    throw new SkillFixApplyError(409, 'not_ready', '任务已不在等待作答状态，请刷新后重试。');
   }
-  const settled = await settleInteractionCardAnswer(
-    deps.db,
-    record.id,
-    { response: answer, answerSummary: summary },
-    Date.now(),
-  );
-  if (settled === null) return err(409, { error: 'interaction_not_pending' });
+  const settled = await store.settleAnswer(record.id, { response: answer, answerSummary: summary }, nowMs);
+  if (settled === null) {
+    throw new SkillFixApplyError(409, 'not_ready', '交互卡片状态已变化，请刷新后重试。');
+  }
   await deps.stepEditEvents
     .append(taskId, { kind: 'interaction_answered', phase: 'awaiting_input', payload: { cardId: record.id, summary } })
     .catch(() => undefined);
 
   const { instruction, context } = composeResume(claimedTask, answer);
   await resumePhaseC(deps, claimedTask, instruction, context);
-  return ok({ card: toView(settled), continuation: { kind: 'step_edit_resume', taskId } });
+  return { status: 'answered' };
 }
 
 async function respondSkillDiffConfirm(
@@ -488,80 +498,62 @@ async function respondSkillDiffConfirm(
   record: InteractionCardRecord,
   answer: InteractionAnswerV1,
   summary: string,
+  nowMs: number,
   selfTestRunner?: SkillSelfTestRunner,
-): Promise<RespondStepEditOutcome> {
+): Promise<StepEditInteractionRespondResult> {
+  const store = requireCardStore(deps);
   const action = answer.kind === 'skill_diff_confirm' ? answer.action : 'skip';
   const note = answer.kind === 'skill_diff_confirm' ? answer.note : undefined;
+  const taskId = record.taskId;
+
+  // P2-5: a legal `skip` answer (the card declares `skip`) means the same as `{skip:true}`. WP1
+  // passes it through as an answer, so settle the card to `skipped` here.
+  if (action === 'skip') {
+    await handleSkipTask(deps, record);
+    const skipped = await store.skip(record.id, nowMs);
+    if (skipped === null) {
+      throw new SkillFixApplyError(409, 'not_ready', '交互卡片状态已变化，请刷新后重试。');
+    }
+    return { status: 'skipped' };
+  }
 
   if (action === 'discuss') {
-    const claim = await claimCardForAnswer(deps, record, answer);
-    if (claim.kind === 'replayed') return ok({ replayed: true, card: claim.view });
-    if (claim.kind === 'error') return claim.outcome;
-    const settled = await settleInteractionCardAnswer(
-      deps.db,
-      record.id,
-      { response: answer, answerSummary: summary },
-      Date.now(),
-    );
-    if (settled === null) return err(409, { error: 'interaction_not_pending' });
-    const taskId = record.taskId;
+    const settled = await store.settleAnswer(record.id, { response: answer, answerSummary: summary }, nowMs);
+    if (settled === null) {
+      throw new SkillFixApplyError(409, 'not_ready', '交互卡片状态已变化，请刷新后重试。');
+    }
     if (taskId !== null && note !== undefined && note.trim() !== '') {
       const claimed = await deps.stepEditTasks.claimForContinue(taskId, note.trim());
       if (claimed !== null) {
-        await resumePhaseC(deps, claimed, note.trim(), `## 用户补充讨论\n${note.trim()}`);
-        return ok({ card: toView(settled), continuation: { kind: 'step_edit_resume', taskId } });
+        const context = await buildDiscussContext(deps, claimed, note.trim());
+        await resumePhaseC(deps, claimed, note.trim(), context);
       }
     }
     // Q3: discuss with no note keeps the task `ready` — the drawer just focuses the input box.
-    return ok({ card: toView(settled) });
+    return { status: 'answered' };
   }
 
   if (action !== 'apply_and_rerun' && action !== 'apply_only') {
-    return err(400, { error: 'bad_action' });
+    throw new SkillFixApplyError(400, 'not_ready', '不支持的确认动作。');
   }
-
-  const claim = await claimCardForAnswer(deps, record, answer);
-  if (claim.kind === 'replayed') return ok({ replayed: true, card: claim.view });
-  if (claim.kind === 'error') return claim.outcome;
-
-  const taskId = record.taskId;
   if (taskId === null || record.nodeId === null) {
-    await revertInteractionCardToPending(deps.db, record.id, '任务已失效', Date.now()).catch(() => undefined);
-    return err(409, { error: 'task_not_ready' });
+    throw new SkillFixApplyError(422, 'not_ready', '任务已失效，请刷新后重试。');
   }
 
-  let result: ApplySkillFixResult;
-  try {
-    result = await applySkillFix(deps, {
-      workspaceId: record.workspaceId,
-      graphId: record.graphId,
-      nodeId: record.nodeId,
-      taskId,
-      cardId: record.id,
-      action,
-      sourceRunId: record.runId,
-      ...(selfTestRunner === undefined ? {} : { selfTestRunner }),
-    });
-  } catch (error: unknown) {
-    const message = error instanceof SkillFixApplyError ? error.message : '应用修改失败，请重试。';
-    await revertInteractionCardToPending(deps.db, record.id, message, Date.now()).catch(() => undefined);
-    if (error instanceof SkillFixApplyError) {
-      return {
-        ok: false,
-        httpStatus: error.httpStatus,
-        body: {
-          error: error.code,
-          message: error.message,
-          ...(error.details?.failures === undefined ? {} : { failures: error.details.failures }),
-          ...(error.details?.currentRevision === undefined ? {} : { currentRevision: error.details.currentRevision }),
-        },
-      };
-    }
-    return err(422, { error: 'apply_failed', message });
-  }
+  // On any pre-write failure we throw: the WP1 route reverts the card to `pending` (never a
+  // partial draft write). The task is left untouched at `ready`.
+  const result = await applySkillFix(deps, {
+    workspaceId: deps.config.workspaceId,
+    graphId: record.graphId,
+    nodeId: record.nodeId,
+    taskId,
+    cardId: record.id,
+    action,
+    sourceRunId: record.runId,
+    ...(selfTestRunner === undefined ? {} : { selfTestRunner }),
+  });
 
-  const applied = await markInteractionCardApplied(
-    deps.db,
+  const applied = await store.markApplied(
     record.id,
     {
       response: answer,
@@ -570,8 +562,11 @@ async function respondSkillDiffConfirm(
       appliedRevision: result.revision,
       rerunId: result.runId ?? null,
     },
-    Date.now(),
+    nowMs,
   );
+  if (applied === null) {
+    throw new SkillFixApplyError(409, 'not_ready', '交互卡片状态已变化，请刷新后重试。');
+  }
   await updateStepEditTaskStatusIf(
     deps.db,
     taskId,
@@ -597,69 +592,62 @@ async function respondSkillDiffConfirm(
     })
     .catch(() => undefined);
 
-  const cardView = applied === null ? toView({ ...record, status: 'applied' }) : toView(applied);
-  return ok({
-    card: cardView,
-    continuation: { kind: 'step_edit_resume', taskId },
+  return {
+    status: 'applied',
     result: {
       revision: result.revision,
       ...(result.proposalId === undefined ? {} : { proposalId: result.proposalId }),
       ...(result.runId === undefined ? {} : { runId: result.runId }),
       ...(result.rerunError === undefined ? {} : { rerunError: result.rerunError }),
     },
-  });
+  };
 }
 
 /**
  * The step-edit respond seam (WP1's interaction-card route delegates `scope='step_edit'` cards here).
  *
- * Loads + validates the card, applies `{skip:true}` universally, then dispatches a `single_choice`
- * (resume Phase C from the chosen direction) or `skill_diff_confirm` (apply/discuss/skip). All CAS
- * is on the durable card row, so a double-submit replays or 409s honestly.
+ * The route has already validated the answer and CAS-claimed the card (`pending → submitting`); this
+ * handler owns every side effect. For `action:'answer'` it MUST settle the card to a terminal status
+ * itself (`answered` for discuss / single_choice, `applied` for apply, `skipped` for a skip answer).
+ * For `action:'skip'` it moves the bound task (方向卡→`stopped`, `skill_diff_confirm`→keep `ready`)
+ * and WP1 sets the card `skipped` after this returns. Errors are thrown; the route reverts the card
+ * to `pending`.
  */
 export async function respondStepEditInteraction(
   deps: Dependencies,
-  params: RespondStepEditParams,
-): Promise<RespondStepEditOutcome> {
-  const { workspaceId, cardId } = params;
-  const record = await getInteractionCard(deps.db, workspaceId, cardId);
-  if (record === null || record.scope !== 'step_edit') return err(404, { error: 'not_found' });
-
-  // Universal skip.
-  if (params.request.skip === true) {
-    const skipped = await skipInteractionCard(deps.db, record.id, Date.now());
-    if (skipped === null) {
-      const current = await getInteractionCard(deps.db, workspaceId, record.id);
-      if (
-        current !== null &&
-        (current.status === 'skipped' || current.status === 'answered' || current.status === 'applied')
-      ) {
-        return ok({ replayed: true, card: toView(current) });
-      }
-      return err(409, { error: 'interaction_not_pending' });
-    }
-    // Skip semantics (WP1 seam contract):
-    // - a direction card belongs to an `awaiting_input` task -> stop it so the single-active slot is
-    //   released (the user abandoned this diagnosis);
-    // - a skill_diff_confirm card belongs to a `ready` task -> keep it `ready` (the user declined to
-    //   apply this round but the preview stays; they can still apply/continue/discard from the drawer).
-    if (record.taskId !== null && record.kind === 'single_choice') {
-      await stopTaskForSkip(deps, record.taskId);
-    }
-    return ok({ card: toView(skipped) });
+  params: StepEditInteractionRespondParams & { selfTestRunner?: SkillSelfTestRunner },
+): Promise<StepEditInteractionRespondResult> {
+  const record = params.card;
+  if (record.scope !== 'step_edit') {
+    throw new SkillFixApplyError(422, 'not_ready', '非步骤编辑交互卡片。');
   }
 
+  if (params.action === 'skip') {
+    await handleSkipTask(deps, record);
+    return { status: 'skipped' };
+  }
+
+  const answer = params.answer;
+  if (answer === undefined) {
+    throw new SkillFixApplyError(400, 'not_ready', '缺少作答。');
+  }
   const payload: InteractionCardV1 = record.payload;
-  const validation = validateInteractionAnswer(payload, params.request.answer);
-  if (!validation.ok) {
-    return err(400, { error: 'invalid_answer', issues: validation.issues as InteractionIssue[] });
-  }
+  const summary = summarizeInteractionAnswer(payload, answer);
 
   if (payload.kind === 'single_choice') {
-    return respondSingleChoice(deps, record, validation.answer, validation.summary);
+    return respondSingleChoice(deps, record, answer, summary, params.nowMs);
   }
   if (payload.kind === 'skill_diff_confirm') {
-    return respondSkillDiffConfirm(deps, record, validation.answer, validation.summary, params.selfTestRunner);
+    return respondSkillDiffConfirm(deps, record, answer, summary, params.nowMs, params.selfTestRunner);
   }
-  return err(400, { error: 'unsupported_card_kind' });
+  throw new SkillFixApplyError(422, 'not_ready', '不支持的交互卡片类型。');
+}
+
+/**
+ * Bind {@link respondStepEditInteraction} to a concrete deps, producing the frozen
+ * {@link StepEditInteractionResponder} the WP1 route calls. Wiring: `deps.stepEditInteractionResponder =
+ * createStepEditInteractionResponder(deps)`.
+ */
+export function createStepEditInteractionResponder(deps: Dependencies): StepEditInteractionResponder {
+  return (params) => respondStepEditInteraction(deps, params);
 }

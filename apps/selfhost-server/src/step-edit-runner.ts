@@ -1391,10 +1391,6 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
   }
 }
 
-/**
- * Persist a successful cycle: publish the terminal `draft_ready`, store the (scrubbed) draft +
- * summary for the preview / continue, and mark the task `ready`. The task never writes the draft.
- */
 /** Reduce a step's private variant to the `{ skillMarkdown, scripts }` package the diff compares. */
 function variantPackage(variant: SkillVariantOverride | undefined): SkillVariantPackage | undefined {
   if (variant === undefined || variant === null) return undefined;
@@ -1423,8 +1419,8 @@ async function createSkillDiffConfirmCard(
   mutations: readonly GraphMutation[],
   scriptsPatches: readonly ScriptsPatch[],
   summary: string,
+  draft: { graph: GraphIR } | null,
 ): Promise<string | undefined> {
-  const draft = await deps.workbench.load(deps.config.workspaceId, task.graphId).catch(() => null);
   if (draft === null) return undefined;
   const node = draft.graph.nodes.find((candidate) => candidate.id === task.nodeId);
   if (node === undefined || node.nodeType !== 'step') return undefined;
@@ -1506,6 +1502,10 @@ async function createSkillDiffConfirmCard(
   return created.id;
 }
 
+/**
+ * Persist a successful cycle: publish the terminal `draft_ready`, store the (scrubbed) draft +
+ * summary for the preview / continue, and mark the task `ready`. The task never writes the draft.
+ */
 async function finishReady(
   deps: Dependencies,
   taskId: string,
@@ -1538,7 +1538,13 @@ async function finishReady(
   // `skill_diff_confirm` card from the before/after variant package. A card build failure must
   // never block the `ready` preview (drawer falls back to the plain apply button).
   let cardId: string | undefined;
+  // P2-4: refresh the CAS baseline to the *current* draft so the diff card and the later apply
+  // agree — otherwise the bot's own Phase-C round (which does not write the draft) can leave the
+  // task at a stale `baseRevision` and every apply 409s. Only for the diagnosis flow.
+  let refreshedBaseRevision: number | undefined;
   if (current.triggerKind === 'failure_diagnosis') {
+    const draft = await deps.workbench.load(deps.config.workspaceId, current.graphId).catch(() => null);
+    if (draft !== null) refreshedBaseRevision = draft.revision;
     cardId = await createSkillDiffConfirmCard(
       deps,
       taskId,
@@ -1546,6 +1552,7 @@ async function finishReady(
       safeMutations,
       safeScriptsPatches,
       summary,
+      draft,
     ).catch((error: unknown) => {
       console.error('[step-edit] failed to build skill diff card', {
         taskId,
@@ -1557,6 +1564,7 @@ async function finishReady(
 
   const ready = await deps.stepEditTasks.updateStatusIfActive(taskId, 'ready', {
     round: outcome.round,
+    ...(refreshedBaseRevision === undefined ? {} : { baseRevision: refreshedBaseRevision }),
     lastValidDraft: safeMutations,
     lastValidScriptsPatches:
       safeScriptsPatches.length === 0 ? null : safeScriptsPatches,

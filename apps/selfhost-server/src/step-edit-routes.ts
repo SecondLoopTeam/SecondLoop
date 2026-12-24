@@ -4,6 +4,7 @@ import { scrubRunText } from '@secondloop/adapters-selfhost';
 import {
   STEP_EDIT_ACTIVE_STATUSES,
   STEP_EDIT_TASK_TTL_MS,
+  expireCardsForTask,
   findLiveInteractionCardForConversation,
 } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
@@ -185,14 +186,6 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       return c.json({ error: 'baseRevision required' }, 400);
     }
 
-    // Idempotent focus (never a 409): one active task per (graph, node) — reuse the running one.
-    const existing = await deps.stepEditTasks.loadActiveByNode(
-      deps.config.workspaceId,
-      graphId,
-      nodeId,
-    );
-    if (existing !== null) return c.json({ taskId: existing.id, status: existing.status }, 202);
-
     let effectiveInstruction = instruction;
     let effectiveBaseRevision = inputBaseRevision;
     let triggerKind: 'manual' | 'failure_diagnosis' = 'manual';
@@ -232,6 +225,28 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       sourceAttempt = evidence.attempt ?? undefined;
       effectiveInstruction = FAILURE_DIAGNOSIS_INSTRUCTION;
       if (!Number.isInteger(effectiveBaseRevision)) effectiveBaseRevision = draft.revision;
+    }
+
+    // Idempotent focus: one active task per (graph, node). A `failure_diagnosis` request focuses an
+    // existing diagnosis task, but a *manual* try-again/re-edit task must not be silently reused as
+    // if it were a diagnosis (P2-9) — tell the operator to finish or stop it first.
+    const existing = await deps.stepEditTasks.loadActiveByNode(
+      deps.config.workspaceId,
+      graphId,
+      nodeId,
+    );
+    if (existing !== null) {
+      if (isDiagnose && existing.triggerKind !== 'failure_diagnosis') {
+        return c.json(
+          {
+            error: 'node_busy',
+            message: '该步骤已有进行中的修改任务，请先完成或停止后再按报错诊断',
+            taskId: existing.id,
+          },
+          409,
+        );
+      }
+      return c.json({ taskId: existing.id, status: existing.status }, 202);
     }
 
     let task: StepEditTask;
@@ -396,6 +411,9 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
 
     // Abort the live upstream call (if any); the runner turns that into a `stopped` event.
     await deps.stepEditTasks.requestStop(task.id);
+    // P2-2: a stop prevents the pending interaction card from ever being answered again — expire it
+    // so a refreshed drawer's `GET /:id` no longer surfaces a dead `interactionCardId`.
+    await expireCardsForTask(deps.db, task.id, Date.now()).catch(() => undefined);
 
     if (deps.stepEditTasks.hasActiveController(task.id)) {
       // A live runner owns the terminal transition, so we only move it to `stopping` from an
@@ -549,6 +567,7 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       await deps.stepEditEvents
         .append(task.id, { kind: 'settled', phase: 'ready', payload: { reason: 'applied' } })
         .catch(() => undefined);
+      await expireCardsForTask(deps.db, task.id, Date.now()).catch(() => undefined);
       return c.json({ ok: true, status: 'applied' });
     }
 
@@ -558,6 +577,7 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     await deps.stepEditTasks.updateStatusIf(task.id, 'abandoned', STEP_EDIT_ACTIVE_STATUSES, {
       expiresAt: Date.now() + STEP_EDIT_TASK_TTL_MS,
     });
+    await expireCardsForTask(deps.db, task.id, Date.now()).catch(() => undefined);
     return c.json({ ok: true, status: 'abandoned' });
   });
 

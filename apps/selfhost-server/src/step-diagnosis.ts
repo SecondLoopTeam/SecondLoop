@@ -231,7 +231,7 @@ export async function collectFailureEvidence(
     skillMarkdown: truncate(scrubRunText(runId, skillMarkdown), SCRIPT_MAX_BYTES),
     scripts: scripts.map((script) => ({ name: script.name, source: scrubRunText(runId, script.source) })),
     configText: truncate(scrubRunText(runId, JSON.stringify(targetNode?.config ?? {}, null, 0)), CONFIG_MAX),
-    modelText: truncate(modelStepText, MODEL_MAX),
+    modelText: truncate(scrubRunText(runId, modelStepText), MODEL_MAX),
   };
 }
 
