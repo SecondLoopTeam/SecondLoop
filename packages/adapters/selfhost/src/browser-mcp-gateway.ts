@@ -20,6 +20,7 @@ import type {
   SensitiveActionCheckpoint,
   SerializedBrowserState,
   AuthWallEvidence,
+  AuthWallInfo,
   AuthWallKind,
   StoragePort,
 } from '@secondloop/core';
@@ -55,10 +56,12 @@ import {
   buildSelectorCorrectionMessage,
   paceScroll,
   readScrollStateInPage,
+  SENSITIVE_SCREENSHOT_MASK_SELECTORS,
   SELECTOR_CORRECTION_NEXT_STEP,
   type PacedLocator,
   type PacedPage,
 } from './browser-provider.js';
+import { visionStateForProbeError } from './vision-probe.js';
 // Issue #57 M5 / R3 P1-7: the pacing primitives moved into the provider so `click`/`fill` can
 // pace both `ref` and `selector` targets. Re-exported here so the gateway's public surface and
 // its unit tests stay unchanged.
@@ -371,6 +374,187 @@ export function resolveBrowserCrashFailThreshold(raw: unknown): number {
   return Number.isInteger(value) && value >= 1 ? value : DEFAULT_BROWSER_CRASH_FAIL_THRESHOLD;
 }
 
+/** Issue #112 L3a/L3b tuning constants (exported for tests and docs). */
+export const AUTH_WALL_PENDING_TTL_MS = 120_000;
+export const AUTH_WALL_DIAGNOSIS_THROTTLE_MS = 1_000;
+export const AUTH_WALL_MAX_DIAGNOSIS_PER_CANDIDATE = 3;
+export const AUTH_WALL_VISION_TIMEOUT_MS = 4_000;
+export const AUTH_WALL_VISION_MAX_PER_STEP = 3;
+export const AUTH_WALL_VISION_MAX_PER_SESSION = 6;
+export const AUTH_WALL_VISION_MIN_INTERVAL_MS = 3_000;
+export const AUTH_WALL_VISION_CACHE_MAX = 32;
+const AUTH_WALL_MAX_POLLS_UNSET = -1;
+
+/** A deferred non-strong auth-wall candidate kept for L3a action-blocked diagnosis. */
+interface PendingAuthWallCandidate {
+  authWall: AuthWallInfo;
+  signature: string;
+  url: string;
+  pageVersion: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  diagnosisCount: number;
+  lastDiagnosisAtMs?: number;
+  lastDiagnosisUrl?: string;
+  triggers: string[];
+}
+
+export type AuthWallUrgency = 'strong' | 'deferred' | 'none';
+
+export const AUTH_WALL_AUTH_COPY_RE =
+  /请(?:先)?登录|未登录|登录后(?:查看|继续|即可|可见|才能|可查看)|登录查看完整|登录可见|登录以(?:查看|继续)|点击登录|sign\s?in\s+to\s+(?:continue|view|see)|log\s?in\s+to\s+(?:continue|view|see)|please\s+(?:sign|log)\s?in|login\s+required|must\s+be\s+logged\s+in/iu;
+
+const AUTH_WALL_LOGIN_PATH_RE =
+  /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|captcha|challenge)(?:[/?#&=._-]|$)/iu;
+
+function authWallLooksLoginPath(url: string | undefined): boolean {
+  if (url === undefined || url === '') return false;
+  return AUTH_WALL_LOGIN_PATH_RE.test(url);
+}
+
+function authWallSignalText(authWall: AuthWallInfo): string {
+  return authWall.signals.map((signal) => String(signal).toLowerCase()).join(' ');
+}
+
+function authWallHasVisibleAuthControl(authWall: AuthWallInfo): boolean {
+  const candidate = authWall.evidence?.candidate;
+  if (
+    candidate?.hasVisiblePassword === true ||
+    candidate?.hasVisibleQr === true ||
+    candidate?.hasVisibleSso === true ||
+    candidate?.hasVisibleAuthControl === true
+  ) {
+    return true;
+  }
+  const signals = authWallSignalText(authWall);
+  return /pass(word)?|pwd|密码|qr|二维码|扫码|sso|oauth|phone-sms|手机号|短信|验证码|tel-input/.test(
+    signals,
+  );
+}
+
+function isStrongLoginWall(authWall: AuthWallInfo): boolean {
+  if (authWall.kind !== 'login_wall') return false;
+  const candidate = authWall.evidence?.candidate;
+  const signals = authWallSignalText(authWall);
+  if (candidate?.hasVisiblePassword === true || candidate?.hasVisibleAuthControl === true) {
+    return true;
+  }
+  const hasForm =
+    /pass(word)?|pwd|密码|phone-sms|手机号|短信|验证码|tel-input/.test(signals) ||
+    candidate?.hasVisibleSso === true ||
+    candidate?.hasVisibleQr === true;
+  const hasLoginLanding =
+    /url:login|login-text|login-button|signin|log in|登录/.test(signals) ||
+    (authWall.confidence ?? 'medium') === 'high';
+  return hasForm && hasLoginLanding;
+}
+
+/**
+ * Issue #112 L3a: classify an auth-wall verdict into a strong wall (park immediately), a
+ * deferred candidate (let the action proceed and diagnose only when actually blocked), or a
+ * low-confidence hint that never parks.
+ */
+export function classifyAuthWallUrgency(
+  authWall: AuthWallInfo | null | undefined,
+): AuthWallUrgency {
+  if (authWall === null || authWall === undefined) return 'none';
+  const confidence = authWall.confidence ?? (authWall.kind === 'login_wall' ? 'medium' : 'high');
+  if (authWall.kind === 'captcha') {
+    return confidence === 'high' || confidence === 'medium' ? 'strong' : 'none';
+  }
+  if (authWall.kind === 'slider') {
+    return confidence === 'high' ? 'strong' : 'none';
+  }
+  if (authWall.kind === 'qr') {
+    // A non-closable scan-to-login QR is a real wall regardless of confidence; a closable QR
+    // login popup is deferred like other overlays.
+    return authWall.closable !== true ? 'strong' : 'deferred';
+  }
+  if (authWall.kind === 'login_modal') {
+    return confidence === 'high' ? 'strong' : 'deferred';
+  }
+  return isStrongLoginWall(authWall) ? 'strong' : 'deferred';
+}
+
+/**
+ * Issue #112 L3b: only high-ambiguity edge candidates may be sent to vision. Deterministic
+ * captcha/slider/strong walls/password modals/forced QR are NEVER sent, nor is a text-only
+ * model (`supportsVision === 'false'`).
+ */
+export function shouldAdjudicateWithVision(
+  authWall: AuthWallInfo | null | undefined,
+  options:
+    | { supportsVision?: 'true' | 'false' | 'unknown'; url?: string }
+    | 'true'
+    | 'false'
+    | 'unknown' = {},
+): boolean {
+  if (authWall === null || authWall === undefined) return false;
+  const opts = typeof options === 'string' ? { supportsVision: options } : options;
+  if (opts.supportsVision === 'false') return false;
+  if (classifyAuthWallUrgency(authWall) === 'strong') return false;
+  if (authWall.kind === 'captcha' || authWall.kind === 'slider') return false;
+  if (authWall.kind === 'qr' && authWall.closable !== true) return false;
+  if (authWall.kind === 'login_modal' && (authWall.confidence ?? 'high') === 'high') return false;
+  if (authWall.kind === 'login_wall' && isStrongLoginWall(authWall)) return false;
+  const candidate = authWall.evidence?.candidate;
+  const edgeValue =
+    (candidate as { edge?: unknown } | undefined)?.edge ??
+    (authWall as unknown as { edge?: unknown }).edge;
+  const hasEdge =
+    edgeValue === true ||
+    (typeof edgeValue === 'string' && edgeValue.trim() !== '');
+  if (hasEdge) return true;
+  // Weak-text cross-origin iframe candidate.
+  if (
+    authWall.frameUrl !== undefined &&
+    authWall.frameUrl !== '' &&
+    (authWall.confidence ?? 'medium') !== 'high' &&
+    !authWallHasVisibleAuthControl(authWall)
+  ) {
+    return true;
+  }
+  // Large canvas / overlay with no readable auth control.
+  if (candidate !== undefined && !authWallHasVisibleAuthControl(authWall)) {
+    const large =
+      (typeof candidate.viewportRatio === 'number' && candidate.viewportRatio >= 0.5) ||
+      (typeof candidate.coveredRatio === 'number' && candidate.coveredRatio >= 0.5);
+    if (large) return true;
+  }
+  return false;
+}
+
+export interface AuthWallAdjudicationRequest {
+  sessionId: string;
+  stepKey?: string;
+  url: string;
+  screenshotBase64: string;
+  mimeType: string;
+  screenshotHash: string;
+  kind: AuthWallKind;
+  confidence: 'high' | 'medium' | 'low';
+  edge?: string;
+  frameUrl?: string;
+  signals?: string[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface AuthWallAdjudicationResult {
+  blocking: 'yes' | 'no' | 'unknown';
+  confidence: 'high' | 'medium' | 'low';
+  reason?: string;
+  state?: 'skipped' | 'requested' | 'done' | 'error' | 'unsupported' | 'budget';
+  errorKind?: string;
+  unsupportedVision?: boolean;
+  cached?: boolean;
+  modelId?: string;
+  screenshotHash?: string;
+  latencyMs?: number;
+  tokensIn?: number;
+  tokensOut?: number;
+}
+
 export interface BrowserMcpGatewayOptions {
   provider: BrowserProviderPort;
   /** Trusted-layer session helpers (page/context access) backed by the selfhost provider. */
@@ -446,6 +630,15 @@ export interface BrowserMcpGatewayOptions {
     sessionId: string,
     evidence: AuthWallEvidence,
   ) => void | Promise<void>;
+  /**
+   * Issue #112 L3b: on-demand visual adjudicator injected by the selfhost server. Absent means
+   * vision review is unavailable and L3a rules conclusions degrade gracefully without throwing.
+   */
+  adjudicateAuthWall?: (
+    request: AuthWallAdjudicationRequest,
+  ) => Promise<AuthWallAdjudicationResult>;
+  /** Optional timeout override for visual adjudication (defaults to 4000ms). */
+  authWallVisionTimeoutMs?: number;
   /**
    * Device-trust TTL for a normal-case export at step teardown (Issue #57 M5). Defaults to seven
    * days; the control plane passes `SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS` through it.
@@ -665,6 +858,19 @@ interface GatewaySession {
   authWallClearedSignatures?: Set<string>;
   /** Issue #111 L2: total auto-dismiss attempts this session (hard cap 3). */
   authWallDismissCount?: number;
+  /** Issue #112 L3a: one deferred non-strong auth-wall candidate (TTL 120s, pageVersion-bound). */
+  pendingAuthWall?: PendingAuthWallCandidate;
+  /** Issue #112 L3a: consecutive action-failure streak key for `repeated_action_failure`. */
+  actionFailureKey?: string;
+  actionFailureCount?: number;
+  /** Issue #112 L3b: per-session vision cache `(url, screenshotHash)` capped at 32. */
+  authWallVisionCache?: Map<string, AuthWallAdjudicationResult>;
+  /** Issue #112 L3b: per-step / per-session call counters and per-URL timestamps. */
+  authWallVisionStepCalls?: Map<string, number>;
+  authWallVisionTotalCalls?: number;
+  authWallVisionLastAtByUrl?: Map<string, number>;
+  /** Issue #112 L3b: set once the provider rejects image input (400/422 unsupported). */
+  authWallVisionUnsupported?: boolean;
   /** Consecutive crash-class tool failures on this page; reset by any non-crash outcome. */
   consecutiveCrashErrors: number;
   /** Set once a crash-class failure proved the renderer/page is dead. */
@@ -685,30 +891,6 @@ type KeyScreenshotKind = 'login_wall' | 'final' | 'failure';
 /** Hard cap on key screenshots per step, so a looping wall cannot flood the store. */
 const KEY_SHOT_MAX_PER_STEP = 3;
 
-/**
- * CSS selectors of sensitive form fields overlaid on every key screenshot (Issue #52 P1-6b)
- * so a typed secret, token or OTP is never persisted in plaintext. `password` inputs and
- * any `input`/`textarea` whose name/id/aria-label marks it as a credential are masked, and so
- * are elements that render a secret value as text (best-effort "container text" masking).
- */
-const SENSITIVE_SCREENSHOT_MASK_SELECTORS: readonly string[] = [
-  'input[type="password"]',
-  'input[autocomplete="one-time-code"]',
-  ...['token', 'secret', 'key', 'otp', 'code', 'pass'].flatMap((needle) => [
-    `input[name*="${needle}" i]`,
-    `input[id*="${needle}" i]`,
-    `input[aria-label*="${needle}" i]`,
-    `textarea[name*="${needle}" i]`,
-    `textarea[id*="${needle}" i]`,
-    `textarea[aria-label*="${needle}" i]`,
-  ]),
-  // Elements that *display* a credential as text (e.g. <span class="api-key">). Narrower
-  // needles than the form fields above so unrelated UI (a "keyboard" panel, etc.) is not blanked.
-  ...['token', 'secret', 'api-key', 'apikey', 'otp', 'credential'].flatMap((needle) => [
-    `[class*="${needle}" i]`,
-    `[id*="${needle}" i]`,
-  ]),
-];
 
 interface PendingInterruption {
   kind: BrowserCheckpointKind | 'operator_takeover';
@@ -794,6 +976,13 @@ interface GatewayProviderExtras {
    * Optional so fakes/older providers fall back to the snapshot path.
    */
   detectAuthWallForSession?(sessionId: string): Promise<SelfhostBrowserSnapshot['authWall'] | null>;
+  /**
+   * Issue #112 L3b: masked viewport JPEG for visual adjudication (never persisted to disk).
+   * Optional so fakes/older providers degrade to rules-only without throwing.
+   */
+  screenshotForAdjudication?(
+    sessionId: string,
+  ): Promise<{ base64: string; mimeType: string }>;
   /** Record user activity so the provider does not reap an attended session (touch). */
   noteUserActivity?(sessionId: string): void;
   injectState(
@@ -2306,6 +2495,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   function bumpPageVersion(session: GatewaySession): void {
     session.pageVersion += 1;
     session.lastCaptures.clear();
+    session.pendingAuthWall = undefined;
+    session.actionFailureKey = undefined;
+    session.actionFailureCount = 0;
   }
 
   /** Short Chinese anti-duplicate hint; deliberately carries no sandbox path (unknown here). */
@@ -3296,17 +3488,21 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return `${authWall.kind}|${authWall.confidence ?? ''}|${descriptor}|${url}`;
   }
 
-  // The contract sanitizer only keeps a closed reason enum, so map our internal reason codes.
+  // The contract sanitizer keeps the full closed dismiss-reason vocabulary (Issue #112).
   const AUTH_WALL_REASON_MAP: Record<string, string> = {
-    unsafe_real_wall: 'not_allowed',
-    already_attempted: 'other',
-    reappeared: 'other',
+    unsafe_real_wall: 'unsafe_real_wall',
+    already_attempted: 'already_attempted',
+    reappeared: 'reappeared',
     capped: 'other',
     not_allowed: 'not_allowed',
     no_control: 'no_control',
-    same_layer_failed: 'same_layer_failed',
+    same_layer_failed: 'no_same_layer_control',
+    no_same_layer_control: 'no_same_layer_control',
     click_failed: 'click_failed',
     settle_timeout: 'settle_timeout',
+    snapshot_failed: 'snapshot_failed',
+    still_present: 'still_present',
+    changed_kind: 'changed_kind',
     other: 'other',
   };
 
@@ -3332,10 +3528,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return Object.keys(out).length === 0 ? undefined : out;
   }
 
-  /** Merge the detector's candidate segment with the dismiss outcome into a raw evidence object. */
+  interface BuildEvidenceExtras {
+    detector?: AuthWallEvidence['detector'];
+    lazy?: AuthWallEvidence['lazy'];
+    vision?: AuthWallEvidence['vision'];
+    branch?: string;
+  }
+
+  /** Merge the detector's candidate segment with the dismiss/lazy/vision outcome. */
   function buildAuthWallEvidence(
     authWall: NonNullable<SelfhostBrowserSnapshot['authWall']>,
     dismiss?: Partial<AuthWallDismissResult>,
+    extras?: BuildEvidenceExtras,
   ): AuthWallEvidence {
     const candidate = authWall.evidence?.candidate;
     const signals: string[] = [authWall.kind];
@@ -3350,8 +3554,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const evidence: AuthWallEvidence = {
       schemaVersion: 1,
       evaluatedAt: new Date().toISOString(),
-      detector: 'rules',
-      branch: authWall.kind,
+      detector: extras?.detector ?? 'rules',
+      branch: extras?.branch ?? authWall.kind,
       kind: authWall.kind,
       confidence: authWall.confidence ?? 'high',
       signals,
@@ -3359,6 +3563,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     };
     const mapped = dismiss === undefined ? undefined : mapDismissToEvidence(dismiss);
     if (mapped !== undefined) evidence.dismiss = mapped;
+    if (extras?.lazy !== undefined) evidence.lazy = extras.lazy;
+    if (extras?.vision !== undefined) evidence.vision = extras.vision;
     return evidence;
   }
 
@@ -3431,156 +3637,323 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return { cleared: false, polls, lastSnapshot };
   }
 
-  async function resolveAuthWallFlow(
+  interface SafeDismissAttempt {
+    dismissed: Partial<AuthWallDismissResult>;
+    cleared: boolean;
+    afterSnapshot: SelfhostBrowserSnapshot | null;
+    afterWall: AuthWallInfo | null;
+  }
+
+  /**
+   * One safe-dismiss attempt (dedupe + cap + short-poll) shared by the Issue #111 L2 modal flow
+   * and the Issue #112 L3a→L2 interference-overlay clearing loop.
+   */
+  async function runSafeDismissAttempt(
     session: GatewaySession,
-    claims: BrowserMcpTokenClaims,
-    snapshot: SelfhostBrowserSnapshot | null,
-  ): Promise<AuthWallFlow> {
-    if (snapshot === null || snapshot.authWall === undefined) return { kind: 'none' };
-    let current = snapshot;
-    let authWall: SelfhostBrowserSnapshot['authWall'] = snapshot.authWall;
-    let dismissResult: Partial<AuthWallDismissResult> | undefined;
-    const currentUrlEarly = current.url;
-
-    // Issue #111 P0-2: an edge-band `login_modal` (medium confidence + candidate edge) is an L3
-    // hand-off candidate, NOT a wall that may park a human wait — record the sanitised evidence
-    // for observability and let the tool proceed without clicking anything.
-    if (
-      authWall.kind === 'login_modal' &&
-      authWall.confidence === 'medium' &&
-      authWall.evidence?.candidate?.edge !== undefined
-    ) {
-      const edgeEvidence = sanitizeAuthWallEvidence(buildAuthWallEvidence(authWall));
-      await persistAuthWallEvidence(session.sessionId, edgeEvidence);
-      return { kind: 'none' };
-    }
-
-    // Issue #111 L2: auto-dismiss ONLY a non-blocking, no-auth-control `login_modal` (fail-closed
-    // `allowSafeDismiss`) and only after same-layer locate passes. Real walls (any visible
-    // password/QR/SSO, aria-modal, coveredRatio ≥ edge, login-path URL) are rejected as
-    // `unsafe_real_wall` and never clicked. Per-session signature dedupe + a cap prevent loops.
-    if (authWall.kind === 'login_modal') {
-      const gate = allowSafeDismiss(authWall, currentUrlEarly);
-      if (gate.allowed && authWall.closable) {
-        const signature = authWallSignature(authWall, currentUrlEarly ?? '');
-        session.authWallDismissAttempted ??= new Set<string>();
-        session.authWallClearedSignatures ??= new Set<string>();
-        const attempted = session.authWallDismissAttempted;
-        const cleared = session.authWallClearedSignatures;
-        const count = session.authWallDismissCount ?? 0;
-        if (cleared.has(signature)) {
-          dismissResult = {
-            attempted: false,
-            allowed: false,
-            clicked: false,
-            sameLayerVerified: false,
-            outcome: 'skipped',
-            reasonCode: 'reappeared',
-          };
-        } else if (attempted.has(signature)) {
-          dismissResult = {
-            attempted: false,
-            allowed: false,
-            clicked: false,
-            sameLayerVerified: false,
-            outcome: 'skipped',
-            reasonCode: 'already_attempted',
-          };
-        } else if (count >= AUTH_WALL_MAX_AUTO_DISMISS) {
-          dismissResult = {
-            attempted: false,
-            allowed: false,
-            clicked: false,
-            sameLayerVerified: false,
-            outcome: 'skipped',
-            reasonCode: 'capped',
-          };
-        } else {
-          attempted.add(signature);
-          session.authWallDismissCount = count + 1;
-          let detailed: AuthWallDismissResult | undefined;
-          if (typeof extras.dismissAuthWallDetailed === 'function') {
-            detailed = await extras.dismissAuthWallDetailed
-              .call(provider, session.sessionId)
-              .catch(() => undefined);
-          } else if (typeof extras.dismissAuthWall === 'function') {
-            const clicked = await extras.dismissAuthWall
-              .call(provider, session.sessionId)
-              .catch(() => false);
-            detailed = {
-              attempted: true,
-              allowed: true,
-              clicked: clicked === true,
-              clickMode: clicked === true ? 'js' : 'none',
-              sameLayerVerified: clicked === true,
-              outcome: clicked === true ? 'dismissed' : 'failed',
-              ...(clicked === true ? {} : { reasonCode: 'click_failed' }),
-            };
-          }
-          if (detailed !== undefined) dismissResult = detailed;
-          if (dismissResult?.clicked === true) {
-            const poll = await pollAuthWallCleared(session);
-            // Evidence detail shared by the cleared / still-present / timeout outcomes.
-            const baseDetail = {
-              attempts: dismissResult.attempts ?? 1,
-              polls: poll.polls,
-              settleMs: AUTH_WALL_DISMISS_SETTLE_MS,
-            };
-            if (poll.cleared) {
-              let after = poll.lastSnapshot;
-              if (after === null) after = await snapshotForAuthWall(session);
-              if (after !== null && after.authWall === undefined) {
-                cleared.add(signature);
-                current = after;
-                authWall = after.authWall;
-                // The dismissed wall changed the page; the cache belongs to the old state.
-                bumpPageVersion(session);
-                const clearedEvidence = sanitizeAuthWallEvidence(
-                  buildAuthWallEvidence(snapshot.authWall, {
-                    ...dismissResult,
-                    ...baseDetail,
-                    outcome: 'dismissed',
-                  }),
-                );
-                await persistAuthWallEvidence(session.sessionId, clearedEvidence);
-                return { kind: 'cleared', snapshot: current };
-              }
-              // P1-2①: the poll claimed cleared but the secondary snapshot still saw the wall or
-              // failed (null). Withdraw the cleared claim so a re-detection is `already_attempted`
-              // (not `reappeared`), and record the wall still present + its kind.
-              cleared.delete(signature);
-              const afterWall = after?.authWall ?? authWall;
-              if (after !== null) {
-                current = after;
-                if (after.authWall !== undefined) authWall = after.authWall;
-              }
-              dismissResult = {
-                ...dismissResult,
-                ...baseDetail,
-                outcome: 'still_present',
-                ...(afterWall === undefined ? {} : { afterKind: afterWall.kind }),
-              };
-            } else {
-              // P1-2②: poll budget exhausted → explicit `settle_timeout` reason + evidence detail.
-              dismissResult = {
-                ...dismissResult,
-                ...baseDetail,
-                outcome: 'still_present',
-                reasonCode: 'settle_timeout',
-                ...(authWall === undefined ? {} : { afterKind: authWall.kind }),
-              };
-            }
-          }
-        }
-      } else {
-        dismissResult = {
+    authWall: AuthWallInfo,
+    url: string,
+  ): Promise<SafeDismissAttempt> {
+    const signature = authWallSignature(authWall, url);
+    session.authWallDismissAttempted ??= new Set<string>();
+    session.authWallClearedSignatures ??= new Set<string>();
+    const attempted = session.authWallDismissAttempted;
+    const cleared = session.authWallClearedSignatures;
+    const count = session.authWallDismissCount ?? 0;
+    if (cleared.has(signature)) {
+      return {
+        dismissed: {
           attempted: false,
           allowed: false,
           clicked: false,
           sameLayerVerified: false,
           outcome: 'skipped',
-          reasonCode: gate.reasonCode ?? 'not_allowed',
+          reasonCode: 'reappeared',
+        },
+        cleared: false,
+        afterSnapshot: null,
+        afterWall: authWall,
+      };
+    }
+    if (attempted.has(signature)) {
+      return {
+        dismissed: {
+          attempted: false,
+          allowed: false,
+          clicked: false,
+          sameLayerVerified: false,
+          outcome: 'skipped',
+          reasonCode: 'already_attempted',
+        },
+        cleared: false,
+        afterSnapshot: null,
+        afterWall: authWall,
+      };
+    }
+    if (count >= AUTH_WALL_MAX_AUTO_DISMISS) {
+      return {
+        dismissed: {
+          attempted: false,
+          allowed: false,
+          clicked: false,
+          sameLayerVerified: false,
+          outcome: 'skipped',
+          reasonCode: 'capped',
+        },
+        cleared: false,
+        afterSnapshot: null,
+        afterWall: authWall,
+      };
+    }
+    attempted.add(signature);
+    session.authWallDismissCount = count + 1;
+    let detailed: AuthWallDismissResult | undefined;
+    if (typeof extras.dismissAuthWallDetailed === 'function') {
+      detailed = await extras.dismissAuthWallDetailed
+        .call(provider, session.sessionId)
+        .catch(() => undefined);
+    } else if (typeof extras.dismissAuthWall === 'function') {
+      const clicked = await extras.dismissAuthWall
+        .call(provider, session.sessionId)
+        .catch(() => false);
+      detailed = {
+        attempted: true,
+        allowed: true,
+        clicked: clicked === true,
+        clickMode: clicked === true ? 'js' : 'none',
+        sameLayerVerified: clicked === true,
+        outcome: clicked === true ? 'dismissed' : 'failed',
+        ...(clicked === true ? {} : { reasonCode: 'click_failed' }),
+      };
+    }
+    let dismissed: Partial<AuthWallDismissResult> = detailed ?? {
+      attempted: false,
+      allowed: false,
+      clicked: false,
+      sameLayerVerified: false,
+      outcome: 'failed',
+      reasonCode: 'click_failed',
+    };
+    if (dismissed.clicked === true) {
+      const poll = await pollAuthWallCleared(session);
+      const baseDetail = {
+        attempts: dismissed.attempts ?? 1,
+        polls: poll.polls,
+        settleMs: AUTH_WALL_DISMISS_SETTLE_MS,
+      };
+      if (poll.cleared) {
+        let after = poll.lastSnapshot;
+        if (after === null) after = await snapshotForAuthWall(session);
+        if (after !== null && after.authWall === undefined) {
+          cleared.add(signature);
+          return {
+            dismissed: { ...dismissed, ...baseDetail, outcome: 'dismissed' },
+            cleared: true,
+            afterSnapshot: after,
+            afterWall: null,
+          };
+        }
+        cleared.delete(signature);
+        if (after === null) {
+          return {
+            dismissed: {
+              ...dismissed,
+              ...baseDetail,
+              outcome: 'still_present',
+              reasonCode: 'snapshot_failed',
+              afterKind: authWall.kind,
+            },
+            cleared: false,
+            afterSnapshot: null,
+            afterWall: authWall,
+          };
+        }
+        const afterWall = after.authWall ?? authWall;
+        const changedKind = afterWall.kind !== authWall.kind;
+        return {
+          dismissed: {
+            ...dismissed,
+            ...baseDetail,
+            outcome: 'still_present',
+            reasonCode: changedKind ? 'changed_kind' : 'still_present',
+            afterKind: afterWall.kind,
+          },
+          cleared: false,
+          afterSnapshot: after,
+          afterWall,
         };
+      }
+      return {
+        dismissed: {
+          ...dismissed,
+          ...baseDetail,
+          outcome: 'still_present',
+          reasonCode: 'settle_timeout',
+          afterKind: authWall.kind,
+        },
+        cleared: false,
+        afterSnapshot: null,
+        afterWall: authWall,
+      };
+    }
+    return { dismissed, cleared: false, afterSnapshot: null, afterWall: authWall };
+  }
+
+  interface AuthWallDiagnosisContext {
+    triggers: string[];
+    actionFailures?: number;
+    obscuredInteractiveRatio?: number;
+    extractEmpty?: boolean;
+    authCopyMatched?: boolean;
+    detector: 'rules+lazy' | 'rules+vision';
+    vision?: AuthWallEvidence['vision'];
+    dismissResult?: Partial<AuthWallDismissResult>;
+    skipLoginDismiss?: boolean;
+  }
+
+  function lazyFromDiagnosis(ctx: AuthWallDiagnosisContext): AuthWallEvidence['lazy'] {
+    return {
+      deferred: true,
+      triggers: ctx.triggers,
+      candidateTtlMs: AUTH_WALL_PENDING_TTL_MS,
+      ...(ctx.actionFailures === undefined ? {} : { actionFailures: ctx.actionFailures }),
+      ...(ctx.obscuredInteractiveRatio === undefined
+        ? {}
+        : { obscuredInteractiveRatio: ctx.obscuredInteractiveRatio }),
+      ...(ctx.extractEmpty === undefined ? {} : { extractEmpty: ctx.extractEmpty }),
+      ...(ctx.authCopyMatched === undefined ? {} : { authCopyMatched: ctx.authCopyMatched }),
+    };
+  }
+
+  function pendingAuthWallFor(
+    session: GatewaySession,
+    currentUrl?: string,
+  ): PendingAuthWallCandidate | undefined {
+    const pending = session.pendingAuthWall;
+    if (pending === undefined) return undefined;
+    if (pending.expiresAtMs <= Date.now() || pending.pageVersion !== session.pageVersion) {
+      session.pendingAuthWall = undefined;
+      return undefined;
+    }
+    if (
+      currentUrl !== undefined &&
+      currentUrl !== '' &&
+      pending.url !== '' &&
+      pending.url !== currentUrl
+    ) {
+      session.pendingAuthWall = undefined;
+      return undefined;
+    }
+    return pending;
+  }
+
+  function storePendingAuthWall(
+    session: GatewaySession,
+    authWall: AuthWallInfo,
+    url: string,
+  ): PendingAuthWallCandidate {
+    const signature = authWallSignature(authWall, url);
+    const now = Date.now();
+    const existing = session.pendingAuthWall;
+    const keepExisting =
+      existing !== undefined &&
+      existing.signature === signature &&
+      existing.url === url &&
+      existing.pageVersion === session.pageVersion &&
+      existing.expiresAtMs > now;
+    const pending: PendingAuthWallCandidate = keepExisting
+      ? { ...existing, authWall, expiresAtMs: now + AUTH_WALL_PENDING_TTL_MS }
+      : {
+          authWall,
+          signature,
+          url,
+          pageVersion: session.pageVersion,
+          createdAtMs: now,
+          expiresAtMs: now + AUTH_WALL_PENDING_TTL_MS,
+          diagnosisCount: 0,
+          triggers: [],
+        };
+    session.pendingAuthWall = pending;
+    return pending;
+  }
+
+  async function resolveAuthWallFlow(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    snapshot: SelfhostBrowserSnapshot | null,
+    diagnosis?: AuthWallDiagnosisContext,
+  ): Promise<AuthWallFlow> {
+    if (snapshot === null || snapshot.authWall === undefined) return { kind: 'none' };
+    let current = snapshot;
+    let authWall: SelfhostBrowserSnapshot['authWall'] = snapshot.authWall;
+    let dismissResult: Partial<AuthWallDismissResult> | undefined = diagnosis?.dismissResult;
+    const currentUrlEarly = current.url;
+    const urgency = classifyAuthWallUrgency(authWall);
+
+    // Issue #112 L3a: a non-strong wall (edge modal, weak login wall, non-forced QR) is stored as
+    // the single deferred candidate instead of interrupting the task. Real blocking is diagnosed
+    // later only when an action actually fails or extraction/snapshot is obstructed.
+    if (urgency === 'deferred' && diagnosis === undefined) {
+      const pending = storePendingAuthWall(session, authWall, currentUrlEarly ?? '');
+      const lazy: AuthWallEvidence['lazy'] = {
+        deferred: true,
+        triggers: [],
+        candidateTtlMs: AUTH_WALL_PENDING_TTL_MS,
+      };
+      const evidence = sanitizeAuthWallEvidence(
+        buildAuthWallEvidence(authWall, undefined, { detector: 'rules', lazy }),
+      );
+      await persistAuthWallEvidence(session.sessionId, evidence);
+      void pending;
+      return { kind: 'none' };
+    }
+
+    // Issue #111 L2 + #112 L3a→L2: auto-dismiss ONLY a no-auth-control login modal that passed
+    // its fail-closed gate; strong walls use allowSafeDismiss, L3a obstruction clearing passes its
+    // own no-auth-control gate before calling us with `skipLoginDismiss`.
+    if (authWall.kind === 'login_modal' && diagnosis?.skipLoginDismiss !== true) {
+      if (diagnosis !== undefined && urgency === 'deferred' && diagnosis.dismissResult === undefined) {
+        // Vision upgrade path: do not attempt an unrelated dismiss click.
+      } else {
+        const gate = allowSafeDismiss(authWall, currentUrlEarly);
+        if (gate.allowed && authWall.closable) {
+          const attempt = await runSafeDismissAttempt(
+            session,
+            authWall,
+            currentUrlEarly ?? '',
+          );
+          dismissResult = attempt.dismissed;
+          if (attempt.cleared && attempt.afterSnapshot !== null) {
+            current = attempt.afterSnapshot;
+            authWall = attempt.afterSnapshot.authWall;
+            bumpPageVersion(session);
+            const clearedEvidence = sanitizeAuthWallEvidence(
+              buildAuthWallEvidence(snapshot.authWall, dismissResult, {
+                ...(diagnosis === undefined
+                  ? {}
+                  : {
+                      detector: diagnosis.detector,
+                      lazy: lazyFromDiagnosis(diagnosis),
+                      ...(diagnosis.vision === undefined ? {} : { vision: diagnosis.vision }),
+                    }),
+              }),
+            );
+            await persistAuthWallEvidence(session.sessionId, clearedEvidence);
+            return { kind: 'cleared', snapshot: current };
+          }
+          if (attempt.afterSnapshot !== null && attempt.afterWall !== null) {
+            current = attempt.afterSnapshot;
+            authWall = attempt.afterWall;
+          }
+        } else {
+          dismissResult = {
+            attempted: false,
+            allowed: false,
+            clicked: false,
+            sameLayerVerified: false,
+            outcome: 'skipped',
+            reasonCode: gate.reasonCode ?? 'not_allowed',
+          };
+        }
       }
     }
 
@@ -3588,22 +3961,26 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const kind = authWall.kind;
     const signals = authWall.signals;
     const closable = authWall.closable;
-    // Evidence merged from the detector candidate + the dismiss outcome, then sanitised once so it
+    const evidenceExtras: BuildEvidenceExtras =
+      diagnosis === undefined
+        ? {}
+        : {
+            detector: diagnosis.detector,
+            lazy: lazyFromDiagnosis(diagnosis),
+            ...(diagnosis.vision === undefined ? {} : { vision: diagnosis.vision }),
+          };
+    // Evidence merged from the detector candidate + dismiss/outcome, then sanitised once so it
     // can flow to the DB column, the checkpoint and the tool result unchanged.
     const sanitizedEvidence = sanitizeAuthWallEvidence(
-      buildAuthWallEvidence(authWall, dismissResult),
+      buildAuthWallEvidence(authWall, dismissResult, evidenceExtras),
     );
     const currentUrl = current.url;
     const siteDomain = domainFromUrl(currentUrl);
     const profileKey = explicitProfileKey(claims);
 
-    // Issue #57 M5: slider / captcha are human "安全验证" challenges, not login walls. They park
-    // on a dedicated `challenge` checkpoint (amber takeover bar, no auto-solve / no auto-retry)
-    // and resolve with `challenge_solved_trust` / `challenge_solved_once` / `stopped`.
+    // Issue #57 M5: slider / captcha are human "安全验证" challenges, not login walls.
     if (kind === 'slider' || kind === 'captcha') {
-      // R3 P0-4: a LOW-confidence geometric guess must never park an indefinite human wait (an
-      // ordinary carousel / drag card could otherwise deadlock the step). Emit the structured
-      // hint once per URL and let the tool proceed normally.
+      // R3 P0-4: a LOW-confidence geometric guess must never park an indefinite human wait.
       if (authWall.confidence === 'low') {
         const notifyKey = currentUrl ?? '';
         if (session.lowConfidenceChallengeNotified !== notifyKey) {
@@ -3679,17 +4056,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           : result.outcome === 'stopped' || result.outcome === 'aborted'
             ? 'stopped'
             : 'challenge_solved_once';
-      // P2-1: clear the 3s same-URL recheck throttle so the first action after a just-solved
-      // challenge is checked immediately, instead of being blind for 3s.
       session.lastAuthWallCheckAtMs = undefined;
       session.lastAuthWallCheckKey = undefined;
       if (decision === 'challenge_solved_trust') {
-        // R3 P0-5: the operator path (trust-now / interruption-decision) already persisted
-        // `device.<domain>`; the release export must not write a duplicate row.
         session.deviceTrustPersisted = true;
       } else {
-        // R3 P0-5: "仅本次继续" (`challenge_solved_once`) / "放弃等待" (`stopped`) declined to
-        // remember this device; a later normal-looking release must not export trust for it.
         session.suppressDeviceTrustExport = true;
       }
       try {
@@ -3723,16 +4094,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       };
     }
 
-    // Capture the page that tripped the wall before parking, so a later diagnosis can see what
-    // the model saw. Best-effort; deduped to one `login_wall` shot per step.
     await captureKeyShot(session, 'login_wall');
     await persistAuthWallEvidence(session.sessionId, sanitizedEvidence);
-    // P1-2④: surface the plain-Chinese dismiss failure reason on the checkpoint reason / hint.
     const dismissReasonText = authWallDismissReasonZh(dismissResult?.reasonCode);
+    const baseReason = authWallReasonZh(kind);
     const loginReason =
-      dismissReasonText === undefined
-        ? authWallReasonZh(kind)
-        : `${authWallReasonZh(kind)}；${dismissReasonText}`;
+      (diagnosis === undefined ? baseReason : `动作受阻诊断确认页面存在阻断：${baseReason}`) +
+      (dismissReasonText === undefined ? '' : `；${dismissReasonText}`);
     const loginHint =
       dismissReasonText === undefined
         ? authWallHintZh(kind)
@@ -3774,6 +4142,541 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         nextStep: AUTH_WALL_NEXT_STEP,
       }),
     };
+  }
+
+  function pseudoSnapshot(
+    url: string,
+    authWall: AuthWallInfo,
+  ): SelfhostBrowserSnapshot {
+    return {
+      url: url === '' ? 'about:blank' : url,
+      title: '',
+      accessibilityTree: '',
+      elements: [],
+      authWall,
+    } as unknown as SelfhostBrowserSnapshot;
+  }
+
+  async function detectCurrentAuthWallForDiagnosis(session: GatewaySession): Promise<{
+    wall: AuthWallInfo | null;
+    snapshot: SelfhostBrowserSnapshot | null;
+  }> {
+    if (typeof extras.detectAuthWallForSession === 'function') {
+      try {
+        const wall = await extras.detectAuthWallForSession(session.sessionId);
+        return { wall: wall ?? null, snapshot: null };
+      } catch {
+        return { wall: null, snapshot: null };
+      }
+    }
+    const snap = await snapshotForAuthWall(session);
+    return { wall: snap?.authWall ?? null, snapshot: snap };
+  }
+
+  function allowObstructionSafeDismiss(
+    authWall: AuthWallInfo,
+    url: string,
+  ): { allowed: boolean; reasonCode?: string } {
+    if (authWall.kind !== 'login_modal') return { allowed: false, reasonCode: 'unsafe_real_wall' };
+    const candidate = authWall.evidence?.candidate;
+    if (candidate === undefined) return { allowed: false, reasonCode: 'unsafe_real_wall' };
+    if (
+      candidate.hasVisiblePassword === true ||
+      candidate.hasVisibleQr === true ||
+      candidate.hasVisibleSso === true ||
+      candidate.hasVisibleAuthControl === true ||
+      authWallHasVisibleAuthControl(authWall)
+    ) {
+      return { allowed: false, reasonCode: 'unsafe_real_wall' };
+    }
+    if (authWallLooksLoginPath(url)) return { allowed: false, reasonCode: 'unsafe_real_wall' };
+    if (authWall.closable !== true) return { allowed: false, reasonCode: 'no_control' };
+    return { allowed: true };
+  }
+
+  function visionEvidenceFromResult(
+    result: AuthWallAdjudicationResult,
+  ): NonNullable<AuthWallEvidence['vision']> {
+    const state =
+      result.state !== undefined &&
+      ['skipped', 'requested', 'done', 'error', 'unsupported', 'budget'].includes(result.state)
+        ? result.state
+        : result.errorKind === 'unsupported'
+          ? 'unsupported'
+          : result.errorKind === 'timeout' ||
+              result.errorKind === 'model_error' ||
+              result.errorKind === 'parse_error'
+            ? 'error'
+            : 'done';
+    const verdict =
+      result.blocking === 'yes'
+        ? 'wall'
+        : result.blocking === 'no'
+          ? 'no_wall'
+          : 'uncertain';
+    const confidence =
+      result.confidence === 'high' ? 1 : result.confidence === 'medium' ? 0.5 : 0.25;
+    const vision: NonNullable<AuthWallEvidence['vision']> = {
+      requested: result.state !== 'skipped' || result.cached === true,
+      state,
+      verdict,
+      confidence,
+      ...(result.screenshotHash === undefined ? {} : { screenshotHash: result.screenshotHash }),
+      ...(result.modelId === undefined ? {} : { modelId: result.modelId }),
+      ...(result.latencyMs === undefined ? {} : { latencyMs: result.latencyMs }),
+      ...(result.tokensIn === undefined ? {} : { tokensIn: result.tokensIn }),
+      ...(result.tokensOut === undefined ? {} : { tokensOut: result.tokensOut }),
+      ...(result.errorKind === undefined ? {} : { errorKind: result.errorKind }),
+    };
+    return vision;
+  }
+
+  async function adjudicateAuthWallWithVision(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    authWall: AuthWallInfo,
+    url: string,
+  ): Promise<AuthWallAdjudicationResult> {
+    const skipped = (
+      state: AuthWallAdjudicationResult['state'],
+      errorKind?: AuthWallAdjudicationResult['errorKind'],
+      extra: Partial<AuthWallAdjudicationResult> = {},
+    ): AuthWallAdjudicationResult => ({
+      blocking: 'unknown',
+      confidence: 'low',
+      state,
+      ...(errorKind === undefined ? {} : { errorKind }),
+      ...extra,
+    });
+    if (session.authWallVisionUnsupported === true) {
+      return skipped('unsupported', 'unsupported', { unsupportedVision: true });
+    }
+    if (typeof extras.screenshotForAdjudication !== 'function') {
+      return skipped('skipped');
+    }
+    let screenshot: { base64: string; mimeType: string };
+    try {
+      screenshot = await extras.screenshotForAdjudication.call(provider, session.sessionId);
+    } catch {
+      return skipped('error', 'other');
+    }
+    if (typeof screenshot.base64 !== 'string' || screenshot.base64 === '') {
+      return skipped('error', 'other');
+    }
+    const screenshotHash = createHash('sha256')
+      .update(screenshot.base64)
+      .digest('hex')
+      .slice(0, 16);
+    const cache = (session.authWallVisionCache ??= new Map());
+    const cacheKey = `${url}\u0000${screenshotHash}`;
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) return { ...cached, cached: true };
+    const stepKey = `${claims.workspaceId}|${claims.runId}|${claims.nodeId}|${claims.itemKey ?? ''}|${claims.attempt}`;
+    const stepCalls = (session.authWallVisionStepCalls ??= new Map());
+    const stepCount = stepCalls.get(stepKey) ?? 0;
+    const totalCalls = session.authWallVisionTotalCalls ?? 0;
+    if (stepCount >= AUTH_WALL_VISION_MAX_PER_STEP || totalCalls >= AUTH_WALL_VISION_MAX_PER_SESSION) {
+      return skipped('budget', 'budget', { screenshotHash });
+    }
+    const now = Date.now();
+    const lastByUrl = (session.authWallVisionLastAtByUrl ??= new Map());
+    const lastAt = lastByUrl.get(url);
+    if (lastAt !== undefined && now - lastAt < AUTH_WALL_VISION_MIN_INTERVAL_MS) {
+      return skipped('budget', 'budget', { screenshotHash });
+    }
+    if (typeof options.adjudicateAuthWall !== 'function') {
+      return skipped('skipped', undefined, { screenshotHash });
+    }
+    const timeoutMs = Math.max(
+      1,
+      options.authWallVisionTimeoutMs ?? AUTH_WALL_VISION_TIMEOUT_MS,
+    );
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    stepCalls.set(stepKey, stepCount + 1);
+    session.authWallVisionTotalCalls = totalCalls + 1;
+    lastByUrl.set(url, now);
+    let result: AuthWallAdjudicationResult;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(Object.assign(new Error('auth wall vision timeout'), { name: 'TimeoutError' }));
+        }, timeoutMs);
+      });
+      const adjudicatePromise = options.adjudicateAuthWall({
+        sessionId: session.sessionId,
+        stepKey,
+        url,
+        screenshotBase64: screenshot.base64,
+        mimeType: screenshot.mimeType || BROWSER_SCREENSHOT_MIME,
+        screenshotHash,
+        kind: authWall.kind,
+        confidence: authWall.confidence ?? 'medium',
+        ...(authWall.evidence?.candidate?.edge === undefined
+          ? {}
+          : { edge: authWall.evidence.candidate.edge }),
+        ...(authWall.frameUrl === undefined ? {} : { frameUrl: authWall.frameUrl }),
+        signals: authWall.signals,
+        signal: controller.signal,
+        timeoutMs,
+      });
+      const raced = await Promise.race([adjudicatePromise, timeoutPromise]);
+      const raw = raced as Partial<AuthWallAdjudicationResult> | null | undefined;
+      const blocking =
+        raw?.blocking === 'yes' || raw?.blocking === 'no' ? raw.blocking : 'unknown';
+      const confidence =
+        raw?.confidence === 'high' || raw?.confidence === 'medium' ? raw.confidence : 'low';
+      result = {
+        ...(raw ?? {}),
+        blocking,
+        confidence,
+        state: raw?.state ?? 'done',
+        screenshotHash: raw?.screenshotHash ?? screenshotHash,
+      };
+    } catch (error) {
+      const name = error instanceof Error ? error.name : '';
+      let unsupported = false;
+      if (name !== 'TimeoutError' && name !== 'AbortError') {
+        try {
+          unsupported = visionStateForProbeError(error) === 'false';
+        } catch {
+          unsupported = false;
+        }
+      }
+      result =
+        name === 'TimeoutError' || name === 'AbortError'
+          ? {
+              blocking: 'unknown',
+              confidence: 'low',
+              state: 'error',
+              errorKind: 'timeout',
+              screenshotHash,
+            }
+          : unsupported
+            ? {
+                blocking: 'unknown',
+                confidence: 'low',
+                state: 'unsupported',
+                errorKind: 'unsupported',
+                unsupportedVision: true,
+                screenshotHash,
+              }
+            : {
+                blocking: 'unknown',
+                confidence: 'low',
+                state: 'error',
+                errorKind: 'model_error',
+                screenshotHash,
+              };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (
+      result.unsupportedVision === true ||
+      result.errorKind === 'unsupported' ||
+      result.state === 'unsupported'
+    ) {
+      session.authWallVisionUnsupported = true;
+    }
+    if (cache.has(cacheKey)) cache.delete(cacheKey);
+    cache.set(cacheKey, result);
+    while (cache.size > AUTH_WALL_VISION_CACHE_MAX) {
+      const oldest = cache.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    return result;
+  }
+
+  async function diagnoseAuthWallOnBlock(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    trigger:
+      | 'obscured_action'
+      | 'repeated_action_failure'
+      | 'extract_empty'
+      | 'auth_copy'
+      | 'obscured_snapshot',
+    detail: {
+      actionFailures?: number;
+      obscuredInteractiveRatio?: number;
+      extractEmpty?: boolean;
+      authCopyMatched?: boolean;
+      url?: string;
+      snapshot?: SelfhostBrowserSnapshot;
+    } = {},
+  ): Promise<AuthWallFlow> {
+    let currentUrl =
+      detail.url ??
+      (await extras.currentUrl?.(session.sessionId).catch(() => undefined)) ??
+      session.pendingAuthWall?.url ??
+      '';
+    if (currentUrl === '' && detail.snapshot !== undefined) currentUrl = detail.snapshot.url;
+    let pending = pendingAuthWallFor(session, currentUrl === '' ? undefined : currentUrl);
+    let detectedSnapshot: SelfhostBrowserSnapshot | null = detail.snapshot ?? null;
+    let detectedWall: AuthWallInfo | null | undefined = detail.snapshot?.authWall;
+
+    if (pending === undefined && detectedWall === undefined) {
+      const detected = await detectCurrentAuthWallForDiagnosis(session);
+      detectedSnapshot = detected.snapshot;
+      detectedWall = detected.wall ?? undefined;
+    }
+    if (pending === undefined) {
+      if (detectedWall === undefined || detectedWall === null) return { kind: 'none' };
+      if (classifyAuthWallUrgency(detectedWall) === 'strong') {
+        const snap = detectedSnapshot ?? pseudoSnapshot(currentUrl, detectedWall);
+        return await resolveAuthWallFlow(session, claims, snap);
+      }
+      const urlForPending = currentUrl === '' ? (detectedSnapshot?.url ?? '') : currentUrl;
+      pending = storePendingAuthWall(session, detectedWall, urlForPending);
+    }
+
+    const now = Date.now();
+    if (pending.expiresAtMs <= now || pending.pageVersion !== session.pageVersion) {
+      session.pendingAuthWall = undefined;
+      return { kind: 'none' };
+    }
+    if (
+      pending.lastDiagnosisAtMs !== undefined &&
+      pending.lastDiagnosisUrl === currentUrl &&
+      now - pending.lastDiagnosisAtMs < AUTH_WALL_DIAGNOSIS_THROTTLE_MS
+    ) {
+      return { kind: 'none' };
+    }
+    if (pending.diagnosisCount >= AUTH_WALL_MAX_DIAGNOSIS_PER_CANDIDATE) {
+      return { kind: 'none' };
+    }
+    pending.diagnosisCount += 1;
+    pending.lastDiagnosisAtMs = now;
+    pending.lastDiagnosisUrl = currentUrl;
+    if (!pending.triggers.includes(trigger)) pending.triggers.push(trigger);
+
+    let wall: AuthWallInfo = pending.authWall;
+    if (detail.snapshot !== undefined) {
+      if (detail.snapshot.authWall !== undefined) wall = detail.snapshot.authWall;
+    } else if (detectedSnapshot === null) {
+      const detected = await detectCurrentAuthWallForDiagnosis(session);
+      detectedSnapshot = detected.snapshot;
+      if (detected.wall !== null) wall = detected.wall;
+    } else if (detectedSnapshot.authWall !== undefined) {
+      wall = detectedSnapshot.authWall;
+    }
+    pending.authWall = wall;
+    const urgency = classifyAuthWallUrgency(wall);
+    if (urgency === 'strong') {
+      const snap = detectedSnapshot ?? pseudoSnapshot(currentUrl, wall);
+      return await resolveAuthWallFlow(session, claims, snap);
+    }
+    if (urgency === 'none') return { kind: 'none' };
+
+    const baseContext: AuthWallDiagnosisContext = {
+      triggers: [...pending.triggers],
+      ...(detail.actionFailures === undefined ? {} : { actionFailures: detail.actionFailures }),
+      ...(detail.obscuredInteractiveRatio === undefined
+        ? {}
+        : { obscuredInteractiveRatio: detail.obscuredInteractiveRatio }),
+      ...(detail.extractEmpty === undefined ? {} : { extractEmpty: detail.extractEmpty }),
+      ...(detail.authCopyMatched === undefined
+        ? {}
+        : { authCopyMatched: detail.authCopyMatched }),
+      detector: 'rules+lazy',
+    };
+
+    // Issue #112 L3a→L2: a no-auth-control, same-layer-closable interference/promo overlay is
+    // really clicked through the B1 L2 engine and short-polled; failure degrades to a park.
+    if (trigger === 'obscured_action' || trigger === 'obscured_snapshot') {
+      const gate = allowObstructionSafeDismiss(wall, currentUrl);
+      if (gate.allowed) {
+        const attempt = await runSafeDismissAttempt(session, wall, currentUrl);
+        if (attempt.cleared && attempt.afterSnapshot !== null) {
+          const lazy = lazyFromDiagnosis(baseContext);
+          const evidence = sanitizeAuthWallEvidence(
+            buildAuthWallEvidence(wall, attempt.dismissed, {
+              detector: 'rules+lazy',
+              lazy,
+            }),
+          );
+          await persistAuthWallEvidence(session.sessionId, evidence);
+          session.pendingAuthWall = undefined;
+          bumpPageVersion(session);
+          return { kind: 'cleared', snapshot: attempt.afterSnapshot };
+        }
+        const afterWall = attempt.afterWall ?? wall;
+        const dismissedForL3a: Partial<AuthWallDismissResult> =
+          attempt.dismissed.reasonCode === 'settle_timeout'
+            ? { ...attempt.dismissed, reasonCode: 'still_present' }
+            : attempt.dismissed;
+        const context: AuthWallDiagnosisContext = {
+          ...baseContext,
+          dismissResult: dismissedForL3a,
+          skipLoginDismiss: true,
+        };
+        const snap = attempt.afterSnapshot ?? pseudoSnapshot(currentUrl, afterWall);
+        return await resolveAuthWallFlow(session, claims, snap, context);
+      }
+      if (
+        wall.kind === 'login_modal' &&
+        wall.evidence?.candidate !== undefined &&
+        wall.closable !== true &&
+        gate.reasonCode === 'no_control'
+      ) {
+        const context: AuthWallDiagnosisContext = {
+          ...baseContext,
+          dismissResult: {
+            attempted: false,
+            allowed: false,
+            clicked: false,
+            sameLayerVerified: false,
+            outcome: 'skipped',
+            reasonCode: 'no_control',
+          },
+          skipLoginDismiss: true,
+        };
+        return await resolveAuthWallFlow(
+          session,
+          claims,
+          pseudoSnapshot(currentUrl, wall),
+          context,
+        );
+      }
+    }
+
+    // Issue #112 L3b: only high-ambiguity edge candidates reach vision. High-confidence blocking
+    // upgrades to park + `rules+vision`; every other result degrades smoothly without throwing.
+    const supportsVision = effectiveSupportsVision(claims);
+    const ambiguous = shouldAdjudicateWithVision(wall, {
+      supportsVision: 'unknown',
+      url: currentUrl,
+    });
+    const hasAdjudicator = typeof options.adjudicateAuthWall === 'function';
+    if (ambiguous && hasAdjudicator) {
+      const actualEligible = shouldAdjudicateWithVision(wall, {
+        supportsVision,
+        url: currentUrl,
+      });
+      if (actualEligible && session.authWallVisionUnsupported !== true) {
+        const outcome = await adjudicateAuthWallWithVision(session, claims, wall, currentUrl);
+        const visionEvidence = visionEvidenceFromResult(outcome);
+        const lazy = lazyFromDiagnosis(baseContext);
+        if (
+          outcome.state === 'done' &&
+          outcome.blocking === 'yes' &&
+          outcome.confidence === 'high'
+        ) {
+          const context: AuthWallDiagnosisContext = {
+            ...baseContext,
+            detector: 'rules+vision',
+            vision: visionEvidence,
+            skipLoginDismiss: true,
+          };
+          return await resolveAuthWallFlow(
+            session,
+            claims,
+            pseudoSnapshot(currentUrl, wall),
+            context,
+          );
+        }
+        const evidence = sanitizeAuthWallEvidence(
+          buildAuthWallEvidence(wall, undefined, {
+            detector: 'rules+lazy',
+            lazy,
+            vision: visionEvidence,
+          }),
+        );
+        await persistAuthWallEvidence(session.sessionId, evidence);
+        return { kind: 'none' };
+      }
+      // Text-only / unsupported-vision models skip vision and degrade smoothly (no extra park).
+      const evidence = sanitizeAuthWallEvidence(
+        buildAuthWallEvidence(wall, undefined, {
+          detector: 'rules+lazy',
+          lazy: lazyFromDiagnosis(baseContext),
+          vision: { requested: false, state: 'skipped' },
+        }),
+      );
+      await persistAuthWallEvidence(session.sessionId, evidence);
+      return { kind: 'none' };
+    }
+
+    // Rules-only L3a confirmation (no vision available/needed): park with lazy evidence.
+    const context: AuthWallDiagnosisContext = {
+      ...baseContext,
+      detector: 'rules+lazy',
+      skipLoginDismiss: true,
+    };
+    return await resolveAuthWallFlow(session, claims, pseudoSnapshot(currentUrl, wall), context);
+  }
+
+  async function noteActionFailureAndDiagnose(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    toolName: string,
+    reason: string,
+  ): Promise<AuthWallFlow> {
+    const url =
+      (await extras.currentUrl?.(session.sessionId).catch(() => undefined)) ??
+      session.pendingAuthWall?.url ??
+      '';
+    const key = `${session.pageVersion}|${url}`;
+    if (session.actionFailureKey === key) {
+      session.actionFailureCount = (session.actionFailureCount ?? 0) + 1;
+    } else {
+      session.actionFailureKey = key;
+      session.actionFailureCount = 1;
+    }
+    const count = session.actionFailureCount ?? 1;
+    if (reason === 'obscured') {
+      const flow = await diagnoseAuthWallOnBlock(session, claims, 'obscured_action', {
+        actionFailures: count,
+        url,
+      });
+      if (flow.kind !== 'none') return flow;
+    }
+    if (count >= 2 && pendingAuthWallFor(session, url === '' ? undefined : url) !== undefined) {
+      const flow = await diagnoseAuthWallOnBlock(session, claims, 'repeated_action_failure', {
+        actionFailures: count,
+        url,
+      });
+      if (flow.kind !== 'none') return flow;
+    }
+    void toolName;
+    return { kind: 'none' };
+  }
+
+  function noteActionSuccess(session: GatewaySession): void {
+    session.actionFailureKey = undefined;
+    session.actionFailureCount = 0;
+  }
+
+  async function maybeDiagnoseObscuredSnapshot(
+    session: GatewaySession,
+    claims: BrowserMcpTokenClaims,
+    snapshot: SelfhostBrowserSnapshot,
+  ): Promise<AuthWallFlow> {
+    const elements = Array.isArray(snapshot.elements) ? snapshot.elements : [];
+    const inViewport = elements.filter(
+      (element) => element.inViewport === true && element.visible !== false,
+    );
+    if (inViewport.length < 2) return { kind: 'none' };
+    const obscured = inViewport.filter(
+      (element) =>
+        typeof element.obscuredBy === 'string' && element.obscuredBy.trim() !== '',
+    );
+    if (obscured.length < 2) return { kind: 'none' };
+    const ratio = obscured.length / inViewport.length;
+    if (ratio < 0.5) return { kind: 'none' };
+    if (
+      pendingAuthWallFor(session, snapshot.url) === undefined &&
+      snapshot.authWall === undefined
+    ) {
+      return { kind: 'none' };
+    }
+    return diagnoseAuthWallOnBlock(session, claims, 'obscured_snapshot', {
+      obscuredInteractiveRatio: ratio,
+      url: snapshot.url,
+      snapshot,
+    });
   }
 
   async function runTool(
@@ -3860,10 +4763,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
               });
         const wallFlow = await resolveAuthWallFlow(session, claims, snapshot);
         if (wallFlow.kind === 'paused') return wallFlow.result;
-        const effective =
+        const effectiveAfterWall =
           wallFlow.kind === 'cleared'
             ? (wallFlow.snapshot as SelfhostBrowserSnapshot)
             : (snapshot as SelfhostBrowserSnapshot);
+        const snapshotBlockFlow = await maybeDiagnoseObscuredSnapshot(
+          session,
+          claims,
+          effectiveAfterWall,
+        );
+        if (snapshotBlockFlow.kind === 'paused') return snapshotBlockFlow.result;
+        const effective =
+          snapshotBlockFlow.kind === 'cleared'
+            ? (snapshotBlockFlow.snapshot as SelfhostBrowserSnapshot)
+            : effectiveAfterWall;
         const { screenshotBase64, ...rest } = effective;
         // Issue #26: surface tier-sorted truncation so the model knows the cap was hit and
         // that top-layer/off-screen elements were prioritised rather than silently dropped.
@@ -3934,6 +4847,22 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           );
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
+          const { reason } = classifyBrowserActionError(message);
+          const blockFlow = await noteActionFailureAndDiagnose(
+            session,
+            claims,
+            'browser_click_at',
+            reason,
+          );
+          if (blockFlow.kind === 'paused') return blockFlow.result;
+          if (blockFlow.kind === 'cleared') {
+            return toolResult({
+              status: 'cleared',
+              reason: 'overlay_dismissed',
+              message: '已安全关闭遮挡浮层，请重试刚才的操作。',
+              previousFailure: message,
+            });
+          }
           return toolResult(
             {
               status: 'failed',
@@ -3945,6 +4874,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             true,
           );
         }
+        noteActionSuccess(session);
         bumpPageVersion(session);
         const clickAtRecheck = await recheckAuthWallAfterAction(session, claims);
         if (clickAtRecheck.kind === 'paused') return clickAtRecheck.result;
@@ -3982,6 +4912,21 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           // of making the model wait for a 10s actionability timeout or guess a CSS class.
           const message = error instanceof Error ? error.message : String(error);
           const { reason, nextStep } = classifyBrowserActionError(message);
+          const blockFlow = await noteActionFailureAndDiagnose(
+            session,
+            claims,
+            'browser_click',
+            reason,
+          );
+          if (blockFlow.kind === 'paused') return blockFlow.result;
+          if (blockFlow.kind === 'cleared') {
+            return toolResult({
+              status: 'cleared',
+              reason: 'overlay_dismissed',
+              message: '已安全关闭遮挡浮层，请重试刚才的操作。',
+              previousFailure: message,
+            });
+          }
           return toolResult(
             {
               status: 'failed',
@@ -3992,6 +4937,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             true,
           );
         }
+        noteActionSuccess(session);
         bumpPageVersion(session);
         const clickRecheck = await recheckAuthWallAfterAction(session, claims);
         if (clickRecheck.kind === 'paused') return clickRecheck.result;
@@ -4040,8 +4986,24 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           // `{ status, reason, nextStep }` shape as browser_click, instead of a bare throw.
           const message = error instanceof Error ? error.message : String(error);
           const { reason, nextStep } = classifyBrowserActionError(message);
+          const blockFlow = await noteActionFailureAndDiagnose(
+            session,
+            claims,
+            'browser_fill',
+            reason,
+          );
+          if (blockFlow.kind === 'paused') return blockFlow.result;
+          if (blockFlow.kind === 'cleared') {
+            return toolResult({
+              status: 'cleared',
+              reason: 'overlay_dismissed',
+              message: '已安全关闭遮挡浮层，请重试刚才的操作。',
+              previousFailure: message,
+            });
+          }
           return toolResult({ status: 'failed', reason, message, nextStep }, true);
         }
+        noteActionSuccess(session);
         bumpPageVersion(session);
         const fillRecheck = await recheckAuthWallAfterAction(session, claims);
         if (fillRecheck.kind === 'paused') return fillRecheck.result;
@@ -4137,6 +5099,37 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             true,
           );
         }
+        // Issue #112 L3a: restricted auth copy or an empty extraction with a pending candidate
+        // / login-path URL triggers block diagnosis; a legal empty list page never false-alarms.
+        const contentText = typeof result.content === 'string' ? result.content : '';
+        const authCopyMatched = AUTH_WALL_AUTH_COPY_RE.test(contentText);
+        const extractEmpty = contentText.trim() === '';
+        const pendingForExtract = pendingAuthWallFor(
+          session,
+          result.url === '' ? undefined : result.url,
+        );
+        const extractTrigger =
+          authCopyMatched
+            ? 'auth_copy'
+            : extractEmpty && (pendingForExtract !== undefined || authWallLooksLoginPath(result.url))
+              ? 'extract_empty'
+              : undefined;
+        if (extractTrigger !== undefined) {
+          const extractFlow = await diagnoseAuthWallOnBlock(session, claims, extractTrigger, {
+            extractEmpty,
+            authCopyMatched,
+            url: result.url,
+          });
+          if (extractFlow.kind === 'paused') return extractFlow.result;
+          if (extractFlow.kind === 'cleared') {
+            return toolResult({
+              status: 'cleared',
+              reason: 'overlay_dismissed',
+              message: '已安全关闭遮挡浮层，请重新提取页面内容。',
+              url: result.url,
+            });
+          }
+        }
         // Issue #32: deterministic same-page dedup. Identical parameters on the same
         // pageVersion whose returned content hashes the same collapse to a short Chinese
         // hint; changed content (dynamic page, version not advanced) still returns fresh.
@@ -4212,7 +5205,30 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         const modifiers = Array.isArray(args.modifiers)
           ? args.modifiers.filter((entry): entry is string => typeof entry === 'string')
           : undefined;
-        const result = await extras.pressKey.call(provider, session.sessionId, key, modifiers);
+        let result: BrowserActionResult;
+        try {
+          result = await extras.pressKey.call(provider, session.sessionId, key, modifiers);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const { reason, nextStep } = classifyBrowserActionError(message);
+          const blockFlow = await noteActionFailureAndDiagnose(
+            session,
+            claims,
+            'browser_press_key',
+            reason,
+          );
+          if (blockFlow.kind === 'paused') return blockFlow.result;
+          if (blockFlow.kind === 'cleared') {
+            return toolResult({
+              status: 'cleared',
+              reason: 'overlay_dismissed',
+              message: '已安全关闭遮挡浮层，请重试刚才的操作。',
+              previousFailure: message,
+            });
+          }
+          return toolResult({ status: 'failed', reason, message, nextStep }, true);
+        }
+        noteActionSuccess(session);
         bumpPageVersion(session);
         const pressRecheck = await recheckAuthWallAfterAction(session, claims);
         if (pressRecheck.kind === 'paused') return pressRecheck.result;

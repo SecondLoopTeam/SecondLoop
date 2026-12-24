@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { ApiRequestError } from '@secondloop/ui-canvas';
-import { registrableDomain, siteProfileKey } from '@secondloop/core';
+import { registrableDomain, siteProfileKey, type AuthWallEvidence } from '@secondloop/core';
 import {
   abortBrowserCheckpoint,
   createBrowserProfile,
@@ -13,6 +13,7 @@ import {
   submitInterruptionDecision,
   type BrowserLoginSession,
 } from '../api.js';
+import { AuthWallEvidenceSummary } from './AuthWallEvidenceSummary.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { describeBrowserError } from './browser-errors.js';
 import {
@@ -55,6 +56,8 @@ export interface BrowserLoginDrawerProps {
   siteDomain?: string;
   /** Operator-facing hint passed through from `request_human_login`, in plain Chinese. */
   hint?: string;
+  /** Issue #112: desensitised auth-wall evidence summary for this login pause, when present. */
+  authWallEvidence?: AuthWallEvidence;
   /** The step's human label, for the top context strip. */
   stepLabel?: string;
   /** The profile's display name, so the operator knows which account to log into. */
@@ -420,6 +423,12 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         onSave={() => void save()}
         onCancel={cancel}
       />
+
+      {props.authWallEvidence === undefined ? null : (
+        <div className="fixed bottom-6 left-6 z-[76] w-[min(380px,calc(100vw-3rem))]">
+          <AuthWallEvidenceSummary evidence={props.authWallEvidence} />
+        </div>
+      )}
 
       {confirmAbort ? (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">

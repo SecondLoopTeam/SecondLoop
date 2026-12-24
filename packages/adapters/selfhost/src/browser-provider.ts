@@ -929,6 +929,30 @@ export const AUTH_WALL_THRESHOLDS: AuthWallThresholds = {
 };
 
 /**
+ * CSS selectors of sensitive form fields overlaid on every key / adjudication screenshot
+ * (Issue #52 P1-6b / #112 L3b) so a typed secret, token or OTP is never captured in plaintext.
+ * Shared by the gateway's key-shot capture and the provider's `screenshotForAdjudication`.
+ */
+export const SENSITIVE_SCREENSHOT_MASK_SELECTORS: readonly string[] = [
+  'input[type="password"]',
+  'input[autocomplete="one-time-code"]',
+  ...['token', 'secret', 'key', 'otp', 'code', 'pass'].flatMap((needle) => [
+    `input[name*="${needle}" i]`,
+    `input[id*="${needle}" i]`,
+    `input[aria-label*="${needle}" i]`,
+    `textarea[name*="${needle}" i]`,
+    `textarea[id*="${needle}" i]`,
+    `textarea[aria-label*="${needle}" i]`,
+  ]),
+  // Elements that *display* a credential as text (e.g. <span class="api-key">). Narrower
+  // needles than the form fields above so unrelated UI (a "keyboard" panel, etc.) is not blanked.
+  ...['token', 'secret', 'api-key', 'apikey', 'otp', 'credential'].flatMap((needle) => [
+    `[class*="${needle}" i]`,
+    `[id*="${needle}" i]`,
+  ]),
+];
+
+/**
  * Deterministic auth-wall detector (Issue #25 Cap2).
  *
  * Top-level and exportable so Playwright can serialize it into the page *and* unit tests can
@@ -1439,6 +1463,62 @@ export function detectAuthWall(
       ? {}
       : { candidate: candidate as AuthWallEvidence['candidate'] }),
   });
+  // Issue #112: 手机号/短信验证码组合强墙识别（无密码框也算真实认证控件）。国内常见
+  // 登录框只有「手机号/tel 输入框 + 验证码输入框/获取验证码按钮」，不能被当成无认证推广层。
+  const phoneSmsAuthIn = (root: any): { phone: boolean; sms: boolean; getCode: boolean } => {
+    const fields = qsa(root, 'input, textarea');
+    const haystackOfField = (element: any): string =>
+      [
+        element.getAttribute?.('type'),
+        element.getAttribute?.('name'),
+        element.getAttribute?.('id'),
+        element.getAttribute?.('placeholder'),
+        element.getAttribute?.('aria-label'),
+        element.getAttribute?.('autocomplete'),
+        element.getAttribute?.('title'),
+      ]
+        .filter((value) => value !== null && value !== undefined)
+        .join(' ')
+        .toLowerCase();
+    let phone = false;
+    let sms = false;
+    for (const field of fields) {
+      if (!isVisible(field)) continue;
+      const hay = haystackOfField(field);
+      const type = String(field.getAttribute?.('type') ?? '').toLowerCase();
+      if (
+        type === 'tel' ||
+        /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
+          hay,
+        )
+      ) {
+        phone = true;
+      }
+      if (
+        /one-time-code/.test(hay) ||
+        /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
+          hay,
+        )
+      ) {
+        sms = true;
+      }
+    }
+    const getCode = qsa(
+      root,
+      'button, a, [role="button"], input[type="button"], input[type="submit"], span, div',
+    ).some((element) => {
+      if (!isVisible(element)) return false;
+      const label = `${textOf(element)} ${String(element.getAttribute?.('value') ?? '')} ${String(
+        element.getAttribute?.('aria-label') ?? '',
+      )}`.toLowerCase();
+      if (label.length > 80) return false;
+      return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
+        label,
+      );
+    });
+    return { phone, sms, getCode };
+  };
+
   // The first edge-band candidate is kept so a later hard-blocking one still wins.
   let edgeCandidate: AuthWallDetection | null = null;
   for (const container of dialogCandidates) {
@@ -1474,7 +1554,10 @@ export function detectAuthWall(
           String(frame.getAttribute?.('src') ?? '').toLowerCase(),
         );
       });
-    const hasVisibleAuthControl = hasVisiblePassword || hasVisibleQr || hasVisibleSso;
+    const phoneSmsAuth = phoneSmsAuthIn(container);
+    const hasVisiblePhoneSmsAuth = phoneSmsAuth.phone && (phoneSmsAuth.sms || phoneSmsAuth.getCode);
+    const hasVisibleAuthControl =
+      hasVisiblePassword || hasVisibleQr || hasVisibleSso || hasVisiblePhoneSmsAuth;
     const role = String(container.getAttribute?.('role') ?? '');
     const tagName = String(container.tagName ?? '').toLowerCase();
     const style = styleOf(container);
@@ -1493,6 +1576,7 @@ export function detectAuthWall(
       if (hasVisiblePassword) out.push('password-input');
       if (hasVisibleQr) out.push('qr-in-modal');
       if (hasVisibleSso) out.push('sso-in-modal');
+      if (hasVisiblePhoneSmsAuth) out.push('phone-sms-input');
       if (looksDialog) out.push('dialog');
       if (positioned && zIndex >= 50) out.push('high-z-overlay');
       if (closable) out.push('close-control');
@@ -1503,6 +1587,7 @@ export function detectAuthWall(
       if (hasVisiblePassword) out.push('login_form');
       if (hasVisibleQr) out.push('qr');
       if (hasVisibleSso) out.push('sso');
+      if (hasVisiblePhoneSmsAuth) out.push('verification');
       if (ariaModal) out.push('aria_modal');
       if (closable) out.push('overlay');
       return out;
@@ -1541,7 +1626,13 @@ export function detectAuthWall(
         signals: baseSignals(),
         closable,
         confidence: 'high',
-        evidence: evidenceFor('login_modal', 'high', evSignals()),
+        evidence: evidenceFor('login_modal', 'high', evSignals(), {
+          hasVisiblePassword,
+          hasVisibleQr,
+          hasVisibleSso,
+          hasVisibleAuthControl,
+          closable,
+        }),
       };
     }
 
@@ -1628,15 +1719,40 @@ export function detectAuthWall(
       urlText,
     );
   const hasPasswordField = passwordInputs.length > 0;
-  const wallByForm = hasPasswordField && loginWord && bodyShort;
-  const wallByUrlForm = looksLoginUrl && hasPasswordField;
+  const docPhoneSmsAuth = phoneSmsAuthIn(doc);
+  const hasPhoneSmsAuth = docPhoneSmsAuth.phone && (docPhoneSmsAuth.sms || docPhoneSmsAuth.getCode);
+  const hasStrongAuthField = hasPasswordField || hasPhoneSmsAuth;
+  const wallByForm = hasStrongAuthField && loginWord && bodyShort;
+  const wallByUrlForm = looksLoginUrl && hasStrongAuthField;
   const wallByUrlShort = looksLoginUrl && loginButton && bodyShort;
   if (wallByForm || wallByUrlForm || wallByUrlShort) {
     if (looksLoginUrl) signals.push('url:login');
     if (hasPasswordField) signals.push('password-input');
+    if (hasPhoneSmsAuth) signals.push('phone-sms-input');
     if (loginButton) signals.push('login-button');
     if (loginWord) signals.push('login-text');
-    return { kind: 'login_wall', signals, closable: false, confidence: 'medium' };
+    const wallEvidence = evidenceFor(
+      'login_wall',
+      'medium',
+      [
+        'login_wall',
+        'login',
+        ...(hasPasswordField || hasPhoneSmsAuth ? ['login_form'] : []),
+        ...(looksLoginUrl ? ['deferred'] : []),
+      ],
+      {
+        hasVisiblePassword: hasPasswordField,
+        hasVisibleAuthControl: hasStrongAuthField,
+        closable: false,
+      },
+    );
+    return {
+      kind: 'login_wall',
+      signals,
+      closable: false,
+      confidence: 'medium',
+      evidence: wallEvidence,
+    };
   }
 
   return null;
@@ -2438,6 +2554,12 @@ export function allowSafeDismiss(
 }
 
 
+/** The masked JPEG handed to the L3b visual adjudicator (Issue #112). */
+export interface AuthWallAdjudicationScreenshot {
+  base64: string;
+  mimeType: string;
+}
+
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /**
    * What this adapter can actually do (Issue #57 M1). Read by the settings UI and the run
@@ -2561,6 +2683,11 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     sessionId: string,
     options?: BrowserScreenshotOptions,
   ): Promise<BrowserScreenshotResult>;
+  /**
+   * Issue #112 L3b: masked viewport JPEG (q58, max edge 1280) for on-demand visual
+   * adjudication. Reuses `SENSITIVE_SCREENSHOT_MASK_SELECTORS`; never persisted to disk.
+   */
+  screenshotForAdjudication(sessionId: string): Promise<AuthWallAdjudicationScreenshot>;
   /**
    * Controlled normalized-coordinate click (Issue #26). `x`/`y` are 0..1 relative to the
    * current viewport (0,0 top-left); returns no coordinates to the caller.
@@ -6240,6 +6367,38 @@ export function createSelfhostBrowserProvider(
       const record = require(sessionId);
       touch(record);
       return captureScreenshot(record, screenshotOptions);
+    },
+
+    async screenshotForAdjudication(sessionId: string): Promise<AuthWallAdjudicationScreenshot> {
+      const record = require(sessionId);
+      touch(record);
+      const shot = await captureScreenshot(record, {
+        mask: SENSITIVE_SCREENSHOT_MASK_SELECTORS,
+      });
+      let base64 = shot.base64;
+      // The masked path uses Playwright (CDP cannot mask), which does not apply the CDP
+      // capture's max-edge scale; shrink to <=1280px here so adjudication stays cheap and
+      // bounded even on a wide viewport. Any decode failure returns the masked original.
+      try {
+        const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+        const image = await loadImage(Buffer.from(base64, 'base64'));
+        const maxEdge = Math.max(image.width, image.height);
+        if (maxEdge > 1280) {
+          const ratio = 1280 / maxEdge;
+          const width = Math.max(1, Math.round(image.width * ratio));
+          const height = Math.max(1, Math.round(image.height * ratio));
+          const canvas = createCanvas(width, height);
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0, width, height);
+          base64 = Buffer.from(canvas.toBuffer('image/jpeg', 58)).toString('base64');
+        }
+      } catch {
+        // Keep the masked original if decoding/encoding is unavailable.
+      }
+      return {
+        base64,
+        mimeType: shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME,
+      };
     },
 
     async describeTarget(

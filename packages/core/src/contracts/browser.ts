@@ -319,6 +319,10 @@ const AUTH_WALL_SIGNAL_CUES = new Set<string>([
   'extract_empty',
   'obscured',
   'obscured_interactive',
+  'obscured_action',
+  'obscured_snapshot',
+  'repeated_action_failure',
+  'auth_copy',
   'covered',
   'scroll_locked',
   'aria_modal',
@@ -517,6 +521,14 @@ const AUTH_WALL_DISMISS_REASON_VALUES = new Set<string>([
   'confidence_low',
   'unsupported',
   'other',
+  // Issue #111/#112: full safe-dismiss reason vocabulary (whitelisted, never free text).
+  'unsafe_real_wall',
+  'no_same_layer_control',
+  'already_attempted',
+  'snapshot_failed',
+  'still_present',
+  'reappeared',
+  'changed_kind',
 ]);
 
 const AUTH_WALL_VISION_STATE_VALUES = new Set<string>([
@@ -624,34 +636,69 @@ function sanitizeIsoTimestamp(value: unknown): string {
 }
 
 /**
- * A provider model identifier: lowercase alnum segments joined by `.`/`_`/`:`/`-`, containing at
- * least one digit and never a natural-language connector phrase such as `please-log-in`.
+ * Words that make a separator-bearing token read as a natural-language phrase (`please-log-in`,
+ * `sign-in-to-your-account`) instead of a provider model id (`deepseek-chat`, `o1`).
+ */
+const AUTH_WALL_MODEL_PROSE_WORDS = new Set<string>([
+  'please',
+  'the',
+  'this',
+  'that',
+  'your',
+  'you',
+  'to',
+  'in',
+  'on',
+  'of',
+  'for',
+  'with',
+  'from',
+  'and',
+  'or',
+  'is',
+  'are',
+  'be',
+  'my',
+  'me',
+  'log',
+  'sign',
+  'account',
+  'private',
+  'page',
+]);
+
+/**
+ * A provider model identifier: lowercase alnum segments joined by `.`/`_`/`:`/`-` (or a short
+ * single token such as `o1`), never a natural-language connector phrase such as `please-log-in`.
+ * Model ids need not carry a digit (`deepseek-chat`, `deepseek-flash`), so the guard is a prose
+ * word list plus the sensitive-token/contact filters rather than a required version digit.
  */
 function sanitizeModelId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim().toLowerCase();
   if (trimmed.length < 2 || trimmed.length > 64) return undefined;
-  if (!/^[a-z0-9]+(?:[._:-][a-z0-9]+)+$/.test(trimmed)) return undefined;
-  // Real provider model ids carry a version digit; a pure alpha hyphen phrase is prose.
-  if (!/\d/.test(trimmed)) return undefined;
-  if (/^[a-z]{2,}(?:-[a-z]{2,})+$/.test(trimmed)) return undefined;
+  if (/[._:-]/.test(trimmed)) {
+    if (!/^[a-z0-9]+(?:[._:-][a-z0-9]+)+$/.test(trimmed)) return undefined;
+    const segments = trimmed.split(/[._:-]/);
+    if (segments.some((segment) => AUTH_WALL_MODEL_PROSE_WORDS.has(segment))) return undefined;
+  } else {
+    // Single-token ids are limited to short model releases (`o1`, `o3`, `gpt4`) so a password
+    // or prose word such as `hunter2` never slips through.
+    if (!/^[a-z]{1,3}\d{1,3}$/.test(trimmed)) return undefined;
+  }
   if (looksLikeContactOrNumber(trimmed)) return undefined;
   if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
   return trimmed;
 }
 
 /**
- * A screenshot hash: strict hex (md5/sha1/sha256 length) or a long base64url digest, never a
- * natural-language hyphen/underscore phrase. Anything else is dropped.
+ * A screenshot hash: strict hex (md5/sha1/sha256 length). Anything else is dropped; in
+ * particular prose and base64url-looking natural-language phrases are never accepted.
  */
 function sanitizeHashToken(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
-  const isHex = /^[a-fA-F0-9]{16,128}$/.test(trimmed);
-  const isBase64Url = /^[A-Za-z0-9_-]{40,128}$/.test(trimmed);
-  if (!isHex && !isBase64Url) return undefined;
-  // Reject word-connector phrases like `please-log-in-to-your-account`.
-  if (/^[A-Za-z]+(?:[_-][A-Za-z]+){2,}$/.test(trimmed)) return undefined;
+  if (!/^[a-fA-F0-9]{16,128}$/.test(trimmed)) return undefined;
   if (looksLikeContactOrNumber(trimmed)) return undefined;
   if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(trimmed)) return undefined;
   return trimmed;
@@ -666,7 +713,7 @@ function sanitizeCueTokens(raw: unknown, maxChars: number): string[] {
     const cleaned = scrubUrlsInText(entry).trim().toLowerCase();
     if (cleaned === '' || cleaned.length > maxChars) continue;
     if (looksLikeContactOrNumber(cleaned)) continue;
-    if (AUTH_WALL_SENSITIVE_TOKEN_RE.test(cleaned)) continue;
+    if (cleaned !== 'auth_copy' && AUTH_WALL_SENSITIVE_TOKEN_RE.test(cleaned)) continue;
     if (!AUTH_WALL_SIGNAL_CUES.has(cleaned)) continue;
     if (out.includes(cleaned)) continue;
     out.push(cleaned);

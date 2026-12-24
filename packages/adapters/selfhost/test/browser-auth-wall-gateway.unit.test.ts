@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   AuthWallEvidence,
   BrowserCheckpoint,
@@ -7,7 +7,12 @@ import type {
   BrowserSessionHandle,
   BrowserSessionStatus,
 } from '@secondloop/core';
-import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
+import {
+  AUTH_WALL_PENDING_TTL_MS,
+  classifyAuthWallUrgency,
+  createBrowserMcpGateway,
+  shouldAdjudicateWithVision,
+} from '../src/browser-mcp-gateway.js';
 import type { AuthWallDismissResult, SelfhostBrowserSnapshot } from '../src/browser-provider.js';
 
 /**
@@ -136,12 +141,14 @@ function fakeProvider(
   dismissAuthWall(sessionId: string): Promise<boolean>;
   dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
   detectAuthWallForSession?(sessionId: string): Promise<Wall | null>;
+  screenshotForAdjudication(sessionId: string): Promise<{ base64: string; mimeType: string }>;
 } {
   const h = handle();
   const base: BrowserProviderPort & {
     dismissAuthWall(sessionId: string): Promise<boolean>;
     dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
     detectAuthWallForSession?(sessionId: string): Promise<Wall | null>;
+    screenshotForAdjudication(sessionId: string): Promise<{ base64: string; mimeType: string }>;
   } = {
     async createSession() {
       return h;
@@ -191,6 +198,9 @@ function fakeProvider(
     async dismissAuthWall() {
       state.dismissCalls += 1;
       return state.dismissReturns;
+    },
+    async screenshotForAdjudication() {
+      return { base64: 'ZmFrZS1zY3JlZW4=', mimeType: 'image/jpeg' };
     },
   };
   if (state.dismissDetailed !== undefined) {
@@ -520,9 +530,23 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
   };
   const LOGIN_WALL: Wall = {
     kind: 'login_wall',
-    signals: ['login-text'],
+    signals: ['url:login', 'password-input', 'login-text'],
     closable: false,
     confidence: 'medium',
+    evidence: {
+      schemaVersion: 1,
+      evaluatedAt: new Date(0).toISOString(),
+      detector: 'rules',
+      branch: 'login_wall',
+      kind: 'login_wall',
+      confidence: 'medium',
+      signals: ['login_wall', 'login', 'login_form'],
+      candidate: {
+        hasVisiblePassword: true,
+        hasVisibleAuthControl: true,
+        closable: false,
+      },
+    },
   };
 
   function providerWithDetector(
@@ -1083,5 +1107,681 @@ describe('gateway auth-wall flow — failed snapshot poll never clears (Issue #1
     gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
     const { text } = await toolText(await pending);
     expect(text).toContain('settle_timeout');
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Issue #112 L3a + L3b (gateway)
+// ---------------------------------------------------------------------------
+
+function deferredAuthModal(overrides: Partial<Wall> = {}): Wall {
+  const base = safeLoginModal();
+  return {
+    ...base,
+    confidence: 'medium',
+    evidence: {
+      ...base.evidence!,
+      confidence: 'medium',
+      candidate: {
+        ...base.evidence!.candidate!,
+        descriptor: 'div role=dialog',
+        hasVisiblePassword: true,
+        hasVisibleAuthControl: true,
+        coveredRatio: 0.2,
+        viewportRatio: 0.2,
+        edge: 'center',
+      },
+    },
+    ...overrides,
+  };
+}
+
+function deferredObstructionModal(): Wall {
+  const base = safeLoginModal();
+  return {
+    ...base,
+    confidence: 'medium',
+    evidence: { ...base.evidence!, confidence: 'medium' },
+  };
+}
+
+function providerWithObstructedClick(
+  base: BrowserProviderPort,
+  message = '目标元素被上层弹窗或遮罩遮挡',
+): BrowserProviderPort {
+  return {
+    ...base,
+    async click() {
+      throw new Error(message);
+    },
+  } as BrowserProviderPort;
+}
+
+describe('Issue #112 classifyAuthWallUrgency / shouldAdjudicateWithVision', () => {
+  it('parks strong walls immediately and defers weak/edge candidates', () => {
+    expect(classifyAuthWallUrgency(CAPTCHA_WALL)).toBe('strong');
+    expect(
+      classifyAuthWallUrgency({ kind: 'slider', signals: [], closable: false, confidence: 'high' }),
+    ).toBe('strong');
+    expect(classifyAuthWallUrgency({ kind: 'qr', signals: [], closable: false, confidence: 'high' })).toBe(
+      'strong',
+    );
+    expect(classifyAuthWallUrgency(deferredAuthModal())).toBe('deferred');
+    expect(classifyAuthWallUrgency({ kind: 'login_wall', signals: ['login-text'], closable: false, confidence: 'medium' })).toBe(
+      'deferred',
+    );
+    expect(classifyAuthWallUrgency(null)).toBe('none');
+  });
+
+  it('only allows ambiguous edge/frame/canvas candidates through the vision gate', () => {
+    expect(shouldAdjudicateWithVision(CAPTCHA_WALL, { supportsVision: 'true' })).toBe(false);
+    expect(
+      shouldAdjudicateWithVision(
+        { kind: 'slider', signals: [], closable: false, confidence: 'high' },
+        { supportsVision: 'true' },
+      ),
+    ).toBe(false);
+    expect(shouldAdjudicateWithVision(deferredAuthModal(), { supportsVision: 'true' })).toBe(true);
+    expect(shouldAdjudicateWithVision(deferredAuthModal(), { supportsVision: 'false' })).toBe(false);
+    expect(
+      shouldAdjudicateWithVision(REAL_LOGIN_MODAL, { supportsVision: 'true' }),
+    ).toBe(false);
+    expect(
+      shouldAdjudicateWithVision(
+        {
+          kind: 'login_wall',
+          signals: ['frame:auth', 'frame:login-text'],
+          closable: false,
+          confidence: 'medium',
+          frameUrl: 'https://passport.example.com/login',
+        },
+        { supportsVision: 'true' },
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('Issue #112 L3a deferred landing and five block triggers', () => {
+  it('stores a non-strong candidate on landing without parking', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const result = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
+    expect(result.isError).toBe(false);
+    expect(checkpoints).toHaveLength(0);
+    expect(persisted.at(-1)?.lazy?.deferred).toBe(true);
+    expect(AUTH_WALL_PENDING_TTL_MS).toBe(120_000);
+  });
+
+  it('obscured_action triggers diagnosis and parks with lazy evidence', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state)),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pendingClick = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      checkpointKind?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.checkpointKind).toBe('browser_login');
+    expect(live.authWallEvidence?.detector).toBe('rules+lazy');
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('obscured_action');
+    expect(persisted.at(-1)?.lazy?.triggers).toContain('obscured_action');
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pendingClick);
+  });
+
+  it('repeated_action_failure only fires from the second consecutive failure', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state), '目标元素当前不可交互'),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const first = await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+    expect(first.isError).toBe(true);
+    expect(checkpoints).toHaveLength(0);
+    const secondPending = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('repeated_action_failure');
+    expect(live.authWallEvidence?.lazy?.actionFailures).toBe(2);
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await secondPending);
+  });
+
+  it('auth_copy triggers on restricted copy and parks', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const base = fakeProvider(state);
+    const provider = {
+      ...base,
+      async extract() {
+        return { content: '请先登录查看完整内容', truncated: false, url: BASE_SNAPSHOT.url };
+      },
+    } as unknown as BrowserProviderPort;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pending = callTool(gateway, t, 'browser_extract', { mode: 'text' });
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('auth_copy');
+    expect(live.authWallEvidence?.lazy?.authCopyMatched).toBe(true);
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+  });
+
+  it('extract_empty triggers with a pending candidate, but a legal empty page does not', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const base = fakeProvider(state);
+    const provider = {
+      ...base,
+      async extract() {
+        return { content: '   ', truncated: false, url: BASE_SNAPSHOT.url };
+      },
+    } as unknown as BrowserProviderPort;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pending = callTool(gateway, t, 'browser_extract', { mode: 'text' });
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('extract_empty');
+    expect(live.authWallEvidence?.lazy?.extractEmpty).toBe(true);
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+
+    // No candidate + non-login URL: an empty list page never triggers a checkpoint.
+    const cleanState = newState({
+      snapshots: [BASE_SNAPSHOT as SelfhostBrowserSnapshot],
+    });
+    const cleanBase = fakeProvider(cleanState);
+    const cleanProvider = {
+      ...cleanBase,
+      async extract() {
+        return { content: '', truncated: false, url: 'https://example.com/list' };
+      },
+    } as unknown as BrowserProviderPort;
+    const cleanCheckpoints: BrowserCheckpoint[] = [];
+    const cleanGateway = createBrowserMcpGateway({
+      provider: cleanProvider,
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        cleanCheckpoints.push(checkpoint);
+      },
+    });
+    const cleanResult = await toolText(
+      await callTool(cleanGateway, token(cleanGateway), 'browser_extract', { mode: 'text' }),
+    );
+    expect(cleanResult.isError).toBe(false);
+    expect(cleanCheckpoints).toHaveLength(0);
+  });
+
+  it('obscured_snapshot triggers when >=2 in-viewport interactive elements are obscured and ratio >= 0.5', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [
+        {
+          ...BASE_SNAPSHOT,
+          authWall: wall,
+          elements: [
+            {
+              ref: 'e1',
+              role: 'button',
+              name: 'A',
+              tag: 'button',
+              inViewport: true,
+              visible: true,
+              obscuredBy: 'div「登录浮层」',
+            },
+            {
+              ref: 'e2',
+              role: 'button',
+              name: 'B',
+              tag: 'button',
+              inViewport: true,
+              visible: true,
+              obscuredBy: 'div「登录浮层」',
+            },
+          ],
+        } as SelfhostBrowserSnapshot,
+      ],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('obscured_snapshot');
+    expect(live.authWallEvidence?.lazy?.obscuredInteractiveRatio).toBe(1);
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+  });
+});
+
+describe('Issue #112 L3a→L2 interference overlay clearing loop', () => {
+  it('safely clicks the same-layer close control and short-poll clears without parking', async () => {
+    const obstruction = deferredObstructionModal();
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: obstruction } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: '遮挡已清除' } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+      detectSequence: [null],
+    });
+    const detailed: AuthWallDismissResult = {
+      attempted: true,
+      allowed: true,
+      clicked: true,
+      clickMode: 'selector',
+      sameLayerVerified: true,
+      outcome: 'dismissed',
+      controlDescriptor: 'button role=button',
+      attempts: 1,
+    };
+    state.dismissDetailed = detailed;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state)),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const clickResult = await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+    expect(state.dismissCalls).toBe(1);
+    expect(checkpoints).toHaveLength(0);
+    expect(clickResult.isError).toBe(false);
+    expect(clickResult.text).toContain('overlay_dismissed');
+  });
+
+  it('dismiss failure / still present parks safely with still_present and does not click again', async () => {
+    const obstruction = deferredObstructionModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: obstruction } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+      detectSequence: [obstruction],
+    });
+    const detailed: AuthWallDismissResult = {
+      attempted: true,
+      allowed: true,
+      clicked: true,
+      clickMode: 'selector',
+      sameLayerVerified: true,
+      outcome: 'dismissed',
+      attempts: 1,
+    };
+    state.dismissDetailed = detailed;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(state)),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pending = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      checkpointKind?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.checkpointKind).toBe('browser_login');
+    expect(live.authWallEvidence?.dismiss?.reasonCode).toBe('still_present');
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('obscured_action');
+    expect(persisted.at(-1)?.dismiss?.reasonCode).toBe('still_present');
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+  });
+});
+
+describe('Issue #112 L3b visual adjudication via gateway', () => {
+  function gatewayWithVision(options: {
+    state: FakeState;
+    supportsVision?: 'true' | 'false' | 'unknown';
+    timeoutMs?: number;
+    adjudicate: (request: unknown) => Promise<Record<string, unknown>>;
+  }): {
+    gateway: ReturnType<typeof createBrowserMcpGateway>;
+    checkpoints: BrowserCheckpoint[];
+    persisted: AuthWallEvidence[];
+  } {
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: providerWithObstructedClick(fakeProvider(options.state)),
+      signingSecret: SECRET,
+      supportsVision: options.supportsVision ?? 'true',
+      ...(options.timeoutMs === undefined ? {} : { authWallVisionTimeoutMs: options.timeoutMs }),
+      adjudicateAuthWall: async (request) =>
+        (await options.adjudicate(request)) as never,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    return { gateway, checkpoints, persisted };
+  }
+
+  it('high-confidence blocking upgrades the park to detector rules+vision with sanitised vision evidence', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const adjudicatorCalls: unknown[] = [];
+    const { gateway, checkpoints, persisted } = gatewayWithVision({
+      state,
+      adjudicate: async (request) => {
+        adjudicatorCalls.push(request);
+        return {
+          blocking: 'yes',
+          confidence: 'high',
+          reason: '确有登录遮罩',
+          state: 'done',
+          modelId: 'deepseek-chat',
+          latencyMs: 42,
+          tokensIn: 120,
+          tokensOut: 12,
+        };
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    const pending = callTool(gateway, t, 'browser_click', { selector: '#go' });
+    await waitForCheckpoints(checkpoints, 1);
+    expect(adjudicatorCalls).toHaveLength(1);
+    const live = liveCheckpoints(checkpoints)[0] as {
+      checkpointId?: string;
+      checkpointKind?: string;
+      authWallEvidence?: AuthWallEvidence;
+    };
+    expect(live.checkpointKind).toBe('browser_login');
+    expect(live.authWallEvidence?.detector).toBe('rules+vision');
+    expect(live.authWallEvidence?.vision?.state).toBe('done');
+    expect(live.authWallEvidence?.vision?.verdict).toBe('wall');
+    expect(live.authWallEvidence?.vision?.modelId).toBe('deepseek-chat');
+    expect(live.authWallEvidence?.vision?.screenshotHash).toMatch(/^[a-f0-9]{16}$/);
+    expect(live.authWallEvidence?.lazy?.triggers).toContain('obscured_action');
+    expect(persisted.at(-1)?.detector).toBe('rules+vision');
+    gateway.resolveInterruption('sess-auth', live.checkpointId ?? '', 'resumed');
+    await toolText(await pending);
+  });
+
+  it('caches by (url, screenshotHash) so the same frame is never adjudicated twice', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let calls = 0;
+    const { gateway, checkpoints } = gatewayWithVision({
+      state,
+      adjudicate: async () => {
+        calls += 1;
+        return { blocking: 'unknown', confidence: 'low', state: 'done' };
+      },
+    });
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const t = token(gateway);
+      await toolText(await callTool(gateway, t, 'browser_snapshot'));
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      fakeNow += 1_100;
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      expect(checkpoints).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('degrades smoothly for supportsVision=false and timeouts without throwing or parking', async () => {
+    const wall = deferredAuthModal();
+    let calls = 0;
+    const falseState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const falseGateway = gatewayWithVision({
+      state: falseState,
+      supportsVision: 'false',
+      adjudicate: async () => {
+        calls += 1;
+        return { blocking: 'yes', confidence: 'high', state: 'done' };
+      },
+    });
+    const falseToken = token(falseGateway.gateway);
+    await toolText(await callTool(falseGateway.gateway, falseToken, 'browser_snapshot'));
+    const falseResult = await toolText(
+      await callTool(falseGateway.gateway, falseToken, 'browser_click', { selector: '#go' }),
+    );
+    expect(falseResult.isError).toBe(true);
+    expect(calls).toBe(0);
+    expect(falseGateway.checkpoints).toHaveLength(0);
+
+    const timeoutState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    const timeoutGateway = gatewayWithVision({
+      state: timeoutState,
+      timeoutMs: 25,
+      adjudicate: () => new Promise(() => undefined),
+    });
+    const timeoutToken = token(timeoutGateway.gateway);
+    await toolText(await callTool(timeoutGateway.gateway, timeoutToken, 'browser_snapshot'));
+    const timeoutResult = await toolText(
+      await callTool(timeoutGateway.gateway, timeoutToken, 'browser_click', { selector: '#go' }),
+    );
+    expect(timeoutResult.isError).toBe(true);
+    expect(timeoutGateway.checkpoints).toHaveLength(0);
+    expect(timeoutGateway.persisted.at(-1)?.vision?.errorKind).toBe('timeout');
+  });
+
+  it('latches unsupported vision (422 capability rejection) so later diagnoses skip vision', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let calls = 0;
+    const { gateway, checkpoints, persisted } = gatewayWithVision({
+      state,
+      adjudicate: async () => {
+        calls += 1;
+        throw Object.assign(new Error('unsupported image input'), {
+          statusCode: 422,
+          responseBody: 'model does not support image input',
+        });
+      },
+    });
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const t = token(gateway);
+      await toolText(await callTool(gateway, t, 'browser_snapshot'));
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      expect(checkpoints).toHaveLength(0);
+      expect(persisted.at(-1)?.vision?.state).toBe('unsupported');
+      fakeNow += 3_500;
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      expect(checkpoints).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('never calls vision for captcha / slider / strong walls', async () => {
+    let calls = 0;
+    const captchaState = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: CAPTCHA_WALL } as SelfhostBrowserSnapshot],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(captchaState),
+      signingSecret: SECRET,
+      supportsVision: 'true',
+      adjudicateAuthWall: async () => {
+        calls += 1;
+        return { blocking: 'yes', confidence: 'high', state: 'done' };
+      },
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(calls).toBe(0);
+    gateway.resolveInterruption('sess-auth', liveCheckpoints(checkpoints)[0]?.checkpointId ?? '', 'challenge_solved_once');
+    await toolText(await pending);
+  });
+});
+
+describe('Issue #112 L3a diagnosis throttle and per-candidate cap', () => {
+  it('throttles same-URL diagnosis for 1s and caps at 3 diagnostics per candidate', async () => {
+    const wall = deferredAuthModal();
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
+    });
+    let calls = 0;
+    let screenshotCounter = 0;
+    const base = providerWithObstructedClick(fakeProvider(state));
+    const provider = {
+      ...base,
+      async screenshotForAdjudication() {
+        screenshotCounter += 1;
+        return { base64: `c2NyZWVuLQ==${screenshotCounter}`, mimeType: 'image/jpeg' };
+      },
+    } as BrowserProviderPort;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      supportsVision: 'true',
+      adjudicateAuthWall: async () => {
+        calls += 1;
+        return { blocking: 'unknown', confidence: 'low', state: 'done' };
+      },
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      const t = token(gateway);
+      await toolText(await callTool(gateway, t, 'browser_snapshot'));
+      // 1st failure: diagnosis runs once.
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      // 2nd failure within <1s: same-URL throttle blocks both triggers.
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(1);
+      // Advance past the 1s throttle: 2nd and 3rd diagnostics run, then the cap holds.
+      fakeNow += 3_100;
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(2);
+      fakeNow += 3_100;
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(3);
+      fakeNow += 3_100;
+      await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
+      expect(calls).toBe(3);
+      expect(checkpoints).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

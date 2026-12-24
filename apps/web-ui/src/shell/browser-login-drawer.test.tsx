@@ -39,6 +39,7 @@ vi.mock('../api.js', () => ({
 }));
 
 import { ApiRequestError } from '@secondloop/ui-canvas';
+import type { AuthWallEvidence } from '@secondloop/core';
 import { BrowserLoginDrawer } from './BrowserLoginDrawer.js';
 import { escapeScopeDepth } from './modal-escape-scope.js';
 
@@ -314,5 +315,54 @@ describe('unbound profileKey (anonymous run) login', () => {
     });
     expect(apiMocks.resumeBrowserCheckpoint).toHaveBeenCalledWith('run-1', 'step-1', 1);
     expect(onResumed).toHaveBeenCalledWith('run-2');
+  });
+});
+
+
+describe('Issue #112 BrowserLoginDrawer auth-wall evidence summary', () => {
+  it('renders the whitelist Chinese summary only when authWallEvidence is provided', async () => {
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      checkedAt: new Date().toISOString(),
+      ticket: 't1',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t1',
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    const evidence: AuthWallEvidence = {
+      schemaVersion: 1,
+      evaluatedAt: '2026-01-01T00:00:00.000Z',
+      detector: 'rules+lazy',
+      branch: 'login_modal',
+      kind: 'login_modal',
+      confidence: 'medium',
+      signals: ['login'],
+      lazy: { deferred: true, triggers: ['obscured_action'] },
+      dismiss: {
+        attempted: true,
+        clicked: true,
+        outcome: 'still_present',
+        reasonCode: 'still_present',
+      },
+    };
+    const withEvidence = await mount({ authWallEvidence: evidence });
+    expect(withEvidence.container.querySelector('[data-auth-wall-evidence="true"]')).not.toBeNull();
+    expect(withEvidence.container.textContent).toContain('拦截判定摘要');
+    expect(withEvidence.container.textContent).toContain('点击目标被遮挡');
+    expect(withEvidence.container.textContent).toContain('关闭后遮挡仍存在');
+    expect(withEvidence.container.querySelector('dl[aria-label="拦截判定摘要"]')).not.toBeNull();
+    // Existing login controls still work alongside the summary.
+    await act(async () => {
+      buttonByText(withEvidence.container, '我已完成登录，继续运行').click();
+    });
+    await flush();
+
+    apiMocks.issueBrowserLiveViewTicket.mockResolvedValue({
+      checkedAt: new Date().toISOString(),
+      ticket: 't2',
+      embedUrl: '/api/browser/sessions/sess-1/live-view?ticket=t2',
+      expiresAt: new Date(Date.now() + 300_000).toISOString(),
+    });
+    const withoutEvidence = await mount();
+    expect(withoutEvidence.container.querySelector('[data-auth-wall-evidence="true"]')).toBeNull();
+    expect(withoutEvidence.container.textContent).not.toContain('拦截判定摘要');
   });
 });
