@@ -1,6 +1,6 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseSkillManifest } from '@secondloop/skill-runner';
+import { formatSkillFieldKey, parseSkillManifest } from '@secondloop/skill-runner';
 import type { PortSpec, ProvenanceSkill, SkillSummary } from '@secondloop/core';
 import { skillRole } from '@secondloop/core';
 
@@ -146,7 +146,7 @@ function renderPorts(label: 'inputs' | 'outputs', ports: readonly PortSpec[]): s
     if (port.dataType.requiredFields !== undefined) {
       lines.push('      requiredFields:');
       for (const [field, kind] of Object.entries(port.dataType.requiredFields)) {
-        lines.push(`        ${field}: ${kind}`);
+        lines.push(`        ${formatSkillFieldKey(field)}: ${kind}`);
       }
     }
     const constraints = port.dataType.mediaConstraints;

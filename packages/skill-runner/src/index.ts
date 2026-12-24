@@ -1,6 +1,7 @@
 export {
   SKILL_FILE_NAME,
   SkillManifestError,
+  formatSkillFieldKey,
   loadSkillManifest,
   mergeConfigDefaults,
   parseSkillManifest,

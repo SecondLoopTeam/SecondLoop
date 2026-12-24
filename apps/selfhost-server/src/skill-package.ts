@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { MediaKind, PortSpec, SkillRole, StepNode } from '@secondloop/core';
 import { LEGACY_BROWSER_CONFIG_KEYS } from '@secondloop/core';
+import { formatSkillFieldKey } from '@secondloop/skill-runner';
 
 /**
  * Writing a public skill package from a draft-private edit.
@@ -156,7 +157,7 @@ function renderPorts(label: 'inputs' | 'outputs', ports: readonly PortSpec[]): s
     if (port.dataType.requiredFields !== undefined) {
       lines.push('      requiredFields:');
       for (const [field, kind] of Object.entries(port.dataType.requiredFields)) {
-        lines.push(`        ${field}: ${kind}`);
+        lines.push(`        ${formatSkillFieldKey(field)}: ${kind}`);
       }
     }
     const constraints = port.dataType.mediaConstraints;

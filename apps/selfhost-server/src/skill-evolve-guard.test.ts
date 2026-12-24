@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type {
   ArtifactNode,
@@ -7,9 +10,16 @@ import type {
   SkillVariantPackage,
   StepNode,
 } from '@secondloop/core';
-import type { SkillSelfTestRequest, SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
+import {
+  createSelfhostSkillSelfTest,
+  type DockerEngine,
+  type SelfhostSkillSelfTestOptions,
+  type SkillSelfTestRequest,
+  type SkillSelfTestRunner,
+} from '@secondloop/adapters-selfhost';
+import { parseSkillManifest } from '@secondloop/skill-runner';
 import { createWorkbenchStore } from '@secondloop/db';
-import { skillEvolutionProposals } from '@secondloop/db/schema';
+import { runNodeVariantOverrides, skillEvolutionProposals } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import type { Dependencies } from './deps.js';
@@ -18,10 +28,13 @@ import {
   SENSITIVE_ARRAY_HARD_ELEMENTS,
   applyOrStageSkillEvolution,
   bindSkillEvolutionDeps,
+  defaultSelfTestRunner,
   detectOutputContractChanges,
   evaluateSkillEvolutionGates,
+  evaluateStaticGates,
   listSkillEvolutionProposals,
   loadSkillEvolutionProposal,
+  outputsDeclaredBySkillMarkdown,
   type SkillEvolutionCandidate,
 } from './skill-evolve-guard.js';
 import {
@@ -36,16 +49,25 @@ const PORT = (slot: string): PortSpec => ({
   dataType: { media: 'markdown', cardinality: 'single' },
 });
 
+const SKILL_FRONTMATTER = [
+  '---',
+  'name: writer',
+  'description: Writes a short note',
+  'allowedTools:',
+  '  - read_file',
+  '---',
+].join('\n');
+
 function previousPackage(): SkillVariantPackage {
   return {
-    skillMarkdown: '# Writer\n\nWrite a short note.',
+    skillMarkdown: `${SKILL_FRONTMATTER}\n\n# Writer\n\nWrite a short note.`,
     scripts: { 'old.js': "process.stdout.write('old');" },
   };
 }
 
 function proposedPackage(overrides: Partial<SkillVariantPackage> = {}): SkillVariantPackage {
   return {
-    skillMarkdown: '# Writer\n\nWrite a short note, reading any input from stdin.',
+    skillMarkdown: `${SKILL_FRONTMATTER}\n\n# Writer\n\nWrite a short note, reading any input from stdin.`,
     scripts: {
       'collect.js': [
         "const input = require('node:fs').readFileSync(0, 'utf8');",
@@ -243,7 +265,7 @@ describe('evaluateSkillEvolutionGates: gate 2 sensitive / one-time data', () => 
     const mdSecret = await evaluateSkillEvolutionGates(
       candidate({
         proposedVariant: proposedPackage({
-          skillMarkdown: "# Writer\napi_key = 'abcd1234'",
+          skillMarkdown: `${SKILL_FRONTMATTER}\n\n# Writer\napi_key = 'abcd1234'`,
         }),
       }),
       { selfTestRunner: okRunner() },
@@ -499,9 +521,9 @@ describe('evaluateSkillEvolutionGates: gate 2 sensitive / one-time data', () => 
     const script = `const url = ${JSON.stringify(scriptUrl)}; console.log(url);`;
     const result = await evaluateSkillEvolutionGates(
       candidate({
-        previousVariant: { skillMarkdown: '# Writer', scripts: { 'old.js': script } },
+        previousVariant: { skillMarkdown: `${SKILL_FRONTMATTER}\n\n# Writer`, scripts: { 'old.js': script } },
         proposedVariant: {
-          skillMarkdown: '# Writer',
+          skillMarkdown: `${SKILL_FRONTMATTER}\n\n# Writer`,
           scripts: { 'old.js': script, 'collect.js': script },
         },
       }),
@@ -811,6 +833,87 @@ describe('applyOrStageSkillEvolution', () => {
     });
   });
 
+  it('reports a malformed candidate as a structured syntax gate failure, not a raw manifest error', async () => {
+    await withDb(async (db) => {
+      const { deps } = await makeApplyHarness(db);
+      let booted = false;
+      const bad = candidate({
+        proposedVariant: { skillMarkdown: '---\nname writer\n---\n\n# Body', scripts: {} },
+      });
+      try {
+        await applyOrStageSkillEvolution(bad, {
+          deps,
+          selfTestRunner: {
+            async run() {
+              booted = true;
+              throw new Error('gate 3 must not boot');
+            },
+          },
+        });
+        expect.unreachable('expected SkillEvolutionGateError');
+      } catch (error) {
+        expect(error).toBeInstanceOf(SkillEvolutionGateError);
+        expect((error as SkillEvolutionGateError).failures).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              gate: 'syntax',
+              message: expect.stringContaining('frontmatter 解析失败'),
+            }),
+          ]),
+        );
+      }
+      expect(booted).toBe(false);
+    });
+  });
+
+  it('applies a valid candidate when the historical previousVariant is body-only', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(
+        candidate({
+          previousVariant: { skillMarkdown: '# Legacy body only', scripts: { 'old.js': 'old' } },
+        }),
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('applied');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(2);
+    });
+  });
+
+  it('still stages a contract change when the historical previousVariant is body-only', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const markdown = [
+        '---',
+        'name: writer',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: result',
+        '    label: Result',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '---',
+        '',
+        '# Writer',
+      ].join('\n');
+      const result = await applyOrStageSkillEvolution(
+        candidate({
+          previousVariant: { skillMarkdown: '# Legacy body only', scripts: { 'old.js': 'old' } },
+          proposedVariant: { skillMarkdown: markdown, scripts: {} },
+        }),
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('pending');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.summary).toContain('输出契约变更');
+      const draft = await workbench.load('ws-1', 'g-1');
+      expect(draft?.revision).toBe(1);
+      expect(await db.select().from(runNodeVariantOverrides)).toHaveLength(0);
+    });
+  });
+
   it('also works through the locked two-argument signature once deps are bound', async () => {
     await withDb(async (db) => {
       const { deps, workbench } = await makeApplyHarness(db);
@@ -1033,6 +1136,309 @@ describe('applyOrStageSkillEvolution — MCP mount forces proposal-only (Issue #
       expect(result.status).toBe('applied');
       const draft = await workbench.load('ws-1', 'g-1');
       expect(draft?.revision).toBe(2);
+    });
+  });
+});
+
+describe('Gate 1 manifest frontmatter validation', () => {
+  it('rejects an unparsable SKILL.md frontmatter before any container boots', async () => {
+    let booted = false;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: proposedPackage({
+          skillMarkdown: '---\nname writer\ndescription: broken\n---\n\n# Body',
+          scripts: {},
+        }),
+      }),
+      {
+        selfTestRunner: {
+          async run() {
+            booted = true;
+            throw new Error('gate 3 must not boot for an invalid manifest');
+          },
+        },
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(booted).toBe(false);
+    expect(
+      result.failures.some(
+        (failure) =>
+          failure.gate === 'syntax' &&
+          failure.message.includes('候选 SKILL.md frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+  });
+
+  it('accepts a valid manifest carrying path-key requiredFields', async () => {
+    const markdown = [
+      '---',
+      'name: writer',
+      'description: Writes a note',
+      'outputs:',
+      '  - slot: table',
+      '    label: Table',
+      '    required: true',
+      '    dataType:',
+      '      media: json',
+      '      cardinality: single',
+      '      requiredFields:',
+      '        videos[].link: string',
+      '        videos[].likes: number',
+      '---',
+      '',
+      '# Writer',
+    ].join('\n');
+    const result = await evaluateSkillEvolutionGates(
+      candidate({
+        proposedVariant: { skillMarkdown: markdown, scripts: {} },
+      }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(result).toEqual({ ok: true, failures: [] });
+  });
+
+  it('rejects a candidate with no frontmatter while the static path tolerates legacy body-only variants', async () => {
+    let booted = false;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: '# Legacy body only', scripts: {} } }),
+      {
+        selfTestRunner: {
+          async run() {
+            booted = true;
+            throw new Error('gate 3 must not boot without candidate frontmatter');
+          },
+        },
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(booted).toBe(false);
+    expect(
+      result.failures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('缺少 frontmatter'),
+      ),
+    ).toBe(true);
+
+    const legacy = await evaluateStaticGates({ skillMarkdown: '# Legacy body only', scripts: {} });
+    expect(legacy).toEqual([]);
+  });
+
+  it('rejects bad frontmatter on both candidate and static paths', async () => {
+    const bad = '---\nname writer\ndescription: broken\n---\n\n# Body';
+    const candidateResult = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: bad, scripts: {} } }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(candidateResult.ok).toBe(false);
+    expect(
+      candidateResult.failures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+
+    const staticFailures = await evaluateStaticGates({ skillMarkdown: bad, scripts: {} });
+    expect(
+      staticFailures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+  });
+
+  it('rejects the videos[].likes accident on both candidate and static gates', async () => {
+    const markdown = [
+      '---',
+      'name: writer',
+      'description: Writes a note',
+      'outputs:',
+      '  - slot: table',
+      '    label: Table',
+      '    required: true',
+      '    dataType:',
+      '      media: json',
+      '      cardinality: single',
+      '      requiredFields:',
+      '        videos[].likes: number:extra',
+      '---',
+      '',
+      '# Writer',
+    ].join('\n');
+    const candidateResult = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: markdown, scripts: {} } }),
+      { selfTestRunner: okRunner() },
+    );
+    expect(candidateResult.ok).toBe(false);
+    expect(
+      candidateResult.failures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+
+    const staticFailures = await evaluateStaticGates({ skillMarkdown: markdown, scripts: {} });
+    expect(
+      staticFailures.some(
+        (failure) => failure.gate === 'syntax' && failure.message.includes('frontmatter 解析失败'),
+      ),
+    ).toBe(true);
+  });
+
+  it('does not swallow manifest parse failures in outputsDeclaredBySkillMarkdown', () => {
+    expect(() => outputsDeclaredBySkillMarkdown('# no frontmatter')).toThrowError(
+      /missing YAML frontmatter/,
+    );
+    const valid = ['---', 'name: a', 'description: b', 'outputs: []', '---'].join('\n');
+    expect(outputsDeclaredBySkillMarkdown(valid)).toBeUndefined();
+  });
+});
+
+describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
+  const fakeDocker = (logs: string): DockerEngine =>
+    ({
+      async startContainer() {},
+      async inspectState() {
+        return { running: false, exitCode: 0 };
+      },
+      async logs() {
+        return logs;
+      },
+      async stopContainer() {},
+      async removeContainer() {
+        return true;
+      },
+    }) as unknown as DockerEngine;
+
+  it('fails the package phase for an unparsable SKILL.md before creating a container', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-gate3-invalid-'));
+    let created = 0;
+    try {
+      const runner = createSelfhostSkillSelfTest({
+        docker: fakeDocker(JSON.stringify({ ok: true, checks: [] })),
+        image: 'sandbox:test',
+        socketPath: '/unused',
+        workdirRoot: root,
+        pollIntervalMs: 5,
+        validateSkillMarkdown: (markdown, filePath) => {
+          parseSkillManifest(markdown, filePath);
+        },
+        createContainerWithEntrypoint: async () => {
+          created += 1;
+          return 'container-invalid';
+        },
+      });
+      const result = await runner.run({ skillMarkdown: '# no frontmatter', scripts: {} });
+      expect(result.ok).toBe(false);
+      expect(created).toBe(0);
+      expect(result.checks).toEqual([
+        expect.objectContaining({
+          script: 'SKILL.md',
+          phase: 'package',
+          ok: false,
+          message: expect.stringContaining('SKILL.md frontmatter 解析失败'),
+        }),
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('passes a valid SKILL.md with path-key requiredFields', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-gate3-valid-'));
+    try {
+      const markdown = [
+        '---',
+        'name: writer',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: table',
+        '    label: Table',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '      requiredFields:',
+        '        videos[].link: string',
+        '---',
+        '',
+        '# Writer',
+      ].join('\n');
+      const runner = createSelfhostSkillSelfTest({
+        docker: fakeDocker(
+          JSON.stringify({
+            ok: true,
+            checks: [{ script: 'SKILL.md', phase: 'package', ok: true }],
+          }),
+        ),
+        image: 'sandbox:test',
+        socketPath: '/unused',
+        workdirRoot: root,
+        pollIntervalMs: 5,
+        validateSkillMarkdown: (markdownToParse, filePath) => {
+          parseSkillManifest(markdownToParse, filePath);
+        },
+        createContainerWithEntrypoint: async () => 'container-valid',
+      });
+      const result = await runner.run({ skillMarkdown: markdown, scripts: {} });
+      expect(result.ok).toBe(true);
+      expect(result.checks.some((check) => check.phase === 'package' && check.ok)).toBe(true);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('defaultSelfTestRunner injects the real parseSkillManifest validator', () => {
+    const captured: SelfhostSkillSelfTestOptions[] = [];
+    const fake: SkillSelfTestRunner = {
+      async run() {
+        return { ok: true, exitCode: 0, timedOut: false, durationMs: 0, stdout: '', stderr: '', checks: [] };
+      },
+    };
+    const runner = defaultSelfTestRunner({}, (options) => {
+      captured.push(options);
+      return fake;
+    });
+    expect(runner).toBe(fake);
+    const validate = captured[0]?.validateSkillMarkdown;
+    expect(validate).toBeDefined();
+    expect(() => validate?.('# no frontmatter', 'SKILL.md')).toThrowError(
+      /missing YAML frontmatter/,
+    );
+    expect(() =>
+      validate?.(['---', 'name: a', 'description: b', '---'].join('\n'), 'SKILL.md'),
+    ).not.toThrow();
+  });
+});
+
+describe('applyOrStageSkillEvolution: failed/timed_out source never applies silently', () => {
+  it.each(['failed', 'timed_out'] as const)(
+    'stages a %s-derived candidate as pending without touching the draft or applying a variant',
+    async (sourceOutcome) => {
+      await withDb(async (db) => {
+        const { deps, workbench } = await makeApplyHarness(db);
+        const result = await applyOrStageSkillEvolution(candidate({ sourceOutcome }), {
+          deps,
+          selfTestRunner: okRunner(),
+        });
+        expect(result.status).toBe('pending');
+        const draft = await workbench.load('ws-1', 'g-1');
+        expect(draft?.revision).toBe(1);
+        const node = draft?.graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+        expect(node.skillRef?.variant?.skillMarkdown).toBe(previousPackage().skillMarkdown);
+        const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+        expect(row?.status).toBe('pending');
+        expect(row?.summary).toContain('待确认');
+        expect(row?.summary).toContain(sourceOutcome === 'timed_out' ? '超时' : '失败');
+      });
+    },
+  );
+
+  it('still applies immediately for a succeeded source run', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate({ sourceOutcome: 'succeeded' }), {
+        deps,
+        selfTestRunner: okRunner(),
+      });
+      expect(result.status).toBe('applied');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(2);
     });
   });
 });

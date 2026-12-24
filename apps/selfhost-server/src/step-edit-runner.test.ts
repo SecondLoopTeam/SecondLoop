@@ -35,7 +35,7 @@ function testDatabaseUrl(): string {
 }
 
 async function loadStepEditDdl(): Promise<string[]> {
-  const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql'];
+  const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql', '0029_interaction_cards_and_failure_diagnosis.sql'];
   const chunks = await Promise.all(
     files.map((file) =>
       readFile(new URL(`../../../packages/db/migrations/${file}`, import.meta.url), 'utf8'),

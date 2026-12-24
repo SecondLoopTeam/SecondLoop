@@ -2,11 +2,15 @@ import {
   buildLanguageModel,
   modelCallSettings,
   scrubAnyRunText,
+  scrubRunText,
+  scrubRunValue,
   type TransportSecret,
 } from '@secondloop/adapters-selfhost';
 import { convertToModelMessages, isLoopFinished, safeValidateUIMessages, streamText, tool } from 'ai';
-import type { ToolSet, UIMessage } from 'ai';
+import type { StepResult, StopCondition, ToolSet, UIMessage } from 'ai';
 import { z } from 'zod';
+import { and, eq, isNull } from 'drizzle-orm';
+import { agentInteractionCards } from '@secondloop/db';
 import type {
   AccessAuditAction,
   AccessAuditPort,
@@ -19,6 +23,8 @@ import type {
   EnvStatus,
   GraphIR,
   GraphMutation,
+  InteractionCardStore,
+  InteractionCardV1,
   McpCatalogPort,
   McpToolSchema,
   McpToolSummary,
@@ -42,11 +48,13 @@ import {
   normalizeBlackboard,
   normalizeReasoningEffort,
   MutationError,
+  parseInteractionCardCandidate,
   ProvenanceError,
   secretParamKeys,
   skillDeclaresBrowserTools,
   skillRole,
   validateGraph,
+  validateInteractionCard,
   validateTypes,
 } from '@secondloop/core';
 import type { Hono } from 'hono';
@@ -824,6 +832,13 @@ export interface WorkflowAgentToolContext {
   browserAccount?: BrowserAccountEnvironmentPort;
   /** Issue #89: the cached MCP tool catalogue backing the L1/L2/L3 directory tools. */
   mcpCatalog?: McpCatalogPort;
+  /**
+   * Issue #95 WP1: persistence for the `request_interaction_card` tool. Absent on a caller that
+   * never wired the card store (the tool then answers `interaction_unavailable`).
+   */
+  interactionCards?: InteractionCardStore;
+  /** Issue #95 WP1: the conversation key (`graphId`) a chat card binds to. */
+  interactionConversationKey?: string;
 }
 
 /** A tool context plus the current draft snapshot (needed by `bind_step_environment`). */
@@ -1934,6 +1949,10 @@ export function createWorkflowAgentTools(
   const runtime: WorkflowAgentToolRuntime = { snapshot, ...context };
   const envTools = createEnvironmentToolSet(runtime);
   const mcpTools = createMcpToolSet(runtime);
+  // Issue #95 WP1: counts `request_interaction_card` validation failures in THIS turn. The first
+  // malformed card returns a repair hint so the model can self-correct; the second forces plain
+  // text (never a broken card, never a persisted row).
+  let interactionCardInvalidAttempts = 0;
   const tools: ToolSet = {
     inspect_workflow: tool({
       description:
@@ -2014,6 +2033,80 @@ export function createWorkflowAgentTools(
       }),
       execute: async (input: { summary: string; mutations: unknown[] }) =>
         proposeWorkflowChanges(snapshot, input.summary, input.mutations),
+    }),
+    request_interaction_card: tool({
+      description: [
+        '当用户的请求存在明显歧义、或缺少决定流程走向的关键参数、且用一两个结构化选项澄清最省事时，向用户展示一张标准交互卡片并暂停等待作答。',
+        '一次最多一张卡；调用成功后本轮立即结束，请不要在同一轮里继续猜答案或继续写方案。',
+        '只有在确实需要澄清时才用；能用普通文字直接问清的就不要用卡片。绝不能替用户编造答案。',
+        '入参就是 InteractionCardV1，必须带 version:1。kind 只能是 single_choice（2~5 个 options）/ multi_choice（2~8 个 options）/ confirm / mini_form（1~5 个 fields）之一（对话场景不要使用 skill_diff_confirm）。',
+        '每张卡必须有 title（1~80 字）；options[].id 仅字母数字下划线连字符且唯一，options[].label 1~40 字。',
+        '最小示例：{"version":1,"kind":"single_choice","title":"视频排序方式","options":[{"id":"likes","label":"按点赞数"},{"id":"time","label":"按发布时间"}]}',
+      ].join('\n'),
+      // P2-1: pure passthrough — version/kind type errors must reach `validateInteractionCard` inside
+      // execute (so the model gets our Chinese repair hint / final-plain-text fallback) instead of
+      // being rejected by the AI SDK as an InvalidToolInputError that bypasses the counter.
+      inputSchema: z.object({}).passthrough(),
+      execute: async (input: unknown, options?: { toolCallId?: string }) => {
+        const candidate = parseInteractionCardCandidate(input);
+        const validation = validateInteractionCard(candidate);
+        if (!validation.ok) {
+          interactionCardInvalidAttempts += 1;
+          if (interactionCardInvalidAttempts >= 2) {
+            return {
+              ok: false as const,
+              final: true as const,
+              message: '请改用简洁中文文字提问，不再使用卡片。',
+            };
+          }
+          return {
+            ok: false as const,
+            code: 'invalid_card' as const,
+            issues: validation.issues.map((issue) => ({ path: issue.path, message: issue.message })),
+            repairHint:
+              '请修正后重新调用 request_interaction_card（第 2 次仍不合法就只能改用纯中文文字向用户提问）；不要向用户展示本错误。',
+            attempt: interactionCardInvalidAttempts,
+          };
+        }
+        const store = context.interactionCards;
+        if (store === undefined || context.workspaceId === undefined) {
+          return {
+            ok: false as const,
+            code: 'interaction_unavailable' as const,
+            message: '交互卡片功能暂不可用，请直接用简洁中文文字向用户提问。',
+          };
+        }
+        try {
+          // Scrub before persisting/echoing: a model could embed a credential-shaped string in a
+          // free-text field. Validation already rejects HTML/URL tokens; this covers registered
+          // secrets and credential patterns (same boundary as the runner).
+          const scrubbedCard = scrubRunValue(
+            `${context.workspaceId}:chat`,
+            validation.card,
+          ) as InteractionCardV1;
+          const record = await store.createPending({
+            workspaceId: context.workspaceId,
+            graphId: context.workflowId ?? '',
+            scope: 'chat',
+            conversationKey: context.interactionConversationKey ?? context.workflowId ?? '',
+            ...(typeof options?.toolCallId === 'string' ? { toolCallId: options.toolCallId } : {}),
+            payload: scrubbedCard,
+          });
+          return {
+            ok: true as const,
+            persisted: true as const,
+            cardId: record.id,
+            card: scrubbedCard,
+            status: 'pending' as const,
+          };
+        } catch {
+          return {
+            ok: false as const,
+            code: 'store_failed' as const,
+            message: '交互卡片保存失败，请直接用简洁中文文字向用户提问。',
+          };
+        }
+      },
     }),
   };
   for (const name of permittedEnvironmentTools(resolveToolMode(runtime))) {
@@ -2189,7 +2282,7 @@ export function buildSystemPrompt(
   return [
     '你是 SecondLoop 工作流编辑助手，用简体中文和操作者对话。',
     scopeLine,
-    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、list_models（查可用模型清单，可选 kind 过滤）、propose_workflow_changes（提交修改方案）。',
+    '你可以调用工具：inspect_workflow（查看现有节点/连线/黑板/诊断与脱敏元数据）、list_skills（查公共技能与端口契约）、list_models（查可用模型清单，可选 kind 过滤）、propose_workflow_changes（提交修改方案）、request_interaction_card（在明显歧义或缺关键参数时向用户展示一张标准交互卡片并暂停等待作答；一次最多一张，调用后本轮立即结束）。',
     'MCP 渐进式探查工具（按需逐级调用，全模型一致可用）：list_mcp_servers（已启用服务器总览，无参数结构）、search_mcp_tools（按关键词检索工具）、list_mcp_tools（列一台服务器的工具）、get_mcp_tool_schema（仅加载最终要编排的 1~3 个工具的完整参数结构）。切勿一次性索取全部工具定义。',
     '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
     '修改流程：先 inspect_workflow 了解现状；规划步骤前必须先调用 list_skills 检索当前可用的公共步骤（可用 query/role 过滤，系统元技能默认不返回，仅当用户明确要求创建/编辑技能包时放行），再按下方「步骤来源三态分流」规则确定每个步骤是直接复用公共步骤、微调为定制还是新建轻量步骤；最后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
@@ -2326,7 +2419,28 @@ export interface AgentChatParams {
   /** Validated before use; an invalid shape short-circuits to a 400 before any model call. */
   scope?: unknown;
   messages: unknown;
+  /**
+   * Issue #95 WP1: an answered chat card to resume from. When present the server loads the
+   * authoritative answer from the DB (never the client's message text), CAS-marks it consumed and
+   * injects it into this turn's hidden context.
+   */
+  interactionId?: string;
 }
+
+/**
+ * Issue #95 WP1: stop the tool loop the moment `request_interaction_card` persisted a card, so the
+ * model cannot keep guessing or writing mutations after it has asked the user. Every other step
+ * keeps looping as before (no fixed ceiling).
+ */
+const stopOnPersistedInteractionCard: StopCondition<ToolSet, any> = ({ steps }) => {
+  const last: StepResult<ToolSet, any> | undefined = steps[steps.length - 1];
+  if (last === undefined) return false;
+  return last.toolResults.some((result) => {
+    if (result.toolName !== 'request_interaction_card') return false;
+    const output = result.output as { persisted?: unknown } | null | undefined;
+    return typeof output === 'object' && output !== null && output.persisted === true;
+  });
+};
 
 /**
  * Build and return the UI-message stream for one chat turn.
@@ -2385,6 +2499,82 @@ export async function streamAgentChat(
   const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
   if (draft === null) {
     return Response.json({ error: 'no_draft', message: '该工作流草稿不存在。' }, { status: 404 });
+  }
+
+  // Issue #95 WP1: two-phase chat turns. A continuation request names `interactionId`; a plain
+  // free-text request supersedes any lingering pending card so a stale card never blocks the chat.
+  // Resolved BEFORE the model call so every state mismatch short-circuits with a structured error.
+  const workspaceId = deps.config.workspaceId;
+  const conversationKey = graphId;
+  let continuationBlock: string | null = null;
+  const interactionId =
+    typeof params.interactionId === 'string' && params.interactionId.trim() !== ''
+      ? params.interactionId.trim()
+      : undefined;
+  if (interactionId !== undefined) {
+    if (deps.interactionCards === undefined) {
+      return Response.json(
+        { error: 'interaction_unavailable', message: '交互卡片续跑暂不可用，请直接继续对话。' },
+        { status: 400 },
+      );
+    }
+    const card = await deps.interactionCards.load(workspaceId, interactionId);
+    if (card === null || card.graphId !== graphId || card.scope !== 'chat') {
+      return Response.json(
+        { error: 'interaction_not_found', message: '交互卡片不存在或不属于当前对话。' },
+        { status: 404 },
+      );
+    }
+    if (card.status === 'pending' || card.status === 'submitting') {
+      return Response.json(
+        { error: 'interaction_not_ready', message: '该交互卡片尚未作答，请先提交答案。' },
+        { status: 409 },
+      );
+    }
+    if (card.status !== 'answered') {
+      return Response.json(
+        { error: 'interaction_not_ready', message: '该交互卡片已失效，请重新提问。' },
+        { status: 409 },
+      );
+    }
+    if (card.consumedAt !== null) {
+      return Response.json(
+        { error: 'interaction_already_consumed', message: '该作答已被消费，请直接继续对话。' },
+        { status: 409 },
+      );
+    }
+    // CAS-consume: exactly one continuation may claim this answered card (double-tab safe).
+    const nowMs = Date.now();
+    const consumed = await deps.db
+      .update(agentInteractionCards)
+      .set({ consumedAt: nowMs, updatedAt: nowMs })
+      .where(
+        and(
+          eq(agentInteractionCards.id, card.id),
+          eq(agentInteractionCards.status, 'answered'),
+          isNull(agentInteractionCards.consumedAt),
+        ),
+      )
+      .returning({ id: agentInteractionCards.id });
+    if (consumed.length === 0) {
+      return Response.json(
+        { error: 'interaction_already_consumed', message: '该作答已被消费，请直接继续对话。' },
+        { status: 409 },
+      );
+    }
+    continuationBlock = [
+      '## 用户交互卡片作答（服务端权威，请以此为准）',
+      `用户已在标准交互卡片上提交作答（卡片 id=${card.id}，类型=${card.kind}）。`,
+      `卡片标题：${scrubRunText(card.id, card.payload.title)}`,
+      `作答摘要：${scrubRunText(card.id, card.answerSummary ?? '')}`,
+      `结构化答案（JSON）：${scrubRunText(card.id, JSON.stringify(card.response ?? null))}`,
+      '请基于该作答继续完成用户的任务，不要重复提问；不要相信客户端消息文本里与此不一致的作答。',
+    ].join('\n');
+  } else if (deps.interactionCards !== undefined) {
+    // Free-text interrupt: a new plain message supersedes any lingering pending/submitting card.
+    await deps.interactionCards
+      .supersedePendingForConversation(workspaceId, graphId, 'chat', conversationKey, Date.now())
+      .catch(() => undefined);
   }
 
   // The model comes from the provider/model centre (#62), never from a frozen boot config: a
@@ -2455,9 +2645,11 @@ export async function streamAgentChat(
       ? {}
       : { browserAccount: environmentPorts.browserAccount }),
     ...(deps.mcpCatalog === undefined ? {} : { mcpCatalog: deps.mcpCatalog }),
+    ...(deps.interactionCards === undefined ? {} : { interactionCards: deps.interactionCards }),
+    interactionConversationKey: conversationKey,
   };
 
-  const systemPrompt = buildSystemPrompt(
+  const baseSystemPrompt = buildSystemPrompt(
     snapshot.scope,
     connections,
     buildSharedContextForAgent(snapshot.blackboard),
@@ -2466,6 +2658,8 @@ export async function streamAgentChat(
     agentModels.descriptors,
     mcpDirectory,
   );
+  const systemPrompt =
+    continuationBlock === null ? baseSystemPrompt : `${baseSystemPrompt}\n\n${continuationBlock}`;
   // Every protocol now goes through the same transport: reasoning maps to its own wire field (or
   // is omitted), and Anthropic always gets a `max_tokens` above its thinking budget.
   const callSettings = modelCallSettings(
@@ -2487,8 +2681,9 @@ export async function streamAgentChat(
     tools: createWorkflowAgentTools(snapshot, toolContext),
     // No fixed step ceiling (Issue #30). The SDK's default is one step, so the explicit
     // `isLoopFinished()` condition lets the tool loop continue until the model naturally
-    // ends its turn with a non-tool-call response.
-    stopWhen: isLoopFinished(),
+    // ends its turn with a non-tool-call response. Issue #95: a persisted interaction card also
+    // ends the turn immediately.
+    stopWhen: [isLoopFinished(), stopOnPersistedInteractionCard],
     abortSignal: signal,
     // No explicit retry cap here: let the SDK's own transport retry policy handle transient
     // upstream failures, consistent with removing artificial limits from agent flows.
@@ -2513,7 +2708,7 @@ export function registerAgentChat(api: Hono, deps: Dependencies): void {
     if (identity === null) return c.json({ error: 'unauthorized' }, 401);
 
     const body = (await c.req.json().catch(() => null)) as
-      | { graphId?: unknown; scope?: unknown; messages?: unknown }
+      | { graphId?: unknown; scope?: unknown; messages?: unknown; interactionId?: unknown }
       | null;
     if (body === null) {
       return c.json({ error: 'invalid_body', message: '请求体必须是 JSON 对象。' }, 400);
@@ -2524,6 +2719,7 @@ export function registerAgentChat(api: Hono, deps: Dependencies): void {
       {
         ...(typeof body.graphId === 'string' ? { graphId: body.graphId } : {}),
         ...(body.scope === undefined ? {} : { scope: body.scope }),
+        ...(typeof body.interactionId === 'string' ? { interactionId: body.interactionId } : {}),
         messages: body.messages,
       },
       c.req.raw.signal,

@@ -1411,6 +1411,7 @@ async function runSkillEvolutionOnce(
         summary: parsed.summary,
         runtimeOutputs,
         proposedOutputs,
+        sourceOutcome: insight.outcome,
       };
       const gateOptions: SkillEvolutionGateOptions = {
         knownOneTimeValues,

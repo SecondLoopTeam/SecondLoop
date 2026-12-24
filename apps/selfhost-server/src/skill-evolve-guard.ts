@@ -24,6 +24,7 @@ import type {
   SkillEvolutionNodeState,
   SkillEvolutionProposalStatus,
   SkillEvolutionProposalView,
+  SkillRunOutcome,
   SkillVariantOverride,
   SkillVariantPackage,
   StepNode,
@@ -31,6 +32,7 @@ import type {
 import {
   createDockerEngine,
   createSelfhostSkillSelfTest,
+  type SelfhostSkillSelfTestOptions,
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
@@ -52,10 +54,11 @@ import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.
 /**
  * Issue #42 WP6: the four safety gates around Skill evolution and the apply/stage boundary.
  *
- * - Gate 1 (syntax): every added/changed executable script is Node-only: `.js/.mjs/.cjs` is
- *   checked locally with `node --check`, and `.sh` is explicitly rejected (the runtime only
- *   spawns Node). Other extensions are treated as data files and only validated for path
- *   safety / binary NUL bytes. Package byte budgets are enforced here too.
+ * - Gate 1 (syntax): the candidate `SKILL.md` frontmatter must parse via the real
+ *   `parseSkillManifest`, and every added/changed executable script is Node-only:
+ *   `.js/.mjs/.cjs` is checked locally with `node --check`, and `.sh` is explicitly rejected
+ *   (the runtime only spawns Node). Other extensions are treated as data files and only
+ *   validated for path safety / binary NUL bytes. Package byte budgets are enforced here too.
  * - Gate 2 (sensitive / one-time data): the whole package is scanned with `scrubPatterns` and
  *   against the run's known one-time values (`scrubKnownSecrets`), plus heuristics that reject
  *   a script carrying a large inline literal array, an over-long string literal, or a concrete
@@ -94,6 +97,11 @@ export interface SkillEvolutionCandidate {
    * back to the node's own when the variant declares none.
    */
   proposedOutputs?: PortSpec[];
+  /**
+   * Terminal outcome of the source run that produced this candidate. A `failed` or
+   * `timed_out` node is a repair suggestion, never applied silently over the operator's draft.
+   */
+  sourceOutcome?: SkillRunOutcome;
 }
 
 export interface SkillEvolutionGateFailure {
@@ -178,6 +186,8 @@ export interface SkillEvolutionGateOptions {
   gateResult?: SkillEvolutionGateResult;
   /** Real-run replay input for Gate 3 (Issue #68). */
   replay?: SkillEvolutionSelfTestReplay;
+  /** Source run outcome (also accepted on the candidate; engine passes it there). */
+  sourceOutcome?: SkillRunOutcome;
 }
 
 export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
@@ -298,15 +308,47 @@ function runLocalCommand(command: string, args: string[], timeoutMs: number): Pr
 
 const SYNTAX_CHECK_TIMEOUT_MS = 10_000;
 
+export interface SyntaxGateOptions {
+  /**
+   * Evolution candidates must carry a complete, parseable frontmatter. Legacy private
+   * variants and run snapshots may be body-only, so the static write/linkage/accept paths
+   * leave this false and only validate a frontmatter that is actually present.
+   */
+  requireFrontmatter?: boolean;
+}
+
+function hasFrontmatter(skillMarkdown: string): boolean {
+  return (skillMarkdown.split(/\r?\n/u, 1)[0] ?? '').trim() === '---';
+}
+
 /** Gate 1: package structure, byte budgets, path safety and per-language syntax checks. */
 export async function evaluateSyntaxGate(
   proposed: SkillVariantPackage,
   known?: readonly string[],
+  options: SyntaxGateOptions = {},
 ): Promise<SkillEvolutionGateFailure[]> {
   const failures: SkillEvolutionGateFailure[] = [];
   const markdownBytes = Buffer.byteLength(proposed.skillMarkdown, 'utf8');
   let totalBytes = markdownBytes;
   const checkable: Array<{ name: string; source: string }> = [];
+
+  const frontmatterPresent = hasFrontmatter(proposed.skillMarkdown);
+  if (!frontmatterPresent && options.requireFrontmatter === true) {
+    failures.push({
+      gate: 'syntax',
+      message: scrubGateText('候选 SKILL.md 缺少 frontmatter：必须以 "---" 开头', known),
+    });
+  } else if (frontmatterPresent) {
+    try {
+      parseSkillManifest(proposed.skillMarkdown, 'candidate/SKILL.md');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(`候选 SKILL.md frontmatter 解析失败：${detail}`, known),
+      });
+    }
+  }
 
   for (const [name, source] of Object.entries(proposed.scripts)) {
     if (!isSafeScriptPath(name)) {
@@ -686,7 +728,12 @@ export async function evaluateStaticGates(
   return failures;
 }
 
-function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRunner {
+export function defaultSelfTestRunner(
+  opts: SkillEvolutionGateOptions,
+  factory: (
+    options: SelfhostSkillSelfTestOptions,
+  ) => SkillSelfTestRunner = createSelfhostSkillSelfTest,
+): SkillSelfTestRunner {
   const config = opts.deps?.config;
   const socketPath =
     config?.dockerSocketPath ?? process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
@@ -700,12 +747,15 @@ function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRu
           pidsLimit: config.sandboxLimits?.pidsLimit,
         }
       : undefined;
-  return createSelfhostSkillSelfTest({
+  return factory({
     docker: createDockerEngine({ socketPath }),
     socketPath,
     image,
     ...(limits === undefined ? {} : { limits }),
     timeoutMs: SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
+    validateSkillMarkdown: (markdown, filePath) => {
+      parseSkillManifest(markdown, filePath);
+    },
   });
 }
 
@@ -762,7 +812,7 @@ export async function evaluateSkillEvolutionGates(
     manifestChecked: false,
   });
 
-  failures.push(...(await evaluateSyntaxGate(proposed, known)));
+  failures.push(...(await evaluateSyntaxGate(proposed, known, { requireFrontmatter: true })));
   failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
   if (failures.length > 0) {
     return {
@@ -913,6 +963,12 @@ export function contractStagedSummary(summary: string, changes: readonly OutputC
   return `${summary}（输出契约变更已降级待确认：${describeOutputContractChanges(changes)}）`;
 }
 
+/** A failure-derived candidate is always a review suggestion; say why it was not applied. */
+function failureStagedSummary(summary: string, outcome: 'failed' | 'timed_out'): string {
+  const label = outcome === 'timed_out' ? '超时' : '失败';
+  return `${summary}（来源运行${label}，自动优化已降级待确认，不直接覆盖草稿）`;
+}
+
 /**
  * The output ports a candidate's own SKILL.md frontmatter declares, if it declares any.
  *
@@ -924,14 +980,10 @@ export function contractStagedSummary(summary: string, changes: readonly OutputC
 export function outputsDeclaredBySkillMarkdown(
   skillMarkdown: string,
 ): PortSpec[] | undefined {
-  try {
-    const declared = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md').frontmatter.outputs;
-    return declared.length === 0 ? undefined : declared;
-  } catch {
-    // An unparsable markdown is already a syntax-gate failure; the contract guard is not the
-    // place to re-report it, and failing closed here would double-count the same defect.
-    return undefined;
-  }
+  // Parse failures must surface instead of being mistaken for "declares no outputs": swallowing
+  // them would let an unparsable candidate slip through the output-contract comparison.
+  const declared = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md').frontmatter.outputs;
+  return declared.length === 0 ? undefined : declared;
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,14 +1989,38 @@ export async function applyOrStageSkillEvolution(
   // An absent declaration means "keep the variant's ports", so the fallback is what the apply
   // would write; that keeps a candidate that never touches `outputs:` from reporting a change.
   const declarationFallback = candidate.proposedOutputs ?? nodeBefore.outputs;
+  let proposedDeclared: PortSpec[] | undefined;
+  try {
+    proposedDeclared = outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown);
+  } catch (error) {
+    // A caller that supplied an already-ok `gateResult` can still hand us an unparsable
+    // candidate. Report it through the same structured gate channel instead of letting the
+    // manifest exception bypass the apply/stage boundary.
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new SkillEvolutionGateError([
+      {
+        gate: 'syntax',
+        message: scrubGateText(`候选 SKILL.md frontmatter 解析失败：${detail}`, opts.knownOneTimeValues),
+      },
+    ]);
+  }
+  let baselineDeclared: PortSpec[] | undefined;
+  try {
+    baselineDeclared = outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown);
+  } catch {
+    // Legacy body-only snapshots are valid historical data and cannot declare ports. Falling
+    // back to the ports the apply would write keeps the declaration-vs-apply comparison
+    // active: a candidate that rewrites `outputs:` still cannot bypass the frozen contract.
+    baselineDeclared = undefined;
+  }
   const contractChanges = [
     ...detectOutputContractChanges(
       candidate.runtimeOutputs ?? nodeBefore.outputs,
       candidate.proposedOutputs,
     ),
     ...detectOutputContractChanges(
-      outputsDeclaredBySkillMarkdown(snapshotBaseline.skillMarkdown) ?? declarationFallback,
-      outputsDeclaredBySkillMarkdown(proposedVariant.skillMarkdown) ?? declarationFallback,
+      baselineDeclared ?? declarationFallback,
+      proposedDeclared ?? declarationFallback,
     ),
   ];
   if (contractChanges.length > 0) {
@@ -1964,11 +2040,22 @@ export async function applyOrStageSkillEvolution(
     );
   }
 
+  // Gates run after the cheap contract/manual-edit checks: a contract change or an operator
+  // edit is staged pending without paying for Gate 3's container boot. A malformed candidate
+  // markdown is still converted to a structured syntax gate failure above, never a raw throw.
   const gateResult =
     opts.gateResult?.ok === true
       ? opts.gateResult
       : await evaluateSkillEvolutionGates(candidate, opts);
   if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
+
+  // Failure never silently overwrites the operator's draft: a candidate derived from a
+  // `failed`/`timed_out` attempt (i.e. an internal skill/script failure; non-skill noise never
+  // reaches evolution) is staged for explicit review even when every gate passes.
+  const sourceOutcome = candidate.sourceOutcome ?? opts.sourceOutcome;
+  if (sourceOutcome === 'failed' || sourceOutcome === 'timed_out') {
+    return await stagePending(failureStagedSummary(candidate.summary, sourceOutcome));
+  }
 
   // The candidate was derived from the variant as it stood at `expectedBaseRevision`.
   // Applying it on a draft that has since moved would overwrite whatever the operator

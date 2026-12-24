@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — AI 诊断与修复</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-container": "#eeefff",
+            "on-secondary-container": "#007230",
+            "on-error-container": "#93000a",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-low": "#f2f3ff",
+            "background": "#faf8ff",
+            "secondary-fixed": "#7ffc97",
+            "inverse-surface": "#283044",
+            "tertiary-fixed": "#ffdcc3",
+            "primary-fixed-dim": "#b4c5ff",
+            "primary-fixed": "#dbe1ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-container-high": "#e2e7ff",
+            "on-primary": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "outline-variant": "#c3c6d7",
+            "primary": "#004ac6",
+            "primary-container": "#2563eb",
+            "surface-dim": "#d2d9f4",
+            "on-error": "#ffffff",
+            "tertiary-container": "#a65900",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-bright": "#faf8ff",
+            "outline": "#737686",
+            "on-secondary-fixed": "#002109",
+            "on-surface-variant": "#434655",
+            "on-tertiary": "#ffffff",
+            "secondary-fixed-dim": "#62df7d",
+            "secondary-container": "#7cf994",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "inverse-primary": "#b4c5ff",
+            "surface-tint": "#0053db",
+            "on-tertiary-container": "#ffede1",
+            "error-container": "#ffdad6",
+            "on-primary-fixed": "#00174b",
+            "surface-container-lowest": "#ffffff",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-container": "#eaedff",
+            "surface": "#faf8ff",
+            "on-surface": "#131b2e",
+            "surface-variant": "#dae2fd",
+            "error": "#ba1a1a",
+            "secondary": "#006e2d",
+            "tertiary": "#824500",
+            "on-background": "#131b2e",
+            "on-secondary": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"]
+          },
+          "fontSize": {
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md antialiased overflow-hidden h-screen w-screen flex">
+<!-- Left: SecondLoop Workbench Canvas + TopNavBar + Scrim -->
+<div class="relative flex-1 h-full flex flex-col overflow-hidden">
+<!-- TopNavBar (Shared Component) -->
+<header class="bg-surface-container-lowest dark:bg-inverse-surface flex justify-between items-center w-full px-space-lg h-12 z-20 border-b border-outline-variant dark:border-outline shrink-0"><div class="flex items-center gap-2.5"><div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary"><span class="material-symbols-outlined text-[16px]">hub</span></div><span class="text-headline-sm font-headline-sm font-semibold text-on-surface dark:text-inverse-on-surface">SecondLoop</span><span class="text-outline">/</span><span class="text-label-md font-label-md text-on-surface-variant">抖音账号视频点赞采集与导出</span></div><div class="flex items-center gap-2"><span class="px-2 py-0.5 rounded-lg bg-surface-container text-on-surface-variant text-label-sm font-label-sm">草稿 v3</span><button class="h-7 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150">导出</button><button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-95 transition-all duration-150">运行</button></div></header>
+<!-- Dot-Grid Infinite Canvas -->
+<main class="relative flex-1 dot-grid-canvas p-8 overflow-hidden select-none">
+<!-- Workflow Breadcrumb Pill -->
+<div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-container-lowest border border-outline-variant text-label-md font-label-md text-on-surface-variant mb-8">
+<span class="material-symbols-outlined text-[16px] text-primary">account_tree</span>
+<span class="text-on-surface font-semibold">短视频热点采集与归档</span>
+<span class="text-outline">/</span>
+<span class="font-mono-sm text-mono-sm">run_8f92a1</span>
+</div>
+<!-- Node Graph Layout -->
+<div class="flex flex-col items-start gap-8 max-w-2xl ml-12 mt-4">
+<!-- Step 1: Completed -->
+<div class="w-80 bg-surface-container-lowest rounded-xl border border-outline-variant overflow-hidden">
+<div class="h-8 px-3 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-primary">public</span>
+<span class="text-title-md font-title-md text-on-surface">步骤 1 · 打开创作者主页</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-secondary-fixed/50 text-secondary font-mono-sm text-mono-sm"><span class="w-1.5 h-1.5 rounded-full bg-secondary"></span> 已完成</span>
+</div>
+<div class="p-3 flex items-center justify-between text-body-sm font-body-sm text-on-surface-variant">
+<span>URL: creator/feed</span>
+<span class="font-mono-sm text-mono-sm">420ms</span>
+</div>
+</div>
+<!-- Connector Line -->
+<div class="ml-36 -my-8 h-8 w-px bg-outline-variant"></div>
+<!-- Step 2: Failed (Highlighted) -->
+<div class="w-80 bg-surface-container-lowest rounded-xl border-2 border-error overflow-hidden">
+<div class="h-8 px-3 bg-error-container/50 border-b border-error/30 flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-error">error</span>
+<span class="text-title-md font-title-md text-on-surface">步骤 2 · 抓取前 20 条视频点赞</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-error-container text-on-error-container font-mono-sm text-mono-sm"><span class="w-1.5 h-1.5 rounded-full bg-error"></span> 执行失败</span>
+</div>
+<div class="p-3 space-y-2">
+<div class="text-body-sm font-body-sm text-on-error-container bg-error-container/40 px-2 py-1.5 rounded-lg font-mono-sm text-mono-sm">
+              KeyError: 'digg_count' not matched
+            </div>
+<div class="flex items-center justify-between text-body-sm font-body-sm text-on-surface-variant">
+<span>scripts/fetch_videos.py</span>
+<span class="font-mono-sm text-mono-sm">1,180ms</span>
+</div>
+</div>
+</div>
+<!-- Connector Line -->
+<div class="ml-36 -my-8 h-8 w-px bg-outline-variant"></div>
+<!-- Step 3: Pending -->
+<div class="w-80 bg-surface-container-lowest rounded-xl border border-outline-variant opacity-70 overflow-hidden">
+<div class="h-8 px-3 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant">table_chart</span>
+<span class="text-title-md font-title-md text-on-surface">步骤 3 · 写入飞书多维表格</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-surface-container text-on-surface-variant font-mono-sm text-mono-sm"><span class="w-1.5 h-1.5 rounded-full bg-outline"></span> 待运行</span>
+</div>
+<div class="p-3 text-body-sm font-body-sm text-on-surface-variant">
+            等待前置步骤输出...
+          </div>
+</div>
+</div>
+<!-- Semi-transparent dark overlay covering the left canvas -->
+<div class="absolute inset-0 z-30 pointer-events-auto" style="background-color: rgba(19, 27, 46, 0.22);"></div>
+</main>
+</div>
+<!-- Right: Full-Height Single-Step Repair Drawer (460px) -->
+<aside class="w-[460px] shrink-0 h-screen bg-surface-container-lowest border-l border-outline-variant flex flex-col z-40">
+<!-- 1. Drawer Header (56px, border-b #c3c6d7) -->
+<div class="h-14 px-space-lg border-b border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest">
+<div class="flex items-center gap-2 min-w-0">
+<h1 class="text-headline-sm font-headline-sm text-on-surface shrink-0">AI 诊断与修复</h1>
+<span class="px-2 py-0.5 rounded-lg bg-primary-fixed text-primary text-label-sm font-label-sm truncate">抓取前 20 条视频点赞</span>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- Scrollable Middle Content Area -->
+<div class="flex-1 overflow-y-auto p-space-lg space-y-space-md bg-surface-container-lowest">
+<!-- 2. Top Compact Failure Context Summary Bar -->
+<div class="rounded-xl border border-primary-fixed-dim bg-primary-fixed/40 px-3 py-2">
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-primary shrink-0">troubleshoot</span>
+<span class="text-body-sm font-body-sm text-on-surface truncate">基于本次运行报错自动诊断：未匹配到点赞数字段</span>
+</div>
+<button class="text-label-sm font-label-sm text-primary hover:underline shrink-0" id="toggle-error-btn" onclick="toggleSection('error-details', 'toggle-error-btn', '展开报错详情', '收起报错详情')">展开报错详情</button>
+</div>
+<div class="hidden mt-2 pt-2 border-t border-primary-fixed-dim/60 font-mono-sm text-mono-sm text-on-error-container bg-error-container/50 rounded-lg p-2" id="error-details">
+<div>SelectorError: DOM element ".like-count-text" returned empty list.</div>
+<div class="text-on-surface-variant mt-0.5">at fetch_videos.py:42 in parse_video_items()</div>
+</div>
+</div>
+<!-- 3. Completed Diagnosis Selection Archive Bar (Read-only receipt) -->
+<div class="rounded-xl border border-outline-variant bg-surface-container-low/70 px-3 py-2">
+<div class="flex items-center justify-between gap-2">
+<span class="text-body-sm font-body-sm text-on-surface-variant truncate">✓ 已选修复方向：改用接口响应拦截并增加空列表兜底</span>
+<button class="text-label-sm font-label-sm text-primary hover:underline shrink-0" id="toggle-archive-btn" onclick="toggleSection('archive-details', 'toggle-archive-btn', '展开', '收起')">展开</button>
+</div>
+<div class="hidden mt-2 pt-2 border-t border-outline-variant/60 text-body-sm font-body-sm text-on-surface-variant" id="archive-details">
+          已放弃「继续调整 CSS 选择器」方案，改用稳定的 XHR 接口 JSON 字段提取。
+        </div>
+</div>
+<!-- 4. Core Card: skill_diff_confirm (技能改动对比确认卡) -->
+<section class="rounded-xl border border-outline-variant bg-surface-container-lowest overflow-hidden">
+<!-- Card Header -->
+<div class="px-3 py-2.5 border-b border-outline-variant bg-surface-container-low/40 flex items-center justify-between gap-2">
+<h2 class="text-title-md font-title-md text-on-surface">技能改动对比确认</h2>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-secondary-fixed/50 text-secondary text-label-sm font-label-sm shrink-0">
+            ✓ 技能读取器与脚本校验通过
+          </span>
+</div>
+<!-- Rationale -->
+<div class="px-3 py-2 border-b border-outline-variant/60 bg-surface-container-lowest">
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+            将易失效的 DOM 类名选择器替换为页面数据接口字段解析，并补充空列表重试兜底
+          </p>
+</div>
+<!-- File Switcher Tabs -->
+<div class="px-3 pt-2 border-b border-outline-variant flex items-center gap-1 bg-surface-container-low/30">
+<button class="px-2.5 py-1.5 text-label-md font-label-md rounded-t-lg border-b-2 border-transparent text-on-surface-variant hover:text-on-surface transition-colors" id="tab-skill" onclick="switchTab('skill')">
+            SKILL.md <span class="text-label-sm font-label-sm text-on-surface-variant ml-1">1 处变更</span>
+</button>
+<button class="px-2.5 py-1.5 text-label-md font-label-md rounded-t-lg border-b-2 border-primary text-primary bg-surface-container-lowest font-semibold transition-colors" id="tab-script" onclick="switchTab('script')">
+            scripts/fetch_videos.py <span class="font-mono-sm text-mono-sm text-secondary ml-1">+6</span> <span class="font-mono-sm text-mono-sm text-error">/ -2</span>
+</button>
+</div>
+<!-- Code Diff Preview Box: scripts/fetch_videos.py -->
+<div class="font-mono-sm text-mono-sm bg-surface-container-lowest divide-y divide-outline-variant/30 overflow-x-auto" id="diff-script"><div class="flex items-start px-2 py-1 text-on-surface-variant whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">38</span><span class="w-4 shrink-0 select-none"></span><span>def parse_video_items(page):</span></div><div class="flex items-start px-2 py-1 bg-error-container text-on-error-container whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">39</span><span class="w-4 shrink-0 select-none font-semibold">-</span><span>  cards = page.locator(".video-card").all()</span></div><div class="flex items-start px-2 py-1 bg-error-container text-on-error-container whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">40</span><span class="w-4 shrink-0 select-none font-semibold">-</span><span>  return [c.locator(".like-count").inner_text() for c in cards[:20]]</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">39</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>  resp = page.wait_for_response("**/aweme/post/**")</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">40</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>  items = resp.json().get("aweme_list") or []</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">41</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>  if not items:</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">42</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>    page.reload(wait_until="networkidle")</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">43</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>    items = page.evaluate("window.__LIST__ || []")</span></div><div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary whitespace-pre"><span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">44</span><span class="w-4 shrink-0 select-none font-semibold">+</span><span>  return [it["statistics"]["digg_count"] for it in items[:20]]</span></div></div>
+<!-- Code Diff Preview Box: SKILL.md (Hidden by default) -->
+<div class="hidden font-mono-sm text-mono-sm bg-surface-container-lowest divide-y divide-outline-variant/30 overflow-x-hidden" id="diff-skill">
+<div class="flex items-start px-2 py-1 text-on-surface-variant">
+<span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">12</span>
+<span class="w-4 shrink-0 select-none"></span>
+<span class="break-all">## 数据提取策略</span>
+</div>
+<div class="flex items-start px-2 py-1 bg-error-container text-on-error-container">
+<span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">13</span>
+<span class="w-4 shrink-0 select-none font-semibold">-</span>
+<span class="break-all">通过页面 DOM 类名 `.like-count-text` 提取点赞数。</span>
+</div>
+<div class="flex items-start px-2 py-1 bg-secondary-fixed/35 text-secondary">
+<span class="w-7 shrink-0 text-right pr-2 select-none text-on-surface-variant">13</span>
+<span class="w-4 shrink-0 select-none font-semibold">+</span>
+<span class="break-all">优先拦截 `/aweme/post/` 接口响应提取 `digg_count`，空列表时自动刷新兜底。</span>
+</div>
+</div>
+</section>
+<!-- 5. Confirm Interception Card (confirm) -->
+<section class="rounded-xl border border-outline-variant bg-surface-container-low/50 p-3 space-y-2.5" id="confirm-card">
+<div class="flex items-start gap-2">
+<span class="material-symbols-outlined text-[18px] text-tertiary shrink-0 mt-0.5">shield</span>
+<div class="space-y-1">
+<h3 class="text-title-md font-title-md text-on-surface">确认更新草稿并保留恢复快照</h3>
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+              应用后将更新当前步骤草稿，系统自动保留上一版快照，随时可一键恢复且不影响其他步骤
+            </p>
+</div>
+</div>
+<div class="flex items-center justify-end gap-2 pt-1">
+<button class="h-7 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150" onclick="dismissConfirm()">
+            取消
+          </button>
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-95 transition-all duration-150" onclick="acceptConfirm()">
+            确认并继续
+          </button>
+</div>
+</section>
+</div>
+<!-- 6. Drawer Sticky Bottom Action Bar (56px, #ffffff + top border #c3c6d7) -->
+<div class="h-14 px-space-lg bg-surface-container-lowest border-t border-outline-variant flex items-center justify-between gap-2 shrink-0">
+<button class="text-label-md font-label-md text-on-surface-variant hover:text-on-surface px-1.5 py-1 rounded-lg hover:bg-surface-container-low transition-colors shrink-0">
+        暂不修改（继续对话）
+      </button>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-8 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150">
+          仅应用修改
+        </button>
+<button class="h-8 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-95 transition-all duration-150">
+          应用修改并单步重跑
+        </button>
+</div>
+</div>
+</aside>
+<script>
+    function toggleSection(sectionId, btnId, expandText, collapseText) {
+      const el = document.getElementById(sectionId);
+      const btn = document.getElementById(btnId);
+      if (el.classList.contains('hidden')) {
+        el.classList.remove('hidden');
+        btn.textContent = collapseText;
+      } else {
+        el.classList.add('hidden');
+        btn.textContent = expandText;
+      }
+    }
+
+    function switchTab(tab) {
+      const tabSkill = document.getElementById('tab-skill');
+      const tabScript = document.getElementById('tab-script');
+      const diffSkill = document.getElementById('diff-skill');
+      const diffScript = document.getElementById('diff-script');
+
+      if (tab === 'skill') {
+        diffSkill.classList.remove('hidden');
+        diffScript.classList.add('hidden');
+        tabSkill.classList.add('border-primary', 'text-primary', 'bg-surface-container-lowest', 'font-semibold');
+        tabSkill.classList.remove('border-transparent', 'text-on-surface-variant');
+        tabScript.classList.remove('border-primary', 'text-primary', 'bg-surface-container-lowest', 'font-semibold');
+        tabScript.classList.add('border-transparent', 'text-on-surface-variant');
+      } else {
+        diffScript.classList.remove('hidden');
+        diffSkill.classList.add('hidden');
+        tabScript.classList.add('border-primary', 'text-primary', 'bg-surface-container-lowest', 'font-semibold');
+        tabScript.classList.remove('border-transparent', 'text-on-surface-variant');
+        tabSkill.classList.remove('border-primary', 'text-primary', 'bg-surface-container-lowest', 'font-semibold');
+        tabSkill.classList.add('border-transparent', 'text-on-surface-variant');
+      }
+    }
+
+    function acceptConfirm() {
+      const card = document.getElementById('confirm-card');
+      card.innerHTML = '<div class="flex items-center gap-2 text-body-sm font-body-sm text-secondary"><span class="material-symbols-outlined text-[16px]">check_circle</span><span>已确认更新草稿并保留恢复快照</span></div>';
+    }
+
+    function dismissConfirm() {
+      const card = document.getElementById('confirm-card');
+      card.classList.add('opacity-60');
+    }
+  </script>
+</body></html>

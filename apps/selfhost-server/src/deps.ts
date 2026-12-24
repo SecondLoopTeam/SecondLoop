@@ -72,6 +72,18 @@ import {
   createWorkbenchStore,
   createWorkflowStore,
   browserSessions,
+  createPendingInteractionCard,
+  findLiveInteractionCardForConversation,
+  getInteractionCard,
+  listInteractionCards,
+  claimInteractionCardForSubmit,
+  settleInteractionCardAnswer,
+  markInteractionCardApplied,
+  skipInteractionCard,
+  revertInteractionCardToPending,
+  supersedePendingForConversation,
+  expireCardsForTask,
+  pruneInteractionCards,
   type RepositoryDb,
   type WorkbenchStore,
   type WorkflowStore,
@@ -88,6 +100,9 @@ import type {
   EnvironmentStorePort,
   EventBusPort,
   GraphIR,
+  InteractionAnswerV1,
+  InteractionCardRecord,
+  InteractionCardStore,
   LlmGatewayPort,
   RepositoryPort,
   RuntimeVariantOverride,
@@ -204,6 +219,17 @@ export interface Dependencies {
   stepEditTasks: SelfhostStepEditTaskStore;
   /** Postgres-backed, sequence-numbered step-edit event log (Issue #82 SSE). */
   stepEditEvents: SelfhostStepEditEventBus;
+  /**
+   * Issue #95 WP1: Postgres-backed standard interaction-card store. Optional only so hand-built
+   * test deps that never exercise cards keep compiling; every card route/tool guards for absence.
+   */
+  interactionCards?: InteractionCardStore;
+  /**
+   * Issue #95 WP2 seam: the `scope='step_edit'` respond handler (apply the skill diff via the
+   * gate chain + optional single-node rerun). WP1 only routes to it; WP2 implements and wires it
+   * during integration. Absent → the respond route answers `step_edit_handler_unavailable`.
+   */
+  stepEditInteractionResponder?: StepEditInteractionResponder;
   /** Issue #52 run-retention sweep + storage usage (local `RetentionPolicyPort` impl). */
   runMaintenance: RunMaintenance;
   /** Issue #52 run-retention policy port; the same object as `runMaintenance.retention`. */
@@ -334,6 +360,75 @@ export interface Dependencies {
    */
   writeSkillPackage: (nodeId: string, targetSkillId: string, graph: GraphIR) => Promise<void>;
   close: () => Promise<void>;
+}
+
+/**
+ * Issue #95 WP2 seam: parameters handed to {@link StepEditInteractionResponder}.
+ *
+ * Both a normal answer AND the universal `{skip:true}` route through this seam for `scope='step_edit'`.
+ * For an answer, WP1 has already validated it against the persisted card and CAS-claimed the card
+ * (`pending → submitting`); the handler owns every side effect (gate chain, draft write, proposal
+ * row, optional rerun) and MUST settle the card to a terminal status itself (`answered` for
+ * `discuss`, `applied` for `apply_*`) via `deps.interactionCards`.
+ *
+ * For a skip, the handler MUST move the bound task out of `awaiting_input`/`ready` as appropriate
+ * (方向卡→`stopped`, `skill_diff_confirm`→保持 `ready`) and release the single-active slot; WP1 then
+ * sets the card `skipped`. A skip must NOT be settled silently by WP1 — otherwise the task is
+ * stranded in `awaiting_input` and keeps occupying the node's single-active slot (review P1-1).
+ */
+export interface StepEditInteractionRespondParams {
+  workspaceId: string;
+  /** `'answer'` carries a validated answer; `'skip'` is the universal skip (no answer). */
+  action: 'answer' | 'skip';
+  cardId: string;
+  /** The bound `step_edit_tasks.id` (null only if the row is malformed). */
+  taskId: string | null;
+  scope: 'step_edit';
+  /** Present iff `action==='answer'`; already normalized/validated by the route. */
+  answer?: InteractionAnswerV1;
+  /** The card row as loaded (status `pending` or `submitting`). */
+  card: InteractionCardRecord;
+  nowMs: number;
+}
+
+/** The narrow outcome of a step-edit respond; the route reloads the card for the authoritative view. */
+export interface StepEditInteractionRespondResult {
+  status: 'answered' | 'applied' | 'skipped';
+  result?: {
+    revision?: number;
+    proposalId?: string;
+    runId?: string;
+    rerunError?: { message: string };
+  };
+}
+
+export type StepEditInteractionResponder = (
+  params: StepEditInteractionRespondParams,
+) => Promise<StepEditInteractionRespondResult>;
+
+/**
+ * Issue #95 WP1: wrap the raw `packages/db` interaction-card functions into the core
+ * {@link InteractionCardStore} port. Clock reads are taken at call time; the CAS helpers pass
+ * the caller's `nowMs` straight through so retries and tests stay deterministic.
+ */
+export function createInteractionCardStore(db: RepositoryDb): InteractionCardStore {
+  return {
+    createPending: (params) => createPendingInteractionCard(db, params, Date.now()),
+    load: (workspaceId, id) => getInteractionCard(db, workspaceId, id),
+    findLiveForConversation: (workspaceId, graphId, scope, conversationKey, nodeId) =>
+      findLiveInteractionCardForConversation(db, workspaceId, graphId, scope, conversationKey, nodeId),
+    list: (query) => listInteractionCards(db, query, Date.now()),
+    claimForSubmit: (id, nowMs) => claimInteractionCardForSubmit(db, id, nowMs),
+    settleAnswer: (id, patch, nowMs) => settleInteractionCardAnswer(db, id, patch, nowMs),
+    markApplied: (id, patch, nowMs) => markInteractionCardApplied(db, id, patch, nowMs),
+    skip: (id, nowMs) => skipInteractionCard(db, id, nowMs),
+    revertToPending: (id, errorMessage, nowMs) =>
+      revertInteractionCardToPending(db, id, errorMessage, nowMs),
+    supersedePendingForConversation: (workspaceId, graphId, scope, conversationKey, nowMs) =>
+      supersedePendingForConversation(db, workspaceId, graphId, scope, conversationKey, nowMs),
+    expireCardsForTask: (taskId, nowMs) => expireCardsForTask(db, taskId, nowMs),
+    prune: (nowMs) => pruneInteractionCards(db, nowMs),
+  };
 }
 
 /** Port of a URL string, or undefined when it cannot be parsed. */
@@ -792,6 +887,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const buildJobs = createSelfhostBuildJobStore({ db });
   const stepEditEvents = createSelfhostStepEditEventBus({ db });
   const stepEditTasks = createSelfhostStepEditTaskStore({ db });
+  const interactionCards = createInteractionCardStore(db);
   const { repository, seed } = createSelfhostRepository({ db, workspaceId: config.workspaceId });
 
   // Issue #52: run retention + storage usage. The port implementation reads/writes
@@ -1828,6 +1924,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     buildEvents,
     stepEditTasks,
     stepEditEvents,
+    interactionCards,
     runMaintenance,
     retention: runMaintenance.retention,
     repository,

@@ -44,6 +44,13 @@ export function shouldEvolve(
     return false;
   }
 
+  // 1b. A non-skill infrastructure fault (provider/runtime model unavailable, container OOM
+  // or start failure, browser/CDP crash) is never fixed by editing the skill, even when the
+  // node ended `failed`/`timed_out` or the failing tool call surfaced it.
+  if (signals.nonSkillFailure === true) {
+    return false;
+  }
+
   // Issue #68: only a fatal tool error counts as an internal defect; recoverable probe
   // errors (e.g. a bypassed `read_file ENOENT` in a succeeded run) stay in `hasToolError`
   // for diagnostics but no longer trigger Case A.

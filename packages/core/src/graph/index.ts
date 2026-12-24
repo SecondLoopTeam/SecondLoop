@@ -205,6 +205,8 @@ export type {
 } from './mcp-preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
+export type { StepFailureClass, StepFailureEvidence } from './step-failure-class.js';
+export { classifyStepFailure } from './step-failure-class.js';
 
 // The step-level binding shape lives on `StepNode` in `contracts/graph.ts`; it is re-exported
 // here so `@secondloop/core` hands the runtime, the agent and the drawer one import path for it
