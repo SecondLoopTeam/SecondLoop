@@ -1,28 +1,39 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type {
   CanvasStreamEvent,
   GraphIR,
   PortSpec,
   SkillProcessSummary,
+  SkillRunSignals,
+  SkillSampleFailureCategory,
+  SkillVariantOverride,
+  SkillVariantPackage,
   StepNode,
 } from '@secondloop/core';
+import { computeSkillVersionId, skillVariantHash } from '@secondloop/core';
 import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
 import {
   canvasEvents,
   runNodeVariantOverrides,
+  runs,
   sandboxResults,
   skillRunInsights,
+  skillVersionSamples,
+  skillVersions,
 } from '@secondloop/db/schema';
-import { withDb } from '../../../packages/db/src/test-support.js';
+import { withDb, type TestDb } from '../../../packages/db/src/test-support.js';
 import {
   buildSkillRunInsights,
+  classifyFailure,
   isExternalNoiseText,
+  loadVersionStats,
   recordSkillRunInsightsAtNodeEnd,
   resolveLatestVariantScriptCount,
   skillEvolveEventId,
   skillRunInsightsId,
+  toSampleFailureCategory,
   upsertSkillRunInsights,
   type BuildSkillRunInsightsInput,
 } from './skill-run-insights.js';
@@ -949,6 +960,513 @@ describe('resolveLatestVariantScriptCount outdated override (F1c P1-2)', () => {
         },
       );
       expect(counts).toEqual({ existingScriptCount: 0, snapshotScriptCount: 1 });
+    });
+  });
+});
+
+describe('Issue #108 L0: failure classification, long-term samples and rolling stats', () => {
+  const PORT = (slot: string): PortSpec => ({
+    slot,
+    label: slot,
+    required: true,
+    dataType: { media: 'markdown', cardinality: 'single' },
+  });
+
+  const packageFor = (tag: string): SkillVariantPackage => ({
+    skillMarkdown: `# Writer ${tag}`,
+    scripts: { 'collect.mjs': `console.log('${tag}');` },
+  });
+
+  function snapshotGraph(
+    graphId: string,
+    nodeId: string,
+    pkg: SkillVariantPackage,
+  ): GraphIR {
+    const step: StepNode = {
+      id: nodeId,
+      nodeType: 'step',
+      label: 'Write',
+      kind: 'skill',
+      executionTier: 'agentic',
+      skillRef: {
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variant: {
+          baseSkillId: 'writer',
+          baseSkillVersion: '1.0.0',
+          variantId: `${nodeId}-variant`,
+          skillMarkdown: pkg.skillMarkdown,
+          scripts: { ...pkg.scripts },
+          inputs: [PORT('topic')],
+          outputs: [PORT('result')],
+        },
+      },
+      inputs: [PORT('topic')],
+      outputs: [PORT('result')],
+      config: {},
+    };
+    return {
+      graphId,
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [step],
+      edges: [],
+    };
+  }
+
+  async function ensureVersionTables(db: TestDb): Promise<void> {
+    const statements = [
+      `CREATE TABLE IF NOT EXISTS "runs" (
+        "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+        "graph_version" integer NOT NULL, "graph_snapshot" jsonb NOT NULL,
+        "blackboard_snapshot" jsonb NOT NULL, "start_node_ids" jsonb, "base_run_id" text,
+        "trial_scope" jsonb, "retry_item_keys" jsonb, "frozen_lists" jsonb,
+        "model_snapshot" jsonb, "mcp_snapshot" jsonb, "status" text NOT NULL,
+        "favorite" boolean DEFAULT false NOT NULL, "locked_at" timestamp with time zone,
+        "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+        "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS "skill_versions" (
+        "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+        "node_id" text NOT NULL, "content_hash" text NOT NULL, "parent_version_id" text,
+        "status" text DEFAULT 'candidate' NOT NULL, "skill_id" text, "base_skill_version" text,
+        "variant" jsonb, "summary" text, "source_proposal_id" text,
+        "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+        "activated_at" timestamp with time zone, "retired_at" timestamp with time zone
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "skill_versions_content_idx" ON "skill_versions" USING btree ("graph_id","node_id","content_hash")`,
+      `CREATE TABLE IF NOT EXISTS "skill_version_samples" (
+        "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+        "node_id" text NOT NULL, "content_hash" text, "version_id" text, "run_id" text NOT NULL,
+        "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
+        "skill_id" text NOT NULL, "skill_version" text NOT NULL, "outcome" text NOT NULL,
+        "failure_category" text, "duration_ms" integer, "prompt_tokens" integer,
+        "completion_tokens" integer, "sandbox_seconds" double precision,
+        "model_calls" integer, "step_count" integer, "retries" integer, "signals" jsonb,
+        "created_at" timestamp with time zone DEFAULT now() NOT NULL
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS "skill_version_samples_attempt_idx" ON "skill_version_samples" USING btree ("run_id","node_id","item_key","attempt")`,
+    ];
+    for (const statement of statements) {
+      await db.execute(sql.raw(statement));
+    }
+  }
+
+  function signalled(overrides: Partial<SkillRunSignals> = {}): SkillRunSignals {
+    return {
+      outcome: 'succeeded',
+      hasToolError: false,
+      hasScriptErrorOrTimeout: false,
+      hadStall: false,
+      hadTakeoverOrHint: false,
+      aborted: false,
+      externalNoise: false,
+      repeatedMechanicalOps: false,
+      existingScriptCount: 0,
+      ...overrides,
+    };
+  }
+
+  it('classifies failures into the T0 long-term taxonomy', () => {
+    expect(classifyFailure(signalled(), 'succeeded')).toBe('none');
+    expect(classifyFailure(signalled({ aborted: true }), 'aborted')).toBe('aborted');
+    expect(classifyFailure(signalled({ nonSkillFailure: true }), 'failed')).toBe(
+      'non_skill_failure',
+    );
+    expect(classifyFailure(signalled({ externalNoise: true }), 'failed')).toBe('external_noise');
+    expect(classifyFailure(signalled({ fatalToolError: true }), 'failed')).toBe('skill_internal');
+    expect(classifyFailure(signalled({ hasScriptErrorOrTimeout: true }), 'failed')).toBe(
+      'skill_internal',
+    );
+    expect(
+      classifyFailure(signalled({ outcome: 'stalled_resumed', hadStall: true }), 'stalled_resumed'),
+    ).toBe('skill_internal');
+  });
+
+  it('maps the gate taxonomy onto the frozen T0 failure_category closed set', () => {
+    expect(toSampleFailureCategory(signalled(), 'succeeded')).toBeNull();
+    expect(toSampleFailureCategory(signalled({ externalNoise: true }), 'failed')).toBe(
+      'upstream_noise',
+    );
+    expect(toSampleFailureCategory(signalled({ nonSkillFailure: true }), 'failed')).toBe('infra');
+    expect(toSampleFailureCategory(signalled({ aborted: true }), 'aborted')).toBe('aborted');
+    expect(
+      toSampleFailureCategory(signalled({ hasScriptErrorOrTimeout: true }), 'failed'),
+    ).toBe('script_error');
+    expect(toSampleFailureCategory(signalled(), 'timed_out')).toBe('timeout');
+    expect(
+      toSampleFailureCategory(signalled({ hadStall: true }), 'stalled_resumed'),
+    ).toBe('stalled');
+    expect(
+      toSampleFailureCategory(signalled({ hadTakeoverOrHint: true }), 'takeover_resumed'),
+    ).toBe('takeover');
+    expect(toSampleFailureCategory(signalled({ fatalToolError: true }), 'failed')).toBe(
+      'tool_error',
+    );
+    expect(toSampleFailureCategory(signalled(), 'failed')).toBe('other');
+  });
+
+  it('collects full usage, registers the immutable version once and folds missing usage', async () => {
+    await withDb(async (db) => {
+      await ensureVersionTables(db);
+      const graphId = 'g-l0';
+      const nodeId = 's-l0';
+      const v1 = packageFor('v1');
+      const v1Variant: SkillVariantOverride = {
+        baseSkillId: 'writer',
+        baseSkillVersion: '1.0.0',
+        variantId: `${nodeId}-variant`,
+        skillMarkdown: v1.skillMarkdown,
+        scripts: v1.scripts,
+        inputs: [PORT('topic')],
+        outputs: [PORT('result')],
+      };
+      const v1Hash = skillVariantHash(v1Variant);
+      const v1VersionId = computeSkillVersionId(graphId, nodeId, v1Hash);
+      const graph = snapshotGraph(graphId, nodeId, v1);
+      await db.insert(runs).values({
+        id: 'run-l0-1',
+        workspaceId: 'ws-1',
+        graphId,
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+        status: 'succeeded',
+      });
+      await db.insert(sandboxResults).values({
+        runId: 'run-l0-1',
+        nodeId,
+        attempt: 1,
+        idempotencyKey: 'idem-l0-1',
+        status: 'succeeded',
+        usage: {
+          durationMs: 1200,
+          promptTokens: 100,
+          completionTokens: 20,
+          sandboxSeconds: 1.5,
+          modelCalls: 2,
+        },
+        processSummary: processSummary(
+          [
+            { kind: 'script', name: 'collect.mjs', ok: true },
+            { kind: 'tool', name: 'browser_navigate', ok: true },
+            { kind: 'assistant', name: 'summary', ok: true },
+          ],
+          { retries: 1 },
+        ),
+      });
+
+      const input = {
+        runId: 'run-l0-1',
+        workspaceId: 'ws-1',
+        nodeId,
+        attempt: 1,
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+        variantId: `${nodeId}-variant`,
+        existingScriptCount: 1,
+        nodeOutcome: { status: 'succeeded' as const },
+      };
+      const first = await recordSkillRunInsightsAtNodeEnd(db, input);
+      const replay = await recordSkillRunInsightsAtNodeEnd(db, input);
+      expect(first?.graphId).toBe(graphId);
+      expect(first?.contentHash).toBe(v1Hash);
+      expect(first?.versionId).toBe(v1VersionId);
+      expect(replay?.versionId).toBe(v1VersionId);
+
+      const samples = await db
+        .select()
+        .from(skillVersionSamples)
+        .where(eq(skillVersionSamples.runId, 'run-l0-1'));
+      expect(samples).toHaveLength(1);
+      const sample = samples[0]!;
+      expect(sample.id).toBe(`svs:run-l0-1:${nodeId}::1`);
+      expect(sample.contentHash).toBe(v1Hash);
+      expect(sample.versionId).toBe(v1VersionId);
+      expect(sample.outcome).toBe('succeeded');
+      expect(sample.failureCategory).toBeNull();
+      expect(sample.durationMs).toBe(1200);
+      expect(sample.promptTokens).toBe(100);
+      expect(sample.completionTokens).toBe(20);
+      expect(sample.sandboxSeconds).toBe(1.5);
+      expect(sample.modelCalls).toBe(2);
+      expect(sample.stepCount).toBe(3);
+      expect(sample.retries).toBe(1);
+
+      const versions = await db.select().from(skillVersions);
+      expect(versions).toHaveLength(1);
+      expect(versions[0]).toMatchObject({
+        id: v1VersionId,
+        workspaceId: 'ws-1',
+        graphId,
+        nodeId,
+        contentHash: v1Hash,
+        status: 'candidate',
+        skillId: 'writer',
+        baseSkillVersion: '1.0.0',
+        variant: v1,
+      });
+
+      const stats = await loadVersionStats(db, {
+        workspaceId: 'ws-1',
+        graphId,
+        nodeId,
+        versionId: v1VersionId,
+        windowN: 10,
+      });
+      expect(stats).toMatchObject({
+        sampleCount: 1,
+        successCount: 1,
+        successRate: 1,
+        meanDurationMs: 1200,
+        p50DurationMs: 1200,
+        meanPromptTokens: 100,
+        meanCompletionTokens: 20,
+        meanModelCalls: 2,
+        consecutiveFailures: 0,
+      });
+
+      // Attempt 2 lands through the runtime override (preferred hash) and has no usage row.
+      const v2 = packageFor('v2-override');
+      await db.insert(runNodeVariantOverrides).values({
+        runId: 'run-l0-1',
+        nodeId,
+        workspaceId: 'ws-1',
+        graphId,
+        variantHash: 'override-hash-l0',
+        variant: {
+          baseSkillId: 'writer',
+          baseSkillVersion: '1.0.0',
+          variantId: `${nodeId}-variant`,
+          skillMarkdown: v2.skillMarkdown,
+          scripts: { ...v2.scripts },
+          inputs: [PORT('topic')],
+          outputs: [PORT('result')],
+        },
+        appliedRevision: 1,
+        appliedAt: new Date(),
+      });
+      await db.insert(sandboxResults).values({
+        runId: 'run-l0-1',
+        nodeId,
+        attempt: 2,
+        idempotencyKey: 'idem-l0-2',
+        status: 'failed',
+        error: 'script exited 1',
+        processSummary: processSummary([
+          { kind: 'script', name: 'collect.mjs', ok: false, error: 'script exited 1' },
+        ]),
+      });
+      const second = await recordSkillRunInsightsAtNodeEnd(db, {
+        ...input,
+        attempt: 2,
+        nodeOutcome: { status: 'failed', error: 'script exited 1' },
+      });
+      expect(second?.contentHash).toBe('override-hash-l0');
+      expect(second?.versionId).toBe(
+        computeSkillVersionId(graphId, nodeId, 'override-hash-l0'),
+      );
+      const attemptTwo = await db
+        .select()
+        .from(skillVersionSamples)
+        .where(eq(skillVersionSamples.attempt, 2));
+      expect(attemptTwo).toHaveLength(1);
+      expect(attemptTwo[0]).toMatchObject({
+        contentHash: 'override-hash-l0',
+        durationMs: null,
+        promptTokens: null,
+        completionTokens: null,
+        sandboxSeconds: null,
+        modelCalls: null,
+        stepCount: 2,
+        retries: 0,
+        outcome: 'failed',
+        failureCategory: 'script_error',
+      });
+      const versionsAfter = await db.select().from(skillVersions);
+      expect(versionsAfter).toHaveLength(2);
+      expect(
+        versionsAfter.find((row) => row.id === second?.versionId)?.variant,
+      ).toEqual(v2);
+    });
+  });
+
+  it('loadVersionStats excludes noise/fault/abort samples and computes p50, failures and window', async () => {
+    await withDb(async (db) => {
+      await ensureVersionTables(db);
+      const base = {
+        workspaceId: 'ws-1',
+        graphId: 'g-stats',
+        nodeId: 's-stats',
+        runId: 'run-stats',
+        itemKey: '',
+        skillId: 'writer',
+        skillVersion: '1.0.0',
+      };
+      const rows: Array<{
+        id: string;
+        attempt: number;
+        versionId: string;
+        outcome: 'succeeded' | 'failed' | 'aborted';
+        failureCategory: SkillSampleFailureCategory | null;
+        durationMs?: number;
+        promptTokens?: number;
+        completionTokens?: number;
+        modelCalls?: number;
+        signals: SkillRunSignals;
+        createdAt: Date;
+      }> = [
+        {
+          id: 's-t1',
+          attempt: 1,
+          versionId: 'v-1',
+          outcome: 'succeeded',
+          failureCategory: null,
+          durationMs: 100,
+          promptTokens: 10,
+          completionTokens: 5,
+          modelCalls: 1,
+          signals: signalled({ repeatedMechanicalOps: true }),
+          createdAt: new Date('2026-01-01T00:00:01Z'),
+        },
+        {
+          id: 's-t2',
+          attempt: 2,
+          versionId: 'v-1',
+          outcome: 'succeeded',
+          failureCategory: null,
+          durationMs: 300,
+          promptTokens: 30,
+          completionTokens: 15,
+          modelCalls: 3,
+          signals: signalled(),
+          createdAt: new Date('2026-01-01T00:00:02Z'),
+        },
+        {
+          id: 's-noise',
+          attempt: 3,
+          versionId: 'v-1',
+          outcome: 'failed',
+          failureCategory: 'upstream_noise',
+          durationMs: 9999,
+          signals: signalled({ externalNoise: true }),
+          createdAt: new Date('2026-01-01T00:00:03Z'),
+        },
+        {
+          id: 's-infra',
+          attempt: 4,
+          versionId: 'v-1',
+          outcome: 'failed',
+          failureCategory: 'infra',
+          signals: signalled({ nonSkillFailure: true }),
+          createdAt: new Date('2026-01-01T00:00:04Z'),
+        },
+        {
+          id: 's-abort',
+          attempt: 5,
+          versionId: 'v-1',
+          outcome: 'aborted',
+          failureCategory: 'aborted',
+          signals: signalled({ aborted: true }),
+          createdAt: new Date('2026-01-01T00:00:05Z'),
+        },
+        {
+          id: 's-t6',
+          attempt: 6,
+          versionId: 'v-2',
+          outcome: 'failed',
+          failureCategory: 'script_error',
+          durationMs: 500,
+          signals: signalled(),
+          createdAt: new Date('2026-01-01T00:00:06Z'),
+        },
+        {
+          id: 's-t7',
+          attempt: 7,
+          versionId: 'v-2',
+          outcome: 'failed',
+          failureCategory: 'script_error',
+          durationMs: 700,
+          signals: signalled(),
+          createdAt: new Date('2026-01-01T00:00:07Z'),
+        },
+      ];
+      await db.insert(skillVersionSamples).values(
+        rows.map((row) => ({
+          ...base,
+          id: row.id,
+          attempt: row.attempt,
+          versionId: row.versionId,
+          outcome: row.outcome,
+          failureCategory: row.failureCategory,
+          ...(row.durationMs === undefined ? {} : { durationMs: row.durationMs }),
+          ...(row.promptTokens === undefined ? {} : { promptTokens: row.promptTokens }),
+          ...(row.completionTokens === undefined
+            ? {}
+            : { completionTokens: row.completionTokens }),
+          ...(row.modelCalls === undefined ? {} : { modelCalls: row.modelCalls }),
+          signals: row.signals,
+          createdAt: row.createdAt,
+        })),
+      );
+      // Legacy/pre-fix values (outside the T0 closed set) and an aborted-by-outcome row must
+      // still be excluded by loadVersionStats. Raw SQL inserts them without widening TS types.
+      for (const legacy of [
+        { id: 's-legacy-noise', attempt: 8, outcome: 'failed', category: 'external_noise' },
+        { id: 's-legacy-infra', attempt: 9, outcome: 'failed', category: 'non_skill_failure' },
+        { id: 's-abort-null', attempt: 10, outcome: 'aborted', category: null },
+      ]) {
+        await db.execute(
+          sql`INSERT INTO skill_version_samples (id, workspace_id, graph_id, node_id, version_id, run_id, item_key, attempt, skill_id, skill_version, outcome, failure_category)
+            VALUES (${legacy.id}, 'ws-1', 'g-stats', 's-stats', 'v-1', 'run-stats', '', ${legacy.attempt}, 'writer', '1.0.0', ${legacy.outcome}, ${legacy.category})`,
+        );
+      }
+      const stats = await loadVersionStats(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-stats',
+        nodeId: 's-stats',
+        windowN: 10,
+      });
+      expect(stats).toEqual({
+        sampleCount: 4,
+        successCount: 2,
+        successRate: 0.5,
+        meanDurationMs: 400,
+        p50DurationMs: 400,
+        meanPromptTokens: 20,
+        meanCompletionTokens: 10,
+        meanModelCalls: 2,
+        consecutiveFailures: 2,
+        failureCounts: { script_error: 2 },
+        repeatedMechanicalCount: 1,
+      });
+
+      const v1Stats = await loadVersionStats(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-stats',
+        nodeId: 's-stats',
+        versionId: 'v-1',
+        windowN: 10,
+      });
+      expect(v1Stats).toMatchObject({
+        sampleCount: 2,
+        successRate: 1,
+        consecutiveFailures: 0,
+      });
+
+      const windowed = await loadVersionStats(db, {
+        workspaceId: 'ws-1',
+        graphId: 'g-stats',
+        nodeId: 's-stats',
+        windowN: 2,
+      });
+      expect(windowed).toMatchObject({
+        sampleCount: 2,
+        successRate: 0,
+        meanDurationMs: 600,
+        p50DurationMs: 600,
+        consecutiveFailures: 2,
+      });
     });
   });
 });

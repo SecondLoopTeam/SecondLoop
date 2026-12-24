@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type {
   CanvasStreamEvent,
   GraphIR,
@@ -7,13 +7,19 @@ import type {
   SkillRunInsights,
   SkillRunOutcome,
   SkillRunSignals,
+  SkillSampleFailureCategory,
+  SkillVariantPackage,
   StepNode,
+  UsageReport,
+  VersionRollingStats,
 } from '@secondloop/core';
 import {
   SKILL_EVOLVE_TOOL_NAME,
+  computeSkillVersionId,
   scrubKnownSecrets,
   scrubPatterns,
   shouldEvolve,
+  skillVariantHash,
 } from '@secondloop/core';
 import { knownRunSecrets, scrubRunText } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
@@ -26,6 +32,8 @@ import {
   skillEvolutionAttempts,
   skillEvolutionProposals,
   skillRunInsights,
+  skillVersionSamples,
+  skillVersions,
 } from '@secondloop/db/schema';
 import { supersedeStalePendingProposals } from './skill-evolve-runtime.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
@@ -93,6 +101,7 @@ export interface SandboxAttemptEvidence {
   status: string | null;
   error: string | null;
   processSummary: SkillProcessSummary | null;
+  usage: UsageReport | null;
 }
 
 /** Deterministic row id: the unique `(runId,nodeId,attempt)` tuple is the identity. */
@@ -347,6 +356,77 @@ export function isExternalNoiseText(text: string): boolean {
 function isNonSkillInfraFailureText(text: string): boolean {
   if (text === '') return false;
   return NON_SKILL_INFRA_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** Issue #108 L0 failure taxonomy stored on long-term samples. */
+export type SkillFailureClass =
+  | 'none'
+  | 'external_noise'
+  | 'non_skill_failure'
+  | 'skill_internal'
+  | 'aborted'
+  | 'unknown';
+
+/**
+ * Classify one attempt into the long-term failure taxonomy. Pure and deterministic so the
+ * sample row, the rolling stats exclusion rule and the evolution gate agree on what "noise"
+ * means. Succeeded attempts are `none`; aborted, infra and external-noise attempts are
+ * excluded from the effective denominator; the rest are skill evidence.
+ */
+export function classifyFailure(
+  signals: SkillRunSignals,
+  outcome: SkillRunOutcome,
+): SkillFailureClass {
+  if (signals.aborted || outcome === 'aborted' || signals.outcome === 'aborted') {
+    return 'aborted';
+  }
+  if (outcome === 'succeeded') return 'none';
+  if (signals.nonSkillFailure === true) return 'non_skill_failure';
+  if (signals.externalNoise === true) return 'external_noise';
+  if (
+    signals.fatalToolError === true ||
+    signals.hasScriptErrorOrTimeout ||
+    signals.hadStall ||
+    signals.hadTakeoverOrHint ||
+    outcome === 'failed' ||
+    outcome === 'timed_out' ||
+    outcome === 'stalled_resumed' ||
+    outcome === 'takeover_resumed'
+  ) {
+    return 'skill_internal';
+  }
+  return 'unknown';
+}
+
+/**
+ * Map the Issue #108 six-value gate taxonomy onto the frozen T0 `skill_version_samples`
+ * closed set (or null for a clean success). Keeping this translation at the persistence
+ * boundary lets the pure gate stay expressive without ever writing outside the DB contract.
+ */
+export function toSampleFailureCategory(
+  signals: SkillRunSignals,
+  outcome: SkillRunOutcome,
+): SkillSampleFailureCategory | null {
+  const classification = classifyFailure(signals, outcome);
+  switch (classification) {
+    case 'none':
+      return null;
+    case 'external_noise':
+      return 'upstream_noise';
+    case 'non_skill_failure':
+      return 'infra';
+    case 'aborted':
+      return 'aborted';
+    case 'skill_internal':
+      if (signals.hasScriptErrorOrTimeout) return 'script_error';
+      if (outcome === 'timed_out') return 'timeout';
+      if (signals.hadStall || outcome === 'stalled_resumed') return 'stalled';
+      if (signals.hadTakeoverOrHint || outcome === 'takeover_resumed') return 'takeover';
+      if (signals.fatalToolError === true || signals.hasToolError === true) return 'tool_error';
+      return 'other';
+    case 'unknown':
+      return 'other';
+  }
 }
 
 const MECHANICAL_OP_NAME = /calc|convert|format|transform|batch|bulk|aggregate|summar|dedup|换算|转换|批处理|批量|整理|汇总|去重|格式化|重算/iu;
@@ -711,6 +791,7 @@ export async function loadSandboxAttemptEvidence(
       status: sandboxResults.status,
       error: sandboxResults.error,
       processSummary: sandboxResults.processSummary,
+      usage: sandboxResults.usage,
     })
     .from(sandboxResults)
     .where(
@@ -728,6 +809,7 @@ export async function loadSandboxAttemptEvidence(
     status: row.status ?? null,
     error: row.error ?? null,
     processSummary: row.processSummary ?? null,
+    usage: (row.usage as UsageReport | null) ?? null,
   };
 }
 
@@ -898,6 +980,260 @@ export async function resolveLatestVariantScriptCount(
   }
 }
 
+function average(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[middle] ?? null;
+  const left = sorted[middle - 1];
+  const right = sorted[middle];
+  return left === undefined || right === undefined ? null : (left + right) / 2;
+}
+
+type SampleRow = typeof skillVersionSamples.$inferSelect;
+
+function summarizeVersionSamples(rows: readonly SampleRow[]): VersionRollingStats {
+  const durations: number[] = [];
+  const promptTokens: number[] = [];
+  const completionTokens: number[] = [];
+  const modelCalls: number[] = [];
+  const failureCounts: Record<string, number> = {};
+  let successCount = 0;
+  let consecutiveFailures = 0;
+  let stillConsecutive = true;
+  let repeatedMechanicalCount = 0;
+  for (const row of rows) {
+    const succeeded = row.outcome === 'succeeded';
+    if (succeeded) {
+      successCount += 1;
+      stillConsecutive = false;
+    } else {
+      if (stillConsecutive) consecutiveFailures += 1;
+      const category = row.failureCategory ?? 'unknown';
+      failureCounts[category] = (failureCounts[category] ?? 0) + 1;
+    }
+    if (row.durationMs !== null && row.durationMs !== undefined) durations.push(row.durationMs);
+    if (row.promptTokens !== null && row.promptTokens !== undefined) {
+      promptTokens.push(row.promptTokens);
+    }
+    if (row.completionTokens !== null && row.completionTokens !== undefined) {
+      completionTokens.push(row.completionTokens);
+    }
+    if (row.modelCalls !== null && row.modelCalls !== undefined) modelCalls.push(row.modelCalls);
+    if ((row.signals as SkillRunSignals | null)?.repeatedMechanicalOps === true) {
+      repeatedMechanicalCount += 1;
+    }
+  }
+  const sampleCount = rows.length;
+  return {
+    sampleCount,
+    successCount,
+    successRate: sampleCount === 0 ? 0 : successCount / sampleCount,
+    meanDurationMs: average(durations),
+    p50DurationMs: median(durations),
+    meanPromptTokens: average(promptTokens),
+    meanCompletionTokens: average(completionTokens),
+    meanModelCalls: average(modelCalls),
+    consecutiveFailures,
+    failureCounts,
+    repeatedMechanicalCount,
+  };
+}
+
+export interface LoadVersionStatsInput {
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  versionId?: string;
+  windowN?: number;
+}
+
+/**
+ * Issue #108 L0: the unified rolling-stats reader over long-term `skill_version_samples`.
+ *
+ * Noise/fault/abort samples are excluded in SQL before the window is applied, so the window
+ * is always N effective samples. Rows are read newest-first, which makes
+ * `consecutiveFailures` a simple leading run of non-success outcomes.
+ */
+export async function loadVersionStats(
+  db: RepositoryDb,
+  input: LoadVersionStatsInput,
+): Promise<VersionRollingStats> {
+  const conditions = [
+    eq(skillVersionSamples.workspaceId, input.workspaceId),
+    eq(skillVersionSamples.graphId, input.graphId),
+    eq(skillVersionSamples.nodeId, input.nodeId),
+    sql`coalesce(${skillVersionSamples.failureCategory}, '') not in ('upstream_noise', 'infra', 'aborted', 'external_noise', 'non_skill_failure') and ${skillVersionSamples.outcome} <> 'aborted'`,
+  ];
+  if (input.versionId !== undefined) {
+    conditions.push(eq(skillVersionSamples.versionId, input.versionId));
+  }
+  const rows = await db
+    .select()
+    .from(skillVersionSamples)
+    .where(and(...conditions))
+    .orderBy(desc(skillVersionSamples.createdAt), desc(skillVersionSamples.id))
+    .limit(input.windowN ?? 10);
+  return summarizeVersionSamples(rows);
+}
+
+interface RunVersionContext {
+  graphId: string;
+  contentHash?: string;
+  versionId?: string;
+  variant?: SkillVariantPackage;
+}
+
+/**
+ * Resolve which immutable content version an attempt ran: a landed runtime override wins,
+ * otherwise the frozen run snapshot's variant package is hashed. Missing tables/draft (old
+ * fixtures) degrade to an empty context so the insights write still succeeds.
+ */
+async function resolveRunVersionContext(
+  db: RepositoryDb,
+  input: { runId: string; nodeId: string },
+): Promise<RunVersionContext> {
+  const runRows = await db
+    .select({ graphId: runs.graphId, graphSnapshot: runs.graphSnapshot })
+    .from(runs)
+    .where(eq(runs.id, input.runId))
+    .limit(1);
+  const run = runRows[0];
+  const graphId = run?.graphId ?? '';
+  const overrideRows = await db
+    .select({
+      variantHash: runNodeVariantOverrides.variantHash,
+      variant: runNodeVariantOverrides.variant,
+    })
+    .from(runNodeVariantOverrides)
+    .where(
+      and(
+        eq(runNodeVariantOverrides.runId, input.runId),
+        eq(runNodeVariantOverrides.nodeId, input.nodeId),
+      ),
+    )
+    .limit(1);
+  const override = overrideRows[0];
+  let contentHash: string | undefined = override?.variantHash;
+  let packageVariant: SkillVariantPackage | undefined;
+  if (override !== undefined) {
+    packageVariant = {
+      skillMarkdown: override.variant.skillMarkdown,
+      scripts: { ...(override.variant.scripts ?? {}) },
+    };
+  }
+  if (contentHash === undefined) {
+    const snapshot = run?.graphSnapshot as GraphIR | null | undefined;
+    const node = snapshot?.nodes?.find(
+      (candidate): candidate is StepNode =>
+        candidate.id === input.nodeId && candidate.nodeType === 'step',
+    );
+    const baseVariant = node?.skillRef?.variant;
+    if (baseVariant !== undefined) {
+      contentHash = skillVariantHash(baseVariant);
+      packageVariant = {
+        skillMarkdown: baseVariant.skillMarkdown,
+        scripts: { ...(baseVariant.scripts ?? {}) },
+      };
+    }
+  }
+  const versionId =
+    contentHash !== undefined && graphId !== ''
+      ? computeSkillVersionId(graphId, input.nodeId, contentHash)
+      : undefined;
+  return {
+    graphId,
+    ...(contentHash === undefined ? {} : { contentHash }),
+    ...(versionId === undefined ? {} : { versionId }),
+    ...(packageVariant === undefined ? {} : { variant: packageVariant }),
+  };
+}
+
+function finiteInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(0, Math.round(value))
+    : null;
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : null;
+}
+
+async function recordSkillVersionSample(
+  db: RepositoryDb,
+  params: {
+    draft: SkillRunInsightsDraft;
+    version: RunVersionContext;
+    usage: UsageReport | null;
+  },
+): Promise<void> {
+  const { draft, version, usage } = params;
+  const itemKey = draft.itemKey ?? '';
+  if (version.graphId !== '' && version.contentHash !== undefined && version.versionId !== undefined) {
+    await db
+      .insert(skillVersions)
+      .values({
+        id: version.versionId,
+        workspaceId: draft.workspaceId,
+        graphId: version.graphId,
+        nodeId: draft.nodeId,
+        contentHash: version.contentHash,
+        status: 'candidate',
+        skillId: draft.skillId,
+        baseSkillVersion: draft.skillVersion,
+        ...(version.variant === undefined ? {} : { variant: version.variant }),
+      })
+      .onConflictDoNothing({
+        target: [skillVersions.graphId, skillVersions.nodeId, skillVersions.contentHash],
+      });
+  }
+  const failureCategory = toSampleFailureCategory(draft.signals, draft.outcome);
+  await db
+    .insert(skillVersionSamples)
+    .values({
+      id: `svs:${draft.runId}:${draft.nodeId}:${itemKey}:${draft.attempt}`,
+      workspaceId: draft.workspaceId,
+      graphId: version.graphId,
+      nodeId: draft.nodeId,
+      contentHash: version.contentHash ?? null,
+      versionId: version.versionId ?? null,
+      runId: draft.runId,
+      itemKey,
+      attempt: draft.attempt,
+      skillId: draft.skillId,
+      skillVersion: draft.skillVersion,
+      outcome: draft.outcome,
+      failureCategory,
+      durationMs: finiteInt(usage?.durationMs),
+      promptTokens: finiteInt(usage?.promptTokens),
+      completionTokens: finiteInt(usage?.completionTokens),
+      sandboxSeconds: finiteNonNegative(usage?.sandboxSeconds),
+      modelCalls: finiteInt(usage?.modelCalls),
+      stepCount: draft.summary.steps.length,
+      retries: draft.summary.retries ?? 0,
+      signals: draft.signals,
+    })
+    .onConflictDoNothing({
+      target: [
+        skillVersionSamples.runId,
+        skillVersionSamples.nodeId,
+        skillVersionSamples.itemKey,
+        skillVersionSamples.attempt,
+      ],
+    });
+}
+
+export interface RecordedSkillRunInsights extends SkillRunInsightsDraft {
+  graphId?: string;
+  contentHash?: string;
+  versionId?: string;
+}
+
 export interface RecordNodeInsightsInput {
   runId: string;
   workspaceId: string;
@@ -1005,9 +1341,9 @@ async function resolveDefinitionChangeForRun(
 export async function recordSkillRunInsightsAtNodeEnd(
   db: RepositoryDb,
   input: RecordNodeInsightsInput,
-): Promise<SkillRunInsightsDraft | null> {
+): Promise<RecordedSkillRunInsights | null> {
   try {
-    const [sandbox, events, definitionChange] = await Promise.all([
+    const [sandbox, events, definitionChange, version] = await Promise.all([
       loadSandboxAttemptEvidence(db, input.runId, input.nodeId, input.attempt, input.itemKey),
       loadAttemptCanvasEvents(db, input.runId, input.nodeId, input.attempt, input.itemKey),
       resolveDefinitionChangeForRun(db, input).catch((error: unknown) => {
@@ -1017,6 +1353,14 @@ export async function recordSkillRunInsightsAtNodeEnd(
           }`,
         );
         return { unlockedByDefinitionChange: false };
+      }),
+      resolveRunVersionContext(db, input).catch((error: unknown): RunVersionContext => {
+        console.warn(
+          `[skill-evolve] failed to resolve run version for ${input.runId}/${input.nodeId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+        return { graphId: '' };
       }),
     ]);
     const draft = buildSkillRunInsights({
@@ -1028,7 +1372,29 @@ export async function recordSkillRunInsightsAtNodeEnd(
       events,
     });
     await upsertSkillRunInsights(db, draft);
-    return draft;
+    if (version.graphId !== '') {
+      try {
+        await recordSkillVersionSample(db, {
+          draft,
+          version,
+          usage: sandbox?.usage ?? null,
+        });
+      } catch (error) {
+        // The long-term sample table may be absent on an older local database; insights
+        // collection must never fail because of it.
+        console.warn(
+          `[skill-evolve] failed to record long-term sample for ${input.runId}/${input.nodeId}#${input.attempt}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }
+    return {
+      ...draft,
+      ...(version.graphId === '' ? {} : { graphId: version.graphId }),
+      ...(version.contentHash === undefined ? {} : { contentHash: version.contentHash }),
+      ...(version.versionId === undefined ? {} : { versionId: version.versionId }),
+    };
   } catch (error) {
     console.error(
       `[skill-evolve] failed to record insights for ${input.runId}/${input.nodeId}#${input.attempt}: ${

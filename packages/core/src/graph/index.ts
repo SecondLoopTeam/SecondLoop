@@ -205,6 +205,30 @@ export type {
 } from './mcp-preflight.js';
 
 export { shouldEvolve } from './skill-evolve-trigger.js';
+export {
+  CONSECUTIVE_FAILURES,
+  DEFAULT_EVOLUTION_POLICY,
+  DURATION_REGRESSION_RATIO,
+  MIN_SAMPLES,
+  REPEATED_MECHANICAL_MIN_OCCURRENCES,
+  SUCCESS_RATE_ABS_FLOOR,
+  SUCCESS_RATE_REL_DROP,
+  TOKEN_REGRESSION_RATIO,
+  WINDOW_N,
+  decideEvolution,
+  durationRegressed,
+  successRateRegressed,
+  tokenRegressed,
+} from './skill-evolve-stats-gate.js';
+export type {
+  DecideEvolutionInput,
+  EvolutionAction,
+  EvolutionBaseline,
+  EvolutionDecision,
+  EvolutionPolicy,
+  RollingStatsInput,
+  VersionRollingStats,
+} from './skill-evolve-stats-gate.js';
 export type { StepFailureClass, StepFailureEvidence } from './step-failure-class.js';
 export { classifyStepFailure } from './step-failure-class.js';
 

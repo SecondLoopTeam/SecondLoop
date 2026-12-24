@@ -1088,6 +1088,53 @@ export async function rejectSkillEvolutionProposal(
   };
 }
 
+export interface ApplyEvolutionRestoreParams {
+  graphId: string;
+  nodeId: string;
+  /** Draft revision the restore is CASed against; a concurrent edit throws RevisionConflict. */
+  baseRevision: number;
+  /** The package to put back on the node (single-node `updateStep` variant replacement). */
+  previousVariant: SkillVariantPackage;
+  /** Optional applied proposal to mark `rolled_back` once the draft save succeeded. */
+  proposalId?: string;
+  label?: string;
+}
+
+/**
+ * The reusable low-level restore (Issue #108 L5): replace ONE node's variant package through
+ * `mutateDraft`, which enforces the `baseRevision` CAS and pushes an ordinary undo entry. A
+ * concurrent manual edit surfaces as `RevisionConflict` before any draft change, so callers
+ * (the manual restore route and the auto-rollback monitor) can yield instead of overwriting.
+ */
+export async function applyEvolutionRestore(
+  deps: Dependencies,
+  params: ApplyEvolutionRestoreParams,
+): Promise<MutateWorkbenchResponse & { revision: number }> {
+  const workspaceId = deps.config.workspaceId;
+  const draft = await deps.workbench.load(workspaceId, params.graphId);
+  if (draft === null) throw new DraftMissing();
+  if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
+  const node = requireEvolutionStepNode(draft.graph, params.nodeId);
+  const mutation: GraphMutation = {
+    kind: 'updateStep',
+    nodeId: params.nodeId,
+    patch: {
+      variant: buildSkillVariantOverride(node, params.previousVariant),
+    },
+  };
+  const applied = await mutateDraft(deps, {
+    graphId: params.graphId,
+    baseRevision: params.baseRevision,
+    mutations: [mutation],
+    label: params.label ?? 'skill evolution restore',
+  });
+  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  if (params.proposalId !== undefined) {
+    await setSkillEvolutionProposalStatus(deps, workspaceId, params.proposalId, 'rolled_back');
+  }
+  return { ...applied, revision: applied.revision };
+}
+
 /**
  * Restore the node's most recent applied proposal's `previousVariant`.
  *
@@ -1125,22 +1172,14 @@ export async function restoreSkillEvolution(
   );
   if (appliedRow === null) throw new ProposalNotFound();
 
-  const node = requireEvolutionStepNode(draft.graph, request.nodeId);
-  const mutation: GraphMutation = {
-    kind: 'updateStep',
-    nodeId: request.nodeId,
-    patch: {
-      variant: buildSkillVariantOverride(node, appliedRow.previousVariant),
-    },
-  };
-  const applied = await mutateDraft(deps, {
+  const applied = await applyEvolutionRestore(deps, {
     graphId: request.graphId,
+    nodeId: request.nodeId,
     baseRevision: draft.revision,
-    mutations: [mutation],
+    previousVariant: appliedRow.previousVariant,
+    proposalId: appliedRow.id,
     label: 'skill evolution restore',
   });
-  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
-  await setSkillEvolutionProposalStatus(deps, workspaceId, appliedRow.id, 'rolled_back');
   const nodeState = await loadSkillEvolutionNodeState(
     deps,
     workspaceId,

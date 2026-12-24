@@ -6,6 +6,8 @@ import {
   skillEvolutionAttempts,
   skillEvolutionClaims,
   skillEvolutionProposals,
+  skillVersionEvents,
+  skillVersionPointers,
 } from '@secondloop/db/schema';
 import {
   canonicalJson,
@@ -14,6 +16,7 @@ import {
   type RuntimeVariantOverride,
   type SkillEvolutionAttemptStatus,
   type SkillEvolutionAttemptView,
+  type SkillEvolutionFrozenState,
   type SkillRunSignals,
   type SkillVariantOverride,
 } from '@secondloop/core';
@@ -741,4 +744,169 @@ export async function listRecentSkillEvolutionAttempts(
     )
     .orderBy(desc(skillEvolutionAttempts.createdAt), desc(skillEvolutionAttempts.id))
     .limit(params.limit ?? 20);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #108 L1/L5: node freeze state and version rollback events
+// ---------------------------------------------------------------------------
+
+export type SkillVersionPointerRow = typeof skillVersionPointers.$inferSelect;
+
+export async function loadSkillVersionPointer(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+): Promise<SkillVersionPointerRow | null> {
+  const rows = await db
+    .select()
+    .from(skillVersionPointers)
+    .where(
+      and(
+        eq(skillVersionPointers.workspaceId, params.workspaceId),
+        eq(skillVersionPointers.graphId, params.graphId),
+        eq(skillVersionPointers.nodeId, params.nodeId),
+      ),
+    )
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * Read one node's anti-oscillation freeze state. A freeze is active while
+ * `evolution_frozen_at` is set and `evolution_frozen_until` is either absent (indefinite,
+ * the auto-rollback default) or in the future.
+ */
+export async function loadNodeFrozenState(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+  now: Date = new Date(),
+): Promise<{ frozen: boolean; pointer: SkillVersionPointerRow | null; state?: SkillEvolutionFrozenState }> {
+  const pointer = await loadSkillVersionPointer(db, params);
+  if (pointer === null || pointer.evolutionFrozenAt === null) {
+    return { frozen: false, pointer };
+  }
+  const untilRaw = pointer.evolutionFrozenUntil;
+  const until =
+    untilRaw === null || untilRaw === undefined
+      ? null
+      : untilRaw instanceof Date
+        ? untilRaw
+        : new Date(untilRaw);
+  const active = until === null || until.getTime() > now.getTime();
+  if (!active) return { frozen: false, pointer };
+  const frozenAt =
+    pointer.evolutionFrozenAt instanceof Date
+      ? pointer.evolutionFrozenAt
+      : new Date(pointer.evolutionFrozenAt);
+  return {
+    frozen: true,
+    pointer,
+    state: {
+      frozenAt: frozenAt.toISOString(),
+      ...(until === null ? {} : { frozenUntil: until.toISOString() }),
+      ...(pointer.evolutionFrozenReason === null
+        ? {}
+        : { reason: pointer.evolutionFrozenReason }),
+      epoch: pointer.epoch,
+    },
+  };
+}
+
+export async function isNodeEvolutionFrozen(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+  now?: Date,
+): Promise<boolean> {
+  return (await loadNodeFrozenState(db, params, now)).frozen;
+}
+
+/** Deterministic idempotency key for one auto-rollback audit event. */
+export function skillVersionRollbackEventId(params: {
+  graphId: string;
+  nodeId: string;
+  versionId: string;
+  baselineVersionId?: string;
+}): string {
+  return `sve:rolled_back:${params.graphId}:${params.nodeId}:${params.versionId}:${params.baselineVersionId ?? ''}`;
+}
+
+export interface RecordSkillVersionEventInput {
+  id: string;
+  workspaceId: string;
+  graphId: string;
+  nodeId: string;
+  versionId?: string;
+  baselineVersionId?: string;
+  kind: typeof skillVersionEvents.$inferInsert['kind'];
+  actor?: 'auto' | 'manual';
+  detail?: Record<string, unknown>;
+}
+
+/** Insert one version audit event; a replay with the same deterministic id is a no-op. */
+export async function recordSkillVersionEventIdempotent(
+  db: RepositoryDb,
+  input: RecordSkillVersionEventInput,
+): Promise<void> {
+  await db
+    .insert(skillVersionEvents)
+    .values({
+      id: input.id,
+      workspaceId: input.workspaceId,
+      graphId: input.graphId,
+      nodeId: input.nodeId,
+      versionId: input.versionId ?? null,
+      baselineVersionId: input.baselineVersionId ?? null,
+      kind: input.kind,
+      actor: input.actor ?? null,
+      detail: input.detail ?? null,
+    })
+    .onConflictDoNothing({ target: skillVersionEvents.id });
+}
+
+/**
+ * Move the node pointer to the restored stable version and record the anti-oscillation
+ * freeze in the same row: `evolution_frozen_until = null` means the freeze is indefinite
+ * until an operator manually unfreezes/re-enables evolution.
+ */
+export async function freezePointerAfterAutoRollback(
+  db: RepositoryDb,
+  params: {
+    workspaceId: string;
+    graphId: string;
+    nodeId: string;
+    targetVersionId: string;
+    reason: string;
+    now?: Date;
+  },
+): Promise<void> {
+  const now = params.now ?? new Date();
+  await db
+    .insert(skillVersionPointers)
+    .values({
+      workspaceId: params.workspaceId,
+      graphId: params.graphId,
+      nodeId: params.nodeId,
+      activeVersionId: params.targetVersionId,
+      epoch: 1,
+      evolutionFrozenAt: now,
+      evolutionFrozenUntil: null,
+      evolutionFrozenReason: params.reason,
+      rolledBackToVersionId: params.targetVersionId,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: [
+        skillVersionPointers.workspaceId,
+        skillVersionPointers.graphId,
+        skillVersionPointers.nodeId,
+      ],
+      set: {
+        activeVersionId: params.targetVersionId,
+        rolledBackToVersionId: params.targetVersionId,
+        evolutionFrozenAt: now,
+        evolutionFrozenUntil: null,
+        evolutionFrozenReason: params.reason,
+        epoch: sql`${skillVersionPointers.epoch} + 1`,
+        updatedAt: now,
+      },
+    });
 }

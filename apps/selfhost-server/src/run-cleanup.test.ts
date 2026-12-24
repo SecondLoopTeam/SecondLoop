@@ -115,6 +115,40 @@ const DDL = [
     "expires_at" timestamp with time zone NOT NULL, "closed_at" timestamp with time zone,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
+  // Issue #108 L0: long-term version data is exempt from the run cascade.
+  `CREATE TABLE "skill_versions" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+    "node_id" text NOT NULL, "content_hash" text NOT NULL, "parent_version_id" text,
+    "status" text DEFAULT 'candidate' NOT NULL, "skill_id" text, "base_skill_version" text,
+    "variant" jsonb, "summary" text, "source_proposal_id" text,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "activated_at" timestamp with time zone, "retired_at" timestamp with time zone
+  )`,
+  `CREATE TABLE "skill_version_samples" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+    "node_id" text NOT NULL, "content_hash" text, "version_id" text, "run_id" text NOT NULL,
+    "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
+    "skill_id" text NOT NULL, "skill_version" text NOT NULL, "outcome" text NOT NULL,
+    "failure_category" text, "duration_ms" integer, "prompt_tokens" integer,
+    "completion_tokens" integer, "sandbox_seconds" double precision,
+    "model_calls" integer, "step_count" integer, "retries" integer, "signals" jsonb,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  `CREATE TABLE "skill_version_pointers" (
+    "workspace_id" text NOT NULL, "graph_id" text NOT NULL, "node_id" text NOT NULL,
+    "active_version_id" text, "epoch" integer DEFAULT 0 NOT NULL,
+    "evolution_frozen_at" timestamp with time zone,
+    "evolution_frozen_until" timestamp with time zone, "evolution_frozen_reason" text,
+    "rolled_back_to_version_id" text,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "skill_version_pointers_pk" PRIMARY KEY("workspace_id","graph_id","node_id")
+  )`,
+  `CREATE TABLE "skill_version_events" (
+    "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
+    "node_id" text NOT NULL, "version_id" text, "baseline_version_id" text,
+    "kind" text NOT NULL, "actor" text, "detail" jsonb,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
 ];
 
 async function withDb<T>(run: (db: PgDatabase<any>, sqlClient: SqlClient) => Promise<T>): Promise<T> {
@@ -253,6 +287,35 @@ describe('deleteRunCascade', () => {
       // Objects and workdir are gone from disk too.
       expect(await typedStorage.listObjects(`ws/${WORKSPACE}/runs/${runId}/`)).toHaveLength(0);
       expect(await typedStorage.listObjects(`artifacts/${runId}/`)).toHaveLength(0);
+    });
+  });
+
+  it('keeps long-term skill version samples and events while deleting run insights', async () => {
+    await withDb(async (db, sqlClient) => {
+      const { storage, workdirRoot } = await makeStorageAndWorkdir();
+      const typedStorage = storage as ReturnType<typeof createLocalStorage>;
+      const runId = 'run-long-term';
+      await insertRun(sqlClient, { id: runId });
+      await seedChildRows(sqlClient, runId);
+      await sqlClient`INSERT INTO skill_versions (id, workspace_id, graph_id, node_id, content_hash, status)
+        VALUES ('skv-1', ${WORKSPACE}, 'graph-1', 'n1', 'hash-1', 'active')`;
+      await sqlClient`INSERT INTO skill_version_samples (id, workspace_id, graph_id, node_id, content_hash, version_id, run_id, attempt, skill_id, skill_version, outcome, failure_category)
+        VALUES ('svs:run-long-term:n1::1', ${WORKSPACE}, 'graph-1', 'n1', 'hash-1', 'skv-1', ${runId}, 1, 's', '1', 'succeeded', 'none')`;
+      await sqlClient`INSERT INTO skill_version_pointers (workspace_id, graph_id, node_id, active_version_id, epoch)
+        VALUES (${WORKSPACE}, 'graph-1', 'n1', 'skv-1', 2)`;
+      await sqlClient`INSERT INTO skill_version_events (id, workspace_id, graph_id, node_id, version_id, kind, actor)
+        VALUES ('sve-1', ${WORKSPACE}, 'graph-1', 'n1', 'skv-1', 'registered', 'auto')`;
+
+      const result = await deleteRunCascade({ db, storage: typedStorage, workdirRoot }, runId);
+      expect(result.runsDeleted).toBe(1);
+      expect(await countRows(sqlClient, 'skill_run_insights', runId)).toBe(0);
+      expect(await countRows(sqlClient, 'skill_version_samples', runId)).toBe(1);
+      const events = await sqlClient`SELECT count(*)::int AS n FROM skill_version_events`;
+      expect(Number((events[0] as unknown as { n: number }).n)).toBe(1);
+      const versions = await sqlClient`SELECT count(*)::int AS n FROM skill_versions`;
+      expect(Number((versions[0] as unknown as { n: number }).n)).toBe(1);
+      const pointers = await sqlClient`SELECT count(*)::int AS n FROM skill_version_pointers`;
+      expect(Number((pointers[0] as unknown as { n: number }).n)).toBe(1);
     });
   });
 
