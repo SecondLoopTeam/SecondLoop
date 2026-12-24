@@ -22,6 +22,13 @@ import type { GraphIssue } from '../graph/topology.js';
 import type { FieldChange } from '../graph/step-field-diff.js';
 import type { ScriptsPatch } from '../contracts/step-edit.js';
 import type {
+  InteractionAnswerV1,
+  InteractionCardKind,
+  InteractionCardScope,
+  InteractionCardStatus,
+  InteractionCardV1,
+} from '../contracts/interaction-cards.js';
+import type {
   ModelCapabilities,
   ModelKind,
   ProviderProtocol,
@@ -120,6 +127,12 @@ export interface RunNodeView {
   /** Why the node did not run, when `state === 'skipped'`. */
   skipReason?: string;
   error?: string;
+  /**
+   * Issue #95: 失败步骤节点的归因分类（只读派生，走 core `classifyStepFailure`）。
+   * `external` 为模型/网络/容器等外部故障（UI 不显示「AI 诊断并修复」入口）；
+   * `skill` / `unknown` 允许进入诊断；无失败或未计算时缺省。
+   */
+  failureClass?: 'skill' | 'external' | 'unknown';
   /**
    * What the node cost, read back from its `node_succeeded` event.
    *
@@ -1180,3 +1193,73 @@ export interface SkillDetailResponse {
   frontmatter: Record<string, unknown>;
   allowedTools: string[];
 }
+
+/**
+ * Issue #95: 交互卡片的对外视图。`id/status/时间戳/归属字段` 均由服务端在持久化时派生，
+ * 模型工具入参只给 `InteractionCardV1` 的字段。
+ */
+export interface InteractionCardView {
+  id: string;
+  graphId: string;
+  scope: InteractionCardScope;
+  kind: InteractionCardKind;
+  version: number;
+  status: InteractionCardStatus;
+  /** 已通过出口二次校验的卡片载荷；校验失败的旧卡不下发（只回温和提示文本，前端永不白屏）。 */
+  card?: InteractionCardV1;
+  response?: InteractionAnswerV1 | null;
+  answerSummary?: string | null;
+  nodeId?: string | null;
+  taskId?: string | null;
+  runId?: string | null;
+  /** 最近一次动作失败的人话原因（绝不含原始 JSON/堆栈/密钥）。 */
+  errorMessage?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface InteractionCardsResponse {
+  cards: InteractionCardView[];
+}
+
+export interface RespondInteractionCardRequest {
+  /** 规范化作答；与 `skip` 二选一。 */
+  answer?: InteractionAnswerV1;
+  /** 统一跳过：对任意卡合法，落 `status='skipped'`。 */
+  skip?: boolean;
+}
+
+export interface RespondInteractionCardResponse {
+  ok: true;
+  /** 重复提交相同答案时为 true（幂等重放）。 */
+  replayed?: boolean;
+  card: InteractionCardView;
+  continuation?:
+    | { kind: 'chat_resume'; interactionId: string }
+    | { kind: 'step_edit_resume'; taskId: string };
+  result?: {
+    revision?: number;
+    proposalId?: string;
+    runId?: string;
+    /** `apply_and_rerun` 时重跑启动失败的人话原因（草稿已应用，不回滚）。 */
+    rerunError?: { message: string };
+  };
+}
+
+/**
+ * Issue #95: `POST /api/step-edit-tasks` 的请求体契约（与自部署路由的本地接口对齐）。
+ * `diagnose` 与 `instruction` 可互斥：诊断任务无需用户输入 instruction，服务端生成固定中文指令。
+ */
+export interface CreateStepEditTaskBody {
+  graphId: string;
+  nodeId: string;
+  instruction?: string;
+  baseRevision: number;
+  syncDownstream?: boolean;
+  autoApply?: boolean;
+  /** Issue #95: 失败诊断入口——携带触发诊断的失败 runId。 */
+  diagnose?: { runId: string };
+}
+
+/** 兼容别名（协调任务书中以 `CreateStepEditBody` 指代同一请求体契约）。 */
+export type CreateStepEditBody = CreateStepEditTaskBody;

@@ -41,11 +41,15 @@ export interface ScriptsPatch {
  */
 export type StepEditPhase =
   | 'loading_capabilities'
+  /** Issue #95: 失败诊断分诊中（复用 stage/reasoning_delta，绝不伪造百分比）。 */
+  | 'diagnosing'
   | 'drafting'
   | 'validating'
   | 'repairing'
   | 'finalizing'
   | 'ready'
+  /** Issue #95: 等待用户在方向卡上作答（无进程内 runner，可刷新恢复 / 可停止）。 */
+  | 'awaiting_input'
   | 'failed'
   | 'stopped'
   | 'paused_repair';
@@ -71,6 +75,10 @@ export type StepEditEventKind =
   | 'failed'
   | 'paused'
   | 'applied'
+  /** Issue #95: 服务端落库一张待答卡、任务进入 awaiting_input。 */
+  | 'interaction_requested'
+  /** Issue #95: 用户已作答、任务恢复 running。 */
+  | 'interaction_answered'
   | 'settled';
 
 /** `stage`：一个粗阶段开始/结束/出错，`durationMs` 只在结束时诚实上报。 */
@@ -208,6 +216,44 @@ export interface StepEditAppliedPayload {
   modelNotices?: string[];
 }
 
+/** `interaction_requested`：落库一张待答卡（payload `{ cardId, kind }`）。 */
+export interface StepEditInteractionRequestedPayload {
+  cardId: string;
+  kind: string;
+}
+
+/** `interaction_answered`：用户已作答（payload `{ cardId, summary }`）。 */
+export interface StepEditInteractionAnsweredPayload {
+  cardId: string;
+  summary: string;
+}
+
+/** 失败诊断的分诊方向（`step_edit_tasks.diagnosis_plan.directions[]`）。 */
+export interface StepEditDiagnosisDirection {
+  id: string;
+  label: string;
+  /** 给修复 Agent 的可执行中文指令（≤300 字）。 */
+  instruction: string;
+}
+
+/**
+ * Issue #95: 失败诊断任务的分诊结论快照（`step_edit_tasks.diagnosis_plan`）。
+ *
+ * 卡片作答只存规范化的 `optionId`/`other`，Phase C 由所选 `optionId` 回查本表的
+ * `direction.instruction`（或直接用 `other` 文本）。
+ */
+export interface StepEditDiagnosisPlan {
+  rootCause: string;
+  summary: string;
+  directions: StepEditDiagnosisDirection[];
+}
+
+/** `POST /api/step-edit-tasks` 的失败诊断入参（可选；与 `instruction` 互斥）。 */
+export interface StepEditDiagnosisRequest {
+  /** 触发诊断的失败 run。 */
+  runId: string;
+}
+
 /** `settled`：任务收尾（成功/失败/停止后的汇总），不会再追加事件。 */
 export interface StepEditSettledPayload {
   durationMs?: number;
@@ -257,6 +303,8 @@ export type StepEditTaskStatus =
   | 'stopped'
   | 'failed'
   | 'paused_repair'
+  /** Issue #95: 活动态（占单活槽，无进程内 runner），等待方向卡作答后可续跑。 */
+  | 'awaiting_input'
   | 'applied'
   | 'abandoned'
   | 'expired';
@@ -288,6 +336,14 @@ export interface StepEditTask {
   graphId: string;
   nodeId: string;
   status: StepEditTaskStatus;
+  /** Issue #95: 任务来源。`failure_diagnosis` 为「按本次报错 AI 诊断并修复」创建的诊断任务。 */
+  triggerKind: 'manual' | 'failure_diagnosis';
+  /** Issue #95: 失败诊断来源 run（`manual` 任务为 null）。 */
+  sourceRunId: string | null;
+  /** Issue #95: 失败诊断来源 attempt（`manual` 任务为 null）。 */
+  sourceAttempt: number | null;
+  /** Issue #95: 分诊结论快照（仅失败诊断任务在进入 awaiting_input 后写入，其余为 null）。 */
+  diagnosisPlan: StepEditDiagnosisPlan | null;
   /** 零基修复轮次计数。 */
   round: number;
   /** 生成时对照的草稿 revision，用于应用期 CAS 冲突检测（409）。 */

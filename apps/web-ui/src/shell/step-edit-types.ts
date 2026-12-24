@@ -198,6 +198,11 @@ function stageKeyForPhase(phase: StepEditPhase): StepEditStageKey {
     case 'stopped':
     case 'paused_repair':
       return 'validating';
+    // Issue #95 adds `diagnosing` / `awaiting_input`. Both are phase-progress states with no
+    // dedicated stage row; keep the exhaustive switch total (the real diagnosis UI is WP5).
+    case 'diagnosing':
+    case 'awaiting_input':
+      return 'validating';
   }
 }
 

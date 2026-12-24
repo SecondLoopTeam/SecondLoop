@@ -204,6 +204,13 @@
 			"when": 1796303600000,
 			"tag": "0028_mcp_env_alias",
 			"breakpoints": true
+		},
+		{
+			"idx": 29,
+			"version": "7",
+			"when": 1796307200000,
+			"tag": "0029_interaction_cards_and_failure_diagnosis",
+			"breakpoints": true
 		}
 	]
 }

@@ -75,6 +75,10 @@ const MIGRATIONS = [
   '0027_mcp_servers.sql',
   // Issue #89 R1: `mcp_server_credentials.env_key` for stdio alias env bindings.
   '0028_mcp_env_alias.sql',
+  // Issue #95 WP0: agent_interaction_cards (standard interaction cards) + step_edit_tasks
+  // failure-diagnosis columns + rebuilt active-node index (awaiting_input). Registered here so
+  // every adapter suite bootstrapping this shared schema gets the table and columns.
+  '0029_interaction_cards_and_failure_diagnosis.sql',
 ];
 
 export interface TestDatabase {
@@ -209,6 +213,10 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0027_mcp_servers.sql': 'mcp_servers',
   // 0028 only adds `mcp_server_credentials.env_key`; guard on the column so a re-run is a no-op.
   '0028_mcp_env_alias.sql': { table: 'mcp_server_credentials', column: 'env_key' },
+  // 0029 creates `agent_interaction_cards` and adds the failure-diagnosis columns to
+  // `step_edit_tasks`; guard on the new table so a re-run of the whole file (every statement is
+  // IF NOT EXISTS / idempotent) is a no-op and the shared suite database gets the table.
+  '0029_interaction_cards_and_failure_diagnosis.sql': 'agent_interaction_cards',
 };
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
