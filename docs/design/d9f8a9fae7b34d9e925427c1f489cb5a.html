@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - 抖音账号视频点赞采集与导出</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary": "#006e2d",
+            "inverse-on-surface": "#eef0ff",
+            "surface-container-low": "#f2f3ff",
+            "on-secondary-fixed-variant": "#005320",
+            "tertiary-fixed": "#ffdcc3",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "secondary-fixed": "#7ffc97",
+            "on-secondary": "#ffffff",
+            "error": "#ba1a1a",
+            "secondary-container": "#7cf994",
+            "on-surface": "#131b2e",
+            "on-secondary-container": "#007230",
+            "on-error-container": "#93000a",
+            "surface-variant": "#dae2fd",
+            "on-error": "#ffffff",
+            "error-container": "#ffdad6",
+            "on-surface-variant": "#434655",
+            "surface-container-highest": "#dae2fd",
+            "on-primary-fixed": "#00174b",
+            "inverse-surface": "#283044",
+            "surface": "#faf8ff",
+            "tertiary": "#824500",
+            "on-tertiary": "#ffffff",
+            "outline": "#737686",
+            "outline-variant": "#c3c6d7",
+            "surface-container": "#eaedff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-container": "#ffede1",
+            "primary-fixed": "#dbe1ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "surface-dim": "#d2d9f4",
+            "primary-container": "#2563eb",
+            "on-background": "#131b2e",
+            "primary": "#004ac6",
+            "on-primary-container": "#eeefff",
+            "surface-container-high": "#e2e7ff",
+            "on-primary": "#ffffff",
+            "surface-tint": "#0053db",
+            "primary-fixed-dim": "#b4c5ff",
+            "tertiary-container": "#a65900",
+            "surface-bright": "#faf8ff",
+            "surface-container-lowest": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-tertiary-fixed": "#2f1500",
+            "background": "#faf8ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono", "monospace"],
+            "headline-lg": ["Inter", "Noto Sans SC", "sans-serif"],
+            "body-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "headline-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "body-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "headline-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "label-md": ["Inter", "Noto Sans SC", "sans-serif"],
+            "mono-sm": ["JetBrains Mono", "monospace"],
+            "label-sm": ["Inter", "Noto Sans SC", "sans-serif"],
+            "title-md": ["Inter", "Noto Sans SC", "sans-serif"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', 'Noto Sans SC', sans-serif;
+    }
+    .bg-dot-grid {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden flex flex-col bg-[#0b0f17] text-[#f1f5f9] antialiased">
+<!-- 1. TopNavBar (48px) -->
+<header class="docked full-width top-0 bg-[#111827] border-b border-[#263147] flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<!-- Left: Brand + Workflow Title -->
+<div class="flex items-center gap-3 min-w-0">
+<div class="flex items-center gap-2 shrink-0">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[16px]" data-icon="all_inclusive">all_inclusive</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<span class="text-[#8a97a8] select-none">/</span>
+<h1 class="text-title-md font-title-md text-[#f1f5f9] truncate">抖音账号视频点赞采集与导出</h1>
+</div>
+<!-- Center: Run Status Pill -->
+<div class="flex items-center">
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#2c1518] text-[#fca5a5] border border-[#7f1d1d]/60">
+<span class="w-1.5 h-1.5 rounded-full bg-[#ef4444]"></span>
+<span class="text-label-md font-label-md">运行失败 · 1 步需处理</span>
+</div>
+</div>
+<!-- Right: Actions -->
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-7 px-2.5 rounded-lg border border-[#263147] bg-[#1e293b] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] active:scale-95 transition-all duration-150 inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="history">history</span>
+<span>运行历史</span>
+</button>
+<button class="h-7 px-3 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150 inline-flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]" data-icon="play_arrow">play_arrow</span>
+<span>重跑</span>
+</button>
+</div>
+</header>
+<!-- Main Workspace -->
+<div class="flex-1 flex overflow-hidden">
+<!-- 2. Central Dot-Grid Canvas -->
+<main class="flex-1 relative overflow-hidden bg-dot-grid select-none">
+<!-- SVG Bezier Connections -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+<!-- Step 1 OUT (332, 236) -> Step 2 IN (420, 186) -->
+<path d="M 332 236 C 376 236, 376 186, 420 186" fill="none" stroke="#ef4444" stroke-width="2"></path>
+<!-- Step 1 OUT (332, 236) -> Step 3 IN (420, 486) -->
+<path d="M 332 236 C 376 236, 376 486, 420 486" fill="none" stroke="#d97706" stroke-dasharray="5 4" stroke-width="1.75"></path>
+</svg>
+<!-- Step 1 Card: Completed State -->
+<div class="absolute left-[52px] top-[156px] w-[280px] rounded-xl bg-[#132038] border border-[#2a436e] shadow-sm">
+<!-- Header -->
+<div class="h-8 px-3 flex items-center justify-between border-b border-[#2a436e]/60">
+<div class="flex items-center gap-2 min-w-0">
+<span class="w-4 h-4 rounded-full bg-[#15803d] text-white flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[12px]" data-icon="check">check</span>
+</span>
+<span class="text-title-md font-title-md text-[#f1f5f9] truncate">步骤 1 · 读取账号列表</span>
+</div>
+<span class="px-1.5 py-0.5 rounded bg-[#15803d]/25 text-[#4ade80] text-mono-sm font-mono-sm shrink-0">已完成</span>
+</div>
+<!-- Body -->
+<div class="p-3 space-y-2">
+<div class="flex items-center justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>输入源</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">accounts_batch_04.csv</span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm text-[#aebccd]">
+<span>输出记录</span>
+<span class="font-mono-sm text-mono-sm text-[#4ade80]">12 个有效账号</span>
+</div>
+<div class="pt-1 flex items-center justify-between border-t border-[#2a436e]/40 text-mono-sm font-mono-sm text-[#8a97a8]">
+<span>耗时 00:02</span>
+<span>OUT →</span>
+</div>
+</div>
+<!-- Output Port -->
+<div class="absolute -right-1.5 top-[74px] w-3 h-3 rounded-full bg-[#111827] border-2 border-[#15803d]"></div>
+</div>
+<!-- Comparison Case A: Step 2 Card (Core Focus, Selected, Skill Execution Failure) -->
+<div class="absolute left-[420px] top-[76px] w-[440px] rounded-xl bg-[#2c1518] border-2 border-[#3b82f6] ring-4 ring-[#3b82f6]/20 shadow-sm">
+<!-- Input Port -->
+<div class="absolute -left-1.5 top-[104px] w-3 h-3 rounded-full bg-[#111827] border-2 border-[#ef4444]"></div>
+<!-- Header -->
+<div class="h-9 px-3.5 flex items-center justify-between border-b border-[#7f1d1d]/60 bg-[#2c1518] rounded-t-xl">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[18px] text-[#fca5a5] shrink-0" data-icon="error">error</span>
+<span class="text-title-md font-title-md text-[#f1f5f9] truncate">步骤 2 · 抓取前 20 条视频点赞</span>
+</div>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#3b181d] text-[#fca5a5] text-label-sm font-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#ef4444]"></span>
+            技能执行失败
+          </span>
+</div>
+<!-- Body -->
+<div class="p-3.5 space-y-3 bg-[#2c1518]">
+<!-- Plain-language Error Box -->
+<div class="p-2.5 rounded-lg bg-[#3b181d] text-[#fca5a5] border border-[#7f1d1d]">
+<div class="flex items-start gap-2">
+<span class="material-symbols-outlined text-[16px] shrink-0 mt-0.5" data-icon="report">report</span>
+<p class="text-body-md font-body-md leading-snug">
+                页面列表加载后未匹配到点赞数字段，疑似页面结构变化或脚本选择器失效（空列表返回）
+              </p>
+</div>
+</div>
+<!-- Action Group -->
+<div class="flex items-center justify-between gap-2 pt-0.5">
+<div class="flex items-center gap-2">
+<button class="h-8 px-3 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150 inline-flex items-center gap-1.5 shadow-sm" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="auto_awesome">auto_awesome</span>
+<span>按本次报错 AI 诊断并修复</span>
+</button>
+<button class="h-8 px-2.5 rounded-lg border border-[#263147] bg-[#1e293b] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] active:scale-95 transition-all duration-150 inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="refresh">refresh</span>
+<span>单步重跑</span>
+</button>
+</div>
+<button class="text-label-md font-label-md text-[#93c5fd] hover:underline" onclick="toggleLogsAccordion(true)" type="button">
+              查看完整日志
+            </button>
+</div>
+</div>
+<!-- Footer Bar -->
+<div class="px-3.5 py-2 bg-[#251114] border-t border-[#7f1d1d]/60 rounded-b-xl flex items-center justify-between">
+<div class="flex items-center gap-2 text-body-sm font-body-sm text-[#aebccd]">
+<span class="w-2 h-2 rounded-full bg-[#fbbf24] shrink-0"></span>
+<span>失败未自动覆盖草稿 · 1 条建议待查看</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">耗时 00:14</span>
+</div>
+</div>
+<!-- Comparison Case B: Step 3 Card (Parallel Branch, External/System Error) -->
+<div class="absolute left-[420px] top-[406px] w-[440px] rounded-xl bg-[#111827] border border-[#78350f] shadow-sm">
+<!-- Input Port -->
+<div class="absolute -left-1.5 top-[74px] w-3 h-3 rounded-full bg-[#111827] border-2 border-[#fbbf24]"></div>
+<!-- Header -->
+<div class="h-9 px-3.5 flex items-center justify-between border-b border-[#263147]">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[18px] text-[#fbbf24] shrink-0" data-icon="warning">warning</span>
+<span class="text-title-md font-title-md text-[#f1f5f9] truncate">步骤 3 · 同步结果至飞书表格</span>
+</div>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#2a1f10] text-[#fbbf24] text-label-sm font-label-sm shrink-0">
+<span class="w-1.5 h-1.5 rounded-full bg-[#fbbf24]"></span>
+            外部/系统异常（非技能问题）
+          </span>
+</div>
+<!-- Body -->
+<div class="p-3.5 space-y-3">
+<!-- External Error Summary -->
+<div class="p-2.5 rounded-lg bg-[#2a1f10] text-[#fbbf24] border border-[#78350f]">
+<p class="text-body-md font-body-md leading-snug">
+              模型服务或网络连接超时（503 Service Unavailable），非当前步骤技能规范问题，未触发技能修改
+            </p>
+</div>
+<!-- Action Group (Strictly NO "按报错改技能") -->
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-2">
+<button class="h-7 px-3 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150 inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[15px]" data-icon="refresh">refresh</span>
+<span>重试该步</span>
+</button>
+<button class="h-7 px-3 rounded-lg border border-[#263147] bg-[#1e293b] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] active:scale-95 transition-all duration-150 inline-flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="pan_tool">pan_tool</span>
+<span>人工接管</span>
+</button>
+</div>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">耗时 00:30</span>
+</div>
+</div>
+</div>
+<!-- Floating Canvas Controls (Bottom Left) -->
+<div class="absolute left-4 bottom-4 flex items-center gap-1 p-1 rounded-lg bg-[#111827] border border-[#263147] shadow-sm">
+<button class="w-7 h-7 rounded flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b]" title="缩小" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="remove">remove</span>
+</button>
+<span class="px-1.5 font-mono-sm text-mono-sm text-[#aebccd]">100%</span>
+<button class="w-7 h-7 rounded flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b]" title="放大" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="add">add</span>
+</button>
+<div class="w-px h-4 bg-[#263147] mx-0.5"></div>
+<button class="w-7 h-7 rounded flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b]" title="适应画布" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="fit_screen">fit_screen</span>
+</button>
+</div>
+</main>
+<!-- 3. Right Inspector Panel (380px fixed) -->
+<aside class="w-[380px] shrink-0 bg-[#111827] border-l border-[#263147] flex flex-col h-full overflow-hidden">
+<!-- Panel Header -->
+<div class="px-4 py-3 border-b border-[#263147] shrink-0">
+<div class="flex items-center justify-between">
+<h2 class="text-headline-sm font-headline-sm text-[#f1f5f9]">节点运行报错详情</h2>
+<span class="font-mono-sm text-mono-sm text-[#8a97a8]">00:14</span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] mt-0.5">步骤 2 · 抓取前 20 条视频点赞</p>
+</div>
+<!-- Panel Scrollable Content -->
+<div class="flex-1 overflow-y-auto p-4 space-y-4">
+<!-- Classification & Metadata -->
+<div class="space-y-2.5">
+<div class="flex items-center justify-between">
+<span class="text-label-sm font-label-sm text-[#8a97a8]">失败分类</span>
+<span class="px-2 py-0.5 rounded bg-[#3b181d] text-[#fca5a5] text-label-sm font-label-sm">
+              技能规范 / 脚本逻辑异常
+            </span>
+</div>
+<div class="flex items-center justify-between text-body-sm font-body-sm">
+<span class="text-[#8a97a8]">输入摘要</span>
+<span class="font-mono-sm text-mono-sm text-[#f1f5f9]">12 个账号 · limit=20</span>
+</div>
+</div>
+<!-- Plain-language Root Cause -->
+<div class="p-3 rounded-lg bg-[#1e293b] border border-[#263147] space-y-1.5">
+<div class="flex items-center gap-1.5 text-label-md font-label-md text-[#f1f5f9]">
+<span class="material-symbols-outlined text-[15px] text-[#fca5a5]" data-icon="troubleshoot">troubleshoot</span>
+<span>根因说明</span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] leading-relaxed">
+            脚本在等待视频列表渲染后执行 DOM 提取，但目标点赞数选择器未命中任何节点，导致返回空数组并触发断言失败。
+          </p>
+</div>
+<!-- Highlighted Primary Entry Card: AI Diagnose & Fix -->
+<div class="p-3.5 rounded-xl bg-[#172554] border border-[#2a436e] space-y-2.5">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-[#93c5fd]" data-icon="auto_awesome">auto_awesome</span>
+<span class="text-title-md font-title-md text-[#f1f5f9]">按本次报错 AI 诊断并修复</span>
+</div>
+<p class="text-body-sm font-body-sm text-[#aebccd] leading-relaxed">
+            将自动带入本次报错、运行摘要与当前 SKILL.md 诊断，生成可预览的技能修复补丁。
+          </p>
+<button class="w-full h-8 rounded-lg bg-[#2563eb] text-white text-label-md font-label-md hover:bg-[#1d4ed8] active:scale-95 transition-all duration-150 flex items-center justify-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]" data-icon="auto_awesome">auto_awesome</span>
+<span>按本次报错 AI 诊断并修复</span>
+</button>
+</div>
+<!-- Collapsible Raw Run Logs Accordion (Collapsed by default) -->
+<div class="border border-[#263147] rounded-lg overflow-hidden">
+<button class="w-full px-3 py-2 bg-[#1e293b] hover:bg-[#263147] flex items-center justify-between text-label-md font-label-md text-[#f1f5f9] transition-colors" onclick="toggleLogsAccordion()" type="button">
+<span class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-[#aebccd]" data-icon="terminal">terminal</span>
+<span>原始运行日志</span>
+</span>
+<span class="material-symbols-outlined text-[16px] text-[#aebccd] transition-transform duration-150" data-icon="expand_more" id="logs-chevron">expand_more</span>
+</button>
+<div class="hidden p-3 bg-[#0b0f17] border-t border-[#263147] font-mono-sm text-mono-sm text-[#aebccd] space-y-1 max-h-40 overflow-y-auto" id="logs-content">
+<div>[14:22:01] INFO  Starting step_2_fetch_likes</div>
+<div>[14:22:04] INFO  Loaded profile batch (12 items)</div>
+<div>[14:22:14] WARN  Selector '.like-count-text' matched 0 nodes</div>
+<div class="text-[#fca5a5]">[14:22:15] ERROR AssertionError: Empty likes list returned</div>
+</div>
+</div>
+</div>
+<!-- Panel Footer Secondary Actions -->
+<div class="px-4 py-3 border-t border-[#263147] bg-[#111827] flex items-center gap-2 shrink-0">
+<button class="flex-1 h-8 rounded-lg border border-[#263147] bg-[#1e293b] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] active:scale-95 transition-all duration-150 inline-flex items-center justify-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="refresh">refresh</span>
+<span>单步重跑</span>
+</button>
+<button class="flex-1 h-8 rounded-lg border border-[#263147] bg-[#1e293b] text-[#f1f5f9] text-label-md font-label-md hover:bg-[#263147] active:scale-95 transition-all duration-150 inline-flex items-center justify-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px] text-[#aebccd]" data-icon="edit">edit</span>
+<span>手动编辑步骤</span>
+</button>
+</div>
+</aside>
+</div>
+<script>
+    function toggleLogsAccordion(forceOpen) {
+      const content = document.getElementById('logs-content');
+      const chevron = document.getElementById('logs-chevron');
+      const isHidden = content.classList.contains('hidden');
+      const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : isHidden;
+
+      if (shouldOpen) {
+        content.classList.remove('hidden');
+        chevron.style.transform = 'rotate(180deg)';
+      } else {
+        content.classList.add('hidden');
+        chevron.style.transform = 'rotate(0deg)';
+      }
+    }
+  </script>
+</body></html>

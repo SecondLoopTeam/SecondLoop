@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop - AI 诊断与修复</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;family=Noto+Sans+SC:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary": "#824500",
+            "secondary-container": "#7cf994",
+            "on-tertiary": "#ffffff",
+            "on-secondary-fixed": "#002109",
+            "inverse-primary": "#b4c5ff",
+            "on-primary-fixed": "#00174b",
+            "primary": "#004ac6",
+            "on-tertiary-container": "#ffede1",
+            "surface-tint": "#0053db",
+            "on-primary": "#ffffff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-fixed": "#ffdcc3",
+            "surface-container-lowest": "#ffffff",
+            "error-container": "#ffdad6",
+            "outline": "#737686",
+            "on-primary-container": "#eeefff",
+            "on-error-container": "#93000a",
+            "primary-container": "#2563eb",
+            "surface-container-low": "#f2f3ff",
+            "on-secondary": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-dim": "#d2d9f4",
+            "surface": "#faf8ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "background": "#faf8ff",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary-fixed-dim": "#62df7d",
+            "on-surface-variant": "#434655",
+            "on-primary-fixed-variant": "#003ea8",
+            "error": "#ba1a1a",
+            "surface-container": "#eaedff",
+            "on-secondary-fixed-variant": "#005320",
+            "inverse-on-surface": "#eef0ff",
+            "on-surface": "#131b2e",
+            "inverse-surface": "#283044",
+            "outline-variant": "#c3c6d7",
+            "tertiary-container": "#a65900",
+            "secondary": "#006e2d",
+            "surface-variant": "#dae2fd",
+            "on-error": "#ffffff",
+            "on-background": "#131b2e",
+            "secondary-fixed": "#7ffc97",
+            "surface-bright": "#faf8ff",
+            "on-secondary-container": "#007230",
+            "primary-fixed": "#dbe1ff",
+            "surface-container-high": "#e2e7ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem"
+          },
+          "fontFamily": {
+            "title-md": ["Inter", "Noto Sans SC"],
+            "label-sm": ["Inter", "Noto Sans SC"],
+            "headline-sm": ["Inter", "Noto Sans SC"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter", "Noto Sans SC"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Inter", "Noto Sans SC"],
+            "headline-md": ["Inter", "Noto Sans SC"],
+            "body-md": ["Inter", "Noto Sans SC"],
+            "body-sm": ["Inter", "Noto Sans SC"]
+          },
+          "fontSize": {
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+      margin: 0;
+      overflow: hidden;
+    }
+    .dot-grid-dark {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+    .drawer-scroll::-webkit-scrollbar {
+      width: 6px;
+    }
+    .drawer-scroll::-webkit-scrollbar-track {
+      background: #111827;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 3px;
+    }
+    .drawer-scroll::-webkit-scrollbar-thumb:hover {
+      background: #334155;
+    }
+  </style>
+</head>
+<body class="w-screen h-screen flex overflow-hidden select-none">
+<!-- 左侧背景：全中文 SecondLoop 暗色点阵画布 -->
+<div class="relative flex-1 h-full dot-grid-dark flex flex-col overflow-hidden">
+<!-- 顶部中文工具栏 -->
+<header class="h-12 px-4 bg-[#111827] border-b border-[#263147] flex items-center justify-between z-10 shrink-0">
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded bg-[#2563eb] flex items-center justify-center text-white font-semibold text-xs">S</div>
+<span class="font-headline-sm text-headline-sm text-[#f1f5f9]">SecondLoop</span>
+<span class="text-[#8a97a8] text-sm">/</span>
+<span class="font-body-md text-body-md text-[#aebccd]">抖音账号视频点赞采集与导出</span>
+</div>
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded bg-[#1e293b] border border-[#334155] text-[#aebccd] font-label-sm text-label-sm">草稿 v3</span>
+<button class="h-7 px-3 rounded bg-[#1e293b] border border-[#334155] text-[#f1f5f9] font-label-md text-label-md">导出</button>
+<button class="h-7 px-3 rounded bg-[#2563eb] text-white font-label-md text-label-md flex items-center gap-1">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+          运行
+        </button>
+</div>
+</header>
+<!-- 画布节点区域 -->
+<div class="relative flex-1 p-10 flex items-center justify-center">
+<div class="flex flex-col items-center gap-6 w-full max-w-[380px]">
+<!-- 步骤 1：已完成 -->
+<div class="w-full rounded-lg bg-[#111827] border border-[#263147] p-3.5">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded bg-[#1e293b] text-[#aebccd] font-mono-sm text-mono-sm flex items-center justify-center">1</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">打开目标主页并校验登录态</span>
+</div>
+<span class="px-2 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#4ade80]"></span>
+              已完成
+            </span>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#8a97a8]">耗时 1.4s · 已注入会话 Cookie</div>
+</div>
+<div class="w-px h-5 bg-[#263147]"></div>
+<!-- 步骤 2：失败态 -->
+<div class="w-full rounded-lg bg-[#111827] border-2 border-[#ef4444]/70 p-3.5 shadow-lg">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded bg-[#2c1518] text-[#fca5a5] font-mono-sm text-mono-sm flex items-center justify-center">2</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">抓取前 20 条视频点赞</span>
+</div>
+<span class="px-2 py-0.5 rounded bg-[#2c1518] text-[#fca5a5] font-label-sm text-label-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#fca5a5]"></span>
+              执行失败
+            </span>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#fca5a5] bg-[#2c1518]/60 px-2.5 py-1.5 rounded border border-[#7f1d1d]/50">
+            Error: 未匹配到点赞数字段 (.like-count-text)
+          </div>
+</div>
+<div class="w-px h-5 bg-[#263147]"></div>
+<!-- 步骤 3：待运行 -->
+<div class="w-full rounded-lg bg-[#111827] border border-[#263147] p-3.5 opacity-75">
+<div class="flex items-center justify-between mb-2">
+<div class="flex items-center gap-2">
+<span class="w-5 h-5 rounded bg-[#1e293b] text-[#8a97a8] font-mono-sm text-mono-sm flex items-center justify-center">3</span>
+<span class="font-title-md text-title-md text-[#aebccd]">汇总导出 CSV 报表</span>
+</div>
+<span class="px-2 py-0.5 rounded bg-[#1e293b] text-[#aebccd] font-label-sm text-label-sm flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#8a97a8]"></span>
+              待运行
+            </span>
+</div>
+<div class="font-mono-sm text-mono-sm text-[#8a97a8]">等待前置步骤完成</div>
+</div>
+</div>
+<!-- 深色半透明遮罩 -->
+<div class="absolute inset-0 bg-[#0b0f17]/65 backdrop-blur-[1px] pointer-events-none"></div>
+</div>
+</div>
+<!-- 右侧全高滑出抽屉：严格 460px 宽，100% 视口高度 -->
+<aside class="w-[460px] h-full bg-[#111827] border-l border-[#263147] flex flex-col shrink-0 z-20 shadow-2xl">
+<!-- 1. 抽屉顶栏（56px） -->
+<div class="h-[56px] px-4 bg-[#111827] border-b border-[#263147] flex items-center justify-between shrink-0">
+<div class="flex items-center gap-2.5 min-w-0">
+<span class="font-headline-sm text-headline-sm text-[#f1f5f9] whitespace-nowrap">AI 诊断与修复</span>
+<span class="px-2 py-0.5 rounded bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm truncate">抓取前 20 条视频点赞</span>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded flex items-center justify-center text-[#aebccd] hover:text-[#f1f5f9] hover:bg-[#1e293b] transition-colors text-lg leading-none" type="button">
+        ×
+      </button>
+</div>
+<!-- 中部滚动内容区 -->
+<div class="flex-1 overflow-y-auto drawer-scroll p-3.5 space-y-3 select-text">
+<!-- 2. 顶部紧致失败上下文摘要条 -->
+<div class="rounded-lg bg-[#172554] border border-[#2a436e] px-3 py-2">
+<div class="flex items-center justify-between gap-2">
+<span class="font-body-sm text-body-sm text-[#f1f5f9] truncate">基于本次运行报错自动诊断：未匹配到点赞数字段</span>
+<button class="font-label-sm text-label-sm text-[#93c5fd] hover:underline shrink-0" id="toggle-error-btn" type="button">展开报错详情</button>
+</div>
+<div class="hidden mt-2 pt-2 border-t border-[#2a436e] font-mono-sm text-mono-sm text-[#aebccd] leading-relaxed" id="error-detail-box">
+          SelectorTimeoutError: 等待元素 `.like-count-text` 超时 (5000ms)，页面可能已切换为动态接口渲染。
+        </div>
+</div>
+<!-- 3. 已选修复方向归档条（紧凑单行只读回执） -->
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] px-3 py-2">
+<div class="flex items-center justify-between gap-2">
+<span class="font-body-sm text-body-sm text-[#f1f5f9] truncate">✓ 已选修复方向：改用接口响应拦截并增加空列表兜底</span>
+<button class="font-label-sm text-label-sm text-[#93c5fd] hover:underline shrink-0" id="toggle-direction-btn" type="button">展开</button>
+</div>
+<div class="hidden mt-2 pt-2 border-t border-[#263147] font-body-sm text-body-sm text-[#aebccd]" id="direction-detail-box">
+          通过监听 <code class="font-mono-sm text-[#93c5fd]">/aweme/v1/web/aweme/post/</code> 响应体直接提取 <code class="font-mono-sm text-[#93c5fd]">digg_count</code>，并在返回为空时自动重试 2 次。
+        </div>
+</div>
+<!-- 4. 中部核心卡片 —— 技能改动对比确认卡 -->
+<div class="rounded-lg bg-[#0f172a] border border-[#263147] overflow-hidden">
+<div class="p-3.5 pb-2.5">
+<div class="flex items-center justify-between gap-2 mb-2">
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">技能改动对比确认</h2>
+<span class="px-2 py-0.5 rounded bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm shrink-0">✓ 技能读取器与脚本校验通过</span>
+</div>
+<p class="font-body-sm text-body-sm text-[#aebccd] leading-relaxed">
+            将易失效的 DOM 类名选择器替换为页面数据接口字段解析，并补充空列表重试兜底
+          </p>
+</div>
+<!-- 文件切换标签 -->
+<div class="px-3.5 flex items-center gap-4 border-b border-[#263147]">
+<button class="diff-tab pb-2 font-mono-sm text-mono-sm text-[#8a97a8] hover:text-[#f1f5f9] border-b-2 border-transparent transition-colors" data-tab="skill" type="button">
+            SKILL.md 1 处变更
+          </button>
+<button class="diff-tab pb-2 font-mono-sm text-mono-sm text-[#f1f5f9] border-b-2 border-[#3b82f6] transition-colors" data-tab="script" type="button">
+            scripts/fetch_videos.py +6 / -2
+          </button>
+</div>
+<!-- 代码 Diff 预览盒（scripts/fetch_videos.py） -->
+<div class="bg-[#0b0f17] font-mono-sm text-mono-sm leading-[18px] py-2" id="diff-panel-script">
+<div class="flex px-2.5 py-0.5 text-[#aebccd]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">14</span>
+<span class="w-4 shrink-0 select-none"> </span>
+<span class="break-all">async def fetch_likes(page, target_url):</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">15</span>
+<span class="w-4 shrink-0 select-none">-</span>
+<span class="break-all">    items = await page.locator(".like-count-text").all()</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">16</span>
+<span class="w-4 shrink-0 select-none">-</span>
+<span class="break-all">    return [el.inner_text() for el in items[:20]]</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">15</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">    for _ in range(2):</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">16</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">        resp = await wait_api(page, "/aweme/post/")</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">17</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">        aweme_list = (await resp.json()).get("aweme_list", [])</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">18</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">        if aweme_list:</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">19</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">            return [v["statistics"]["digg_count"] for v in aweme_list[:20]]</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">20</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">    return []</span>
+</div>
+</div>
+<!-- 代码 Diff 预览盒（SKILL.md） -->
+<div class="hidden bg-[#0b0f17] font-mono-sm text-mono-sm leading-[18px] py-2" id="diff-panel-skill">
+<div class="flex px-2.5 py-0.5 text-[#aebccd]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">08</span>
+<span class="w-4 shrink-0 select-none"> </span>
+<span class="break-all">## 数据采集策略</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#2c1518] text-[#fca5a5]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">09</span>
+<span class="w-4 shrink-0 select-none">-</span>
+<span class="break-all">- 通过页面 DOM 选择器 `.like-count-text` 提取点赞数</span>
+</div>
+<div class="flex px-2.5 py-0.5 bg-[#0d261a] text-[#4ade80]">
+<span class="w-7 shrink-0 text-[#8a97a8] select-none">09</span>
+<span class="w-4 shrink-0 select-none">+</span>
+<span class="break-all">+ 通过拦截 `/aweme/post/` 接口响应提取 `digg_count`，空列表自动重试</span>
+</div>
+</div>
+</div>
+<!-- 5. 紧邻下方的确认拦截卡 -->
+<div class="rounded-lg bg-[#1e293b] border border-[#263147] p-3.5">
+<h3 class="font-title-md text-title-md text-[#f1f5f9] mb-1">确认更新草稿并保留恢复快照</h3>
+<p class="font-body-sm text-body-sm text-[#aebccd] leading-relaxed mb-3">
+          应用后将更新当前步骤草稿，系统自动保留上一版快照，随时可一键恢复且不影响其他步骤
+        </p>
+<div class="flex items-center justify-end gap-2">
+<button class="h-7 px-3 rounded bg-[#111827] border border-[#334155] text-[#aebccd] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" type="button">
+            取消
+          </button>
+<button class="h-7 px-3 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-md text-label-md transition-colors" type="button">
+            确认并继续
+          </button>
+</div>
+</div>
+</div>
+<!-- 6. 抽屉吸底固定操作栏（56px） -->
+<footer class="h-[56px] px-4 bg-[#111827] border-t border-[#263147] flex items-center justify-between gap-2 shrink-0">
+<button class="font-label-md text-label-md text-[#aebccd] hover:text-[#f1f5f9] transition-colors whitespace-nowrap" type="button">
+        暂不修改（继续对话）
+      </button>
+<div class="flex items-center gap-2 shrink-0">
+<button class="h-8 px-3 rounded bg-[#1e293b] border border-[#334155] text-[#f1f5f9] hover:bg-[#334155] font-label-md text-label-md transition-colors whitespace-nowrap" type="button">
+          仅应用修改
+        </button>
+<button class="h-8 px-3 rounded bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-md text-label-md transition-colors whitespace-nowrap" type="button">
+          应用修改并单步重跑
+        </button>
+</div>
+</footer>
+</aside>
+<script>
+    (function () {
+      const errBtn = document.getElementById('toggle-error-btn');
+      const errBox = document.getElementById('error-detail-box');
+      errBtn.addEventListener('click', () => {
+        const hidden = errBox.classList.toggle('hidden');
+        errBtn.textContent = hidden ? '展开报错详情' : '收起报错详情';
+      });
+
+      const dirBtn = document.getElementById('toggle-direction-btn');
+      const dirBox = document.getElementById('direction-detail-box');
+      dirBtn.addEventListener('click', () => {
+        const hidden = dirBox.classList.toggle('hidden');
+        dirBtn.textContent = hidden ? '展开' : '收起';
+      });
+
+      const tabs = document.querySelectorAll('.diff-tab');
+      const panelSkill = document.getElementById('diff-panel-skill');
+      const panelScript = document.getElementById('diff-panel-script');
+
+      tabs.forEach((tab) => {
+        tab.addEventListener('click', () => {
+          const target = tab.getAttribute('data-tab');
+          tabs.forEach((t) => {
+            t.classList.remove('text-[#f1f5f9]', 'border-[#3b82f6]');
+            t.classList.add('text-[#8a97a8]', 'border-transparent');
+          });
+          tab.classList.remove('text-[#8a97a8]', 'border-transparent');
+          tab.classList.add('text-[#f1f5f9]', 'border-[#3b82f6]');
+
+          if (target === 'skill') {
+            panelSkill.classList.remove('hidden');
+            panelScript.classList.add('hidden');
+          } else {
+            panelScript.classList.remove('hidden');
+            panelSkill.classList.add('hidden');
+          }
+        });
+      });
+    })();
+  </script>
+</body></html>
