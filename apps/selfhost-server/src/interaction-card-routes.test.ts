@@ -5,7 +5,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import type { InteractionCardV1 } from '@secondloop/core';
-import type { Dependencies } from './deps.js';
+import type { Dependencies, StepEditInteractionRespondParams } from './deps.js';
 import { createInteractionCardStore } from './deps.js';
 import { createInteractionCardRoutes } from './interaction-card-routes.js';
 
@@ -191,6 +191,73 @@ describe('interaction-card routes — GET', () => {
       expect(body.cards).toHaveLength(0);
     });
   });
+
+  it('defaults to active (pending/submitting/answered), supports status=all, limit, and taskId', async () => {
+    await withDb(async (db) => {
+      const { app, store } = makeHarness(db);
+      const pending = await store.createPending({
+        workspaceId: WS,
+        graphId: 'g-1',
+        scope: 'chat',
+        conversationKey: 'g1-a',
+        payload: singleChoiceCard(),
+      });
+      const answeredSeed = await store.createPending({
+        workspaceId: WS,
+        graphId: 'g-1',
+        scope: 'chat',
+        conversationKey: 'g1-b',
+        payload: singleChoiceCard(),
+      });
+      await store.claimForSubmit(answeredSeed.id, Date.now());
+      await store.settleAnswer(
+        answeredSeed.id,
+        { response: { kind: 'single_choice', optionId: 'likes' }, answerSummary: '已选择：按点赞数' },
+        Date.now(),
+      );
+      const skippedSeed = await store.createPending({
+        workspaceId: WS,
+        graphId: 'g-1',
+        scope: 'chat',
+        conversationKey: 'g1-c',
+        payload: singleChoiceCard(),
+      });
+      await store.skip(skippedSeed.id, Date.now());
+      const taskCard = await store.createPending({
+        workspaceId: WS,
+        graphId: 'g-1',
+        scope: 'step_edit',
+        conversationKey: 'task-9',
+        nodeId: 'node-9',
+        taskId: 'task-9',
+        payload: singleChoiceCard(),
+      });
+
+      const active = await app.request(request('/workbench/interaction-cards?graphId=g-1&scope=chat'));
+      const activeBody = (await active.json()) as { cards: Array<{ id: string }> };
+      const activeIds = activeBody.cards.map((card) => card.id);
+      expect(activeIds).toContain(pending.id);
+      expect(activeIds).toContain(answeredSeed.id);
+      expect(activeIds).not.toContain(skippedSeed.id);
+
+      const all = await app.request(
+        request('/workbench/interaction-cards?graphId=g-1&scope=chat&status=all'),
+      );
+      const allIds = ((await all.json()) as { cards: Array<{ id: string }> }).cards.map((card) => card.id);
+      expect(allIds).toContain(skippedSeed.id);
+
+      const limited = await app.request(
+        request('/workbench/interaction-cards?graphId=g-1&scope=chat&limit=1'),
+      );
+      expect(((await limited.json()) as { cards: unknown[] }).cards).toHaveLength(1);
+
+      const byTask = await app.request(request('/workbench/interaction-cards?taskId=task-9'));
+      const byTaskIds = ((await byTask.json()) as { cards: Array<{ id: string }> }).cards.map(
+        (card) => card.id,
+      );
+      expect(byTaskIds).toEqual([taskCard.id]);
+    });
+  });
 });
 
 describe('interaction-card routes — respond (chat)', () => {
@@ -296,6 +363,62 @@ describe('interaction-card routes — respond (chat)', () => {
       expect(((await res.json()) as { error: string }).error).toBe('not_found');
     });
   });
+
+  it('replays the same answer on an applied card', async () => {
+    await withDb(async (db) => {
+      const { app, store } = makeHarness(db);
+      const card = await seedCard(store);
+      await store.claimForSubmit(card.id, Date.now());
+      const answer = { kind: 'single_choice' as const, optionId: 'likes' };
+      await store.markApplied(
+        card.id,
+        { response: answer, answerSummary: '已应用' },
+        Date.now(),
+      );
+      const res = await app.request(
+        request(`/workbench/interaction-cards/${card.id}/respond`, 'POST', { answer }),
+      );
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { replayed?: boolean }).replayed).toBe(true);
+    });
+  });
+
+  it('rejects a skip on an already-answered card with 409', async () => {
+    await withDb(async (db) => {
+      const { app, store } = makeHarness(db);
+      const card = await seedCard(store);
+      await app.request(
+        request(`/workbench/interaction-cards/${card.id}/respond`, 'POST', {
+          answer: { kind: 'single_choice', optionId: 'likes' },
+        }),
+      );
+      const res = await app.request(
+        request(`/workbench/interaction-cards/${card.id}/respond`, 'POST', { skip: true }),
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe('interaction_already_settled');
+    });
+  });
+
+  it('answers a gentle 4xx (not 500) for a card whose persisted payload no longer validates (P2-4)', async () => {
+    await withDb(async (db) => {
+      const { app, store } = makeHarness(db);
+      const bad = await store.createPending({
+        workspaceId: WS,
+        graphId: 'g-1',
+        scope: 'chat',
+        conversationKey: 'g-1-bad',
+        payload: { version: 2, kind: 'single_choice', title: '坏卡', options: [] } as never,
+      });
+      const res = await app.request(
+        request(`/workbench/interaction-cards/${bad.id}/respond`, 'POST', {
+          answer: { kind: 'single_choice', optionId: 'likes' },
+        }),
+      );
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toBe('interaction_invalid_payload');
+    });
+  });
 });
 
 describe('interaction-card routes — respond (step_edit seam)', () => {
@@ -330,7 +453,7 @@ describe('interaction-card routes — respond (step_edit seam)', () => {
   it('routes through the injected step-edit responder and returns the settled card', async () => {
     await withDb(async (db) => {
       const store = createInteractionCardStore(db);
-      let seen: { cardStatus?: string; optionId?: string } = {};
+      let seen: { action?: string; cardStatus?: string; optionId?: string } = {};
       const deps = {
         config: { workspaceId: WS },
         auth: {
@@ -340,17 +463,17 @@ describe('interaction-card routes — respond (step_edit seam)', () => {
               : null,
         },
         interactionCards: store,
-        stepEditInteractionResponder: async ({
-          card,
-          answer,
-          nowMs,
-        }: {
-          card: { id: string; status: string };
-          answer: { kind: string; optionId?: string };
-          nowMs: number;
-        }) => {
-          seen = { cardStatus: card.status, optionId: answer.optionId };
-          await store.settleAnswer(card.id, { response: answer as never, answerSummary: '已选择：按点赞数' }, nowMs);
+        stepEditInteractionResponder: async (params: StepEditInteractionRespondParams) => {
+          seen = {
+            action: params.action,
+            cardStatus: params.card.status,
+            optionId: params.answer?.kind === 'single_choice' ? params.answer.optionId : undefined,
+          };
+          await store.settleAnswer(
+            params.cardId,
+            { response: params.answer as never, answerSummary: '已选择：按点赞数' },
+            params.nowMs,
+          );
           return { status: 'answered' as const, result: { revision: 7 } };
         },
       } as unknown as Dependencies;
@@ -371,9 +494,77 @@ describe('interaction-card routes — respond (step_edit seam)', () => {
       expect(body.card.status).toBe('answered');
       expect(body.result?.revision).toBe(7);
       expect(body.continuation).toEqual({ kind: 'step_edit_resume', taskId: 'task-1' });
-      // The seam saw a card already CAS-claimed to `submitting`.
+      // The seam saw a card already CAS-claimed to `submitting` and the answer.
       expect(seen.cardStatus).toBe('submitting');
       expect(seen.optionId).toBe('likes');
+      expect(seen.action).toBe('answer');
+    });
+  });
+
+  it('routes a step_edit skip through the seam, then marks the card skipped (P1-1)', async () => {
+    await withDb(async (db) => {
+      const store = createInteractionCardStore(db);
+      const calls: Array<{
+        action: string;
+        cardId: string;
+        taskId: string | null;
+        scope: string;
+        cardStatus: string;
+      }> = [];
+      const deps = {
+        config: { workspaceId: WS },
+        auth: {
+          verifyRequest: async (req: Request) =>
+            req.headers.get('authorization') === 'Bearer test'
+              ? { actorId: 'operator', workspaceId: WS, role: 'operator' }
+              : null,
+        },
+        interactionCards: store,
+        stepEditInteractionResponder: async (params: StepEditInteractionRespondParams) => {
+          calls.push({
+            action: params.action,
+            cardId: params.cardId,
+            taskId: params.taskId,
+            scope: params.scope,
+            cardStatus: params.card.status,
+          });
+          // A real WP2 handler would move the task awaiting_input→stopped here.
+          return { status: 'skipped' as const };
+        },
+      } as unknown as Dependencies;
+      const app = createInteractionCardRoutes(deps);
+      const card = await seedStepEditCard(store);
+
+      const res = await app.request(
+        request(`/workbench/interaction-cards/${card.id}/respond`, 'POST', { skip: true }),
+      );
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { card: { status: string } }).card.status).toBe('skipped');
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        action: 'skip',
+        cardId: card.id,
+        taskId: 'task-1',
+        scope: 'step_edit',
+      });
+      // WP1 claims pending→submitting before the seam, then sets skipped after it.
+      expect(calls[0]?.cardStatus).toBe('submitting');
+      const after = await store.load(WS, card.id);
+      expect(after?.status).toBe('skipped');
+    });
+  });
+
+  it('answers 501 and does NOT silently skip a step_edit card when the seam is absent (P1-1)', async () => {
+    await withDb(async (db) => {
+      const { app, store } = makeHarness(db);
+      const card = await seedStepEditCard(store);
+      const res = await app.request(
+        request(`/workbench/interaction-cards/${card.id}/respond`, 'POST', { skip: true }),
+      );
+      expect(res.status).toBe(501);
+      expect(((await res.json()) as { error: string }).error).toBe('step_edit_handler_unavailable');
+      const after = await store.load(WS, card.id);
+      expect(after?.status).toBe('pending');
     });
   });
 });

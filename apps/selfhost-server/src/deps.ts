@@ -356,17 +356,29 @@ export interface Dependencies {
 /**
  * Issue #95 WP2 seam: parameters handed to {@link StepEditInteractionResponder}.
  *
- * WP1 has already validated the answer against the persisted card and CAS-claimed the card
+ * Both a normal answer AND the universal `{skip:true}` route through this seam for `scope='step_edit'`.
+ * For an answer, WP1 has already validated it against the persisted card and CAS-claimed the card
  * (`pending → submitting`); the handler owns every side effect (gate chain, draft write, proposal
  * row, optional rerun) and MUST settle the card to a terminal status itself (`answered` for
- * `discuss`/`skip`, `applied` for `apply_*`) via `deps.interactionCards`.
+ * `discuss`, `applied` for `apply_*`) via `deps.interactionCards`.
+ *
+ * For a skip, the handler MUST move the bound task out of `awaiting_input`/`ready` as appropriate
+ * (方向卡→`stopped`, `skill_diff_confirm`→保持 `ready`) and release the single-active slot; WP1 then
+ * sets the card `skipped`. A skip must NOT be settled silently by WP1 — otherwise the task is
+ * stranded in `awaiting_input` and keeps occupying the node's single-active slot (review P1-1).
  */
 export interface StepEditInteractionRespondParams {
   workspaceId: string;
-  /** The card after the `pending → submitting` CAS (status is `submitting`). */
+  /** `'answer'` carries a validated answer; `'skip'` is the universal skip (no answer). */
+  action: 'answer' | 'skip';
+  cardId: string;
+  /** The bound `step_edit_tasks.id` (null only if the row is malformed). */
+  taskId: string | null;
+  scope: 'step_edit';
+  /** Present iff `action==='answer'`; already normalized/validated by the route. */
+  answer?: InteractionAnswerV1;
+  /** The card row as loaded (status `pending` or `submitting`). */
   card: InteractionCardRecord;
-  /** The answer, already normalized/validated against `card.payload` by the route. */
-  answer: InteractionAnswerV1;
   nowMs: number;
 }
 

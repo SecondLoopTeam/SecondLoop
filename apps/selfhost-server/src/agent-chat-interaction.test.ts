@@ -8,10 +8,11 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import { createEnvModelCatalog, type SelfhostModelCatalog } from '@secondloop/adapters-selfhost';
+import type { InteractionCardStore } from '@secondloop/core';
 import type { GraphIR, InteractionCardV1 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createInteractionCardStore } from './deps.js';
-import { registerAgentChat } from './agent-chat.js';
+import { registerAgentChat, createWorkflowAgentTools } from './agent-chat.js';
 
 /**
  * Issue #95 WP1 Seam S5: the chat turn's interaction-card behaviour against a real card store and
@@ -375,6 +376,112 @@ describe('agent chat — request_interaction_card tool', () => {
         expect(replay.status).toBe(409);
         expect(((await replay.json()) as { error: string }).error).toBe('interaction_already_consumed');
         expect(server.state.requests).toBe(before);
+      } finally {
+        await server.close();
+      }
+    });
+  }, 30_000);
+});
+
+function chatSnapshot() {
+  return {
+    graph: DRAFT.graph,
+    blackboard: DRAFT.blackboard,
+    revision: DRAFT.revision,
+    skills: [],
+    scope: { kind: 'graph' as const },
+  };
+}
+
+type ExecutableTool = {
+  execute?: (input: unknown, options?: { toolCallId?: string }) => Promise<unknown>;
+};
+
+describe('agent chat — request_interaction_card tool unit', () => {
+  it('returns interaction_unavailable when the store is not wired', async () => {
+    const tools = createWorkflowAgentTools(chatSnapshot(), { workspaceId: WS, workflowId: GRAPH_ID });
+    const tool = tools['request_interaction_card'] as unknown as ExecutableTool;
+    const out = await tool.execute!(VALID_CARD, { toolCallId: 'c1' });
+    expect(out).toMatchObject({ ok: false, code: 'interaction_unavailable' });
+  });
+
+  it('treats version/kind type errors as recoverable invalid_card in execute (not an SDK error)', async () => {
+    const created: InteractionCardV1[] = [];
+    const fakeStore = {
+      createPending: async (params: { payload: InteractionCardV1 }) => {
+        created.push(params.payload);
+        return { id: 'card-1', payload: params.payload, status: 'pending' };
+      },
+    } as unknown as InteractionCardStore;
+    const tools = createWorkflowAgentTools(chatSnapshot(), {
+      workspaceId: WS,
+      workflowId: GRAPH_ID,
+      interactionCards: fakeStore,
+      interactionConversationKey: GRAPH_ID,
+    });
+    const tool = tools['request_interaction_card'] as unknown as ExecutableTool;
+
+    const wrongVersion = await tool.execute!(
+      { version: '1', kind: 'single_choice', title: 'x', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] },
+      { toolCallId: 'c1' },
+    );
+    expect(wrongVersion).toMatchObject({ ok: false, code: 'invalid_card', attempt: 1 });
+    expect(created).toHaveLength(0);
+
+    const good = await tool.execute!(
+      { version: 1, kind: 'confirm', title: '确认继续？' },
+      { toolCallId: 'c2' },
+    );
+    expect(good).toMatchObject({ ok: true, persisted: true });
+    expect(created).toHaveLength(1);
+  });
+
+  it('invokes execute on a non-conforming version in the real stream (schema is pure passthrough)', async () => {
+    await withDb(async (db) => {
+      const store = createInteractionCardStore(db);
+      const server = await startModelServer((round, _body, response) => {
+        if (round === 0) {
+          writeToolCallChunk(response, 'call_bad_version', 'request_interaction_card', { ...VALID_CARD, version: '1' });
+        } else if (round === 1) {
+          writeToolCallChunk(response, 'call_good', 'request_interaction_card', VALID_CARD);
+        } else {
+          writeTextChunk(response, '已就绪');
+        }
+      });
+      try {
+        const deps = makeDeps({ baseUrl: server.baseUrl, apiKey: 'k', interactionCards: store, db });
+        const app = new Hono();
+        registerAgentChat(app, deps);
+        const response = await app.request(chatRequest({ graphId: GRAPH_ID, messages: [USER_MESSAGE] }));
+        const text = await response.text();
+        // If the AI SDK had rejected the wrong type we would see an SDK tool-input error, not our
+        // own `invalid_card` repair payload — proving execute ran and self-repair stayed in play.
+        expect(text).toContain('invalid_card');
+        expect(server.state.requests).toBe(2);
+        const cards = await store.list({ workspaceId: WS, graphId: GRAPH_ID, scope: 'chat' });
+        expect(cards).toHaveLength(1);
+      } finally {
+        await server.close();
+      }
+    });
+  }, 30_000);
+
+  it('does not stop a normal multi-step tool turn (non-card tools keep looping)', async () => {
+    await withDb(async (db) => {
+      const store = createInteractionCardStore(db);
+      const server = await startModelServer((round, _body, response) => {
+        if (round < 2) writeToolCallChunk(response, `call_inspect_${String(round)}`, 'inspect_workflow', {});
+        else writeTextChunk(response, '已整理好方案');
+      });
+      try {
+        const deps = makeDeps({ baseUrl: server.baseUrl, apiKey: 'k', interactionCards: store, db });
+        const app = new Hono();
+        registerAgentChat(app, deps);
+        const response = await readChat(app, { graphId: GRAPH_ID, messages: [USER_MESSAGE] });
+        expect(response.status).toBe(200);
+        expect(server.state.requests).toBe(3);
+        const cards = await store.list({ workspaceId: WS, graphId: GRAPH_ID, scope: 'chat' });
+        expect(cards).toHaveLength(0);
       } finally {
         await server.close();
       }

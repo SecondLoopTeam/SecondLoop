@@ -2012,13 +2012,14 @@ export function createWorkflowAgentTools(
         '当用户的请求存在明显歧义、或缺少决定流程走向的关键参数、且用一两个结构化选项澄清最省事时，向用户展示一张标准交互卡片并暂停等待作答。',
         '一次最多一张卡；调用成功后本轮立即结束，请不要在同一轮里继续猜答案或继续写方案。',
         '只有在确实需要澄清时才用；能用普通文字直接问清的就不要用卡片。绝不能替用户编造答案。',
-        '入参就是 InteractionCardV1，必须带 version:1。kind 只能是 single_choice（2~5 个 options）/ multi_choice（2~8 个 options）/ confirm / mini_form（1~5 个 fields）/ skill_diff_confirm 之一。',
+        '入参就是 InteractionCardV1，必须带 version:1。kind 只能是 single_choice（2~5 个 options）/ multi_choice（2~8 个 options）/ confirm / mini_form（1~5 个 fields）之一（对话场景不要使用 skill_diff_confirm）。',
         '每张卡必须有 title（1~80 字）；options[].id 仅字母数字下划线连字符且唯一，options[].label 1~40 字。',
         '最小示例：{"version":1,"kind":"single_choice","title":"视频排序方式","options":[{"id":"likes","label":"按点赞数"},{"id":"time","label":"按发布时间"}]}',
       ].join('\n'),
-      inputSchema: z
-        .object({ version: z.number().optional(), kind: z.string().optional() })
-        .passthrough(),
+      // P2-1: pure passthrough — version/kind type errors must reach `validateInteractionCard` inside
+      // execute (so the model gets our Chinese repair hint / final-plain-text fallback) instead of
+      // being rejected by the AI SDK as an InvalidToolInputError that bypasses the counter.
+      inputSchema: z.object({}).passthrough(),
       execute: async (input: unknown, options?: { toolCallId?: string }) => {
         const candidate = parseInteractionCardCandidate(input);
         const validation = validateInteractionCard(candidate);

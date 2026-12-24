@@ -173,6 +173,17 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
 
     const nowMs = Date.now();
 
+    // P2-4: never trust a persisted payload's structure for answer validation — a hand-edited or
+    // pre-migration row could otherwise make `validateInteractionAnswer` throw and become a 500.
+    const payloadValidation = validateInteractionCard(card.payload);
+    if (!payloadValidation.ok) {
+      return c.json(
+        { error: 'interaction_invalid_payload', message: '该卡片已失效，请重新提问。' },
+        409,
+      );
+    }
+    const payload = payloadValidation.card;
+
     // ---- Universal skip ----
     if (body.skip === true) {
       if (card.status === 'skipped') {
@@ -184,6 +195,80 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
           409,
         );
       }
+
+      // P1-1: a `scope='step_edit'` skip MUST go through the seam so WP2 can move the bound task
+      // (awaiting_input→stopped for a direction card, keep ready for a diff card) and release the
+      // single-active slot. Silently skipping the card would strand the task. WP1 sets the card
+      // `skipped` only after the seam succeeds; without a seam it reverts to pending + 501.
+      if (card.scope === 'step_edit') {
+        const responder = deps.stepEditInteractionResponder;
+        if (responder === undefined) {
+          if (card.status === 'submitting') {
+            await interactionCards
+              .revertToPending(id, '该步骤编辑交互处理暂不可用，请稍后重试。', nowMs)
+              .catch(() => undefined);
+          }
+          return c.json(
+            {
+              error: 'step_edit_handler_unavailable',
+              message: '该步骤编辑交互处理暂不可用，请稍后重试。',
+            },
+            501,
+          );
+        }
+        // Claim `pending → submitting` so exactly one skip runs the seam; a stale `submitting`
+        // lease is accepted as-is (a human may be retrying a prior crashed attempt).
+        let claimed = card;
+        if (card.status === 'pending') {
+          const acquired = await interactionCards.claimForSubmit(id, nowMs);
+          if (acquired === null) {
+            const current = await interactionCards.load(deps.config.workspaceId, id);
+            if (current !== null && current.status === 'skipped') {
+              return c.json({ ok: true, replayed: true, card: toView(current) });
+            }
+            return c.json(
+              { error: 'interaction_already_settled', message: '该卡片刚刚已被处理，请刷新。' },
+              409,
+            );
+          }
+          claimed = acquired;
+        }
+        try {
+          await responder({
+            workspaceId: deps.config.workspaceId,
+            action: 'skip',
+            cardId: id,
+            taskId: claimed.taskId,
+            scope: 'step_edit',
+            card: claimed,
+            nowMs,
+          });
+        } catch (error: unknown) {
+          await interactionCards
+            .revertToPending(id, '处理跳过时出错，请稍后重试。', nowMs)
+            .catch(() => undefined);
+          console.error('[interaction-card] step_edit skip responder failed', {
+            id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return c.json(
+            { error: 'step_edit_handler_failed', message: '处理跳过时出错，请稍后重试。' },
+            500,
+          );
+        }
+        const skipped = await interactionCards.skip(id, nowMs);
+        if (skipped === null) {
+          const current = await interactionCards.load(deps.config.workspaceId, id);
+          if (current !== null) return c.json({ ok: true, card: toView(current) });
+          return c.json(
+            { error: 'interaction_already_settled', message: '该卡片刚刚已被处理，请刷新。' },
+            409,
+          );
+        }
+        return c.json({ ok: true, card: toView(skipped) });
+      }
+
+      // chat: keep the original universal-skip behaviour.
       const skipped = await interactionCards.skip(id, nowMs);
       if (skipped === null) {
         const current = await interactionCards.load(deps.config.workspaceId, id);
@@ -202,8 +287,8 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
       return c.json({ error: 'invalid_request', message: '请提供 answer 或 skip:true。' }, 400);
     }
 
-    // Validate the answer against the persisted card before touching any state.
-    const validation = validateInteractionAnswer(card.payload, body.answer);
+    // Validate the answer against the (re-validated) card before touching any state.
+    const validation = validateInteractionAnswer(payload, body.answer);
     if (!validation.ok) {
       return c.json(
         {
@@ -306,8 +391,12 @@ export function createInteractionCardRoutes(deps: Dependencies): Hono {
     try {
       result = await responder({
         workspaceId: deps.config.workspaceId,
-        card: claimed,
+        action: 'answer',
+        cardId: id,
+        taskId: claimed.taskId,
+        scope: 'step_edit',
         answer,
+        card: claimed,
         nowMs,
       });
     } catch (error: unknown) {
