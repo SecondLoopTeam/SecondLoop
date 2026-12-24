@@ -1,4 +1,5 @@
-import { useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import type { ReactElement } from 'react';
 import type {
   ChoiceOption,
   InteractionAnswerV1,
@@ -114,20 +115,40 @@ interface ActiveBodyProps {
   skip(): void;
 }
 
+function multiChoiceHint(
+  payload: Extract<InteractionCardV1, { kind: 'multi_choice' }>,
+): string | undefined {
+  const parts: string[] = [];
+  const min = payload.minSelect ?? 0;
+  const max = payload.maxSelect ?? payload.options.length;
+  if (min > 0) parts.push(`至少选 ${min} 项`);
+  if (max < payload.options.length) parts.push(`最多选 ${max} 项`);
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
 function ActiveCard(
   props: { payload: InteractionCardV1; card: InteractionCardView } & InteractionCardProps,
 ) {
   const { payload, status, onRespond } = props;
   const [localError, setLocalError] = useState<string | null>(null);
   const submitting = status === 'submitting' || props.busy === true;
+  // Synchronous in-flight guard: two rapid clicks in one tick both pass the `busy` render
+  // check, so the ref is what actually stops a second submit from overwriting the archived
+  // state. Resets when the card returns to an interactive (pending) state.
+  const inFlightRef = useRef(false);
+  useEffect(() => {
+    if (status !== 'submitting' && props.busy !== true) inFlightRef.current = false;
+  }, [status, props.busy]);
 
   const submit = (raw: unknown): void => {
+    if (inFlightRef.current || submitting) return;
     const result = validateInteractionAnswer(payload, raw);
     if (!result.ok) {
       setLocalError(result.issues.map((issue) => issue.message).join('；'));
       return;
     }
     setLocalError(null);
+    inFlightRef.current = true;
     void onRespond(result.answer);
   };
 
@@ -137,6 +158,7 @@ function ActiveCard(
   };
 
   const errorText = props.error ?? localError;
+  const aside = payload.kind === 'multi_choice' ? multiChoiceHint(payload) : undefined;
 
   return (
     <section
@@ -146,7 +168,7 @@ function ActiveCard(
       aria-label={payload.title}
       className="space-y-space-md rounded-xl border border-border bg-surface p-space-md"
     >
-      <CardHeading payload={payload} status={status} />
+      <CardHeading payload={payload} status={status} busy={submitting} aside={aside} />
 
       <Body payload={payload} busy={submitting} submitting={submitting} submit={submit} skip={skip} />
 
@@ -163,13 +185,24 @@ function ActiveCard(
   );
 }
 
-function CardHeading(props: { payload: InteractionCardV1; status: InteractionCardDisplayStatus }) {
+function CardHeading(props: {
+  payload: InteractionCardV1;
+  status: InteractionCardDisplayStatus;
+  busy: boolean;
+  aside?: string;
+}) {
   const { payload } = props;
+  const showSubmitting = props.busy || props.status === 'submitting';
   return (
     <div className="space-y-1">
-      <div className="flex items-start justify-between gap-2">
+      <div className="flex items-center justify-between gap-2">
         <h3 className="font-title-md text-title-md text-text-primary">{payload.title}</h3>
-        {props.status === 'submitting' ? (
+        {props.aside !== undefined ? (
+          <span className="shrink-0 font-label-sm text-label-sm text-text-secondary">
+            {props.aside}
+          </span>
+        ) : null}
+        {showSubmitting ? (
           <span className="shrink-0 font-label-sm text-label-sm text-text-muted">提交中…</span>
         ) : null}
       </div>
@@ -237,6 +270,7 @@ function SingleChoiceBody(
   const [selected, setSelected] = useState<string | null>(null);
   const [other, setOther] = useState('');
   const groupLabelId = useId();
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const options = payload.options;
 
   const move = (delta: number): void => {
@@ -244,7 +278,11 @@ function SingleChoiceBody(
     const currentIndex = selected === null ? -1 : options.findIndex((o) => o.id === selected);
     const nextIndex = (currentIndex + delta + options.length) % options.length;
     const next = options[nextIndex];
-    if (next !== undefined) setSelected(next.id);
+    if (next !== undefined) {
+      setSelected(next.id);
+      // Move focus with the selection so arrow-key navigation lands on the chosen radio.
+      radioRefs.current[nextIndex]?.focus();
+    }
   };
 
   const buildAnswer = (): InteractionAnswerV1 => {
@@ -275,12 +313,16 @@ function SingleChoiceBody(
         <span id={groupLabelId} className="sr-only">
           {payload.title}
         </span>
-        {options.map((option) => (
+        {options.map((option, index) => (
           <RadioOption
             key={option.id}
             option={option}
             selected={selected === option.id}
             disabled={busy}
+            tabIndex={selected === null ? (index === 0 ? 0 : -1) : selected === option.id ? 0 : -1}
+            buttonRef={(element) => {
+              radioRefs.current[index] = element;
+            }}
             onSelect={() => setSelected(option.id)}
           />
         ))}
@@ -317,14 +359,18 @@ function RadioOption(props: {
   option: ChoiceOption;
   selected: boolean;
   disabled: boolean;
+  tabIndex: number;
+  buttonRef(element: HTMLButtonElement | null): void;
   onSelect(): void;
 }) {
   const { option, selected } = props;
   return (
     <button
+      ref={props.buttonRef}
       type="button"
       role="radio"
       aria-checked={selected}
+      tabIndex={props.tabIndex}
       disabled={props.disabled}
       data-option-id={option.id}
       onClick={props.onSelect}
@@ -342,7 +388,11 @@ function RadioOption(props: {
       />
       <span className="min-w-0 flex-1 space-y-1">
         <span className="flex flex-wrap items-center gap-1.5">
-          <span className="font-label-md text-label-md text-text-primary">{option.label}</span>
+          <span
+            className={`font-label-md text-label-md text-text-primary${selected ? ' font-semibold' : ''}`}
+          >
+            {option.label}
+          </span>
           {option.recommended === true ? (
             <span className="rounded bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
               推荐
@@ -368,9 +418,6 @@ function MultiChoiceBody(
   const [checked, setChecked] = useState<string[]>([]);
   const [other, setOther] = useState('');
   const groupLabelId = useId();
-  const min = payload.minSelect ?? 0;
-  const max = payload.maxSelect ?? payload.options.length;
-
   const toggle = (id: string): void => {
     setChecked((current) =>
       current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
@@ -386,22 +433,11 @@ function MultiChoiceBody(
     };
   };
 
-  const hintParts: string[] = [];
-  if (min > 0) hintParts.push(`至少选 ${min} 项`);
-  if (max < payload.options.length) hintParts.push(`最多选 ${max} 项`);
-  const hint = hintParts.join(' · ');
-
   return (
     <div className="space-y-space-md">
-      <div className="flex items-center justify-between">
-        <span id={groupLabelId} className="sr-only">
-          {payload.title}
-        </span>
-        <span className="font-label-sm text-label-sm text-text-muted">
-          已选 {checked.length}
-          {hint === '' ? null : ` · ${hint}`}
-        </span>
-      </div>
+      <span id={groupLabelId} className="sr-only">
+        {payload.title}
+      </span>
 
       <div role="group" aria-labelledby={groupLabelId} className="flex flex-wrap gap-1.5">
         {payload.options.map((option) => {
@@ -535,18 +571,48 @@ function MiniFormBody(
     return out;
   };
 
+  // Pair consecutive compact controls (select + switch) into the 2-col grid the screen draws.
+  const rows: MiniFormField[][] = [];
+  const isCompact = (field: MiniFormField | undefined): boolean =>
+    field !== undefined && (field.type === 'select' || field.type === 'switch');
+  for (let i = 0; i < payload.fields.length; i += 1) {
+    const current = payload.fields[i];
+    if (current === undefined) continue;
+    const next = payload.fields[i + 1];
+    if (next !== undefined && isCompact(current) && isCompact(next)) {
+      rows.push([current, next]);
+      i += 1;
+    } else {
+      rows.push([current]);
+    }
+  }
+
+  const renderField = (field: MiniFormField): ReactElement => (
+    <MiniFormFieldRow
+      key={field.id}
+      field={field}
+      inputId={`${fieldIdPrefix}-${field.id}`}
+      value={values[field.id] ?? (field.type === 'switch' ? false : '')}
+      disabled={busy}
+      onChange={(value) => setValue(field.id, value)}
+    />
+  );
+
   return (
     <div className="space-y-space-md">
-      {payload.fields.map((field, index) => (
-        <MiniFormFieldRow
-          key={field.id}
-          field={field}
-          inputId={`${fieldIdPrefix}-${index}`}
-          value={values[field.id] ?? (field.type === 'switch' ? false : '')}
-          disabled={busy}
-          onChange={(value) => setValue(field.id, value)}
-        />
-      ))}
+      {rows.map((row, rowIndex) => {
+        const first = row[0];
+        const second = row[1];
+        if (first !== undefined && second !== undefined) {
+          return (
+            <div key={`row-${rowIndex}`} className="grid grid-cols-2 gap-space-sm">
+              {renderField(first)}
+              {renderField(second)}
+            </div>
+          );
+        }
+        return first !== undefined ? renderField(first) : null;
+      })}
       <FooterActions
         busy={busy}
         submitLabel={payload.submitLabel ?? '确认提交'}
@@ -584,6 +650,8 @@ function MiniFormFieldRow(props: {
           type="text"
           value={typeof props.value === 'string' ? props.value : ''}
           disabled={props.disabled}
+          required={required}
+          aria-required={required || undefined}
           maxLength={field.maxLength}
           onChange={(event) => props.onChange(event.target.value)}
           placeholder={field.placeholder ?? ''}
@@ -594,6 +662,8 @@ function MiniFormFieldRow(props: {
           id={inputId}
           value={typeof props.value === 'string' ? props.value : ''}
           disabled={props.disabled}
+          required={required}
+          aria-required={required || undefined}
           maxLength={field.maxLength}
           rows={3}
           onChange={(event) => props.onChange(event.target.value)}
@@ -605,6 +675,8 @@ function MiniFormFieldRow(props: {
           id={inputId}
           value={typeof props.value === 'string' ? props.value : ''}
           disabled={props.disabled}
+          required={required}
+          aria-required={required || undefined}
           onChange={(event) => props.onChange(event.target.value)}
           className="h-[30px] w-full rounded-lg border border-border bg-surface px-2 font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
         >
@@ -620,6 +692,7 @@ function MiniFormFieldRow(props: {
           id={inputId}
           role="switch"
           aria-checked={props.value === true}
+          aria-required={required || undefined}
           aria-label={field.label}
           disabled={props.disabled}
           onClick={() => props.onChange(props.value !== true)}
@@ -797,6 +870,15 @@ function ArchivedRow(
           {open ? '收起详情' : '展开详情'}
         </button>
       </div>
+      {props.error !== undefined && props.error !== null && props.error !== '' ? (
+        <p
+          role="alert"
+          data-interaction-notice="true"
+          className="px-space-md pb-2 font-body-sm text-body-sm leading-snug text-text-secondary"
+        >
+          {props.error}
+        </p>
+      ) : null}
       {open ? (
         <div className="border-t border-border/40 px-space-md py-space-md">
           <ArchivedDetail payload={payload} response={props.response ?? null} />

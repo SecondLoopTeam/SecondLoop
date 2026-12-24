@@ -9,14 +9,29 @@ import type { InteractionCardV1, InteractionCardView } from '@secondloop/core';
 const chatMock = vi.hoisted(() => ({
   messages: [] as unknown[],
   status: 'ready' as string,
+  error: undefined as Error | undefined,
   sendMessage: vi.fn(async (_msg: unknown, _opts?: unknown) => undefined),
   stop: vi.fn(async () => undefined),
   setMessages: vi.fn(),
   regenerate: vi.fn(async () => undefined),
   clearError: vi.fn(),
+  options: undefined as
+    | {
+        onError?: (error: unknown) => void;
+        onFinish?: (arg: { isError?: boolean }) => void;
+      }
+    | undefined,
 }));
 
-vi.mock('@ai-sdk/react', () => ({ useChat: () => chatMock }));
+vi.mock('@ai-sdk/react', () => ({
+  useChat: (opts?: {
+    onError?: (error: unknown) => void;
+    onFinish?: (arg: { isError?: boolean }) => void;
+  }) => {
+    chatMock.options = opts;
+    return chatMock;
+  },
+}));
 
 import { WorkflowAgentPanelBody } from './WorkflowAgentPanelBody.js';
 
@@ -48,6 +63,16 @@ async function mountPanel(element: React.ReactElement): Promise<HTMLElement> {
     root.render(element);
   });
   return container;
+}
+
+/** Unmount the currently mounted tree but keep sessionStorage (simulates a refresh). */
+async function unmountPanel(): Promise<void> {
+  for (const root of roots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  for (const container of containers.splice(0)) container.remove();
 }
 
 function panelProps(): React.ComponentProps<typeof WorkflowAgentPanelBody> {
@@ -96,7 +121,7 @@ function cardView(overrides: Partial<InteractionCardView> = {}): InteractionCard
   };
 }
 
-function transcriptWithCard(): UIMessage[] {
+function transcriptWithCard(output?: unknown): UIMessage[] {
   return [
     {
       id: 'a1',
@@ -106,7 +131,14 @@ function transcriptWithCard(): UIMessage[] {
           type: 'tool-request_interaction_card',
           toolCallId: 'tc1',
           state: 'output-available',
-          output: { ok: true, persisted: true, cardId: 'card-1', card: singlePayload(), status: 'pending' },
+          output:
+            output ?? {
+              ok: true,
+              persisted: true,
+              cardId: 'card-1',
+              card: singlePayload(),
+              status: 'pending',
+            },
         },
       ],
     },
@@ -138,17 +170,31 @@ function byText<T extends Element>(container: HTMLElement, selector: string, tex
   return found;
 }
 
+function buttonByExactText(container: HTMLElement, text: string): HTMLButtonElement {
+  const found = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).find(
+    (el) => (el.textContent ?? '').trim() === text,
+  );
+  if (found === undefined) throw new Error(`no button exactly ${text}`);
+  return found;
+}
+
 interface FetchRouter {
-  cards?: InteractionCardView[];
+  cards?: InteractionCardView[] | ((listCallIndex: number) => InteractionCardView[]);
   respond?: { body: unknown; status?: number };
 }
 
+let listCallCount = 0;
+
 function installFetch(router: FetchRouter): { respondCalls: unknown[] } {
   const respondCalls: unknown[] = [];
+  listCallCount = 0;
   const mock = vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (url.includes('/workbench/interaction-cards') && method === 'GET') {
-      return jsonResponse({ cards: router.cards ?? [] });
+      const cards =
+        typeof router.cards === 'function' ? router.cards(listCallCount) : (router.cards ?? []);
+      listCallCount += 1;
+      return jsonResponse({ cards });
     }
     if (url.includes('/respond')) {
       respondCalls.push(JSON.parse(String(init?.body)));
@@ -163,7 +209,10 @@ function installFetch(router: FetchRouter): { respondCalls: unknown[] } {
 beforeEach(() => {
   chatMock.messages = [];
   chatMock.status = 'ready';
-  chatMock.sendMessage.mockClear();
+  chatMock.error = undefined;
+  chatMock.options = undefined;
+  chatMock.sendMessage.mockReset();
+  chatMock.sendMessage.mockImplementation(async () => undefined);
   chatMock.stop.mockClear();
   chatMock.setMessages.mockClear();
   chatMock.regenerate.mockClear();
@@ -172,12 +221,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const root of roots.splice(0)) {
-    await act(async () => {
-      root.unmount();
-    });
-  }
-  for (const container of containers.splice(0)) container.remove();
+  await unmountPanel();
   vi.unstubAllGlobals();
 });
 
@@ -204,8 +248,21 @@ describe('WorkflowAgentPanelBody · 交互卡片接线', () => {
     installFetch({ cards: [cardView()] });
     const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
     await flush();
-    const cards = container.querySelectorAll('[data-interaction-card-id="card-1"]');
-    expect(cards).toHaveLength(1);
+    expect(container.querySelectorAll('[data-interaction-card-id="card-1"]')).toHaveLength(1);
+  });
+
+  it('persisted:false 的 tool output 不渲染且不计入去重（GET 恢复卡仍显示）', async () => {
+    chatMock.messages = transcriptWithCard({
+      ok: true,
+      persisted: false,
+      cardId: 'card-1',
+      card: singlePayload(),
+    });
+    installFetch({ cards: [cardView()] });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    expect(container.querySelectorAll('[data-interaction-card-id="card-1"]')).toHaveLength(1);
+    expect(container.textContent).toContain('遇到私密或已删除视频如何处理？');
   });
 
   it('提交调用 respond，并把 answerSummary 作为用户消息带 interactionId 续跑', async () => {
@@ -231,8 +288,53 @@ describe('WorkflowAgentPanelBody · 交互卡片接线', () => {
       { text: '已选择：跳过并记录到异常日志' },
       { body: { interactionId: 'int-1' } },
     );
-    // 本地切归档态
     expect(container.textContent).toContain('已选择：跳过并记录到异常日志');
+  });
+
+  it('answerSummary 为空串时用 core 摘要兜底，不发空文本', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '   ' }),
+          continuation: { kind: 'chat_resume', interactionId: 'int-empty' },
+        },
+      },
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
+    await click(byText(container, 'button', '确认选择'));
+
+    expect(chatMock.sendMessage).toHaveBeenCalledWith(
+      { text: '已选择：跳过并记录到异常日志' },
+      { body: { interactionId: 'int-empty' } },
+    );
+  });
+
+  it('恢复卡提交也能调用 respond 并续跑', async () => {
+    chatMock.messages = [];
+    const { respondCalls } = installFetch({
+      cards: [cardView()],
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '已选择：终止整次运行' }),
+          continuation: { kind: 'chat_resume', interactionId: 'int-restored' },
+        },
+      },
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    const radios = Array.from(container.querySelectorAll('[role="radio"]'));
+    await click(radios[1]);
+    await click(byText(container, 'button', '确认选择'));
+    expect(respondCalls).toEqual([{ answer: { kind: 'single_choice', optionId: 'stop' } }]);
+    expect(chatMock.sendMessage).toHaveBeenCalledWith(
+      { text: '已选择：终止整次运行' },
+      { body: { interactionId: 'int-restored' } },
+    );
   });
 
   it('replayed=true 时归档但不重复续跑', async () => {
@@ -248,17 +350,19 @@ describe('WorkflowAgentPanelBody · 交互卡片接线', () => {
     });
     const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
     await flush();
-    const radios = Array.from(container.querySelectorAll('[role="radio"]'));
-    await click(radios[0]);
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
     await click(byText(container, 'button', '确认选择'));
 
     expect(chatMock.sendMessage).not.toHaveBeenCalled();
     expect(container.textContent).toContain('已选择：跳过并记录到异常日志');
   });
 
-  it('409 已经结算 → 温和提示且不白屏', async () => {
+  it('409 已结算 → 刷新为归档/已跳过当前状态并保留温和提示，不再可提交', async () => {
     chatMock.messages = transcriptWithCard();
     installFetch({
+      // call 0 is the mount fetch (no settled card); call 1 is the 409 refresh.
+      cards: (index) =>
+        index === 0 ? [] : [cardView({ status: 'skipped', answerSummary: '已跳过' })],
       respond: {
         status: 409,
         body: { error: 'interaction_not_pending', message: '这张卡片已处理过了' },
@@ -266,14 +370,127 @@ describe('WorkflowAgentPanelBody · 交互卡片接线', () => {
     });
     const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
     await flush();
-    const radios = Array.from(container.querySelectorAll('[role="radio"]'));
-    await click(radios[0]);
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
     await click(byText(container, 'button', '确认选择'));
 
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain('已经处理过了');
-    // 仍是待答卡，未白屏
-    expect(container.querySelector('[role="radiogroup"]')).not.toBeNull();
+    expect(container.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(container.querySelector('[data-interaction-status="skipped"]')).not.toBeNull();
+  });
+
+  it('面板内点击跳过 → POST {skip:true}、不续跑、聚焦输入框并给提示', async () => {
+    chatMock.messages = transcriptWithCard();
+    const { respondCalls } = installFetch({
+      respond: {
+        body: { ok: true, card: cardView({ status: 'skipped', answerSummary: '已跳过' }) },
+      },
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(buttonByExactText(container, '跳过'));
+
+    expect(respondCalls).toEqual([{ skip: true }]);
+    expect(chatMock.sendMessage).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-interaction-status="skipped"]')).not.toBeNull();
+    expect(container.textContent).toContain('已跳过，可继续输入你的想法');
+    expect(document.activeElement).toBe(container.querySelector('textarea'));
+  });
+
+  it('续跑失败 → 归档卡下方「继续」带 interactionId 重试', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '已选择：跳过并记录到异常日志' }),
+          continuation: { kind: 'chat_resume', interactionId: 'int-retry' },
+        },
+      },
+    });
+    let call = 0;
+    chatMock.sendMessage.mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        chatMock.error = new Error('network down');
+        chatMock.status = 'error';
+        chatMock.options?.onError?.(new Error('network down'));
+      }
+      return undefined;
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
+    await click(byText(container, 'button', '确认选择'));
+
+    // Card stays archived; a 继续 button appears under it.
+    expect(container.querySelector('[role="radiogroup"]')).toBeNull();
+    const continueButton = buttonByExactText(container, '继续');
+    await click(continueButton);
+
+    expect(chatMock.sendMessage).toHaveBeenCalledTimes(2);
+    expect(chatMock.sendMessage.mock.calls[0]?.[1]).toEqual({
+      body: { interactionId: 'int-retry' },
+    });
+    expect(chatMock.sendMessage.mock.calls[1]?.[1]).toEqual({
+      body: { interactionId: 'int-retry' },
+    });
+  });
+
+  it('续跑失败后错误条重试带 interactionId（不裸 regenerate）', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '已选择：跳过并记录到异常日志' }),
+          continuation: { kind: 'chat_resume', interactionId: 'int-banner' },
+        },
+      },
+    });
+    let call = 0;
+    chatMock.sendMessage.mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        chatMock.error = new Error('network down');
+        chatMock.status = 'error';
+        chatMock.options?.onError?.(new Error('network down'));
+      }
+      return undefined;
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
+    await click(byText(container, 'button', '确认选择'));
+
+    await click(buttonByExactText(container, '重试'));
+    expect(chatMock.regenerate).not.toHaveBeenCalled();
+    expect(chatMock.sendMessage).toHaveBeenCalledTimes(2);
+    expect(chatMock.sendMessage.mock.calls[1]?.[1]).toEqual({
+      body: { interactionId: 'int-banner' },
+    });
+  });
+
+  it('同步 in-flight guard：同一 tick 双击只发一次 respond', async () => {
+    chatMock.messages = transcriptWithCard();
+    const { respondCalls } = installFetch({
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '已选择：跳过并记录到异常日志' }),
+        },
+      },
+    });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(Array.from(container.querySelectorAll('[role="radio"]'))[0]);
+    await act(async () => {
+      const button = byText(container, 'button', '确认选择');
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(respondCalls).toHaveLength(1);
   });
 
   it('自由文本打断：乐观把 pending 卡置为「已由新消息替代」', async () => {
@@ -289,9 +506,81 @@ describe('WorkflowAgentPanelBody · 交互卡片接线', () => {
     expect(container.textContent).toContain('已由新消息替代');
   });
 
-  it('空 transcript 且恢复卡也渲染成 pending（失败不白屏）', async () => {
+  it('刷新恢复：已答卡显示归档态且不可再提交', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({
+      respond: {
+        body: {
+          ok: true,
+          card: cardView({ status: 'answered', answerSummary: '已选择：跳过并记录到异常日志' }),
+        },
+      },
+    });
+    const first = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(Array.from(first.querySelectorAll('[role="radio"]'))[0]);
+    await click(byText(first, 'button', '确认选择'));
+
+    await unmountPanel();
+    // After refresh: transcript still carries pending-only tool output and GET returns nothing.
+    installFetch({ cards: [] });
+    const second = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    expect(second.textContent).toContain('已选择：跳过并记录到异常日志');
+    expect(second.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(second.querySelector('[data-interaction-status="answered"]')).not.toBeNull();
+  });
+
+  it('刷新恢复：已跳过卡显示已跳过态且不可再提交', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({
+      respond: {
+        body: { ok: true, card: cardView({ status: 'skipped', answerSummary: '已跳过' }) },
+      },
+    });
+    const first = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await click(buttonByExactText(first, '跳过'));
+    await unmountPanel();
+
+    installFetch({ cards: [] });
+    const second = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    expect(second.querySelector('[data-interaction-status="skipped"]')).not.toBeNull();
+    expect(second.querySelector('[role="radiogroup"]')).toBeNull();
+  });
+
+  it('刷新恢复：superseded 卡保持已替代态（本地终态优先于远端 stale pending）', async () => {
+    chatMock.messages = transcriptWithCard();
+    installFetch({ cards: [] });
+    const first = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    await typeIntoComposer(first, '换成导出 CSV');
+    await click(byText(first, 'button', '发送'));
+    expect(first.textContent).toContain('已由新消息替代');
+    await unmountPanel();
+
+    // Even if the server still reports pending, the persisted terminal state must win.
+    installFetch({ cards: [cardView()] });
+    const second = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    expect(second.textContent).toContain('已由新消息替代');
+    expect(second.querySelector('[role="radiogroup"]')).toBeNull();
+  });
+
+  it('新对话清空已恢复卡与卡片状态', async () => {
     chatMock.messages = [];
-    // list 返回空 → 不做任何事，也不崩
+    installFetch({ cards: [cardView()] });
+    const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
+    await flush();
+    expect(container.textContent).toContain('遇到私密或已删除视频如何处理？');
+
+    await click(buttonByExactText(container, '新对话'));
+    expect(container.querySelector('[data-interaction-card-id="card-1"]')).toBeNull();
+  });
+
+  it('空 transcript 且无恢复卡时显示引导文案', async () => {
+    chatMock.messages = [];
     installFetch({ cards: [] });
     const container = await mountPanel(<WorkflowAgentPanelBody {...panelProps()} />);
     await flush();

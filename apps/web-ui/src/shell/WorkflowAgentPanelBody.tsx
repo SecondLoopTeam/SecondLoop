@@ -19,15 +19,21 @@ import {
   extractInteractionCardParts,
   extractProposeToolIds,
   interactionCardViewFromOutput,
+  interactionStateFromCard,
   loadApplied,
+  loadInteractionStates,
   loadSession,
+  applyInteractionState,
+  mergeRemoteInteractionStates,
   readableError,
   saveApplied,
+  saveInteractionStates,
   saveSession,
   toInteractionCardOutput,
   toProposeOutput,
   type AnyPart,
   type ApplyProposalResult,
+  type InteractionStateSnapshot,
   type ProposeOutput,
   type WorkflowAgentPanelProps,
 } from './workflow-agent-shared.js';
@@ -44,11 +50,18 @@ import {
 type ToolStatus = 'running' | 'ok' | 'error' | 'aborted';
 
 /** One card's UI state, held by the panel (optimistic submitting/answered/superseded + server error). */
-interface InteractionUiState {
-  status: InteractionCardDisplayStatus;
-  response?: InteractionAnswerV1 | null;
-  answerSummary?: string | null;
+interface InteractionUiState extends InteractionStateSnapshot {
   error?: string | null;
+}
+
+/** A continuation that already sent its answer but whose chat resume turn failed. */
+interface PendingContinuation {
+  interactionId: string;
+  answerSummary: string;
+}
+
+interface ContinuationAttempt extends PendingContinuation {
+  cardId: string;
 }
 
 /** Threaded down to every card so a submit/skip always runs the panel's API + continuation logic. */
@@ -56,6 +69,8 @@ interface InteractionController {
   stateFor(cardId: string): InteractionUiState;
   respond(view: InteractionCardView, answer: InteractionAnswerV1): void;
   skip(view: InteractionCardView): void;
+  continuationFor(cardId: string): PendingContinuation | null;
+  continueCard(cardId: string): void;
 }
 
 /** Map a submit/skip failure to a gentle Chinese line (never the raw JSON/stack). */
@@ -92,10 +107,40 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   // Read once per mount; the shell keys this component by graph id, so a switch remounts it
   // with that workflow's own transcript and applied-card flags.
   const initialMessages = useMemo(() => loadSession(activeGraphId), [activeGraphId]);
+
+  // ---------------------------------------------------------------------------------
+  // Issue #95 WP4: interaction cards in the conversation stream.
+  // ---------------------------------------------------------------------------------
+  const continuationAttemptRef = useRef<ContinuationAttempt | null>(null);
+  const [pendingContinuations, setPendingContinuations] = useState<
+    Record<string, PendingContinuation>
+  >({});
+  const [interactionStates, setInteractionStates] = useState<Record<string, InteractionUiState>>(
+    () => loadInteractionStates(activeGraphId),
+  );
+  const [restoredCards, setRestoredCards] = useState<InteractionCardView[]>([]);
+  const [composerHint, setComposerHint] = useState<string | null>(null);
+  const respondingRef = useRef<Set<string>>(new Set());
+  const composerFormRef = useRef<HTMLFormElement>(null);
+
   const chat = useChat({
     id: `agent-${activeGraphId ?? 'default'}`,
     transport,
     messages: initialMessages,
+    onError: () => {
+      // A continuation (respond already succeeded) whose resume request failed: keep the card
+      // archived and surface a 「继续」 retry that re-sends with the same interactionId.
+      const attempt = continuationAttemptRef.current;
+      if (attempt === null) return;
+      continuationAttemptRef.current = null;
+      setPendingContinuations((current) => ({
+        ...current,
+        [attempt.cardId]: {
+          interactionId: attempt.interactionId,
+          answerSummary: attempt.answerSummary,
+        },
+      }));
+    },
   });
 
   const [input, setInput] = useState(props.seedInstruction ?? '');
@@ -122,47 +167,140 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
 
   const running = chat.status === 'submitted' || chat.status === 'streaming';
 
-  // ---------------------------------------------------------------------------------
-  // Issue #95 WP4: interaction cards in the conversation stream.
-  // ---------------------------------------------------------------------------------
-  const [interactionStates, setInteractionStates] = useState<Record<string, InteractionUiState>>({});
-  const [restoredCards, setRestoredCards] = useState<InteractionCardView[]>([]);
-
   const stateFor = useCallback(
     (cardId: string): InteractionUiState => interactionStates[cardId] ?? { status: 'pending' },
     [interactionStates],
   );
 
-  // Restore unanswered cards on mount so a browser refresh (sessionStorage transcript cleared)
-  // still shows the pending question; cards already in the transcript are deduped at render.
+  // Persist settled card states per graph so a refresh keeps answered/skipped/superseded cards
+  // archived instead of resurrecting them as pending interactive cards.
+  useEffect(() => {
+    saveInteractionStates(activeGraphId, interactionStates);
+  }, [activeGraphId, interactionStates]);
+
+  const refreshCards = useCallback(async (): Promise<InteractionCardView[]> => {
+    if (activeGraphId === null) return [];
+    try {
+      const cards = await listInteractionCards({
+        graphId: activeGraphId,
+        scope: 'chat',
+        status: 'all',
+      });
+      setRestoredCards(
+        cards.filter((card) => card.status === 'pending' || card.status === 'submitting'),
+      );
+      setInteractionStates((current) => mergeRemoteInteractionStates(current, cards));
+      return cards;
+    } catch {
+      return [];
+    }
+  }, [activeGraphId]);
+
+  const handleCardActionError = useCallback(
+    async (id: string, error: unknown): Promise<void> => {
+      const code = requestFailureCode(error);
+      if (code === 'interaction_not_pending' || code === 'interaction_already_settled') {
+        // Another tab / earlier request already settled this card: refresh to its current
+        // archived state instead of leaving a clickable pending card behind, keeping a gentle
+        // "already handled" notice.
+        const cards = await refreshCards();
+        const remote = cards.find((card) => card.id === id);
+        setInteractionStates((current) => ({
+          ...current,
+          [id]: {
+            ...(current[id] ?? {}),
+            ...(remote !== undefined
+              ? interactionStateFromCard(remote)
+              : { status: 'answered' as InteractionCardDisplayStatus }),
+            error: '这张卡片已经处理过了，无需重复提交。',
+          },
+        }));
+        return;
+      }
+      setInteractionStates((current) => ({
+        ...current,
+        [id]: { ...(current[id] ?? {}), status: 'pending', error: describeRespondError(error) },
+      }));
+    },
+    [refreshCards],
+  );
+
+  // Restore pending cards + merge settled DB states on mount so a browser refresh keeps
+  // archived cards archived and still shows unanswered questions (transcript cards are deduped).
   useEffect(() => {
     if (activeGraphId === null) {
       setRestoredCards([]);
       return;
     }
-    let cancelled = false;
-    void listInteractionCards({ graphId: activeGraphId, scope: 'chat', status: 'pending' })
-      .then((cards) => {
-        if (!cancelled) setRestoredCards(cards);
-      })
-      .catch(() => {
-        if (!cancelled) setRestoredCards([]);
+    void refreshCards();
+  }, [activeGraphId, refreshCards]);
+
+  const runContinuation = useCallback(
+    (cardId: string, interactionId: string, answerSummary: string): void => {
+      continuationAttemptRef.current = { cardId, interactionId, answerSummary };
+      void chat.sendMessage({ text: answerSummary }, { body: { interactionId } }).then(
+        () => {
+          // `sendMessage` resolves even when the stream failed; the `onError` callback (which
+          // runs first) records the failed continuation and clears the attempt ref.
+          if (
+            continuationAttemptRef.current !== null &&
+            continuationAttemptRef.current.cardId === cardId
+          ) {
+            continuationAttemptRef.current = null;
+          }
+        },
+        () => {
+          const attempt = continuationAttemptRef.current;
+          if (attempt !== null && attempt.cardId === cardId) {
+            continuationAttemptRef.current = null;
+            setPendingContinuations((current) => ({
+              ...current,
+              [cardId]: { interactionId, answerSummary },
+            }));
+          }
+        },
+      );
+    },
+    [chat],
+  );
+
+  const retryContinuation = useCallback(
+    (cardId: string): void => {
+      const pending = pendingContinuations[cardId];
+      if (pending === undefined) return;
+      setPendingContinuations((current) => {
+        if (!(cardId in current)) return current;
+        const next = { ...current };
+        delete next[cardId];
+        return next;
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeGraphId]);
+      runContinuation(cardId, pending.interactionId, pending.answerSummary);
+    },
+    [pendingContinuations, runContinuation],
+  );
+
+  const focusComposer = useCallback((): void => {
+    composerFormRef.current?.querySelector('textarea')?.focus();
+  }, []);
 
   const respond = useCallback(
     (view: InteractionCardView, answer: InteractionAnswerV1): void => {
       const id = view.id;
-      setInteractionStates((current) => ({ ...current, [id]: { status: 'submitting' } }));
-      void respondInteractionCard(id, { answer })
-        .then((result) => {
+      if (respondingRef.current.has(id)) return;
+      respondingRef.current.add(id);
+      setInteractionStates((current) => ({
+        ...current,
+        [id]: { ...(current[id] ?? {}), status: 'submitting', error: null },
+      }));
+      void (async () => {
+        try {
+          const result = await respondInteractionCard(id, { answer });
           const payload = result.card.card ?? view.card;
+          const serverSummary =
+            typeof result.card.answerSummary === 'string' ? result.card.answerSummary.trim() : '';
           const summary =
-            typeof result.card.answerSummary === 'string'
-              ? result.card.answerSummary
+            serverSummary !== ''
+              ? serverSummary
               : payload !== undefined
                 ? summarizeInteractionAnswer(payload, answer)
                 : '已提交';
@@ -172,48 +310,72 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
             ...current,
             [id]: { status: settled, response: answer, answerSummary: summary },
           }));
+          setPendingContinuations((current) => {
+            if (!(id in current)) return current;
+            const next = { ...current };
+            delete next[id];
+            return next;
+          });
           // Idempotent replay: the answer was already consumed, do not run the turn again.
           if (result.replayed !== true) {
             const interactionId =
               result.continuation?.kind === 'chat_resume' ? result.continuation.interactionId : id;
-            void chat.sendMessage({ text: summary }, { body: { interactionId } });
+            runContinuation(id, interactionId, summary);
           }
-        })
-        .catch((error: unknown) => {
-          setInteractionStates((current) => ({
-            ...current,
-            [id]: { status: 'pending', error: describeRespondError(error) },
-          }));
-        });
+        } catch (error: unknown) {
+          await handleCardActionError(id, error);
+        } finally {
+          respondingRef.current.delete(id);
+        }
+      })();
     },
-    [chat],
+    [runContinuation, handleCardActionError],
   );
 
-  const skip = useCallback((view: InteractionCardView): void => {
-    const id = view.id;
-    setInteractionStates((current) => ({ ...current, [id]: { status: 'submitting' } }));
-    void respondInteractionCard(id, { skip: true })
-      .then((result) => {
-        setInteractionStates((current) => ({
-          ...current,
-          [id]: {
-            status: 'skipped',
-            answerSummary:
-              typeof result.card.answerSummary === 'string' ? result.card.answerSummary : '已跳过',
-          },
-        }));
-      })
-      .catch((error: unknown) => {
-        setInteractionStates((current) => ({
-          ...current,
-          [id]: { status: 'pending', error: describeRespondError(error) },
-        }));
-      });
-  }, []);
+  const skip = useCallback(
+    (view: InteractionCardView): void => {
+      const id = view.id;
+      if (respondingRef.current.has(id)) return;
+      respondingRef.current.add(id);
+      setInteractionStates((current) => ({
+        ...current,
+        [id]: { ...(current[id] ?? {}), status: 'submitting', error: null },
+      }));
+      void (async () => {
+        try {
+          const result = await respondInteractionCard(id, { skip: true });
+          const serverSummary =
+            typeof result.card.answerSummary === 'string' ? result.card.answerSummary.trim() : '';
+          setInteractionStates((current) => ({
+            ...current,
+            [id]: {
+              ...(current[id] ?? {}),
+              status: 'skipped',
+              answerSummary: serverSummary !== '' ? serverSummary : '已跳过',
+              error: null,
+            },
+          }));
+          setComposerHint('已跳过，可继续输入你的想法');
+          focusComposer();
+        } catch (error: unknown) {
+          await handleCardActionError(id, error);
+        } finally {
+          respondingRef.current.delete(id);
+        }
+      })();
+    },
+    [handleCardActionError, focusComposer],
+  );
 
   const interaction = useMemo<InteractionController>(
-    () => ({ stateFor, respond, skip }),
-    [stateFor, respond, skip],
+    () => ({
+      stateFor,
+      respond,
+      skip,
+      continuationFor: (cardId: string) => pendingContinuations[cardId] ?? null,
+      continueCard: retryContinuation,
+    }),
+    [stateFor, respond, skip, pendingContinuations, retryContinuation],
   );
 
   const transcriptCardIds = useMemo(() => collectInteractionCardIds(chat.messages), [chat.messages]);
@@ -261,6 +423,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     const text = input.trim();
     if (text === '' || running) return;
     setInput('');
+    setComposerHint(null);
     // Free-text interrupt: optimistically retire local pending cards (the server also
     // supersedes on a request without interactionId); they show as 「已由新消息替代」.
     supersedePendingCards();
@@ -350,6 +513,13 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     saveApplied(activeGraphId, {});
     setApplyFeedback({});
     setInput('');
+    setRestoredCards([]);
+    setInteractionStates({});
+    setPendingContinuations({});
+    setComposerHint(null);
+    respondingRef.current = new Set();
+    continuationAttemptRef.current = null;
+    saveInteractionStates(activeGraphId, {});
     void chat.clearError();
   }, [activeGraphId, chat]);
 
@@ -358,6 +528,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   }
 
   const errorText = readableError(chat.error);
+  const pendingContinuationIds = Object.keys(pendingContinuations);
 
   return (
     <aside
@@ -450,18 +621,26 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
           .filter((card) => !transcriptCardIds.has(card.id))
           .map((card) => {
             const state = stateFor(card.id);
+            const continuation = pendingContinuations[card.id];
             return (
-              <InteractionCard
-                key={`restored-${card.id}`}
-                card={card}
-                status={state.status}
-                response={state.response}
-                answerSummary={state.answerSummary}
-                error={state.error}
-                busy={state.status === 'submitting'}
-                onRespond={(answer) => respond(card, answer)}
-                onSkip={() => skip(card)}
-              />
+              <div key={`restored-${card.id}`} className="space-y-1.5">
+                <InteractionCard
+                  card={applyInteractionState(card, state)}
+                  status={state.status}
+                  response={state.response}
+                  answerSummary={state.answerSummary}
+                  error={state.error}
+                  busy={state.status === 'submitting'}
+                  onRespond={(answer) => respond(card, answer)}
+                  onSkip={() => skip(card)}
+                />
+                {continuation === undefined ? null : (
+                  <ContinuationRetryRow
+                    answerSummary={continuation.answerSummary}
+                    onContinue={() => retryContinuation(card.id)}
+                  />
+                )}
+              </div>
             );
           })}
 
@@ -481,7 +660,13 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={() => void chat.regenerate()}
+              onClick={() => {
+                // If the last failure was a chat continuation, retry it with its interactionId
+                // instead of a bare regenerate (which would lose the idempotent resume link).
+                const continuationId = pendingContinuationIds[0];
+                if (continuationId !== undefined) retryContinuation(continuationId);
+                else void chat.regenerate();
+              }}
               className="h-6 rounded border border-danger/40 px-1.5 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
             >
               重试
@@ -498,7 +683,14 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
         </div>
       )}
 
+      {composerHint === null ? null : (
+        <p role="status" className="px-3 pb-1 pt-1 font-body-sm text-body-sm text-text-secondary">
+          {composerHint}
+        </p>
+      )}
+
       <form
+        ref={composerFormRef}
         className="shrink-0 border-t border-border/60 p-2"
         onSubmit={(event) => {
           event.preventDefault();
@@ -543,6 +735,25 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
         </p>
       </form>
     </aside>
+  );
+}
+
+/** Shown under an archived card when its post-answer chat resume failed; retries with the
+ * same `interactionId` so the server does not consume the answer twice. */
+function ContinuationRetryRow(props: { answerSummary: string; onContinue(): void }) {
+  return (
+    <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-surface-sunken px-space-md py-1.5">
+      <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+        续跑没有完成，点击继续重试：{props.answerSummary}
+      </span>
+      <button
+        type="button"
+        onClick={props.onContinue}
+        className="h-6 shrink-0 rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
+      >
+        继续
+      </button>
+    </div>
   );
 }
 
@@ -629,17 +840,26 @@ function AssistantPart(props: {
       return null;
     }
     const state = props.interaction.stateFor(view.id);
+    const continuation = props.interaction.continuationFor(view.id);
     return (
-      <InteractionCard
-        card={view}
-        status={state.status}
-        response={state.response}
-        answerSummary={state.answerSummary}
-        error={state.error}
-        busy={state.status === 'submitting'}
-        onRespond={(answer) => props.interaction.respond(view, answer)}
-        onSkip={() => props.interaction.skip(view)}
-      />
+      <div className="space-y-1.5">
+        <InteractionCard
+          card={applyInteractionState(view, state)}
+          status={state.status}
+          response={state.response}
+          answerSummary={state.answerSummary}
+          error={state.error}
+          busy={state.status === 'submitting'}
+          onRespond={(answer) => props.interaction.respond(view, answer)}
+          onSkip={() => props.interaction.skip(view)}
+        />
+        {continuation === null ? null : (
+          <ContinuationRetryRow
+            answerSummary={continuation.answerSummary}
+            onContinue={() => props.interaction.continueCard(view.id)}
+          />
+        )}
+      </div>
     );
   }
 

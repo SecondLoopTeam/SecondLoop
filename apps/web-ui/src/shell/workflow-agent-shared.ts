@@ -1,5 +1,11 @@
-import type { GraphMutation, InteractionCardV1, InteractionCardView } from '@secondloop/core';
+import type {
+  GraphMutation,
+  InteractionAnswerV1,
+  InteractionCardV1,
+  InteractionCardView,
+} from '@secondloop/core';
 import type { UIMessage } from 'ai';
+import type { InteractionCardDisplayStatus } from './interaction-cards/types.js';
 
 /**
  * Shared, dependency-light bits for the workflow agent panel.
@@ -164,7 +170,16 @@ export function interactionCardViewFromOutput(
   graphId: string | null,
 ): InteractionCardView | null {
   const card = output.card;
-  if (output.ok !== true || card === undefined || typeof output.cardId !== 'string') return null;
+  // Only a validated, persisted card is renderable. A weak-model failure (`ok:false`) or a
+  // non-persisted attempt (`persisted:false`) must not look like a real card.
+  if (
+    output.ok !== true ||
+    output.persisted !== true ||
+    card === undefined ||
+    typeof output.cardId !== 'string'
+  ) {
+    return null;
+  }
   return {
     id: output.cardId,
     graphId: graphId ?? '',
@@ -204,7 +219,7 @@ export function extractInteractionCardParts(
   return out;
 }
 
-/** The ids of every interaction card already present in the transcript (dedupe restored cards). */
+/** The ids of every persisted interaction card in the transcript (dedupe restored cards). */
 export function collectInteractionCardIds(messages: readonly UIMessage[]): Set<string> {
   const ids = new Set<string>();
   for (const message of messages) {
@@ -212,10 +227,87 @@ export function collectInteractionCardIds(messages: readonly UIMessage[]): Set<s
     for (const part of parts) {
       if (part.type !== INTERACTION_CARD_TOOL_TYPE) continue;
       const output = toInteractionCardOutput(part.output);
-      if (output !== null && typeof output.cardId === 'string') ids.add(output.cardId);
+      if (output === null) continue;
+      const view = interactionCardViewFromOutput(output, null);
+      if (view !== null) ids.add(view.id);
     }
   }
   return ids;
+}
+
+/** The UI state we keep for a card across renders and (terminal states) across refreshes. */
+export interface InteractionStateSnapshot {
+  status: InteractionCardDisplayStatus;
+  response?: InteractionAnswerV1 | null;
+  answerSummary?: string | null;
+}
+
+const DISPLAY_STATUSES: readonly InteractionCardDisplayStatus[] = [
+  'pending',
+  'submitting',
+  'answered',
+  'applied',
+  'skipped',
+  'superseded',
+  'expired',
+];
+
+export function toInteractionDisplayStatus(value: string): InteractionCardDisplayStatus {
+  return DISPLAY_STATUSES.includes(value as InteractionCardDisplayStatus)
+    ? (value as InteractionCardDisplayStatus)
+    : 'pending';
+}
+
+function isLiveStatus(status: InteractionCardDisplayStatus): boolean {
+  return status === 'pending' || status === 'submitting';
+}
+
+/** Map a server `InteractionCardView` to the local UI state snapshot. */
+export function interactionStateFromCard(card: InteractionCardView): InteractionStateSnapshot {
+  return {
+    status: toInteractionDisplayStatus(card.status),
+    ...(card.response !== undefined && card.response !== null ? { response: card.response } : {}),
+    ...(typeof card.answerSummary === 'string' && card.answerSummary.trim() !== ''
+      ? { answerSummary: card.answerSummary }
+      : {}),
+  };
+}
+
+/**
+ * Merge freshly fetched DB card states into the local state map.
+ *
+ * A settled remote state always wins; a still-live remote state does not overwrite a local
+ * terminal state (e.g. an optimistic `superseded` right after the operator sends free text).
+ */
+export function mergeRemoteInteractionStates(
+  local: Record<string, InteractionStateSnapshot>,
+  cards: readonly InteractionCardView[],
+): Record<string, InteractionStateSnapshot> {
+  if (cards.length === 0) return local;
+  const next = { ...local };
+  for (const card of cards) {
+    const remote = interactionStateFromCard(card);
+    const existing = next[card.id];
+    if (isLiveStatus(remote.status) && existing !== undefined && !isLiveStatus(existing.status)) {
+      continue;
+    }
+    next[card.id] = remote;
+  }
+  return next;
+}
+
+/** Overlay the local UI state onto the view rebuilt from tool output (DB/status consistency). */
+export function applyInteractionState(
+  view: InteractionCardView,
+  state: InteractionStateSnapshot | null | undefined,
+): InteractionCardView {
+  if (state === null || state === undefined) return view;
+  return {
+    ...view,
+    status: state.status,
+    response: state.response ?? view.response ?? null,
+    answerSummary: state.answerSummary ?? view.answerSummary ?? null,
+  };
 }
 
 function chatKey(graphId: string | null): string {
@@ -224,6 +316,71 @@ function chatKey(graphId: string | null): string {
 
 function appliedKey(graphId: string | null): string {
   return `secondloop-agent-applied:${graphId ?? 'default'}`;
+}
+
+function interactionsKey(graphId: string | null): string {
+  return `secondloop-agent-interactions:${graphId ?? 'default'}`;
+}
+
+/**
+ * Load the persisted interaction-card UI states for a graph. Only settled states
+ * (`answered`/`applied`/`skipped`/`superseded`/`expired`) are written; a refresh restores the
+ * archived/skipped cards from the transcript instead of showing them as pending again.
+ */
+export function loadInteractionStates(
+  graphId: string | null,
+): Record<string, InteractionStateSnapshot> {
+  try {
+    const raw = window.sessionStorage.getItem(interactionsKey(graphId));
+    if (raw === null) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!isRecord(parsed)) return {};
+    const out: Record<string, InteractionStateSnapshot> = {};
+    for (const [id, value] of Object.entries(parsed)) {
+      if (!isRecord(value) || typeof value['status'] !== 'string') continue;
+      const status = toInteractionDisplayStatus(value['status']);
+      const response = value['response'];
+      const answerSummary = value['answerSummary'];
+      out[id] = {
+        status,
+        ...(typeof response === 'string' || isRecord(response) ? { response: response as InteractionAnswerV1 } : {}),
+        ...(typeof answerSummary === 'string' ? { answerSummary } : {}),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveInteractionStates(
+  graphId: string | null,
+  states: Record<string, InteractionStateSnapshot>,
+): void {
+  try {
+    // Live states (`pending`/`submitting`) are not persisted: a refresh should re-ask the
+    // server, not resurrect a stale spinner; only settled outcomes carry forward.
+    const persisted: Record<string, InteractionStateSnapshot> = {};
+    for (const [id, state] of Object.entries(states)) {
+      if (isLiveStatus(state.status)) continue;
+      persisted[id] = {
+        status: state.status,
+        ...(state.response !== undefined && state.response !== null
+          ? { response: state.response }
+          : {}),
+        ...(typeof state.answerSummary === 'string' && state.answerSummary.trim() !== ''
+          ? { answerSummary: state.answerSummary }
+          : {}),
+      };
+    }
+    if (Object.keys(persisted).length === 0) {
+      window.sessionStorage.removeItem(interactionsKey(graphId));
+    } else {
+      window.sessionStorage.setItem(interactionsKey(graphId), JSON.stringify(persisted));
+    }
+  } catch {
+    // Best-effort persistence; never break the chat over storage.
+  }
 }
 
 export function loadSession(graphId: string | null): UIMessage[] {

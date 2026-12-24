@@ -3,7 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { InteractionCardV1, InteractionCardView } from '@secondloop/core';
+import type { InteractionAnswerV1, InteractionCardV1, InteractionCardView } from '@secondloop/core';
 import { InteractionCard } from './InteractionCard.js';
 import type { InteractionCardDisplayStatus } from './types.js';
 
@@ -268,14 +268,19 @@ describe('InteractionCard · 5 类 × 4 态渲染', () => {
   });
 
   it('确认：确认与取消分别回传对应动作', async () => {
-    const onRespond = vi.fn();
-    const container = await mount(
-      <InteractionCard card={view(confirmCard())} status="pending" onRespond={onRespond} onSkip={noop} />,
+    const cancelSpy = vi.fn();
+    const cancelContainer = await mount(
+      <InteractionCard card={view(confirmCard())} status="pending" onRespond={cancelSpy} onSkip={noop} />,
     );
-    await click(byText(container, 'button', '取消'));
-    expect(onRespond).toHaveBeenLastCalledWith({ kind: 'confirm', action: 'cancel' });
-    await click(byText(container, 'button', '删除'));
-    expect(onRespond).toHaveBeenLastCalledWith({ kind: 'confirm', action: 'confirm' });
+    await click(byText(cancelContainer, 'button', '取消'));
+    expect(cancelSpy).toHaveBeenLastCalledWith({ kind: 'confirm', action: 'cancel' });
+
+    const confirmSpy = vi.fn();
+    const confirmContainer = await mount(
+      <InteractionCard card={view(confirmCard())} status="pending" onRespond={confirmSpy} onSkip={noop} />,
+    );
+    await click(byText(confirmContainer, 'button', '删除'));
+    expect(confirmSpy).toHaveBeenLastCalledWith({ kind: 'confirm', action: 'confirm' });
   });
 
   it('迷你表单：缺必填先报错，填后回传 values（含开关默认）', async () => {
@@ -407,5 +412,145 @@ describe('InteractionCard · 状态视觉常态', () => {
       );
       expect(container.querySelector('[data-interaction-status]')).not.toBeNull();
     }
+  });
+});
+
+
+describe('InteractionCard · 可访问性与边界', () => {
+  it('单选：方向键移动选中并把焦点落到对应 radio（roving tabIndex）', async () => {
+    const container = await mount(
+      <InteractionCard card={view(singleCard())} status="pending" onRespond={vi.fn()} onSkip={noop} />,
+    );
+    const group = container.querySelector('[role="radiogroup"]')!;
+    await act(async () => {
+      group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    const radios = byRole(container, 'radio');
+    expect(radios[0]?.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(radios[0]);
+    expect(radios[0]?.getAttribute('tabindex')).toBe('0');
+    expect(radios[1]?.getAttribute('tabindex')).toBe('-1');
+
+    await act(async () => {
+      group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(byRole(container, 'radio')[1]?.getAttribute('aria-checked')).toBe('true');
+    expect(document.activeElement).toBe(byRole(container, 'radio')[1]);
+
+    await act(async () => {
+      group.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+    });
+    expect(byRole(container, 'radio')[0]?.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('必填字段加 required / aria-required', async () => {
+    const container = await mount(
+      <InteractionCard card={view(formCard())} status="pending" onRespond={noop} onSkip={noop} />,
+    );
+    const input = container.querySelector<HTMLInputElement>('input[type="text"]')!;
+    expect(input.required).toBe(true);
+    expect(input.getAttribute('aria-required')).toBe('true');
+  });
+
+  it('多选超过 maxSelect 时不提交并给温和提示', async () => {
+    const onRespond = vi.fn();
+    const card: Extract<InteractionCardV1, { kind: 'multi_choice' }> = {
+      version: 1,
+      kind: 'multi_choice',
+      title: '最多选一项',
+      options: [
+        { id: 'a', label: 'A' },
+        { id: 'b', label: 'B' },
+        { id: 'c', label: 'C' },
+      ],
+      maxSelect: 1,
+    };
+    const container = await mount(
+      <InteractionCard card={view(card)} status="pending" onRespond={onRespond} onSkip={noop} />,
+    );
+    const boxes = byRole(container, 'checkbox');
+    await click(boxes[0]);
+    await click(boxes[1]);
+    await click(byText(container, 'button', '确认提交'));
+    expect(onRespond).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('选择数量需在 0..1 之间');
+  });
+
+  it('迷你表单超长文本提交被 core 校验拦截并提示', async () => {
+    const onRespond = vi.fn();
+    const card: Extract<InteractionCardV1, { kind: 'mini_form' }> = {
+      version: 1,
+      kind: 'mini_form',
+      title: '短文本上限',
+      fields: [{ id: 'nick', label: '昵称', type: 'short_text', maxLength: 3 }],
+    };
+    const container = await mount(
+      <InteractionCard card={view(card)} status="pending" onRespond={onRespond} onSkip={noop} />,
+    );
+    await setInputValue(container.querySelector<HTMLInputElement>('input[type="text"]')!, 'toolong');
+    await click(byText(container, 'button', '确认提交'));
+    expect(onRespond).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('文本超过该字段上限');
+  });
+
+  it('双击提交只触发一次 onRespond（同步 in-flight guard）', async () => {
+    const onRespond = vi.fn();
+    const container = await mount(
+      <InteractionCard card={view(singleCard())} status="pending" onRespond={onRespond} onSkip={noop} />,
+    );
+    await click(byRole(container, 'radio')[0]);
+    await act(async () => {
+      const button = byText(container, 'button', '确认选择');
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRespond).toHaveBeenCalledTimes(1);
+  });
+
+  it('归档展开回看覆盖 5 类卡片', async () => {
+    const cases: Array<{ payload: InteractionCardV1; response: InteractionAnswerV1 }> = [
+      { payload: singleCard(), response: { kind: 'single_choice', optionId: 'skip' } },
+      { payload: multiCard(), response: { kind: 'multi_choice', optionIds: ['title'] } },
+      { payload: confirmCard(), response: { kind: 'confirm', action: 'confirm' } },
+      {
+        payload: formCard(),
+        response: { kind: 'mini_form', values: { target: 'douyin_001', limit: '20', filter: true } },
+      },
+      { payload: diffCard(), response: { kind: 'skill_diff_confirm', action: 'apply_only' } },
+    ];
+    for (const { payload, response } of cases) {
+      const container = await mount(
+        <InteractionCard
+          card={view(payload)}
+          status="answered"
+          response={response}
+          onRespond={noop}
+          onSkip={noop}
+        />,
+      );
+      await click(byText(container, 'button', '展开详情'));
+      expect(container.textContent).toContain('原题：');
+      expect(container.textContent).toContain(payload.title);
+    }
+  });
+
+  it('applied / expired 态有稳定展示', async () => {
+    const applied = await mount(
+      <InteractionCard
+        card={view(diffCard())}
+        status="applied"
+        response={{ kind: 'skill_diff_confirm', action: 'apply_and_rerun' }}
+        answerSummary="已选择：应用修改并单步重跑"
+        onRespond={noop}
+        onSkip={noop}
+      />,
+    );
+    expect(applied.querySelector('[data-interaction-status="applied"]')).not.toBeNull();
+    expect(applied.textContent).toContain('已选择：应用修改并单步重跑');
+
+    const expired = await mount(
+      <InteractionCard card={view(singleCard())} status="expired" onRespond={noop} onSkip={noop} />,
+    );
+    expect(expired.textContent).toContain('已过期');
   });
 });
