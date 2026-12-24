@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { readFile, readdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import {
   artifacts,
@@ -13,6 +13,7 @@ import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import {
   SKILL_EVOLVE_REQUESTED_EVENT,
   canonicalJson,
+  computeSkillVersionId,
   diffSkillVariants,
   normalizeBlackboard,
   sha256Hex,
@@ -28,7 +29,7 @@ import {
   buildSkillVariantOverride,
   evaluateSkillEvolutionGates,
   evaluateStaticGates,
-  variantDeclaresBrowserTools,
+  variantDeclaresExternalTools,
   type SkillEvolutionCandidate,
   type SkillEvolutionGateFailure,
   type SkillEvolutionGateOptions,
@@ -392,17 +393,23 @@ export async function collectKnownOneTimeValues(
  */
 async function loadEvolutionPromptBaseline(
   deps: Dependencies,
-  params: { workspaceId: string; graphId: string; nodeId: string },
+  params: { workspaceId: string; graphId: string; nodeId: string; versionId?: string },
 ): Promise<{
   baselineStats?: SkillEvolveBaselineStats;
   failureClusters?: SkillEvolveFailureCluster[];
 }> {
-  try {
-    const stats = await loadVersionStats(deps.db, {
+  const query = async (versionId?: string): Promise<Awaited<ReturnType<typeof loadVersionStats>>> =>
+    await loadVersionStats(deps.db, {
       workspaceId: params.workspaceId,
       graphId: params.graphId,
       nodeId: params.nodeId,
+      ...(versionId === undefined ? {} : { versionId }),
     });
+  try {
+    // Prefer the current stable version's own samples; fall back to the node aggregate when it
+    // has none yet so a fresh version still sees the node's recent history (P2-1).
+    let stats = params.versionId === undefined ? await query() : await query(params.versionId);
+    if (stats.sampleCount <= 0 && params.versionId !== undefined) stats = await query();
     if (stats.sampleCount <= 0) return {};
     const baselineStats: SkillEvolveBaselineStats = {
       successRate: stats.successRate,
@@ -977,11 +984,39 @@ export async function findLatestReplayInputDir(
   return found === null ? null : found.inputDir;
 }
 
+/** Max size of a replay sidecar / previous manifest we will read from the run workdir. */
+const REPLAY_EXTRAS_MAX_BYTES = 1024 * 1024;
+
+/**
+ * Read a JSON file strictly inside the run workdir, refusing symlinks, non-regular files,
+ * oversized files and any path that escapes the run directory (P1-1). The live run's
+ * workspace and `output/` are writable by the container, so this mirrors the `input/` copy
+ * hardening in `skill-selftest.ts` before the control plane reads a file the container wrote.
+ */
+async function readSafeJsonWithinRunDir(runDir: string, relPath: string): Promise<unknown | null> {
+  const rootReal = await realpath(runDir).catch(() => null);
+  if (rootReal === null) return null;
+  const target = join(runDir, relPath);
+  const info = await lstat(target).catch(() => null);
+  if (info === null || info.isSymbolicLink() || !info.isFile()) return null;
+  if (info.size > REPLAY_EXTRAS_MAX_BYTES) return null;
+  const targetReal = await realpath(target).catch(() => null);
+  if (targetReal === null) return null;
+  const rootPrefix = rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`;
+  if (!targetReal.startsWith(rootPrefix)) return null; // escapes the run dir
+  try {
+    return JSON.parse(await readFile(targetReal, 'utf8')) as unknown;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read optional real-run replay extras from the run workdir (Issue #109 L3): recorded
  * stdin/args (a `replay.json` sidecar, when a producer writes one) and the previous stable
- * version's produced artifact set (from `output/manifest.json`). Both are best-effort: a
- * missing/invalid file degrades to "unavailable" and never fails the evolution.
+ * version's produced artifact set (from `output/manifest.json`). Both are best-effort and
+ * hardened against container-written symlinks / oversized files (P1-1): a missing/invalid file
+ * degrades to "unavailable" and never fails the evolution.
  */
 async function readReplayExtras(runDir: string): Promise<{
   stdin?: string;
@@ -993,36 +1028,33 @@ async function readReplayExtras(runDir: string): Promise<{
     args?: string[];
     baselineArtifacts?: Array<{ type: string; relativePath: string }>;
   } = {};
-  try {
-    const raw = await readFile(join(runDir, 'replay.json'), 'utf8');
-    const parsed = JSON.parse(raw) as { stdin?: unknown; args?: unknown };
-    if (typeof parsed.stdin === 'string') extras.stdin = parsed.stdin;
-    if (Array.isArray(parsed.args) && parsed.args.every((entry) => typeof entry === 'string')) {
-      extras.args = parsed.args as string[];
+  const sidecar = (await readSafeJsonWithinRunDir(runDir, 'replay.json')) as {
+    stdin?: unknown;
+    args?: unknown;
+  } | null;
+  if (sidecar !== null) {
+    if (typeof sidecar.stdin === 'string') extras.stdin = sidecar.stdin;
+    if (Array.isArray(sidecar.args) && sidecar.args.every((entry) => typeof entry === 'string')) {
+      extras.args = sidecar.args as string[];
     }
-  } catch {
-    // No recorded invocation sidecar; stdin/args stay unavailable.
   }
-  try {
-    const raw = await readFile(join(runDir, 'output', 'manifest.json'), 'utf8');
-    const parsed = JSON.parse(raw) as { artifacts?: unknown };
-    if (Array.isArray(parsed.artifacts)) {
-      const artifacts = parsed.artifacts.filter(
-        (artifact): artifact is { type: string; relativePath: string } =>
-          artifact !== null &&
-          typeof artifact === 'object' &&
-          typeof (artifact as Record<string, unknown>)['type'] === 'string' &&
-          typeof (artifact as Record<string, unknown>)['relativePath'] === 'string',
-      );
-      if (artifacts.length > 0) {
-        extras.baselineArtifacts = artifacts.map((artifact) => ({
-          type: artifact.type,
-          relativePath: artifact.relativePath,
-        }));
-      }
+  const manifest = (await readSafeJsonWithinRunDir(runDir, join('output', 'manifest.json'))) as {
+    artifacts?: unknown;
+  } | null;
+  if (manifest !== null && Array.isArray(manifest.artifacts)) {
+    const artifacts = manifest.artifacts.filter(
+      (artifact): artifact is { type: string; relativePath: string } =>
+        artifact !== null &&
+        typeof artifact === 'object' &&
+        typeof (artifact as Record<string, unknown>)['type'] === 'string' &&
+        typeof (artifact as Record<string, unknown>)['relativePath'] === 'string',
+    );
+    if (artifacts.length > 0) {
+      extras.baselineArtifacts = artifacts.map((artifact) => ({
+        type: artifact.type,
+        relativePath: artifact.relativePath,
+      }));
     }
-  } catch {
-    // No previous output manifest; contract regression cannot be checked for this run.
   }
   return extras;
 }
@@ -1362,10 +1394,12 @@ async function runSkillEvolutionOnce(
       previousSkillMarkdown: previousVariant.skillMarkdown,
     });
     // Issue #109 L2: desensitised long-term baseline + failure clusters for the reflection.
+    // Scope to the current stable version first (P2-1), falling back to the node aggregate.
     const promptBaseline = await loadEvolutionPromptBaseline(deps, {
       workspaceId: run.workspaceId,
       graphId: run.graphId,
       nodeId,
+      versionId: computeSkillVersionId(run.graphId, nodeId, baseVariantHash),
     });
 
     let feedback: string[] = [];
@@ -1550,28 +1584,29 @@ async function runSkillEvolutionOnce(
       };
 
       // Issue #93 (review P2-4) / Issue #109 L3: a step mounting external MCP servers, or whose
-      // skill declares controlled browser tools, cannot be replayed offline in Gate 3 (its live
-      // tool calls are unavailable there). Keep the static syntax/sensitive/budget gates and
-      // stage the candidate proposal-only instead of booting an unverifiable container.
+      // skill declares a browser / qualified `mcp__*` tool, cannot be replayed offline in Gate 3.
+      // Keep the static gates and stage the candidate proposal-only. Marking the gate summary
+      // `selftestDegraded` is what guarantees the candidate is never auto-applied by reusing this
+      // `gateResult` — even if the operator removed `mcpServers` from the draft mid-run (P0-2).
       const mountsExternalMcp =
         ((snapshotNode as StepNode).mcpServers?.length ?? 0) > 0 ||
         ((node as StepNode).mcpServers?.length ?? 0) > 0;
-      const usesBrowserTools =
-        variantDeclaresBrowserTools(previousVariant.skillMarkdown) ||
-        variantDeclaresBrowserTools(normalized.variant.skillMarkdown);
-      const unrepeatableOffline = mountsExternalMcp || usesBrowserTools;
+      const usesExternalTools =
+        variantDeclaresExternalTools(previousVariant.skillMarkdown) ||
+        variantDeclaresExternalTools(normalized.variant.skillMarkdown);
+      const unrepeatableOffline = mountsExternalMcp || usesExternalTools;
       const gateResult: SkillEvolutionGateResult = unrepeatableOffline
         ? await (async () => {
             const failures = await evaluateStaticGates(
               normalized.variant,
               knownOneTimeValues,
               previousVariant,
-              { enforceStableSegmentsAndBudget: true },
+              { enforceStableSegmentsAndBudget: true, requireFrontmatter: true },
             );
             return {
               ok: failures.length === 0,
               failures,
-              summary: { manifestChecked: false },
+              summary: { manifestChecked: false, selftestDegraded: true },
             };
           })()
         : await evaluateSkillEvolutionGates(candidate, gateOptions);

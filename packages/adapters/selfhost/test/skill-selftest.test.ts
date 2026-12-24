@@ -818,4 +818,72 @@ describe('createSelfhostSkillSelfTest (Issue #109 real-data gate)', () => {
     expect(manifestCheck?.ok).toBe(true);
     expect(result.ok).toBe(true);
   });
+
+  it('marks exit-0 with no real payload as degraded instead of silently ok (P0-3)', async () => {
+    const script = "process.stdout.write('done');";
+    const entry = await captureEntrySource({ skillMarkdown: '# C', scripts: { 'noop.js': script } });
+    const ws = await makeWs({ 'noop.js': script });
+    const result = await runEntry(entry, ws);
+    const smoke = result.checks.find((check) => check.script === 'noop.js' && check.phase === 'smoke');
+    expect(smoke?.ok).toBe(true);
+    expect(smoke?.degraded).toBe(true);
+    expect(result.degraded).toBe(true);
+  });
+
+  it('degrades a missing manifest when there is no real payload (P0-1)', async () => {
+    const failScript = "process.stderr.write('no input'); process.exit(1);";
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: { 'collect.js': failScript },
+      requireManifest: true,
+    });
+    const ws = await makeWs({ 'collect.js': failScript });
+    const result = await runEntry(entry, ws);
+    const manifest = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifest?.ok).toBe(false);
+    expect(manifest?.degraded).toBe(true);
+    expect(result.degraded).toBe(true);
+  });
+
+  it('normalizes artifact type aliases when comparing the previous manifest contract (P1-5)', async () => {
+    const manifest = JSON.stringify({
+      schemaVersion: 1,
+      summary: 'ok',
+      artifacts: [{ relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' }],
+    });
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: {},
+      requireManifest: true,
+      replay: { stdin: 'x', baselineArtifacts: [{ type: 'report', relativePath: 'report.md' }] },
+    });
+    const ws = await makeWs({}, { 'report.md': '# report', 'manifest.json': manifest });
+    const result = await runEntry(entry, ws);
+    const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifestCheck?.ok).toBe(true);
+  });
+
+  it('rejects a manifest artifact that is a symlink escaping the output directory (P1-1)', async () => {
+    const outside = await workdir();
+    await writeFile(join(outside, 'secret.txt'), 'top secret', 'utf8');
+    const ws = await makeWs({}, {});
+    await symlink(join(outside, 'secret.txt'), join(ws, 'output', 'report.md'));
+    const manifest = JSON.stringify({
+      schemaVersion: 1,
+      summary: 'ok',
+      artifacts: [{ relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' }],
+    });
+    await writeFile(join(ws, 'output', 'manifest.json'), manifest, 'utf8');
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: {},
+      requireManifest: true,
+      replay: { stdin: 'x' },
+    });
+    const result = await runEntry(entry, ws);
+    const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifestCheck?.ok).toBe(false);
+    expect(manifestCheck?.message ?? '').toContain('越出输出目录');
+  });
+
 });

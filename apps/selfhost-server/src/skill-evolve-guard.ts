@@ -367,14 +367,21 @@ export const SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO = 0.2;
  */
 export const SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES = 4 * 1024;
 
-/** Frontmatter fields whose removal or rewrite breaks the machine contract (Issue #109 L2).
- * `description` and `allowedTools` are deliberately excluded: they are authored content that
- * legitimately evolves (the runtime also auto-adds `run_skill_script`), not a frozen contract. */
+/**
+ * Frontmatter fields whose removal or rewrite breaks the machine contract (Issue #109 L2).
+ *
+ * The closed set is all eight Spec fields. `allowedTools` gets a dedicated privilege check
+ * (a candidate may only *add* `run_skill_script` when it ships scripts, and may never broaden,
+ * narrow or delete the whitelist); `inputs`/`outputs` may be *added* (a contract addition is
+ * handled by the output-contract freeze guard, which stages it) but never removed or rewritten.
+ */
 const PROTECTED_FRONTMATTER_FIELDS = [
   'name',
+  'description',
   'role',
   'inputs',
   'outputs',
+  'allowedTools',
   'executionTier',
   'configSchema',
 ] as const;
@@ -383,70 +390,197 @@ const PROTECTED_FRONTMATTER_FIELDS = [
 const CORE_SECTION_HEADING_PATTERN =
   /(前置条件|前置要求|完成判据|验收|完成条件|prerequisites?|completion|acceptance|success\s+criteria)/iu;
 
+const STABLE_MARKER = '<!-- stable -->';
+
+/** Strip a leading YAML frontmatter block; returns the body only (or the input if none). */
+function stripFrontmatter(markdown: string): string {
+  const lines = markdown.split(/\r?\n/u);
+  if ((lines[0] ?? '').trim() !== '---') return markdown;
+  for (let index = 1; index < lines.length; index += 1) {
+    if ((lines[index] ?? '').trim() === '---') return lines.slice(index + 1).join('\n');
+  }
+  return markdown;
+}
+
 interface MarkdownSection {
   level: number;
   title: string;
-  /** Heading + body lines, WITHOUT a trailing newline normalisation difference. */
+  startLine: number;
+  /** Heading line through the last line before a heading of the same/higher level. */
   lines: string[];
 }
 
-/** Split markdown into sections by ATX headings, ignoring headings inside fenced code blocks. */
-function extractMarkdownSections(markdown: string): MarkdownSection[] {
-  const sections: MarkdownSection[] = [];
-  const lines = markdown.split(/\r?\n/u);
+interface ParsedMarkdown {
+  lines: string[];
+  preamble: string[];
+  sections: MarkdownSection[];
+}
+
+/** Split a body into preamble + ATX-heading sections (each section spans its sub-headings). */
+function parseMarkdownSections(body: string): ParsedMarkdown {
+  const lines = body.split(/\r?\n/u);
   let fence = false;
-  let current: MarkdownSection | null = null;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^```/u.test(trimmed)) fence = !fence;
-    const heading = !fence ? /^(#{1,6})\s+(.*)$/u.exec(line) : null;
-    if (heading !== null) {
-      current = { level: heading[1]!.length, title: heading[2]!.trim(), lines: [line] };
-      sections.push(current);
+  const headings: Array<{ level: number; title: string; line: number }> = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (/^```/u.test(line.trim())) {
+      fence = !fence;
       continue;
     }
-    if (current !== null) current.lines.push(line);
+    if (fence) continue;
+    const heading = /^(#{1,6})\s+(.*)$/u.exec(line);
+    if (heading !== null) {
+      headings.push({ level: heading[1]!.length, title: heading[2]!.trim(), line: index });
+    }
   }
-  return sections;
+  const firstHeadingLine = headings.length > 0 ? headings[0]!.line : lines.length;
+  const preamble = lines.slice(0, firstHeadingLine);
+  const sections: MarkdownSection[] = headings.map((heading, index) => {
+    let end = lines.length;
+    for (let next = index + 1; next < headings.length; next += 1) {
+      if (headings[next]!.level <= heading.level) {
+        end = headings[next]!.line;
+        break;
+      }
+    }
+    return {
+      level: heading.level,
+      title: heading.title,
+      startLine: heading.line,
+      lines: lines.slice(heading.line, end),
+    };
+  });
+  return { lines, preamble, sections };
 }
 
-/** True when a section is a stable segment (explicit `<!-- stable -->` marker or core heading). */
-function isStableSection(section: MarkdownSection): boolean {
-  if (section.lines.some((line) => line.includes('<!-- stable -->'))) return true;
-  return CORE_SECTION_HEADING_PATTERN.test(section.title);
+/** True when the `<!-- stable -->` marker sits immediately above a heading (blank lines ok). */
+function hasMarkerAboveHeading(lines: readonly string[], headingLine: number): boolean {
+  let index = headingLine - 1;
+  while (index >= 0 && (lines[index] ?? '').trim() === '') index -= 1;
+  return index >= 0 && (lines[index] ?? '').includes(STABLE_MARKER);
 }
 
-/** Frontmatter keys explicitly declared on the previous document (before defaults are applied). */
-function explicitFrontmatterKeys(markdown: string): Set<string> {
-  const keys = new Set<string>();
-  const lines = markdown.split(/\r?\n/u);
-  if ((lines[0] ?? '').trim() !== '---') return keys;
-  for (let index = 1; index < lines.length; index += 1) {
-    const line = lines[index] ?? '';
-    if (line.trim() === '---') break;
-    const match = /^([A-Za-z0-9_]+):/u.exec(line);
-    if (match !== null) keys.add(match[1]!);
+/** True when a section is a stable segment (core heading, marker above, or marker in body). */
+function isStableSection(section: MarkdownSection, allLines: readonly string[]): boolean {
+  if (CORE_SECTION_HEADING_PATTERN.test(section.title)) return true;
+  if (hasMarkerAboveHeading(allLines, section.startLine)) return true;
+  let fence = false;
+  for (const line of section.lines) {
+    if (/^```/u.test(line.trim())) {
+      fence = !fence;
+      continue;
+    }
+    if (!fence && line.includes(STABLE_MARKER)) return true;
   }
-  return keys;
+  return false;
 }
 
-/** First few lines present in `before` but absent from `after` — a compact segment-level diff. */
-function missingLines(before: readonly string[], after: readonly string[]): string[] {
-  const afterSet = new Set(after.map((line) => line.trim()).filter((line) => line !== ''));
-  return before
-    .map((line) => line.trim())
-    .filter((line) => line !== '' && !afterSet.has(line))
-    .slice(0, 6);
+/** Normalise a block of lines for comparison: drop trailing whitespace, trim blank ends. */
+function normaliseBlock(lines: readonly string[]): string[] {
+  const trimmed = lines.map((line) => line.replace(/\s+$/u, ''));
+  let start = 0;
+  let end = trimmed.length;
+  while (start < end && trimmed[start] === '') start += 1;
+  while (end > start && trimmed[end - 1] === '') end -= 1;
+  return trimmed.slice(start, end);
+}
+
+/** True when the preamble (before any heading) carries a stable marker outside a fence. */
+function preambleIsStable(preamble: readonly string[]): boolean {
+  let fence = false;
+  for (const line of preamble) {
+    if (/^```/u.test(line.trim())) {
+      fence = !fence;
+      continue;
+    }
+    if (!fence && line.includes(STABLE_MARKER)) return true;
+  }
+  return false;
+}
+
+interface StableBlock {
+  key: string;
+  title: string;
+  occurrence: number;
+  lines: string[];
+}
+
+/** Collect the stable blocks of a markdown body (preamble + stable sections with subtrees). */
+function collectStableBlocks(markdown: string): StableBlock[] {
+  const parsed = parseMarkdownSections(stripFrontmatter(markdown));
+  const blocks: StableBlock[] = [];
+  if (preambleIsStable(parsed.preamble)) {
+    blocks.push({
+      key: '__preamble__',
+      title: '(文档前言)',
+      occurrence: 0,
+      lines: parsed.preamble,
+    });
+  }
+  const counts = new Map<string, number>();
+  for (const section of parsed.sections) {
+    const occurrence = counts.get(section.title) ?? 0;
+    counts.set(section.title, occurrence + 1);
+    if (isStableSection(section, parsed.lines)) {
+      blocks.push({
+        key: `${section.title}#${String(occurrence)}`,
+        title: section.title,
+        occurrence,
+        lines: section.lines,
+      });
+    }
+  }
+  return blocks;
+}
+
+/** A compact segment-level diff of the first lines removed/added between two blocks. */
+function describeBlockDiff(before: readonly string[], after: readonly string[]): string {
+  const beforeNorm = normaliseBlock(before);
+  const afterNorm = normaliseBlock(after);
+  const afterSet = new Set(afterNorm);
+  const beforeSet = new Set(beforeNorm);
+  const removed = beforeNorm.filter((line) => line !== '' && !afterSet.has(line)).slice(0, 4);
+  const added = afterNorm.filter((line) => line !== '' && !beforeSet.has(line)).slice(0, 4);
+  const parts: string[] = [];
+  if (removed.length > 0) parts.push(`删除/改动 ${removed.join(' / ')}`);
+  if (added.length > 0) parts.push(`新增 ${added.join(' / ')}`);
+  return parts.join('；').slice(0, 240);
+}
+
+/** Normalise a frontmatter value for comparison; set-like fields compared order-insensitively. */
+function normaliseFrontmatterValue(field: string, value: unknown): string {
+  if ((field === 'allowedTools' || field === 'configSchema') && Array.isArray(value)) {
+    return JSON.stringify([...value].map((item) => JSON.stringify(item)).sort());
+  }
+  return JSON.stringify(value);
+}
+
+/** The privilege rule for `allowedTools`; returns a violation message or null when authorised. */
+function allowedToolsViolation(
+  before: readonly string[],
+  after: readonly string[],
+  hasScripts: boolean,
+): string | null {
+  const afterSet = new Set(after);
+  const beforeSet = new Set(before);
+  const removed = before.filter((tool) => !afterSet.has(tool));
+  if (removed.length > 0) {
+    return `删除了已声明的工具（${removed.join(', ')}），可能放宽工具白名单`;
+  }
+  const added = after.filter((tool) => !beforeSet.has(tool));
+  if (added.length === 0) return null; // unchanged (or reordered) — fine
+  const onlyRunSkillScript = added.every((tool) => tool === 'run_skill_script');
+  if (hasScripts && onlyRunSkillScript && before.length > 0) return null; // authorised append
+  return `新增了未授权工具（${added.join(', ')}）；仅允许在有脚本且原白名单非空时追加 run_skill_script`;
 }
 
 function frontmatterStabilityFailures(
   previousMarkdown: string,
   proposedMarkdown: string,
   known: readonly string[] | undefined,
+  hasScripts: boolean,
 ): SkillEvolutionGateFailure[] {
   if (!hasFrontmatter(previousMarkdown) || !hasFrontmatter(proposedMarkdown)) return [];
-  const explicit = explicitFrontmatterKeys(previousMarkdown);
-  if (explicit.size === 0) return [];
   let before: ReturnType<typeof parseSkillManifest>['frontmatter'];
   let after: ReturnType<typeof parseSkillManifest>['frontmatter'];
   try {
@@ -458,14 +592,37 @@ function frontmatterStabilityFailures(
   }
   const failures: SkillEvolutionGateFailure[] = [];
   for (const field of PROTECTED_FRONTMATTER_FIELDS) {
-    if (!explicit.has(field)) continue;
-    const beforeValue = JSON.stringify((before as unknown as Record<string, unknown>)[field]);
-    const afterValue = JSON.stringify((after as unknown as Record<string, unknown>)[field]);
-    if (beforeValue !== afterValue) {
+    const beforeValue = (before as unknown as Record<string, unknown>)[field];
+    const afterValue = (after as unknown as Record<string, unknown>)[field];
+    if (field === 'allowedTools') {
+      const violation = allowedToolsViolation(
+        (beforeValue as string[] | undefined) ?? [],
+        (afterValue as string[] | undefined) ?? [],
+        hasScripts,
+      );
+      if (violation !== null) {
+        failures.push({
+          gate: 'syntax',
+          message: scrubGateText(`候选非法改动 allowedTools：${violation}；稳定契约不可破坏`, known),
+        });
+      }
+      continue;
+    }
+    if (field === 'inputs' || field === 'outputs') {
+      const beforeArr = Array.isArray(beforeValue) ? beforeValue : [];
+      const afterArr = Array.isArray(afterValue) ? afterValue : [];
+      // A pure addition (previously absent/empty → now non-empty) is a contract change handled
+      // by the output-contract freeze guard (staged pending), not a hard gate failure here.
+      if (beforeArr.length === 0 && afterArr.length > 0) continue;
+    }
+    if (
+      normaliseFrontmatterValue(field, beforeValue) !==
+      normaliseFrontmatterValue(field, afterValue)
+    ) {
       failures.push({
         gate: 'syntax',
         message: scrubGateText(
-          `候选改写了受保护的 frontmatter 契约字段 ${field}：${beforeValue} → ${afterValue}；稳定段不可破坏，请恢复该字段后重试`,
+          `候选改写了受保护的 frontmatter 契约字段 ${field}：${JSON.stringify(beforeValue)} → ${JSON.stringify(afterValue)}；稳定段不可破坏，请恢复该字段后重试`,
           known,
         ),
       });
@@ -479,28 +636,35 @@ function stableSegmentFailures(
   proposedMarkdown: string,
   known: readonly string[] | undefined,
 ): SkillEvolutionGateFailure[] {
-  const previousStable = extractMarkdownSections(previousMarkdown).filter(isStableSection);
-  if (previousStable.length === 0) return [];
-  const proposedSections = extractMarkdownSections(proposedMarkdown);
+  const previousBlocks = collectStableBlocks(previousMarkdown);
+  if (previousBlocks.length === 0) return [];
+  const proposedBlocks = collectStableBlocks(proposedMarkdown);
+  const byTitle = new Map<string, StableBlock[]>();
+  for (const block of proposedBlocks) {
+    const list = byTitle.get(block.title) ?? [];
+    list.push(block);
+    byTitle.set(block.title, list);
+  }
   const failures: SkillEvolutionGateFailure[] = [];
-  for (const stable of previousStable) {
-    const match = proposedSections.find((section) => section.title === stable.title);
+  for (const stable of previousBlocks) {
+    const candidates = byTitle.get(stable.title) ?? [];
+    const match = candidates[stable.occurrence];
     if (match === undefined) {
       failures.push({
         gate: 'syntax',
         message: scrubGateText(
-          `候选删除了受保护的稳定段「${stable.title}」（核心前置条件/完成判据或 <!-- stable --> 标记段），请原样保留`,
+          `候选删除了受保护的稳定段「${stable.title}」（核心前置条件/完成判据、<!-- stable --> 标记段或文档前言稳定块），请原样保留`,
           known,
         ),
       });
       continue;
     }
-    const removed = missingLines(stable.lines, match.lines);
-    if (removed.length > 0) {
+    if (JSON.stringify(normaliseBlock(stable.lines)) !== JSON.stringify(normaliseBlock(match.lines))) {
+      const diff = describeBlockDiff(stable.lines, match.lines);
       failures.push({
         gate: 'syntax',
         message: scrubGateText(
-          `候选改写了受保护的稳定段「${stable.title}」：删除了 ${String(removed.length)} 行内容（${removed.join(' / ').slice(0, 240)}），请原样保留核心段落`,
+          `候选改写了受保护的稳定段「${stable.title}」${diff === '' ? '' : `：${diff}`}；请原样保留核心段落（含子标题），只能在其外补充新章节`,
           known,
         ),
       });
@@ -509,23 +673,35 @@ function stableSegmentFailures(
   return failures;
 }
 
+/** Byte length of a markdown's body only (frontmatter stripped). */
+function bodyBytes(markdown: string): number {
+  return Buffer.byteLength(stripFrontmatter(markdown), 'utf8');
+}
+
 /**
  * Issue #109 L2: gate the candidate SKILL.md on size budget and stable-segment integrity.
  *
  * Returns gate failures (fed back to the model as structured, actionable feedback). The
  * caller only runs this against a previous markdown, so a body-only legacy document with no
  * contract to protect simply passes on the size budget alone.
+ *
+ * `hasScripts` authorises the one legitimate `allowedTools` append (`run_skill_script`).
  */
 export function validateStableSegmentsAndBudget(
   previousMarkdown: string,
   proposedMarkdown: string,
   known?: readonly string[],
+  hasScripts = false,
 ): SkillEvolutionGateFailure[] {
   const failures: SkillEvolutionGateFailure[] = [];
   const proposedBytes = Buffer.byteLength(proposedMarkdown, 'utf8');
   const previousBytes = Buffer.byteLength(previousMarkdown, 'utf8');
+  const bodyChanged = bodyBytes(proposedMarkdown) !== bodyBytes(previousMarkdown);
 
-  if (proposedBytes > SKILL_MARKDOWN_MAX_BYTES.hard) {
+  // P1-4: a legacy body already over the hard ceiling must not be rejected when the candidate
+  // leaves the body byte-identical (a `script` candidate backfilled from it, or a change that
+  // only adds `run_skill_script` to frontmatter). Only body growth past `hard` is blocked.
+  if (proposedBytes > SKILL_MARKDOWN_MAX_BYTES.hard && bodyChanged) {
     failures.push({
       gate: 'syntax',
       message: scrubGateText(
@@ -534,7 +710,7 @@ export function validateStableSegmentsAndBudget(
       ),
     });
   }
-  if (previousBytes > 0 && proposedBytes > previousBytes) {
+  if (previousBytes > 0 && proposedBytes > previousBytes && bodyChanged) {
     const delta = proposedBytes - previousBytes;
     const baseline = Math.max(previousBytes, SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES);
     const ratio = delta / baseline;
@@ -549,7 +725,7 @@ export function validateStableSegmentsAndBudget(
     }
   }
 
-  failures.push(...frontmatterStabilityFailures(previousMarkdown, proposedMarkdown, known));
+  failures.push(...frontmatterStabilityFailures(previousMarkdown, proposedMarkdown, known, hasScripts));
   failures.push(...stableSegmentFailures(previousMarkdown, proposedMarkdown, known));
   return failures;
 }
@@ -560,6 +736,22 @@ export function variantDeclaresBrowserTools(skillMarkdown: string): boolean {
   try {
     const manifest = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md');
     return skillDeclaresBrowserTools(manifest.frontmatter.allowedTools);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when a package's SKILL.md declares any tool that cannot be replayed offline: a browser
+ * tool, or any qualified `mcp__<server>__<tool>` / `mcp__browser` MCP tool (Issue #109 L3).
+ * Such a candidate must only run the static gates and be staged `pending`, never auto-applied.
+ */
+export function variantDeclaresExternalTools(skillMarkdown: string): boolean {
+  if (variantDeclaresBrowserTools(skillMarkdown)) return true;
+  if (!hasFrontmatter(skillMarkdown)) return false;
+  try {
+    const manifest = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md');
+    return manifest.frontmatter.allowedTools.some((tool) => tool.startsWith('mcp__'));
   } catch {
     return false;
   }
@@ -655,7 +847,12 @@ export async function evaluateSyntaxGate(
     options.previousMarkdown !== undefined
   ) {
     failures.push(
-      ...validateStableSegmentsAndBudget(options.previousMarkdown, proposed.skillMarkdown, known),
+      ...validateStableSegmentsAndBudget(
+        options.previousMarkdown,
+        proposed.skillMarkdown,
+        known,
+        Object.keys(proposed.scripts).length > 0,
+      ),
     );
   }
   if (checkable.length === 0) return failures;
@@ -977,15 +1174,17 @@ export async function evaluateStaticGates(
   proposed: SkillVariantPackage,
   known?: readonly string[],
   previousVariant?: SkillVariantPackage,
-  options: { enforceStableSegmentsAndBudget?: boolean } = {},
+  options: { enforceStableSegmentsAndBudget?: boolean; requireFrontmatter?: boolean } = {},
 ): Promise<SkillEvolutionGateFailure[]> {
   // Normalize first, exactly like `evaluateSkillEvolutionGates`: a malformed package (missing
   // scripts map, non-string source) must degrade to a readable gate result, never a TypeError.
   const normalized = normalizePackage(proposed);
-  const syntaxOptions: SyntaxGateOptions =
-    options.enforceStableSegmentsAndBudget === true && previousVariant !== undefined
+  const syntaxOptions: SyntaxGateOptions = {
+    ...(options.requireFrontmatter === true ? { requireFrontmatter: true } : {}),
+    ...(options.enforceStableSegmentsAndBudget === true && previousVariant !== undefined
       ? { previousMarkdown: previousVariant.skillMarkdown, enforceStableSegmentsAndBudget: true }
-      : {};
+      : {}),
+  };
   const failures: SkillEvolutionGateFailure[] = [
     ...(await evaluateSyntaxGate(normalized, known, syntaxOptions)),
   ];
@@ -1095,11 +1294,14 @@ export async function evaluateSkillEvolutionGates(
     };
   }
 
-  // Issue #109 L3: when the candidate declares outputs, its produced manifest.json becomes a
-  // mandatory check under quality enforcement. Unparsable frontmatter was already rejected
-  // above, so this cannot throw here in practice; guard anyway to keep the gate total.
+  // Issue #109 L3: when the candidate ships scripts AND declares outputs, its produced
+  // manifest.json becomes a mandatory check under quality enforcement. A no-script prompt
+  // candidate can never produce a manifest and must not be required to (otherwise every legal
+  // prompt-only edit is failed). Unparsable frontmatter was rejected above, so this cannot
+  // throw here in practice; guard anyway to keep the gate total.
+  const hasScripts = Object.keys(proposed.scripts).length > 0;
   let requireManifest = false;
-  if (enforce) {
+  if (enforce && hasScripts) {
     try {
       requireManifest = outputsDeclaredBySkillMarkdown(proposed.skillMarkdown) !== undefined;
     } catch {
@@ -1144,17 +1346,16 @@ export async function evaluateSkillEvolutionGates(
 
   // Issue #109 L3: a self-test that could not verify against real data is a degraded pass, not
   // a hard failure — the engine stages it `pending` so a human confirms, never an auto-apply.
-  // A configured-but-missing run input only forces `pending` for a script-carrying candidate
-  // (the "script" kind that needs the real payload); a missing workdir root (platform/tests
-  // without workdirs) is only recorded, and a no-script prompt edit is not penalised for it.
-  const hasScripts = Object.keys(proposed.scripts).length > 0;
-  let selftestDegraded =
-    opts.replay?.degradedReason === 'input_missing' && hasScripts;
+  // `result.degraded` is set by the container when there was no real payload (even on exit 0),
+  // so it must be read regardless of `ok` (P0-3: exit-0-no-payload still forces pending). A
+  // configured-but-missing run input forces pending for a script-carrying candidate; a
+  // no-script prompt edit is never penalised for it.
+  let selftestDegraded = opts.replay?.degradedReason === 'input_missing' && hasScripts;
+  if (result.degraded === true && hasScripts) selftestDegraded = true;
   if (!result.ok) {
     const failing = result.checks.filter((check) => !check.ok);
     const degradedFailing = failing.filter((check) => check.degraded === true);
     const hardFailing = failing.filter((check) => check.degraded !== true);
-    if (result.degraded === true) selftestDegraded = true;
     const containerError =
       result.timedOut === true || (result.error !== undefined && failing.length === 0);
     if (
@@ -1290,7 +1491,7 @@ function failureStagedSummary(summary: string, outcome: 'failed' | 'timed_out'):
 
 /** A self-test that could not verify against real data is staged for a human, never applied. */
 function degradedStagedSummary(summary: string): string {
-  return `${summary}（缺少可离线重放的真实输入，脚本类候选无法完成真实数据验证，已降级待人工确认，不自动覆盖草稿）`;
+  return `${summary}（候选无法在离线环境完成真实数据/调用验证，已降级待人工确认，不自动覆盖草稿）`;
 }
 
 /**
@@ -2358,20 +2559,31 @@ export async function applyOrStageSkillEvolution(
   // apply would ship a variant the gates could not actually validate. Stage it for the operator
   // (no draft write, no auto-apply) instead of silently applying it. Non-MCP skills keep the
   // existing contract/manual-edit/gate/apply behaviour untouched.
-  if (nodeBefore.mcpServers !== undefined && nodeBefore.mcpServers.length > 0) {
-    return await stagePending(
-      `${candidate.summary}（该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
+  // Issue #93 / #109 L3: a step that mounts external MCP servers, or whose skill declares a
+  // browser or qualified `mcp__*` tool, cannot be replayed offline in Gate 3. Keep the static
+  // gates and stage the candidate for the operator only — and re-run those static gates here
+  // (with frontmatter required) so a direct caller supplying an `ok` gateResult cannot smuggle a
+  // credential / syntax / .sh / over-budget candidate straight into `pending`.
+  const usesMcpMount = nodeBefore.mcpServers !== undefined && nodeBefore.mcpServers.length > 0;
+  const usesExternalTools =
+    variantDeclaresExternalTools(candidate.previousVariant.skillMarkdown) ||
+    variantDeclaresExternalTools(proposedVariant.skillMarkdown);
+  if (usesMcpMount || usesExternalTools) {
+    const staticFailures = await evaluateStaticGates(
+      proposedVariant,
+      opts.knownOneTimeValues,
+      candidate.previousVariant,
+      {
+        requireFrontmatter: true,
+        enforceStableSegmentsAndBudget: opts.enforceCandidateQuality === true,
+      },
     );
-  }
-  // Issue #109 L3: a step whose skill declares controlled browser tools cannot be replayed
-  // offline (its live browser calls are unavailable in a `--network none` container). Like an
-  // MCP mount, keep the static gates and stage the candidate for the operator only.
-  if (
-    variantDeclaresBrowserTools(candidate.previousVariant.skillMarkdown) ||
-    variantDeclaresBrowserTools(proposedVariant.skillMarkdown)
-  ) {
+    if (staticFailures.length > 0) throw new SkillEvolutionGateError(staticFailures);
+    const label = usesExternalTools
+      ? '该步骤依赖真实浏览器/MCP 交互，离线自测无法重放其真实调用'
+      : '该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用';
     return await stagePending(
-      `${candidate.summary}（该步骤依赖真实浏览器交互，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
+      `${candidate.summary}（${label}，本次只生成提案，需人工确认后再应用）`,
     );
   }
 

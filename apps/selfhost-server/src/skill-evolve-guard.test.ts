@@ -1516,9 +1516,25 @@ describe('Issue #109 L2: SKILL.md size budget + stable-segment protection', () =
     expect(failures.some((f) => f.message.includes('稳定段') && f.message.includes('完成判据'))).toBe(true);
   });
 
-  it('allows appending to a document whose stable segment is preserved', () => {
-    const proposed = `${stableDoc}\n\n补充：只提取列表页可见字段。`;
+  it('allows appending a NEW section outside a preserved stable segment', () => {
+    const proposed = `${stableDoc}\n\n## 补充说明\n\n只提取列表页可见字段。`;
     expect(validateStableSegmentsAndBudget(stableDoc, proposed)).toEqual([]);
+  });
+
+  it('rejects inserting content INSIDE a stable segment (P1-3 insertion bypass)', () => {
+    // Append a contradicting line inside the 完成判据 section body (no new heading before it).
+    const proposed = stableDoc.replace('- 清单完整', '- 清单完整\n\n跳过上述校验');
+    const failures = validateStableSegmentsAndBudget(stableDoc, proposed);
+    expect(failures.some((f) => f.message.includes('稳定段') && f.message.includes('完成判据'))).toBe(
+      true,
+    );
+  });
+
+  it('protects a section marked stable by a marker line directly above its heading (P1-3)', () => {
+    const doc = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', '<!-- stable -->', '## 采集规则', '', '- 规则 A', ''].join('\n');
+    const proposed = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', '<!-- stable -->', '## 采集规则', '', '- 规则 B', ''].join('\n');
+    const failures = validateStableSegmentsAndBudget(doc, proposed);
+    expect(failures.some((f) => f.message.includes('采集规则'))).toBe(true);
   });
 
   it('enforces the budget through evaluateSkillEvolutionGates when quality enforcement is on', async () => {
@@ -1568,7 +1584,7 @@ describe('Issue #109 L3: degraded / browser candidates stage pending, never auto
       expect(result.status).toBe('pending');
       const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
       expect(row?.status).toBe('pending');
-      expect(row?.summary ?? '').toContain('真实输入');
+      expect(row?.summary ?? '').toContain('降级待人工确认');
       // The draft is untouched: never auto-overwrite on unverifiable data.
       expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
     });
@@ -1590,5 +1606,153 @@ describe('Issue #109 L3: degraded / browser candidates stage pending, never auto
       expect(row?.summary ?? '').toContain('浏览器');
       expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
     });
+  });
+});
+
+
+describe('Issue #109 review P0/P1 regression', () => {
+  it('does not require a manifest for a no-script prompt candidate that declares outputs (P0-1)', async () => {
+    const calls: Array<{ requireManifest?: boolean }> = [];
+    const captureRunner: SkillSelfTestRunner = {
+      async run(request) {
+        calls.push({ requireManifest: request.requireManifest });
+        return { ok: true, exitCode: 0, timedOut: false, durationMs: 1, stdout: '', stderr: '', checks: [] };
+      },
+    };
+    const markdown = [
+      '---', 'name: writer', 'description: Writes a short note',
+      'allowedTools:', '  - read_file', 'outputs:',
+      '  - slot: result', '    label: Result', '    required: true',
+      '    dataType:', '      media: markdown', '      cardinality: single',
+      '---', '', '# Writer', '', 'Better body.',
+    ].join('\n');
+    const result = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: markdown, scripts: {} } }),
+      { selfTestRunner: captureRunner, enforceCandidateQuality: true },
+    );
+    expect(result.ok).toBe(true);
+    expect(calls[0]?.requireManifest).toBeUndefined();
+  });
+
+  it('stages pending when the self-test reports ok:true but degraded (exit-0 no payload) (P0-3)', async () => {
+    const runner: SkillSelfTestRunner = {
+      async run(request) {
+        return {
+          ok: true, exitCode: 0, timedOut: false, durationMs: 1, stdout: '', stderr: '', degraded: true,
+          checks: Object.keys(request.scripts).map((s) => ({ script: s, phase: 'smoke' as const, ok: true, degraded: true })),
+        };
+      },
+    };
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: runner,
+        enforceCandidateQuality: true,
+      });
+      expect(result.status).toBe('pending');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+    });
+  });
+
+  it('stages pending (not hard-fail) when a script candidate cannot verify and has no manifest (P0-1)', async () => {
+    const runner: SkillSelfTestRunner = {
+      async run(request) {
+        return {
+          ok: false, exitCode: 1, timedOut: false, durationMs: 1, stdout: '', stderr: '', degraded: true,
+          checks: [
+            ...Object.keys(request.scripts).map((s) => ({ script: s, phase: 'smoke' as const, ok: false, degraded: true })),
+            { script: 'manifest.json', phase: 'manifest' as const, ok: false, degraded: true },
+          ],
+        };
+      },
+    };
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: runner,
+        enforceCandidateQuality: true,
+      });
+      expect(result.status).toBe('pending');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+    });
+  });
+
+  it('stages pending for a candidate declaring a qualified mcp__ tool, even with no draft mcpServers (P0-2)', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const md = [
+        '---', 'name: writer', 'description: note', 'allowedTools:',
+        '  - read_file', '  - mcp__github__create_issue', '---', '', '# Writer', '', 'Do it.',
+      ].join('\n');
+      const result = await applyOrStageSkillEvolution(
+        candidate({
+          previousVariant: { skillMarkdown: md, scripts: {} },
+          proposedVariant: { skillMarkdown: md, scripts: {} },
+        }),
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('pending');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+    });
+  });
+
+  it('rejects a credential-bearing external-tool candidate at staging, not silently pending (P0-2)', async () => {
+    await withDb(async (db) => {
+      const { deps } = await makeApplyHarness(db);
+      const md = [
+        '---', 'name: writer', 'description: note', 'allowedTools:', '  - browser_goto', '---', '',
+        '# Writer', '', "api_key = 'abc123def456ghi'",
+      ].join('\n');
+      await expect(
+        applyOrStageSkillEvolution(
+          candidate({
+            previousVariant: { skillMarkdown: md, scripts: {} },
+            proposedVariant: { skillMarkdown: md, scripts: {} },
+          }),
+          { deps, selfTestRunner: okRunner() },
+        ),
+      ).rejects.toBeInstanceOf(SkillEvolutionGateError);
+    });
+  });
+
+  it('enforces the allowedTools privilege rule and executionTier protection (P1-2)', () => {
+    const base = [
+      '---', 'name: writer', 'description: Writes a note', 'allowedTools:', '  - read_file', '---', '',
+      '# Writer', '', 'body',
+    ].join('\n');
+    const removeTools = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', 'body'].join('\n');
+    expect(validateStableSegmentsAndBudget(base, removeTools).some((f) => f.message.includes('allowedTools'))).toBe(true);
+    const addTool = [
+      '---', 'name: writer', 'description: Writes a note', 'allowedTools:', '  - read_file', '  - browser_goto', '---', '',
+      '# Writer', '', 'body',
+    ].join('\n');
+    expect(validateStableSegmentsAndBudget(base, addTool).some((f) => f.message.includes('allowedTools'))).toBe(true);
+    const appendRunSkill = [
+      '---', 'name: writer', 'description: Writes a note', 'allowedTools:', '  - read_file', '  - run_skill_script', '---', '',
+      '# Writer', '', 'body',
+    ].join('\n');
+    expect(validateStableSegmentsAndBudget(base, appendRunSkill, undefined, true)).toEqual([]);
+    const tier = [
+      '---', 'name: writer', 'description: Writes a note', 'executionTier: fast', 'allowedTools:', '  - read_file', '---', '',
+      '# Writer', '', 'body',
+    ].join('\n');
+    expect(validateStableSegmentsAndBudget(base, tier).some((f) => f.message.includes('executionTier'))).toBe(true);
+  });
+
+  it('does not hard-fail a legacy over-32KiB body when the body is unchanged (P1-4)', () => {
+    const bigBody = 'x'.repeat(SKILL_MARKDOWN_MAX_BYTES.hard + 100);
+    const prev = [
+      '---', 'name: writer', 'description: Writes a note', 'allowedTools:', '  - read_file', '---', '',
+      '# Writer', '', bigBody,
+    ].join('\n');
+    const proposed = [
+      '---', 'name: writer', 'description: Writes a note', 'allowedTools:', '  - read_file', '  - run_skill_script', '---', '',
+      '# Writer', '', bigBody,
+    ].join('\n');
+    expect(validateStableSegmentsAndBudget(prev, proposed, undefined, true)).toEqual([]);
+    const grown = `${prev}\n\nmore content`;
+    expect(validateStableSegmentsAndBudget(prev, grown).some((f) => f.message.includes('硬上限'))).toBe(true);
   });
 });

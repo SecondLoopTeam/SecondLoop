@@ -177,15 +177,15 @@ export function buildSkillEvolvePrompt(input: BuildSkillEvolvePromptInput): stri
     '1. 返回一个完整候选包，而不是局部补丁；`scripts` 是该变体的权威全集：要删除某个脚本，就不包含该键。',
     '2. 用 `candidateKind` 声明本次改动类型：`prompt`（只改说明，`scripts` 保持原样）、`script`（只改脚本，`skillMarkdown` 可省略，将沿用上一版正文）、`both`（同时改写两者）。只沉淀脚本时不要重写已跑通的规程正文；只提炼说明时不要顺带改脚本。',
     '3. `skillMarkdown` 必须是完整的 `SKILL.md` 全文（保留合法 `---` frontmatter 与 name/description 等字段）；但 `candidateKind` 为 `script` 时可省略或留空，系统会沿用上一版正文。',
-    `3. 若脚本非空且 frontmatter 已声明非空的 \`allowedTools\` 白名单，该白名单必须包含 \`${SKILL_EVOLVE_TOOL_NAME}\`（\`allowedTools\` 缺失或留空表示不限制工具，不要窄化为仅该工具），并在规范正文中写明每个脚本的用途与调用方式。`,
-    '4. 可执行脚本仅支持 Node 22 可运行的 `.js` / `.mjs` / `.cjs`（不接受 `.sh` 等非 Node 可执行脚本）；让脚本打印结果而不是进度日志，输入形状不符时以非零退出码输出一行原因。',
-    `5. 预算：单个脚本不超过 ${String(SKILL_SCRIPT_MAX_BYTES)} 字节，脚本总计不超过 ${String(SKILL_VARIANT_MAX_BYTES)} 字节。规范正文也有硬预算：SKILL.md 不得超过约 32KiB（soft 24KiB / hard 32KiB），且单次修订相对上一版的净增不得超过约 20%；超出会被安检门拦截，请精简重写而不是堆叠新段。`,
-    '6. 从具体反馈泛化出一类规则，禁止把本次运行的一次性数据、账号、链接、临时文件名或密钥写进规范或脚本；同时持续瘦身：删除已不需要的规则、重复段落和过时脚本。',
-    '7. 在现有规范上做**最小必要修订**：只动解决本次问题所需的部分，优先删除冗余与重复，不要堆叠冗长说明、重复规则或罗列脚本已有的步骤。规范保持精炼、按需展开；在篇幅预算内精炼表达，保护 frontmatter 契约字段（name/role/inputs/outputs/executionTier/configSchema）与带 `<!-- stable -->` 标记的核心前置条件/完成判据段，绝不删除或改写这些稳定段。',
-    '8. 技能文件路径一律用绝对 `/workspace/...` 形式：读输入用 `/workspace/input/...`，写产物与清单用 `/workspace/output/...`，不要在规范里教模型猜测相对路径。',
-    '9. 调用 `run_skill_script` 时，`script` 参数只能是脚本文件名或相对 `scripts/` 的路径（如 `build_report.mjs`、`lib/util.mjs`），**禁止写绝对路径**（如 `/workspace/skill/scripts/build_report.mjs`，工具会直接拒绝）；输入数据通过 `stdin` / `args` 传入，或由脚本自行读写 `/workspace/input/...`、`/workspace/output/...` 文件，脚本产物统一写到 `/workspace/output/...`。',
-    '10. 把易错、重复的确定性工作放进脚本，而不是写在规范里让模型手动执行：数值换算、去重、排序、输出结构校验、三件套/清单生成等优先由脚本一次完成；规范只写“何时调用哪个脚本、输入输出契约”，避免在规范里重复脚本步骤（那会拖长规范并增加提取/解析失败）。同时优先让 Agent 用结构化方式一次性取回数据，减少易错的多轮采集。',
-    '11. 控制输出体积：规范与脚本都要简洁，能用一句说清的不写三段；`summary` 用一句话中文说明改动原因，格式类似「因上次遇到 XX，补充规范/新增脚本 YY」。',
+    `4. 若脚本非空且 frontmatter 已声明非空的 \`allowedTools\` 白名单，该白名单必须包含 \`${SKILL_EVOLVE_TOOL_NAME}\`（\`allowedTools\` 缺失或留空表示不限制工具，不要窄化为仅该工具），并在规范正文中写明每个脚本的用途与调用方式。`,
+    '5. 可执行脚本仅支持 Node 22 可运行的 `.js` / `.mjs` / `.cjs`（不接受 `.sh` 等非 Node 可执行脚本）；让脚本打印结果而不是进度日志，输入形状不符时以非零退出码输出一行原因。',
+    `6. 预算：单个脚本不超过 ${String(SKILL_SCRIPT_MAX_BYTES)} 字节，脚本总计不超过 ${String(SKILL_VARIANT_MAX_BYTES)} 字节。规范正文也有硬预算：SKILL.md 不得超过约 32KiB（soft 24KiB / hard 32KiB），且单次修订相对上一版的净增不得超过约 20%；超出会被安检门拦截，请精简重写而不是堆叠新段。`,
+    '7. 从具体反馈泛化出一类规则，禁止把本次运行的一次性数据、账号、链接、临时文件名或密钥写进规范或脚本；同时持续瘦身：删除已不需要的规则、重复段落和过时脚本。',
+    '8. 在现有规范上做**最小必要修订**：只动解决本次问题所需的部分，优先删除冗余与重复，不要堆叠冗长说明、重复规则或罗列脚本已有的步骤。规范保持精炼、按需展开；在篇幅预算内精炼表达，保护 frontmatter 契约字段（name/role/inputs/outputs/executionTier/configSchema）与带 `<!-- stable -->` 标记的核心前置条件/完成判据段，绝不删除或改写这些稳定段。',
+    '9. 技能文件路径一律用绝对 `/workspace/...` 形式：读输入用 `/workspace/input/...`，写产物与清单用 `/workspace/output/...`，不要在规范里教模型猜测相对路径。',
+    '10. 调用 `run_skill_script` 时，`script` 参数只能是脚本文件名或相对 `scripts/` 的路径（如 `build_report.mjs`、`lib/util.mjs`），**禁止写绝对路径**（如 `/workspace/skill/scripts/build_report.mjs`，工具会直接拒绝）；输入数据通过 `stdin` / `args` 传入，或由脚本自行读写 `/workspace/input/...`、`/workspace/output/...` 文件，脚本产物统一写到 `/workspace/output/...`。',
+    '11. 把易错、重复的确定性工作放进脚本，而不是写在规范里让模型手动执行：数值换算、去重、排序、输出结构校验、三件套/清单生成等优先由脚本一次完成；规范只写“何时调用哪个脚本、输入输出契约”，避免在规范里重复脚本步骤（那会拖长规范并增加提取/解析失败）。同时优先让 Agent 用结构化方式一次性取回数据，减少易错的多轮采集。',
+    '12. 控制输出体积：规范与脚本都要简洁，能用一句说清的不写三段；`summary` 用一句话中文说明改动原因，格式类似「因上次遇到 XX，补充规范/新增脚本 YY」。',
     '',
     '只输出一个 JSON 对象，不要输出额外解释或 Markdown 代码围栏，结构如下：',
     '',
@@ -466,8 +466,15 @@ export function parseSkillEvolveOutput(
 
   let scripts: Record<string, string>;
   if (candidateKind === 'prompt') {
-    // A prompt-only candidate must not change scripts; backfill the previous set verbatim.
-    scripts = { ...(previousVariant?.scripts ?? {}) };
+    // A prompt-only candidate must not change scripts; backfill the previous set verbatim. Mirror
+    // the `script` branch and throw when there is nothing to backfill from, rather than silently
+    // emptying the script set (P2-5).
+    if (previousVariant === undefined) {
+      throw new SkillEvolveOutputError(
+        'prompt 候选缺少 previousVariant，无法锁定原有脚本（请提供基线变体）',
+      );
+    }
+    scripts = { ...(previousVariant.scripts ?? {}) };
   } else {
     const rawScripts = parsed['scripts'];
     if (!isPlainRecord(rawScripts)) {

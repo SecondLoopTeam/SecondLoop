@@ -1541,8 +1541,12 @@ describe('per-item evolution identities (P0-3, P1-1)', () => {
       async ({ deps, db, request }) => {
         // Both items are answerable at once because each has its own insights row; the
         // hardened identity means the second call is not served from the first's promise.
-        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' });
-        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' });
+        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' }, {
+          selfTestRunner: okRunner(),
+        });
+        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' }, {
+          selfTestRunner: okRunner(),
+        });
         expect(first.status).toBe('applied');
         // e2's own evidence was looked up (a shared promise would report the identical result
         // object), and the engine ran rather than skipping for "no insights row".
@@ -2432,7 +2436,7 @@ describe('Issue #109 L3: replay resolution + degraded staging', () => {
           expect(result.status).toBe('pending');
           const rows = await db.select().from(skillEvolutionProposals);
           expect(rows).toHaveLength(1);
-          expect(rows[0]?.summary ?? '').toContain('真实输入');
+          expect(rows[0]?.summary ?? '').toContain('降级待人工确认');
         },
       );
     } finally {
@@ -2510,6 +2514,62 @@ describe('Issue #109 L2: baseline stats reach the reflection prompt', () => {
         expect(prompt).toContain('"successRate"');
         expect(prompt).toContain('"failureClusters"');
         expect(prompt).toContain('tool_error');
+      },
+    );
+  });
+});
+
+
+describe('Issue #109 review P0-2/P0-3 engine regressions', () => {
+  it('stages pending when the snapshot mounts MCP but the draft removed it mid-run (P0-2 drift bypass)', async () => {
+    const snapshot = graphWith(previousPackage());
+    (snapshot.nodes.find((n) => n.id === 's-1') as StepNode).mcpServers = [{ serverId: 'srv-x' }];
+    const draft = graphWith(previousPackage());
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        graph: snapshot,
+        draftGraph: draft,
+        insightOutcome: 'succeeded',
+        selfTestRunner: okRunner(),
+      },
+      async ({ deps, workbench, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('pending');
+        const d = await workbench.load('ws-1', 'g-1');
+        expect(d?.revision).toBe(1);
+        const node = d?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+        expect(node.mcpServers).toBeUndefined();
+      },
+    );
+  });
+
+  it('stages pending when the container reports ok:true but degraded for empty input (P0-3)', async () => {
+    const runner: SkillSelfTestRunner = {
+      async run(request) {
+        return {
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          degraded: true,
+          checks: Object.keys(request.scripts).map((s) => ({
+            script: s,
+            phase: 'smoke' as const,
+            ok: true,
+            degraded: true,
+          })),
+        };
+      },
+    };
+    await withEvolveHarness(
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
+      async ({ deps, workbench, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: runner });
+        expect(result.status).toBe('pending');
+        expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
       },
     );
   });
