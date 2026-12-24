@@ -15,6 +15,7 @@ import {
 } from 'playwright-core';
 import type {
   AccessibleNameSource,
+  AuthWallEvidence,
   AuthWallInfo,
   AuthWallKind,
   BrowserActionResult,
@@ -45,6 +46,7 @@ import {
   matchesAllowedDomain,
   normalizeHostname,
   registrableDomain,
+  sanitizeAuthWallEvidence,
 } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
 import { browserSessions } from '@secondloop/db/schema';
@@ -884,6 +886,49 @@ export function scrollAtBottomInPage(selector: string | null): {
 export type AuthWallDetection = AuthWallInfo;
 
 /**
+ * Configurable thresholds for the deterministic login-modal geometry pass (Issue #111 L1).
+ *
+ * Exported so callers/tests can tune them, and threaded through `page.evaluate` so the in-page
+ * detector uses exactly these values. Defaults are the Issue #111 §1 reviewed constants.
+ */
+export interface AuthWallThresholds {
+  /** Viewport sampling grid edge length: `grid × grid` `elementFromPoint` samples (5×5=25). */
+  grid: number;
+  /** `coveredRatio` at/above which a normally-sized auth control blocks. */
+  blockCovered: number;
+  /** `coveredRatio` at/above which an `aria-modal` auth control blocks. */
+  blockAriaCovered: number;
+  /** The candidate's own viewport area ratio required to block. */
+  blockViewport: number;
+  /** Lower edge of the "edge band" that yields a `medium` candidate for L3. */
+  edgeLow: number;
+  /** `hitRatio` needed for a small `aria-modal` password modal to block. */
+  smallPasswordHit: number;
+  /** Minimum rendered edge (px) of a QR code for it to count as a visible auth control. */
+  qrMinPx: number;
+}
+
+/** Viewport sampling grid edge (5 → 25 `elementFromPoint` samples). */
+export const AUTH_WALL_GRID = 5;
+export const AUTH_WALL_BLOCK_COVERED = 0.35;
+export const AUTH_WALL_BLOCK_ARIA_COVERED = 0.2;
+export const AUTH_WALL_BLOCK_VIEWPORT = 0.08;
+export const AUTH_WALL_EDGE_LOW = 0.15;
+export const AUTH_WALL_SMALL_PASSWORD_HIT = 0.1;
+export const AUTH_WALL_QR_MIN_PX = 96;
+
+/** The reviewed default threshold set (Issue #111 §1). */
+export const AUTH_WALL_THRESHOLDS: AuthWallThresholds = {
+  grid: AUTH_WALL_GRID,
+  blockCovered: AUTH_WALL_BLOCK_COVERED,
+  blockAriaCovered: AUTH_WALL_BLOCK_ARIA_COVERED,
+  blockViewport: AUTH_WALL_BLOCK_VIEWPORT,
+  edgeLow: AUTH_WALL_EDGE_LOW,
+  smallPasswordHit: AUTH_WALL_SMALL_PASSWORD_HIT,
+  qrMinPx: AUTH_WALL_QR_MIN_PX,
+};
+
+/**
  * Deterministic auth-wall detector (Issue #25 Cap2).
  *
  * Top-level and exportable so Playwright can serialize it into the page *and* unit tests can
@@ -898,7 +943,14 @@ export type AuthWallDetection = AuthWallInfo;
  * footer "关注公众号 / 下载 App 二维码" on a readable article never fires. A readable page that
  * merely carries a `登录` link in its navigation returns `null`.
  */
-export function detectAuthWall(url: string): AuthWallDetection | null {
+export function detectAuthWall(
+  input: string | { url?: string; thresholds?: AuthWallThresholds },
+  legacyThresholds?: AuthWallThresholds,
+): AuthWallDetection | null {
+  const arg = typeof input === 'string' || input === null || input === undefined ? undefined : input;
+  const url = typeof input === 'string' ? input : String(arg?.url ?? '');
+  const thresholds: AuthWallThresholds =
+    (typeof input === 'string' ? legacyThresholds : arg?.thresholds) ?? AUTH_WALL_THRESHOLDS;
   const g = globalThis as unknown as { document?: any };
   const doc = g.document;
   if (doc === null || doc === undefined || doc.body === null || doc.body === undefined) {
@@ -963,7 +1015,11 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
       if (style !== null && style !== undefined) {
         if (style.display === 'none') return false;
         if (style.visibility === 'hidden') return false;
-        if (style.opacity === '0') return false;
+        // Issue #111: an almost-transparent element (e.g. `opacity:0.001`) is not visible —
+        // `parseFloat` catches the fractional cases `=== '0'` missed.
+        if (style.opacity !== undefined && style.opacity !== '' && Number.parseFloat(style.opacity) <= 0.05) {
+          return false;
+        }
       }
       if (node === doc.body || node === doc.documentElement) break;
       node = node.parentElement;
@@ -1186,26 +1242,231 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     };
   }
 
-  // 3) In-site login modal / overlay: a dialog/fixed high-z container with login content. A QR
-  //    login popup with a strong close control lands here as a closable `login_modal`, so the
-  //    gateway's one-close-then-pause path is used instead of an unclosable `qr` verdict.
+  // 3) In-site login modal / overlay. Issue #111 L1: a login overlay becomes a `login_modal`
+  //    only when it carries a REAL visible auth control (password / sized QR / SSO) AND its
+  //    geometry actually obscures the viewport. A promo card / guide bar that merely contains
+  //    the word `登录` (no auth control, no real occlusion) is NOT a wall — the old
+  //    `isOverlay && hasLoginWordInContainer` no-auth-control branch is deleted.
   const dialogCandidates = qsa(
     doc,
     '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
   );
+  const viewportSize = (): { width: number; height: number } => {
+    const width = Number(win.innerWidth ?? doc.documentElement?.clientWidth ?? 0);
+    const height = Number(win.innerHeight ?? doc.documentElement?.clientHeight ?? 0);
+    return { width: width > 0 ? width : 0, height: height > 0 ? height : 0 };
+  };
+  const rectOf = (element: any): { x: number; y: number; width: number; height: number } | null => {
+    try {
+      const r = element.getBoundingClientRect();
+      if (r === null || r === undefined) return null;
+      return {
+        x: Number(r.left ?? r.x ?? 0),
+        y: Number(r.top ?? r.y ?? 0),
+        width: Number(r.width ?? 0),
+        height: Number(r.height ?? 0),
+      };
+    } catch {
+      return null;
+    }
+  };
+  const overlapArea = (
+    rect: { x: number; y: number; width: number; height: number },
+    vp: { width: number; height: number },
+  ): number => {
+    const left = Math.max(0, rect.x);
+    const top = Math.max(0, rect.y);
+    const right = Math.min(vp.width, rect.x + rect.width);
+    const bottom = Math.min(vp.height, rect.y + rect.height);
+    const w = Math.max(0, right - left);
+    const h = Math.max(0, bottom - top);
+    return w * h;
+  };
+  const QR_KEYWORD = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
+  const SSO_PATTERN =
+    /使用\s*(?:google|apple|github|微信|wechat|qq|企业|sso|飞书|钉钉|支付宝)|continue with|sign\s?in with|log\s?in with|单点登录|一键登录|企业登录|oauth/i;
+  // A point is "covered" when it hits the container/its descendant OR a full-screen fixed
+  // backdrop sibling. `backdrop` covers the whole viewport at a high layer; a decorative
+  // pointer-events:none / non-fixed / body node never counts.
+  const isFullScreenBackdrop = (element: any): boolean => {
+    if (element === null || element === undefined) return false;
+    const tagName = String(element.tagName ?? '').toLowerCase();
+    if (tagName === 'body' || tagName === 'html') return false;
+    const style = styleOf(element);
+    if (style !== null && style !== undefined) {
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.pointerEvents === 'none') return false;
+      if (
+        style.opacity !== undefined &&
+        style.opacity !== '' &&
+        Number.parseFloat(style.opacity) <= 0.05
+      ) {
+        return false;
+      }
+      if (!(style.position === 'fixed' || style.position === 'absolute')) return false;
+    }
+    const rect = rectOf(element);
+    if (rect === null) return false;
+    const vp = viewportSize();
+    const vpArea = vp.width * vp.height;
+    if (vpArea <= 0) return false;
+    return overlapArea(rect, vp) / vpArea >= 0.9;
+  };
+  const scrollLockedNow = (): boolean => {
+    for (const node of [doc.body, doc.documentElement]) {
+      const style = node !== null && node !== undefined ? styleOf(node) : null;
+      if (
+        style !== null &&
+        style !== undefined &&
+        (style.overflow === 'hidden' || style.overflowY === 'hidden')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const composedContainsInPage = (ancestor: any, node: any): boolean => {
+    let current = node;
+    let guard = 0;
+    while (current !== null && current !== undefined && guard < 200) {
+      if (current === ancestor) return true;
+      if (current.assignedSlot) {
+        current = current.assignedSlot;
+      } else {
+        const parent = current.parentNode;
+        if (parent === null || parent === undefined) return false;
+        current = parent.nodeType === 11 && parent.host ? parent.host : parent;
+      }
+      guard += 1;
+    }
+    return false;
+  };
+  const round4 = (value: number): number => Math.round(value * 10000) / 10000;
+  const sampleGeometry = (container: any): {
+    viewportRatio: number;
+    hitRatio: number;
+    coveredRatio: number;
+    hitSamples: number;
+    hasBackdrop: boolean;
+  } => {
+    const vp = viewportSize();
+    const rect = rectOf(container) ?? { x: 0, y: 0, width: 0, height: 0 };
+    const vpArea = vp.width * vp.height;
+    const viewportRatio = vpArea > 0 ? overlapArea(rect, vp) / vpArea : 0;
+    const n = Math.max(1, Math.floor(Number(thresholds.grid) || 5));
+    const total = n * n;
+    let hitCount = 0;
+    let coveredCount = 0;
+    let hasBackdrop = false;
+    if (vp.width > 0 && vp.height > 0) {
+      for (let ix = 0; ix < n; ix += 1) {
+        for (let iy = 0; iy < n; iy += 1) {
+          const cx = ((ix + 0.5) / n) * vp.width;
+          const cy = ((iy + 0.5) / n) * vp.height;
+          let hit: any = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+          let guard = 0;
+          while (
+            hit !== null &&
+            hit !== undefined &&
+            hit.shadowRoot !== null &&
+            hit.shadowRoot !== undefined &&
+            guard < 20
+          ) {
+            const inner = hit.shadowRoot.elementFromPoint
+              ? hit.shadowRoot.elementFromPoint(cx, cy)
+              : null;
+            if (inner === null || inner === undefined || inner === hit) break;
+            hit = inner;
+            guard += 1;
+          }
+          if (hit === null || hit === undefined) continue;
+          if (hit === container || composedContainsInPage(container, hit)) {
+            hitCount += 1;
+            coveredCount += 1;
+            continue;
+          }
+          if (isFullScreenBackdrop(hit)) {
+            coveredCount += 1;
+            hasBackdrop = true;
+          }
+        }
+      }
+    }
+    return {
+      viewportRatio,
+      hitRatio: total > 0 ? hitCount / total : 0,
+      coveredRatio: total > 0 ? coveredCount / total : 0,
+      hitSamples: hitCount,
+      hasBackdrop,
+    };
+  };
+  const edgeAnchor = (
+    rect: { x: number; y: number; width: number; height: number },
+    vp: { width: number; height: number },
+  ): string => {
+    if (vp.width <= 0 || vp.height <= 0) return 'center';
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+    const horiz = cx < vp.width * 0.33 ? 'left' : cx > vp.width * 0.67 ? 'right' : 'center';
+    const vert = cy < vp.height * 0.33 ? 'top' : cy > vp.height * 0.67 ? 'bottom' : 'center';
+    if (horiz === 'center' && vert === 'center') return 'center';
+    if (horiz === 'center') return vert;
+    if (vert === 'center') return horiz;
+    return `${vert}-${horiz}`;
+  };
+  const evidenceFor = (
+    kind: AuthWallKind,
+    confidence: 'high' | 'medium' | 'low',
+    evSignals: string[],
+    candidate?: Record<string, unknown>,
+  ): AuthWallEvidence => ({
+    schemaVersion: 1,
+    evaluatedAt: new Date().toISOString(),
+    detector: 'rules',
+    branch: kind,
+    kind,
+    confidence,
+    signals: evSignals,
+    ...(candidate === undefined
+      ? {}
+      : { candidate: candidate as AuthWallEvidence['candidate'] }),
+  });
+  // The first edge-band candidate is kept so a later hard-blocking one still wins.
+  let edgeCandidate: AuthWallDetection | null = null;
   for (const container of dialogCandidates) {
     if (!isVisible(container)) continue;
-    const containerText = (textOf(container) || '').toLowerCase();
-    const hasLoginWordInContainer = /登录|登陆|sign\s?in|log\s?in|密码|扫码/.test(containerText);
-    const hasPasswordInput =
-      qsa(container, 'input[type="password"]').length > 0 ||
-      qsa(container, 'input[name*="password"]').length > 0;
-    const hasQrInContainer = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
+    const hasVisiblePassword = qsa(
+      container,
+      'input[type="password"], input[name*="password"]',
+    ).some(isVisible);
+    const hasVisibleQr = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
       (element) => {
         if (!isVisible(element)) return false;
-        return /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/.test(haystackOf(element));
+        if (!QR_KEYWORD.test(haystackOf(element))) return false;
+        if (hasLayout) {
+          const rect = rectOf(element);
+          if (rect === null || rect.width < thresholds.qrMinPx || rect.height < thresholds.qrMinPx) {
+            return false;
+          }
+        }
+        return true;
       },
     );
+    const hasVisibleSso =
+      qsa(container, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
+        (element) => {
+          if (!isVisible(element)) return false;
+          const label = `${textOf(element)} ${String(element.getAttribute?.('value') ?? '')} ${haystackOf(element)}`.toLowerCase();
+          return SSO_PATTERN.test(label);
+        },
+      ) ||
+      qsa(container, 'iframe').some((frame) => {
+        if (!isVisible(frame)) return false;
+        return /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline/.test(
+          String(frame.getAttribute?.('src') ?? '').toLowerCase(),
+        );
+      });
+    const hasVisibleAuthControl = hasVisiblePassword || hasVisibleQr || hasVisibleSso;
     const role = String(container.getAttribute?.('role') ?? '');
     const tagName = String(container.tagName ?? '').toLowerCase();
     const style = styleOf(container);
@@ -1214,22 +1475,122 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
     const looksDialog = role === 'dialog' || tagName === 'dialog';
     const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
     const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
-    // Only a real overlay (or one carrying a password field) counts as a modal; a bare
-    // navigation `登录` link with a `login` class must never be mistaken for one.
-    const isLoginModal = (hasPasswordInput && isOverlay) || (isOverlay && hasLoginWordInContainer);
-    if (!isLoginModal) continue;
+    // A bare navigation `登录` link with a `login` class is not an overlay.
+    if (!isOverlay) continue;
     const closable = strongCloseIn(container);
-    // A pure QR challenge (no password field) with no close control is a forced scan-to-login
-    // wall, not a dismissable modal; let the QR rule classify it.
-    if (!hasPasswordInput && hasQrInContainer && !closable) continue;
-    signals.push('login-modal');
-    if (hasPasswordInput) signals.push('password-input');
-    if (hasQrInContainer) signals.push('qr-in-modal');
-    if (looksDialog) signals.push('dialog');
-    if (positioned && zIndex >= 50) signals.push('high-z-overlay');
-    if (closable) signals.push('close-control');
-    return { kind: 'login_modal', signals, closable, confidence: 'high' };
+    const ariaModal = String(container.getAttribute?.('aria-modal') ?? '') === 'true';
+
+    const baseSignals = (): string[] => {
+      const out = ['login-modal'];
+      if (hasVisiblePassword) out.push('password-input');
+      if (hasVisibleQr) out.push('qr-in-modal');
+      if (hasVisibleSso) out.push('sso-in-modal');
+      if (looksDialog) out.push('dialog');
+      if (positioned && zIndex >= 50) out.push('high-z-overlay');
+      if (closable) out.push('close-control');
+      return out;
+    };
+    const evSignals = (): string[] => {
+      const out = ['login_modal', 'login'];
+      if (hasVisiblePassword) out.push('login_form');
+      if (hasVisibleQr) out.push('qr');
+      if (hasVisibleSso) out.push('sso');
+      if (ariaModal) out.push('aria_modal');
+      if (closable) out.push('overlay');
+      return out;
+    };
+    const buildCandidate = (geometry: ReturnType<typeof sampleGeometry>, edge?: string): Record<string, unknown> => {
+      const rect = rectOf(container);
+      const roleLower = role.toLowerCase();
+      const descriptor = roleLower !== '' ? `${tagName} role=${roleLower}` : tagName;
+      return {
+        descriptor,
+        ...(rect === null ? {} : { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),
+        viewportRatio: round4(geometry.viewportRatio),
+        hitRatio: round4(geometry.hitRatio),
+        coveredRatio: round4(geometry.coveredRatio),
+        hitSamples: geometry.hitSamples,
+        hasBackdrop: geometry.hasBackdrop,
+        scrollLocked,
+        ariaModal,
+        hasVisiblePassword,
+        hasVisibleQr,
+        hasVisibleSso,
+        hasVisibleAuthControl,
+        closable,
+        ...(edge === undefined ? {} : { edge }),
+      };
+    };
+
+    // Geometry only when the document is laid out. In a layout-less DOM (unit fixtures) fall
+    // back to the auth-control-and-overlay judgement — a real browser always has layout.
+    if (!hasLayout) {
+      if (!hasVisibleAuthControl) continue;
+      // A forced QR (no password/SSO) with no close control: let the QR rule classify it.
+      if (!hasVisiblePassword && !hasVisibleSso && hasVisibleQr && !closable) continue;
+      return {
+        kind: 'login_modal',
+        signals: baseSignals(),
+        closable,
+        confidence: 'high',
+        evidence: evidenceFor('login_modal', 'high', evSignals()),
+      };
+    }
+
+    // A forced QR (no password/SSO) with no close control: let the QR rule classify it, even if
+    // it geometrically blocks the whole viewport (a full-screen scan-to-login wall).
+    if (!hasVisiblePassword && !hasVisibleSso && hasVisibleQr && !closable) continue;
+
+    const geometry = sampleGeometry(container);
+    const scrollLocked = scrollLockedNow();
+    const blocking =
+      hasVisibleAuthControl &&
+      ((geometry.coveredRatio >= thresholds.blockCovered &&
+        geometry.viewportRatio >= thresholds.blockViewport) ||
+        (ariaModal &&
+          geometry.coveredRatio >= thresholds.blockAriaCovered &&
+          geometry.viewportRatio >= thresholds.blockViewport) ||
+        (hasVisiblePassword &&
+          ariaModal &&
+          geometry.hitRatio >= thresholds.smallPasswordHit &&
+          geometry.viewportRatio >= 0.05) ||
+        (geometry.hasBackdrop &&
+          scrollLocked &&
+          geometry.coveredRatio >= thresholds.blockAriaCovered &&
+          geometry.viewportRatio >= thresholds.blockViewport));
+
+    if (blocking) {
+      return {
+        kind: 'login_modal',
+        signals: baseSignals(),
+        closable,
+        confidence: 'high',
+        evidence: evidenceFor('login_modal', 'high', evSignals(), buildCandidate(geometry)),
+      };
+    }
+    // Edge band (medium confidence) with a visible auth control → hand to L3, never auto-park
+    // as an indefinite wait on its own.
+    if (
+      hasVisibleAuthControl &&
+      geometry.coveredRatio >= thresholds.edgeLow &&
+      geometry.coveredRatio < thresholds.blockCovered
+    ) {
+      if (edgeCandidate === null) {
+        const rect = rectOf(container) ?? { x: 0, y: 0, width: 0, height: 0 };
+        const edge = edgeAnchor(rect, viewportSize());
+        edgeCandidate = {
+          kind: 'login_modal',
+          signals: baseSignals(),
+          closable,
+          confidence: 'medium',
+          evidence: evidenceFor('login_modal', 'medium', evSignals(), buildCandidate(geometry, edge)),
+        };
+      }
+    }
+    // No visible auth control, or not blocking and not an edge → this candidate is not a wall;
+    // keep scanning (a genuine modal elsewhere in the tree must still win).
   }
+  if (edgeCandidate !== null) return edgeCandidate;
 
   // 4) Scan-to-login QR challenge — only inside a login container, or on a short blocked page
   //    whose copy is login/QR. A footer app-download QR on a readable article never reaches this.
@@ -1285,16 +1646,45 @@ export function detectAuthWall(url: string): AuthWallDetection | null {
  * still counts as a `login_wall`, so the gateway parks for a human instead of letting the model
  * loop on an unreadable frame. Pure DOM/string logic, so it unit-tests without a browser.
  */
+export interface AuthWallFrameGeom {
+  /** Whether the `<iframe>` element itself is rendered (display/visibility/opacity + box). */
+  visible?: boolean;
+  /** Rendered CSS width of the iframe element (viewport px). */
+  width?: number;
+  /** Rendered CSS height of the iframe element (viewport px). */
+  height?: number;
+  /** Whether the iframe box intersects the current viewport. */
+  intersectsViewport?: boolean;
+}
+
 export interface AuthWallFrameSignal {
   url?: string;
   title?: string;
   text?: string;
+  /**
+   * Issue #111: the iframe element's geometry. When absent (a legacy pure call), the frame is
+   * treated as eligible; when present, an invisible/small/offscreen frame is skipped so a
+   * hidden OAuth/Turnstile iframe never fakes a wall.
+   */
+  geom?: AuthWallFrameGeom;
 }
 
 export function detectAuthWallInFrames(
   frames: readonly AuthWallFrameSignal[] | undefined,
 ): AuthWallDetection | null {
   if (frames === undefined || frames.length === 0) return null;
+  // Issue #111: a frame only counts when its iframe element is visible and large enough to be
+  // a real login/slider surface (60×30 login, 120×60 slider). A `geom`-less legacy call stays
+  // compatible (eligible), so existing callers never regress.
+  const frameMeetsGeom = (frame: AuthWallFrameSignal, minW: number, minH: number): boolean => {
+    const geom = frame.geom;
+    if (geom === undefined) return true;
+    if (geom.visible === false) return false;
+    if (geom.intersectsViewport === false) return false;
+    if (typeof geom.width === 'number' && geom.width < minW) return false;
+    if (typeof geom.height === 'number' && geom.height < minH) return false;
+    return true;
+  };
   const authUrl =
     /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|account)(?:[/?#&=._-]|$)/i;
   const loginCopy =
@@ -1314,7 +1704,7 @@ export function detectAuthWallInFrames(
   for (const frame of frames) {
     const frameUrl = String(frame.url ?? '');
     const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
-    if (sliderCopy.test(frameText)) {
+    if (sliderCopy.test(frameText) && frameMeetsGeom(frame, 120, 60)) {
       const vendor = vendorOf(`${frameUrl} ${frameText}`);
       return {
         kind: 'slider',
@@ -1329,7 +1719,7 @@ export function detectAuthWallInFrames(
   for (const frame of frames) {
     const frameUrl = String(frame.url ?? '');
     const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
-    if (authUrl.test(frameUrl) && loginCopy.test(frameText)) {
+    if (authUrl.test(frameUrl) && loginCopy.test(frameText) && frameMeetsGeom(frame, 60, 30)) {
       return {
         kind: 'login_wall',
         signals: ['frame:auth', 'frame:login-text'],
@@ -1391,7 +1781,50 @@ async function collectAuthWallFrameSignals(
     }
     if (text.trim() === '') continue;
     const title = await frame.title().catch(() => '');
-    signals.push({ url: frame.url(), title, text });
+    // Issue #111: measure the iframe element itself (frameElement belongs to the parent
+    // document, so it is same-origin readable even for a cross-origin frame). A hidden or
+    // 0×0 iframe must not fake a login/slider wall.
+    let geom: AuthWallFrameGeom | undefined;
+    try {
+      const handle = await frame.frameElement();
+      const measured = await handle
+        .evaluate((el: any) => {
+          const view = el.ownerDocument?.defaultView ?? null;
+          const cs = view ? view.getComputedStyle(el) : null;
+          const r = el.getBoundingClientRect();
+          const hidden =
+            cs === null
+              ? false
+              : cs.display === 'none' ||
+                cs.visibility === 'hidden' ||
+                (cs.opacity !== undefined &&
+                  cs.opacity !== '' &&
+                  Number.parseFloat(cs.opacity) <= 0.05);
+          const inView =
+            view === null
+              ? r.width > 0 && r.height > 0
+              : r.width > 0 &&
+                r.height > 0 &&
+                r.bottom > 0 &&
+                r.right > 0 &&
+                r.top < view.innerHeight &&
+                r.left < view.innerWidth;
+          return { hidden, width: r.width, height: r.height, inView };
+        })
+        .catch(() => null);
+      if (measured !== null) {
+        geom = {
+          visible: measured.hidden !== true && measured.width > 0 && measured.height > 0,
+          width: measured.width,
+          height: measured.height,
+          intersectsViewport: measured.inView,
+        };
+      }
+      await handle.dispose().catch(() => undefined);
+    } catch {
+      geom = undefined;
+    }
+    signals.push({ url: frame.url(), title, text, ...(geom === undefined ? {} : { geom }) });
   }
   return signals;
 }
@@ -1402,13 +1835,39 @@ async function detectAuthWallOnPage(
 ): Promise<AuthWallDetection | null> {
   const main = page.mainFrame();
   try {
-    const detected = (await page.evaluate(detectAuthWall, main.url())) as AuthWallDetection | null;
-    if (detected !== null && detected !== undefined) return detected;
+    // Pass the thresholds through the single evaluate arg so the in-page detector uses exactly
+    // the reviewed constants (Playwright only forwards one argument to the page function).
+    const detected = (await page.evaluate(detectAuthWall as never, {
+      url: main.url(),
+      thresholds: AUTH_WALL_THRESHOLDS,
+    } as never)) as AuthWallDetection | null;
+    if (detected !== null && detected !== undefined) {
+      // Issue #111: the in-page detector attaches a desensitised-by-construction evidence; run it
+      // through the contract sanitizer so `AuthWallInfo.evidence` is always a sanitizer output.
+      if (detected.evidence !== undefined) {
+        const sanitizedEvidence = sanitizeAuthWallEvidence(detected.evidence);
+        if (sanitizedEvidence === undefined) {
+          delete detected.evidence;
+        } else {
+          detected.evidence = sanitizedEvidence;
+        }
+      }
+      return detected;
+    }
   } catch {
     // A page mid-navigation that refuses the evaluate falls back to the frame scan.
   }
   const frameSignals = frames ?? (await collectAuthWallFrameSignals(page, main));
-  return detectAuthWallInFrames(frameSignals);
+  const frameVerdict = detectAuthWallInFrames(frameSignals);
+  if (frameVerdict !== null && frameVerdict.evidence !== undefined) {
+    const sanitizedEvidence = sanitizeAuthWallEvidence(frameVerdict.evidence);
+    if (sanitizedEvidence === undefined) {
+      delete frameVerdict.evidence;
+    } else {
+      frameVerdict.evidence = sanitizedEvidence;
+    }
+  }
+  return frameVerdict;
 }
 
 /**
@@ -1460,19 +1919,33 @@ export async function awaitNewTabOpen(
 }
 
 /**
- * The browser-context half of the single deterministic dismiss attempt (Issue #25 Cap2).
+ * The browser-context half of the deterministic dismiss attempt (Issue #25 Cap2 → #111 L2).
  *
- * Top-level and exportable for the same reason as `detectAuthWall`: Playwright serializes it
- * into the page and unit tests run it against a DOM. It scans only real login overlays (the same
- * `isOverlay` judgement `detectAuthWall` uses, so it never clicks a nav login/close button), and
- * for each strong close control climbs to the nearest `button`/`a`/`[role=button]` or dispatches
- * a synthetic bubbling click — an SVG icon has no `.click()`. A candidate that cannot be clicked
- * is skipped (`continue`) rather than aborting the whole pass.
+ * Same-layer locate: scan only real login overlays (the same `isOverlay` judgement `detectAuthWall`
+ * uses, so a nav login/close button is never clicked), find a strong close control, and verify it
+ * is a *same-layer* control — a `×` that lives inside a nested promo sub-banner must NOT be
+ * clicked. The located control is tagged with `data-sl-dismiss="1"` so the provider can click it
+ * with Playwright first (and fall back to one DOM click); `dismissAuthWallInPage` clicks it
+ * directly for the layout-less unit path.
  */
-export function dismissAuthWallInPage(): boolean {
+const AUTH_WALL_DISMISS_ATTR = 'data-sl-dismiss';
+
+export interface AuthWallLocateResult {
+  found: boolean;
+  sameLayerVerified: boolean;
+  descriptor?: string;
+  reason?: 'no_control' | 'same_layer_failed';
+}
+
+export function locateAuthWallDismissControlInPage(): AuthWallLocateResult {
+  // Declared inside the function body (not a module const) so Playwright's function serialization
+  // ships it into the page — a free module reference would be a ReferenceError there.
+  const DISMISS_ATTR = 'data-sl-dismiss';
   const g = globalThis as unknown as { document?: any };
   const doc = g.document;
-  if (doc === null || doc === undefined) return false;
+  if (doc === null || doc === undefined) {
+    return { found: false, sameLayerVerified: false, reason: 'no_control' };
+  }
   const win = doc.defaultView ?? g;
   const qsa = (root: any, selector: string): any[] => {
     try {
@@ -1494,19 +1967,11 @@ export function dismissAuthWallInPage(): boolean {
   const layoutAvailable = (): boolean => {
     try {
       const bodyRect = doc.body.getBoundingClientRect?.();
-      if (
-        bodyRect !== undefined &&
-        bodyRect !== null &&
-        (bodyRect.height > 0 || bodyRect.width > 0)
-      ) {
+      if (bodyRect !== undefined && bodyRect !== null && (bodyRect.height > 0 || bodyRect.width > 0)) {
         return true;
       }
       const rootRect = doc.documentElement?.getBoundingClientRect?.();
-      return (
-        rootRect !== undefined &&
-        rootRect !== null &&
-        (rootRect.height > 0 || rootRect.width > 0)
-      );
+      return rootRect !== undefined && rootRect !== null && (rootRect.height > 0 || rootRect.width > 0);
     } catch {
       return false;
     }
@@ -1526,7 +1991,13 @@ export function dismissAuthWallInPage(): boolean {
       if (style !== null && style !== undefined) {
         if (style.display === 'none') return false;
         if (style.visibility === 'hidden') return false;
-        if (style.opacity === '0') return false;
+        if (
+          style.opacity !== undefined &&
+          style.opacity !== '' &&
+          Number.parseFloat(style.opacity) <= 0.05
+        ) {
+          return false;
+        }
       }
       if (node === doc.body || node === doc.documentElement) break;
       node = node.parentElement;
@@ -1534,9 +2005,7 @@ export function dismissAuthWallInPage(): boolean {
     if (hasLayout) {
       try {
         const rect = element.getBoundingClientRect();
-        if (rect === null || rect === undefined || rect.width <= 0 || rect.height <= 0) {
-          return false;
-        }
+        if (rect === null || rect === undefined || rect.width <= 0 || rect.height <= 0) return false;
       } catch {
         // Fall back to the style/ancestor verdict.
       }
@@ -1556,10 +2025,30 @@ export function dismissAuthWallInPage(): boolean {
     }
     return parts.join(' ').toLowerCase();
   };
+  // A nested floating sub-banner / promo / notice inside the modal: its own `×` must not close
+  // the parent login overlay.
+  const NESTED_BANNER =
+    /(?:^|[-_ ])(?:banner|promo|promotion|advert|ad)(?:[-_ ]|$)|sub-?(?:banner|promo)|通知条?|推广|广告|横幅|提示条/i;
+  const sameLayer = (control: any, container: any): boolean => {
+    let node = control.parentElement;
+    let guard = 0;
+    while (node !== null && node !== undefined && node !== container && guard < 40) {
+      const cls = typeof node.className === 'string' ? node.className : '';
+      const id = String(node.id ?? '');
+      const role = String(node.getAttribute?.('role') ?? '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog') return false;
+      if (NESTED_BANNER.test(`${cls} ${id}`)) return false;
+      node = node.parentElement;
+      guard += 1;
+    }
+    return true;
+  };
   const containers = qsa(
     doc,
     '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
   );
+  let sawStrong = false;
+  let sawNestedReject = false;
   for (const container of containers) {
     if (!isVisible(container)) continue;
     const containerText = (textOf(container) || '').toLowerCase();
@@ -1567,12 +2056,12 @@ export function dismissAuthWallInPage(): boolean {
       /登录|登陆|sign\s?in|log\s?in|密码|扫码/.test(containerText) ||
       qsa(container, 'input[type="password"]').length > 0;
     if (!hasLogin) continue;
-    // Reuse the detector's overlay judgement so a header/nav `close` control is never clicked.
     const role = String(container.getAttribute?.('role') ?? '');
     const tagName = String(container.tagName ?? '').toLowerCase();
     const style = styleOf(container);
     const zIndex = Number.parseInt(String(style?.zIndex ?? '0'), 10) || 0;
-    const positioned = style !== null && (style.position === 'fixed' || style.position === 'absolute');
+    const positioned =
+      style !== null && (style.position === 'fixed' || style.position === 'absolute');
     const looksDialog = role === 'dialog' || tagName === 'dialog';
     const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
     const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
@@ -1597,6 +2086,11 @@ export function dismissAuthWallInPage(): boolean {
         label.toLowerCase() === 'close' ||
         /(^|[-_ ])close([-_ ]|$)|close-?(?:btn|button|icon)/.test(cls);
       if (!strong) continue;
+      sawStrong = true;
+      if (!sameLayer(element, container)) {
+        sawNestedReject = true;
+        continue;
+      }
       // Climb to a real clickable ancestor: an `<svg class="icon-close">` has no `.click()`.
       let target = element;
       let node = element;
@@ -1610,29 +2104,220 @@ export function dismissAuthWallInPage(): boolean {
         node = node.parentElement;
       }
       try {
-        if (typeof target.click === 'function') {
-          target.click();
-          return true;
-        }
+        target.setAttribute(DISMISS_ATTR, '1');
       } catch {
-        // Fall through to the synthetic event below.
+        // An immutable node still reports a location; the click path will simply fail closed.
       }
-      try {
-        const MouseCtor =
-          win.MouseEvent ?? (globalThis as unknown as { MouseEvent?: any }).MouseEvent;
-        if (typeof target.dispatchEvent === 'function' && typeof MouseCtor === 'function') {
-          target.dispatchEvent(new MouseCtor('click', { bubbles: true, cancelable: true }));
-          return true;
-        }
-      } catch {
-        // A hostile/immutable node: try the next candidate instead of aborting the whole pass.
-      }
-      // This candidate could not be clicked; keep scanning rather than giving up.
-      continue;
+      const targetTag = String(target.tagName ?? '').toLowerCase();
+      const targetRole = String(target.getAttribute?.('role') ?? '').toLowerCase();
+      const descriptor = targetRole !== '' ? `${targetTag} role=${targetRole}` : targetTag;
+      return { found: true, sameLayerVerified: true, descriptor };
     }
+  }
+  return {
+    found: false,
+    sameLayerVerified: false,
+    reason: sawStrong && sawNestedReject ? 'same_layer_failed' : 'no_control',
+  };
+}
+
+/** Click the located (tagged) dismiss control with a DOM click; returns whether it clicked. */
+export function domClickAuthWallDismissControlInPage(): boolean {
+  const DISMISS_ATTR = 'data-sl-dismiss';
+  const g = globalThis as unknown as { document?: any };
+  const doc = g.document;
+  if (doc === null || doc === undefined) return false;
+  const win = doc.defaultView ?? g;
+  const target = doc.querySelector(`[${DISMISS_ATTR}="1"]`);
+  if (target === null || target === undefined) return false;
+  try {
+    if (typeof target.click === 'function') {
+      target.click();
+      return true;
+    }
+  } catch {
+    // Fall through to the synthetic event below.
+  }
+  try {
+    const MouseCtor = win.MouseEvent ?? (globalThis as unknown as { MouseEvent?: any }).MouseEvent;
+    if (typeof target.dispatchEvent === 'function' && typeof MouseCtor === 'function') {
+      target.dispatchEvent(new MouseCtor('click', { bubbles: true, cancelable: true }));
+      return true;
+    }
+  } catch {
+    // A hostile/immutable node cannot be clicked.
   }
   return false;
 }
+
+/** Remove the temporary `data-sl-dismiss` tag from every node (called in a `finally`). */
+export function clearAuthWallDismissTagInPage(): void {
+  const DISMISS_ATTR = 'data-sl-dismiss';
+  const doc = (globalThis as unknown as { document?: any }).document;
+  if (doc === null || doc === undefined) return;
+  const nodes = doc.querySelectorAll(`[${DISMISS_ATTR}]`);
+  for (const node of Array.from(nodes as ArrayLike<any>)) {
+    try {
+      node.removeAttribute(DISMISS_ATTR);
+    } catch {
+      // Ignore an immutable node.
+    }
+  }
+}
+
+/**
+ * The single deterministic dismiss attempt against a DOM (unit path + backward-compatible
+ * `dismissAuthWall`): locate the same-layer control, DOM-click it, and always clear the tag.
+ */
+export function dismissAuthWallInPage(): boolean {
+  const located = locateAuthWallDismissControlInPage();
+  if (!located.found || !located.sameLayerVerified) {
+    clearAuthWallDismissTagInPage();
+    return false;
+  }
+  const clicked = domClickAuthWallDismissControlInPage();
+  clearAuthWallDismissTagInPage();
+  return clicked;
+}
+
+/** The minimal page surface `performAuthWallDismiss` needs (a real Playwright `Page` fits). */
+export interface AuthWallDismissPage {
+  evaluate<T = unknown>(fn: any, arg?: any): Promise<T>;
+  locator(selector: string): { first(): { click(options?: { timeout?: number }): Promise<void> } };
+}
+
+/** Result of one dismiss attempt (Issue #111 L2), used for evidence + reason reporting. */
+export interface AuthWallDismissResult {
+  attempted: boolean;
+  allowed: boolean;
+  clicked: boolean;
+  clickMode?: 'selector' | 'js' | 'none';
+  sameLayerVerified: boolean;
+  outcome:
+    | 'dismissed'
+    | 'still_present'
+    | 'blocked'
+    | 'unchanged'
+    | 'failed'
+    | 'timeout'
+    | 'skipped'
+    | 'not_attempted';
+  reasonCode?: string;
+  controlDescriptor?: string;
+}
+
+/**
+ * Locate the same-layer close control, click it with Playwright first (`locator.click({timeout:800})`)
+ * and fall back to ONE DOM click on failure, always clearing the temporary tag in `finally`.
+ * Pure over the passed page surface, so it unit-tests against a fake page.
+ */
+export async function performAuthWallDismiss(
+  page: AuthWallDismissPage,
+): Promise<AuthWallDismissResult> {
+  let located: AuthWallLocateResult | null = null;
+  try {
+    located = await page.evaluate<AuthWallLocateResult>(locateAuthWallDismissControlInPage);
+  } catch {
+    located = null;
+  }
+  if (located === null || !located.found) {
+    return {
+      attempted: false,
+      allowed: true,
+      clicked: false,
+      sameLayerVerified: false,
+      outcome: 'skipped',
+      reasonCode: located?.reason ?? 'no_control',
+    };
+  }
+  if (!located.sameLayerVerified) {
+    return {
+      attempted: false,
+      allowed: false,
+      clicked: false,
+      sameLayerVerified: false,
+      outcome: 'blocked',
+      reasonCode: 'same_layer_failed',
+      ...(located.descriptor === undefined ? {} : { controlDescriptor: located.descriptor }),
+    };
+  }
+  let clicked = false;
+  let clickMode: 'selector' | 'js' | 'none' = 'none';
+  try {
+    await page.locator(`[${AUTH_WALL_DISMISS_ATTR}="1"]`).first().click({ timeout: 800 });
+    clicked = true;
+    clickMode = 'selector';
+  } catch {
+    try {
+      clicked = await page.evaluate<boolean>(domClickAuthWallDismissControlInPage);
+      if (clicked) clickMode = 'js';
+    } catch {
+      clicked = false;
+    }
+  } finally {
+    try {
+      await page.evaluate(clearAuthWallDismissTagInPage);
+    } catch {
+      // Clearing the tag must never mask the click outcome.
+    }
+  }
+  return {
+    attempted: true,
+    allowed: true,
+    clicked,
+    clickMode,
+    sameLayerVerified: true,
+    outcome: clicked ? 'dismissed' : 'failed',
+    ...(clicked ? {} : { reasonCode: 'click_failed' }),
+    ...(located.descriptor === undefined ? {} : { controlDescriptor: located.descriptor }),
+  };
+}
+
+/** True only when a URL names an authentication path (login/passport/sso/oauth/verify/…). */
+function looksLoginPathUrl(url: string): boolean {
+  return /(?:^|[/?#&=._-])(login|signin|sign-in|sign_in|logon|passport|auth|sso|oauth|verify|captcha|challenge)(?:[/?#&=._-]|$)/i.test(
+    String(url ?? ''),
+  );
+}
+
+/** Decision of the fail-closed safe-dismiss gate (Issue #111 L2). */
+export interface AuthWallSafeDismissDecision {
+  allowed: boolean;
+  reasonCode?: string;
+}
+
+/**
+ * Fail-closed gate: auto-dismiss ONLY a non-blocking `login_modal` overlay that provably carries
+ * no real auth control. Any visible password / QR / SSO control, `aria-modal`, a viewport coverage
+ * at/above the edge band, a login-path URL, or a missing candidate evidence means the wall is
+ * treated as a REAL wall (`unsafe_real_wall`) and must never be auto-clicked.
+ */
+export function allowSafeDismiss(
+  authWall: AuthWallInfo | null | undefined,
+  url?: string,
+): AuthWallSafeDismissDecision {
+  if (authWall === null || authWall === undefined) return { allowed: false, reasonCode: 'not_allowed' };
+  if (authWall.kind !== 'login_modal') return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  const candidate = authWall.evidence?.candidate;
+  if (candidate === undefined) return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  if (
+    candidate.hasVisiblePassword === true ||
+    candidate.hasVisibleQr === true ||
+    candidate.hasVisibleSso === true ||
+    candidate.hasVisibleAuthControl === true
+  ) {
+    return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  }
+  if (candidate.ariaModal === true) return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  const covered = typeof candidate.coveredRatio === 'number' ? candidate.coveredRatio : 1;
+  if (!(covered < AUTH_WALL_EDGE_LOW)) return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  if (url !== undefined && looksLoginPathUrl(url)) {
+    return { allowed: false, reasonCode: 'unsafe_real_wall' };
+  }
+  if (authWall.closable !== true) return { allowed: false, reasonCode: 'no_control' };
+  return { allowed: true };
+}
+
 
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /**
@@ -1780,6 +2465,19 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
    * gateway pauses for human login instead of looping.
    */
   dismissAuthWall(sessionId: string): Promise<boolean>;
+  /**
+   * Issue #111 L2: the same deterministic dismiss attempt, but returning the full result
+   * (same-layer verification, click mode, outcome, reason) so the gateway can record evidence.
+   */
+  dismissAuthWallDetailed(sessionId: string): Promise<AuthWallDismissResult>;
+  /**
+   * Issue #111: persist the sanitised auth-wall evidence to `browser_sessions.auth_wall_evidence`
+   * (business write on the park/dismiss node). Best-effort; never throws out of the write.
+   */
+  persistAuthWallEvidence(
+    sessionId: string,
+    evidence: AuthWallEvidence | undefined,
+  ): Promise<void>;
   /**
    * Deterministic auth-wall verdict for the live page (Issue #57 M5 post-action recheck).
    *
@@ -4799,9 +5497,44 @@ export function createSelfhostBrowserProvider(
     async dismissAuthWall(sessionId: string): Promise<boolean> {
       const record = require(sessionId);
       touch(record);
-      const clicked = await record.page.evaluate(dismissAuthWallInPage).catch(() => false);
+      const result = await performAuthWallDismiss(
+        record.page as unknown as AuthWallDismissPage,
+      ).catch(() => null);
       touch(record);
-      return clicked === true;
+      return result?.clicked === true;
+    },
+
+    async dismissAuthWallDetailed(sessionId: string): Promise<AuthWallDismissResult> {
+      const record = require(sessionId);
+      touch(record);
+      const result = await performAuthWallDismiss(
+        record.page as unknown as AuthWallDismissPage,
+      ).catch(
+        (): AuthWallDismissResult => ({
+          attempted: false,
+          allowed: false,
+          clicked: false,
+          sameLayerVerified: false,
+          outcome: 'failed',
+          reasonCode: 'click_failed',
+        }),
+      );
+      touch(record);
+      return result;
+    },
+
+    async persistAuthWallEvidence(
+      sessionId: string,
+      evidence: AuthWallEvidence | undefined,
+    ): Promise<void> {
+      if (options.db === undefined || evidence === undefined) return;
+      const sanitized = sanitizeAuthWallEvidence(evidence);
+      if (sanitized === undefined) return;
+      await options.db
+        .update(browserSessions)
+        .set({ authWallEvidence: sanitized, lastActivityAt: new Date() })
+        .where(eq(browserSessions.id, sessionId))
+        .catch(() => undefined);
     },
 
     async detectAuthWallForSession(sessionId: string): Promise<AuthWallDetection | null> {

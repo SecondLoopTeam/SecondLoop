@@ -1,6 +1,15 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import { dismissAuthWallInPage, detectAuthWall, detectAuthWallInFrames } from '../src/browser-provider.js';
+import type { AuthWallInfo } from '@secondloop/core';
+import {
+  dismissAuthWallInPage,
+  detectAuthWall,
+  detectAuthWallInFrames,
+  locateAuthWallDismissControlInPage,
+  performAuthWallDismiss,
+  allowSafeDismiss,
+  type AuthWallDismissPage,
+} from '../src/browser-provider.js';
 
 /**
  * Deterministic auth-wall detector (Issue #25 Cap2) against fixed DOM fixtures.
@@ -227,5 +236,178 @@ describe('detectAuthWallInFrames — cross-origin login-wall fallback', () => {
 
   it('returns null when there are no frames', () => {
     expect(detectAuthWallInFrames(undefined)).toBeNull();
+  });
+});
+
+/**
+ * Issue #111 L2 — fail-closed safe dismiss + same-layer verification.
+ */
+describe('allowSafeDismiss — fail-closed gate (Issue #111 L2)', () => {
+  function wall(candidate: Record<string, unknown>): AuthWallInfo {
+    return {
+      kind: 'login_modal',
+      signals: ['login-modal'],
+      closable: true,
+      confidence: 'high',
+      evidence: {
+        schemaVersion: 1,
+        evaluatedAt: new Date(0).toISOString(),
+        detector: 'rules',
+        branch: 'login_modal',
+        kind: 'login_modal',
+        confidence: 'high',
+        signals: [],
+        candidate: candidate as never,
+      },
+    };
+  }
+
+  it('rejects a real login modal with a visible password field (unsafe_real_wall, 0 clicks)', async () => {
+    const realWall = wall({
+      hasVisiblePassword: true,
+      hasVisibleAuthControl: true,
+      ariaModal: true,
+      coveredRatio: 1,
+      closable: true,
+    });
+    const decision = allowSafeDismiss(realWall, 'https://example.com/feed');
+    expect(decision.allowed).toBe(false);
+    expect(decision.reasonCode).toBe('unsafe_real_wall');
+
+    // The gateway only clicks when the gate allows it; here it must not click at all.
+    let clicks = 0;
+    const page: AuthWallDismissPage = {
+      async evaluate<T>(): Promise<T> {
+        return undefined as T;
+      },
+      locator() {
+        return {
+          first() {
+            return {
+              async click() {
+                clicks += 1;
+              },
+            };
+          },
+        };
+      },
+    };
+    if (decision.allowed) await performAuthWallDismiss(page);
+    expect(clicks).toBe(0);
+  });
+
+  it('rejects a non-aria, low-coverage overlay that still has a QR / SSO control', () => {
+    expect(
+      allowSafeDismiss(
+        wall({ hasVisibleQr: true, ariaModal: false, coveredRatio: 0.05, closable: true }),
+      ).allowed,
+    ).toBe(false);
+    expect(
+      allowSafeDismiss(
+        wall({ hasVisibleSso: true, ariaModal: false, coveredRatio: 0.05, closable: true }),
+      ).allowed,
+    ).toBe(false);
+  });
+
+  it('rejects a login-path URL and an over-edge coverage', () => {
+    const safeShape = {
+      hasVisiblePassword: false,
+      hasVisibleQr: false,
+      hasVisibleSso: false,
+      hasVisibleAuthControl: false,
+      ariaModal: false,
+      coveredRatio: 0.05,
+      closable: true,
+    };
+    expect(allowSafeDismiss(wall(safeShape), 'https://example.com/login').allowed).toBe(false);
+    expect(
+      allowSafeDismiss(wall({ ...safeShape, coveredRatio: 0.2 }), 'https://example.com/feed').allowed,
+    ).toBe(false);
+  });
+
+  it('allows a provably-safe, low-coverage overlay with a close control', () => {
+    const safeShape = {
+      hasVisiblePassword: false,
+      hasVisibleQr: false,
+      hasVisibleSso: false,
+      hasVisibleAuthControl: false,
+      ariaModal: false,
+      coveredRatio: 0.05,
+      closable: true,
+    };
+    expect(allowSafeDismiss(wall(safeShape), 'https://example.com/feed').allowed).toBe(true);
+  });
+});
+
+class FakeDismissPage implements AuthWallDismissPage {
+  clickCalls = 0;
+  constructor(private readonly clickThrows: boolean) {}
+  async evaluate<T>(fn: () => T): Promise<T> {
+    return fn();
+  }
+  locator() {
+    const self = this;
+    return {
+      first() {
+        return {
+          async click() {
+            self.clickCalls += 1;
+            if (self.clickThrows) throw new Error('locator click failed');
+          },
+        };
+      },
+    };
+  }
+}
+
+describe('performAuthWallDismiss / same-layer locate (Issue #111 L2)', () => {
+  it('rejects a nested promo sub-banner close button (same-layer failed, 0 clicks)', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button id="x" aria-label="关闭">×</button>推广条</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(dismissAuthWallInPage()).toBe(false);
+    expect(clicks).toBe(0);
+    const located = locateAuthWallDismissControlInPage();
+    expect(located.found).toBe(false);
+    expect(located.reason).toBe('same_layer_failed');
+  });
+
+  it('clicks a safe overlay via Playwright and clears the temporary tag', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button><p>登录推荐内容</p></div>',
+    );
+    const page = new FakeDismissPage(false);
+    const result = await performAuthWallDismiss(page);
+    expect(result.attempted).toBe(true);
+    expect(result.clicked).toBe(true);
+    expect(result.clickMode).toBe('selector');
+    expect(result.sameLayerVerified).toBe(true);
+    expect(page.clickCalls).toBe(1);
+    // The temporary attribute is always cleared in `finally`.
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+  });
+
+  it('falls back to a single DOM click when the Playwright click fails, still clears the tag', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button><p>登录推荐内容</p></div>',
+    );
+    let domClicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      domClicks += 1;
+    });
+    const page = new FakeDismissPage(true);
+    const result = await performAuthWallDismiss(page);
+    expect(result.clicked).toBe(true);
+    expect(result.clickMode).toBe('js');
+    expect(domClicks).toBe(1);
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
   });
 });

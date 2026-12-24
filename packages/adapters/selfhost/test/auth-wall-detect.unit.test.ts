@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectAuthWall, detectAuthWallInFrames } from '../src/browser-provider.js';
+import { sanitizeAuthWallEvidence } from '@secondloop/core';
+import {
+  detectAuthWall,
+  detectAuthWallInFrames,
+  AUTH_WALL_BLOCK_COVERED,
+  AUTH_WALL_QR_MIN_PX,
+} from '../src/browser-provider.js';
 
 /**
  * Issue #57 M5 — slider / challenge detection expansion.
@@ -166,5 +172,174 @@ describe('detectAuthWallInFrames — cross-origin verification frame text', () =
     expect(
       detectAuthWallInFrames([{ url: 'https://ads.example.com/banner', text: '广告位招租' }]),
     ).toBeNull();
+  });
+});
+
+/**
+ * Issue #111 L1 — four-site fixtures with real geometry.
+ *
+ * `detectAuthWall` runs the 5×5 `elementFromPoint` grid only when the document is laid out, so
+ * these fixtures stub body/root rects and `elementFromPoint`. The negative controls (推广卡 /
+ * 侧边引导条 / 导航链接 / 隐藏 iframe) are the important part: none may be a wall.
+ */
+describe('detectAuthWall — Issue #111 L1 geometry fixtures', () => {
+  const rect = (w: number, h: number, x = 0, y = 0) => ({
+    x,
+    y,
+    top: y,
+    left: x,
+    right: x + w,
+    bottom: y + h,
+    width: w,
+    height: h,
+    toJSON: () => ({}),
+  });
+  function sizeEl(el: any, w: number, h: number): void {
+    if (el) el.getBoundingClientRect = () => rect(w, h);
+  }
+  function enableLayout(): void {
+    doc.body.getBoundingClientRect = () => rect(1024, 768);
+    doc.documentElement.getBoundingClientRect = () => rect(1024, 768);
+  }
+  /** Every sampled point hits `el` → viewportRatio/hitRatio/coveredRatio all ~1. */
+  function occludeWith(el: any): void {
+    doc.elementFromPoint = () => el;
+  }
+  afterEach(() => {
+    delete (doc as any).elementFromPoint;
+    delete (doc.body as any).getBoundingClientRect;
+    delete (doc.documentElement as any).getBoundingClientRect;
+  });
+
+  it('电商：promo card with a 登录 word but no auth control is NOT a wall (zero false positive)', () => {
+    setHtml(
+      '<article><p>' + '这是一篇很长的正常商品正文内容。'.repeat(40) + '</p></article>' +
+        '<div id="promo" class="login-promo-card" style="position:fixed;top:10px;right:10px;z-index:60">' +
+        '<span>登录领券，立减 50 元</span><button aria-label="关闭">×</button></div>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('promo'), 320, 120);
+    occludeWith(doc.getElementById('promo'));
+    // Old `isOverlay && hasLoginWordInContainer` would have flagged this; L1 returns null.
+    expect(detectAuthWall('https://shop.example.com/goods/9')).toBeNull();
+  });
+
+  it('电商：a full-screen checkout login modal (visible password) is a high login_modal with ratios', () => {
+    setHtml(
+      '<div id="content">商品结算页</div>' +
+        '<div id="m" role="dialog" aria-modal="true" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<input id="pw" type="password" />' +
+        '<button>登录</button></div>',
+    );
+    enableLayout();
+    const modal = doc.getElementById('m');
+    sizeEl(modal, 1024, 768);
+    sizeEl(doc.getElementById('pw'), 320, 44);
+    occludeWith(doc.getElementById('pw'));
+    const wall = detectAuthWall('https://shop.example.com/checkout');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.confidence).toBe('high');
+    const cand = wall?.evidence?.candidate;
+    expect(cand?.hasVisiblePassword).toBe(true);
+    expect(cand?.coveredRatio).toBeGreaterThanOrEqual(AUTH_WALL_BLOCK_COVERED);
+    expect(cand?.viewportRatio).toBeGreaterThan(0.08);
+    expect(cand?.hitRatio).toBeGreaterThan(0);
+    // Evidence is sanitised by construction — no raw page text.
+    const sanitized = sanitizeAuthWallEvidence(wall?.evidence);
+    expect(sanitized?.kind).toBe('login_modal');
+    expect(JSON.stringify(sanitized)).not.toContain('商品结算页');
+  });
+
+  it('内容平台：App QR + side promo with no real auth control are NOT a wall', () => {
+    setHtml(
+      '<article><p>' + '这是一篇很长的正常文章正文内容。'.repeat(40) + '</p></article>' +
+        '<aside id="side" class="side-promo" style="position:fixed;right:0;top:100px;z-index:20">' +
+        '<span>登录查看更多</span></aside>' +
+        '<footer><img id="qr" class="qrcode" alt="下载App" src="/q.png" /><p>扫码下载 App</p></footer>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('side'), 200, 300);
+    sizeEl(doc.getElementById('qr'), 80, 80); // below the 96px QR gate
+    occludeWith(doc.getElementById('side'));
+    expect(detectAuthWall('https://news.example.com/article/1')).toBeNull();
+  });
+
+  it('内容平台：a full-screen scan-to-login QR wall is a strong intercept', () => {
+    setHtml(
+      '<div id="q" class="login-qrcode-wrap" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<canvas id="code" class="qrcode"></canvas><p>扫码登录</p></div>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('q'), 1024, 768);
+    sizeEl(doc.getElementById('code'), AUTH_WALL_QR_MIN_PX, AUTH_WALL_QR_MIN_PX);
+    occludeWith(doc.getElementById('code'));
+    const wall = detectAuthWall('https://news.example.com/');
+    expect(wall?.kind).toBe('qr');
+    expect(wall?.confidence).toBe('high');
+  });
+
+  it('SaaS：a full-page SSO overlay (visible provider button) is a high login_modal', () => {
+    setHtml(
+      '<div id="sso" role="dialog" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<button id="g">使用 Google 登录</button></div>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('sso'), 1024, 768);
+    sizeEl(doc.getElementById('g'), 240, 44);
+    occludeWith(doc.getElementById('g'));
+    const wall = detectAuthWall('https://app.example.com/login');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.confidence).toBe('high');
+    expect(wall?.evidence?.candidate?.hasVisibleSso).toBe(true);
+  });
+
+  it('SaaS：a hidden OAuth iframe is not a wall, but a visible Turnstile iframe is a captcha', () => {
+    setHtml(
+      '<article><p>' + '这是一篇很长的正常正文内容。'.repeat(40) + '</p></article>' +
+        '<iframe id="hid" src="https://accounts.google.com/o/oauth2/auth" style="display:none"></iframe>',
+    );
+    enableLayout();
+    expect(detectAuthWall('https://app.example.com/dashboard')).toBeNull();
+
+    setHtml(
+      '<article><p>' + '这是一篇很长的正常正文内容。'.repeat(40) + '</p></article>' +
+        '<iframe id="vis" src="https://challenges.cloudflare.com/turnstile/v0/api.js"></iframe>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('vis'), 300, 65);
+    const wall = detectAuthWall('https://app.example.com/signup');
+    expect(wall?.kind).toBe('captcha');
+  });
+
+  it('社区：nav 登录 link is not a wall; a high-coverage password modal is a high login_modal', () => {
+    setHtml(
+      '<nav><a class="login" href="/login">登录</a></nav>' +
+        '<article><p>' + '社区帖子正文很长的正常内容。'.repeat(40) + '</p></article>',
+    );
+    expect(detectAuthWall('https://bbs.example.com/t/1')).toBeNull();
+
+    setHtml(
+      '<div id="cm" class="login-dialog" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<input id="cpw" type="password" /><button>登录</button></div>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('cm'), 1024, 768);
+    sizeEl(doc.getElementById('cpw'), 300, 40);
+    occludeWith(doc.getElementById('cpw'));
+    const wall = detectAuthWall('https://bbs.example.com/t/1');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.confidence).toBe('high');
+  });
+
+  it('a hidden (opacity:0.001) password field does not make an overlay a wall (Issue #111 fix)', () => {
+    setHtml(
+      '<div id="hm" role="dialog" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<input id="hpw" type="password" style="opacity:0.001" /><p>登录后继续</p></div>',
+    );
+    enableLayout();
+    sizeEl(doc.getElementById('hm'), 1024, 768);
+    sizeEl(doc.getElementById('hpw'), 300, 40);
+    occludeWith(doc.getElementById('hm'));
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
   });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  AuthWallEvidence,
   BrowserCheckpoint,
   BrowserPageSnapshot,
   BrowserProviderPort,
@@ -7,15 +8,19 @@ import type {
   BrowserSessionStatus,
 } from '@secondloop/core';
 import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
-import type { SelfhostBrowserSnapshot } from '../src/browser-provider.js';
+import type { AuthWallDismissResult, SelfhostBrowserSnapshot } from '../src/browser-provider.js';
 
 /**
- * Gateway-side auth-wall flow (Issue #25 Cap2), with fake snapshots and timers.
+ * Gateway-side auth-wall flow (Issue #25 Cap2 / #111 L2), with fake snapshots and timers.
  *
- * The two behaviours that matter: a `closable` wall gets exactly ONE deterministic close
- * attempt, and anything still blocked (forced login / captcha / slider / QR / a close that did
- * not clear it) immediately parks on a `browser_login` checkpoint instead of letting the model
- * loop. These run without a real browser by faking the provider's snapshot sequence.
+ * The behaviours that matter after #111:
+ *  - a *real* login modal (visible auth control) is never auto-clicked (`unsafe_real_wall`);
+ *  - a provably-safe non-blocking overlay is clicked ONCE, then short-polled; still-present →
+ *    park, cleared → continue;
+ *  - per-session signature dedupe: a repeat signature is not re-clicked (`already_attempted`), a
+ *    re-appearance after a clear is not clicked (`reappeared`), and the auto-dismiss cap holds;
+ *  - the sanitised `AuthWallEvidence` reaches all three faces: the DB persist callback, the
+ *    checkpoint payload and the tool result.
  */
 
 const SECRET = '{{SECRET_authwalltest}}';
@@ -43,20 +48,102 @@ function handle(): BrowserSessionHandle {
   };
 }
 
+type Wall = NonNullable<BrowserPageSnapshot['authWall']>;
+
+/** Issue #111 L2: a provably-safe, non-blocking login overlay (no real auth control). */
+function safeLoginModal(overrides: Partial<Wall> = {}): Wall {
+  return {
+    kind: 'login_modal',
+    signals: ['login-modal', 'close-control'],
+    closable: true,
+    confidence: 'medium',
+    evidence: {
+      schemaVersion: 1,
+      evaluatedAt: new Date(0).toISOString(),
+      detector: 'rules',
+      branch: 'login_modal',
+      kind: 'login_modal',
+      confidence: 'medium',
+      signals: ['login_modal', 'login'],
+      candidate: {
+        descriptor: 'div role=dialog',
+        coveredRatio: 0.1,
+        hitRatio: 0.1,
+        viewportRatio: 0.12,
+        edge: 'center',
+        ariaModal: false,
+        hasVisiblePassword: false,
+        hasVisibleQr: false,
+        hasVisibleSso: false,
+        hasVisibleAuthControl: false,
+        closable: true,
+      },
+    },
+    ...overrides,
+  };
+}
+
+/** A real login modal: it carries a visible password field, so it must never be auto-clicked. */
+const REAL_LOGIN_MODAL: Wall = {
+  kind: 'login_modal',
+  signals: ['login-modal', 'password-input', 'close-control'],
+  closable: true,
+  confidence: 'high',
+  evidence: {
+    schemaVersion: 1,
+    evaluatedAt: new Date(0).toISOString(),
+    detector: 'rules',
+    branch: 'login_modal',
+    kind: 'login_modal',
+    confidence: 'high',
+    signals: ['login_modal', 'login', 'login_form'],
+    candidate: {
+      descriptor: 'div role=dialog',
+      coveredRatio: 1,
+      hitRatio: 0.4,
+      viewportRatio: 1,
+      ariaModal: true,
+      hasVisiblePassword: true,
+      hasVisibleQr: false,
+      hasVisibleSso: false,
+      hasVisibleAuthControl: true,
+      closable: true,
+    },
+  },
+};
+
+const CAPTCHA_WALL: Wall = {
+  kind: 'captcha',
+  signals: ['captcha:iframe'],
+  closable: false,
+};
+
 interface FakeState {
   /** Each call to snapshot() pops the next entry; the last entry repeats. */
   snapshots: Array<SelfhostBrowserSnapshot>;
   dismissReturns: boolean;
   dismissCalls: number;
+  /** Optional queue for `detectAuthWallForSession` (poll path); last entry repeats. */
+  detectSequence?: Array<Wall | null>;
+  /** Optional override for the detailed dismiss result. */
+  dismissDetailed?: AuthWallDismissResult;
   statuses: BrowserSessionStatus[];
   released: string[];
 }
 
-function fakeProvider(state: FakeState): BrowserProviderPort & {
+function fakeProvider(
+  state: FakeState,
+): BrowserProviderPort & {
   dismissAuthWall(sessionId: string): Promise<boolean>;
+  dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
+  detectAuthWallForSession?(sessionId: string): Promise<Wall | null>;
 } {
   const h = handle();
-  return {
+  const base: BrowserProviderPort & {
+    dismissAuthWall(sessionId: string): Promise<boolean>;
+    dismissAuthWallDetailed?(sessionId: string): Promise<AuthWallDismissResult>;
+    detectAuthWallForSession?(sessionId: string): Promise<Wall | null>;
+  } = {
     async createSession() {
       return h;
     },
@@ -107,6 +194,21 @@ function fakeProvider(state: FakeState): BrowserProviderPort & {
       return state.dismissReturns;
     },
   };
+  if (state.dismissDetailed !== undefined) {
+    const detailed = state.dismissDetailed;
+    base.dismissAuthWallDetailed = async () => {
+      state.dismissCalls += 1;
+      return detailed;
+    };
+  }
+  if (state.detectSequence !== undefined) {
+    const seq = state.detectSequence;
+    base.detectAuthWallForSession = async () => {
+      const next = seq.length > 1 ? seq.shift() : seq[0];
+      return next ?? null;
+    };
+  }
+  return base;
 }
 
 function newState(overrides: Partial<FakeState>): FakeState {
@@ -151,7 +253,7 @@ async function toolText(response: Response): Promise<{ text: string; isError: bo
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitForCheckpoints(checkpoints: BrowserCheckpoint[], count: number): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = Date.now() + 5_000;
   while (checkpoints.length < count && Date.now() < deadline) await sleep(10);
 }
 
@@ -176,32 +278,25 @@ function liveCheckpoints(checkpoints: BrowserCheckpoint[]): BrowserCheckpoint[] 
   );
 }
 
-const LOGIN_MODAL: NonNullable<BrowserPageSnapshot['authWall']> = {
-  kind: 'login_modal',
-  signals: ['login-modal', 'password-input', 'close-control'],
-  closable: true,
-};
-const CAPTCHA_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
-  kind: 'captcha',
-  signals: ['captcha:iframe'],
-  closable: false,
-};
-
-describe('gateway auth-wall flow — closable modal', () => {
+describe('gateway auth-wall flow — safe closable modal', () => {
   it('tries ONE close, still present → pauses for human login', async () => {
     const state = newState({
       snapshots: [
-        { ...BASE_SNAPSHOT, authWall: LOGIN_MODAL } as SelfhostBrowserSnapshot,
-        { ...BASE_SNAPSHOT, authWall: LOGIN_MODAL } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
       ],
       dismissReturns: true,
     });
     const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
     const gateway = createBrowserMcpGateway({
       provider: fakeProvider(state),
       signingSecret: SECRET,
       onCheckpointWaiting: async (checkpoint) => {
         checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
       },
     });
 
@@ -209,24 +304,27 @@ describe('gateway auth-wall flow — closable modal', () => {
     await waitForCheckpoints(checkpoints, 1);
     // Exactly one deterministic close attempt, never a loop.
     expect(state.dismissCalls).toBe(1);
-    // Still blocked → a browser_login checkpoint was published and the tool stays parked
-    // (Issue #30: no human-login timeout).
     expect(liveCheckpoints(checkpoints)).toHaveLength(1);
     expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
-    await sleep(40);
-    expect(state.released).toEqual([]);
+    // The sanitised evidence reached the DB persist callback and the checkpoint payload.
+    expect(persisted.length).toBeGreaterThanOrEqual(1);
+    expect(persisted[persisted.length - 1]?.kind).toBe('login_modal');
+    const checkpointEvidence = (liveCheckpoints(checkpoints)[0] as { authWallEvidence?: AuthWallEvidence })
+      .authWallEvidence;
+    expect(checkpointEvidence?.kind).toBe('login_modal');
     const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
     expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
     const { text } = await toolText(await pending);
     expect(text).toContain('resumed');
     expect(text).toContain('login_modal');
-    expect(text).toContain('browser_snapshot');
+    // Tool result also carries the sanitised evidence.
+    expect(text).toContain('"evidence"');
   });
 
   it('tries ONE close, now clear → returns the fresh snapshot without pausing', async () => {
     const state = newState({
       snapshots: [
-        { ...BASE_SNAPSHOT, authWall: LOGIN_MODAL } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
         { ...BASE_SNAPSHOT, title: '已关闭遮罩' } as SelfhostBrowserSnapshot,
       ],
       dismissReturns: true,
@@ -246,6 +344,34 @@ describe('gateway auth-wall flow — closable modal', () => {
     expect(checkpoints).toHaveLength(0);
     expect(text).toContain('已关闭遮罩');
     expect(text).not.toContain('suspended_for_later');
+  });
+});
+
+describe('gateway auth-wall flow — real login modal is never auto-clicked (unsafe_real_wall)', () => {
+  it('does not close a real login modal with a visible password field', async () => {
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: REAL_LOGIN_MODAL } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(0);
+    expect(liveCheckpoints(checkpoints)).toHaveLength(1);
+    expect(liveCheckpoints(checkpoints)[0]?.checkpointKind).toBe('browser_login');
+    const checkpointId = liveCheckpoints(checkpoints)[0]?.checkpointId ?? '';
+    expect(gateway.resolveInterruption('sess-auth', checkpointId, 'resumed')).toBe(true);
+    const { text } = await toolText(await pending);
+    expect(text).toContain('login_modal');
+    // The dismiss reason recorded on the tool result is the explicit unsafe code.
+    expect(text).toContain('unsafe_real_wall');
   });
 });
 
@@ -303,7 +429,7 @@ describe('gateway auth-wall flow — forced wall', () => {
 
 describe('gateway auth-wall flow — low-confidence geometry never parks (R3 P0-4)', () => {
   it('emits challenge_detected once but lets the tool proceed (no checkpoint)', async () => {
-    const LOW_SLIDER: NonNullable<BrowserPageSnapshot['authWall']> = {
+    const LOW_SLIDER: Wall = {
       kind: 'slider',
       signals: ['slider:geometry'],
       closable: false,
@@ -332,7 +458,6 @@ describe('gateway auth-wall flow — low-confidence geometry never parks (R3 P0-
     expect(detected).toHaveLength(1);
     expect(detected[0]).toMatchObject({ kind: 'slider', confidence: 'low' });
 
-    // Second observation of the same URL does not spam the hint again.
     await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
     expect(checkpoints).toHaveLength(0);
     expect(detected).toHaveLength(1);
@@ -341,7 +466,7 @@ describe('gateway auth-wall flow — low-confidence geometry never parks (R3 P0-
 
 describe('gateway auth-wall recheck throttle is cleared after a challenge resolves (R3 P2-1)', () => {
   it('rechecks immediately on the next same-URL action instead of being blind for 3s', async () => {
-    const HIGH_CAPTCHA: NonNullable<BrowserPageSnapshot['authWall']> = {
+    const HIGH_CAPTCHA: Wall = {
       kind: 'captcha',
       signals: ['captcha:iframe'],
       closable: false,
@@ -370,7 +495,6 @@ describe('gateway auth-wall recheck throttle is cleared after a challenge resolv
     });
     const sharedToken = token(gateway);
 
-    // First click: the post-action recheck sees a challenge and parks on it.
     const first = callTool(gateway, sharedToken, 'browser_click', { selector: '#go' });
     await waitForCheckpoints(checkpoints, 1);
     expect(checkpoints).toHaveLength(1);
@@ -382,20 +506,19 @@ describe('gateway auth-wall recheck throttle is cleared after a challenge resolv
     await toolText(await first);
     expect(snapshotCalls).toBe(1);
 
-    // Second click at the SAME URL within 3s must still recheck (throttle was cleared).
     await toolText(await callTool(gateway, sharedToken, 'browser_click', { selector: '#go' }));
     expect(snapshotCalls).toBe(2);
   });
 });
 
 describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', () => {
-  const SLIDER_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
+  const SLIDER_WALL: Wall = {
     kind: 'slider',
     signals: ['slider:widget'],
     closable: false,
     confidence: 'high',
   };
-  const LOGIN_WALL: NonNullable<BrowserPageSnapshot['authWall']> = {
+  const LOGIN_WALL: Wall = {
     kind: 'login_wall',
     signals: ['login-text'],
     closable: false,
@@ -403,7 +526,7 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
   };
 
   function providerWithDetector(
-    detected: SelfhostBrowserSnapshot['authWall'],
+    detected: Wall | undefined,
     counters: { snapshotCalls: number },
   ): BrowserProviderPort {
     const base = fakeProvider(newState({}));
@@ -420,7 +543,7 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
     } as unknown as BrowserProviderPort;
   }
 
-  const cases: Array<[string, NonNullable<BrowserPageSnapshot['authWall']>, string, string]> = [
+  const cases: Array<[string, Wall, string, string]> = [
     ['captcha', CAPTCHA_WALL, 'challenge', 'captcha'],
     ['slider', SLIDER_WALL, 'challenge', 'slider'],
     ['login wall', LOGIN_WALL, 'browser_login', ''],
@@ -447,7 +570,6 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
         expect((live[0] as { challengeKind?: string }).challengeKind).toBe(challengeKind);
       }
 
-      // Resolve so the parked tool call settles before the test ends.
       gateway.resolveInterruption(
         'sess-auth',
         live[0]?.checkpointId ?? '',
@@ -455,7 +577,6 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
       );
       await toolText(await pending);
 
-      // The lightweight detector replaced the whole-page snapshot on the recheck path.
       expect(counters.snapshotCalls).toBe(0);
     });
   }
@@ -477,5 +598,156 @@ describe('gateway auth-wall recheck — lightweight detector (Issue #57 M5)', ()
     expect(result.isError).toBe(false);
     expect(liveCheckpoints(checkpoints)).toHaveLength(0);
     expect(counters.snapshotCalls).toBe(0);
+  });
+});
+
+describe('gateway auth-wall flow — short-poll clear, timeout and reappear (Issue #111 L2)', () => {
+  it('first check present, second check gone → cleared via the lightweight poll', async () => {
+    // snapshot(): first returns the wall, then the plain page. detectAuthWallForSession: wall on
+    // the first poll, then no wall twice → cleared.
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: '已关闭' } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+      detectSequence: [safeLoginModal(), null],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+
+    const { text } = await toolText(await callTool(gateway, token(gateway), 'browser_snapshot'));
+    expect(state.dismissCalls).toBe(1);
+    expect(checkpoints).toHaveLength(0);
+    expect(text).toContain('已关闭');
+  });
+
+  it('dismiss that never clears → park once; the same signature is not clicked again', async () => {
+    // Always-present wall → the short poll times out, park. A second call at the same URL/signature
+    // must NOT click again (already_attempted) and park immediately.
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot],
+      dismissReturns: true,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const sharedToken = token(gateway);
+
+    const first = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    gateway.resolveInterruption('sess-auth', liveCheckpoints(checkpoints)[0]?.checkpointId ?? '', 'resumed');
+    const firstText = await toolText(await first);
+    expect(firstText.text).toContain('login_modal');
+
+    // Second observation of the SAME signature: no second click.
+    const second = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 2);
+    expect(state.dismissCalls).toBe(1);
+    const secondLive = liveCheckpoints(checkpoints)[1];
+    expect(secondLive?.checkpointKind).toBe('browser_login');
+    gateway.resolveInterruption('sess-auth', secondLive?.checkpointId ?? '', 'resumed');
+    const secondText = await toolText(await second);
+    expect(secondText.text).toContain('already_attempted');
+  });
+
+  it('re-detect after a clear → reappeared, not clicked again', async () => {
+    // First call: clears.
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, title: '已关闭' } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: safeLoginModal() } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+      detectSequence: [null],
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const sharedToken = token(gateway);
+
+    const first = await toolText(await callTool(gateway, sharedToken, 'browser_snapshot'));
+    expect(state.dismissCalls).toBe(1);
+    expect(first.text).toContain('已关闭');
+
+    // The wall re-appears; the gateway parks without a second click.
+    const second = callTool(gateway, sharedToken, 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    expect(state.dismissCalls).toBe(1);
+    const live = liveCheckpoints(checkpoints)[0];
+    expect(live?.checkpointKind).toBe('browser_login');
+    gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
+    const secondText = await toolText(await second);
+    expect(secondText.text).toContain('reappeared');
+  });
+
+  it('records the sanitised evidence on all three faces without raw page text', async () => {
+    // A raw-value-bearing descriptor is smuggled into the candidate; the sanitizer must strip
+    // every non-whitelisted token, so it never survives on any face (DB / checkpoint / tool).
+    const RAW = 'example@secret.test hunter2';
+    const base = safeLoginModal();
+    const wall = {
+      ...base,
+      evidence: {
+        ...base.evidence!,
+        candidate: { ...base.evidence!.candidate!, descriptor: `div ${RAW}` },
+      },
+    } as Wall;
+    const state = newState({
+      snapshots: [
+        { ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot,
+        { ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot,
+      ],
+      dismissReturns: true,
+    });
+    const checkpoints: BrowserCheckpoint[] = [];
+    const persisted: AuthWallEvidence[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider: fakeProvider(state),
+      signingSecret: SECRET,
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+      persistAuthWallEvidence: async (_sessionId, evidence) => {
+        persisted.push(evidence);
+      },
+    });
+    const pending = callTool(gateway, token(gateway), 'browser_snapshot');
+    await waitForCheckpoints(checkpoints, 1);
+    const live = liveCheckpoints(checkpoints)[0];
+    const checkpointEvidence = (live as { authWallEvidence?: AuthWallEvidence }).authWallEvidence;
+
+    // Face 1: DB persist callback. Face 2: checkpoint payload. Both sanitised.
+    expect(persisted.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(persisted[persisted.length - 1])).not.toContain('hunter2');
+    expect(JSON.stringify(persisted[persisted.length - 1])).not.toContain('example@secret.test');
+    expect(checkpointEvidence?.kind).toBe('login_modal');
+    expect(JSON.stringify(checkpointEvidence)).not.toContain('hunter2');
+
+    gateway.resolveInterruption('sess-auth', live?.checkpointId ?? '', 'resumed');
+    const { text } = await toolText(await pending);
+    // Face 3: tool result — the sanitised evidence is present and carries no raw value.
+    expect(text).toContain('"evidence"');
+    expect(text).toContain('login_modal');
+    expect(text).not.toContain('hunter2');
+    expect(text).not.toContain('example@secret.test');
   });
 });

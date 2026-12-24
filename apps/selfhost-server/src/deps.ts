@@ -1443,6 +1443,11 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     signingSecret: config.signingSecret,
     supportsVision: bootSupportsVision,
     profileStore: browserProfileStore,
+    // Issue #111: persist the sanitised auth-wall evidence to `browser_sessions.auth_wall_evidence`
+    // at the park/dismiss node, via the provider's column writer. Business write only; it does
+    // not touch the T0 `onCheckpointWaiting` projection below.
+    persistAuthWallEvidence: (sessionId, evidence) =>
+      browserProvider.persistAuthWallEvidence(sessionId, evidence),
     // Issue #52 A-3: persist key screenshots (login wall / final / failure) to the object
     // store so the node drawer can show what the step saw. Without it, capture is a no-op.
     storage,
