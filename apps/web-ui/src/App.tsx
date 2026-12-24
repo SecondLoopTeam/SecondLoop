@@ -8104,6 +8104,9 @@ export function App() {
           {...(loginDrawer.currentUrl === undefined ? {} : { currentUrl: loginDrawer.currentUrl })}
           {...(loginDrawer.siteDomain === undefined ? {} : { siteDomain: loginDrawer.siteDomain })}
           {...(loginDrawer.hint === undefined ? {} : { hint: loginDrawer.hint })}
+          {...(loginDrawer.authWallEvidence === undefined
+            ? {}
+            : { authWallEvidence: loginDrawer.authWallEvidence })}
           {...(loginDrawer.stepLabel === undefined ? {} : { stepLabel: loginDrawer.stepLabel })}
           {...(loginDrawer.profileDisplayName === undefined
             ? {}

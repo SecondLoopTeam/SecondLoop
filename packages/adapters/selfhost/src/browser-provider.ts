@@ -929,6 +929,30 @@ export const AUTH_WALL_THRESHOLDS: AuthWallThresholds = {
 };
 
 /**
+ * CSS selectors of sensitive form fields overlaid on every key / adjudication screenshot
+ * (Issue #52 P1-6b / #112 L3b) so a typed secret, token or OTP is never captured in plaintext.
+ * Shared by the gateway's key-shot capture and the provider's `screenshotForAdjudication`.
+ */
+export const SENSITIVE_SCREENSHOT_MASK_SELECTORS: readonly string[] = [
+  'input[type="password"]',
+  'input[autocomplete="one-time-code"]',
+  ...['token', 'secret', 'key', 'otp', 'code', 'pass'].flatMap((needle) => [
+    `input[name*="${needle}" i]`,
+    `input[id*="${needle}" i]`,
+    `input[aria-label*="${needle}" i]`,
+    `textarea[name*="${needle}" i]`,
+    `textarea[id*="${needle}" i]`,
+    `textarea[aria-label*="${needle}" i]`,
+  ]),
+  // Elements that *display* a credential as text (e.g. <span class="api-key">). Narrower
+  // needles than the form fields above so unrelated UI (a "keyboard" panel, etc.) is not blanked.
+  ...['token', 'secret', 'api-key', 'apikey', 'otp', 'credential'].flatMap((needle) => [
+    `[class*="${needle}" i]`,
+    `[id*="${needle}" i]`,
+  ]),
+];
+
+/**
  * Deterministic auth-wall detector (Issue #25 Cap2).
  *
  * Top-level and exportable so Playwright can serialize it into the page *and* unit tests can
@@ -1136,7 +1160,13 @@ export function detectAuthWall(
   });
   const captchaWidget = qsa(doc, '[class],[id],[data-testid]').some((element) => {
     if (!isVisible(element)) return false;
-    return /captcha|geetest|verify-?(?:code|box)|nc_container|nc-container|人机验证|验证码/.test(
+    const tag = String(element.tagName ?? '').toLowerCase();
+    // Phone/SMS login forms routinely put `verify-code` / `验证码` on a text input; those are
+    // auth fields, not a human-verification widget. Only non-form-control widgets qualify.
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'option' || tag === 'label') {
+      return false;
+    }
+    return /captcha|geetest|verify-?(?:box|slider|widget|captcha)|nc_container|nc-container|人机验证/.test(
       haystackOf(element),
     );
   });
@@ -1439,6 +1469,80 @@ export function detectAuthWall(
       ? {}
       : { candidate: candidate as AuthWallEvidence['candidate'] }),
   });
+  // Issue #112: 手机号/短信验证码组合强墙识别（无密码框也算真实认证控件）。国内常见
+  // 登录框只有「手机号/tel 输入框 + 验证码输入框/获取验证码按钮」，不能被当成无认证推广层。
+  const phoneSmsAuthIn = (root: any): { phone: boolean; sms: boolean; getCode: boolean } => {
+    const fields = qsa(root, 'input, textarea');
+    const NON_TEXT_INPUT_TYPES = new Set([
+      'hidden',
+      'checkbox',
+      'radio',
+      'submit',
+      'button',
+      'reset',
+      'file',
+      'image',
+      'range',
+      'color',
+      'date',
+      'datetime-local',
+      'month',
+      'week',
+      'time',
+    ]);
+    const haystackOfField = (element: any): string =>
+      [
+        element.getAttribute?.('type'),
+        element.getAttribute?.('name'),
+        element.getAttribute?.('id'),
+        element.getAttribute?.('placeholder'),
+        element.getAttribute?.('aria-label'),
+        element.getAttribute?.('autocomplete'),
+        element.getAttribute?.('title'),
+      ]
+        .filter((value) => value !== null && value !== undefined)
+        .join(' ')
+        .toLowerCase();
+    let phone = false;
+    let sms = false;
+    for (const field of fields) {
+      if (!isVisible(field)) continue;
+      const tag = String(field.tagName ?? '').toLowerCase();
+      const type = String(field.getAttribute?.('type') ?? '').toLowerCase();
+      if (tag === 'input' && (NON_TEXT_INPUT_TYPES.has(type) || type === 'search')) continue;
+      const hay = haystackOfField(field);
+      // A single site-search box mentioning "手机号或验证码" is not an auth form.
+      if (/搜索|search/.test(hay)) continue;
+      const isPhone =
+        type === 'tel' ||
+        /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
+          hay,
+        );
+      const isSms =
+        /one-time-code/.test(hay) ||
+        /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
+          hay,
+        );
+      // Require distinct fields so one combined search/comment input cannot satisfy both.
+      if (isPhone && !isSms) phone = true;
+      if (isSms && !isPhone) sms = true;
+    }
+    const getCode = qsa(
+      root,
+      'button, a, [role="button"], input[type="button"], input[type="submit"], span, div',
+    ).some((element) => {
+      if (!isVisible(element)) return false;
+      const label = `${textOf(element)} ${String(element.getAttribute?.('value') ?? '')} ${String(
+        element.getAttribute?.('aria-label') ?? '',
+      )}`.toLowerCase();
+      if (label.length > 80) return false;
+      return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
+        label,
+      );
+    });
+    return { phone, sms, getCode };
+  };
+
   // The first edge-band candidate is kept so a later hard-blocking one still wins.
   let edgeCandidate: AuthWallDetection | null = null;
   for (const container of dialogCandidates) {
@@ -1474,7 +1578,10 @@ export function detectAuthWall(
           String(frame.getAttribute?.('src') ?? '').toLowerCase(),
         );
       });
-    const hasVisibleAuthControl = hasVisiblePassword || hasVisibleQr || hasVisibleSso;
+    const phoneSmsAuth = phoneSmsAuthIn(container);
+    const hasVisiblePhoneSmsAuth = phoneSmsAuth.phone && (phoneSmsAuth.sms || phoneSmsAuth.getCode);
+    const hasVisibleAuthControl =
+      hasVisiblePassword || hasVisibleQr || hasVisibleSso || hasVisiblePhoneSmsAuth;
     const role = String(container.getAttribute?.('role') ?? '');
     const tagName = String(container.tagName ?? '').toLowerCase();
     const style = styleOf(container);
@@ -1493,6 +1600,7 @@ export function detectAuthWall(
       if (hasVisiblePassword) out.push('password-input');
       if (hasVisibleQr) out.push('qr-in-modal');
       if (hasVisibleSso) out.push('sso-in-modal');
+      if (hasVisiblePhoneSmsAuth) out.push('phone-sms-input');
       if (looksDialog) out.push('dialog');
       if (positioned && zIndex >= 50) out.push('high-z-overlay');
       if (closable) out.push('close-control');
@@ -1503,6 +1611,7 @@ export function detectAuthWall(
       if (hasVisiblePassword) out.push('login_form');
       if (hasVisibleQr) out.push('qr');
       if (hasVisibleSso) out.push('sso');
+      if (hasVisiblePhoneSmsAuth) out.push('verification');
       if (ariaModal) out.push('aria_modal');
       if (closable) out.push('overlay');
       return out;
@@ -1541,7 +1650,13 @@ export function detectAuthWall(
         signals: baseSignals(),
         closable,
         confidence: 'high',
-        evidence: evidenceFor('login_modal', 'high', evSignals()),
+        evidence: evidenceFor('login_modal', 'high', evSignals(), {
+          hasVisiblePassword,
+          hasVisibleQr,
+          hasVisibleSso,
+          hasVisibleAuthControl,
+          closable,
+        }),
       };
     }
 
@@ -1628,15 +1743,39 @@ export function detectAuthWall(
       urlText,
     );
   const hasPasswordField = passwordInputs.length > 0;
-  const wallByForm = hasPasswordField && loginWord && bodyShort;
-  const wallByUrlForm = looksLoginUrl && hasPasswordField;
+  const docPhoneSmsAuth = phoneSmsAuthIn(doc);
+  const hasPhoneSmsAuth = docPhoneSmsAuth.phone && (docPhoneSmsAuth.sms || docPhoneSmsAuth.getCode);
+  const hasStrongAuthField = hasPasswordField || hasPhoneSmsAuth;
+  const wallByForm = hasStrongAuthField && loginWord && bodyShort;
+  const wallByUrlForm = looksLoginUrl && hasStrongAuthField;
   const wallByUrlShort = looksLoginUrl && loginButton && bodyShort;
   if (wallByForm || wallByUrlForm || wallByUrlShort) {
     if (looksLoginUrl) signals.push('url:login');
     if (hasPasswordField) signals.push('password-input');
+    if (hasPhoneSmsAuth) signals.push('phone-sms-input');
     if (loginButton) signals.push('login-button');
     if (loginWord) signals.push('login-text');
-    return { kind: 'login_wall', signals, closable: false, confidence: 'medium' };
+    const wallEvidence = evidenceFor(
+      'login_wall',
+      'medium',
+      [
+        'login_wall',
+        'login',
+        ...(hasPasswordField || hasPhoneSmsAuth ? ['login_form'] : []),
+      ],
+      {
+        hasVisiblePassword: hasPasswordField,
+        hasVisibleAuthControl: hasStrongAuthField,
+        closable: false,
+      },
+    );
+    return {
+      kind: 'login_wall',
+      signals,
+      closable: false,
+      confidence: 'medium',
+      evidence: wallEvidence,
+    };
   }
 
   return null;
@@ -1672,6 +1811,22 @@ export interface AuthWallFrameSignal {
    * hidden OAuth/Turnstile iframe never fakes a wall.
    */
   geom?: AuthWallFrameGeom;
+}
+
+/** Strip credentials/query/fragment from a frame URL before it enters evidence/checkpoints. */
+export function sanitizeAuthWallFrameUrl(raw: string): string | undefined {
+  const text = String(raw ?? '').trim();
+  if (text === '') return undefined;
+  try {
+    const url = new URL(text);
+    if (url.protocol === 'http:' || url.protocol === 'https:') {
+      return `${url.origin}${url.pathname}`;
+    }
+    return `${url.protocol}//${url.host}${url.pathname}`;
+  } catch {
+    const cut = text.replace(/^\/\/[^/]*@/, '').split(/[?#]/u)[0] ?? '';
+    return cut === '' ? undefined : cut.slice(0, 256);
+  }
 }
 
 export function detectAuthWallInFrames(
@@ -1716,7 +1871,9 @@ export function detectAuthWallInFrames(
         signals: ['frame:slider-text'],
         closable: false,
         confidence: 'high',
-        ...(frameUrl === '' ? {} : { frameUrl }),
+        ...(sanitizeAuthWallFrameUrl(frameUrl) === undefined
+          ? {}
+          : { frameUrl: sanitizeAuthWallFrameUrl(frameUrl) as string }),
         ...(vendor === undefined ? {} : { vendor }),
       };
     }
@@ -1725,11 +1882,13 @@ export function detectAuthWallInFrames(
     const frameUrl = String(frame.url ?? '');
     const frameText = `${frame.title ?? ''} ${frame.text ?? ''}`;
     if (authUrl.test(frameUrl) && loginCopy.test(frameText) && frameMeetsGeom(frame, 60, 30)) {
+      const sanitizedFrameUrl = sanitizeAuthWallFrameUrl(frameUrl);
       return {
         kind: 'login_wall',
         signals: ['frame:auth', 'frame:login-text'],
         closable: false,
         confidence: 'medium',
+        ...(sanitizedFrameUrl === undefined ? {} : { frameUrl: sanitizedFrameUrl }),
       };
     }
   }
@@ -1993,6 +2152,461 @@ export async function awaitNewTabOpen(
 }
 
 /**
+ * Issue #112 P0-1: obstruction-overlay detector for L3a→L2 clearing.
+ *
+ * `detectAuthWall` deliberately ignores no-auth promo/interference overlays (Issue #111 L1:
+ * a promo card is not a wall), which made the L3a→L2 path unreachable in a real browser.
+ * When an action is actually blocked (`obscured_action`) or the snapshot is mostly obscured
+ * (`obscured_snapshot`), this separate detector finds a visible overlay that:
+ *   - is an overlay/dialog/fixed-high-z surface,
+ *   - carries NO auth/verification control at all (password/QR/SSO/phone+SMS/captcha/slider/
+ *     auth iframe/aria-modal all fail closed),
+ *   - has a real same-layer close control (not a close button inside a nested promo sub-banner),
+ *   - and either covers part of the viewport or intercepts the elementFromPoint grid.
+ * It tags the chosen container `data-sl-obstruction="1"` so the obstruction-mode L2 locate
+ * step clicks the exact overlay that was probed, never another overlay on the page.
+ */
+export function detectObstructionOverlayInPage(input?: {
+  url?: string;
+  thresholds?: Partial<AuthWallThresholds>;
+}): AuthWallDetection | null {
+  // Self-contained for Playwright serialization: no module-level references inside.
+  const g = globalThis as unknown as { document?: any; innerWidth?: number; innerHeight?: number };
+  const doc = g.document;
+  if (doc === null || doc === undefined || doc.body === null || doc.body === undefined) {
+    return null;
+  }
+  const win = doc.defaultView ?? g;
+  const qsa = (root: any, selector: string): any[] => {
+    try {
+      const found = root.querySelectorAll(selector);
+      return found === null || found === undefined ? [] : Array.from(found as ArrayLike<any>);
+    } catch {
+      return [];
+    }
+  };
+  const styleOf = (element: any): any => {
+    try {
+      return win.getComputedStyle(element);
+    } catch {
+      return null;
+    }
+  };
+  const textOf = (node: any): string =>
+    String((node && (node.innerText ?? node.textContent)) ?? '');
+  const haystackOf = (element: any): string => {
+    const parts: string[] = [];
+    try {
+      const cls = element.className;
+      if (typeof cls === 'string') parts.push(cls);
+      parts.push(String(element.id ?? ''));
+      parts.push(String(element.getAttribute?.('aria-label') ?? ''));
+      parts.push(String(element.getAttribute?.('title') ?? ''));
+      parts.push(String(element.getAttribute?.('alt') ?? ''));
+      parts.push(String(element.getAttribute?.('src') ?? ''));
+      parts.push(String(element.getAttribute?.('name') ?? ''));
+      parts.push(String(element.getAttribute?.('placeholder') ?? ''));
+      parts.push(String(element.getAttribute?.('type') ?? ''));
+      parts.push(String(element.getAttribute?.('autocomplete') ?? ''));
+      parts.push(String(element.getAttribute?.('data-testid') ?? ''));
+    } catch {
+      // Ignore attribute-access failures.
+    }
+    return parts.join(' ').toLowerCase();
+  };
+  const layoutAvailable = (): boolean => {
+    try {
+      const bodyRect = doc.body.getBoundingClientRect?.();
+      if (bodyRect !== undefined && bodyRect !== null && (bodyRect.height > 0 || bodyRect.width > 0)) {
+        return true;
+      }
+      const rootRect = doc.documentElement?.getBoundingClientRect?.();
+      return rootRect !== undefined && rootRect !== null && (rootRect.height > 0 || rootRect.width > 0);
+    } catch {
+      return false;
+    }
+  };
+  const hasLayout = layoutAvailable();
+  const isVisible = (element: any): boolean => {
+    if (element === null || element === undefined) return false;
+    let node = element;
+    while (node !== null && node !== undefined && node.nodeType === 1) {
+      if (node.hidden === true) return false;
+      try {
+        if (node.getAttribute?.('aria-hidden') === 'true') return false;
+      } catch {
+        // Ignore.
+      }
+      const style = styleOf(node);
+      if (style !== null && style !== undefined) {
+        if (style.display === 'none') return false;
+        if (style.visibility === 'hidden') return false;
+        if (
+          style.opacity !== undefined &&
+          style.opacity !== '' &&
+          Number.parseFloat(style.opacity) <= 0.05
+        ) {
+          return false;
+        }
+      }
+      if (node === doc.body || node === doc.documentElement) break;
+      node = node.parentElement;
+    }
+    if (hasLayout) {
+      try {
+        const rect = element.getBoundingClientRect();
+        if (rect === null || rect === undefined || rect.width <= 0 || rect.height <= 0) return false;
+      } catch {
+        // Fall through to the style verdict.
+      }
+    }
+    return true;
+  };
+  const rectOf = (element: any): { x: number; y: number; width: number; height: number } | null => {
+    try {
+      const r = element.getBoundingClientRect();
+      if (r === null || r === undefined) return null;
+      return {
+        x: Number(r.left ?? r.x ?? 0),
+        y: Number(r.top ?? r.y ?? 0),
+        width: Number(r.width ?? 0),
+        height: Number(r.height ?? 0),
+      };
+    } catch {
+      return null;
+    }
+  };
+  const viewportSize = (): { width: number; height: number } => {
+    const width = Number(win.innerWidth ?? doc.documentElement?.clientWidth ?? 0);
+    const height = Number(win.innerHeight ?? doc.documentElement?.clientHeight ?? 0);
+    return { width: width > 0 ? width : 0, height: height > 0 ? height : 0 };
+  };
+  const overlapArea = (
+    rect: { x: number; y: number; width: number; height: number },
+    vp: { width: number; height: number },
+  ): number => {
+    const left = Math.max(0, rect.x);
+    const top = Math.max(0, rect.y);
+    const right = Math.min(vp.width, rect.x + rect.width);
+    const bottom = Math.min(vp.height, rect.y + rect.height);
+    return Math.max(0, right - left) * Math.max(0, bottom - top);
+  };
+  const composedContains = (ancestor: any, node: any): boolean => {
+    let current = node;
+    let guard = 0;
+    while (current !== null && current !== undefined && guard < 200) {
+      if (current === ancestor) return true;
+      if (current.assignedSlot) current = current.assignedSlot;
+      else {
+        const parent = current.parentNode;
+        if (parent === null || parent === undefined) return false;
+        current = parent.nodeType === 11 && parent.host ? parent.host : parent;
+      }
+      guard += 1;
+    }
+    return false;
+  };
+  const NON_TEXT_TYPES = new Set([
+    'hidden',
+    'checkbox',
+    'radio',
+    'submit',
+    'button',
+    'reset',
+    'file',
+    'image',
+    'range',
+    'color',
+    'date',
+    'datetime-local',
+    'month',
+    'week',
+    'time',
+  ]);
+  const phoneSmsAuthIn = (root: any): boolean => {
+    let phone = false;
+    let sms = false;
+    for (const field of qsa(root, 'input, textarea')) {
+      if (!isVisible(field)) continue;
+      const tag = String(field.tagName ?? '').toLowerCase();
+      const type = String(field.getAttribute?.('type') ?? '').toLowerCase();
+      if (tag === 'input' && (NON_TEXT_TYPES.has(type) || type === 'search')) continue;
+      const hay = haystackOf(field);
+      if (/搜索|search/.test(hay)) continue;
+      const isPhone =
+        type === 'tel' ||
+        /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
+          hay,
+        );
+      const isSms =
+        /one-time-code/.test(hay) ||
+        /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
+          hay,
+        );
+      if (isPhone && !isSms) phone = true;
+      if (isSms && !isPhone) sms = true;
+    }
+    const getCode = qsa(
+      root,
+      'button, a, [role="button"], input[type="button"], input[type="submit"], span, div',
+    ).some((element) => {
+      if (!isVisible(element)) return false;
+      const label = `${textOf(element)} ${String(element.getAttribute?.('value') ?? '')} ${String(
+        element.getAttribute?.('aria-label') ?? '',
+      )}`.toLowerCase();
+      if (label.length > 80) return false;
+      return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
+        label,
+      );
+    });
+    return phone && (sms || getCode);
+  };
+  const QR_KEYWORD = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
+  const SSO_PATTERN =
+    /使用\s*(?:google|apple|github|微信|wechat|qq|企业|sso|飞书|钉钉|支付宝)|continue with|sign\s?in with|log\s?in with|单点登录|一键登录|企业登录|oauth/i;
+  const authControlIn = (container: any): boolean => {
+    // Fail closed on an aria-modal login surface or any explicit auth/challenge cue.
+    if (String(container.getAttribute?.('aria-modal') ?? '') === 'true') return true;
+    const hay = `${haystackOf(container)} ${textOf(container).toLowerCase()}`;
+    if (
+      /captcha|geetest|verifycenter|verify-?(?:box|slider|widget)|人机验证|安全验证|滑动验证|拖动滑块|滑块|扫码登录|扫码.{0,4}登录/.test(
+        hay,
+      )
+    ) {
+      return true;
+    }
+    if (
+      qsa(
+        container,
+        'input[type="password"], input[name*="password"], input[autocomplete="current-password"], input[type="tel"]',
+      ).some(isVisible)
+    ) {
+      return true;
+    }
+    if (
+      qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
+        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
+      )
+    ) {
+      return true;
+    }
+    const hasSso =
+      qsa(container, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
+        (el) =>
+          isVisible(el) &&
+          SSO_PATTERN.test(
+            `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase(),
+          ),
+      ) ||
+      qsa(container, 'iframe').some(
+        (fr) =>
+          isVisible(fr) &&
+          /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline|captcha|geetest|recaptcha|hcaptcha|turnstile|verifycenter|challenge/i.test(
+            String(fr.getAttribute?.('src') ?? '').toLowerCase(),
+          ),
+      );
+    if (hasSso) return true;
+    if (phoneSmsAuthIn(container)) return true;
+    return false;
+  };
+  const NESTED_BANNER =
+    /(?:^|[-_ ])(?:banner|promo|promotion|advert|ad)(?:[-_ ]|$)|sub-?(?:banner|promo)|通知条?|推广|广告|横幅|提示条/i;
+  const sameLayer = (control: any, container: any): boolean => {
+    let node = control.parentElement;
+    let guard = 0;
+    while (node !== null && node !== undefined && node !== container && guard < 40) {
+      const cls = typeof node.className === 'string' ? node.className : '';
+      const id = String(node.id ?? '');
+      const role = String(node.getAttribute?.('role') ?? '').toLowerCase();
+      if (role === 'dialog' || role === 'alertdialog') return false;
+      if (NESTED_BANNER.test(`${cls} ${id}`)) return false;
+      node = node.parentElement;
+      guard += 1;
+    }
+    return true;
+  };
+  const findCloseControl = (
+    container: any,
+  ): { target: any; descriptor: string } | null => {
+    const controls = qsa(
+      container,
+      'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',
+    );
+    for (const element of controls) {
+      if (!isVisible(element)) continue;
+      const aria = String(element.getAttribute?.('aria-label') ?? '').toLowerCase();
+      const title = String(element.getAttribute?.('title') ?? '').toLowerCase();
+      const label = textOf(element).trim();
+      const cls = typeof element.className === 'string' ? element.className.toLowerCase() : '';
+      const strong =
+        /关闭|close|dismiss/.test(aria) ||
+        /关闭|close/.test(title) ||
+        label === '×' ||
+        label === '✕' ||
+        label === '✖' ||
+        label === '关闭' ||
+        label.toLowerCase() === 'close' ||
+        /(^|[-_ ])close([-_ ]|$)|close-?(?:btn|button|icon)/.test(cls);
+      if (!strong || !sameLayer(element, container)) continue;
+      let target = element;
+      let node = element;
+      while (node !== null && node !== undefined && node.nodeType === 1 && node !== container) {
+        const nodeTag = String(node.tagName ?? '').toLowerCase();
+        const nodeRole = String(node.getAttribute?.('role') ?? '').toLowerCase();
+        if (nodeTag === 'button' || nodeTag === 'a' || nodeRole === 'button') {
+          target = node;
+          break;
+        }
+        node = node.parentElement;
+      }
+      const targetTag = String(target.tagName ?? '').toLowerCase();
+      const targetRole = String(target.getAttribute?.('role') ?? '').toLowerCase();
+      return {
+        target,
+        descriptor: targetRole !== '' ? `${targetTag} role=${targetRole}` : targetTag,
+      };
+    }
+    return null;
+  };
+  const thresholdGrid = Math.max(1, Math.floor(Number(input?.thresholds?.grid) || 5));
+  // Clear stale obstruction tags from earlier probes before re-scanning.
+  for (const stale of qsa(doc, '[data-sl-obstruction]')) {
+    try {
+      stale.removeAttribute('data-sl-obstruction');
+    } catch {
+      // Ignore immutable nodes.
+    }
+  }
+  const containers = qsa(
+    doc,
+    '[role="dialog"], [role="alertdialog"], dialog, [class*="modal"], [class*="dialog"], [class*="overlay"], [class*="mask"], [class*="popup"], [class*="promo"], [class*="advert"], [class*="banner"], [class*="guide"], [class*="notice"], [class*="float"], [class*="toast"], [style*="position: fixed"], [style*="position:fixed"]',
+  );
+  const vp = viewportSize();
+  const vpArea = vp.width * vp.height;
+  for (const container of containers) {
+    if (!isVisible(container)) continue;
+    const tagName = String(container.tagName ?? '').toLowerCase();
+    if (tagName === 'body' || tagName === 'html') continue;
+    const role = String(container.getAttribute?.('role') ?? '');
+    const style = styleOf(container);
+    const zIndex = Number.parseInt(String(style?.zIndex ?? '0'), 10) || 0;
+    const positioned =
+      style !== null && (style.position === 'fixed' || style.position === 'absolute');
+    const looksDialog = role === 'dialog' || role === 'alertdialog' || tagName === 'dialog';
+    const looksOverlay = /modal|dialog|overlay|mask|popup|promo|advert|banner|guide|notice|float|toast/.test(
+      haystackOf(container),
+    );
+    const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
+    if (!isOverlay) continue;
+    if (authControlIn(container)) continue;
+    // A nested promo/notice inside a real auth/verification container must never be treated as
+    // an obstruction we may close (closing it could be mistaken for dismissing the auth wall).
+    let blockedByAuthAncestor = false;
+    let ancestor = container.parentElement;
+    let ancestorGuard = 0;
+    while (
+      ancestor !== null &&
+      ancestor !== undefined &&
+      ancestor !== doc.body &&
+      ancestor !== doc.documentElement &&
+      ancestorGuard < 40
+    ) {
+      const ancTag = String(ancestor.tagName ?? '').toLowerCase();
+      const ancRole = String(ancestor.getAttribute?.('role') ?? '').toLowerCase();
+      const ancHay = haystackOf(ancestor);
+      const ancLooksSurface =
+        ancRole === 'dialog' ||
+        ancRole === 'alertdialog' ||
+        ancTag === 'dialog' ||
+        String(ancestor.getAttribute?.('aria-modal') ?? '') === 'true' ||
+        /modal|dialog|overlay|mask|popup|login|signin|passport/.test(ancHay);
+      if (ancLooksSurface && authControlIn(ancestor)) {
+        blockedByAuthAncestor = true;
+        break;
+      }
+      ancestor = ancestor.parentElement;
+      ancestorGuard += 1;
+    }
+    if (blockedByAuthAncestor) continue;
+    const close = findCloseControl(container);
+    if (close === null) continue;
+    let viewportRatio = 0;
+    let hitRatio = 0;
+    let coveredRatio = 0;
+    let hitSamples = 0;
+    if (hasLayout) {
+      const rect = rectOf(container);
+      if (rect === null) continue;
+      viewportRatio = vpArea > 0 ? overlapArea(rect, vp) / vpArea : 0;
+      const total = thresholdGrid * thresholdGrid;
+      let hits = 0;
+      let covered = 0;
+      if (vp.width > 0 && vp.height > 0) {
+        for (let ix = 0; ix < thresholdGrid; ix += 1) {
+          for (let iy = 0; iy < thresholdGrid; iy += 1) {
+            const cx = ((ix + 0.5) / thresholdGrid) * vp.width;
+            const cy = ((iy + 0.5) / thresholdGrid) * vp.height;
+            let hit: any = doc.elementFromPoint ? doc.elementFromPoint(cx, cy) : null;
+            let guard = 0;
+            while (hit?.shadowRoot?.elementFromPoint && guard < 20) {
+              const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+              if (inner === null || inner === undefined || inner === hit) break;
+              hit = inner;
+              guard += 1;
+            }
+            if (hit === container || composedContains(container, hit)) {
+              hits += 1;
+              covered += 1;
+            }
+          }
+        }
+      }
+      hitSamples = hits;
+      hitRatio = total > 0 ? hits / total : 0;
+      coveredRatio = total > 0 ? covered / total : 0;
+      // Require at least some viewport overlap or one intercepted sample; a zero-box /
+      // offscreen overlay is not obstructing the page.
+      if (!(viewportRatio >= 0.01 || hitSamples >= 1)) continue;
+    }
+    try {
+      container.setAttribute('data-sl-obstruction', '1');
+    } catch {
+      // Immutable node: locate will still re-find the overlay by scanning.
+    }
+    const round4 = (value: number): number => Math.round(value * 10000) / 10000;
+    const descriptor = role !== '' ? `${tagName} role=${role.toLowerCase()}` : tagName;
+    return {
+      kind: 'login_modal',
+      signals: ['obstruction-overlay', 'close-control'],
+      closable: true,
+      confidence: 'medium',
+      evidence: {
+        schemaVersion: 1,
+        evaluatedAt: new Date().toISOString(),
+        detector: 'rules',
+        branch: 'login_modal',
+        kind: 'login_modal',
+        confidence: 'medium',
+        signals: ['login_modal', 'login', 'overlay', 'modal'],
+        candidate: {
+          descriptor,
+          viewportRatio: round4(viewportRatio),
+          hitRatio: round4(hitRatio),
+          coveredRatio: round4(coveredRatio),
+          hitSamples,
+          hasVisiblePassword: false,
+          hasVisibleQr: false,
+          hasVisibleSso: false,
+          hasVisibleAuthControl: false,
+          closable: true,
+        } as AuthWallEvidence['candidate'],
+      },
+    };
+  }
+  return null;
+}
+
+/**
  * The browser-context half of the deterministic dismiss attempt (Issue #25 Cap2 → #111 L2).
  *
  * Same-layer locate: scan only real login overlays (the same `isOverlay` judgement `detectAuthWall`
@@ -2013,11 +2627,14 @@ export interface AuthWallLocateResult {
 
 export function locateAuthWallDismissControlInPage(options?: {
   safeMode?: boolean;
+  /** Issue #112 P0-1: allow a no-auth interference/promo overlay (tagged by the obstruction probe). */
+  allowObstruction?: boolean;
 }): AuthWallLocateResult {
   // Declared inside the function body (not a module const) so Playwright's function serialization
   // ships it into the page — a free module reference would be a ReferenceError there.
   const DISMISS_ATTR = 'data-sl-dismiss';
   const safeMode = options?.safeMode === true;
+  const allowObstruction = options?.allowObstruction === true;
   const g = globalThis as unknown as { document?: any };
   const doc = g.document;
   if (doc === null || doc === undefined) {
@@ -2097,11 +2714,32 @@ export function locateAuthWallDismissControlInPage(options?: {
       parts.push(String(element.id ?? ''));
       parts.push(String(element.getAttribute?.('aria-label') ?? ''));
       parts.push(String(element.getAttribute?.('title') ?? ''));
+      parts.push(String(element.getAttribute?.('alt') ?? ''));
+      parts.push(String(element.getAttribute?.('src') ?? ''));
+      parts.push(String(element.getAttribute?.('name') ?? ''));
+      parts.push(String(element.getAttribute?.('placeholder') ?? ''));
+      parts.push(String(element.getAttribute?.('type') ?? ''));
+      parts.push(String(element.getAttribute?.('autocomplete') ?? ''));
+      parts.push(String(element.getAttribute?.('data-testid') ?? ''));
     } catch {
       // Ignore attribute-access failures.
     }
     return parts.join(' ').toLowerCase();
   };
+  // P1-1: align auth-field haystack with `detectAuthWall` (name/placeholder/autocomplete included).
+  const haystackOfField = (element: any): string =>
+    [
+      element.getAttribute?.('type'),
+      element.getAttribute?.('name'),
+      element.getAttribute?.('id'),
+      element.getAttribute?.('placeholder'),
+      element.getAttribute?.('aria-label'),
+      element.getAttribute?.('autocomplete'),
+      element.getAttribute?.('title'),
+    ]
+      .filter((value) => value !== null && value !== undefined)
+      .join(' ')
+      .toLowerCase();
   // A nested floating sub-banner / promo / notice inside the modal: its own `×` must not close
   // the parent login overlay.
   const NESTED_BANNER =
@@ -2109,6 +2747,109 @@ export function locateAuthWallDismissControlInPage(options?: {
   const QR_KEYWORD = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
   const SSO_PATTERN =
     /使用\s*(?:google|apple|github|微信|wechat|qq|企业|sso|飞书|钉钉|支付宝)|continue with|sign\s?in with|log\s?in with|单点登录|一键登录|企业登录|oauth/i;
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'hidden',
+    'checkbox',
+    'radio',
+    'submit',
+    'button',
+    'reset',
+    'file',
+    'image',
+    'range',
+    'color',
+    'date',
+    'datetime-local',
+    'month',
+    'week',
+    'time',
+  ]);
+  const hasGetCodeControl = (root: any): boolean =>
+    qsa(
+      root,
+      'button, a, [role="button"], input[type="button"], input[type="submit"], span, div',
+    ).some((el) => {
+      if (!isVisible(el)) return false;
+      const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${String(
+        el.getAttribute?.('aria-label') ?? '',
+      )}`.toLowerCase();
+      if (label.length > 80) return false;
+      return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
+        label,
+      );
+    });
+  // P1-1 / P1-2: fail closed on every real auth/verification surface, both on the candidate
+  // itself and on any containing overlay/dialog ancestor.
+  const hasAuthControlIn = (root: any): boolean => {
+    if (String(root.getAttribute?.('aria-modal') ?? '') === 'true') return true;
+    const hay = `${haystackOf(root)} ${(textOf(root) || '').toLowerCase()}`;
+    if (
+      /captcha|geetest|verifycenter|verify-?(?:box|slider|widget)|人机验证|安全验证|滑动验证|拖动滑块|滑块|扫码登录|扫码.{0,4}登录/.test(
+        hay,
+      )
+    ) {
+      return true;
+    }
+    if (
+      qsa(
+        root,
+        'input[type="password"], input[name*="password"], input[autocomplete="current-password"], input[type="tel"]',
+      ).some(isVisible)
+    ) {
+      return true;
+    }
+    if (
+      qsa(root, 'canvas, svg, img, [class], [id], [data-testid]').some(
+        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
+      )
+    ) {
+      return true;
+    }
+    const hasSso =
+      qsa(root, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
+        (el) =>
+          isVisible(el) &&
+          SSO_PATTERN.test(
+            `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase(),
+          ),
+      ) ||
+      qsa(root, 'iframe').some(
+        (fr) =>
+          isVisible(fr) &&
+          /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline|captcha|geetest|recaptcha|hcaptcha|turnstile|verifycenter|challenge/.test(
+            String(fr.getAttribute?.('src') ?? '').toLowerCase(),
+          ),
+      );
+    if (hasSso) return true;
+    let hasVisiblePhone = false;
+    let hasVisibleSms = false;
+    for (const field of qsa(root, 'input, textarea')) {
+      if (!isVisible(field)) continue;
+      const fieldTag = String(field.tagName ?? '').toLowerCase();
+      const fieldType = String(field.getAttribute?.('type') ?? '').toLowerCase();
+      if (
+        fieldTag === 'input' &&
+        (NON_TEXT_INPUT_TYPES.has(fieldType) || fieldType === 'search')
+      ) {
+        continue;
+      }
+      const fieldHay = haystackOfField(field);
+      if (/搜索|search/.test(fieldHay)) continue;
+      const isPhoneField =
+        fieldType === 'tel' ||
+        /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
+          fieldHay,
+        );
+      const isSmsField =
+        /one-time-code/.test(fieldHay) ||
+        /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
+          fieldHay,
+        );
+      if (isPhoneField && !isSmsField) hasVisiblePhone = true;
+      if (isSmsField && !isPhoneField) hasVisibleSms = true;
+    }
+    return hasVisiblePhone && (hasVisibleSms || hasGetCodeControl(root));
+  };
   const sameLayer = (control: any, container: any): boolean => {
     let node = control.parentElement;
     let guard = 0;
@@ -2123,10 +2864,23 @@ export function locateAuthWallDismissControlInPage(options?: {
     }
     return true;
   };
-  const containers = qsa(
+  // P1-2 (B1 regression): the default path must keep the original B1 scan scope; promo/guide
+  // selectors are only considered in obstruction mode, after the same ancestor auth check.
+  const scanned = qsa(
     doc,
-    '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
+    allowObstruction
+      ? '[role="dialog"], [role="alertdialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"],[class*="popup"],[class*="promo"],[class*="advert"],[class*="banner"],[class*="guide"],[class*="notice"],[class*="float"],[class*="toast"]'
+      : '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
   );
+  const obstructionScanned: any[] = [];
+  const containers: any[] = [];
+  for (const el of [
+    ...qsa(doc, '[data-sl-obstruction="1"]'),
+    ...scanned,
+    ...obstructionScanned,
+  ]) {
+    if (!containers.includes(el)) containers.push(el);
+  }
   let sawStrong = false;
   let sawNestedReject = false;
   for (const container of containers) {
@@ -2135,46 +2889,56 @@ export function locateAuthWallDismissControlInPage(options?: {
     const hasLogin =
       /登录|登陆|sign\s?in|log\s?in|密码|扫码/.test(containerText) ||
       qsa(container, 'input[type="password"]').length > 0;
-    if (!hasLogin) continue;
+    if (!hasLogin && !allowObstruction) continue;
     const role = String(container.getAttribute?.('role') ?? '');
     const tagName = String(container.tagName ?? '').toLowerCase();
     const style = styleOf(container);
     const zIndex = Number.parseInt(String(style?.zIndex ?? '0'), 10) || 0;
     const positioned =
       style !== null && (style.position === 'fixed' || style.position === 'absolute');
-    const looksDialog = role === 'dialog' || tagName === 'dialog';
-    const looksOverlay = /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
-    const isOverlay = looksDialog || looksOverlay || (positioned && zIndex >= 50);
+    const looksDialog =
+      role === 'dialog' || role === 'alertdialog' || tagName === 'dialog';
+    const looksOverlay = allowObstruction
+      ? /modal|dialog|overlay|mask|popup|passport|promo|advert|banner|guide|notice|float|toast/.test(
+          haystackOf(container),
+        )
+      : /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
+    const taggedObstruction =
+      allowObstruction && String(container.getAttribute?.('data-sl-obstruction') ?? '') === '1';
+    const isOverlay = taggedObstruction || looksDialog || looksOverlay || (positioned && zIndex >= 50);
     if (!isOverlay) continue;
-    // Issue #111 P1-3: safe mode (enabled by `performAuthWallDismiss`) must never click a
-    // control inside a real auth surface — any visible password/QR/SSO control or an
-    // `aria-modal="true"` dialog is skipped entirely.
-    if (safeMode) {
-      if (String(container.getAttribute?.('aria-modal') ?? '') === 'true') continue;
-      const hasVisiblePassword = qsa(
-        container,
-        'input[type="password"], input[name*="password"]',
-      ).some(isVisible);
-      const hasVisibleQr = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
-        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
-      );
-      const hasVisibleSso =
-        qsa(container, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
-          (el) => {
-            if (!isVisible(el)) return false;
-            const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase();
-            return SSO_PATTERN.test(label);
-          },
-        ) ||
-        qsa(container, 'iframe').some(
-          (fr) =>
-            isVisible(fr) &&
-            /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline/.test(
-              String(fr.getAttribute?.('src') ?? '').toLowerCase(),
-            ),
-        );
-      if (hasVisiblePassword || hasVisibleQr || hasVisibleSso) continue;
+    // Issue #111 P1-3 / #112 P1-4/P1-1: safe mode must never click a control inside a real auth
+    // surface — password/QR/SSO/phone+SMS, captcha/slider cues, or an `aria-modal` dialog are skipped.
+    if (safeMode && hasAuthControlIn(container)) continue;
+    // Issue #112 P1-2: never select a nested promo/notice child inside a real auth/verification
+    // overlay, even in allowObstruction mode (mirrors detectObstructionOverlayInPage).
+    let blockedByAuthAncestor = false;
+    let ancestor = container.parentElement;
+    let ancestorGuard = 0;
+    while (
+      ancestor !== null &&
+      ancestor !== undefined &&
+      ancestor !== doc.body &&
+      ancestor !== doc.documentElement &&
+      ancestorGuard < 40
+    ) {
+      const ancTag = String(ancestor.tagName ?? '').toLowerCase();
+      const ancRole = String(ancestor.getAttribute?.('role') ?? '').toLowerCase();
+      const ancHay = haystackOf(ancestor);
+      const ancLooksSurface =
+        ancRole === 'dialog' ||
+        ancRole === 'alertdialog' ||
+        ancTag === 'dialog' ||
+        String(ancestor.getAttribute?.('aria-modal') ?? '') === 'true' ||
+        /modal|dialog|overlay|mask|popup|login|signin|passport/.test(ancHay);
+      if (ancLooksSurface && hasAuthControlIn(ancestor)) {
+        blockedByAuthAncestor = true;
+        break;
+      }
+      ancestor = ancestor.parentElement;
+      ancestorGuard += 1;
     }
+    if (blockedByAuthAncestor) continue;
     const controls = qsa(
       container,
       'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',
@@ -2266,10 +3030,11 @@ export function clearAuthWallDismissTagInPage(): void {
   const DISMISS_ATTR = 'data-sl-dismiss';
   const doc = (globalThis as unknown as { document?: any }).document;
   if (doc === null || doc === undefined) return;
-  const nodes = doc.querySelectorAll(`[${DISMISS_ATTR}]`);
+  const nodes = doc.querySelectorAll(`[${DISMISS_ATTR}], [data-sl-obstruction]`);
   for (const node of Array.from(nodes as ArrayLike<any>)) {
     try {
       node.removeAttribute(DISMISS_ATTR);
+      node.removeAttribute('data-sl-obstruction');
     } catch {
       // Ignore an immutable node.
     }
@@ -2329,11 +3094,13 @@ export interface AuthWallDismissResult {
  */
 export async function performAuthWallDismiss(
   page: AuthWallDismissPage,
+  options?: { allowObstruction?: boolean; safeMode?: boolean },
 ): Promise<AuthWallDismissResult> {
   let located: AuthWallLocateResult | null = null;
   try {
     located = await page.evaluate<AuthWallLocateResult>(locateAuthWallDismissControlInPage, {
-      safeMode: true,
+      safeMode: options?.safeMode !== false,
+      allowObstruction: options?.allowObstruction === true,
     });
   } catch {
     located = null;
@@ -2437,6 +3204,12 @@ export function allowSafeDismiss(
   return { allowed: true };
 }
 
+
+/** The masked JPEG handed to the L3b visual adjudicator (Issue #112). */
+export interface AuthWallAdjudicationScreenshot {
+  base64: string;
+  mimeType: string;
+}
 
 export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /**
@@ -2562,6 +3335,11 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
     options?: BrowserScreenshotOptions,
   ): Promise<BrowserScreenshotResult>;
   /**
+   * Issue #112 L3b: masked viewport JPEG (q58, max edge 1280) for on-demand visual
+   * adjudication. Reuses `SENSITIVE_SCREENSHOT_MASK_SELECTORS`; never persisted to disk.
+   */
+  screenshotForAdjudication(sessionId: string): Promise<AuthWallAdjudicationScreenshot>;
+  /**
    * Controlled normalized-coordinate click (Issue #26). `x`/`y` are 0..1 relative to the
    * current viewport (0,0 top-left); returns no coordinates to the caller.
    */
@@ -2588,7 +3366,10 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
    * Issue #111 L2: the same deterministic dismiss attempt, but returning the full result
    * (same-layer verification, click mode, outcome, reason) so the gateway can record evidence.
    */
-  dismissAuthWallDetailed(sessionId: string): Promise<AuthWallDismissResult>;
+  dismissAuthWallDetailed(
+    sessionId: string,
+    options?: { allowObstruction?: boolean },
+  ): Promise<AuthWallDismissResult>;
   /**
    * Issue #111: persist the sanitised auth-wall evidence to `browser_sessions.auth_wall_evidence`
    * (business write on the park/dismiss node). Best-effort; never throws out of the write.
@@ -2605,6 +3386,11 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
    * `null` when the page shows no wall.
    */
   detectAuthWallForSession(sessionId: string): Promise<AuthWallDetection | null>;
+  /**
+   * Issue #112 P0-1: find a no-auth interference/promo overlay for L3a→L2 clearing when
+   * `detectAuthWall` intentionally returns null.
+   */
+  detectObstructionOverlayForSession(sessionId: string): Promise<AuthWallDetection | null>;
   /**
    * Export the session's 4/4 state scoped to one site.
    *
@@ -5634,11 +6420,15 @@ export function createSelfhostBrowserProvider(
       return result?.clicked === true;
     },
 
-    async dismissAuthWallDetailed(sessionId: string): Promise<AuthWallDismissResult> {
+    async dismissAuthWallDetailed(
+      sessionId: string,
+      options?: { allowObstruction?: boolean },
+    ): Promise<AuthWallDismissResult> {
       const record = require(sessionId);
       touch(record);
       const result = await performAuthWallDismiss(
         record.page as unknown as AuthWallDismissPage,
+        options,
       ).catch(
         (): AuthWallDismissResult => ({
           attempted: false,
@@ -5670,6 +6460,26 @@ export function createSelfhostBrowserProvider(
     async detectAuthWallForSession(sessionId: string): Promise<AuthWallDetection | null> {
       const record = require(sessionId);
       return detectAuthWallOnPage(record.page);
+    },
+
+    async detectObstructionOverlayForSession(sessionId: string): Promise<AuthWallDetection | null> {
+      const record = require(sessionId);
+      touch(record);
+      try {
+        const detected = (await record.page.evaluate(detectObstructionOverlayInPage as never, {
+          url: record.page.url(),
+          thresholds: AUTH_WALL_THRESHOLDS,
+        } as never)) as AuthWallDetection | null;
+        if (detected === null || detected === undefined) return null;
+        if (detected.evidence !== undefined) {
+          const sanitized = sanitizeAuthWallEvidence(detected.evidence);
+          if (sanitized === undefined) delete detected.evidence;
+          else detected.evidence = sanitized;
+        }
+        return detected;
+      } catch {
+        return null;
+      }
     },
 
     async click(
@@ -6240,6 +7050,38 @@ export function createSelfhostBrowserProvider(
       const record = require(sessionId);
       touch(record);
       return captureScreenshot(record, screenshotOptions);
+    },
+
+    async screenshotForAdjudication(sessionId: string): Promise<AuthWallAdjudicationScreenshot> {
+      const record = require(sessionId);
+      touch(record);
+      const shot = await captureScreenshot(record, {
+        mask: SENSITIVE_SCREENSHOT_MASK_SELECTORS,
+      });
+      let base64 = shot.base64;
+      // The masked path uses Playwright (CDP cannot mask), which does not apply the CDP
+      // capture's max-edge scale; shrink to <=1280px here so adjudication stays cheap and
+      // bounded even on a wide viewport. Any decode failure returns the masked original.
+      try {
+        const { createCanvas, loadImage } = await import('@napi-rs/canvas');
+        const image = await loadImage(Buffer.from(base64, 'base64'));
+        const maxEdge = Math.max(image.width, image.height);
+        if (maxEdge > 1280) {
+          const ratio = 1280 / maxEdge;
+          const width = Math.max(1, Math.round(image.width * ratio));
+          const height = Math.max(1, Math.round(image.height * ratio));
+          const canvas = createCanvas(width, height);
+          const context = canvas.getContext('2d');
+          context.drawImage(image, 0, 0, width, height);
+          base64 = Buffer.from(canvas.toBuffer('image/jpeg', 58)).toString('base64');
+        }
+      } catch {
+        // Keep the masked original if decoding/encoding is unavailable.
+      }
+      return {
+        base64,
+        mimeType: shot.metadata.mimeType || BROWSER_SCREENSHOT_MIME,
+      };
     },
 
     async describeTarget(

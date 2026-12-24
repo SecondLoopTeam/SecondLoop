@@ -1,10 +1,19 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AuthWallInfo } from '@secondloop/core';
+import type {
+  AuthWallInfo,
+  BrowserCheckpoint,
+  BrowserPageSnapshot,
+  BrowserProviderPort,
+  BrowserSessionHandle,
+  BrowserSessionStatus,
+} from '@secondloop/core';
+import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
 import {
   dismissAuthWallInPage,
   detectAuthWall,
   detectAuthWallInFrames,
+  detectObstructionOverlayInPage,
   locateAuthWallDismissControlInPage,
   performAuthWallDismiss,
   allowSafeDismiss,
@@ -479,5 +488,386 @@ describe('performAuthWallDismiss — safe mode skips real auth surfaces (Issue #
     expect(doc.getElementById('x')?.getAttribute('data-sl-dismiss')).toBe('1');
     expect(doc.getElementById('outer')?.getAttribute('data-sl-dismiss')).toBeNull();
     doc.getElementById('x')?.removeAttribute('data-sl-dismiss');
+  });
+});
+
+
+describe('Issue #112 P0-1 obstruction overlay probe + L2 dismiss on real DOM', () => {
+  function domDismissPage(): AuthWallDismissPage & { clickCalls: number } {
+    const page = {
+      clickCalls: 0,
+      async evaluate<T>(fn: (arg?: unknown) => T, arg?: unknown): Promise<T> {
+        return fn(arg);
+      },
+      locator() {
+        return {
+          first() {
+            return {
+              async click() {
+                page.clickCalls += 1;
+                const target = doc.querySelector('[data-sl-dismiss="1"]');
+                if (target === null) throw new Error('no tagged control');
+                target.click();
+              },
+            };
+          },
+        };
+      },
+    };
+    return page;
+  }
+
+  it('promo overlay is not an auth wall, but the obstruction probe finds it and L2 actually clicks it clear', async () => {
+    setHtml(
+      '<div id="content">文章正文</div>' +
+        '<div class="promo-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<p>限时优惠 立即查看</p><button id="promo-close" aria-label="关闭">×</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('promo-close').addEventListener('click', () => {
+      clicks += 1;
+      doc.querySelector('.promo-overlay')?.remove();
+    });
+    // Issue #111 detector intentionally ignores no-auth promo overlays.
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
+    const obstruction = detectObstructionOverlayInPage({ url: 'https://example.com/feed' });
+    expect(obstruction?.kind).toBe('login_modal');
+    expect(obstruction?.closable).toBe(true);
+    expect(obstruction?.signals).toContain('obstruction-overlay');
+    expect(obstruction?.evidence?.candidate?.hasVisibleAuthControl).toBe(false);
+    expect(doc.querySelector('[data-sl-obstruction="1"]')).not.toBeNull();
+
+    const page = domDismissPage();
+    const result = await performAuthWallDismiss(page, { allowObstruction: true });
+    expect(result.attempted).toBe(true);
+    expect(result.clicked).toBe(true);
+    expect(result.clickMode).toBe('selector');
+    expect(result.sameLayerVerified).toBe(true);
+    expect(clicks).toBe(1);
+    expect(doc.querySelector('.promo-overlay')).toBeNull();
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+    expect(doc.querySelector('[data-sl-obstruction]')).toBeNull();
+  });
+
+  it('never probes or clicks real password / captcha / phone+SMS walls even with allowObstruction', async () => {
+    const fixtures = [
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button><input type="password" /><p>登录</p></div>',
+      '<div role="dialog" class="verify-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button><div class="captcha-widget">请完成安全验证</div></div>',
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button><input type="tel" placeholder="手机号" />' +
+        '<input placeholder="验证码" /><button>获取验证码</button></div>',
+    ];
+    for (const html of fixtures) {
+      setHtml(html);
+      let clicks = 0;
+      for (const close of Array.from(doc.querySelectorAll('[aria-label="关闭"]')) as any[]) {
+        close.addEventListener('click', () => {
+          clicks += 1;
+        });
+      }
+      expect(detectObstructionOverlayInPage({ url: 'https://example.com/feed' })).toBeNull();
+      const page = domDismissPage();
+      const result = await performAuthWallDismiss(page, { allowObstruction: true });
+      expect(result.attempted).toBe(false);
+      expect(result.clicked).toBe(false);
+      expect(clicks).toBe(0);
+      expect(page.clickCalls).toBe(0);
+    }
+  });
+
+  it('never selects a nested promo banner inside a real login modal', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button aria-label="关闭">×</button>推广条</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    expect(detectObstructionOverlayInPage({ url: 'https://example.com/feed' })).toBeNull();
+  });
+
+  it('P1-4: safeMode locate skips visible phone+SMS login wall (0 clicks)', async () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button id="x" aria-label="关闭">×</button>' +
+        '<input type="tel" placeholder="手机号" />' +
+        '<input placeholder="验证码" /><button>获取验证码</button><p>登录后继续</p></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    const located = locateAuthWallDismissControlInPage({ safeMode: true });
+    expect(located.found).toBe(false);
+    const page = domDismissPage();
+    const result = await performAuthWallDismiss(page);
+    expect(result.attempted).toBe(false);
+    expect(clicks).toBe(0);
+    expect(page.clickCalls).toBe(0);
+  });
+
+  it('gateway end-to-end: real detectAuthWall=null → obstruction probe → L2 clear without checkpoint', async () => {
+    setHtml(
+      '<div id="content">文章正文</div>' +
+        '<div class="promo-overlay" style="position:fixed;top:0;left:0;width:100%;height:100%;z-index:9999">' +
+        '<p>限时优惠 立即查看</p><button id="promo-close" aria-label="关闭">×</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('promo-close').addEventListener('click', () => {
+      clicks += 1;
+      doc.querySelector('.promo-overlay')?.remove();
+    });
+    const currentUrl = 'https://example.com/feed';
+    const snapshot: BrowserPageSnapshot = {
+      url: currentUrl,
+      title: 'Feed',
+      accessibilityTree: '正常的页面内容',
+      elements: [],
+    };
+    const handle: BrowserSessionHandle = {
+      sessionId: 'sess-dom',
+      providerKind: 'selfhost_playwright',
+      workspaceId: 'ws-1',
+      ownerActorId: 'actor-1',
+      mode: 'automation',
+      status: 'active',
+      allowedDomains: ['example.com'],
+      viewport: { width: 1280, height: 800 },
+      providerSessionRef: 'container-dom',
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    let dismissClicks = 0;
+    const provider = {
+      async createSession() {
+        return handle;
+      },
+      async getSession() {
+        return handle;
+      },
+      async releaseSession() {},
+      async setSessionStatus(_id: string, _status: BrowserSessionStatus) {},
+      async exportState() {
+        return {
+          schemaVersion: 1,
+          storageState: { cookies: [], origins: [] },
+          sessionStorageByOrigin: {},
+          capturedAt: new Date().toISOString(),
+        };
+      },
+      async issueLiveViewTicket(params: { sessionId: string; interactive: boolean }) {
+        return {
+          ticket: 'tkt',
+          sessionId: params.sessionId,
+          embedUrl: `/api/browser/sessions/${params.sessionId}/live-view?ticket=tkt`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          interactive: params.interactive,
+        };
+      },
+      async goto() {
+        return { url: currentUrl, title: 'Feed' };
+      },
+      async snapshot() {
+        return snapshot;
+      },
+      async click() {
+        // Simulate a real action intercepted by the promo overlay before it is closed.
+        if (doc.querySelector('.promo-overlay') !== null) {
+          throw new Error('locator.click: <button> intercepts pointer events');
+        }
+        return { url: currentUrl, title: 'Feed' };
+      },
+      async fill() {
+        return { url: currentUrl, title: 'Feed' };
+      },
+      async extract() {
+        return { content: '', truncated: false, url: currentUrl };
+      },
+      async currentUrl() {
+        return currentUrl;
+      },
+      async detectAuthWallForSession() {
+        return detectAuthWall(currentUrl);
+      },
+      async detectObstructionOverlayForSession() {
+        return detectObstructionOverlayInPage({ url: currentUrl });
+      },
+      async dismissAuthWallDetailed(_sessionId: string, options?: { allowObstruction?: boolean; safeMode?: boolean }) {
+        dismissClicks += 1;
+        const result = await performAuthWallDismiss(domDismissPage(), options);
+        return {
+          attempted: result.attempted,
+          clicked: result.clicked,
+          clickMode: result.clickMode,
+          sameLayerVerified: result.sameLayerVerified,
+          reasonCode: result.reasonCode,
+          controlDescriptor: result.controlDescriptor,
+          attempts: result.attempted ? 1 : 0,
+          polls: 0,
+          settleMs: 0,
+        };
+      },
+      async dismissAuthWall() {
+        return false;
+      },
+      async screenshotForAdjudication() {
+        return { base64: 'ZmFrZS1zY3JlZW4=', mimeType: 'image/jpeg' };
+      },
+    } as unknown as BrowserProviderPort;
+    const checkpoints: BrowserCheckpoint[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: 'secret-dom',
+      onCheckpointWaiting: async (checkpoint) => {
+        checkpoints.push(checkpoint);
+      },
+    });
+    const token = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    }).token;
+    const call = (name: string, args: Record<string, unknown> = {}) =>
+      gateway.handleHttpRequest(
+        new Request('http://gateway.local/mcp', {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+        }),
+      );
+    const snapshotResponse = await call('browser_snapshot');
+    expect(snapshotResponse.status).toBe(200);
+    expect(checkpoints).toHaveLength(0);
+    const clickResponse = await call('browser_click', { selector: '#go' });
+    const body = (await clickResponse.json()) as {
+      result?: { content?: Array<{ text?: string }>; isError?: boolean };
+    };
+    expect(body.result?.isError).not.toBe(true);
+    expect(body.result?.content?.[0]?.text ?? '').toContain('cleared');
+    expect(dismissClicks).toBe(1);
+    expect(clicks).toBe(1);
+    expect(checkpoints).toHaveLength(0);
+    expect(doc.querySelector('.promo-overlay')).toBeNull();
+  });
+});
+
+
+describe('Issue #112 Round2 P1 — phone/SMS safeMode closure and nested promo protection', () => {
+  function round2DismissPage(): AuthWallDismissPage & { clickCalls: number } {
+    const page = {
+      clickCalls: 0,
+      async evaluate<T>(fn: (arg?: unknown) => T, arg?: unknown): Promise<T> {
+        return fn(arg);
+      },
+      locator() {
+        return {
+          first() {
+            return {
+              async click() {
+                page.clickCalls += 1;
+                const target = doc.querySelector('[data-sl-dismiss="1"]');
+                if (target === null) throw new Error('no tagged control');
+                target.click();
+              },
+            };
+          },
+        };
+      },
+    };
+    return page;
+  }
+  const cases: Array<{ name: string; html: string }> = [
+    {
+      name: 'name/placeholder phone + smsCode fields with button 获取验证码',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="text" name="mobile" placeholder="请输入手机号" />' +
+        '<input name="smsCode" placeholder="请输入验证码" />' +
+        '<button>获取验证码</button><button>登录</button></div>',
+    },
+    {
+      name: 'tel phone + verification-code placeholder with span 获取验证码',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="tel" placeholder="手机号" />' +
+        '<input placeholder="请输入验证码" />' +
+        '<span>获取验证码</span><button>登录</button></div>',
+    },
+    {
+      name: 'autocomplete=tel + autocomplete=one-time-code',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="text" autocomplete="tel" />' +
+        '<input type="text" autocomplete="one-time-code" />' +
+        '<button>登录</button></div>',
+    },
+  ];
+
+  for (const fixture of cases) {
+    it(`P1-1: obstruction probe and L2 safeMode never close the real phone+SMS modal (${fixture.name})`, async () => {
+      setHtml(fixture.html);
+      let clicks = 0;
+      for (const close of Array.from(doc.querySelectorAll('[aria-label="关闭"]')) as any[]) {
+        close.addEventListener('click', () => {
+          clicks += 1;
+        });
+      }
+      expect(detectAuthWall('https://example.com/feed')?.signals).toContain('phone-sms-input');
+      expect(detectObstructionOverlayInPage({ url: 'https://example.com/feed' })).toBeNull();
+      expect(locateAuthWallDismissControlInPage({ safeMode: true }).found).toBe(false);
+      expect(
+        locateAuthWallDismissControlInPage({ safeMode: true, allowObstruction: true }).found,
+      ).toBe(false);
+      const page = round2DismissPage();
+      const result = await performAuthWallDismiss(page, { allowObstruction: true });
+      expect(result.attempted).toBe(false);
+      expect(clicks).toBe(0);
+      expect(page.clickCalls).toBe(0);
+    });
+  }
+
+  it('P1-2: default B1 path ignores a nested promo-banner close inside a real password login modal', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button id="x" aria-label="关闭">×</button>登录享优惠</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(locateAuthWallDismissControlInPage().found).toBe(false);
+    expect(locateAuthWallDismissControlInPage({ safeMode: true }).found).toBe(false);
+    expect(clicks).toBe(0);
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+  });
+
+  it('P1-2: allowObstruction never falls back to a nested promo-banner inside a real password login modal', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button id="x" aria-label="关闭">×</button>推广条</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(locateAuthWallDismissControlInPage({ allowObstruction: true }).found).toBe(false);
+    expect(
+      locateAuthWallDismissControlInPage({ safeMode: true, allowObstruction: true }).found,
+    ).toBe(false);
+    expect(clicks).toBe(0);
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
   });
 });

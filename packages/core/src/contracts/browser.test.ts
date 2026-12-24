@@ -7,6 +7,7 @@ import {
   isBlockedIpv4Literal,
   matchesAllowedDomain,
   normalizeHostname,
+  sanitizeAuthWallEvidence,
   skillDeclaresBrowserTools,
   type BrowserPageSnapshot,
 } from './browser.js';
@@ -392,5 +393,98 @@ describe('Issue #26 shared contract shapes', () => {
     expect(payload.nx).toBeGreaterThanOrEqual(0);
     expect(payload.nx).toBeLessThanOrEqual(1);
     expect(payload.tool).toBe('browser_click_at');
+  });
+});
+
+
+describe('Issue #112 sanitizer whitelist closure', () => {
+  const base = {
+    schemaVersion: 1,
+    evaluatedAt: '2026-01-01T00:00:00.000Z',
+    detector: 'rules+lazy',
+    branch: 'login_modal',
+    kind: 'login_modal',
+    confidence: 'medium',
+    signals: ['login'],
+  } as const;
+
+  it('passes the full dismiss.reasonCode enum including L3a codes', () => {
+    const reasons = [
+      'unsafe_real_wall',
+      'no_same_layer_control',
+      'already_attempted',
+      'click_failed',
+      'snapshot_failed',
+      'still_present',
+      'reappeared',
+      'changed_kind',
+      'not_allowed',
+      'settle_timeout',
+    ] as const;
+    for (const reasonCode of reasons) {
+      const out = sanitizeAuthWallEvidence({
+        ...base,
+        dismiss: { attempted: true, outcome: 'still_present', reasonCode },
+      });
+      expect(out?.dismiss?.reasonCode, reasonCode).toBe(reasonCode);
+    }
+    const bad = sanitizeAuthWallEvidence({
+      ...base,
+      dismiss: { attempted: true, outcome: 'still_present', reasonCode: 'leaked arbitrary text' },
+    });
+    expect(bad?.dismiss?.reasonCode).toBeUndefined();
+  });
+
+  it('keeps digit-free provider model ids such as deepseek-chat, deepseek-flash and o1', () => {
+    for (const modelId of ['deepseek-chat', 'deepseek-flash', 'o1', 'claude-3-5-sonnet', 'gpt-4o-mini']) {
+      const out = sanitizeAuthWallEvidence({ ...base, vision: { state: 'done', modelId } });
+      expect(out?.vision?.modelId, modelId).toBe(modelId);
+    }
+    for (const bad of ['please-log-in', 'sign-in-to-your-account', 'hunter2', 'log in to view']) {
+      const out = sanitizeAuthWallEvidence({ ...base, vision: { state: 'done', modelId: bad } });
+      expect(out?.vision?.modelId, bad).toBeUndefined();
+    }
+  });
+
+  it('requires screenshotHash to be strict hex and drops prose/base64url phrases', () => {
+    const hex = 'a1b2c3d4e5f60718';
+    const out = sanitizeAuthWallEvidence({ ...base, vision: { state: 'done', screenshotHash: hex } });
+    expect(out?.vision?.screenshotHash).toBe(hex);
+    for (const bad of [
+      'please-log-in-to-your-account',
+      'ZGVlcHNlZWstY2hhdC1zY3JlZW5zaG90',
+      'g'.repeat(32),
+      'a'.repeat(15),
+    ]) {
+      const dropped = sanitizeAuthWallEvidence({
+        ...base,
+        vision: { state: 'done', screenshotHash: bad },
+      });
+      expect(dropped?.vision?.screenshotHash, bad).toBeUndefined();
+    }
+  });
+
+  it('keeps all L3a trigger cues in lazy.triggers including auth_copy', () => {
+    const out = sanitizeAuthWallEvidence({
+      ...base,
+      lazy: {
+        deferred: true,
+        triggers: [
+          'obscured_action',
+          'obscured_snapshot',
+          'repeated_action_failure',
+          'extract_empty',
+          'auth_copy',
+          'not_a_closed_cue',
+        ],
+      },
+    });
+    expect(out?.lazy?.triggers).toEqual([
+      'obscured_action',
+      'obscured_snapshot',
+      'repeated_action_failure',
+      'extract_empty',
+      'auth_copy',
+    ]);
   });
 });

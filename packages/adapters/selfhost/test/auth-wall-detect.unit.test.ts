@@ -8,6 +8,7 @@ import {
   measureFrameElementGeom,
   AUTH_WALL_BLOCK_COVERED,
   AUTH_WALL_QR_MIN_PX,
+  SENSITIVE_SCREENSHOT_MASK_SELECTORS,
 } from '../src/browser-provider.js';
 import {
   composedContains,
@@ -812,5 +813,121 @@ describe('detectAuthWall — P2-1 backdrop tightening', () => {
     expect(wall?.confidence).toBe('medium');
     expect(wall?.evidence?.candidate?.hasBackdrop).toBe(false);
     expect(wall?.evidence?.candidate?.coveredRatio).toBeCloseTo(6 / 25, 4);
+  });
+});
+
+
+describe('Issue #112 — phone + SMS-code auth control counts as a strong auth wall', () => {
+  it('detects a login modal with only a phone/tel input + verification-code input (no password field)', () => {
+    setHtml(
+      '<div role="dialog" aria-modal="true" style="position:fixed;z-index:9999">' +
+        '<input type="tel" placeholder="请输入手机号" />' +
+        '<input type="text" name="smsCode" placeholder="请输入验证码" />' +
+        '<button>获取验证码</button><button>登录</button></div>',
+    );
+    const wall = detectAuthWall('https://example.com/feed');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.confidence).toBe('high');
+    expect(wall?.signals).toContain('phone-sms-input');
+    expect(wall?.evidence?.candidate?.hasVisiblePassword).not.toBe(true);
+    expect(wall?.evidence?.candidate?.hasVisibleAuthControl).toBe(true);
+    expect(wall?.evidence?.signals).toContain('verification');
+  });
+
+  it('recognises a phone input + "获取验证码" button without a separate sms-code field', () => {
+    setHtml(
+      '<div role="dialog" style="position:fixed;z-index:60">' +
+        '<input name="mobile" placeholder="手机号" />' +
+        '<button aria-label="获取验证码">获取验证码</button></div>',
+    );
+    const wall = detectAuthWall('https://example.com/feed');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.signals).toContain('phone-sms-input');
+    expect(wall?.evidence?.candidate?.hasVisibleAuthControl).toBe(true);
+  });
+
+  it('detects a full-page phone + SMS login wall even without a password input', () => {
+    setHtml(
+      '<main><h1>登录</h1>' +
+        '<input type="tel" placeholder="请输入手机号" />' +
+        '<input name="verifyCode" placeholder="验证码" />' +
+        '<button>获取验证码</button><button type="submit">登录</button></main>',
+    );
+    const wall = detectAuthWall('https://example.com/');
+    expect(wall?.kind).toBe('login_wall');
+    expect(wall?.signals).toContain('phone-sms-input');
+    expect(wall?.evidence?.candidate?.hasVisibleAuthControl).toBe(true);
+    expect(wall?.evidence?.signals).toContain('login_form');
+  });
+
+  it('does not treat a solo newsletter phone input as an auth wall', () => {
+    setHtml(
+      '<article><p>' +
+        'A readable article paragraph. '.repeat(80) +
+        '</p><input type="tel" placeholder="手机号" /><button>订阅</button></article>',
+    );
+    expect(detectAuthWall('https://example.com/article')).toBeNull();
+  });
+});
+
+describe('Issue #112 — sensitive screenshot mask selectors shared by L3b', () => {
+  it('covers password, one-time-code and token/secret/otp fields', () => {
+    expect(SENSITIVE_SCREENSHOT_MASK_SELECTORS).toContain('input[type="password"]');
+    expect(SENSITIVE_SCREENSHOT_MASK_SELECTORS).toContain('input[autocomplete="one-time-code"]');
+    for (const needle of ['token', 'secret', 'otp', 'code', 'pass']) {
+      expect(SENSITIVE_SCREENSHOT_MASK_SELECTORS).toContain(`input[name*="${needle}" i]`);
+    }
+    expect(SENSITIVE_SCREENSHOT_MASK_SELECTORS).toContain('[class*="api-key" i]');
+  });
+});
+
+
+describe('Issue #112 review rework — frameUrl sanitising and phone/SMS boundaries', () => {
+  it('P2-2: detectAuthWallInFrames sanitises credentials/query/fragment on login_wall frameUrl', () => {
+    const verdict = detectAuthWallInFrames([
+      {
+        url: 'https://user:secret@passport.example.com/login?token=abc#frag',
+        title: '登录',
+        text: '请登录后继续',
+      },
+    ]);
+    expect(verdict?.kind).toBe('login_wall');
+    expect(verdict?.frameUrl).toBe('https://passport.example.com/login');
+    expect(verdict?.frameUrl).not.toContain('secret');
+    expect(verdict?.frameUrl).not.toContain('token');
+    expect(verdict?.frameUrl).not.toContain('frag');
+  });
+
+  it('P2-3: a captcha-like class on an SMS-code input does not steal it from phone+SMS recognition', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="tel" placeholder="手机号" />' +
+        '<input class="verify-box" name="smsCode" placeholder="验证码" />' +
+        '<button>获取验证码</button></div>',
+    );
+    const wall = detectAuthWall('https://example.com/feed');
+    expect(wall?.kind).toBe('login_modal');
+    expect(wall?.signals).toContain('phone-sms-input');
+    expect(wall?.signals).not.toContain('captcha:widget');
+  });
+
+  it('P2-3: non-text/search inputs never count as phone+SMS auth controls', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="search" placeholder="搜索手机号" />' +
+        '<button>获取验证码</button><p>登录</p></div>',
+    );
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
+
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="checkbox" name="phone" />' +
+        '<input type="hidden" name="smsCode" />' +
+        '<button>获取验证码</button><p>登录</p></div>',
+    );
+    expect(detectAuthWall('https://example.com/feed')).toBeNull();
   });
 });

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { ApiRequestError } from '@secondloop/ui-canvas';
-import { registrableDomain, siteProfileKey } from '@secondloop/core';
+import { registrableDomain, siteProfileKey, type AuthWallEvidence } from '@secondloop/core';
 import {
   abortBrowserCheckpoint,
   createBrowserProfile,
@@ -55,6 +55,8 @@ export interface BrowserLoginDrawerProps {
   siteDomain?: string;
   /** Operator-facing hint passed through from `request_human_login`, in plain Chinese. */
   hint?: string;
+  /** Issue #112: desensitised auth-wall evidence summary for this login pause, when present. */
+  authWallEvidence?: AuthWallEvidence;
   /** The step's human label, for the top context strip. */
   stepLabel?: string;
   /** The profile's display name, so the operator knows which account to log into. */
@@ -415,6 +417,9 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         busy={busy}
         error={error}
         savingLabel="我已完成登录，继续运行"
+        {...(props.authWallEvidence === undefined
+          ? {}
+          : { authWallEvidence: props.authWallEvidence })}
         onRefresh={() => void reconnect()}
         onAbort={() => setConfirmAbort(true)}
         onSave={() => void save()}
