@@ -2,13 +2,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   FieldChange,
   GraphMutation,
+  InteractionAnswerV1,
+  InteractionCardView,
   StepEditStreamEvent,
   TypeDiagnostic,
 } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
 import { mutateWorkbench, operatorToken, parseFailure } from '../api.js';
 import { initStepEditView, projectStepEditEvent } from './step-edit-types.js';
-import type { StepEditView } from './step-edit-types.js';
+import type {
+  StepEditAppliedFixResult,
+  StepEditUiStatus,
+  StepEditView,
+} from './step-edit-types.js';
+import type { InteractionCardDisplayStatus } from './interaction-cards/types.js';
+import {
+  listInteractionCards,
+  respondInteractionCard,
+  restorePreviousSkill,
+} from './interaction-cards/api.js';
 
 /**
  * The step-edit task stream (Issue #82 WP2A).
@@ -37,6 +49,12 @@ export interface StepEditTaskSummary {
   errorCode: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Issue #95: `manual` (default) or `failure_diagnosis` (from a failed run). */
+  triggerKind?: string;
+  /** Issue #95: the failed run a diagnosis started from. */
+  sourceRunId?: string | null;
+  /** Issue #95: the pending interaction card for an `awaiting_input` task, for refresh recovery. */
+  interactionCardId?: string | null;
 }
 
 /** The full task detail, used to restore a preview after a refresh. */
@@ -76,6 +94,21 @@ export interface StepEditController {
   /** Reload any active task for this (graph, node) and reattach the stream. Returns found. */
   resume(): Promise<boolean>;
   clearConflict(): void;
+  /** Issue #95: a card respond/skip request is in flight. */
+  interactionBusy: boolean;
+  /** Issue #95: 「恢复上一版」 is in flight. */
+  restoring: boolean;
+  /** Issue #95: human-readable restore error (never raw JSON/stack). */
+  restoreError: string | null;
+  /**
+   * Issue #95: submit a card answer. Returns the applied fix result when the card was a
+   * `skill_diff_confirm` applied via `apply_and_rerun` / `apply_only`; `null` otherwise.
+   */
+  respondInteraction(cardId: string, answer: InteractionAnswerV1): Promise<StepEditAppliedFixResult | null>;
+  /** Issue #95: skip a card (unified 跳过 entry). */
+  skipInteraction(cardId: string): Promise<void>;
+  /** Issue #95: 「恢复上一版」 — restore the node to before this fix. Returns success. */
+  restorePrevious(): Promise<boolean>;
 }
 
 export interface UseStepEditTaskStreamOptions {
@@ -164,6 +197,24 @@ export function listActiveStepEditTasks(
   );
 }
 
+/**
+ * Issue #95: fetch one task's detail. Only the detail endpoint carries `interactionCardId`
+ * (the list summary does not), so a refresh can recover an `awaiting_input` card even when the
+ * SSE replay was truncated and no `interaction_requested` event was seen.
+ */
+export function getStepEditTask(
+  taskId: string,
+  basePath = DEFAULT_BASE_PATH,
+  token = operatorToken(),
+): Promise<StepEditTaskDetail> {
+  return requestJson<StepEditTaskDetail>(
+    basePath,
+    token,
+    `/step-edit-tasks/${encodeURIComponent(taskId)}`,
+    'GET',
+  );
+}
+
 /** Stop a task from outside the drawer (the canvas mini capsule's own stop button). */
 export function stopStepEditTask(
   taskId: string,
@@ -205,6 +256,26 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Issue #95: map a resumed task status onto the drawer's UI status for refresh recovery. */
+function mapResumedStatus(status: string | null): StepEditUiStatus {
+  switch (status) {
+    case 'awaiting_input':
+      return 'awaiting_input';
+    case 'ready':
+      return 'ready';
+    case 'running':
+      return 'running';
+    case 'failed':
+      return 'failed';
+    case 'stopped':
+      return 'stopped';
+    case 'paused_repair':
+      return 'paused';
+    default:
+      return 'idle';
+  }
+}
+
 export function useStepEditTaskStream(
   options: UseStepEditTaskStreamOptions,
 ): StepEditController {
@@ -230,6 +301,26 @@ export function useStepEditTaskStream(
     loaded: boolean;
   }>({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
 
+  // Issue #95: interaction-card state (direction card direction, or the skill diff card) plus
+  // the applied-fix outcome and restore lifecycle. The card object is fetched from the API (the
+  // stream only carries its id), so a refresh (events replay + GET) restores it identically.
+  const [interactionCard, setInteractionCard] = useState<InteractionCardView | null>(null);
+  const [interactionCardStatus, setInteractionCardStatus] =
+    useState<InteractionCardDisplayStatus>('pending');
+  const [interactionError, setInteractionError] = useState<string | null>(null);
+  const [appliedResult, setAppliedResult] = useState<StepEditAppliedFixResult | null>(null);
+  const [interactionBusy, setInteractionBusy] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  // Issue #95: the status the GET task-detail reported on resume. It lets a refresh land on
+  // `awaiting_input` before the SSE replays the interaction event (and is superseded once it does).
+  const [resumedStatus, setResumedStatus] = useState<string | null>(null);
+  /** Issue #95: task provenance (manual vs failure diagnosis) restored from the task summary. */
+  const [taskMeta, setTaskMeta] = useState<{
+    triggerKind: 'manual' | 'failure_diagnosis' | null;
+    sourceRunId: string | null;
+  }>({ triggerKind: null, sourceRunId: null });
+
   const lastSeqRef = useRef(0);
   const baseRevisionRef = useRef(0);
   const onTaskStateChangeRef = useRef(options.onTaskStateChange);
@@ -248,6 +339,25 @@ export function useStepEditTaskStream(
     () => events.reduce(projectStepEditEvent, seed),
     [events, seed],
   );
+
+  // Issue #95: the latest interaction card the server asked us to render (null once answered), so
+  // the fetch effect knows exactly which card to pull. Scans backwards: a later `interaction_answered`
+  // means the previous request settled and there is no live card until the next request.
+  const requestedCard = useMemo<{ cardId: string; kind: string } | null>(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i];
+      if (event === undefined) continue;
+      if (event.kind === 'interaction_requested') {
+        const payload = event.payload as { cardId?: string; kind?: string };
+        if (typeof payload.cardId === 'string' && payload.cardId !== '') {
+          return { cardId: payload.cardId, kind: payload.kind ?? '' };
+        }
+        return null;
+      }
+      if (event.kind === 'interaction_answered' || event.kind === 'settled') return null;
+    }
+    return null;
+  }, [events]);
 
   // --- SSE: subscribe with resume, dedupe by seq -------------------------------------------
   useEffect(() => {
@@ -379,6 +489,45 @@ export function useStepEditTaskStream(
     setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
   }, []);
 
+  // Issue #95: clear the interaction-card lifecycle (new task / discard / fresh start).
+  const resetInteraction = useCallback(() => {
+    setInteractionCard(null);
+    setInteractionCardStatus('pending');
+    setInteractionError(null);
+    setAppliedResult(null);
+    setRestoreError(null);
+    setResumedStatus(null);
+    setTaskMeta({ triggerKind: null, sourceRunId: null });
+  }, []);
+
+  // Fetch the card a `interaction_requested` event named. The event carries only `cardId`, so a
+  // refresh (events replay + GET) and a live turn take the identical path.
+  useEffect(() => {
+    if (taskId === null || requestedCard === null) return;
+    if (interactionCard?.id === requestedCard.cardId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const cards = await listInteractionCards({ taskId, status: 'all' }, basePath, token);
+        const found = cards.find((entry) => entry.id === requestedCard.cardId);
+        if (cancelled || found === undefined) return;
+        setInteractionCard(found);
+        setInteractionCardStatus(found.status as InteractionCardDisplayStatus);
+      } catch {
+        // A failed GET must not blank the drawer; the operator can still retry the task.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [taskId, requestedCard, interactionCard?.id, basePath, token]);
+
+  // Once the SSE has replayed any event, its projection is authoritative and the resume-time
+  // status hint is no longer needed.
+  useEffect(() => {
+    if (events.length > 0) setResumedStatus(null);
+  }, [events.length]);
+
   const start = useCallback(
     async (
       instruction: string,
@@ -389,6 +538,7 @@ export function useStepEditTaskStream(
       setActionError(null);
       setConflict(false);
       resetPreview();
+      resetInteraction();
       setInstructionText(instruction);
       baseRevisionRef.current = baseRevision;
       try {
@@ -414,7 +564,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [graphId, nodeId, basePath, token, resetPreview, notifyTaskStateChange],
+    [graphId, nodeId, basePath, token, resetPreview, resetInteraction, notifyTaskStateChange],
   );
 
   const stop = useCallback(async () => {
@@ -495,6 +645,7 @@ export function useStepEditTaskStream(
     if (taskId === null) {
       setTaskId(null);
       setEvents([]);
+      resetInteraction();
       return;
     }
     setBusy(true);
@@ -509,13 +660,14 @@ export function useStepEditTaskStream(
       );
       setTaskId(null);
       setEvents([]);
+      resetInteraction();
       notifyTaskStateChange();
     } catch (error) {
       setActionError(errorMessage(error));
     } finally {
       setBusy(false);
     }
-  }, [taskId, basePath, token, notifyTaskStateChange]);
+  }, [taskId, basePath, token, notifyTaskStateChange, resetInteraction]);
 
   const apply = useCallback(
     async (): Promise<boolean> => {
@@ -568,7 +720,42 @@ export function useStepEditTaskStream(
       baseRevisionRef.current = task.baseRevision;
       setInstructionText(task.instruction);
       resetPreview();
+      resetInteraction();
       setTaskId(task.id);
+      setResumedStatus(task.status);
+      setTaskMeta({
+        triggerKind:
+          task.triggerKind === 'failure_diagnosis'
+            ? 'failure_diagnosis'
+            : task.triggerKind === 'manual'
+              ? 'manual'
+              : null,
+        sourceRunId: task.sourceRunId ?? null,
+      });
+      // Issue #95: recover a pending card from the task detail's `interactionCardId` as a
+      // fallback when SSE replay did not carry the `interaction_requested` event.
+      if (task.status === 'awaiting_input' || task.status === 'ready') {
+        let cardId: string | null = task.interactionCardId ?? null;
+        if (cardId === null || cardId === '') {
+          const detail = await getStepEditTask(task.id, basePath, token).catch(() => null);
+          cardId = detail?.interactionCardId ?? null;
+        }
+        if (cardId !== null && cardId !== '') {
+          const cards = await listInteractionCards(
+            { taskId: task.id, status: 'all' },
+            basePath,
+            token,
+          ).catch(() => []);
+          const found =
+            cards.find((entry) => entry.id === cardId) ??
+            cards.find((entry) => entry.status === 'pending' || entry.status === 'submitting') ??
+            null;
+          if (found !== null) {
+            setInteractionCard(found);
+            setInteractionCardStatus(found.status as InteractionCardDisplayStatus);
+          }
+        }
+      }
       return true;
     } catch (error) {
       setActionError(errorMessage(error));
@@ -576,20 +763,123 @@ export function useStepEditTaskStream(
     } finally {
       setBusy(false);
     }
-  }, [graphId, nodeId, basePath, token, resetPreview]);
+  }, [graphId, nodeId, basePath, token, resetPreview, resetInteraction]);
 
   const clearConflict = useCallback(() => setConflict(false), []);
+
+  /** Issue #95: a human sentence for a card action failure — never raw JSON/stack. */
+  const humanize = useCallback((error: unknown): string => {
+    if (error instanceof ApiRequestError) return error.message;
+    if (error instanceof Error && error.message.trim() !== '') return error.message;
+    return '提交失败，请稍后重试';
+  }, []);
+
+  const respondInteraction = useCallback(
+    async (
+      cardId: string,
+      answer: InteractionAnswerV1,
+    ): Promise<StepEditAppliedFixResult | null> => {
+      setInteractionBusy(true);
+      setInteractionError(null);
+      setRestoreError(null);
+      try {
+        const response = await respondInteractionCard(cardId, { answer }, basePath, token);
+        setInteractionCard(response.card);
+        setInteractionCardStatus(response.card.status as InteractionCardDisplayStatus);
+        const result = response.card.status === 'applied' ? (response.result ?? null) : null;
+        if (result !== null) setAppliedResult(result);
+        notifyTaskStateChange();
+        return result;
+      } catch (error) {
+        // A gate failure (422) / revision conflict (409) / invalid answer (400) is recoverable:
+        // show a calm human sentence and keep the card interactive for a retry.
+        setInteractionError(humanize(error));
+        setInteractionCardStatus('pending');
+        return null;
+      } finally {
+        setInteractionBusy(false);
+      }
+    },
+    [basePath, token, notifyTaskStateChange, humanize],
+  );
+
+  const skipInteraction = useCallback(
+    async (cardId: string): Promise<void> => {
+      setInteractionBusy(true);
+      setInteractionError(null);
+      try {
+        const response = await respondInteractionCard(cardId, { skip: true }, basePath, token);
+        setInteractionCard(response.card);
+        setInteractionCardStatus(response.card.status as InteractionCardDisplayStatus);
+        notifyTaskStateChange();
+      } catch (error) {
+        setInteractionError(humanize(error));
+        setInteractionCardStatus('pending');
+      } finally {
+        setInteractionBusy(false);
+      }
+    },
+    [basePath, token, notifyTaskStateChange, humanize],
+  );
+
+  const restorePrevious = useCallback(async (): Promise<boolean> => {
+    setRestoring(true);
+    setRestoreError(null);
+    try {
+      await restorePreviousSkill(
+        {
+          graphId,
+          nodeId,
+          ...(baseRevisionRef.current > 0 ? { baseRevision: baseRevisionRef.current } : {}),
+        },
+        basePath,
+        token,
+      );
+      notifyTaskStateChange();
+      return true;
+    } catch (error) {
+      setRestoreError(humanize(error));
+      return false;
+    } finally {
+      setRestoring(false);
+    }
+  }, [graphId, nodeId, basePath, token, notifyTaskStateChange, humanize]);
 
   const view = useMemo<StepEditView>(
     () => ({
       ...baseView,
+      // A finished apply wins; otherwise a replayed stream event wins; only when both are
+      // silent (a fresh resume before SSE delivers) do we fall back to the GET task status.
+      status:
+        appliedResult !== null
+          ? 'applied'
+          : baseView.status !== 'idle'
+            ? baseView.status
+            : mapResumedStatus(resumedStatus),
       taskId,
       instruction: instructionText,
       fieldChanges: preview.fieldChanges,
       diagnostics: preview.diagnostics,
       modelNotices: [...new Set([...baseView.modelNotices, ...preview.modelNotices])],
+      triggerKind: taskMeta.triggerKind,
+      sourceRunId: taskMeta.sourceRunId,
+      interactionCard,
+      interactionCardStatus,
+      interactionError,
+      appliedResult,
     }),
-    [baseView, taskId, instructionText, preview],
+    [
+      baseView,
+      taskId,
+      instructionText,
+      preview,
+      resumedStatus,
+      taskMeta,
+      interactionCard,
+      interactionCardStatus,
+      interactionError,
+      appliedResult,
+    ],
   );
 
   // Every stream transition (running / repairing / ready / stopped / failed / paused) is a
@@ -620,5 +910,11 @@ export function useStepEditTaskStream(
     apply,
     resume,
     clearConflict,
+    interactionBusy,
+    restoring,
+    restoreError,
+    respondInteraction,
+    skipInteraction,
+    restorePrevious,
   };
 }

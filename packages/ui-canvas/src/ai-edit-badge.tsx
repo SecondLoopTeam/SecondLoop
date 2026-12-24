@@ -18,6 +18,8 @@ const TONE: Record<AiEditBadge['state'], string> = {
   ready: 'bg-accent-solid text-white border-transparent',
   // Gentle「修改未完成」— muted, not alarming.
   incomplete: 'bg-surface-sunken text-text-secondary border-border',
+  // Issue #95: amber「待你选择」— a direction card is waiting for the operator.
+  awaiting: 'bg-warning-soft text-warning-ink border-warning/40',
 };
 
 export function aiEditBadgeLabel(badge: AiEditBadge): string {
@@ -30,6 +32,8 @@ export function aiEditBadgeLabel(badge: AiEditBadge): string {
       return '✨ 修改待确认';
     case 'incomplete':
       return '✨ 修改未完成';
+    case 'awaiting':
+      return '✨ 待你选择';
   }
 }
 

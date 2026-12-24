@@ -155,6 +155,11 @@ export interface NodeDetailDrawerProps {
    */
   onOpenAgent?(nodeId: string): void;
   /**
+   * Issue #95: 「按本次报错 AI 诊断并修复」 — start a failure-diagnosis task from the failed run
+   * for this step. Optional so a shell that has not wired it hides the entry.
+   */
+  onDiagnoseFailure?(nodeId: string): void;
+  /**
    * Send a temporary, run-scoped correction (「只改本次结果」) through the `/workbench/agent`
    * runtime short route, so it works while queued/running/waiting_approval. Distinct from
    * `onSteer`, which requires an active job.
@@ -703,6 +708,11 @@ function StepOverview(
   const itemsResponse = props.itemsByNode?.[node.id];
 
   const runNode = props.run?.nodes.find((entry) => entry.nodeId === node.id);
+  // Issue #95: external failures (model/network/container) get a retry-only prompt; skill /
+  // unknown failures offer the AI-diagnose entry (only on a `skill` step).
+  const externalFailure = runNode?.failureClass === 'external';
+  const canDiagnoseFailure =
+    !externalFailure && node.kind === 'skill' && props.onDiagnoseFailure !== undefined;
 
   return (
     <div className="space-y-space-lg">
@@ -942,6 +952,23 @@ function StepOverview(
             <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
               {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
             </p>
+            {externalFailure ? (
+              <p
+                data-node-external-failure="true"
+                className="rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm leading-relaxed text-warning-ink"
+              >
+                外部故障，可重试：模型服务/网络/浏览器环境/容器等外部原因，通常无需修改技能。
+              </p>
+            ) : canDiagnoseFailure ? (
+              <button
+                type="button"
+                data-node-diagnose="true"
+                className={`${PRIMARY_BTN} w-full`}
+                onClick={() => props.onDiagnoseFailure?.(node.id)}
+              >
+                按本次报错 AI 诊断修复
+              </button>
+            ) : null}
             <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
