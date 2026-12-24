@@ -1,6 +1,7 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   createDatabase,
   createDockerEngine,
@@ -57,11 +58,14 @@ import {
   createSelfhostMcpServerStore,
   createSelfhostMcpExecutionAdapter,
   createSelfhostMcpCatalog,
+  createSelfhostMcpGateway,
+  createSelfhostMcpGatewayPort,
   createSelfhostMcpOAuthStore,
   createMcpOAuthClient,
   type SelfhostMcpServerStore,
   type SelfhostMcpExecutionAdapter,
   type SelfhostMcpCatalog,
+  type SelfhostMcpGateway,
   type SelfhostMcpOAuthStore,
   type McpOAuthClient,
 } from '@secondloop/adapters-selfhost';
@@ -264,6 +268,12 @@ export interface Dependencies {
   mcpCatalog?: SelfhostMcpCatalog;
   /** Issue #89: MCP execution adapter (stdio/streamable_http/sse + connection cache). */
   mcpExecution?: SelfhostMcpExecutionAdapter;
+  /**
+   * Issue #93: zero-key MCP runtime gateway behind `POST /api/mcp/gateway`. Authenticates a
+   * job-scoped `slpx.*` token and exposes the constant four meta-tools. Absent only in
+   * hand-built unit-test deps.
+   */
+  mcpGateway?: SelfhostMcpGateway;
   /**
    * Issue #89 R1: tunables for the pre-run MCP reachability probe (tests inject tiny values;
    * production takes the defaults 3s timeout / 20s cache TTL).
@@ -1061,6 +1071,36 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     store: mcpServerStore,
     execution: mcpExecution,
   });
+  // Issue #93: the zero-key MCP runtime gateway. It shares the browser gateway's HMAC base but
+  // signs under the independent `mcp-gateway` purpose subkey, so a browser/proxy token never
+  // reaches it. `isJobActive` keeps an active job's token live past the TTL and revokes a
+  // finished one immediately, matching the browser gateway.
+  const mcpOutputDir = join(config.workdirRoot, 'mcp-output');
+  const saveMcpOutput = async (
+    data: string | Uint8Array,
+    extension: string,
+  ): Promise<string> => {
+    await mkdir(mcpOutputDir, { recursive: true });
+    const safeExt = extension === '' ? '' : extension.startsWith('.') ? extension : `.${extension}`;
+    const filePath = join(
+      mcpOutputDir,
+      `mcp-output-${String(Date.now())}-${randomUUID().slice(0, 8)}${safeExt}`,
+    );
+    await writeFile(filePath, data);
+    return filePath;
+  };
+  const mcpGateway = createSelfhostMcpGateway({
+    signingSecret: config.signingSecret,
+    port: createSelfhostMcpGatewayPort({ catalog: mcpCatalog, execution: mcpExecution }),
+    isJobActive,
+    saveOutput: saveMcpOutput,
+    // Redacted single-line telemetry only; a listener failure never changes a tool result.
+    onToolEvent: (event) => {
+      console.log(
+        `[mcp] ${event.serverName === '' ? event.toolName : event.serverName} · ${event.toolName} ${event.isError ? '失败' : '成功'} ${String(Math.round(event.durationMs))}ms`,
+      );
+    },
+  });
   // Issue #57 M3a: the single egress decision point for proxied browser sessions.
   //
   // Bound to loopback, plus only the Linux Docker bridge addresses native containers reach
@@ -1794,6 +1834,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     mcpServerStore,
     mcpCatalog,
     mcpExecution,
+    mcpGateway,
     mcpOAuthStore,
     mcpOAuth,
     inngest,

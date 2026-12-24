@@ -53,7 +53,7 @@ function serverRecord(version: number): McpServerRecord {
   };
 }
 
-function harness(options: { baseSnapshot?: RunMcpSnapshotV1 } = {}) {
+function harness(options: { baseSnapshot?: RunMcpSnapshotV1; skillTools?: Array<{ name: string }> } = {}) {
   const insertedValues: Array<Record<string, unknown>> = [];
   const send = vi.fn(async () => ({ ids: ['evt'] }));
   let selectCount = 0;
@@ -91,7 +91,7 @@ function harness(options: { baseSnapshot?: RunMcpSnapshotV1 } = {}) {
   };
   const mcpCatalog = {
     listServers: vi.fn(async () => []),
-    listTools: vi.fn(async () => []),
+    listTools: vi.fn(async () => options.skillTools ?? []),
     refresh: vi.fn(async () => []),
     getToolSchema: vi.fn(async () => ({
       name: 'list',
@@ -183,5 +183,63 @@ describe('triggerRun freezes runs.mcp_snapshot', () => {
       }),
     );
     expect(insertedValues[0]!['mcpSnapshot']).toBeNull();
+  });
+});
+
+function skillMountGraph(): GraphIR {
+  return {
+    graphId: 'g-skill-mount',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 's-skill',
+        nodeType: 'step',
+        label: '技能挂载 MCP',
+        kind: 'skill',
+        executionTier: 'agentic',
+        skillRef: { skillId: 'mcp-analyst', skillVersion: '1.0.0' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        mcpServers: [{ serverId: 'srv-1' }],
+      },
+    ],
+    edges: [],
+  };
+}
+
+describe('triggerRun freezes a server-level snapshot for skill mounts (Issue #93)', () => {
+  it('writes a server-level entry with toolListHash and no per-tool schema', async () => {
+    const { runner, insertedValues } = harness({
+      skillTools: [{ name: 'read' }, { name: 'write' }],
+    });
+    await runner.triggerRun(params({ graphSnapshot: skillMountGraph() }));
+    const snapshot = insertedValues[0]!['mcpSnapshot'] as RunMcpSnapshotV1;
+    expect(snapshot.version).toBe(1);
+    expect(snapshot.servers).toHaveLength(1);
+    const server = snapshot.servers[0]!;
+    expect(server.serverId).toBe('srv-1');
+    expect(server.name).toBe('Notion');
+    expect(server.transport).toBe('streamable_http');
+    expect(server.configVersion).toBe(3);
+    // Server-level only: the hash commits to the enabled tool names + schema hashes, but the
+    // per-tool schemas themselves are deliberately NOT frozen on a dynamic mount.
+    expect(server.toolListHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(server.tools).toEqual([]);
+  });
+
+  it('changes toolListHash when the enabled tool list changes (recorded, never blocking)', async () => {
+    const first = harness({ skillTools: [{ name: 'read' }] });
+    await first.runner.triggerRun(params({ runId: 'run-skill-1', graphSnapshot: skillMountGraph() }));
+    const firstHash = (first.insertedValues[0]!['mcpSnapshot'] as RunMcpSnapshotV1).servers[0]!.toolListHash;
+
+    const second = harness({ skillTools: [{ name: 'read' }, { name: 'write' }] });
+    await second.runner.triggerRun(params({ runId: 'run-skill-2', graphSnapshot: skillMountGraph() }));
+    const secondHash = (second.insertedValues[0]!['mcpSnapshot'] as RunMcpSnapshotV1).servers[0]!.toolListHash;
+
+    expect(firstHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(secondHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(firstHash).not.toBe(secondHash);
   });
 });

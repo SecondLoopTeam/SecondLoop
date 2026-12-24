@@ -64,8 +64,10 @@ import type {
   RunNodeView,
   RunView,
   RunMcpSnapshotV1,
+  McpAgenticPreflightInput,
   McpClientPort,
   McpPreflightInput,
+  McpPreflightServerMount,
   McpPreflightServerState,
   McpPreflightStep,
   McpPreflightToolState,
@@ -89,6 +91,7 @@ import {
   applyModelOverridesToSteps,
   canRun,
   computeBlackboardContentHash,
+  evaluateAgenticMcpAvailability,
   evaluateModelPreflight,
   evaluateMcpPreflight,
   mcpToolSchemaSignature,
@@ -901,13 +904,22 @@ export function createApiRoutes(deps: Dependencies): Hono {
       return c.json(payload, 409);
     }
 
-    // Issue #89 3A: MCP preflight runs beside the model gate. It blocks on availability
-    // failures (server disabled/deleted, OAuth expired, missing env, unreachable) and on a
-    // destructive tool-structure drift, while a compatible upgrade passes silently. The
-    // baseline compared against is the last run's frozen `mcp_snapshot` for this graph.
+    // Issue #89 3A + Issue #93: MCP preflight runs beside the model gate. It blocks on
+    // availability failures (server disabled/deleted, OAuth expired, missing env, unreachable)
+    // for both deterministic `kind:'mcp'` steps and `kind:'skill'` dynamic mounts, and — for
+    // the deterministic path only — on a destructive tool-structure drift, while a compatible
+    // upgrade passes silently. A skill mount's `toolListHash` change never blocks. The baseline
+    // compared against is the last run's frozen `mcp_snapshot` for this graph.
     const mcpPreflight = await loadMcpPreflightInput(deps, draft.graph);
     if (mcpPreflight !== null) {
-      const mcpBlocks = evaluateMcpPreflight(mcpPreflight);
+      const mcpBlocks = [
+        ...(mcpPreflight.deterministic === null
+          ? []
+          : evaluateMcpPreflight(mcpPreflight.deterministic)),
+        ...(mcpPreflight.agentic === null
+          ? []
+          : evaluateAgenticMcpAvailability(mcpPreflight.agentic)),
+      ];
       if (mcpBlocks.length > 0) {
         return c.json(
           {
@@ -3253,6 +3265,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
       )
       .catch(() => undefined);
 
+    // Issue #93: release the stdio children this item opened. A list-fanout item otherwise
+    // keeps its per-item child alive until the whole job finishes, so the next queued item
+    // waits its full job for a pool slot (#52). Closing is best-effort: a stale handle must
+    // never fail the result write.
+    await releaseItemMcpStdio(deps, body.runId, body.nodeId, body.itemKey).catch(() => undefined);
+
     return c.json({ ok: true });
   });
 
@@ -4666,6 +4684,42 @@ async function loadRunModelCatalog(
   };
 }
 
+/**
+ * Release the MCP stdio children one finished sandbox item opened (Issue #93 #52 follow-up).
+ *
+ * A list-fanout item that mounts MCP servers gets its own stdio child per `(workspace, server,
+ * itemKey)`; left open until the whole job ends, the next queued item would wait its full job
+ * for a bounded-pool slot. For an item job we close by `itemKey` (all of that item's servers —
+ * exactly the isolated children it owns). A whole-step job shares `(workspace, server)` stdio
+ * connections, so it cannot be closed by item key; instead we read the frozen step mounts and
+ * release each server. Best-effort: a stale handle must never fail the result write.
+ */
+async function releaseItemMcpStdio(
+  deps: Dependencies,
+  runId: string,
+  nodeId: string,
+  itemKey: string | undefined,
+): Promise<void> {
+  const execution = deps.mcpExecution;
+  if (execution === undefined) return;
+  if (itemKey !== undefined && itemKey !== '') {
+    await execution.close(undefined, itemKey).catch(() => undefined);
+    return;
+  }
+  const rows = await deps.db
+    .select({ graph: runs.graphSnapshot })
+    .from(runs)
+    .where(and(eq(runs.workspaceId, deps.config.workspaceId), eq(runs.id, runId)))
+    .limit(1);
+  const graph = rows[0]?.graph as GraphIR | undefined;
+  if (graph === undefined) return;
+  const node = graph.nodes.find((candidate) => candidate.id === nodeId);
+  if (node === undefined || node.nodeType !== 'step' || node.kind !== 'skill') return;
+  for (const mount of node.mcpServers ?? []) {
+    await execution.close(mount.serverId).catch(() => undefined);
+  }
+}
+
 /* ------------------------------------------------------- MCP reachability probe (Issue #89 R1) */
 
 const DEFAULT_MCP_PROBE_TIMEOUT_MS = 3000;
@@ -4793,35 +4847,63 @@ async function probeMcpServerReachability(
 }
 
 /**
- * Assemble the MCP preflight input for the `POST /api/runs` gate (Issue #89 3A).
- *
- * Returns `null` when MCP is not wired or the graph references no MCP step, so the gate is a
- * no-op for every pre-#89 graph. The baseline is the last run's frozen `mcp_snapshot` for this
- * graph; when none exists the current state doubles as baseline (no phantom drift).
+ * The assembled inputs for both halves of the `POST /api/runs` MCP gate: deterministic
+ * `kind:'mcp'` steps (availability + structural drift against the frozen snapshot) and
+ * `kind:'skill'` dynamic server mounts (availability only — a whole-server mount has no frozen
+ * per-tool schema, so a `toolListHash` change never blocks).
  */
-async function loadMcpPreflightInput(
+interface LoadedMcpPreflight {
+  deterministic: McpPreflightInput | null;
+  agentic: McpAgenticPreflightInput | null;
+}
+
+/**
+ * Assemble the MCP preflight input for the `POST /api/runs` gate (Issue #89 3A / Issue #93).
+ *
+ * Returns `null` when MCP is not wired or the graph references no MCP step or mount, so the gate
+ * is a no-op for every graph without MCP. The baseline is the last run's frozen `mcp_snapshot`
+ * for this graph; when none exists the current state doubles as baseline (no phantom drift).
+ */
+export async function loadMcpPreflightInput(
   deps: Dependencies,
   graph: GraphIR,
-): Promise<McpPreflightInput | null> {
+): Promise<LoadedMcpPreflight | null> {
   const store = deps.mcpServerStore;
   const catalog = deps.mcpCatalog;
   if (store === undefined || catalog === undefined) return null;
 
   const steps: McpPreflightStep[] = [];
+  const mounts: McpPreflightServerMount[] = [];
   for (const node of graph.nodes) {
-    if (node.nodeType !== 'step' || node.kind !== 'mcp' || node.mcp === undefined) continue;
-    steps.push({
-      nodeId: node.id,
-      nodeLabel: node.label,
-      serverId: node.mcp.serverId,
-      toolName: node.mcp.toolName,
-      arguments: node.mcp.arguments ?? {},
-    });
+    if (node.nodeType !== 'step') continue;
+    if (node.kind === 'mcp' && node.mcp !== undefined) {
+      steps.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        serverId: node.mcp.serverId,
+        toolName: node.mcp.toolName,
+        arguments: node.mcp.arguments ?? {},
+      });
+      continue;
+    }
+    // Issue #93: a skill step's dynamic mounts are availability-checked, never drift-checked.
+    if (node.kind === 'skill' && node.mcpServers !== undefined && node.mcpServers.length > 0) {
+      for (const mount of node.mcpServers) {
+        mounts.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          serverId: mount.serverId,
+          ...(mount.allowedTools === undefined ? {} : { allowedTools: [...mount.allowedTools] }),
+        });
+      }
+    }
   }
-  if (steps.length === 0) return null;
+  if (steps.length === 0 && mounts.length === 0) return null;
 
   const workspaceId = deps.config.workspaceId;
-  const serverIds = [...new Set(steps.map((step) => step.serverId))];
+  const serverIds = [
+    ...new Set([...steps.map((step) => step.serverId), ...mounts.map((mount) => mount.serverId)]),
+  ];
   const records = new Map<string, McpServerRecord | null>();
   await Promise.all(
     serverIds.map(async (serverId) => {
@@ -4993,8 +5075,14 @@ async function loadMcpPreflightInput(
     }
   }
 
-  const snapshot = await loadLatestMcpSnapshot(deps, graph.graphId);
-  return { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) };
+  const snapshot = steps.length === 0 ? null : await loadLatestMcpSnapshot(deps, graph.graphId);
+  return {
+    deterministic:
+      steps.length === 0
+        ? null
+        : { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) },
+    agentic: mounts.length === 0 ? null : { mounts, servers },
+  };
 }
 
 /** The most recent run's frozen `mcp_snapshot` for a graph, or null when none exists yet. */
