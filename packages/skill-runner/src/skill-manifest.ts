@@ -117,7 +117,13 @@ interface BlockCursor {
 }
 
 const DELIMITER = '---';
-const KEY_PATTERN = /^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$/;
+/**
+ * Plain keys cover both top-level names and canonical field-path keys (`videos[].link`,
+ * `videos[].link.host`, `videos.link`) so a port's `requiredFields` mapping round-trips the
+ * canonical path spelling from `@secondloop/core`'s type contract.
+ */
+const KEY_PATTERN =
+  /^([A-Za-z_][A-Za-z0-9_-]*(?:\[\])?(?:\.[A-Za-z_][A-Za-z0-9_-]*(?:\[\])?)*)\s*:(.*)$/u;
 const SEQUENCE_ITEM_PATTERN = /^-(?:\s+(.*))?$/;
 
 const MEDIA_KINDS: readonly MediaKind[] = ARTIFACT_TYPES;
@@ -225,15 +231,15 @@ function parseEntries(lines: readonly SourceLine[], filePath: string): Frontmatt
       continue;
     }
 
-    const match = KEY_PATTERN.exec(current.text);
-    if (match === null) {
+    const parsedKey = parseKeyLine(current.text, filePath, current.line);
+    if (parsedKey === null) {
       throw new SkillManifestError(
         `invalid frontmatter line ${JSON.stringify(trimmed)}: expected "key: value"`,
         filePath,
         current.line,
       );
     }
-    const key = match[1] ?? '';
+    const key = parsedKey.key;
     if (seen.has(key)) {
       throw new SkillManifestError(
         `duplicate frontmatter key ${JSON.stringify(key)}`,
@@ -243,7 +249,7 @@ function parseEntries(lines: readonly SourceLine[], filePath: string): Frontmatt
     }
     seen.add(key);
 
-    const rawValue = stripInlineComment(match[2] ?? '').trim();
+    const rawValue = stripInlineComment(parsedKey.rawValue).trim();
     index += 1;
 
     const block: SourceLine[] = [];
@@ -599,6 +605,26 @@ function parseDataType(node: BlockValue, where: string, filePath: string): DataT
   return dataType;
 }
 
+function normalizeRequiredFieldKey(raw: string): string {
+  // Same canonicalization as `normalizeFieldPath` in core's `graph/data-type.ts`.
+  return raw.trim().toLowerCase();
+}
+
+/**
+ * Plain field paths are the parser's unquoted key grammar. Anything else (digit-leading,
+ * spaces, colons, ...) is still a legal core path, so the renderers quote it and the parser
+ * decodes it back byte-for-byte instead of silently rejecting a valid contract.
+ */
+const PLAIN_FIELD_KEY_PATTERN =
+  /^[A-Za-z_][A-Za-z0-9_-]*(?:\[\])?(?:\.[A-Za-z_][A-Za-z0-9_-]*(?:\[\])?)*$/u;
+
+/** Render one `requiredFields` key in a spelling `parseSkillManifest` reads back unchanged. */
+export function formatSkillFieldKey(field: string): string {
+  const trimmed = field.trim();
+  if (trimmed === '') throw new Error('requiredFields key must not be empty');
+  return PLAIN_FIELD_KEY_PATTERN.test(trimmed) ? trimmed : JSON.stringify(trimmed);
+}
+
 function readRequiredFields(
   node: BlockValue,
   where: string,
@@ -607,7 +633,25 @@ function readRequiredFields(
   const scoped = `${where} requiredFields`;
   const mapping = mappingOf(node, scoped, filePath);
   const fields: Record<string, FieldKind> = {};
+  const seen = new Set<string>();
   for (const [field, fieldNode] of mapping) {
+    const fieldKey = field.trim();
+    const normalizedField = normalizeRequiredFieldKey(field);
+    if (fieldKey === '') {
+      throw new SkillManifestError(
+        `${scoped} has an empty field key`,
+        filePath,
+        fieldNode.line,
+      );
+    }
+    if (seen.has(normalizedField)) {
+      throw new SkillManifestError(
+        `${scoped} has duplicate field key ${JSON.stringify(fieldKey)}`,
+        filePath,
+        fieldNode.line,
+      );
+    }
+    seen.add(normalizedField);
     const value = scalarOf(fieldNode, `${scoped} ${JSON.stringify(field)}`, filePath).trim();
     const kind = FIELD_KINDS.find((candidate) => candidate === value);
     if (kind === undefined) {
@@ -617,7 +661,10 @@ function readRequiredFields(
         fieldNode.line,
       );
     }
-    fields[field] = kind;
+    // Keep the operator's spelling so `videos[].likeCount` survives a publish/parse round-trip;
+    // `normalizeRequiredFieldKey` above only governs duplicate detection (core compares paths
+    // case-insensitively too, but it writes the original spelling back).
+    fields[fieldKey] = kind;
   }
   return fields;
 }
@@ -887,7 +934,9 @@ function parseNode(cursor: BlockCursor, filePath: string): BlockValue {
     throw new SkillManifestError('expected a nested block', filePath);
   }
   if (isSequenceLine(first.text)) return parseSequenceNode(cursor, filePath);
-  if (KEY_PATTERN.test(first.text)) return parseMappingNode(cursor, first.indent, filePath);
+  if (parseKeyLine(first.text, filePath, first.line) !== null) {
+    return parseMappingNode(cursor, first.indent, filePath);
+  }
 
   cursor.index += 1;
   return {
@@ -927,7 +976,7 @@ function parseSequenceNode(cursor: BlockCursor, filePath: string): BlockValue {
       continue;
     }
 
-    if (KEY_PATTERN.test(rest)) {
+    if (parseKeyLine(rest, filePath, line.line) !== null) {
       items.push(
         parseMappingNode(cursor, contentIndent, filePath, { text: rest, line: line.line }),
       );
@@ -955,15 +1004,15 @@ function parseMappingNode(
   const firstLine = inlineFirst?.line ?? cursor.lines[cursor.index]?.line ?? 1;
 
   const readEntry = (text: string, entryLine: number): void => {
-    const match = KEY_PATTERN.exec(text);
-    if (match === null) {
+    const parsedKey = parseKeyLine(text, filePath, entryLine);
+    if (parsedKey === null) {
       throw new SkillManifestError(
         `invalid frontmatter line ${JSON.stringify(text)}: expected "key: value"`,
         filePath,
         entryLine,
       );
     }
-    const key = match[1] ?? '';
+    const key = parsedKey.key;
     if (mapping.has(key)) {
       throw new SkillManifestError(
         `duplicate frontmatter key ${JSON.stringify(key)}`,
@@ -972,7 +1021,7 @@ function parseMappingNode(
       );
     }
 
-    const raw = stripInlineComment(match[2] ?? '').trim();
+    const raw = stripInlineComment(parsedKey.rawValue).trim();
     if (raw !== '') {
       mapping.set(key, {
         scalar: parseScalar(raw, filePath, entryLine),
@@ -1009,6 +1058,48 @@ function parseMappingNode(
   }
 
   return { scalar: null, mapping, sequence: null, line: firstLine };
+}
+
+interface ParsedKeyLine {
+  readonly key: string;
+  readonly rawValue: string;
+}
+
+/**
+ * Split one `key: value` line into its key and raw value. Plain keys may be canonical field
+ * paths; keys wrapped in `"…"` or `'…'` are decoded with the same scalar grammar as values so
+ * a serializer can quote a path that would otherwise be ambiguous.
+ */
+function parseKeyLine(text: string, filePath: string, line: number): ParsedKeyLine | null {
+  const first = text[0];
+  if (first === '"' || first === "'") {
+    let end = 1;
+    let closed = false;
+    for (; end < text.length; end += 1) {
+      const char = text[end] ?? '';
+      if (first === '"' && char === '\\') {
+        end += 1;
+        continue;
+      }
+      if (char === first) {
+        if (first === "'" && text[end + 1] === "'") {
+          end += 1;
+          continue;
+        }
+        closed = true;
+        break;
+      }
+    }
+    if (!closed) return null;
+    const after = text.slice(end + 1).trimStart();
+    if (!after.startsWith(':')) return null;
+    const key = parseScalar(text.slice(0, end + 1), filePath, line);
+    if (key.trim() === '') return null;
+    return { key, rawValue: after.slice(1) };
+  }
+  const match = KEY_PATTERN.exec(text);
+  if (match === null) return null;
+  return { key: match[1] ?? '', rawValue: match[2] ?? '' };
 }
 
 function emptyNode(line: number): BlockValue {

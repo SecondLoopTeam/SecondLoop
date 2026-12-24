@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { BROWSER_TOOL_NAMES } from '@secondloop/core';
 import {
+  formatSkillFieldKey,
   loadSkillManifest,
   mergeConfigDefaults,
   parseSkillManifest,
@@ -637,5 +638,190 @@ describe('parseSkillManifest role block rejection (Issue #51 F3-A)', () => {
     expect(() => parseSkillManifest(raw, FILE)).toThrowError(
       /SKILL\.md:4: frontmatter key "role" must be a scalar, not a sequence or a nested block/,
     );
+  });
+});
+
+describe('requiredFields field-path keys (Issue #83 field contract)', () => {
+  it('parses unquoted path keys, dotted nested paths and quoted keys', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: writer',
+          'description: Writes a note',
+          'inputs:',
+          '  - slot: upstream',
+          '    label: Upstream',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        videos[].link: string',
+          '        videos[].likes: number',
+          '        videos.link.host: string',
+          '        videos.link: string',
+          '        "videos[].author.name": string',
+          "        'videos[].cover.url': string",
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.inputs[0]?.dataType.requiredFields).toEqual({
+      'videos[].link': 'string',
+      'videos[].likes': 'number',
+      'videos.link.host': 'string',
+      'videos.link': 'string',
+      'videos[].author.name': 'string',
+      'videos[].cover.url': 'string',
+    });
+  });
+
+  it('preserves original requiredFields spelling while normalizing for duplicate detection', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: writer',
+          'description: Writes a note',
+          'outputs:',
+          '  - slot: table',
+          '    label: Table',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        " Videos[].Link ": string',
+          '        "videos[].likes": number',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'Videos[].Link': 'string',
+      'videos[].likes': 'number',
+    });
+  });
+
+  it('reads quoted non-identifier core paths and Chinese nested blocks unchanged', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: 中文技能',
+          'description: 中文说明',
+          'outputs:',
+          '  - slot: 表格',
+          '    label: "中文表格"',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        "2024.title": string',
+          '        "foo bar": string',
+          '        "视频[].链接": string',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      '2024.title': 'string',
+      'foo bar': 'string',
+      '视频[].链接': 'string',
+    });
+  });
+
+  it('rejects malformed field paths and unterminated quoted keys', () => {
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        videos[.link: string'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/invalid frontmatter line|requiredFields/);
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        "unterminated: string'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/invalid frontmatter line|requiredFields|unterminated/);
+  });
+
+  it('rejects requiredFields keys that collide after normalization', () => {
+    expect(() =>
+      parseSkillManifest(
+        manifest(
+          ['name: a', 'description: b', 'outputs:', '  - slot: t', '    label: T', '    required: true', '    dataType:', '      media: json', '      cardinality: single', '      requiredFields:', '        Title: string', '        title: number'].join('\n'),
+        ),
+        FILE,
+      ),
+    ).toThrowError(/duplicate field key/);
+  });
+
+  it('rejects empty keys and round-trips colon/quote keys through formatSkillFieldKey', () => {
+    expect(() => formatSkillFieldKey('')).toThrowError(/must not be empty/);
+    const rendered = manifest(
+      [
+        'name: writer',
+        'description: Writes a note',
+        'outputs:',
+        '  - slot: table',
+        '    label: Table',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '      requiredFields:',
+        `        ${formatSkillFieldKey('a:b')}: string`,
+        `        ${formatSkillFieldKey('a"b')}: string`,
+      ].join('\n'),
+    );
+    const parsed = parseSkillManifest(rendered, FILE);
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'a:b': 'string',
+      'a"b': 'string',
+    });
+  });
+
+  it('parses the exact text renderPorts emits for path-key requiredFields', () => {
+    // Mirrors `apps/selfhost-server/src/skill-package.ts`'s `renderPorts` output for a port
+    // whose contract carries canonical field paths.
+    const rendered = manifest(
+      [
+        'name: writer',
+        'description: "Writes a note"',
+        'role: business',
+        'executionTier: agentic',
+        'inputs: []',
+        'outputs:',
+        '  - slot: table',
+        '    label: "Table"',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '      requiredFields:',
+        '        videos[].link: string',
+        '        videos[].likes: number',
+      ].join('\n'),
+    );
+
+    const parsed = parseSkillManifest(rendered, FILE);
+    expect(parsed.frontmatter.outputs).toEqual([
+      {
+        slot: 'table',
+        label: 'Table',
+        required: true,
+        dataType: {
+          media: 'json',
+          cardinality: 'single',
+          requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+        },
+      },
+    ]);
   });
 });

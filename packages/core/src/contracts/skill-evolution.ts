@@ -200,6 +200,12 @@ export interface SkillRunSignals {
   aborted: boolean;
   /** The failure looks like upstream/external noise (network 5xx, rate limit) rather than the skill. */
   externalNoise: boolean;
+  /**
+   * The failure is a non-skill infrastructure fault (model provider/runtime unavailable,
+   * container OOM/start failure, browser/CDP crash). Unlike recoverable upstream noise, this
+   * is never evidence about the skill even when a tool call surfaced it.
+   */
+  nonSkillFailure?: boolean;
   /** The summary carried `repeatedMechanicalOpsHint`. */
   repeatedMechanicalOps: boolean;
   /**

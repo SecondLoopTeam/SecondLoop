@@ -304,7 +304,12 @@ interface HarnessOptions {
    */
   draftGraph?: GraphIR;
   /** Extra evidence rows, for two attempts of one node competing for the evolution claim. */
-  extraInsights?: Array<{ attempt: number; triggerReason?: string; failingTool?: string }>;
+  extraInsights?: Array<{
+    attempt: number;
+    triggerReason?: string;
+    failingTool?: string;
+    outcome?: 'failed' | 'succeeded' | 'timed_out' | 'stalled_resumed';
+  }>;
   /**
    * Per-item evidence rows (Issue #52 stage B review P0-3): two items of one node both record
    * attempt 1, so each needs its own `skill_run_insights` row keyed by the item.
@@ -408,8 +413,8 @@ async function withEvolveHarness(
         skillId: 'writer',
         skillVersion: '1.0.0',
         variantId: 's-1-variant',
-        outcome: 'failed',
-        triggerReason: 'tool_error',
+        outcome: 'succeeded',
+        triggerReason: 'repeated_mechanical_ops',
         summary: {
           version: 1,
           steps: [
@@ -418,8 +423,8 @@ async function withEvolveHarness(
           retries: 1,
         },
         signals: {
-          outcome: 'failed',
-          hasToolError: true,
+          outcome: 'succeeded',
+          hasToolError: false,
           hasScriptErrorOrTimeout: false,
           hadStall: false,
           hadTakeoverOrHint: false,
@@ -431,6 +436,7 @@ async function withEvolveHarness(
       });
     }
     for (const extra of options.extraInsights ?? []) {
+      const extraOutcome = extra.outcome ?? 'failed';
       await db.insert(skillRunInsights).values({
         id: `sri:${runId}:${nodeId}:${String(extra.attempt)}`,
         workspaceId: 'ws-1',
@@ -440,8 +446,10 @@ async function withEvolveHarness(
         skillId: 'writer',
         skillVersion: '1.0.0',
         variantId: 's-1-variant',
-        outcome: 'failed',
-        triggerReason: extra.triggerReason ?? 'tool_error',
+        outcome: extraOutcome,
+        triggerReason:
+          extra.triggerReason ??
+          (extraOutcome === 'failed' ? 'tool_error' : 'repeated_mechanical_ops'),
         summary: {
           version: 1,
           steps: [
@@ -455,8 +463,8 @@ async function withEvolveHarness(
           retries: 1,
         },
         signals: {
-          outcome: 'failed',
-          hasToolError: true,
+          outcome: extraOutcome,
+          hasToolError: extraOutcome === 'failed',
           hasScriptErrorOrTimeout: false,
           hadStall: false,
           hadTakeoverOrHint: false,
@@ -503,7 +511,11 @@ describe('skill evolution engine', () => {
     const log = vi.spyOn(console, 'info').mockImplementation(() => {});
     const runnerCalls: SkillSelfTestRequest[] = [];
     await withEvolveHarness(
-      { replies: [candidateReply()], selfTestRunner: okRunner(runnerCalls) },
+      {
+        replies: [candidateReply()],
+        selfTestRunner: okRunner(runnerCalls),
+        insightOutcome: 'succeeded',
+      },
       async ({ deps, workbench, llmCalls, db, request }) => {
         const result = await executeSkillEvolution(deps, request, {
           selfTestRunner: okRunner(runnerCalls),
@@ -541,6 +553,34 @@ describe('skill evolution engine', () => {
       },
     );
   });
+
+  it.each(['failed', 'timed_out'] as const)(
+    'stages a %s-derived candidate as pending without overriding the draft or recording a runtime override',
+    async (insightOutcome) => {
+      await withEvolveHarness(
+        { replies: [candidateReply()], insightOutcome },
+        async ({ deps, workbench, db, request }) => {
+          const result = await executeSkillEvolution(deps, request, {
+            selfTestRunner: okRunner(),
+          });
+          expect(result.status).toBe('pending');
+          expect(result.proposalId).toBeDefined();
+
+          const draft = await workbench.load('ws-1', 'g-1');
+          expect(draft?.revision).toBe(1);
+          const node = draft?.graph.nodes.find((entry) => entry.id === 's-1') as StepNode;
+          expect(node.skillRef?.variant?.skillMarkdown).toBe(PREVIOUS_MARKDOWN);
+          expect(node.skillRef?.variant?.scripts).toEqual({});
+
+          const proposalRows = await db.select().from(skillEvolutionProposals);
+          expect(proposalRows).toHaveLength(1);
+          expect(proposalRows[0]?.status).toBe('pending');
+          expect(await loadRunNodeVariantOverride(db, 'run-1', 's-1')).toBeNull();
+          expect(await db.select().from(runNodeVariantOverrides)).toHaveLength(0);
+        },
+      );
+    },
+  );
 
   it('evolves a browser-agent variant auto-derived from the real SKILL.md (Issue #51 F1-C1)', async () => {
     const log = vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -598,6 +638,7 @@ describe('skill evolution engine', () => {
           }),
         ],
         selfTestRunner: okRunner(),
+        insightOutcome: 'succeeded',
       },
       async ({ deps, llmCalls, request }) => {
         const result = await executeSkillEvolution(deps, request, {
@@ -657,6 +698,7 @@ describe('skill evolution engine', () => {
     await withEvolveHarness(
       {
         blackboardEntries: { format: 'json', platform: 'douyin' },
+        insightOutcome: 'succeeded',
         replies: [
           candidateReply({
             skillMarkdown: `${PROPOSED_MARKDOWN}\n\n输出 report.json；字段 token: string。`,
@@ -735,6 +777,7 @@ describe('skill evolution engine', () => {
     const runnerCalls: SkillSelfTestRequest[] = [];
     await withEvolveHarness(
       {
+        insightOutcome: 'succeeded',
         replies: [
           candidateReply({ scripts: { 'collect.mjs': 'function (' } }),
           candidateReply({ scripts: { 'collect.mjs': "process.stdout.write('fixed');" } }),
@@ -822,6 +865,7 @@ describe('skill evolution engine', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     await withEvolveHarness(
       {
+        insightOutcome: 'succeeded',
         replies: [
           candidateReply({ scripts: { 'collect.mjs': 'function (' } }),
           candidateReply({ scripts: { 'collect.mjs': 'a'.repeat(128 * 1024 + 1) } }),
@@ -955,7 +999,7 @@ describe('skill evolution engine', () => {
   it('is idempotent for a duplicate trigger of the same attempt', async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     await withEvolveHarness(
-      { replies: [candidateReply()] },
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
       async ({ deps, workbench, llmCalls, db, request }) => {
         const first = await executeSkillEvolution(deps, request, {
           selfTestRunner: okRunner(),
@@ -1138,6 +1182,7 @@ describe('skill evolution engine', () => {
     await withEvolveHarness(
       {
         blackboardEntries: { accountName: 'acme-one-time-account-9' },
+        insightOutcome: 'succeeded',
         replies: [
           candidateReply({
             skillMarkdown: `${PROPOSED_MARKDOWN}\n\nAccount: acme-one-time-account-9`,
@@ -1246,7 +1291,8 @@ describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)',
     await withEvolveHarness(
       {
         replies: [candidateReply()],
-        extraInsights: [{ attempt: 2 }],
+        insightOutcome: 'succeeded',
+        extraInsights: [{ attempt: 2, outcome: 'succeeded' }],
       },
       async ({ deps, workbench, llmCalls, db, request }) => {
         // Both items of the same node finished at almost the same moment and each asked for
@@ -1310,8 +1356,16 @@ describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)',
     await withEvolveHarness(
       {
         replies,
+        insightOutcome: 'succeeded',
         // A different failing tool is a new boundary, so this attempt is not deduplicated.
-        extraInsights: [{ attempt: 2, triggerReason: 'script_error', failingTool: 'run_script' }],
+        extraInsights: [
+          {
+            attempt: 2,
+            outcome: 'stalled_resumed',
+            triggerReason: 'script_error',
+            failingTool: 'run_script',
+          },
+        ],
       },
       async ({ deps, workbench, llmCalls, db, request }) => {
         const results = await Promise.all([
@@ -1401,7 +1455,7 @@ describe('hot inheritance and the single-writer merge gate (Issue #52 stage B)',
   it('is idempotent on replay: the second delivery writes nothing again', async () => {
     vi.spyOn(console, 'info').mockImplementation(() => {});
     await withEvolveHarness(
-      { replies: [candidateReply()] },
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
       async ({ deps, workbench, db, request }) => {
         const first = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
         const revisionAfterFirst = (await workbench.load('ws-1', 'g-1'))?.revision;
@@ -1433,6 +1487,7 @@ describe('per-item evolution identities (P0-3, P1-1)', () => {
         replies: [candidateReply()],
         itemInsights: ['e1', 'e2'],
         selfTestRunner: okRunner(),
+        insightOutcome: 'succeeded',
       },
       async ({ deps, db, request }) => {
         // Hold the lease ourselves so both items are forced through the parking path.
@@ -1474,6 +1529,7 @@ describe('per-item evolution identities (P0-3, P1-1)', () => {
         replies: [candidateReply()],
         itemInsights: ['e1', 'e2'],
         selfTestRunner: okRunner(),
+        insightOutcome: 'succeeded',
       },
       async ({ deps, db, request }) => {
         // Both items are answerable at once because each has its own insights row; the
@@ -1548,7 +1604,9 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
   }
 
   it('records a running attempt before the model and an applied terminal attempt', async () => {
-    await withEvolveHarness({ replies: [candidateReply()] }, async ({ deps, db, request }) => {
+    await withEvolveHarness(
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
+      async ({ deps, db, request }) => {
       const original = deps.llmGateway.invokeFastNode.bind(deps.llmGateway);
       let seen: string | undefined;
       deps.llmGateway.invokeFastNode = async (params) => {
@@ -1698,7 +1756,7 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
       const fp = nodeFingerprint(graphWith(previousPackage()));
       await insertAppliedUnread(db, { id: 'sep-unread-failure', fingerprint: fp });
       const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
-      expect(result.status).toBe('applied');
+      expect(result.status).toBe('pending');
       expect(llmCalls).toHaveLength(1);
     });
   });
@@ -1748,7 +1806,7 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
         startedAt: new Date(Date.now() - 60_000),
       });
       const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
-      expect(result.status).toBe('applied');
+      expect(result.status).toBe('pending');
       expect(llmCalls).toHaveLength(1);
     });
   });
@@ -1899,7 +1957,7 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
         });
       }
       const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
-      expect(result.status).toBe('applied');
+      expect(result.status).toBe('pending');
       expect(llmCalls).toHaveLength(1);
     });
   });
@@ -1917,6 +1975,7 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
           replies: [candidateReply()],
           runId: 'run-replay',
           workdirRoot: root,
+          insightOutcome: 'succeeded',
         },
         async ({ deps, db, request }) => {
           const result = await executeSkillEvolution(deps, request, {
@@ -1957,7 +2016,7 @@ describe('attempts lifecycle and entry guards (Issue #68)', () => {
       },
     };
     await withEvolveHarness(
-      { replies: [candidateReply()] },
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
       async ({ deps, db, request }) => {
         const result = await executeSkillEvolution(deps, request, { selfTestRunner: runner });
         expect(result.status).toBe('applied');
