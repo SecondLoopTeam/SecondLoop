@@ -2386,6 +2386,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       if (handle !== null) return existing;
       sessions.delete(identity);
       plainEnvByJob.delete(identity);
+      options.clearAuthWallAdjudicatorSession?.(existing.sessionId);
     }
     const inFlight = creating.get(identity);
     if (inFlight !== undefined) return inFlight;
@@ -4385,36 +4386,22 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       1,
       options.authWallVisionTimeoutMs ?? AUTH_WALL_VISION_TIMEOUT_MS,
     );
-    // P1-2: reserve budget/throttle synchronously, before the first await. A reservation
-    // is rolled back when no model call happens (screenshot failure, cache/in-flight hit).
     const stepKey = `${claims.workspaceId}|${claims.runId}|${claims.nodeId}|${claims.itemKey ?? ''}|${claims.attempt}`;
     const stepCalls = (session.authWallVisionStepCalls ??= new Map());
     const stepCount = stepCalls.get(stepKey) ?? 0;
     const totalCalls = session.authWallVisionTotalCalls ?? 0;
-    if (stepCount >= AUTH_WALL_VISION_MAX_PER_STEP || totalCalls >= AUTH_WALL_VISION_MAX_PER_SESSION) {
-      return skipped('budget', 'budget');
-    }
     const normalizedUrl = normalizeAuthWallAdjudicationUrl(url) || url;
     const now = Date.now();
     const lastByUrl = (session.authWallVisionLastAtByUrl ??= new Map());
     const previousLastAt = lastByUrl.get(normalizedUrl);
-    if (previousLastAt !== undefined && now - previousLastAt < AUTH_WALL_VISION_MIN_INTERVAL_MS) {
-      return skipped('budget', 'budget');
-    }
-    stepCalls.set(stepKey, stepCount + 1);
-    session.authWallVisionTotalCalls = totalCalls + 1;
-    lastByUrl.set(normalizedUrl, now);
-    const releaseReservation = (): void => {
-      const currentStep = stepCalls.get(stepKey) ?? 1;
-      if (currentStep <= 1) stepCalls.delete(stepKey);
-      else stepCalls.set(stepKey, currentStep - 1);
-      const currentTotal = session.authWallVisionTotalCalls ?? 1;
-      session.authWallVisionTotalCalls = Math.max(0, currentTotal - 1);
-      if (lastByUrl.get(normalizedUrl) === now) {
-        if (previousLastAt === undefined) lastByUrl.delete(normalizedUrl);
-        else lastByUrl.set(normalizedUrl, previousLastAt);
-      }
-    };
+    const stepBudgetExhausted =
+      stepCount >= AUTH_WALL_VISION_MAX_PER_STEP ||
+      totalCalls >= AUTH_WALL_VISION_MAX_PER_SESSION;
+    const urlThrottled =
+      previousLastAt !== undefined && now - previousLastAt < AUTH_WALL_VISION_MIN_INTERVAL_MS;
+    const cache = (session.authWallVisionCache ??= new Map());
+    const hashScreenshot = (base64: string): string =>
+      createHash('sha256').update(base64).digest('hex').slice(0, 16);
 
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -4431,14 +4418,50 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       void work.catch(() => undefined);
       return await Promise.race([work, timeoutPromise]);
     };
+    const captureScreenshot = async (): Promise<{ base64: string; mimeType: string }> => {
+      const screenshotWork = Promise.resolve().then(() =>
+        extras.screenshotForAdjudication!.call(provider, session.sessionId),
+      );
+      return await withTimeout(screenshotWork);
+    };
 
     try {
+      // P2-1: budget/throttle-blocked repeats still probe the `(url, screenshotHash)` cache
+      // before reporting `budget`, matching the adjudicator's cache-before-budget semantics and
+      // avoiding overwriting persisted vision evidence with a spurious budget state.
+      if (stepBudgetExhausted || urlThrottled) {
+        try {
+          const shot = await captureScreenshot();
+          if (typeof shot.base64 === 'string' && shot.base64 !== '') {
+            const screenshotHash = hashScreenshot(shot.base64);
+            const cached = cache.get(`${normalizedUrl}\u0000${screenshotHash}`);
+            if (cached !== undefined) return { ...cached, cached: true };
+          }
+        } catch {
+          // Cache-only probe; the budget verdict stands when the screenshot/cache misses.
+        }
+        return skipped('budget', 'budget');
+      }
+      // P1-2: reserve budget/throttle synchronously, before the first await. A reservation
+      // is rolled back when no model call happens (screenshot failure, cache/in-flight hit).
+      stepCalls.set(stepKey, stepCount + 1);
+      session.authWallVisionTotalCalls = totalCalls + 1;
+      lastByUrl.set(normalizedUrl, now);
+      const releaseReservation = (): void => {
+        const currentStep = stepCalls.get(stepKey) ?? 1;
+        if (currentStep <= 1) stepCalls.delete(stepKey);
+        else stepCalls.set(stepKey, currentStep - 1);
+        const currentTotal = session.authWallVisionTotalCalls ?? 1;
+        session.authWallVisionTotalCalls = Math.max(0, currentTotal - 1);
+        if (lastByUrl.get(normalizedUrl) === now) {
+          if (previousLastAt === undefined) lastByUrl.delete(normalizedUrl);
+          else lastByUrl.set(normalizedUrl, previousLastAt);
+        }
+      };
+
       let screenshot: { base64: string; mimeType: string };
       try {
-        const screenshotWork = Promise.resolve().then(() =>
-          extras.screenshotForAdjudication!.call(provider, session.sessionId),
-        );
-        screenshot = await withTimeout(screenshotWork);
+        screenshot = await captureScreenshot();
       } catch (error) {
         releaseReservation();
         return {
@@ -4450,11 +4473,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         releaseReservation();
         return skipped('error', 'other');
       }
-      const screenshotHash = createHash('sha256')
-        .update(screenshot.base64)
-        .digest('hex')
-        .slice(0, 16);
-      const cache = (session.authWallVisionCache ??= new Map());
+      const screenshotHash = hashScreenshot(screenshot.base64);
       const cacheKey = `${normalizedUrl}\u0000${screenshotHash}`;
       const cached = cache.get(cacheKey);
       if (cached !== undefined) {

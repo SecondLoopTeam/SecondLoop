@@ -2206,6 +2206,8 @@ export function detectObstructionOverlayInPage(input?: {
       parts.push(String(element.getAttribute?.('src') ?? ''));
       parts.push(String(element.getAttribute?.('name') ?? ''));
       parts.push(String(element.getAttribute?.('placeholder') ?? ''));
+      parts.push(String(element.getAttribute?.('type') ?? ''));
+      parts.push(String(element.getAttribute?.('autocomplete') ?? ''));
       parts.push(String(element.getAttribute?.('data-testid') ?? ''));
     } catch {
       // Ignore attribute-access failures.
@@ -2712,11 +2714,32 @@ export function locateAuthWallDismissControlInPage(options?: {
       parts.push(String(element.id ?? ''));
       parts.push(String(element.getAttribute?.('aria-label') ?? ''));
       parts.push(String(element.getAttribute?.('title') ?? ''));
+      parts.push(String(element.getAttribute?.('alt') ?? ''));
+      parts.push(String(element.getAttribute?.('src') ?? ''));
+      parts.push(String(element.getAttribute?.('name') ?? ''));
+      parts.push(String(element.getAttribute?.('placeholder') ?? ''));
+      parts.push(String(element.getAttribute?.('type') ?? ''));
+      parts.push(String(element.getAttribute?.('autocomplete') ?? ''));
+      parts.push(String(element.getAttribute?.('data-testid') ?? ''));
     } catch {
       // Ignore attribute-access failures.
     }
     return parts.join(' ').toLowerCase();
   };
+  // P1-1: align auth-field haystack with `detectAuthWall` (name/placeholder/autocomplete included).
+  const haystackOfField = (element: any): string =>
+    [
+      element.getAttribute?.('type'),
+      element.getAttribute?.('name'),
+      element.getAttribute?.('id'),
+      element.getAttribute?.('placeholder'),
+      element.getAttribute?.('aria-label'),
+      element.getAttribute?.('autocomplete'),
+      element.getAttribute?.('title'),
+    ]
+      .filter((value) => value !== null && value !== undefined)
+      .join(' ')
+      .toLowerCase();
   // A nested floating sub-banner / promo / notice inside the modal: its own `×` must not close
   // the parent login overlay.
   const NESTED_BANNER =
@@ -2724,6 +2747,109 @@ export function locateAuthWallDismissControlInPage(options?: {
   const QR_KEYWORD = /qrcode|qr-code|qr_code|login-qr|scan-?login|扫码|二维码/;
   const SSO_PATTERN =
     /使用\s*(?:google|apple|github|微信|wechat|qq|企业|sso|飞书|钉钉|支付宝)|continue with|sign\s?in with|log\s?in with|单点登录|一键登录|企业登录|oauth/i;
+  const NON_TEXT_INPUT_TYPES = new Set([
+    'hidden',
+    'checkbox',
+    'radio',
+    'submit',
+    'button',
+    'reset',
+    'file',
+    'image',
+    'range',
+    'color',
+    'date',
+    'datetime-local',
+    'month',
+    'week',
+    'time',
+  ]);
+  const hasGetCodeControl = (root: any): boolean =>
+    qsa(
+      root,
+      'button, a, [role="button"], input[type="button"], input[type="submit"], span, div',
+    ).some((el) => {
+      if (!isVisible(el)) return false;
+      const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${String(
+        el.getAttribute?.('aria-label') ?? '',
+      )}`.toLowerCase();
+      if (label.length > 80) return false;
+      return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
+        label,
+      );
+    });
+  // P1-1 / P1-2: fail closed on every real auth/verification surface, both on the candidate
+  // itself and on any containing overlay/dialog ancestor.
+  const hasAuthControlIn = (root: any): boolean => {
+    if (String(root.getAttribute?.('aria-modal') ?? '') === 'true') return true;
+    const hay = `${haystackOf(root)} ${(textOf(root) || '').toLowerCase()}`;
+    if (
+      /captcha|geetest|verifycenter|verify-?(?:box|slider|widget)|人机验证|安全验证|滑动验证|拖动滑块|滑块|扫码登录|扫码.{0,4}登录/.test(
+        hay,
+      )
+    ) {
+      return true;
+    }
+    if (
+      qsa(
+        root,
+        'input[type="password"], input[name*="password"], input[autocomplete="current-password"], input[type="tel"]',
+      ).some(isVisible)
+    ) {
+      return true;
+    }
+    if (
+      qsa(root, 'canvas, svg, img, [class], [id], [data-testid]').some(
+        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
+      )
+    ) {
+      return true;
+    }
+    const hasSso =
+      qsa(root, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
+        (el) =>
+          isVisible(el) &&
+          SSO_PATTERN.test(
+            `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase(),
+          ),
+      ) ||
+      qsa(root, 'iframe').some(
+        (fr) =>
+          isVisible(fr) &&
+          /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline|captcha|geetest|recaptcha|hcaptcha|turnstile|verifycenter|challenge/.test(
+            String(fr.getAttribute?.('src') ?? '').toLowerCase(),
+          ),
+      );
+    if (hasSso) return true;
+    let hasVisiblePhone = false;
+    let hasVisibleSms = false;
+    for (const field of qsa(root, 'input, textarea')) {
+      if (!isVisible(field)) continue;
+      const fieldTag = String(field.tagName ?? '').toLowerCase();
+      const fieldType = String(field.getAttribute?.('type') ?? '').toLowerCase();
+      if (
+        fieldTag === 'input' &&
+        (NON_TEXT_INPUT_TYPES.has(fieldType) || fieldType === 'search')
+      ) {
+        continue;
+      }
+      const fieldHay = haystackOfField(field);
+      if (/搜索|search/.test(fieldHay)) continue;
+      const isPhoneField =
+        fieldType === 'tel' ||
+        /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
+          fieldHay,
+        );
+      const isSmsField =
+        /one-time-code/.test(fieldHay) ||
+        /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
+          fieldHay,
+        );
+      if (isPhoneField && !isSmsField) hasVisiblePhone = true;
+      if (isSmsField && !isPhoneField) hasVisibleSms = true;
+    }
+    return hasVisiblePhone && (hasVisibleSms || hasGetCodeControl(root));
+  };
   const sameLayer = (control: any, container: any): boolean => {
     let node = control.parentElement;
     let guard = 0;
@@ -2738,12 +2864,21 @@ export function locateAuthWallDismissControlInPage(options?: {
     }
     return true;
   };
+  // P1-2 (B1 regression): the default path must keep the original B1 scan scope; promo/guide
+  // selectors are only considered in obstruction mode, after the same ancestor auth check.
   const scanned = qsa(
     doc,
-    '[role="dialog"], [role="alertdialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"],[class*="popup"],[class*="promo"],[class*="advert"],[class*="banner"],[class*="guide"],[class*="notice"],[class*="float"],[class*="toast"]',
+    allowObstruction
+      ? '[role="dialog"], [role="alertdialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"],[class*="popup"],[class*="promo"],[class*="advert"],[class*="banner"],[class*="guide"],[class*="notice"],[class*="float"],[class*="toast"]'
+      : '[role="dialog"], dialog, [class*="modal"],[class*="dialog"],[class*="login"],[class*="signin"],[class*="passport"],[class*="overlay"],[class*="mask"]',
   );
+  const obstructionScanned: any[] = [];
   const containers: any[] = [];
-  for (const el of [...qsa(doc, '[data-sl-obstruction="1"]'), ...scanned]) {
+  for (const el of [
+    ...qsa(doc, '[data-sl-obstruction="1"]'),
+    ...scanned,
+    ...obstructionScanned,
+  ]) {
     if (!containers.includes(el)) containers.push(el);
   }
   let sawStrong = false;
@@ -2763,100 +2898,47 @@ export function locateAuthWallDismissControlInPage(options?: {
       style !== null && (style.position === 'fixed' || style.position === 'absolute');
     const looksDialog =
       role === 'dialog' || role === 'alertdialog' || tagName === 'dialog';
-    const looksOverlay =
-      /modal|dialog|overlay|mask|popup|passport|promo|advert|banner|guide|notice|float|toast/.test(
-        haystackOf(container),
-      );
+    const looksOverlay = allowObstruction
+      ? /modal|dialog|overlay|mask|popup|passport|promo|advert|banner|guide|notice|float|toast/.test(
+          haystackOf(container),
+        )
+      : /modal|dialog|overlay|mask|popup|passport/.test(haystackOf(container));
     const taggedObstruction =
       allowObstruction && String(container.getAttribute?.('data-sl-obstruction') ?? '') === '1';
     const isOverlay = taggedObstruction || looksDialog || looksOverlay || (positioned && zIndex >= 50);
     if (!isOverlay) continue;
-    // Issue #111 P1-3 / #112 P1-4: safe mode must never click a control inside a real auth
+    // Issue #111 P1-3 / #112 P1-4/P1-1: safe mode must never click a control inside a real auth
     // surface — password/QR/SSO/phone+SMS, captcha/slider cues, or an `aria-modal` dialog are skipped.
-    if (safeMode) {
-      if (String(container.getAttribute?.('aria-modal') ?? '') === 'true') continue;
-      const hasVisiblePassword = qsa(
-        container,
-        'input[type="password"], input[name*="password"], input[autocomplete="current-password"]',
-      ).some(isVisible);
-      const hasVisibleQr = qsa(container, 'canvas, svg, img, [class], [id], [data-testid]').some(
-        (el) => isVisible(el) && QR_KEYWORD.test(haystackOf(el)),
-      );
-      const hasVisibleSso =
-        qsa(container, 'button, a, [role="button"], input[type="button"], input[type="submit"]').some(
-          (el) => {
-            if (!isVisible(el)) return false;
-            const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${haystackOf(el)}`.toLowerCase();
-            return SSO_PATTERN.test(label);
-          },
-        ) ||
-        qsa(container, 'iframe').some(
-          (fr) =>
-            isVisible(fr) &&
-            /oauth|sso|passport|accounts\.google|appleid|login\.microsoftonline|captcha|geetest|recaptcha|hcaptcha|turnstile|verifycenter|challenge/.test(
-              String(fr.getAttribute?.('src') ?? '').toLowerCase(),
-            ),
-        );
-      // Issue #112 P1-4: phone/tel + SMS-code (or 获取验证码) is a real auth surface too.
-      const NON_TEXT_TYPES = new Set([
-        'hidden',
-        'checkbox',
-        'radio',
-        'submit',
-        'button',
-        'reset',
-        'file',
-        'image',
-        'range',
-        'color',
-        'date',
-        'datetime-local',
-        'month',
-        'week',
-        'time',
-      ]);
-      let hasVisiblePhone = false;
-      let hasVisibleSms = false;
-      for (const field of qsa(container, 'input, textarea')) {
-        if (!isVisible(field)) continue;
-        const fieldTag = String(field.tagName ?? '').toLowerCase();
-        const fieldType = String(field.getAttribute?.('type') ?? '').toLowerCase();
-        if (fieldTag === 'input' && (NON_TEXT_TYPES.has(fieldType) || fieldType === 'search')) continue;
-        const fieldHay = haystackOf(field);
-        if (/搜索|search/.test(fieldHay)) continue;
-        const isPhoneField =
-          fieldType === 'tel' ||
-          /(?:^|[^a-z])(?:phone|mobile|tel)(?:[^a-z]|$)|手机号?|电话号码?|请输入手机|手机验证/.test(
-            fieldHay,
-          );
-        const isSmsField =
-          /one-time-code/.test(fieldHay) ||
-          /(?:^|[^a-z])(?:otp|sms[_-]?code|verify[_-]?code|verification[_-]?code)(?:[^a-z]|$)|验证码|校验码|动态码/.test(
-            fieldHay,
-          );
-        if (isPhoneField && !isSmsField) hasVisiblePhone = true;
-        if (isSmsField && !isPhoneField) hasVisibleSms = true;
+    if (safeMode && hasAuthControlIn(container)) continue;
+    // Issue #112 P1-2: never select a nested promo/notice child inside a real auth/verification
+    // overlay, even in allowObstruction mode (mirrors detectObstructionOverlayInPage).
+    let blockedByAuthAncestor = false;
+    let ancestor = container.parentElement;
+    let ancestorGuard = 0;
+    while (
+      ancestor !== null &&
+      ancestor !== undefined &&
+      ancestor !== doc.body &&
+      ancestor !== doc.documentElement &&
+      ancestorGuard < 40
+    ) {
+      const ancTag = String(ancestor.tagName ?? '').toLowerCase();
+      const ancRole = String(ancestor.getAttribute?.('role') ?? '').toLowerCase();
+      const ancHay = haystackOf(ancestor);
+      const ancLooksSurface =
+        ancRole === 'dialog' ||
+        ancRole === 'alertdialog' ||
+        ancTag === 'dialog' ||
+        String(ancestor.getAttribute?.('aria-modal') ?? '') === 'true' ||
+        /modal|dialog|overlay|mask|popup|login|signin|passport/.test(ancHay);
+      if (ancLooksSurface && hasAuthControlIn(ancestor)) {
+        blockedByAuthAncestor = true;
+        break;
       }
-      const hasVisibleGetCode = qsa(
-        container,
-        'button, a, [role="button"], input[type="button"], input[type="submit"]',
-      ).some((el) => {
-        if (!isVisible(el)) return false;
-        const label = `${textOf(el)} ${String(el.getAttribute?.('value') ?? '')} ${String(el.getAttribute?.('aria-label') ?? '')}`.toLowerCase();
-        return /获取验证码|发送验证码|获取短信验证码|发送短信验证码|重新获取|获取校验码|get\s?code|send\s?code|send\s?otp|get\s?otp/.test(
-          label,
-        );
-      });
-      const hasVisiblePhoneSms = hasVisiblePhone && (hasVisibleSms || hasVisibleGetCode);
-      const hay = `${haystackOf(container)} ${containerText}`;
-      const hasChallengeCue =
-        /captcha|geetest|verifycenter|verify-?(?:box|slider|widget)|人机验证|安全验证|滑动验证|拖动滑块|滑块|扫码登录|扫码.{0,4}登录/.test(
-          hay,
-        );
-      if (hasVisiblePassword || hasVisibleQr || hasVisibleSso || hasVisiblePhoneSms || hasChallengeCue) {
-        continue;
-      }
+      ancestor = ancestor.parentElement;
+      ancestorGuard += 1;
     }
+    if (blockedByAuthAncestor) continue;
     const controls = qsa(
       container,
       'button, a, [role="button"], span, i, svg, [aria-label], [title], [class*="close"]',

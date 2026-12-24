@@ -1613,7 +1613,7 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
       snapshots: [{ ...BASE_SNAPSHOT, authWall: wall } as SelfhostBrowserSnapshot],
     });
     let calls = 0;
-    const { gateway, checkpoints } = gatewayWithVision({
+    const { gateway, checkpoints, persisted } = gatewayWithVision({
       state,
       adjudicate: async () => {
         calls += 1;
@@ -1631,6 +1631,7 @@ describe('Issue #112 L3b visual adjudication via gateway', () => {
       fakeNow += 1_100;
       await toolText(await callTool(gateway, t, 'browser_click', { selector: '#go' }));
       expect(calls).toBe(1);
+      expect(persisted.at(-1)?.vision?.state).toBe('done');
       expect(checkpoints).toHaveLength(0);
     } finally {
       nowSpy.mockRestore();
@@ -2104,5 +2105,34 @@ describe('Issue #112 review rework P0-2 / P1-2 / P1-3 / P2-1 / P2-7', () => {
       frameUrl: 'https://passport.example.com/login',
     });
     expect(JSON.stringify(seen[0])).not.toContain('secret');
+  });
+});
+
+
+describe('Issue #112 Round2 P2 — session cleanup and vision cache semantics', () => {
+  it('P2-2: ensureSession clears the adjudicator state when the provider session disappeared', async () => {
+    const state = newState({
+      snapshots: [{ ...BASE_SNAPSHOT, authWall: ambiguousWeakIframeWall() } as SelfhostBrowserSnapshot],
+    });
+    const base = fakeProvider(state);
+    const provider = {
+      ...base,
+      async getSession() {
+        return null;
+      },
+    } as BrowserProviderPort;
+    const cleared: string[] = [];
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      clearAuthWallAdjudicatorSession: (sessionId) => {
+        cleared.push(sessionId);
+      },
+    });
+    const t = token(gateway);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    expect(cleared).toHaveLength(0);
+    await toolText(await callTool(gateway, t, 'browser_snapshot'));
+    expect(cleared).toContain('sess-auth');
   });
 });

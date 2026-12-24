@@ -758,3 +758,116 @@ describe('Issue #112 P0-1 obstruction overlay probe + L2 dismiss on real DOM', (
     expect(doc.querySelector('.promo-overlay')).toBeNull();
   });
 });
+
+
+describe('Issue #112 Round2 P1 — phone/SMS safeMode closure and nested promo protection', () => {
+  function round2DismissPage(): AuthWallDismissPage & { clickCalls: number } {
+    const page = {
+      clickCalls: 0,
+      async evaluate<T>(fn: (arg?: unknown) => T, arg?: unknown): Promise<T> {
+        return fn(arg);
+      },
+      locator() {
+        return {
+          first() {
+            return {
+              async click() {
+                page.clickCalls += 1;
+                const target = doc.querySelector('[data-sl-dismiss="1"]');
+                if (target === null) throw new Error('no tagged control');
+                target.click();
+              },
+            };
+          },
+        };
+      },
+    };
+    return page;
+  }
+  const cases: Array<{ name: string; html: string }> = [
+    {
+      name: 'name/placeholder phone + smsCode fields with button 获取验证码',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="text" name="mobile" placeholder="请输入手机号" />' +
+        '<input name="smsCode" placeholder="请输入验证码" />' +
+        '<button>获取验证码</button><button>登录</button></div>',
+    },
+    {
+      name: 'tel phone + verification-code placeholder with span 获取验证码',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="tel" placeholder="手机号" />' +
+        '<input placeholder="请输入验证码" />' +
+        '<span>获取验证码</span><button>登录</button></div>',
+    },
+    {
+      name: 'autocomplete=tel + autocomplete=one-time-code',
+      html:
+        '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<button aria-label="关闭">×</button>' +
+        '<input type="text" autocomplete="tel" />' +
+        '<input type="text" autocomplete="one-time-code" />' +
+        '<button>登录</button></div>',
+    },
+  ];
+
+  for (const fixture of cases) {
+    it(`P1-1: obstruction probe and L2 safeMode never close the real phone+SMS modal (${fixture.name})`, async () => {
+      setHtml(fixture.html);
+      let clicks = 0;
+      for (const close of Array.from(doc.querySelectorAll('[aria-label="关闭"]')) as any[]) {
+        close.addEventListener('click', () => {
+          clicks += 1;
+        });
+      }
+      expect(detectAuthWall('https://example.com/feed')?.signals).toContain('phone-sms-input');
+      expect(detectObstructionOverlayInPage({ url: 'https://example.com/feed' })).toBeNull();
+      expect(locateAuthWallDismissControlInPage({ safeMode: true }).found).toBe(false);
+      expect(
+        locateAuthWallDismissControlInPage({ safeMode: true, allowObstruction: true }).found,
+      ).toBe(false);
+      const page = round2DismissPage();
+      const result = await performAuthWallDismiss(page, { allowObstruction: true });
+      expect(result.attempted).toBe(false);
+      expect(clicks).toBe(0);
+      expect(page.clickCalls).toBe(0);
+    });
+  }
+
+  it('P1-2: default B1 path ignores a nested promo-banner close inside a real password login modal', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button id="x" aria-label="关闭">×</button>登录享优惠</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(locateAuthWallDismissControlInPage().found).toBe(false);
+    expect(locateAuthWallDismissControlInPage({ safeMode: true }).found).toBe(false);
+    expect(clicks).toBe(0);
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+  });
+
+  it('P1-2: allowObstruction never falls back to a nested promo-banner inside a real password login modal', () => {
+    setHtml(
+      '<div role="dialog" class="login-modal" style="position:fixed;z-index:9999">' +
+        '<div class="promo-banner"><button id="x" aria-label="关闭">×</button>推广条</div>' +
+        '<input type="password" /><button>登录</button></div>',
+    );
+    let clicks = 0;
+    doc.getElementById('x').addEventListener('click', () => {
+      clicks += 1;
+    });
+    expect(locateAuthWallDismissControlInPage({ allowObstruction: true }).found).toBe(false);
+    expect(
+      locateAuthWallDismissControlInPage({ safeMode: true, allowObstruction: true }).found,
+    ).toBe(false);
+    expect(clicks).toBe(0);
+    expect(doc.querySelector('[data-sl-dismiss]')).toBeNull();
+  });
+});

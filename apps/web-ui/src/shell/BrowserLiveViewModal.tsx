@@ -246,7 +246,7 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
         </header>
 
         {/* 2. Body: visible guidance (reason + hint), read-only address bar + 16:10 viewport */}
-        <div className="flex min-h-0 flex-col overflow-hidden bg-surface-sunken/40 p-3">
+        <div className="flex min-h-0 flex-col overflow-y-auto bg-surface-sunken/40 p-3">
           <p
             data-live-view-guidance="true"
             className="mb-2 shrink-0 rounded-lg border border-warning/40 bg-warning-soft/50 px-3 py-1.5 font-body-sm text-body-sm leading-snug text-warning-ink"
@@ -254,7 +254,10 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
             {props.guidance}
           </p>
           {props.authWallEvidence === undefined ? null : (
-            <div className="mb-2 shrink-0" data-live-view-evidence-slot="true">
+            <div
+              className="mb-2 max-h-[26vh] shrink-0 overflow-y-auto overscroll-contain"
+              data-live-view-evidence-slot="true"
+            >
               <AuthWallEvidenceSummary evidence={props.authWallEvidence} />
             </div>
           )}
