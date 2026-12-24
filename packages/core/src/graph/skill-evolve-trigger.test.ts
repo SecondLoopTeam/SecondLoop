@@ -185,6 +185,32 @@ describe('shouldEvolve', () => {
       expected: false,
     },
 
+    // Non-skill infrastructure faults (provider/runtime model unavailable, container OOM,
+    // browser/CDP crash) are never evidence about the skill, even when the node failed or a
+    // tool call surfaced the error.
+    {
+      name: 'non-skill failure suppresses a failed outcome',
+      outcome: 'failed',
+      overrides: { nonSkillFailure: true, hasToolError: true, fatalToolError: true },
+      expected: false,
+    },
+    {
+      name: 'non-skill failure suppresses timed_out outcome',
+      outcome: 'timed_out',
+      overrides: { nonSkillFailure: true, hasScriptErrorOrTimeout: true },
+      expected: false,
+    },
+    {
+      name: 'non-skill failure suppresses a success-class mechanical hint',
+      outcome: 'succeeded',
+      overrides: {
+        nonSkillFailure: true,
+        repeatedMechanicalOps: true,
+        existingScriptCount: 0,
+      },
+      expected: false,
+    },
+
     // Stable script, smooth success, zero errors: nothing to fix.
     {
       name: 'stable script success with no errors',

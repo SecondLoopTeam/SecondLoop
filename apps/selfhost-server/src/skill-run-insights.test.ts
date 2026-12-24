@@ -251,18 +251,75 @@ describe('external noise heuristic', () => {
     '共享参数「手机号」待填写',
     'missing shared parameter: style',
   ];
+  const nonSkillInfra = [
+    '401 Incorrect API key provided: sk-test',
+    'invalid api key',
+    'model gpt-4o not found',
+    'The model `deepseek-chat` does not exist',
+    'invalid model: turbo-v9',
+    'maximum context length is 8192 tokens',
+    'context_length_exceeded',
+    '上下文超长，请缩减输入',
+    'model_unavailable_at_runtime: 所选模型当前不可用',
+    'container out of memory (OOM)',
+    'JavaScript heap out of memory',
+    'container killed by SIGKILL',
+    'container exited with code 137',
+    'No such image: sandbox:dev',
+    'failed to start container: daemon error',
+    'container produced no result JSON',
+    'Target crashed',
+    'Page crashed',
+    'browser has been closed',
+    'Target page, context or browser has been closed',
+    'browser has disconnected',
+    'Session closed',
+  ];
   const internal = [
     'TypeError: Cannot read properties of undefined',
     'script exited with code 1',
     'assertion failed: expected 2 got 3',
+    "CSV parse error at row 12: missing column 'link'",
+    'Error: expected array but got object',
+    'scroll action failed: selector not found',
   ];
 
   it('classifies network/5xx/login/captcha/missing-param failures as external noise', () => {
     for (const text of noise) expect(isExternalNoiseText(text), text).toBe(true);
   });
 
+  it.each(nonSkillInfra)('classifies non-skill infrastructure failure %j', (text) => {
+    expect(isExternalNoiseText(text)).toBe(true);
+  });
+
   it('leaves internal skill/script bugs as internal errors', () => {
     for (const text of internal) expect(isExternalNoiseText(text), text).toBe(false);
+  });
+
+  it('never triggers evolution for a non-skill infrastructure failure (even failed outcome)', () => {
+    for (const text of nonSkillInfra) {
+      const draft = buildSkillRunInsights(
+        baseInput({ nodeOutcome: { status: 'failed', error: text } }),
+      );
+      expect(draft.outcome, text).toBe('failed');
+      expect(draft.signals.externalNoise, text).toBe(true);
+      expect(draft.signals.nonSkillFailure, text).toBe(true);
+      expect(draft.triggerReason, text).toBeNull();
+    }
+
+    const crashedTool = buildSkillRunInsights(
+      baseInput({
+        nodeOutcome: { status: 'failed', error: 'Target crashed' },
+        events: [
+          event('tool_end', {
+            payload: { toolName: 'browser_click', ok: false, error: 'Target crashed' },
+          }),
+        ],
+      }),
+    );
+    expect(crashedTool.signals.hasToolError).toBe(true);
+    expect(crashedTool.signals.nonSkillFailure).toBe(true);
+    expect(crashedTool.triggerReason).toBeNull();
   });
 
   it('returns null trigger for pure external noise and evolves when a tool error is present', () => {

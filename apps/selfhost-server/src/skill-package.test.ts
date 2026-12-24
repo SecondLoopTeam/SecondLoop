@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { StepNode } from '@secondloop/core';
+import { parseSkillManifest } from '@secondloop/skill-runner';
 import { writeSkillPackageFromNode } from './skill-package.js';
 
 /**
@@ -183,5 +184,40 @@ describe('writeSkillPackageFromNode', () => {
     expect(a).not.toContain('A completely different take.');
     // And the shared source is still the original.
     expect(await readFile(publicSkillPath, 'utf8')).toBe(PUBLIC_BODY);
+  });
+
+  it('round-trips field-path requiredFields through renderPorts and parseSkillManifest', async () => {
+    const withFields = variantNode();
+    const variant = withFields.skillRef?.variant;
+    if (variant === undefined) throw new Error('fixture variant missing');
+    variant.outputs = [
+      {
+        slot: 'table',
+        label: 'Table',
+        required: true,
+        dataType: {
+          media: 'json',
+          cardinality: 'single',
+          requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+        },
+      },
+    ];
+    withFields.outputs = variant.outputs;
+
+    await writeSkillPackageFromNode({
+      skillsRoot: root,
+      targetSkillId: 'note-writer-table',
+      node: withFields,
+    });
+
+    const written = await readFile(join(root, 'note-writer-table', 'SKILL.md'), 'utf8');
+    expect(written).toContain('requiredFields:');
+    expect(written).toContain('videos[].link: string');
+    expect(written).toContain('videos[].likes: number');
+    const manifest = parseSkillManifest(written, 'SKILL.md');
+    expect(manifest.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'videos[].link': 'string',
+      'videos[].likes': 'number',
+    });
   });
 });

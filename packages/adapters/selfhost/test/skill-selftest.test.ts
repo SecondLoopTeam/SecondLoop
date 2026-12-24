@@ -313,6 +313,67 @@ describe('createSelfhostSkillSelfTest (unit)', () => {
   });
 });
 
+describe('createSelfhostSkillSelfTest manifest validation injection', () => {
+  it('fails the package check before creating a container when the validator rejects SKILL.md', async () => {
+    const root = await workdir();
+    let created = 0;
+    const seenPaths: string[] = [];
+    const runner = createSelfhostSkillSelfTest({
+      docker: fakeDocker({ exitCode: 0, logs: JSON.stringify({ ok: true, checks: [] }) }),
+      image: 'sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      validateSkillMarkdown: (_markdown, filePath) => {
+        seenPaths.push(filePath);
+        throw new Error('missing YAML frontmatter');
+      },
+      createContainerWithEntrypoint: async () => {
+        created += 1;
+        return 'container-should-not-exist';
+      },
+    });
+    const result = await runner.run({ skillMarkdown: '# invalid', scripts: {} });
+    expect(result.ok).toBe(false);
+    expect(created).toBe(0);
+    expect(seenPaths).toEqual(['SKILL.md']);
+    expect(result.checks).toEqual([
+      expect.objectContaining({
+        script: 'SKILL.md',
+        phase: 'package',
+        ok: false,
+        message: expect.stringContaining('SKILL.md frontmatter 解析失败'),
+      }),
+    ]);
+  });
+
+  it('continues to the container when the injected validator accepts SKILL.md', async () => {
+    const root = await workdir();
+    let seenMarkdown = '';
+    const runner = createSelfhostSkillSelfTest({
+      docker: fakeDocker({
+        exitCode: 0,
+        logs: JSON.stringify({
+          ok: true,
+          checks: [{ script: 'SKILL.md', phase: 'package', ok: true }],
+        }),
+      }),
+      image: 'sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      validateSkillMarkdown: (markdown) => {
+        seenMarkdown = markdown;
+      },
+      createContainerWithEntrypoint: async () => 'container-valid-manifest',
+    });
+    const markdown = '---\nname: writer\ndescription: note\noutputs: []\n---\n';
+    const result = await runner.run({ skillMarkdown: markdown, scripts: {} });
+    expect(seenMarkdown).toBe(markdown);
+    expect(result.ok).toBe(true);
+  });
+});
+
 describe('createSelfhostSkillSelfTest replay and manifest (Issue #68)', () => {
   it('copies replay inputDir into input/ and embeds replay.stdin in the smoke entrypoint', async () => {
     const root = await workdir();

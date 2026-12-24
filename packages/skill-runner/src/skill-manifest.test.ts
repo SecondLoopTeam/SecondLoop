@@ -639,3 +639,105 @@ describe('parseSkillManifest role block rejection (Issue #51 F3-A)', () => {
     );
   });
 });
+
+describe('requiredFields field-path keys (Issue #83 field contract)', () => {
+  it('parses unquoted path keys, dotted nested paths and quoted keys', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: writer',
+          'description: Writes a note',
+          'inputs:',
+          '  - slot: upstream',
+          '    label: Upstream',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        videos[].link: string',
+          '        videos[].likes: number',
+          '        videos.link.host: string',
+          '        videos.link: string',
+          '        "videos[].author.name": string',
+          "        'videos[].cover.url': string",
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.inputs[0]?.dataType.requiredFields).toEqual({
+      'videos[].link': 'string',
+      'videos[].likes': 'number',
+      'videos.link.host': 'string',
+      'videos.link': 'string',
+      'videos[].author.name': 'string',
+      'videos[].cover.url': 'string',
+    });
+  });
+
+  it('normalizes requiredFields keys with trim + lowercase like core data-type', () => {
+    const parsed = parseSkillManifest(
+      manifest(
+        [
+          'name: writer',
+          'description: Writes a note',
+          'outputs:',
+          '  - slot: table',
+          '    label: Table',
+          '    required: true',
+          '    dataType:',
+          '      media: json',
+          '      cardinality: single',
+          '      requiredFields:',
+          '        " Videos[].Link ": string',
+          '        "videos[].likes": number',
+        ].join('\n'),
+      ),
+      FILE,
+    );
+
+    expect(parsed.frontmatter.outputs[0]?.dataType.requiredFields).toEqual({
+      'videos[].link': 'string',
+      'videos[].likes': 'number',
+    });
+  });
+
+  it('parses the exact text renderPorts emits for path-key requiredFields', () => {
+    // Mirrors `apps/selfhost-server/src/skill-package.ts`'s `renderPorts` output for a port
+    // whose contract carries canonical field paths.
+    const rendered = manifest(
+      [
+        'name: writer',
+        'description: "Writes a note"',
+        'role: business',
+        'executionTier: agentic',
+        'inputs: []',
+        'outputs:',
+        '  - slot: table',
+        '    label: "Table"',
+        '    required: true',
+        '    dataType:',
+        '      media: json',
+        '      cardinality: single',
+        '      requiredFields:',
+        '        videos[].link: string',
+        '        videos[].likes: number',
+      ].join('\n'),
+    );
+
+    const parsed = parseSkillManifest(rendered, FILE);
+    expect(parsed.frontmatter.outputs).toEqual([
+      {
+        slot: 'table',
+        label: 'Table',
+        required: true,
+        dataType: {
+          media: 'json',
+          cardinality: 'single',
+          requiredFields: { 'videos[].link': 'string', 'videos[].likes': 'number' },
+        },
+      },
+    ]);
+  });
+});

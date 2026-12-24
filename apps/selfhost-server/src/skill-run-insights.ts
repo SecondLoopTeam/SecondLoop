@@ -258,6 +258,44 @@ function normalizeProcessSummary(raw: unknown): NormalizedProcessSummary | null 
   return normalized;
 }
 
+const NON_SKILL_INFRA_PATTERNS: readonly RegExp[] = [
+  // Model provider / credential / configuration faults.
+  /\b(?:invalid|incorrect|missing|expired|revoked|empty)\s+api[\s_-]?key\b/i,
+  /\bapi[\s_-]?key\s+(?:is\s+)?(?:invalid|missing|required|expired|revoked|incorrect|not\s+(?:set|configured|valid))\b/i,
+  /\b(?:incorrect|invalid)\s+api key provided\b/i,
+  /\b(?:invalid|unknown|unsupported|unrecognized)\s+model(?:\s+id)?\b/i,
+  /\bmodel_not_found\b/i,
+  /\bno\s+such\s+model\b/i,
+  /\bmodel\b[^\n]{0,60}\b(?:not\s+found|does\s+not\s+exist|doesn't\s+exist|is\s+not\s+available|not\s+supported|unsupported|invalid|unknown)\b/i,
+  /\b(?:maximum|max)\s+context\s+(?:length|window|tokens?)\b/i,
+  /\bcontext\s+(?:length|window|token\s+limit|limit)\s+(?:exceeded|is\s+too\s+long|too\s+long)\b/i,
+  /\bcontext_length_exceeded\b/i,
+  /\b(?:prompt|input|request)\s+(?:is\s+)?too\s+long\b/i,
+  /\btoo\s+many\s+tokens\b/i,
+  /\b(?:token|context)\s+limit\s+(?:exceeded|reached)\b/i,
+  /\b(?:exceeds?|exceeded)\s+(?:the\s+)?(?:maximum\s+)?context\b/i,
+  /\bmodel_unavailable_at_runtime\b/i,
+  /\bLLM\s+(?:proxy responded|stream failed|upstream responded)\b/i,
+  /\b(?:provider|upstream)\b[^\n]{0,30}\b(?:overloaded|unavailable|rate[\s_-]?limited|responded\s+5\d\d)\b/i,
+  /\b(?:insufficient[_ ]quota|exceeded\s+(?:your\s+)?current\s+quota)\b/i,
+  /\b(?:api_key_invalid|invalid_api_key|authentication_error|permission_error)\b/i,
+  /API\s*Key[^\n]{0,24}(?:无效|缺失|未配置|错误|过期)|(?:缺少|无效的?)\s*(?:API\s*Key|密钥)|模型[^\n]{0,24}(?:不存在|未找到|不可用|已停用|无效|不支持)|所选模型当前不可用|上下文[^\n]{0,12}(?:超长|过长|超限|超出)|模型服务[^\n]{0,20}(?:失败|不可用|异常|错误|超时)|模型调用失败|模型供应商/iu,
+  // Container / image / sandbox infrastructure failures.
+  /\b(?:out of memory|oom[- ]killed)\b/i,
+  /\bSIGKILL\b/i,
+  /\b(?:exit(?:ed)?\s*(?:with\s*)?(?:code|status)?\s*[:=]?\s*137|code\s*137|status\s*137)\b/i,
+  /\b(?:no such image|image not found|pull access denied|manifest unknown)\b/i,
+  /\bcontainer\s+(?:produced no result JSON|disappeared before reporting|failed to start|start failed)\b/i,
+  /\bcontainer\b[^\n]{0,40}\b(?:oom|out of memory|oom[- ]killed|start(?:ing|ed)? failed|failed to start|create failed|create(?:ing|d)? failed|cannot start|disappeared|exited with (?:code|status)\s*137)\b/i,
+  /\b(?:docker|sandbox|job)\b[^\n]{0,40}\b(?:oom|out of memory|container (?:start|create|run)?\s*failed|image not found|no such image|pull access denied)\b/i,
+  /\b(?:failed|error|unable|cannot)\b[^\n]{0,30}\b(?:create|start|pull|run)\b[^\n]{0,20}\b(?:container|sandbox|image)\b/i,
+  /(?:容器|镜像|沙箱)[^\n]{0,24}(?:不存在|拉取失败|启动失败|创建失败|启动超时|已退出|未输出结果)|内存溢出|内存不足|容器\s*OOM|退出码\s*137/iu,
+  // CDP / browser process / page crashes.
+  /\b(?:Target|Page) crashed\b/i,
+  /\b(?:Target page, context or browser|browser|Target|Session|CDP)\b[^\n]{0,40}\b(?:has been closed|closed|disconnected|crashed|terminated|exited)\b/i,
+  /浏览器(?:进程)?(?:崩溃|已退出|断开|已关闭|不可用)|页面崩溃|连接已断开|CDP[^\n]{0,20}(?:断开|关闭|崩溃)/iu,
+];
+
 const EXTERNAL_NOISE_PATTERNS: readonly RegExp[] = [
   // Network / offline / DNS / TLS failures.
   /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b/i,
@@ -281,6 +319,7 @@ const EXTERNAL_NOISE_PATTERNS: readonly RegExp[] = [
   /\bshared\s+param(?:eter)?s?[^\n.]{0,24}(?:missing|not\s+(?:set|filled|configured)|unfilled)/i,
   /\b(?:missing|unfilled|empty)\s+(?:shared\s+)?param(?:eter)?s?\b/i,
   /待填写/u,
+  ...NON_SKILL_INFRA_PATTERNS,
 ];
 
 /**
@@ -291,6 +330,12 @@ const EXTERNAL_NOISE_PATTERNS: readonly RegExp[] = [
 export function isExternalNoiseText(text: string): boolean {
   if (text === '') return false;
   return EXTERNAL_NOISE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** True for infrastructure faults that are never evidence about the skill's own logic. */
+function isNonSkillInfraFailureText(text: string): boolean {
+  if (text === '') return false;
+  return NON_SKILL_INFRA_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 const MECHANICAL_OP_NAME = /calc|convert|format|transform|batch|bulk|aggregate|summar|dedup|换算|转换|批处理|批量|整理|汇总|去重|格式化|重算/iu;
@@ -543,6 +588,7 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
       step.kind === 'script' && (step.ok === false || step.error !== undefined),
   );
   const externalNoise = errorTexts.some((text) => isExternalNoiseText(text));
+  const nonSkillFailure = errorTexts.some((text) => isNonSkillInfraFailureText(text));
 
   // Issue #68 fatal tool error classification: a failed tool call is fatal when the node's
   // final outcome was not `succeeded`, no successful tool call followed it on the same node
@@ -604,6 +650,7 @@ export function buildSkillRunInsights(params: BuildSkillRunInsightsInput): Skill
     hadTakeoverOrHint: takeover || hint,
     aborted,
     externalNoise,
+    ...(nonSkillFailure ? { nonSkillFailure: true } : {}),
     repeatedMechanicalOps,
     existingScriptCount: params.existingScriptCount,
     snapshotScriptCount: params.snapshotScriptCount ?? params.existingScriptCount,

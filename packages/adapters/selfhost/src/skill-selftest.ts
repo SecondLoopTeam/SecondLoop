@@ -92,6 +92,12 @@ export interface SelfhostSkillSelfTestOptions {
     spec: ContainerSpec,
     entrypoint: string[],
   ) => Promise<string>;
+  /**
+   * Parse/validate `SKILL.md` on the host before booting the container (throwing on invalid
+   * frontmatter). Injected by the control plane with the real `parseSkillManifest`, because
+   * this adapter deliberately does not depend on the skill-runner entrypoint.
+   */
+  validateSkillMarkdown?: (markdown: string, filePath: string) => void;
 }
 
 const DEFAULT_LIMITS = { memoryMb: 512, cpus: 1, pidsLimit: 128 };
@@ -575,6 +581,25 @@ export function createSelfhostSkillSelfTest(
     let containerId: string | null = null;
     let timedOut = false;
     let exitCode: number | null = null;
+
+    if (options.validateSkillMarkdown !== undefined) {
+      try {
+        options.validateSkillMarkdown(request.skillMarkdown, 'SKILL.md');
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `SKILL.md frontmatter 解析失败：${detail}`;
+        return {
+          ok: false,
+          exitCode: null,
+          timedOut: false,
+          durationMs: Date.now() - startedAt,
+          stdout: '',
+          stderr: '',
+          checks: [{ script: 'SKILL.md', phase: 'package', ok: false, message }],
+          error: message,
+        };
+      }
+    }
 
     const failed = (error: string): SkillSelfTestResult => ({
       ok: false,

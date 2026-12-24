@@ -48,9 +48,12 @@ const PORT = (slot: string): PortSpec => ({
   dataType: { media: 'markdown', cardinality: 'single' },
 });
 
+const validMarkdown = (body: string): string =>
+  ['---', 'name: writer', 'description: Writes a note', '---', '', body].join('\n');
+
 function pkg(tag: string): SkillVariantPackage {
   return {
-    skillMarkdown: `# Writer ${tag}\n\nBody ${tag}.`,
+    skillMarkdown: validMarkdown(`# Writer ${tag}\n\nBody ${tag}.`),
     scripts: { [`${tag}.js`]: `process.stdout.write('${tag}');` },
   };
 }
@@ -213,11 +216,11 @@ describe('GET /workbench/evolution', () => {
       expect(draft?.revision).toBe(2);
       // Pending proposal for the other node, computed against the current revision.
       const pendingPrevious: SkillVariantPackage = {
-        skillMarkdown: '# Writer old2\n\nBody old2.',
+        skillMarkdown: validMarkdown('# Writer old2\n\nBody old2.'),
         scripts: { 'old2.js': 'old body', 'drop.js': 'drop me' },
       };
       const pendingProposed: SkillVariantPackage = {
-        skillMarkdown: '# Writer old2\n\nImproved body.',
+        skillMarkdown: validMarkdown('# Writer old2\n\nImproved body.'),
         scripts: { 'old2.js': 'new body', 'add.js': 'add me' },
       };
       const pending = await insertSkillEvolutionProposal(deps, {
@@ -333,7 +336,7 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
               variant: {
                 ...originalVariant!,
                 variantId: 's-1-manual-variant',
-                skillMarkdown: '# Writer manual\n\nHand edited.',
+                skillMarkdown: validMarkdown('# Writer manual\n\nHand edited.'),
                 scripts: { 'manual.js': "process.stdout.write('manual');" },
               },
             },
@@ -351,7 +354,7 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
       expect(body.revision).toBe(3);
       expect(body.proposal.status).toBe('applied');
       const manualPackage: SkillVariantPackage = {
-        skillMarkdown: '# Writer manual\n\nHand edited.',
+        skillMarkdown: validMarkdown('# Writer manual\n\nHand edited.'),
         scripts: { 'manual.js': "process.stdout.write('manual');" },
       };
       expect(body.proposal.previousVariant).toEqual(manualPackage);
@@ -378,7 +381,7 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
       // Undo reverts only the accept, back to the operator's hand edit.
       const undone = await undoDraft(deps, 3, 'g-1');
       const undoneNode = undone.graph.nodes.find((n) => n.id === 's-1') as StepNode;
-      expect(undoneNode.skillRef?.variant?.skillMarkdown).toBe('# Writer manual\n\nHand edited.');
+      expect(undoneNode.skillRef?.variant?.skillMarkdown).toBe(validMarkdown('# Writer manual\n\nHand edited.'));
       const row = await loadSkillEvolutionProposal(deps, 'ws-1', pending.id);
       expect(row?.status).toBe('applied');
 
@@ -762,7 +765,7 @@ describe('accept re-check (Issue #68)', () => {
         preChangeRevision: 1,
         previousVariant: pkg('old1'),
         proposedVariant: {
-          skillMarkdown: '# Writer new\n\nBroken script.',
+          skillMarkdown: validMarkdown('# Writer new\n\nBroken script.'),
           scripts: { 'broken.js': 'function (' },
         },
         summary: '语法错误',
