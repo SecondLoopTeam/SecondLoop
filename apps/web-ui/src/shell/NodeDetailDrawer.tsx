@@ -1650,7 +1650,7 @@ function McpToolCallsSection(props: { calls: readonly McpToolCallView[] }) {
                       onClick={() => toggle(call.key)}
                       className="flex w-full min-w-0 items-center justify-between gap-1.5 px-2.5 py-2.5 text-left transition-colors hover:bg-surface-sunken/60"
                     >
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 overflow-hidden">
                         <Icon
                           name={open ? 'expand_more' : 'chevron_right'}
                           size={16}
@@ -1659,7 +1659,10 @@ function McpToolCallsSection(props: { calls: readonly McpToolCallView[] }) {
                         <span className="shrink-0 rounded border border-border bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
                           {call.serverName}
                         </span>
-                        <code className="min-w-0 truncate font-mono-sm text-mono-sm font-medium text-text-primary">
+                        <code
+                          title={call.toolName}
+                          className="min-w-0 truncate font-mono-sm text-mono-sm font-medium text-text-primary"
+                        >
                           {call.toolName}
                         </code>
                         <span

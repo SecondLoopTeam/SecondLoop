@@ -1,0 +1,30 @@
+{
+  "targetType": "web",
+  "name": "issue93-mcp-skill-mounts-dark",
+  "description": "Issue #93 暗色独立验收：同 issue93-mcp-skill-mounts-light 的画布徽标 + 概览中文用途描述 + 「已挂载 MCP 服务器」两卡片 + 缓存控制条，在暗色主题下断言。只读式，可复跑。",
+  "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839",
+  "colorScheme": "dark",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "canvas-ready", "action": "assert", "expect": { "text": "AI 自主编排" } },
+    { "name": "badge-two-servers", "action": "assert", "expect": { "visible": "[data-mcp-servers=\"示例·只读文档服务 · 示例·文档读写服务\"]" } },
+    { "name": "open-drawer", "action": "click", "target": "AI 自主编排" },
+    { "name": "drawer-settle", "action": "wait", "ms": 1300 },
+    { "name": "overview-desc", "action": "assert", "expect": { "text": "已挂载 2 个 MCP 服务器" }, "screenshot": "viewport" },
+    { "name": "to-settings", "action": "click", "target": "设置与指令" },
+    { "name": "settings-settle", "action": "wait", "ms": 900 },
+    { "name": "scroll1", "action": "scroll", "target": "[data-drawer-panel=\"settings\"]", "direction": "down", "amount": 800 },
+    { "name": "scroll2", "action": "scroll", "target": "[data-drawer-panel=\"settings\"]", "direction": "down", "amount": 800 },
+    { "name": "scroll3", "action": "scroll", "target": "[data-drawer-panel=\"settings\"]", "direction": "down", "amount": 800 },
+    { "name": "mounts-settle", "action": "wait", "ms": 500 },
+    { "name": "mounts-title", "action": "assert", "expect": { "text": "已挂载 MCP 服务器" }, "screenshot": "viewport" },
+    { "name": "mount-a", "action": "assert", "expect": { "text": "示例·只读文档服务" } },
+    { "name": "mount-b", "action": "assert", "expect": { "text": "示例·文档读写服务" } },
+    { "name": "a-custom-mode", "action": "assert", "expect": { "visible": "[data-mcp-scope=\"custom\"][data-mcp-scope-server=\"e825c8fa-e872-4b6d-8fcd-d730b63c0814\"][aria-pressed=\"true\"]" } },
+    { "name": "b-all-mode", "action": "assert", "expect": { "visible": "[data-mcp-scope=\"all\"][data-mcp-scope-server=\"407b7807-5742-4bdc-87a4-1011b86d334d\"][aria-pressed=\"true\"]" } },
+    { "name": "cache-title", "action": "assert", "expect": { "text": "允许复用缓存" } },
+    { "name": "close-drawer", "action": "press", "value": "Escape" }
+  ]
+}

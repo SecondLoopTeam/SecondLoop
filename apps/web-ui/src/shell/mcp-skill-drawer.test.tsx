@@ -479,4 +479,44 @@ describe('NodeDetailDrawer — 执行记录 · MCP 工具调用明细', () => {
     expect(errorBox?.className).toContain('text-danger-ink');
     expect(errorBox?.innerHTML).not.toContain('break-all');
   });
+
+  it('wraps long server names and risk badges without squeezing the tool name out of view', async () => {
+    const longServer = '示例·文档读写服务（华东生产集群）';
+    const longTool = 'write_document_with_approval_workflow';
+    const events: CanvasStreamEvent[] = [
+      mcpEvent(1, 'mcp_tool_started', {
+        serverName: longServer,
+        toolName: longTool,
+        readOnly: false,
+      }),
+      mcpEvent(2, 'mcp_tool_finished', {
+        serverName: longServer,
+        toolName: longTool,
+        readOnly: false,
+        durationMs: 74,
+        isError: true,
+        errorMessage: '写入被拒绝',
+      }),
+    ];
+    const node = skillStep({ mcpServers: [{ serverId: 'srv-docs' }] });
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(node, { initialTab: 'history', events })} />,
+    );
+
+    const call = container.querySelector(`[data-mcp-call="${longTool}"]`);
+    const toggle = call?.querySelector<HTMLButtonElement>('[data-mcp-call-toggle]');
+    const header = toggle?.firstElementChild as HTMLElement | null;
+    expect(header?.className).toContain('flex-wrap');
+
+    // The full tool name is rendered and hoverable via title, not silently shortened.
+    const toolCode = toggle?.querySelector('code');
+    expect(toolCode?.textContent).toBe(longTool);
+    expect(toolCode?.getAttribute('title')).toBe(longTool);
+
+    // The status/duration pill stays fixed on the right and is not part of the wrapping row.
+    const statusPill = toggle?.lastElementChild as HTMLElement | null;
+    expect(statusPill?.className).toContain('shrink-0');
+    expect(statusPill?.textContent).toContain('失败 · 74ms');
+    expect(header?.contains(statusPill)).toBe(false);
+  });
 });

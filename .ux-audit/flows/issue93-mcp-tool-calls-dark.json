@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "issue93-mcp-tool-calls-dark",
+  "description": "Issue #93 暗色独立验收：同 issue93-mcp-tool-calls-light 的「执行记录」摘要条 + 3 条脱敏 MCP 调用卡片折叠/展开与失败态错误（暗色 text-danger-ink 对比度）断言。只读式，可复跑。",
+  "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839",
+  "colorScheme": "dark",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "open-drawer", "action": "click", "target": "AI 自主编排" },
+    { "name": "drawer-settle", "action": "wait", "ms": 1300 },
+    { "name": "to-history", "action": "click", "target": "执行记录" },
+    { "name": "history-settle", "action": "wait", "ms": 1800 },
+    { "name": "summary", "action": "assert", "expect": { "text": "共调用 3 次 MCP 工具" }, "screenshot": "viewport" },
+    { "name": "detail-title", "action": "assert", "expect": { "text": "MCP 工具调用明细（已脱敏）" } },
+    { "name": "failed-badge", "action": "assert", "expect": { "text": "失败" } },
+    { "name": "expand-1", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 1)" },
+    { "name": "expand-2", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 2)" },
+    { "name": "expand-3", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 3)" },
+    { "name": "expand-settle", "action": "wait", "ms": 700 },
+    { "name": "input-summary", "action": "assert", "expect": { "text": "脱敏入参" }, "screenshot": "viewport" },
+    { "name": "input-pre-wrap", "action": "assert", "expect": { "visible": "[data-mcp-call-input]" } },
+    { "name": "failed-error", "action": "assert", "expect": { "text": "拒绝写入" } },
+    { "name": "failed-error-block", "action": "assert", "expect": { "visible": "[data-mcp-call-error]" } },
+    { "name": "close-drawer", "action": "press", "value": "Escape" }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "issue93-mcp-tool-calls-light",
+  "description": "Issue #93 明色独立验收：s-ai 步骤「执行记录」页签顶部摘要条（失败·共调用 3 次 MCP 工具）+ 3 条脱敏 McpToolEvent 调用卡片（2 成功 1 失败）折叠/展开，展开态脱敏入参 <pre>（whitespace-pre-wrap break-words）、失败态中文错误原因。只读式（仅展开/折叠 UI 状态），可复跑。",
+  "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "open-drawer", "action": "click", "target": "AI 自主编排" },
+    { "name": "drawer-settle", "action": "wait", "ms": 1300 },
+    { "name": "to-history", "action": "click", "target": "执行记录" },
+    { "name": "history-settle", "action": "wait", "ms": 1800 },
+    { "name": "summary", "action": "assert", "expect": { "text": "共调用 3 次 MCP 工具" }, "screenshot": "viewport" },
+    { "name": "detail-title", "action": "assert", "expect": { "text": "MCP 工具调用明细（已脱敏）" } },
+    { "name": "failed-badge", "action": "assert", "expect": { "text": "失败" } },
+    { "name": "expand-1", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 1)" },
+    { "name": "expand-2", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 2)" },
+    { "name": "expand-3", "action": "click", "target": ":nth-match([data-mcp-call-toggle], 3)" },
+    { "name": "expand-settle", "action": "wait", "ms": 700 },
+    { "name": "input-summary", "action": "assert", "expect": { "text": "脱敏入参" }, "screenshot": "viewport" },
+    { "name": "input-pre-wrap", "action": "assert", "expect": { "visible": "[data-mcp-call-input]" } },
+    { "name": "failed-error", "action": "assert", "expect": { "text": "拒绝写入" } },
+    { "name": "failed-error-block", "action": "assert", "expect": { "visible": "[data-mcp-call-error]" } },
+    { "name": "close-drawer", "action": "press", "value": "Escape" }
+  ]
+}

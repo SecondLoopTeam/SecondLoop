@@ -1,0 +1,25 @@
+{
+  "targetType": "web",
+  "name": "issue93-mcp-drawer-description",
+  "description": "Issue #93 独立验收：设置中心 MCP 服务器编辑抽屉 McpServerDrawer「用途说明（供 AI 选型参考）」已升级为多行 <textarea rows=3>，可多行输入与阅读、无横向裁切（明色）。只读式（填入后点击取消，不保存）。",
+  "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "desktop", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open", "action": "goto", "url": "{{baseUrl}}/?graph=58ee3b1a-5a26-4fbf-a8c6-2115fddbc839" },
+    { "name": "settle", "action": "wait", "ms": 2800 },
+    { "name": "open-settings", "action": "click", "target": "设置" },
+    { "name": "settings-settle", "action": "wait", "ms": 1000 },
+    { "name": "go-mcp", "action": "click", "target": "MCP 服务器" },
+    { "name": "mcp-settle", "action": "wait", "ms": 1200 },
+    { "name": "edit-b", "action": "click", "target": "[data-mcp-server-id=\"407b7807-5742-4bdc-87a4-1011b86d334d\"] button:has-text(\"编辑\")" },
+    { "name": "drawer-settle", "action": "wait", "ms": 1000 },
+    { "name": "drawer-title", "action": "assert", "expect": { "text": "编辑 MCP 服务器" } },
+    { "name": "desc-label", "action": "assert", "expect": { "text": "用途说明（供 AI 选型参考）" }, "screenshot": "viewport" },
+    { "name": "desc-textarea", "action": "assert", "expect": { "visible": "#mcp-desc" } },
+    { "name": "fill-multiline", "action": "fill", "target": "#mcp-desc", "value": "第一行：只读文档服务\n第二行：支持 read_doc / echo\n第三行：供 AI 选型参考的用途说明，测试多行输入与阅读是否正常。" },
+    { "name": "fill-settle", "action": "wait", "ms": 500 },
+    { "name": "filled-shot", "action": "assert", "expect": { "text": "用途说明（供 AI 选型参考）" }, "screenshot": "viewport" },
+    { "name": "cancel", "action": "click", "target": "取消" }
+  ]
+}
