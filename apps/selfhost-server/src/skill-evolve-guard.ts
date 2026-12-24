@@ -11,6 +11,7 @@ import {
   diffSkillVariants,
   scrubKnownSecrets,
   scrubPatterns,
+  skillDeclaresBrowserTools,
 } from '@secondloop/core';
 import type {
   GraphIR,
@@ -110,17 +111,36 @@ export interface SkillEvolutionGateFailure {
   message: string;
 }
 
-/** Real-run replay input forwarded to the Gate 3 self-test container (Issue #68). */
+/** Real-run replay input forwarded to the Gate 3 self-test container (Issue #68 / #109). */
 export interface SkillEvolutionSelfTestReplay {
   inputDir?: string;
   stdin?: string;
+  /** Recorded positional args for the script invocation, when available (Issue #109 L3). */
+  args?: string[];
+  /**
+   * The previous stable version's produced artifacts, read from the real run's
+   * `output/manifest.json` (Issue #109 L3). Used to catch an output-contract regression where a
+   * candidate stops producing an artifact the previous version produced.
+   */
+  baselineArtifacts?: Array<{ type: string; relativePath: string }>;
   /** True when the real workdir was unavailable and replay degraded to an empty input. */
   degraded?: boolean;
+  /**
+   * Why replay degraded: `input_missing` means a workdir root was configured but the run's
+   * recorded input could not be found (force `stage pending`); `workdir_unconfigured` means the
+   * platform has no workdir root at all (recorded only).
+   */
+  degradedReason?: 'input_missing' | 'workdir_unconfigured';
 }
 
 /** Structured Gate 3 outcome persisted into `skill_evolution_attempts.gate_summary`. */
 export interface SkillEvolutionGateSummary {
   degraded?: boolean;
+  /**
+   * The self-test could not verify the candidate against real data (missing input or a script
+   * that only fails on empty input). The evolution must be staged `pending`, never auto-applied.
+   */
+  selftestDegraded?: boolean;
   manifestChecked?: boolean;
   manifestError?: string;
   [key: string]: unknown;
@@ -188,6 +208,13 @@ export interface SkillEvolutionGateOptions {
   replay?: SkillEvolutionSelfTestReplay;
   /** Source run outcome (also accepted on the candidate; engine passes it there). */
   sourceOutcome?: SkillRunOutcome;
+  /**
+   * Enforce L2 candidate-quality guards (SKILL.md size budget, single-round net-growth ceiling,
+   * stable-segment protection) and L3 manifest-required verification (Issue #109). Off by
+   * default so existing settle/step-fix callers keep their behaviour; the evolution engine
+   * opts in.
+   */
+  enforceCandidateQuality?: boolean;
 }
 
 export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
@@ -315,6 +342,227 @@ export interface SyntaxGateOptions {
    * leave this false and only validate a frontmatter that is actually present.
    */
   requireFrontmatter?: boolean;
+  /**
+   * The previous version's SKILL.md, used to judge single-round net growth and stable-segment
+   * protection (Issue #109 L2). Only consulted when `enforceStableSegmentsAndBudget` is true.
+   */
+  previousMarkdown?: string;
+  /** Turn on the L2 size-budget + stable-segment guards (the evolution engine opts in). */
+  enforceStableSegmentsAndBudget?: boolean;
+}
+
+/**
+ * Issue #109 L2: SKILL.md size budget. `soft` is advisory, `hard` is a blocking ceiling.
+ * A candidate over `hard` is rejected before the container self-test (no point spending a
+ * container on a document that is already refused).
+ */
+export const SKILL_MARKDOWN_MAX_BYTES = { soft: 24 * 1024, hard: 32 * 1024 } as const;
+/** Issue #109 L2: max net growth of SKILL.md in a single evolution round (20%). */
+export const SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO = 0.2;
+/**
+ * Denominator floor for the net-growth ratio. A skill whose body is still tiny (young or toy
+ * fixtures) has no "bloat" to guard; without this floor a legal 30-byte addition to a
+ * 120-byte body would read as 25% growth and be rejected. Real skill bodies are multi-KiB, so
+ * the ratio still bites where bloat actually happens.
+ */
+export const SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES = 4 * 1024;
+
+/** Frontmatter fields whose removal or rewrite breaks the machine contract (Issue #109 L2).
+ * `description` and `allowedTools` are deliberately excluded: they are authored content that
+ * legitimately evolves (the runtime also auto-adds `run_skill_script`), not a frozen contract. */
+const PROTECTED_FRONTMATTER_FIELDS = [
+  'name',
+  'role',
+  'inputs',
+  'outputs',
+  'executionTier',
+  'configSchema',
+] as const;
+
+/** Headings that mark a stable "core" segment: prerequisites / completion criteria / acceptance. */
+const CORE_SECTION_HEADING_PATTERN =
+  /(前置条件|前置要求|完成判据|验收|完成条件|prerequisites?|completion|acceptance|success\s+criteria)/iu;
+
+interface MarkdownSection {
+  level: number;
+  title: string;
+  /** Heading + body lines, WITHOUT a trailing newline normalisation difference. */
+  lines: string[];
+}
+
+/** Split markdown into sections by ATX headings, ignoring headings inside fenced code blocks. */
+function extractMarkdownSections(markdown: string): MarkdownSection[] {
+  const sections: MarkdownSection[] = [];
+  const lines = markdown.split(/\r?\n/u);
+  let fence = false;
+  let current: MarkdownSection | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/u.test(trimmed)) fence = !fence;
+    const heading = !fence ? /^(#{1,6})\s+(.*)$/u.exec(line) : null;
+    if (heading !== null) {
+      current = { level: heading[1]!.length, title: heading[2]!.trim(), lines: [line] };
+      sections.push(current);
+      continue;
+    }
+    if (current !== null) current.lines.push(line);
+  }
+  return sections;
+}
+
+/** True when a section is a stable segment (explicit `<!-- stable -->` marker or core heading). */
+function isStableSection(section: MarkdownSection): boolean {
+  if (section.lines.some((line) => line.includes('<!-- stable -->'))) return true;
+  return CORE_SECTION_HEADING_PATTERN.test(section.title);
+}
+
+/** Frontmatter keys explicitly declared on the previous document (before defaults are applied). */
+function explicitFrontmatterKeys(markdown: string): Set<string> {
+  const keys = new Set<string>();
+  const lines = markdown.split(/\r?\n/u);
+  if ((lines[0] ?? '').trim() !== '---') return keys;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (line.trim() === '---') break;
+    const match = /^([A-Za-z0-9_]+):/u.exec(line);
+    if (match !== null) keys.add(match[1]!);
+  }
+  return keys;
+}
+
+/** First few lines present in `before` but absent from `after` — a compact segment-level diff. */
+function missingLines(before: readonly string[], after: readonly string[]): string[] {
+  const afterSet = new Set(after.map((line) => line.trim()).filter((line) => line !== ''));
+  return before
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !afterSet.has(line))
+    .slice(0, 6);
+}
+
+function frontmatterStabilityFailures(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known: readonly string[] | undefined,
+): SkillEvolutionGateFailure[] {
+  if (!hasFrontmatter(previousMarkdown) || !hasFrontmatter(proposedMarkdown)) return [];
+  const explicit = explicitFrontmatterKeys(previousMarkdown);
+  if (explicit.size === 0) return [];
+  let before: ReturnType<typeof parseSkillManifest>['frontmatter'];
+  let after: ReturnType<typeof parseSkillManifest>['frontmatter'];
+  try {
+    before = parseSkillManifest(previousMarkdown, 'previous/SKILL.md').frontmatter;
+    after = parseSkillManifest(proposedMarkdown, 'candidate/SKILL.md').frontmatter;
+  } catch {
+    // A malformed proposed frontmatter is already reported by the syntax gate's own parse.
+    return [];
+  }
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const field of PROTECTED_FRONTMATTER_FIELDS) {
+    if (!explicit.has(field)) continue;
+    const beforeValue = JSON.stringify((before as unknown as Record<string, unknown>)[field]);
+    const afterValue = JSON.stringify((after as unknown as Record<string, unknown>)[field]);
+    if (beforeValue !== afterValue) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选改写了受保护的 frontmatter 契约字段 ${field}：${beforeValue} → ${afterValue}；稳定段不可破坏，请恢复该字段后重试`,
+          known,
+        ),
+      });
+    }
+  }
+  return failures;
+}
+
+function stableSegmentFailures(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known: readonly string[] | undefined,
+): SkillEvolutionGateFailure[] {
+  const previousStable = extractMarkdownSections(previousMarkdown).filter(isStableSection);
+  if (previousStable.length === 0) return [];
+  const proposedSections = extractMarkdownSections(proposedMarkdown);
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const stable of previousStable) {
+    const match = proposedSections.find((section) => section.title === stable.title);
+    if (match === undefined) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选删除了受保护的稳定段「${stable.title}」（核心前置条件/完成判据或 <!-- stable --> 标记段），请原样保留`,
+          known,
+        ),
+      });
+      continue;
+    }
+    const removed = missingLines(stable.lines, match.lines);
+    if (removed.length > 0) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选改写了受保护的稳定段「${stable.title}」：删除了 ${String(removed.length)} 行内容（${removed.join(' / ').slice(0, 240)}），请原样保留核心段落`,
+          known,
+        ),
+      });
+    }
+  }
+  return failures;
+}
+
+/**
+ * Issue #109 L2: gate the candidate SKILL.md on size budget and stable-segment integrity.
+ *
+ * Returns gate failures (fed back to the model as structured, actionable feedback). The
+ * caller only runs this against a previous markdown, so a body-only legacy document with no
+ * contract to protect simply passes on the size budget alone.
+ */
+export function validateStableSegmentsAndBudget(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known?: readonly string[],
+): SkillEvolutionGateFailure[] {
+  const failures: SkillEvolutionGateFailure[] = [];
+  const proposedBytes = Buffer.byteLength(proposedMarkdown, 'utf8');
+  const previousBytes = Buffer.byteLength(previousMarkdown, 'utf8');
+
+  if (proposedBytes > SKILL_MARKDOWN_MAX_BYTES.hard) {
+    failures.push({
+      gate: 'syntax',
+      message: scrubGateText(
+        `候选 SKILL.md 超过硬上限（${String(proposedBytes)} > ${String(SKILL_MARKDOWN_MAX_BYTES.hard)} 字节）：请在预算内精简重写，不要堆叠新段落`,
+        known,
+      ),
+    });
+  }
+  if (previousBytes > 0 && proposedBytes > previousBytes) {
+    const delta = proposedBytes - previousBytes;
+    const baseline = Math.max(previousBytes, SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES);
+    const ratio = delta / baseline;
+    if (ratio > SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选 SKILL.md 单次净增 ${String(delta)} 字节，相对上一版增长 ${(ratio * 100).toFixed(0)}% 超过 ${String(Math.round(SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO * 100))}% 上限：请删除冗余、精简重写，只补解决本次问题所必需的最小增量`,
+          known,
+        ),
+      });
+    }
+  }
+
+  failures.push(...frontmatterStabilityFailures(previousMarkdown, proposedMarkdown, known));
+  failures.push(...stableSegmentFailures(previousMarkdown, proposedMarkdown, known));
+  return failures;
+}
+
+/** True when a package's SKILL.md declares any controlled browser tool (unrepeatable offline). */
+export function variantDeclaresBrowserTools(skillMarkdown: string): boolean {
+  if (!hasFrontmatter(skillMarkdown)) return false;
+  try {
+    const manifest = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md');
+    return skillDeclaresBrowserTools(manifest.frontmatter.allowedTools);
+  } catch {
+    return false;
+  }
 }
 
 function hasFrontmatter(skillMarkdown: string): boolean {
@@ -399,6 +647,16 @@ export async function evaluateSyntaxGate(
       gate: 'syntax',
       message: `变体包超过总字节上限（${String(totalBytes)} > ${String(SKILL_VARIANT_MAX_BYTES)}）`,
     });
+  }
+  // Issue #109 L2: size budget and stable-segment protection, only when the previous version
+  // is supplied and the caller opted in (the evolution engine).
+  if (
+    options.enforceStableSegmentsAndBudget === true &&
+    options.previousMarkdown !== undefined
+  ) {
+    failures.push(
+      ...validateStableSegmentsAndBudget(options.previousMarkdown, proposed.skillMarkdown, known),
+    );
   }
   if (checkable.length === 0) return failures;
 
@@ -719,11 +977,18 @@ export async function evaluateStaticGates(
   proposed: SkillVariantPackage,
   known?: readonly string[],
   previousVariant?: SkillVariantPackage,
+  options: { enforceStableSegmentsAndBudget?: boolean } = {},
 ): Promise<SkillEvolutionGateFailure[]> {
   // Normalize first, exactly like `evaluateSkillEvolutionGates`: a malformed package (missing
   // scripts map, non-string source) must degrade to a readable gate result, never a TypeError.
   const normalized = normalizePackage(proposed);
-  const failures: SkillEvolutionGateFailure[] = [...(await evaluateSyntaxGate(normalized, known))];
+  const syntaxOptions: SyntaxGateOptions =
+    options.enforceStableSegmentsAndBudget === true && previousVariant !== undefined
+      ? { previousMarkdown: previousVariant.skillMarkdown, enforceStableSegmentsAndBudget: true }
+      : {};
+  const failures: SkillEvolutionGateFailure[] = [
+    ...(await evaluateSyntaxGate(normalized, known, syntaxOptions)),
+  ];
   failures.push(...evaluateSensitiveGate(normalized, known ?? [], previousVariant));
   return failures;
 }
@@ -806,13 +1071,21 @@ export async function evaluateSkillEvolutionGates(
 ): Promise<SkillEvolutionGateResult> {
   const known = opts.knownOneTimeValues ?? [];
   const proposed = normalizePackage(candidate.proposedVariant);
+  const enforce = opts.enforceCandidateQuality === true;
   const failures: SkillEvolutionGateFailure[] = [];
   const baseSummary = (): SkillEvolutionGateSummary => ({
     ...(opts.replay?.degraded === true ? { degraded: true } : {}),
     manifestChecked: false,
   });
 
-  failures.push(...(await evaluateSyntaxGate(proposed, known, { requireFrontmatter: true })));
+  const syntaxOptions: SyntaxGateOptions = enforce
+    ? {
+        requireFrontmatter: true,
+        previousMarkdown: candidate.previousVariant.skillMarkdown,
+        enforceStableSegmentsAndBudget: true,
+      }
+    : { requireFrontmatter: true };
+  failures.push(...(await evaluateSyntaxGate(proposed, known, syntaxOptions)));
   failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
   if (failures.length > 0) {
     return {
@@ -820,6 +1093,18 @@ export async function evaluateSkillEvolutionGates(
       failures,
       ...(opts.replay === undefined ? {} : { summary: baseSummary() }),
     };
+  }
+
+  // Issue #109 L3: when the candidate declares outputs, its produced manifest.json becomes a
+  // mandatory check under quality enforcement. Unparsable frontmatter was already rejected
+  // above, so this cannot throw here in practice; guard anyway to keep the gate total.
+  let requireManifest = false;
+  if (enforce) {
+    try {
+      requireManifest = outputsDeclaredBySkillMarkdown(proposed.skillMarkdown) !== undefined;
+    } catch {
+      requireManifest = false;
+    }
   }
 
   const runner = opts.selfTestRunner ?? defaultSelfTestRunner(opts);
@@ -833,11 +1118,16 @@ export async function evaluateSkillEvolutionGates(
               ? {}
               : { inputDir: opts.replay.inputDir }),
             ...(opts.replay.stdin === undefined ? {} : { stdin: opts.replay.stdin }),
+            ...(opts.replay.args === undefined ? {} : { args: opts.replay.args }),
+            ...(opts.replay.baselineArtifacts === undefined
+              ? {}
+              : { baselineArtifacts: opts.replay.baselineArtifacts }),
           };
     result = await runner.run({
       skillMarkdown: proposed.skillMarkdown,
       scripts: proposed.scripts,
       ...(replay === undefined ? {} : { replay }),
+      ...(requireManifest ? { requireManifest: true } : {}),
     });
   } catch (error) {
     result = {
@@ -851,16 +1141,45 @@ export async function evaluateSkillEvolutionGates(
       error: `自测执行器异常：${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  if (!result.ok) failures.push(...selfTestFailures(result, known));
+
+  // Issue #109 L3: a self-test that could not verify against real data is a degraded pass, not
+  // a hard failure — the engine stages it `pending` so a human confirms, never an auto-apply.
+  // A configured-but-missing run input only forces `pending` for a script-carrying candidate
+  // (the "script" kind that needs the real payload); a missing workdir root (platform/tests
+  // without workdirs) is only recorded, and a no-script prompt edit is not penalised for it.
+  const hasScripts = Object.keys(proposed.scripts).length > 0;
+  let selftestDegraded =
+    opts.replay?.degradedReason === 'input_missing' && hasScripts;
+  if (!result.ok) {
+    const failing = result.checks.filter((check) => !check.ok);
+    const degradedFailing = failing.filter((check) => check.degraded === true);
+    const hardFailing = failing.filter((check) => check.degraded !== true);
+    if (result.degraded === true) selftestDegraded = true;
+    const containerError =
+      result.timedOut === true || (result.error !== undefined && failing.length === 0);
+    if (
+      degradedFailing.length > 0 &&
+      hardFailing.length === 0 &&
+      failing.length > 0 &&
+      !containerError
+    ) {
+      // Every failing check only failed because real input was unavailable: degrade to pending.
+      selftestDegraded = true;
+    } else {
+      failures.push(...selfTestFailures(result, known));
+    }
+  }
 
   const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
-  const reportSummary = opts.replay !== undefined || manifestCheck !== undefined;
+  const reportSummary =
+    opts.replay !== undefined || manifestCheck !== undefined || selftestDegraded;
   const summary: SkillEvolutionGateSummary = {
     ...baseSummary(),
     ...(manifestCheck === undefined ? {} : { manifestChecked: true }),
     ...(manifestCheck !== undefined && !manifestCheck.ok
       ? { manifestError: manifestCheck.message ?? '输出清单校验未通过' }
       : {}),
+    ...(selftestDegraded ? { selftestDegraded: true } : {}),
   };
   return {
     ok: failures.length === 0,
@@ -967,6 +1286,11 @@ export function contractStagedSummary(summary: string, changes: readonly OutputC
 function failureStagedSummary(summary: string, outcome: 'failed' | 'timed_out'): string {
   const label = outcome === 'timed_out' ? '超时' : '失败';
   return `${summary}（来源运行${label}，自动优化已降级待确认，不直接覆盖草稿）`;
+}
+
+/** A self-test that could not verify against real data is staged for a human, never applied. */
+function degradedStagedSummary(summary: string): string {
+  return `${summary}（缺少可离线重放的真实输入，脚本类候选无法完成真实数据验证，已降级待人工确认，不自动覆盖草稿）`;
 }
 
 /**
@@ -2039,6 +2363,17 @@ export async function applyOrStageSkillEvolution(
       `${candidate.summary}（该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
     );
   }
+  // Issue #109 L3: a step whose skill declares controlled browser tools cannot be replayed
+  // offline (its live browser calls are unavailable in a `--network none` container). Like an
+  // MCP mount, keep the static gates and stage the candidate for the operator only.
+  if (
+    variantDeclaresBrowserTools(candidate.previousVariant.skillMarkdown) ||
+    variantDeclaresBrowserTools(proposedVariant.skillMarkdown)
+  ) {
+    return await stagePending(
+      `${candidate.summary}（该步骤依赖真实浏览器交互，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
+    );
+  }
 
   // Gates run after the cheap contract/manual-edit checks: a contract change or an operator
   // edit is staged pending without paying for Gate 3's container boot. A malformed candidate
@@ -2048,6 +2383,12 @@ export async function applyOrStageSkillEvolution(
       ? opts.gateResult
       : await evaluateSkillEvolutionGates(candidate, opts);
   if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
+
+  // Issue #109 L3: a self-test that degraded (missing real input / script cannot run on empty
+  // input) must not auto-overwrite the live skill. Stage it pending for a human decision.
+  if (gateResult.summary?.selftestDegraded === true) {
+    return await stagePending(degradedStagedSummary(candidate.summary));
+  }
 
   // Failure never silently overwrites the operator's draft: a candidate derived from a
   // `failed`/`timed_out` attempt (i.e. an internal skill/script failure; non-skill noise never

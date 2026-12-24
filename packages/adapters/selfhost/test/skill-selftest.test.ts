@@ -633,3 +633,189 @@ describe('createSelfhostSkillSelfTest replay input hardening (F1c P0-1)', () => 
     expect(captured?.hostMode).toBe(0o600);
   });
 });
+
+/**
+ * Issue #109 L3: real-data replay, degraded fallback and output-contract regression.
+ *
+ * Each case captures the generated in-container entrypoint (via the create seam) and then
+ * executes it directly against a constructed workspace, so the actual script execution /
+ * manifest / args / stdin plumbing is exercised without Docker.
+ */
+describe('createSelfhostSkillSelfTest (Issue #109 real-data gate)', () => {
+  async function captureEntrySource(request: {
+    skillMarkdown: string;
+    scripts: Record<string, string>;
+    replay?: {
+      inputDir?: string;
+      stdin?: string;
+      args?: string[];
+      baselineArtifacts?: Array<{ type: string; relativePath: string }>;
+    };
+    requireManifest?: boolean;
+  }): Promise<string> {
+    const root = await workdir();
+    let entrySource = '';
+    const runner = createSelfhostSkillSelfTest({
+      docker: fakeDocker({ exitCode: 0, logs: JSON.stringify({ ok: true, checks: [] }) }),
+      image: 'sandbox:test',
+      socketPath: '/unused',
+      workdirRoot: root,
+      pollIntervalMs: 5,
+      createContainerWithEntrypoint: async (_name, _spec, entrypoint) => {
+        entrySource = await readFile(entrypoint[1] ?? '', 'utf8');
+        return 'container-entry';
+      },
+      validateSkillMarkdown: () => {},
+    });
+    await runner.run(request);
+    return entrySource;
+  }
+
+  async function makeWs(
+    scripts: Record<string, string> = {},
+    outputFiles: Record<string, string> = {},
+  ): Promise<string> {
+    const ws = await workdir();
+    await mkdir(join(ws, 'skill', 'scripts'), { recursive: true });
+    await mkdir(join(ws, 'input'), { recursive: true });
+    await mkdir(join(ws, 'output'), { recursive: true });
+    await writeFile(join(ws, 'skill', 'SKILL.md'), '# C', 'utf8');
+    for (const [name, content] of Object.entries(scripts)) {
+      await writeFile(join(ws, 'skill', 'scripts', name), content, 'utf8');
+    }
+    for (const [name, content] of Object.entries(outputFiles)) {
+      await writeFile(join(ws, 'output', name), content, 'utf8');
+    }
+    return ws;
+  }
+
+  interface EntryResult {
+    ok: boolean;
+    degraded?: boolean;
+    checks: Array<{ script: string; phase: string; ok: boolean; degraded?: boolean; message?: string; stdout?: string }>;
+  }
+
+  async function runEntry(entrySource: string, ws: string): Promise<EntryResult> {
+    const entryFile = join(ws, 'run.mjs');
+    await writeFile(entryFile, entrySource, 'utf8');
+    const execution = spawnSync(process.execPath, [entryFile, ws], { encoding: 'utf8' });
+    const line = (execution.stdout || '')
+      .split('\n')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.startsWith('{'))
+      .pop();
+    return JSON.parse(line ?? '{}') as EntryResult;
+  }
+
+  const ECHO_SCRIPT =
+    "const fs = require('node:fs'); const stdin = fs.readFileSync(0, 'utf8'); process.stdout.write(JSON.stringify({ args: process.argv.slice(2), stdin }));";
+
+  it('passes real stdin/args to the script and records the smoke output', async () => {
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: { 'echo.js': ECHO_SCRIPT },
+      replay: { stdin: 'line-1\nline-2', args: ['--topic', 'demo'] },
+    });
+    const ws = await makeWs({ 'echo.js': ECHO_SCRIPT });
+    const result = await runEntry(entry, ws);
+    const smoke = result.checks.find((check) => check.script === 'echo.js' && check.phase === 'smoke');
+    expect(smoke?.ok).toBe(true);
+    const payload = JSON.parse((smoke?.stdout ?? '').trim()) as { args: string[]; stdin: string };
+    expect(payload.args).toEqual(['--topic', 'demo']);
+    expect(payload.stdin).toBe('line-1\nline-2');
+  });
+
+  it('degrades (does not pass) a non-zero exit under empty input', async () => {
+    const failScript =
+      "const s = require('node:fs').readFileSync(0, 'utf8'); if (s.trim() === '') { process.stderr.write('missing input'); process.exit(1); } process.stdout.write('ok');";
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: { 'collect.js': failScript },
+    });
+    const ws = await makeWs({ 'collect.js': failScript });
+    const result = await runEntry(entry, ws);
+    const smoke = result.checks.find((check) => check.script === 'collect.js' && check.phase === 'smoke');
+    expect(smoke?.ok).toBe(false);
+    expect(smoke?.degraded).toBe(true);
+    expect(result.degraded).toBe(true);
+    expect(result.ok).toBe(false);
+  });
+
+  it('hard-fails a non-zero exit when real payload is present', async () => {
+    const failScript = "process.stderr.write('boom'); process.exit(1);";
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: { 'collect.js': failScript },
+      replay: { stdin: 'real-input' },
+    });
+    const ws = await makeWs({ 'collect.js': failScript });
+    const result = await runEntry(entry, ws);
+    const smoke = result.checks.find((check) => check.script === 'collect.js' && check.phase === 'smoke');
+    expect(smoke?.ok).toBe(false);
+    expect(smoke?.degraded).toBeFalsy();
+    expect(result.degraded).toBeFalsy();
+    expect(smoke?.message ?? '').toContain('退出码');
+  });
+
+  it('fails when the SKILL.md declares outputs but no manifest.json is produced', async () => {
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: {},
+      requireManifest: true,
+    });
+    const ws = await makeWs({}, {});
+    const result = await runEntry(entry, ws);
+    const manifest = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifest?.ok).toBe(false);
+    expect(manifest?.message ?? '').toContain('缺少 output/manifest.json');
+    expect(result.ok).toBe(false);
+  });
+
+  it('fails a regression where the candidate stops producing a previous-version artifact', async () => {
+    const manifest = JSON.stringify({
+      schemaVersion: 1,
+      summary: 'ok',
+      artifacts: [{ relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' }],
+    });
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: {},
+      requireManifest: true,
+      replay: {
+        stdin: 'x',
+        baselineArtifacts: [
+          { type: 'markdown', relativePath: 'report.md' },
+          { type: 'json', relativePath: 'data.json' },
+        ],
+      },
+    });
+    const ws = await makeWs({}, { 'report.md': '# report', 'manifest.json': manifest });
+    const result = await runEntry(entry, ws);
+    const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifestCheck?.ok).toBe(false);
+    expect(manifestCheck?.message ?? '').toContain('输出契约回归');
+    expect(manifestCheck?.message ?? '').toContain('data.json');
+  });
+
+  it('passes when the candidate manifest still satisfies the previous-version contract', async () => {
+    const manifest = JSON.stringify({
+      schemaVersion: 1,
+      summary: 'ok',
+      artifacts: [{ relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' }],
+    });
+    const entry = await captureEntrySource({
+      skillMarkdown: '# C',
+      scripts: {},
+      requireManifest: true,
+      replay: {
+        stdin: 'x',
+        baselineArtifacts: [{ type: 'markdown', relativePath: 'report.md' }],
+      },
+    });
+    const ws = await makeWs({}, { 'report.md': '# report', 'manifest.json': manifest });
+    const result = await runEntry(entry, ws);
+    const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
+    expect(manifestCheck?.ok).toBe(true);
+    expect(result.ok).toBe(true);
+  });
+});

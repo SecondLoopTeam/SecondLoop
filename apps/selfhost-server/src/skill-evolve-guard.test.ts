@@ -26,6 +26,8 @@ import type { Dependencies } from './deps.js';
 import {
   SkillEvolutionGateError,
   SENSITIVE_ARRAY_HARD_ELEMENTS,
+  SKILL_MARKDOWN_MAX_BYTES,
+  SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO,
   applyOrStageSkillEvolution,
   bindSkillEvolutionDeps,
   defaultSelfTestRunner,
@@ -35,6 +37,8 @@ import {
   listSkillEvolutionProposals,
   loadSkillEvolutionProposal,
   outputsDeclaredBySkillMarkdown,
+  validateStableSegmentsAndBudget,
+  variantDeclaresBrowserTools,
   type SkillEvolutionCandidate,
 } from './skill-evolve-guard.js';
 import {
@@ -1439,6 +1443,152 @@ describe('applyOrStageSkillEvolution: failed/timed_out source never applies sile
       });
       expect(result.status).toBe('applied');
       expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(2);
+    });
+  });
+});
+
+describe('Issue #109 L2: SKILL.md size budget + stable-segment protection', () => {
+  const fm = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', ''].join('\n');
+
+  it('rejects a body over the hard ceiling', () => {
+    const prev = `${fm}body`;
+    const proposed = `${fm}${'x'.repeat(SKILL_MARKDOWN_MAX_BYTES.hard)}`;
+    const failures = validateStableSegmentsAndBudget(prev, proposed);
+    expect(failures.some((f) => f.gate === 'syntax' && f.message.includes('硬上限'))).toBe(true);
+  });
+
+  it('rejects a single-round net growth above the ratio ceiling', () => {
+    const prev = `${fm}${'a'.repeat(5000)}`;
+    const proposed = `${prev}${'b'.repeat(1500)}`; // ~29% of a >4KiB baseline
+    const failures = validateStableSegmentsAndBudget(prev, proposed);
+    expect(
+      failures.some(
+        (f) =>
+          f.message.includes('净增') &&
+          f.message.includes(String(Math.round(SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO * 100))),
+      ),
+    ).toBe(true);
+  });
+
+  it('passes a legal small change that touches no stable segment', () => {
+    const prev = `${fm}${'a'.repeat(5000)}`;
+    const proposed = `${prev}${'b'.repeat(400)}`; // ~8% growth
+    expect(validateStableSegmentsAndBudget(prev, proposed)).toEqual([]);
+  });
+
+  it('rejects a rewrite of a protected frontmatter contract field (name)', () => {
+    const prev = `${fm}body`;
+    const proposed = `${fm.replace('name: writer', 'name: writer-2')}body`;
+    const failures = validateStableSegmentsAndBudget(prev, proposed);
+    expect(
+      failures.some((f) => f.message.includes('frontmatter 契约字段 name')),
+    ).toBe(true);
+  });
+
+  it('rejects removing a previously declared outputs contract', () => {
+    const prev = [
+      '---',
+      'name: writer',
+      'description: Writes a note',
+      'outputs:',
+      '  - slot: result',
+      '    label: Result',
+      '    required: true',
+      '    dataType:',
+      '      media: markdown',
+      '      cardinality: single',
+      '---',
+      '',
+      '# Writer',
+    ].join('\n');
+    const proposed = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer'].join('\n');
+    const failures = validateStableSegmentsAndBudget(prev, proposed);
+    expect(
+      failures.some((f) => f.message.includes('frontmatter 契约字段 outputs')),
+    ).toBe(true);
+  });
+
+  const stableDoc = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', '## 完成判据', '', '- 输出存在', '- 清单完整', ''].join('\n');
+
+  it('rejects deleting a stable (completion-criteria) segment', () => {
+    const proposed = ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', 'Do the thing.', ''].join('\n');
+    const failures = validateStableSegmentsAndBudget(stableDoc, proposed);
+    expect(failures.some((f) => f.message.includes('稳定段') && f.message.includes('完成判据'))).toBe(true);
+  });
+
+  it('allows appending to a document whose stable segment is preserved', () => {
+    const proposed = `${stableDoc}\n\n补充：只提取列表页可见字段。`;
+    expect(validateStableSegmentsAndBudget(stableDoc, proposed)).toEqual([]);
+  });
+
+  it('enforces the budget through evaluateSkillEvolutionGates when quality enforcement is on', async () => {
+    const huge = `${SKILL_FRONTMATTER}\n\n# Writer\n\n${'x'.repeat(SKILL_MARKDOWN_MAX_BYTES.hard)}`;
+    const result = await evaluateSkillEvolutionGates(
+      candidate({ proposedVariant: { skillMarkdown: huge, scripts: {} } }),
+      { selfTestRunner: okRunner(), enforceCandidateQuality: true },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.failures.some((f) => f.gate === 'syntax' && f.message.includes('硬上限'))).toBe(true);
+  });
+
+  it('detects browser tools in a skill body / frontmatter', () => {
+    const withBrowser = ['---', 'name: writer', 'description: note', 'allowedTools:', '  - browser_goto', '---', '', '# W'].join('\n');
+    const plain = SKILL_FRONTMATTER;
+    expect(variantDeclaresBrowserTools(withBrowser)).toBe(true);
+    expect(variantDeclaresBrowserTools(plain)).toBe(false);
+  });
+});
+
+describe('Issue #109 L3: degraded / browser candidates stage pending, never auto-apply', () => {
+  const degradedRunner = (): SkillSelfTestRunner => ({
+    async run() {
+      return {
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        durationMs: 1,
+        stdout: '',
+        stderr: '',
+        degraded: true,
+        checks: [
+          { script: 'collect.js', phase: 'smoke', ok: false, degraded: true, message: '无真实输入' },
+        ],
+      };
+    },
+  });
+
+  it('stages pending when the self-test could not verify against real data', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const result = await applyOrStageSkillEvolution(candidate(), {
+        deps,
+        selfTestRunner: degradedRunner(),
+        enforceCandidateQuality: true,
+      });
+      expect(result.status).toBe('pending');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.status).toBe('pending');
+      expect(row?.summary ?? '').toContain('真实输入');
+      // The draft is untouched: never auto-overwrite on unverifiable data.
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+    });
+  });
+
+  it('stages pending for a skill that declares browser tools', async () => {
+    await withDb(async (db) => {
+      const { deps, workbench } = await makeApplyHarness(db);
+      const browserMd = ['---', 'name: writer', 'description: note', 'allowedTools:', '  - read_file', '  - browser_goto', '---', '', '# Writer', '', 'Do things.'].join('\n');
+      const result = await applyOrStageSkillEvolution(
+        candidate({
+          previousVariant: { skillMarkdown: browserMd, scripts: {} },
+          proposedVariant: { skillMarkdown: browserMd, scripts: {} },
+        }),
+        { deps, selfTestRunner: okRunner() },
+      );
+      expect(result.status).toBe('pending');
+      const row = await loadSkillEvolutionProposal(deps, 'ws-1', result.proposalId);
+      expect(row?.summary ?? '').toContain('浏览器');
+      expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
     });
   });
 });

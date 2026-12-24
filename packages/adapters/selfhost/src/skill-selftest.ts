@@ -37,10 +37,19 @@ export interface SkillSelfTestRequest {
   skillMarkdown: string;
   scripts: Record<string, string>;
   /**
-   * Real-run replay inputs (Issue #68 gate 3): the host workdir's `input/` directory is
-   * copied into the throwaway workspace's `input/`, and `stdin` becomes the smoke run's stdin.
+   * Real-run replay inputs (Issue #68 / #109 gate 3): the host workdir's `input/` directory is
+   * copied into the throwaway workspace's `input/`; `stdin` and `args` become the smoke run's
+   * real payload; `baselineArtifacts` is the previous stable version's produced artifact set,
+   * used to catch an output-contract regression.
    */
-  replay?: { inputDir?: string; stdin?: string };
+  replay?: {
+    inputDir?: string;
+    stdin?: string;
+    args?: string[];
+    baselineArtifacts?: Array<{ type: string; relativePath: string }>;
+  };
+  /** Issue #109 L3: when the SKILL.md declares outputs, manifest.json is mandatory. */
+  requireManifest?: boolean;
 }
 
 export interface SkillSelfTestCheck {
@@ -51,6 +60,8 @@ export interface SkillSelfTestCheck {
   exitCode?: number | null;
   signal?: string | null;
   timedOut?: boolean;
+  /** Issue #109 L3: could not verify against real data; upper layer must stage pending. */
+  degraded?: boolean;
   stdout?: string;
   stderr?: string;
   message?: string;
@@ -64,6 +75,8 @@ export interface SkillSelfTestResult {
   stdout: string;
   stderr: string;
   checks: SkillSelfTestCheck[];
+  /** Issue #109 L3: at least one check degraded for lack of real input (stage pending). */
+  degraded?: boolean;
   error?: string;
 }
 
@@ -208,9 +221,16 @@ function createContainerWithEntrypointApi(
  *
  * It never talks to the network and never starts the live harness: it reads SKILL.md, rejects
  * `.sh` executable scripts (the runtime only spawns Node), runs a syntax check for every JS
- * script and then a no-argument smoke run with empty stdin.
- * A clean non-zero exit carrying a plain diagnostic (a script rejecting missing input on
- * purpose) passes; a stack trace / syntax / module error, a signal kill or a timeout fails.
+ * script and then a smoke run with the real replay stdin/args (Issue #109 L3).
+ *
+ * Exit-code policy (Issue #109 L3 — no more "empty-run exit 1 passes" loophole):
+ * - exit 0 passes;
+ * - a crash marker (stack/syntax/module error) always fails;
+ * - a non-zero exit WITH real payload (stdin/args/input files) fails;
+ * - a non-zero exit WITHOUT any real payload is marked `degraded` (the upper layer forces
+ *   `stage pending` instead of pretending the script was verified).
+ * When the SKILL.md declares outputs, `output/manifest.json` is mandatory, and when a previous
+ * stable version's artifacts are supplied, the candidate manifest must still satisfy them.
  */
 const SELFTEST_ENTRYPOINT_SOURCE = [
   "import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';",
@@ -219,6 +239,9 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '',
   'const workspace = process.argv[2];',
   'const REPLAY_STDIN = __REPLAY_STDIN_JSON__;',
+  'const REPLAY_ARGS = __REPLAY_ARGS_JSON__;',
+  'const BASELINE_ARTIFACTS = __BASELINE_ARTIFACTS_JSON__;',
+  'const REQUIRE_MANIFEST = __REQUIRE_MANIFEST_JSON__;',
   'const scriptsDir = join(workspace, "skill", "scripts");',
   'const LIMIT = 600;',
   'const truncate = (value) => {',
@@ -251,7 +274,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '}',
   '',
   'function smoke(rel, cmd, args, cwd) {',
-  '  const result = spawnSync(cmd, args, {',
+  '  const result = spawnSync(cmd, args.concat(REPLAY_ARGS), {',
   '    input: REPLAY_STDIN,',
   '    encoding: "utf8",',
   '    timeout: 15000,',
@@ -281,9 +304,6 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '  if (result.signal) return { ...base, ok: false, message: "被信号 " + result.signal + " 终止" };',
   '  if (result.status === 0) return { ...base, ok: true };',
   '  const combined = stderr + "\\n" + stdout;',
-  '  if (combined.trim() === "") {',
-  '    return { ...base, ok: false, message: "退出码 " + String(result.status) + " 且无任何输出" };',
-  '  }',
   '  if (crashMarker(combined)) {',
   '    return {',
   '      ...base,',
@@ -291,7 +311,15 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '      message: "运行时崩溃（退出码 " + String(result.status) + "）：" + truncate((stderr || stdout).trim()),',
   '    };',
   '  }',
-  '  return { ...base, ok: true };',
+  '  if (!hasRealPayload) {',
+  '    return {',
+  '      ...base,',
+  '      ok: false,',
+  '      degraded: true,',
+  '      message: "无真实输入，脚本在空输入下退出 " + String(result.status) + "，无法据此验证（已降级待人工确认）",',
+  '    };',
+  '  }',
+  '  return { ...base, ok: false, message: "脚本在真实输入下退出码 " + String(result.status) + "（" + truncate((stderr || stdout).trim() || "无输出") + "）" };',
   '}',
   '',
   'if (typeof workspace !== "string" || workspace === "") {',
@@ -312,6 +340,9 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '  checks.push({ script: "SKILL.md", phase: "package", ok: false, message: "无法读取 SKILL.md：" + String(error && error.message ? error.message : error) });',
   '}',
   '',
+  'const inputDir = join(workspace, "input");',
+  'const inputHasFiles = existsSync(inputDir) ? walk(inputDir, inputDir).length > 0 : false;',
+  'const hasRealPayload = REPLAY_STDIN.length > 0 || REPLAY_ARGS.length > 0 || inputHasFiles;',
   'const files = existsSync(scriptsDir) ? walk(scriptsDir, scriptsDir).sort() : [];',
   'for (const rel of files) {',
   '  const file = join(scriptsDir, rel);',
@@ -342,7 +373,8 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '}',
   '',
   'const manifestPath = join(workspace, "output", "manifest.json");',
-  'if (existsSync(manifestPath)) {',
+  'const manifestExists = existsSync(manifestPath);',
+  'if (manifestExists) {',
   '  let manifestProblem = "";',
   '  try {',
   '    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));',
@@ -400,23 +432,43 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '  } catch (error) {',
   '    manifestProblem = error && error.message ? error.message : String(error);',
   '  }',
+  '  if (manifestProblem === "" && BASELINE_ARTIFACTS.length > 0) {',
+  '    try {',
+  '      const parsedForBaseline = JSON.parse(readFileSync(manifestPath, "utf8"));',
+  '      const produced = new Set(Array.isArray(parsedForBaseline.artifacts) ? parsedForBaseline.artifacts.map((a) => (a && typeof a === "object" ? String(a.type) + "|" + String(a.relativePath) : "")) : []);',
+  '      const missing = BASELINE_ARTIFACTS.filter((b) => !produced.has(String(b.type) + "|" + String(b.relativePath)));',
+  '      if (missing.length > 0) {',
+  '        manifestProblem = "输出契约回归（相对上一稳定版）：缺少产物 " + missing.slice(0, 3).map((b) => String(b.type) + ":" + String(b.relativePath)).join(", ");',
+  '      }',
+  '    } catch (error) {',
+  '      manifestProblem = "输出契约回归校验异常：" + (error && error.message ? error.message : String(error));',
+  '    }',
+  '  }',
   '  checks.push({ script: "manifest.json", phase: "manifest", ok: manifestProblem === "", ...(manifestProblem === "" ? {} : { message: "输出清单校验未通过：" + manifestProblem }) });',
+  '} else if (REQUIRE_MANIFEST) {',
+  '  checks.push({ script: "manifest.json", phase: "manifest", ok: false, message: "输出清单校验未通过：规范声明了 outputs，但缺少 output/manifest.json" });',
   '}',
   '',
   'const ok = checks.every((check) => check.ok);',
-  'process.stdout.write(JSON.stringify({ ok, checks }) + "\\n");',
+  'const degraded = checks.some((check) => check.degraded === true);',
+  'process.stdout.write(JSON.stringify({ ok, checks, degraded }) + "\\n");',
   'process.exit(ok ? 0 : 1);',
 ].join('\n');
 
-function selftestEntrypointSource(stdin: string): string {
-  return SELFTEST_ENTRYPOINT_SOURCE.replace('__REPLAY_STDIN_JSON__', () =>
-    JSON.stringify(stdin),
-  );
+function selftestEntrypointSource(request: SkillSelfTestRequest): string {
+  return SELFTEST_ENTRYPOINT_SOURCE
+    .replace('__REPLAY_STDIN_JSON__', () => JSON.stringify(request.replay?.stdin ?? ''))
+    .replace('__REPLAY_ARGS_JSON__', () => JSON.stringify(request.replay?.args ?? []))
+    .replace('__BASELINE_ARTIFACTS_JSON__', () =>
+      JSON.stringify(request.replay?.baselineArtifacts ?? []),
+    )
+    .replace('__REQUIRE_MANIFEST_JSON__', () => JSON.stringify(request.requireManifest === true));
 }
 
 function parseSelfTestOutput(logs: string): {
   ok: boolean;
   checks: SkillSelfTestCheck[];
+  degraded?: boolean;
   error?: string;
 } | null {
   const lines = logs
@@ -430,6 +482,7 @@ function parseSelfTestOutput(logs: string): {
       const parsed = JSON.parse(line) as {
         ok?: unknown;
         checks?: unknown;
+        degraded?: unknown;
         error?: unknown;
       };
       if (typeof parsed.ok !== 'boolean' || !Array.isArray(parsed.checks)) continue;
@@ -458,6 +511,7 @@ function parseSelfTestOutput(logs: string): {
           check.signal = entry['signal'] as string | null;
         }
         if (typeof entry['timedOut'] === 'boolean') check.timedOut = entry['timedOut'];
+        if (typeof entry['degraded'] === 'boolean') check.degraded = entry['degraded'];
         if (typeof entry['stdout'] === 'string') check.stdout = entry['stdout'];
         if (typeof entry['stderr'] === 'string') check.stderr = entry['stderr'];
         if (typeof entry['message'] === 'string') check.message = entry['message'];
@@ -466,6 +520,9 @@ function parseSelfTestOutput(logs: string): {
       return {
         ok: parsed.ok,
         checks,
+        ...(parsed.degraded === true || checks.some((check) => check.degraded === true)
+          ? { degraded: true }
+          : {}),
         ...(typeof parsed.error === 'string' ? { error: parsed.error } : {}),
       };
     } catch {
@@ -650,7 +707,7 @@ export function createSelfhostSkillSelfTest(
       await chmod(selftestDir, 0o755).catch(() => {});
       await writeFile(
         entrypointPath,
-        selftestEntrypointSource(request.replay?.stdin ?? ''),
+        selftestEntrypointSource(request),
         'utf8',
       );
       await chmod(entrypointPath, 0o644).catch(() => {});
@@ -765,6 +822,7 @@ export function createSelfhostSkillSelfTest(
         stdout: truncate(rawLogs, SUMMARY_LIMIT),
         stderr: '',
         checks: parsed.checks,
+        ...(parsed.degraded === true ? { degraded: true } : {}),
         ...(parsed.ok && exitCode === 0
           ? {}
           : {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { and, desc, eq } from 'drizzle-orm';
 import {
@@ -28,6 +28,7 @@ import {
   buildSkillVariantOverride,
   evaluateSkillEvolutionGates,
   evaluateStaticGates,
+  variantDeclaresBrowserTools,
   type SkillEvolutionCandidate,
   type SkillEvolutionGateFailure,
   type SkillEvolutionGateOptions,
@@ -40,7 +41,10 @@ import {
   normalizeProposedSkillVariant,
   parseSkillEvolveOutput,
   SkillEvolveOutputError,
+  type SkillEvolveBaselineStats,
+  type SkillEvolveFailureCluster,
 } from './skill-evolve-prompt.js';
+import { loadVersionStats } from './skill-run-insights.js';
 import {
   EVOLUTION_BRAKE_FAILURE_THRESHOLD,
   EVOLUTION_MIN_INTERVAL_MS,
@@ -376,6 +380,49 @@ export async function collectKnownOneTimeValues(
   }
 
   return [...values];
+}
+
+/**
+ * Load the desensitised long-term baseline for the reflection prompt (Issue #109 L2).
+ *
+ * Uses A1's `loadVersionStats`, which already excludes noise/fault/abort samples and returns
+ * aggregate rates/means and per-category failure counts — never a raw payload. This is
+ * advisory context, so a missing table (older/partial DB) or a read error degrades to no
+ * baseline instead of failing the evolution.
+ */
+async function loadEvolutionPromptBaseline(
+  deps: Dependencies,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+): Promise<{
+  baselineStats?: SkillEvolveBaselineStats;
+  failureClusters?: SkillEvolveFailureCluster[];
+}> {
+  try {
+    const stats = await loadVersionStats(deps.db, {
+      workspaceId: params.workspaceId,
+      graphId: params.graphId,
+      nodeId: params.nodeId,
+    });
+    if (stats.sampleCount <= 0) return {};
+    const baselineStats: SkillEvolveBaselineStats = {
+      successRate: stats.successRate,
+      sampleCount: stats.sampleCount,
+      meanDurationMs: stats.meanDurationMs,
+      meanPromptTokens: stats.meanPromptTokens,
+      meanCompletionTokens: stats.meanCompletionTokens,
+      meanModelCalls: stats.meanModelCalls,
+    };
+    const failureClusters: SkillEvolveFailureCluster[] = Object.entries(stats.failureCounts)
+      .map(([category, count]) => ({ category, count }))
+      .filter((cluster) => cluster.count > 0);
+    return {
+      baselineStats,
+      ...(failureClusters.length === 0 ? {} : { failureClusters }),
+    };
+  } catch {
+    // No long-term samples table / no rows; the prompt omits the (advisory) baseline block.
+    return {};
+  }
 }
 
 function formatGateFailure(failure: SkillEvolutionGateFailure): string {
@@ -886,13 +933,13 @@ async function drainAbsorbPool(
   return ownResult ?? { status: 'skipped', reason: 'absorb pool drained' };
 }
 
-/** Find the newest real-run workdir's `input/` directory for `<runId>-<nodeId>-<attempt>-`. */
-export async function findLatestReplayInputDir(
+/** Find the newest real-run workdir `<runId>-<nodeId>-<attempt>-…` and its `input/` dir. */
+async function findLatestReplayRunDir(
   workdirRoot: string,
   runId: string,
   nodeId: string,
   attempt: number,
-): Promise<string | null> {
+): Promise<{ runDir: string; inputDir: string } | null> {
   const prefix = `${runId}-${nodeId}-${attempt}-`;
   let entries;
   try {
@@ -914,25 +961,97 @@ export async function findLatestReplayInputDir(
   for (const candidate of candidates) {
     const inputDir = join(candidate.dir, 'input');
     const info = await stat(inputDir).catch(() => null);
-    if (info !== null && info.isDirectory()) return inputDir;
+    if (info !== null && info.isDirectory()) return { runDir: candidate.dir, inputDir };
   }
   return null;
 }
 
-/** Resolve Gate 3 replay input; a missing workdir degrades to empty input without failing. */
+/** Find the newest real-run workdir's `input/` directory for `<runId>-<nodeId>-<attempt>-`. */
+export async function findLatestReplayInputDir(
+  workdirRoot: string,
+  runId: string,
+  nodeId: string,
+  attempt: number,
+): Promise<string | null> {
+  const found = await findLatestReplayRunDir(workdirRoot, runId, nodeId, attempt);
+  return found === null ? null : found.inputDir;
+}
+
+/**
+ * Read optional real-run replay extras from the run workdir (Issue #109 L3): recorded
+ * stdin/args (a `replay.json` sidecar, when a producer writes one) and the previous stable
+ * version's produced artifact set (from `output/manifest.json`). Both are best-effort: a
+ * missing/invalid file degrades to "unavailable" and never fails the evolution.
+ */
+async function readReplayExtras(runDir: string): Promise<{
+  stdin?: string;
+  args?: string[];
+  baselineArtifacts?: Array<{ type: string; relativePath: string }>;
+}> {
+  const extras: {
+    stdin?: string;
+    args?: string[];
+    baselineArtifacts?: Array<{ type: string; relativePath: string }>;
+  } = {};
+  try {
+    const raw = await readFile(join(runDir, 'replay.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { stdin?: unknown; args?: unknown };
+    if (typeof parsed.stdin === 'string') extras.stdin = parsed.stdin;
+    if (Array.isArray(parsed.args) && parsed.args.every((entry) => typeof entry === 'string')) {
+      extras.args = parsed.args as string[];
+    }
+  } catch {
+    // No recorded invocation sidecar; stdin/args stay unavailable.
+  }
+  try {
+    const raw = await readFile(join(runDir, 'output', 'manifest.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { artifacts?: unknown };
+    if (Array.isArray(parsed.artifacts)) {
+      const artifacts = parsed.artifacts.filter(
+        (artifact): artifact is { type: string; relativePath: string } =>
+          artifact !== null &&
+          typeof artifact === 'object' &&
+          typeof (artifact as Record<string, unknown>)['type'] === 'string' &&
+          typeof (artifact as Record<string, unknown>)['relativePath'] === 'string',
+      );
+      if (artifacts.length > 0) {
+        extras.baselineArtifacts = artifacts.map((artifact) => ({
+          type: artifact.type,
+          relativePath: artifact.relativePath,
+        }));
+      }
+    }
+  } catch {
+    // No previous output manifest; contract regression cannot be checked for this run.
+  }
+  return extras;
+}
+
+/**
+ * Resolve Gate 3 replay input (Issue #68 / #109 L3).
+ *
+ * A workdir root that is not configured at all (`workdir_unconfigured`, e.g. a platform
+ * without workdirs) degrades to empty input and is only recorded. A configured root whose
+ * run input cannot be found (`input_missing`) is degraded *and* forces the candidate to
+ * `stage pending`, since real data was expected but unavailable.
+ */
 export async function resolveSelfTestReplay(
   deps: Dependencies,
   params: { runId: string; nodeId: string; attempt: number },
 ): Promise<SkillEvolutionSelfTestReplay> {
   const root = deps.config.workdirRoot;
-  if (typeof root !== 'string' || root === '') return { degraded: true };
-  const inputDir = await findLatestReplayInputDir(
+  if (typeof root !== 'string' || root === '') {
+    return { degraded: true, degradedReason: 'workdir_unconfigured' };
+  }
+  const found = await findLatestReplayRunDir(
     root,
     params.runId,
     params.nodeId,
     params.attempt,
   ).catch(() => null);
-  return inputDir === null ? { degraded: true } : { inputDir };
+  if (found === null) return { degraded: true, degradedReason: 'input_missing' };
+  const extras = await readReplayExtras(found.runDir);
+  return { inputDir: found.inputDir, ...extras };
 }
 
 function buildAttemptGateSummary(params: {
@@ -1242,6 +1361,12 @@ async function runSkillEvolutionOnce(
       blackboard: run.blackboardSnapshot,
       previousSkillMarkdown: previousVariant.skillMarkdown,
     });
+    // Issue #109 L2: desensitised long-term baseline + failure clusters for the reflection.
+    const promptBaseline = await loadEvolutionPromptBaseline(deps, {
+      workspaceId: run.workspaceId,
+      graphId: run.graphId,
+      nodeId,
+    });
 
     let feedback: string[] = [];
     let lastFailure = '未能生成候选变体';
@@ -1292,6 +1417,7 @@ async function runSkillEvolutionOnce(
           outcome: insight.outcome,
           triggerReason: insight.triggerReason,
         },
+        ...promptBaseline,
         ...(feedback.length === 0 ? {} : { feedback }),
         ...(options.mergeWith === undefined || options.mergeWith === ''
           ? {}
@@ -1332,7 +1458,7 @@ async function runSkillEvolutionOnce(
 
       let parsed;
       try {
-        parsed = parseSkillEvolveOutput(outputText);
+        parsed = parseSkillEvolveOutput(outputText, previousVariant);
       } catch (error) {
         const message =
           error instanceof SkillEvolveOutputError ? error.message : errorMessage(error);
@@ -1417,24 +1543,30 @@ async function runSkillEvolutionOnce(
         knownOneTimeValues,
         deps,
         replay,
+        enforceCandidateQuality: true,
         ...(options.selfTestRunner === undefined
           ? {}
           : { selfTestRunner: options.selfTestRunner }),
       };
 
-      // Issue #93 (review P2-4): a step mounting external MCP servers cannot be replayed
-      // offline in Gate 3 (its live tool calls are unavailable there). Keep the static
-      // syntax/sensitive gates and stage the candidate proposal-only instead of failing the
-      // whole evolution before a proposal exists.
+      // Issue #93 (review P2-4) / Issue #109 L3: a step mounting external MCP servers, or whose
+      // skill declares controlled browser tools, cannot be replayed offline in Gate 3 (its live
+      // tool calls are unavailable there). Keep the static syntax/sensitive/budget gates and
+      // stage the candidate proposal-only instead of booting an unverifiable container.
       const mountsExternalMcp =
         ((snapshotNode as StepNode).mcpServers?.length ?? 0) > 0 ||
         ((node as StepNode).mcpServers?.length ?? 0) > 0;
-      const gateResult: SkillEvolutionGateResult = mountsExternalMcp
+      const usesBrowserTools =
+        variantDeclaresBrowserTools(previousVariant.skillMarkdown) ||
+        variantDeclaresBrowserTools(normalized.variant.skillMarkdown);
+      const unrepeatableOffline = mountsExternalMcp || usesBrowserTools;
+      const gateResult: SkillEvolutionGateResult = unrepeatableOffline
         ? await (async () => {
             const failures = await evaluateStaticGates(
               normalized.variant,
               knownOneTimeValues,
               previousVariant,
+              { enforceStableSegmentsAndBudget: true },
             );
             return {
               ok: failures.length === 0,

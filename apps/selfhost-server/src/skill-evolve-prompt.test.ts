@@ -137,10 +137,13 @@ describe('skill-creator size guidance consistency (REVIEW3 P2-3)', () => {
     expect(skillMd).toContain('no fixed line or character cap');
   });
 
-  it('matches the shared methodology (no fixed cap)', () => {
+  it('states a size budget and stable-segment protection in the shared methodology (Issue #109)', () => {
     expect(SKILL_CREATOR_METHODOLOGY).not.toContain('≤ ~300 lines');
     expect(SKILL_CREATOR_METHODOLOGY).not.toContain('≤ ~3000');
-    expect(SKILL_CREATOR_METHODOLOGY).toContain('no fixed line or character cap');
+    // The "no fixed cap" stance is replaced by a budget that also protects stable segments.
+    expect(SKILL_CREATOR_METHODOLOGY).not.toContain('no fixed line or character cap');
+    expect(SKILL_CREATOR_METHODOLOGY).toContain('size budget');
+    expect(SKILL_CREATOR_METHODOLOGY).toContain('stable contract');
   });
 });
 
@@ -361,5 +364,86 @@ describe('normalizeProposedSkillVariant', () => {
     expect(hugeMarkdown.ok).toBe(false);
     if (hugeMarkdown.ok) return;
     expect(hugeMarkdown.errors.join(';')).toContain('总字节数');
+  });
+});
+
+describe('Issue #109 L2: candidate/script decoupling + desensitised baseline', () => {
+  const prev = (): SkillVariantPackage => ({
+    skillMarkdown: ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', 'Body.'].join('\n'),
+    scripts: { 'keep.mjs': "process.stdout.write('keep');" },
+  });
+
+  it('backfills the previous SKILL.md when a script-only candidate omits it', () => {
+    const parsed = parseSkillEvolveOutput(
+      JSON.stringify({
+        summary: '只沉淀脚本',
+        candidateKind: 'script',
+        scripts: { 'build.mjs': "process.stdout.write('built');" },
+      }),
+      prev(),
+    );
+    expect(parsed.candidateKind).toBe('script');
+    expect(parsed.skillMarkdown).toBe(prev().skillMarkdown);
+    expect(parsed.scripts).toEqual({ 'build.mjs': "process.stdout.write('built');" });
+  });
+
+  it('keeps the previous scripts untouched for a prompt-only candidate', () => {
+    const parsed = parseSkillEvolveOutput(
+      JSON.stringify({
+        summary: '只改说明',
+        candidateKind: 'prompt',
+        skillMarkdown: ['---', 'name: writer', 'description: Writes a note', '---', '', '# Writer', '', 'Better body.'].join('\n'),
+        // A stale/evil scripts map on a prompt candidate must be ignored.
+        scripts: { 'evil.mjs': "process.stdout.write('evil');" },
+      }),
+      prev(),
+    );
+    expect(parsed.candidateKind).toBe('prompt');
+    expect(parsed.skillMarkdown).toContain('Better body.');
+    expect(parsed.scripts).toEqual(prev().scripts);
+  });
+
+  it('rejects an unknown candidateKind', () => {
+    expect(() =>
+      parseSkillEvolveOutput(
+        JSON.stringify({ summary: 's', candidateKind: 'docs', skillMarkdown: '# M', scripts: {} }),
+        prev(),
+      ),
+    ).toThrow(SkillEvolveOutputError);
+  });
+
+  it('injects desensitised baselineStats and failureClusters, not one-time values', () => {
+    const prompt = buildSkillEvolvePrompt({
+      previousVariant: variant(),
+      insights: { summary: { version: 1, steps: [] } },
+      baselineStats: {
+        successRate: 0.82,
+        sampleCount: 12,
+        meanDurationMs: 1234,
+        meanPromptTokens: 500,
+        meanCompletionTokens: 200,
+        meanModelCalls: 2,
+      },
+      failureClusters: [
+        { category: 'tool_error', count: 3 },
+        { category: 'timeout', count: 1 },
+      ],
+    });
+    expect(prompt).toContain('上一稳定版长期成绩与近期失败簇');
+    expect(prompt).toContain('"successRate"');
+    expect(prompt).toContain('0.82');
+    expect(prompt).toContain('"failureClusters"');
+    expect(prompt).toContain('tool_error');
+    expect(prompt).toContain('timeout');
+    // The block is aggregate-only: only the documented keys cross the boundary.
+    expect(prompt).not.toContain('SENTINEL-ONE-TIME-9f8e7d');
+  });
+
+  it('says there is no baseline when neither is supplied', () => {
+    const prompt = buildSkillEvolvePrompt({
+      previousVariant: variant(),
+      insights: { summary: { version: 1, steps: [] } },
+    });
+    expect(prompt).toContain('暂无历史成绩与失败簇统计');
   });
 });
