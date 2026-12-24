@@ -34,6 +34,7 @@ import {
   skillEvolutionAttempts,
   skillEvolutionProposals,
   skillRunInsights,
+  skillVersionSamples,
 } from '@secondloop/db/schema';
 import { withDb } from '../../../packages/db/src/test-support.js';
 import { createApiRoutes } from './routes.js';
@@ -42,6 +43,7 @@ import {
   collectKnownOneTimeValues,
   createSkillEvolveFunction,
   executeSkillEvolution,
+  resolveSelfTestReplay,
   type SkillEvolutionRequest,
 } from './skill-evolve-function.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
@@ -640,14 +642,19 @@ describe('skill evolution engine', () => {
         selfTestRunner: okRunner(),
         insightOutcome: 'succeeded',
       },
-      async ({ deps, llmCalls, request }) => {
+      async ({ deps, db, llmCalls, request }) => {
         const result = await executeSkillEvolution(deps, request, {
           selfTestRunner: okRunner(),
         });
         expect(result.reason).not.toBe('step node has no draft-private variant');
-        expect(result.status).toBe('applied');
+        // Issue #109 L3: a step whose skill declares controlled browser tools cannot be
+        // replayed offline, so the candidate is staged pending (never auto-applied).
+        expect(result.status).toBe('pending');
         expect(llmCalls).toHaveLength(1);
         expect(log).toHaveBeenCalled();
+        const rows = await db.select().from(skillEvolutionProposals);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.summary).toContain('浏览器');
       },
     );
   });
@@ -1534,8 +1541,12 @@ describe('per-item evolution identities (P0-3, P1-1)', () => {
       async ({ deps, db, request }) => {
         // Both items are answerable at once because each has its own insights row; the
         // hardened identity means the second call is not served from the first's promise.
-        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' });
-        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' });
+        const first = await executeSkillEvolution(deps, { ...request, itemKey: 'e1' }, {
+          selfTestRunner: okRunner(),
+        });
+        const second = await executeSkillEvolution(deps, { ...request, itemKey: 'e2' }, {
+          selfTestRunner: okRunner(),
+        });
         expect(first.status).toBe('applied');
         // e2's own evidence was looked up (a shared promise would report the identical result
         // object), and the engine ran rather than skipping for "no insights row".
@@ -2371,5 +2382,195 @@ describe('mounted MCP evolution gates (Issue #93 P2-4)', () => {
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+describe('Issue #109 L3: replay resolution + degraded staging', () => {
+  it('fills inputDir + stdin/args + baselineArtifacts from the real run workdir', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-replay-extras-'));
+    try {
+      const dir = join(root, 'run-x-s-1-1-abc');
+      await mkdir(join(dir, 'input'), { recursive: true });
+      await writeFile(join(dir, 'input', 'a.txt'), 'hi', 'utf8');
+      await mkdir(join(dir, 'output'), { recursive: true });
+      await writeFile(
+        join(dir, 'output', 'manifest.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          summary: 'ok',
+          artifacts: [{ relativePath: 'report.md', type: 'markdown', mimeType: 'text/markdown' }],
+        }),
+        'utf8',
+      );
+      await writeFile(join(dir, 'replay.json'), JSON.stringify({ stdin: 'in', args: ['--a'] }), 'utf8');
+      const deps = { config: { workdirRoot: root } } as unknown as Dependencies;
+      const replay = await resolveSelfTestReplay(deps, { runId: 'run-x', nodeId: 's-1', attempt: 1 });
+      expect(replay.inputDir).toBe(join(dir, 'input'));
+      expect(replay.stdin).toBe('in');
+      expect(replay.args).toEqual(['--a']);
+      expect(replay.baselineArtifacts).toEqual([{ type: 'markdown', relativePath: 'report.md' }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('marks input_missing when a configured workdir has no matching run', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-replay-empty-'));
+    try {
+      const deps = { config: { workdirRoot: root } } as unknown as Dependencies;
+      const replay = await resolveSelfTestReplay(deps, { runId: 'run-y', nodeId: 's-1', attempt: 1 });
+      expect(replay.degraded).toBe(true);
+      expect(replay.degradedReason).toBe('input_missing');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('stages pending when a configured workdir has no recorded input (never auto-applies)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sl-evolve-no-input-'));
+    try {
+      await withEvolveHarness(
+        { replies: [candidateReply()], workdirRoot: root, insightOutcome: 'succeeded' },
+        async ({ deps, db, request }) => {
+          const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+          expect(result.status).toBe('pending');
+          const rows = await db.select().from(skillEvolutionProposals);
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.summary ?? '').toContain('降级待人工确认');
+        },
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Issue #109 L2: baseline stats reach the reflection prompt', () => {
+  it('injects desensitised long-term stats + failure clusters from recorded samples', async () => {
+    await withEvolveHarness(
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
+      async ({ deps, db, llmCalls, request }) => {
+        await db.execute(
+          sql.raw(`CREATE TABLE "skill_version_samples" (
+            "id" text PRIMARY KEY NOT NULL,
+            "workspace_id" text NOT NULL,
+            "graph_id" text NOT NULL,
+            "node_id" text NOT NULL,
+            "content_hash" text,
+            "version_id" text,
+            "run_id" text NOT NULL,
+            "item_key" text DEFAULT '' NOT NULL,
+            "attempt" integer NOT NULL,
+            "skill_id" text NOT NULL,
+            "skill_version" text NOT NULL,
+            "outcome" text NOT NULL,
+            "failure_category" text,
+            "duration_ms" integer,
+            "prompt_tokens" integer,
+            "completion_tokens" integer,
+            "sandbox_seconds" double precision,
+            "model_calls" integer,
+            "step_count" integer,
+            "retries" integer,
+            "signals" jsonb,
+            "created_at" timestamp with time zone DEFAULT now() NOT NULL
+          )`),
+        );
+        const seeds = [
+          { outcome: 'succeeded' as const, durationMs: 1000, promptTokens: 400, completionTokens: 100, modelCalls: 1 },
+          { outcome: 'succeeded' as const, durationMs: 1200, promptTokens: 420, completionTokens: 120, modelCalls: 1 },
+          {
+            outcome: 'failed' as const,
+            failureCategory: 'tool_error' as const,
+            durationMs: 2000,
+            promptTokens: 500,
+            completionTokens: 150,
+            modelCalls: 2,
+          },
+        ];
+        for (const [index, seed] of seeds.entries()) {
+          await db.insert(skillVersionSamples).values({
+            id: `svs-${String(index)}`,
+            workspaceId: 'ws-1',
+            graphId: 'g-1',
+            nodeId: 's-1',
+            runId: `r-${String(index)}`,
+            attempt: 1,
+            skillId: 'writer',
+            skillVersion: '1.0.0',
+            outcome: seed.outcome,
+            failureCategory: 'failureCategory' in seed ? seed.failureCategory : null,
+            durationMs: seed.durationMs,
+            promptTokens: seed.promptTokens,
+            completionTokens: seed.completionTokens,
+            modelCalls: seed.modelCalls,
+            signals: {} as never,
+          });
+        }
+        await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        const prompt = String(
+          (llmCalls[0]?.messages?.[0] as { content?: unknown } | undefined)?.content ?? '',
+        );
+        expect(prompt).toContain('"successRate"');
+        expect(prompt).toContain('"failureClusters"');
+        expect(prompt).toContain('tool_error');
+      },
+    );
+  });
+});
+
+
+describe('Issue #109 review P0-2/P0-3 engine regressions', () => {
+  it('stages pending when the snapshot mounts MCP but the draft removed it mid-run (P0-2 drift bypass)', async () => {
+    const snapshot = graphWith(previousPackage());
+    (snapshot.nodes.find((n) => n.id === 's-1') as StepNode).mcpServers = [{ serverId: 'srv-x' }];
+    const draft = graphWith(previousPackage());
+    await withEvolveHarness(
+      {
+        replies: [candidateReply()],
+        graph: snapshot,
+        draftGraph: draft,
+        insightOutcome: 'succeeded',
+        selfTestRunner: okRunner(),
+      },
+      async ({ deps, workbench, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: okRunner() });
+        expect(result.status).toBe('pending');
+        const d = await workbench.load('ws-1', 'g-1');
+        expect(d?.revision).toBe(1);
+        const node = d?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
+        expect(node.mcpServers).toBeUndefined();
+      },
+    );
+  });
+
+  it('stages pending when the container reports ok:true but degraded for empty input (P0-3)', async () => {
+    const runner: SkillSelfTestRunner = {
+      async run(request) {
+        return {
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1,
+          stdout: '',
+          stderr: '',
+          degraded: true,
+          checks: Object.keys(request.scripts).map((s) => ({
+            script: s,
+            phase: 'smoke' as const,
+            ok: true,
+            degraded: true,
+          })),
+        };
+      },
+    };
+    await withEvolveHarness(
+      { replies: [candidateReply()], insightOutcome: 'succeeded' },
+      async ({ deps, workbench, request }) => {
+        const result = await executeSkillEvolution(deps, request, { selfTestRunner: runner });
+        expect(result.status).toBe('pending');
+        expect((await workbench.load('ws-1', 'g-1'))?.revision).toBe(1);
+      },
+    );
   });
 });

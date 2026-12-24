@@ -11,6 +11,7 @@ import {
   diffSkillVariants,
   scrubKnownSecrets,
   scrubPatterns,
+  skillDeclaresBrowserTools,
 } from '@secondloop/core';
 import type {
   GraphIR,
@@ -110,17 +111,36 @@ export interface SkillEvolutionGateFailure {
   message: string;
 }
 
-/** Real-run replay input forwarded to the Gate 3 self-test container (Issue #68). */
+/** Real-run replay input forwarded to the Gate 3 self-test container (Issue #68 / #109). */
 export interface SkillEvolutionSelfTestReplay {
   inputDir?: string;
   stdin?: string;
+  /** Recorded positional args for the script invocation, when available (Issue #109 L3). */
+  args?: string[];
+  /**
+   * The previous stable version's produced artifacts, read from the real run's
+   * `output/manifest.json` (Issue #109 L3). Used to catch an output-contract regression where a
+   * candidate stops producing an artifact the previous version produced.
+   */
+  baselineArtifacts?: Array<{ type: string; relativePath: string }>;
   /** True when the real workdir was unavailable and replay degraded to an empty input. */
   degraded?: boolean;
+  /**
+   * Why replay degraded: `input_missing` means a workdir root was configured but the run's
+   * recorded input could not be found (force `stage pending`); `workdir_unconfigured` means the
+   * platform has no workdir root at all (recorded only).
+   */
+  degradedReason?: 'input_missing' | 'workdir_unconfigured';
 }
 
 /** Structured Gate 3 outcome persisted into `skill_evolution_attempts.gate_summary`. */
 export interface SkillEvolutionGateSummary {
   degraded?: boolean;
+  /**
+   * The self-test could not verify the candidate against real data (missing input or a script
+   * that only fails on empty input). The evolution must be staged `pending`, never auto-applied.
+   */
+  selftestDegraded?: boolean;
   manifestChecked?: boolean;
   manifestError?: string;
   [key: string]: unknown;
@@ -188,6 +208,13 @@ export interface SkillEvolutionGateOptions {
   replay?: SkillEvolutionSelfTestReplay;
   /** Source run outcome (also accepted on the candidate; engine passes it there). */
   sourceOutcome?: SkillRunOutcome;
+  /**
+   * Enforce L2 candidate-quality guards (SKILL.md size budget, single-round net-growth ceiling,
+   * stable-segment protection) and L3 manifest-required verification (Issue #109). Off by
+   * default so existing settle/step-fix callers keep their behaviour; the evolution engine
+   * opts in.
+   */
+  enforceCandidateQuality?: boolean;
 }
 
 export interface ApplySkillEvolutionOptions extends SkillEvolutionGateOptions {
@@ -315,6 +342,443 @@ export interface SyntaxGateOptions {
    * leave this false and only validate a frontmatter that is actually present.
    */
   requireFrontmatter?: boolean;
+  /**
+   * The previous version's SKILL.md, used to judge single-round net growth and stable-segment
+   * protection (Issue #109 L2). Only consulted when `enforceStableSegmentsAndBudget` is true.
+   */
+  previousMarkdown?: string;
+  /** Turn on the L2 size-budget + stable-segment guards (the evolution engine opts in). */
+  enforceStableSegmentsAndBudget?: boolean;
+}
+
+/**
+ * Issue #109 L2: SKILL.md size budget. `soft` is advisory, `hard` is a blocking ceiling.
+ * A candidate over `hard` is rejected before the container self-test (no point spending a
+ * container on a document that is already refused).
+ */
+export const SKILL_MARKDOWN_MAX_BYTES = { soft: 24 * 1024, hard: 32 * 1024 } as const;
+/** Issue #109 L2: max net growth of SKILL.md in a single evolution round (20%). */
+export const SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO = 0.2;
+/**
+ * Denominator floor for the net-growth ratio. A skill whose body is still tiny (young or toy
+ * fixtures) has no "bloat" to guard; without this floor a legal 30-byte addition to a
+ * 120-byte body would read as 25% growth and be rejected. Real skill bodies are multi-KiB, so
+ * the ratio still bites where bloat actually happens.
+ */
+export const SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES = 4 * 1024;
+
+/**
+ * Frontmatter fields whose removal or rewrite breaks the machine contract (Issue #109 L2).
+ *
+ * The closed set is all eight Spec fields. `allowedTools` gets a dedicated privilege check
+ * (a candidate may only *add* `run_skill_script` when it ships scripts, and may never broaden,
+ * narrow or delete the whitelist); `inputs`/`outputs` may be *added* (a contract addition is
+ * handled by the output-contract freeze guard, which stages it) but never removed or rewritten.
+ */
+const PROTECTED_FRONTMATTER_FIELDS = [
+  'name',
+  'description',
+  'role',
+  'inputs',
+  'outputs',
+  'allowedTools',
+  'executionTier',
+  'configSchema',
+] as const;
+
+/** Headings that mark a stable "core" segment: prerequisites / completion criteria / acceptance. */
+const CORE_SECTION_HEADING_PATTERN =
+  /(前置条件|前置要求|完成判据|验收|完成条件|prerequisites?|completion|acceptance|success\s+criteria)/iu;
+
+const STABLE_MARKER = '<!-- stable -->';
+
+/** Strip a leading YAML frontmatter block; returns the body only (or the input if none). */
+function stripFrontmatter(markdown: string): string {
+  const lines = markdown.split(/\r?\n/u);
+  if ((lines[0] ?? '').trim() !== '---') return markdown;
+  for (let index = 1; index < lines.length; index += 1) {
+    if ((lines[index] ?? '').trim() === '---') return lines.slice(index + 1).join('\n');
+  }
+  return markdown;
+}
+
+interface MarkdownSection {
+  level: number;
+  title: string;
+  startLine: number;
+  /**
+   * Heading line through the last line before the next same/higher-level heading (the section
+   * subtree, used as the block compared for tamper detection). A trailing `<!-- stable -->` that
+   * belongs to that next heading is stripped, so a sibling's marker never taints this section.
+   */
+  subtreeLines: string[];
+  /**
+   * Direct body lines only: heading + 1 up to the next heading of ANY level, minus a trailing
+   * `<!-- stable -->` that actually sits above that next heading. Used only to decide whether
+   * THIS heading is stable (P1-A: never scan child sections' markers).
+   */
+  ownBodyLines: string[];
+}
+
+interface ParsedMarkdown {
+  lines: string[];
+  preamble: string[];
+  sections: MarkdownSection[];
+}
+
+const HEADING_RE = /^(#{1,6})\s+(.*)$/u;
+
+/** Drop a trailing `<!-- stable -->` line that actually belongs to the following heading. */
+function stripMarkerAboveNextHeading(lines: readonly string[], hasNextHeading: boolean): string[] {
+  if (!hasNextHeading) return [...lines];
+  let index = lines.length - 1;
+  while (index >= 0 && (lines[index] ?? '').trim() === '') index -= 1;
+  if (index >= 0 && (lines[index] ?? '').includes(STABLE_MARKER)) return lines.slice(0, index);
+  return [...lines];
+}
+
+/** Split a body into preamble + ATX-heading sections with subtree and own-body line ranges. */
+function parseMarkdownSections(body: string): ParsedMarkdown {
+  const lines = body.split(/\r?\n/u);
+  let fence = false;
+  const headings: Array<{ level: number; title: string; line: number }> = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? '';
+    if (/^```/u.test(line.trim())) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    const heading = HEADING_RE.exec(line);
+    if (heading !== null) {
+      headings.push({ level: heading[1]!.length, title: heading[2]!.trim(), line: index });
+    }
+  }
+  const firstHeadingLine = headings.length > 0 ? headings[0]!.line : lines.length;
+  const preamble = stripMarkerAboveNextHeading(
+    lines.slice(0, firstHeadingLine),
+    headings.length > 0,
+  );
+  const sections: MarkdownSection[] = headings.map((heading, index) => {
+    const nextAnyLine = index + 1 < headings.length ? headings[index + 1]!.line : lines.length;
+    let nextSameOrHigherLine = lines.length;
+    for (let next = index + 1; next < headings.length; next += 1) {
+      if (headings[next]!.level <= heading.level) {
+        nextSameOrHigherLine = headings[next]!.line;
+        break;
+      }
+    }
+    return {
+      level: heading.level,
+      title: heading.title,
+      startLine: heading.line,
+      subtreeLines: stripMarkerAboveNextHeading(
+        lines.slice(heading.line, nextSameOrHigherLine),
+        nextSameOrHigherLine < lines.length,
+      ),
+      ownBodyLines: stripMarkerAboveNextHeading(
+        lines.slice(heading.line + 1, nextAnyLine),
+        nextAnyLine < lines.length,
+      ),
+    };
+  });
+  return { lines, preamble, sections };
+}
+
+/** True when the `<!-- stable -->` marker sits immediately above a heading (blank lines ok). */
+function hasMarkerAboveHeading(lines: readonly string[], headingLine: number): boolean {
+  let index = headingLine - 1;
+  while (index >= 0 && (lines[index] ?? '').trim() === '') index -= 1;
+  return index >= 0 && (lines[index] ?? '').includes(STABLE_MARKER);
+}
+
+/** True when a line block contains a `<!-- stable -->` marker outside a fenced code block. */
+function blockHasStableMarker(lines: readonly string[]): boolean {
+  let fence = false;
+  for (const line of lines) {
+    if (/^```/u.test(line.trim())) {
+      fence = !fence;
+      continue;
+    }
+    if (!fence && line.includes(STABLE_MARKER)) return true;
+  }
+  return false;
+}
+
+/** True when a section is stable: core heading, marker above it, or marker in its OWN body. */
+function isStableSection(section: MarkdownSection, allLines: readonly string[]): boolean {
+  if (CORE_SECTION_HEADING_PATTERN.test(section.title)) return true;
+  if (hasMarkerAboveHeading(allLines, section.startLine)) return true;
+  return blockHasStableMarker(section.ownBodyLines);
+}
+
+/** Normalise a block of lines for comparison: drop trailing whitespace, trim blank ends. */
+function normaliseBlock(lines: readonly string[]): string[] {
+  const trimmed = lines.map((line) => line.replace(/\s+$/u, ''));
+  let start = 0;
+  let end = trimmed.length;
+  while (start < end && trimmed[start] === '') start += 1;
+  while (end > start && trimmed[end - 1] === '') end -= 1;
+  return trimmed.slice(start, end);
+}
+
+interface StableBlock {
+  key: string;
+  title: string;
+  occurrence: number;
+  lines: string[];
+}
+
+/** Collect the stable blocks of a markdown body (preamble + stable sections with subtrees). */
+function collectStableBlocks(markdown: string): StableBlock[] {
+  const parsed = parseMarkdownSections(stripFrontmatter(markdown));
+  const blocks: StableBlock[] = [];
+  if (blockHasStableMarker(parsed.preamble)) {
+    blocks.push({
+      key: '__preamble__',
+      title: '(文档前言)',
+      occurrence: 0,
+      lines: parsed.preamble,
+    });
+  }
+  // P1-A: the occurrence counter MUST increment only for actually-stable sections, so it lines
+  // up with the 0-based index that `stableSegmentFailures` rebuilds from the same stable-only
+  // set. Counting every heading shifted duplicate-title matches and made an unchanged document
+  // report its own stable "说明" section as deleted.
+  const stableCounts = new Map<string, number>();
+  for (const section of parsed.sections) {
+    if (!isStableSection(section, parsed.lines)) continue;
+    const occurrence = stableCounts.get(section.title) ?? 0;
+    stableCounts.set(section.title, occurrence + 1);
+    blocks.push({
+      key: `${section.title}#${String(occurrence)}`,
+      title: section.title,
+      occurrence,
+      lines: section.subtreeLines,
+    });
+  }
+  return blocks;
+}
+
+/** A compact segment-level diff of the first lines removed/added between two blocks. */
+function describeBlockDiff(before: readonly string[], after: readonly string[]): string {
+  const beforeNorm = normaliseBlock(before);
+  const afterNorm = normaliseBlock(after);
+  const afterSet = new Set(afterNorm);
+  const beforeSet = new Set(beforeNorm);
+  const removed = beforeNorm.filter((line) => line !== '' && !afterSet.has(line)).slice(0, 4);
+  const added = afterNorm.filter((line) => line !== '' && !beforeSet.has(line)).slice(0, 4);
+  const parts: string[] = [];
+  if (removed.length > 0) parts.push(`删除/改动 ${removed.join(' / ')}`);
+  if (added.length > 0) parts.push(`新增 ${added.join(' / ')}`);
+  return parts.join('；').slice(0, 240);
+}
+
+/** Normalise a frontmatter value for comparison; set-like fields compared order-insensitively. */
+function normaliseFrontmatterValue(field: string, value: unknown): string {
+  if ((field === 'allowedTools' || field === 'configSchema') && Array.isArray(value)) {
+    return JSON.stringify([...value].map((item) => JSON.stringify(item)).sort());
+  }
+  return JSON.stringify(value);
+}
+
+/** The privilege rule for `allowedTools`; returns a violation message or null when authorised. */
+function allowedToolsViolation(
+  before: readonly string[],
+  after: readonly string[],
+  hasScripts: boolean,
+): string | null {
+  const afterSet = new Set(after);
+  const beforeSet = new Set(before);
+  const removed = before.filter((tool) => !afterSet.has(tool));
+  if (removed.length > 0) {
+    return `删除了已声明的工具（${removed.join(', ')}），可能放宽工具白名单`;
+  }
+  const added = after.filter((tool) => !beforeSet.has(tool));
+  if (added.length === 0) return null; // unchanged (or reordered) — fine
+  const onlyRunSkillScript = added.every((tool) => tool === 'run_skill_script');
+  if (hasScripts && onlyRunSkillScript && before.length > 0) return null; // authorised append
+  return `新增了未授权工具（${added.join(', ')}）；仅允许在有脚本且原白名单非空时追加 run_skill_script`;
+}
+
+function frontmatterStabilityFailures(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known: readonly string[] | undefined,
+  hasScripts: boolean,
+): SkillEvolutionGateFailure[] {
+  if (!hasFrontmatter(previousMarkdown) || !hasFrontmatter(proposedMarkdown)) return [];
+  let before: ReturnType<typeof parseSkillManifest>['frontmatter'];
+  let after: ReturnType<typeof parseSkillManifest>['frontmatter'];
+  try {
+    before = parseSkillManifest(previousMarkdown, 'previous/SKILL.md').frontmatter;
+    after = parseSkillManifest(proposedMarkdown, 'candidate/SKILL.md').frontmatter;
+  } catch {
+    // A malformed proposed frontmatter is already reported by the syntax gate's own parse.
+    return [];
+  }
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const field of PROTECTED_FRONTMATTER_FIELDS) {
+    const beforeValue = (before as unknown as Record<string, unknown>)[field];
+    const afterValue = (after as unknown as Record<string, unknown>)[field];
+    if (field === 'allowedTools') {
+      const violation = allowedToolsViolation(
+        (beforeValue as string[] | undefined) ?? [],
+        (afterValue as string[] | undefined) ?? [],
+        hasScripts,
+      );
+      if (violation !== null) {
+        failures.push({
+          gate: 'syntax',
+          message: scrubGateText(`候选非法改动 allowedTools：${violation}；稳定契约不可破坏`, known),
+        });
+      }
+      continue;
+    }
+    if (field === 'inputs' || field === 'outputs') {
+      const beforeArr = Array.isArray(beforeValue) ? beforeValue : [];
+      const afterArr = Array.isArray(afterValue) ? afterValue : [];
+      // A pure addition (previously absent/empty → now non-empty) is a contract change handled
+      // by the output-contract freeze guard (staged pending), not a hard gate failure here.
+      if (beforeArr.length === 0 && afterArr.length > 0) continue;
+    }
+    if (
+      normaliseFrontmatterValue(field, beforeValue) !==
+      normaliseFrontmatterValue(field, afterValue)
+    ) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选改写了受保护的 frontmatter 契约字段 ${field}：${JSON.stringify(beforeValue)} → ${JSON.stringify(afterValue)}；稳定段不可破坏，请恢复该字段后重试`,
+          known,
+        ),
+      });
+    }
+  }
+  return failures;
+}
+
+function stableSegmentFailures(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known: readonly string[] | undefined,
+): SkillEvolutionGateFailure[] {
+  const previousBlocks = collectStableBlocks(previousMarkdown);
+  if (previousBlocks.length === 0) return [];
+  const proposedBlocks = collectStableBlocks(proposedMarkdown);
+  const byTitle = new Map<string, StableBlock[]>();
+  for (const block of proposedBlocks) {
+    const list = byTitle.get(block.title) ?? [];
+    list.push(block);
+    byTitle.set(block.title, list);
+  }
+  const failures: SkillEvolutionGateFailure[] = [];
+  for (const stable of previousBlocks) {
+    const candidates = byTitle.get(stable.title) ?? [];
+    const match = candidates[stable.occurrence];
+    if (match === undefined) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选删除了受保护的稳定段「${stable.title}」（核心前置条件/完成判据、<!-- stable --> 标记段或文档前言稳定块），请原样保留`,
+          known,
+        ),
+      });
+      continue;
+    }
+    if (JSON.stringify(normaliseBlock(stable.lines)) !== JSON.stringify(normaliseBlock(match.lines))) {
+      const diff = describeBlockDiff(stable.lines, match.lines);
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选改写了受保护的稳定段「${stable.title}」${diff === '' ? '' : `：${diff}`}；请原样保留核心段落（含子标题），只能在其外补充新章节`,
+          known,
+        ),
+      });
+    }
+  }
+  return failures;
+}
+
+/**
+ * Issue #109 L2: gate the candidate SKILL.md on size budget and stable-segment integrity.
+ *
+ * Returns gate failures (fed back to the model as structured, actionable feedback). The
+ * caller only runs this against a previous markdown, so a body-only legacy document with no
+ * contract to protect simply passes on the size budget alone.
+ *
+ * `hasScripts` authorises the one legitimate `allowedTools` append (`run_skill_script`).
+ */
+export function validateStableSegmentsAndBudget(
+  previousMarkdown: string,
+  proposedMarkdown: string,
+  known?: readonly string[],
+  hasScripts = false,
+): SkillEvolutionGateFailure[] {
+  const failures: SkillEvolutionGateFailure[] = [];
+  const proposedBytes = Buffer.byteLength(proposedMarkdown, 'utf8');
+  const previousBytes = Buffer.byteLength(previousMarkdown, 'utf8');
+  // P2-2: compare body CONTENT, not just byte length — an equal-length body rewrite (same byte
+  // count, different text) must count as changed.
+  const bodyChanged = stripFrontmatter(proposedMarkdown) !== stripFrontmatter(previousMarkdown);
+
+  // P1-4: a legacy body already over the hard ceiling must not be rejected when the candidate
+  // leaves the body byte-identical (a `script` candidate backfilled from it, or a change that
+  // only adds `run_skill_script` to frontmatter). Only body growth past `hard` is blocked.
+  if (proposedBytes > SKILL_MARKDOWN_MAX_BYTES.hard && bodyChanged) {
+    failures.push({
+      gate: 'syntax',
+      message: scrubGateText(
+        `候选 SKILL.md 超过硬上限（${String(proposedBytes)} > ${String(SKILL_MARKDOWN_MAX_BYTES.hard)} 字节）：请在预算内精简重写，不要堆叠新段落`,
+        known,
+      ),
+    });
+  }
+  if (previousBytes > 0 && proposedBytes > previousBytes && bodyChanged) {
+    const delta = proposedBytes - previousBytes;
+    const baseline = Math.max(previousBytes, SKILL_MARKDOWN_NET_GROWTH_BASELINE_BYTES);
+    const ratio = delta / baseline;
+    if (ratio > SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO) {
+      failures.push({
+        gate: 'syntax',
+        message: scrubGateText(
+          `候选 SKILL.md 单次净增 ${String(delta)} 字节，相对上一版增长 ${(ratio * 100).toFixed(0)}% 超过 ${String(Math.round(SKILL_MARKDOWN_NET_GROWTH_MAX_RATIO * 100))}% 上限：请删除冗余、精简重写，只补解决本次问题所必需的最小增量`,
+          known,
+        ),
+      });
+    }
+  }
+
+  failures.push(...frontmatterStabilityFailures(previousMarkdown, proposedMarkdown, known, hasScripts));
+  failures.push(...stableSegmentFailures(previousMarkdown, proposedMarkdown, known));
+  return failures;
+}
+
+/** True when a package's SKILL.md declares any controlled browser tool (unrepeatable offline). */
+export function variantDeclaresBrowserTools(skillMarkdown: string): boolean {
+  if (!hasFrontmatter(skillMarkdown)) return false;
+  try {
+    const manifest = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md');
+    return skillDeclaresBrowserTools(manifest.frontmatter.allowedTools);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when a package's SKILL.md declares any tool that cannot be replayed offline: a browser
+ * tool, or any qualified `mcp__<server>__<tool>` / `mcp__browser` MCP tool (Issue #109 L3).
+ * Such a candidate must only run the static gates and be staged `pending`, never auto-applied.
+ */
+export function variantDeclaresExternalTools(skillMarkdown: string): boolean {
+  if (variantDeclaresBrowserTools(skillMarkdown)) return true;
+  if (!hasFrontmatter(skillMarkdown)) return false;
+  try {
+    const manifest = parseSkillManifest(skillMarkdown, 'candidate/SKILL.md');
+    return manifest.frontmatter.allowedTools.some((tool) => tool.startsWith('mcp__'));
+  } catch {
+    return false;
+  }
 }
 
 function hasFrontmatter(skillMarkdown: string): boolean {
@@ -399,6 +863,21 @@ export async function evaluateSyntaxGate(
       gate: 'syntax',
       message: `变体包超过总字节上限（${String(totalBytes)} > ${String(SKILL_VARIANT_MAX_BYTES)}）`,
     });
+  }
+  // Issue #109 L2: size budget and stable-segment protection, only when the previous version
+  // is supplied and the caller opted in (the evolution engine).
+  if (
+    options.enforceStableSegmentsAndBudget === true &&
+    options.previousMarkdown !== undefined
+  ) {
+    failures.push(
+      ...validateStableSegmentsAndBudget(
+        options.previousMarkdown,
+        proposed.skillMarkdown,
+        known,
+        Object.keys(proposed.scripts).length > 0,
+      ),
+    );
   }
   if (checkable.length === 0) return failures;
 
@@ -719,11 +1198,20 @@ export async function evaluateStaticGates(
   proposed: SkillVariantPackage,
   known?: readonly string[],
   previousVariant?: SkillVariantPackage,
+  options: { enforceStableSegmentsAndBudget?: boolean; requireFrontmatter?: boolean } = {},
 ): Promise<SkillEvolutionGateFailure[]> {
   // Normalize first, exactly like `evaluateSkillEvolutionGates`: a malformed package (missing
   // scripts map, non-string source) must degrade to a readable gate result, never a TypeError.
   const normalized = normalizePackage(proposed);
-  const failures: SkillEvolutionGateFailure[] = [...(await evaluateSyntaxGate(normalized, known))];
+  const syntaxOptions: SyntaxGateOptions = {
+    ...(options.requireFrontmatter === true ? { requireFrontmatter: true } : {}),
+    ...(options.enforceStableSegmentsAndBudget === true && previousVariant !== undefined
+      ? { previousMarkdown: previousVariant.skillMarkdown, enforceStableSegmentsAndBudget: true }
+      : {}),
+  };
+  const failures: SkillEvolutionGateFailure[] = [
+    ...(await evaluateSyntaxGate(normalized, known, syntaxOptions)),
+  ];
   failures.push(...evaluateSensitiveGate(normalized, known ?? [], previousVariant));
   return failures;
 }
@@ -806,13 +1294,21 @@ export async function evaluateSkillEvolutionGates(
 ): Promise<SkillEvolutionGateResult> {
   const known = opts.knownOneTimeValues ?? [];
   const proposed = normalizePackage(candidate.proposedVariant);
+  const enforce = opts.enforceCandidateQuality === true;
   const failures: SkillEvolutionGateFailure[] = [];
   const baseSummary = (): SkillEvolutionGateSummary => ({
     ...(opts.replay?.degraded === true ? { degraded: true } : {}),
     manifestChecked: false,
   });
 
-  failures.push(...(await evaluateSyntaxGate(proposed, known, { requireFrontmatter: true })));
+  const syntaxOptions: SyntaxGateOptions = enforce
+    ? {
+        requireFrontmatter: true,
+        previousMarkdown: candidate.previousVariant.skillMarkdown,
+        enforceStableSegmentsAndBudget: true,
+      }
+    : { requireFrontmatter: true };
+  failures.push(...(await evaluateSyntaxGate(proposed, known, syntaxOptions)));
   failures.push(...evaluateSensitiveGate(proposed, known, candidate.previousVariant));
   if (failures.length > 0) {
     return {
@@ -820,6 +1316,21 @@ export async function evaluateSkillEvolutionGates(
       failures,
       ...(opts.replay === undefined ? {} : { summary: baseSummary() }),
     };
+  }
+
+  // Issue #109 L3: when the candidate ships scripts AND declares outputs, its produced
+  // manifest.json becomes a mandatory check under quality enforcement. A no-script prompt
+  // candidate can never produce a manifest and must not be required to (otherwise every legal
+  // prompt-only edit is failed). Unparsable frontmatter was rejected above, so this cannot
+  // throw here in practice; guard anyway to keep the gate total.
+  const hasScripts = Object.keys(proposed.scripts).length > 0;
+  let requireManifest = false;
+  if (enforce && hasScripts) {
+    try {
+      requireManifest = outputsDeclaredBySkillMarkdown(proposed.skillMarkdown) !== undefined;
+    } catch {
+      requireManifest = false;
+    }
   }
 
   const runner = opts.selfTestRunner ?? defaultSelfTestRunner(opts);
@@ -833,11 +1344,16 @@ export async function evaluateSkillEvolutionGates(
               ? {}
               : { inputDir: opts.replay.inputDir }),
             ...(opts.replay.stdin === undefined ? {} : { stdin: opts.replay.stdin }),
+            ...(opts.replay.args === undefined ? {} : { args: opts.replay.args }),
+            ...(opts.replay.baselineArtifacts === undefined
+              ? {}
+              : { baselineArtifacts: opts.replay.baselineArtifacts }),
           };
     result = await runner.run({
       skillMarkdown: proposed.skillMarkdown,
       scripts: proposed.scripts,
       ...(replay === undefined ? {} : { replay }),
+      ...(requireManifest ? { requireManifest: true } : {}),
     });
   } catch (error) {
     result = {
@@ -851,16 +1367,44 @@ export async function evaluateSkillEvolutionGates(
       error: `自测执行器异常：${error instanceof Error ? error.message : String(error)}`,
     };
   }
-  if (!result.ok) failures.push(...selfTestFailures(result, known));
+
+  // Issue #109 L3: a self-test that could not verify against real data is a degraded pass, not
+  // a hard failure — the engine stages it `pending` so a human confirms, never an auto-apply.
+  // `result.degraded` is set by the container when there was no real payload (even on exit 0),
+  // so it must be read regardless of `ok` (P0-3: exit-0-no-payload still forces pending). A
+  // configured-but-missing run input forces pending for a script-carrying candidate; a
+  // no-script prompt edit is never penalised for it.
+  let selftestDegraded = opts.replay?.degradedReason === 'input_missing' && hasScripts;
+  if (result.degraded === true && hasScripts) selftestDegraded = true;
+  if (!result.ok) {
+    const failing = result.checks.filter((check) => !check.ok);
+    const degradedFailing = failing.filter((check) => check.degraded === true);
+    const hardFailing = failing.filter((check) => check.degraded !== true);
+    const containerError =
+      result.timedOut === true || (result.error !== undefined && failing.length === 0);
+    if (
+      degradedFailing.length > 0 &&
+      hardFailing.length === 0 &&
+      failing.length > 0 &&
+      !containerError
+    ) {
+      // Every failing check only failed because real input was unavailable: degrade to pending.
+      selftestDegraded = true;
+    } else {
+      failures.push(...selfTestFailures(result, known));
+    }
+  }
 
   const manifestCheck = result.checks.find((check) => check.phase === 'manifest');
-  const reportSummary = opts.replay !== undefined || manifestCheck !== undefined;
+  const reportSummary =
+    opts.replay !== undefined || manifestCheck !== undefined || selftestDegraded;
   const summary: SkillEvolutionGateSummary = {
     ...baseSummary(),
     ...(manifestCheck === undefined ? {} : { manifestChecked: true }),
     ...(manifestCheck !== undefined && !manifestCheck.ok
       ? { manifestError: manifestCheck.message ?? '输出清单校验未通过' }
       : {}),
+    ...(selftestDegraded ? { selftestDegraded: true } : {}),
   };
   return {
     ok: failures.length === 0,
@@ -967,6 +1511,11 @@ export function contractStagedSummary(summary: string, changes: readonly OutputC
 function failureStagedSummary(summary: string, outcome: 'failed' | 'timed_out'): string {
   const label = outcome === 'timed_out' ? '超时' : '失败';
   return `${summary}（来源运行${label}，自动优化已降级待确认，不直接覆盖草稿）`;
+}
+
+/** A self-test that could not verify against real data is staged for a human, never applied. */
+function degradedStagedSummary(summary: string): string {
+  return `${summary}（候选无法在离线环境完成真实数据/调用验证，已降级待人工确认，不自动覆盖草稿）`;
 }
 
 /**
@@ -2034,9 +2583,31 @@ export async function applyOrStageSkillEvolution(
   // apply would ship a variant the gates could not actually validate. Stage it for the operator
   // (no draft write, no auto-apply) instead of silently applying it. Non-MCP skills keep the
   // existing contract/manual-edit/gate/apply behaviour untouched.
-  if (nodeBefore.mcpServers !== undefined && nodeBefore.mcpServers.length > 0) {
+  // Issue #93 / #109 L3: a step that mounts external MCP servers, or whose skill declares a
+  // browser or qualified `mcp__*` tool, cannot be replayed offline in Gate 3. Keep the static
+  // gates and stage the candidate for the operator only — and re-run those static gates here
+  // (with frontmatter required) so a direct caller supplying an `ok` gateResult cannot smuggle a
+  // credential / syntax / .sh / over-budget candidate straight into `pending`.
+  const usesMcpMount = nodeBefore.mcpServers !== undefined && nodeBefore.mcpServers.length > 0;
+  const usesExternalTools =
+    variantDeclaresExternalTools(candidate.previousVariant.skillMarkdown) ||
+    variantDeclaresExternalTools(proposedVariant.skillMarkdown);
+  if (usesMcpMount || usesExternalTools) {
+    const staticFailures = await evaluateStaticGates(
+      proposedVariant,
+      opts.knownOneTimeValues,
+      candidate.previousVariant,
+      {
+        requireFrontmatter: true,
+        enforceStableSegmentsAndBudget: opts.enforceCandidateQuality === true,
+      },
+    );
+    if (staticFailures.length > 0) throw new SkillEvolutionGateError(staticFailures);
+    const label = usesExternalTools
+      ? '该步骤依赖真实浏览器/MCP 交互，离线自测无法重放其真实调用'
+      : '该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用';
     return await stagePending(
-      `${candidate.summary}（该步骤已挂载外部 MCP 服务器，离线自测无法重放其真实调用，本次只生成提案，需人工确认后再应用）`,
+      `${candidate.summary}（${label}，本次只生成提案，需人工确认后再应用）`,
     );
   }
 
@@ -2048,6 +2619,12 @@ export async function applyOrStageSkillEvolution(
       ? opts.gateResult
       : await evaluateSkillEvolutionGates(candidate, opts);
   if (!gateResult.ok) throw new SkillEvolutionGateError(gateResult.failures);
+
+  // Issue #109 L3: a self-test that degraded (missing real input / script cannot run on empty
+  // input) must not auto-overwrite the live skill. Stage it pending for a human decision.
+  if (gateResult.summary?.selftestDegraded === true) {
+    return await stagePending(degradedStagedSummary(candidate.summary));
+  }
 
   // Failure never silently overwrites the operator's draft: a candidate derived from a
   // `failed`/`timed_out` attempt (i.e. an internal skill/script failure; non-skill noise never
