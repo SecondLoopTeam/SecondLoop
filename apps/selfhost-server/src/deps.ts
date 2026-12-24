@@ -190,6 +190,7 @@ import { StepControlHub, type StepLocation } from './step-control.js';
 import type { AgentEventRateLimits } from './routes.js';
 import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
 import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
+import { createStepEditInteractionResponder } from './step-fix-apply.js';
 
 /**
  * One wiring point, created once at startup.
@@ -1852,7 +1853,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   const steering = new Map<string, string[]>();
   const steeringKey = (runId: string, nodeId: string): string => `${runId}:${nodeId}`;
 
-  return {
+  const deps: Dependencies = {
     artifactById: async (artifactId: string) => {
       const rows = await db
         .select()
@@ -1969,4 +1970,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       await database.close();
     },
   };
+  // Issue #95 WP2 seam: the step-edit respond handler needs the assembled object, so bind it
+  // after the literal exists (two-phase wiring; a self-reference inside the literal cannot type).
+  deps.stepEditInteractionResponder = createStepEditInteractionResponder(deps);
+  return deps;
 }

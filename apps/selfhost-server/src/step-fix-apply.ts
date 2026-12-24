@@ -648,6 +648,15 @@ export async function respondStepEditInteraction(
  * {@link StepEditInteractionResponder} the WP1 route calls. Wiring: `deps.stepEditInteractionResponder =
  * createStepEditInteractionResponder(deps)`.
  */
-export function createStepEditInteractionResponder(deps: Dependencies): StepEditInteractionResponder {
-  return (params) => respondStepEditInteraction(deps, params);
+export function createStepEditInteractionResponder(
+  deps: Dependencies,
+  options?: { selfTestRunner?: SkillSelfTestRunner },
+): StepEditInteractionResponder {
+  return (params) =>
+    respondStepEditInteraction(deps, {
+      ...params,
+      ...(options?.selfTestRunner === undefined
+        ? {}
+        : { selfTestRunner: options.selfTestRunner }),
+    });
 }
