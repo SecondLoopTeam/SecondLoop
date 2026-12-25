@@ -1,0 +1,24 @@
+{
+  "name": "issue122-run-then-edit-clean-draft",
+  "description": "SL-122 场景 A/C（核心不变量）：工作台存在历史运行后，手动改草稿并应用 -> 画布稳稳展示最新草稿、不被锁成只读快照、URL 不含 run、旧运行叠加清除、仍可编辑/再运行。前置：默认 seed（含 succeeded 历史运行）。",
+  "skip": true,
+  "skipReason": "落地会修改草稿(revision++)，需在默认 seed 基线上单次运行；重复运行前需先 reseed 复原。默认基线下人工已跑绿 12/12。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开编辑工作台(有历史运行)", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g" },
+    { "name": "等待加载", "action": "wait", "ms": 3000, "screenshot": "viewport" },
+    { "name": "运行按钮可点=可编辑未锁", "action": "assert", "expect": { "visible": "button[title=\"运行整图\"]:not([disabled])" } },
+    { "name": "打开写初稿节点抽屉", "action": "click", "target": "[data-node-id=\"g-step-a\"]" },
+    { "name": "等待抽屉", "action": "wait", "ms": 800 },
+    { "name": "改步骤名(手动改草稿)", "action": "fill", "target": "textarea[aria-label=\"步骤名称\"]", "value": "写初稿·手动改" },
+    { "name": "提交改动生成方案", "action": "press", "target": "textarea[aria-label=\"步骤名称\"]", "key": "Enter" },
+    { "name": "等待方案预览", "action": "wait", "ms": 1200 },
+    { "name": "应用到画布", "action": "click", "target": "[data-diff-preview=\"true\"] footer > button" },
+    { "name": "等待应用", "action": "wait", "ms": 2200, "screenshot": "viewport" },
+    { "name": "应用后仍为编辑工作台URL无run", "action": "assert", "expect": { "url": "graph=sl122-ux-g" } },
+    { "name": "应用后仍可编辑再运行", "action": "assert", "expect": { "visible": "button[title=\"运行整图\"]:not([disabled])" }, "screenshot": "viewport" }
+  ]
+}
