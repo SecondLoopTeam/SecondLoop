@@ -100,6 +100,12 @@
   --sl-independent-solid: #006e2d;
   --sl-independent-ink: #006e2d;
   --sl-independent-soft: #dcfce7;
+  /* Issue #126 T0: real-edge concurrency colours, one per lane family. Independent
+     concurrency is teal, same-source resume is indigo, convergence a muted teal. Only the
+     RuntimeEdge lines read these; the lane fills stay --sl-lane-* until the T1 pass. */
+  --sl-conc-independent: #0f766e;
+  --sl-conc-same: #4f46e5;
+  --sl-conc-converge: #0d9488;
   --sl-selected-bg: #dbe1ff;
   --sl-selected-ink: #1d4ed8;
   /* The excluded review row keeps its strike-through but must stay legible (>= 3:1). */
@@ -201,6 +207,10 @@
   --sl-independent-solid: #047857;
   --sl-independent-ink: #6ee7b7;
   --sl-independent-soft: #052e23;
+  /* Issue #126 T0: the same three edge roles, lifted so they stay legible on the dark ground. */
+  --sl-conc-independent: #2dd4bf;
+  --sl-conc-same: #818cf8;
+  --sl-conc-converge: #5eead4;
   --sl-selected-bg: #1e293b;
   --sl-selected-ink: #93c5fd;
   --sl-excluded-ink: #94a3b8;

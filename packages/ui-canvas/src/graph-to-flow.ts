@@ -35,6 +35,8 @@ import {
   worstState,
 } from '@secondloop/core';
 import { compareEdgeTypes } from './edge-types.js';
+import { deriveConcurrencyLanes } from './concurrency.js';
+import type { ConcurrencyLane } from './concurrency.js';
 
 /**
  * `GraphIR` is the orchestration contract; React Flow wants its own node and edge shapes.
@@ -213,6 +215,23 @@ export type FlowEdgeData = {
   runtime?: EdgeRuntimeView;
   /** Diff preview state; a diff highlight outranks the runtime and hides its data pill. */
   diffHighlight?: 'added' | 'modified' | 'removed';
+  /**
+   * How a list edge fans into its consumer, carried straight from the saved edge so the
+   * concurrency styling can tell an element fan-out from a whole-list convergence
+   * (Issue #126 T0). Absent on every non-concurrency edge.
+   */
+  fanout?: 'element' | 'whole';
+  /** Same-source lineage intent, carried so a same-source resume paints its own colour. */
+  lineageInherit?: boolean;
+  /**
+   * The edge's role in a per-item concurrency flow (Issue #126 T0):
+   * `fanout` opens a lane from a list artifact, `lane` is a concurrent step's own output
+   * edge, `converge` folds a concurrent output back into a downstream whole-list step.
+   * Absent on every non-concurrency edge.
+   */
+  concurrencyRole?: 'fanout' | 'lane' | 'converge';
+  /** The derived lane this edge belongs to, for the hover link T1 will wire. */
+  laneId?: string;
 };
 
 export type FlowEdge = Edge<FlowEdgeData>;
@@ -404,6 +423,34 @@ function edgeClassName(options: {
   if (!ghost) classes.push(`slc-edge--kind-${options.kind}`);
   if (options.blocked) classes.push('slc-edge--blocked');
   return classes.join(' ');
+}
+
+/**
+ * The concurrency role + lane of one edge (Issue #126 T0), derived from the saved edge bits
+ * and the per-item lanes `deriveConcurrencyLanes` already finds. Non-concurrency edges get
+ * no fields, so their rendering is unchanged.
+ *
+ * - `fanout`: an element edge from a list artifact into its per-item consumer step.
+ * - `lane`: a concurrent step's own output edge (step -> artifact).
+ * - `converge`: a concurrent output feeding a downstream whole-list step.
+ */
+function edgeConcurrencyOf(
+  edge: BipartiteEdge,
+  lanes: readonly ConcurrencyLane[],
+): Pick<FlowEdgeData, 'concurrencyRole' | 'laneId'> {
+  if (edge.fanout === 'element' && edge.direction === 'artifact_to_step') {
+    const lane = lanes.find((candidate) => candidate.edgeId === edge.id);
+    return { concurrencyRole: 'fanout', ...(lane === undefined ? {} : { laneId: lane.id }) };
+  }
+  if (edge.direction === 'step_to_artifact') {
+    const lane = lanes.find((candidate) => candidate.stepId === edge.source);
+    if (lane !== undefined) return { concurrencyRole: 'lane', laneId: lane.id };
+  }
+  if (edge.fanout !== 'element' && edge.direction === 'artifact_to_step') {
+    const lane = lanes.find((candidate) => candidate.outputArtifactIds.includes(edge.source));
+    if (lane !== undefined) return { concurrencyRole: 'converge', laneId: lane.id };
+  }
+  return {};
 }
 
 function edgePresentation(
@@ -692,6 +739,9 @@ export function graphToFlow(
   const modifiedEdges = new Set(highlight?.modifiedEdgeIds ?? []);
   const blockedEdges = new Set(options.blockedEdgeIds ?? []);
   const edgeRuntimes = deriveEdgeRuntimes(graph, options.run ?? null);
+  // The per-item lanes are derived once so each edge can name its concurrency role and lane
+  // (Issue #126 T0). The pure derivation lives in concurrency.ts and is never mutated here.
+  const concurrencyLanes = deriveConcurrencyLanes(graph);
   const previewEdges = highlight?.addedEdges ?? [];
   const removedEdgeIds = new Set((highlight?.removedEdges ?? []).map((edge) => edge.id));
   // The fork is computed over the saved edges *and* the ones a pending batch would add, so
@@ -865,6 +915,7 @@ export function graphToFlow(
   const edges: FlowEdge[] = graph.edges.map((edge) => {
     const compared = edgeTypeState(graph, edge);
     const runtime = edgeRuntimes[edge.id] ?? { state: 'idle' };
+    const conc = edgeConcurrencyOf(edge, concurrencyLanes);
     const diffHighlight: EdgeDiffHighlight | undefined = addedEdgeIds.has(edge.id)
       ? 'added'
       : modifiedEdges.has(edge.id)
@@ -881,6 +932,9 @@ export function graphToFlow(
       ghost: false,
       runtime,
       ...(diffHighlight === undefined ? {} : { diffHighlight }),
+      ...(edge.fanout === undefined ? {} : { fanout: edge.fanout }),
+      ...(edge.lineageInherit === undefined ? {} : { lineageInherit: edge.lineageInherit }),
+      ...conc,
     };
     const presentation = edgePresentation(
       edge,

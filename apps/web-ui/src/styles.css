@@ -356,6 +356,29 @@
 }
 
 /*
+ * Issue #126 T0: a real edge carrying concurrency paints its lane-family colour instead of
+ * the ordinary green, but only on a healthy idle/succeeded edge — RuntimeEdge omits these
+ * classes for running/failed/muted/diff/ghost/selected, so those keep their priority stroke.
+ * Same-source resume is indigo, independent concurrency teal, convergence a muted teal; the
+ * concrete colour is picked by `data-edge-conc-kind` on the same element.
+ */
+.slc-edge--conc-fanout .react-flow__edge-path,
+.slc-edge--conc-lane .react-flow__edge-path {
+  stroke: var(--sl-conc-independent);
+  stroke-width: 2;
+}
+
+.slc-edge--conc-fanout[data-edge-conc-kind='same-source'] .react-flow__edge-path,
+.slc-edge--conc-lane[data-edge-conc-kind='same-source'] .react-flow__edge-path {
+  stroke: var(--sl-conc-same);
+}
+
+.slc-edge--conc-converge .react-flow__edge-path {
+  stroke: var(--sl-conc-converge);
+  stroke-width: 2;
+}
+
+/*
  * A blocked edge pulses on the stroke, not on an overlay, so it cannot swallow pointer
  * events meant for editing or dragging. Removing the class removes the highlight at once.
  */

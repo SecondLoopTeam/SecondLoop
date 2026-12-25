@@ -180,7 +180,28 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   }
 
   const visual = visualStateOf(data);
-  const markerColor = MARKER_COLOR[visual];
+  // Issue #126 T0: a real edge that carries concurrency paints the lane-family colour, but
+  // only on a healthy idle / succeeded edge. Running, failed, muted, diff/ghost and selected
+  // states keep their own priority colour, so the class/data hooks only apply when `concShown`.
+  const concRole = data.concurrencyRole;
+  const concShown =
+    concRole !== undefined && selected !== true && (visual === 'valid' || visual === 'succeeded');
+  const concKind: 'same-source' | 'independent' =
+    data.lineageInherit === true ? 'same-source' : 'independent';
+  const concColor =
+    concRole === 'converge'
+      ? 'var(--sl-conc-converge)'
+      : concKind === 'same-source'
+        ? 'var(--sl-conc-same)'
+        : 'var(--sl-conc-independent)';
+  const concClass = !concShown
+    ? ''
+    : concRole === 'converge'
+      ? 'slc-edge--conc-converge'
+      : concRole === 'fanout'
+        ? 'slc-edge--conc-fanout'
+        : 'slc-edge--conc-lane';
+  const markerColor = concShown ? concColor : MARKER_COLOR[visual];
   const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
   const markerId = `slc-arrow-${safeId}-${visual}`;
   const markerUrl = `url(#${markerId})`;
@@ -205,6 +226,28 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           gap: EDGE_PILL_GAP,
         });
   const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
+  // Issue #126 T0: the always-on micro label names the edge's concurrency role, positioned
+  // by the same card-clearing clamp as the data pill, and suppressed when a pill or static
+  // label is already drawn so one line never carries two labels.
+  const concLabel = !concShown
+    ? undefined
+    : concRole === 'fanout'
+      ? data.lineageInherit === true
+        ? '同源续跑'
+        : '按项并发'
+      : concRole === 'converge'
+        ? '汇总'
+        : undefined;
+  const concPlacement =
+    concLabel === undefined
+      ? null
+      : placeEdgePill({
+          source: measuredBox(sourceNode),
+          target: measuredBox(targetNode),
+          midpoint: { x: labelX, y: labelY },
+          pill: estimatePillSize(concLabel),
+          gap: EDGE_PILL_GAP,
+        });
   // A data edge that a type diagnostic flags is still clickable even when not selected: the
   // reviewer-flagged fourth entry (Issue #83 §1 / R2b P1-2). Fields gaps open the unified
   // alignment drawer; incompatible/media gaps keep the edge-warning repair panel.
@@ -220,6 +263,12 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   // removal are structural edits, not a single connection to cut.
   const showDisconnect =
     selected === true && onDisconnectEdge !== null && data.kind === 'data' && !data.ghost;
+
+  // TODO(#126 T1): light the edge when its lane joins the hovered lane family. The canvas
+  // holds `hoveredLaneId` in its own state and exposes no edge-facing prop yet, so the flag
+  // is reserved here; T1 wires a hover context and sets `data-edge-conc-lit` from
+  // `data.laneId`'s family, then styles the matching class.
+  const concLit: boolean | undefined = undefined;
 
   return (
     <>
@@ -237,11 +286,18 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           <path className="slc-edge-marker" d="M 1 1 L 11 6 L 1 11 Z" fill={markerColor} />
         </marker>
       </defs>
-      <BaseEdge
-        id={id}
-        path={edgePath}
-        {...(isLoop ? { markerStart: markerUrl } : { markerEnd: markerUrl })}
-      />
+      <g
+        className={concClass}
+        data-edge-conc-role={concRole}
+        data-edge-conc-kind={concRole === undefined ? undefined : concKind}
+        data-edge-conc-lit={concLit === true ? 'true' : undefined}
+      >
+        <BaseEdge
+          id={id}
+          path={edgePath}
+          {...(isLoop ? { markerStart: markerUrl } : { markerEnd: markerUrl })}
+        />
+      </g>
       <EdgeLabelRenderer>
         {pill !== undefined && placement?.visible === true ? (
           <div
@@ -282,6 +338,21 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
             {staticLabel}
           </div>
         )}
+        {concLabel !== undefined &&
+        pill === undefined &&
+        staticLabel === undefined &&
+        concPlacement !== null &&
+        concPlacement.visible ? (
+          <div
+            className="nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border border-pill-border bg-pill-bg px-1.5 py-0.5 font-label-sm text-label-sm text-pill-ink opacity-90"
+            style={{
+              transform: `translate(-50%, -50%) translate(${String(concPlacement.x)}px, ${String(concPlacement.y)}px)`,
+            }}
+            data-edge-conc-label={concLabel}
+          >
+            {concLabel}
+          </div>
+        ) : null}
         {showDisconnect ? (
           <button
             type="button"
