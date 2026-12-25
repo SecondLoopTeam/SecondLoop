@@ -143,6 +143,23 @@ describe('RuntimeEdge concurrency roles', () => {
     expect(html).not.toContain('data-edge-conc-label');
   });
 
+  it('paints a same-source lane edge with the indigo colour (guards P1-1)', () => {
+    // `laneKind` rides the derived lane, so a step -> artifact edge inside a same-source
+    // resume is indigo like its swimlane / fan-out edge, even without `lineageInherit`.
+    const html = renderEdge({
+      data: {
+        concurrencyRole: 'lane',
+        laneId: 'lane:e1',
+        laneKind: 'same-source',
+        direction: 'step_to_artifact',
+      },
+    });
+    expect(html).toContain('class="slc-edge--conc-lane"');
+    expect(html).toContain('data-edge-conc-kind="same-source"');
+    expect(html).toContain('fill="var(--sl-conc-same)"');
+    expect(html).not.toContain('data-edge-conc-label');
+  });
+
   it('paints a convergence edge with the muted teal colour and 汇总 label', () => {
     const html = renderEdge({
       data: { concurrencyRole: 'converge', laneId: 'lane:e1', direction: 'artifact_to_step' },

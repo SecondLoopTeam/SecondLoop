@@ -232,6 +232,12 @@ export type FlowEdgeData = {
   concurrencyRole?: 'fanout' | 'lane' | 'converge';
   /** The derived lane this edge belongs to, for the hover link T1 will wire. */
   laneId?: string;
+  /**
+   * The kind of the lane this edge belongs to, so a `lane` (step -> artifact) edge inside a
+   * same-source resume paints Indigo like its swimlane / fan-out edge instead of defaulting
+   * to the independent Teal (Issue #126 P1-1). Carried directly from `lane.kind`.
+   */
+  laneKind?: 'same-source' | 'independent';
 };
 
 export type FlowEdge = Edge<FlowEdgeData>;
@@ -437,18 +443,26 @@ function edgeClassName(options: {
 function edgeConcurrencyOf(
   edge: BipartiteEdge,
   lanes: readonly ConcurrencyLane[],
-): Pick<FlowEdgeData, 'concurrencyRole' | 'laneId'> {
+): Pick<FlowEdgeData, 'concurrencyRole' | 'laneId' | 'laneKind'> {
   if (edge.fanout === 'element' && edge.direction === 'artifact_to_step') {
     const lane = lanes.find((candidate) => candidate.edgeId === edge.id);
-    return { concurrencyRole: 'fanout', ...(lane === undefined ? {} : { laneId: lane.id }) };
+    return {
+      concurrencyRole: 'fanout',
+      ...(lane === undefined ? {} : { laneId: lane.id, laneKind: lane.kind }),
+    };
   }
-  if (edge.direction === 'step_to_artifact') {
+  // Only a plain `data` edge is a per-item step's own output / a whole-list convergence;
+  // a branch / loop / prune edge shares the direction but must never be painted as
+  // concurrency (Issue #126 P2-2).
+  if (edge.kind === 'data' && edge.direction === 'step_to_artifact') {
     const lane = lanes.find((candidate) => candidate.stepId === edge.source);
-    if (lane !== undefined) return { concurrencyRole: 'lane', laneId: lane.id };
+    if (lane !== undefined)
+      return { concurrencyRole: 'lane', laneId: lane.id, laneKind: lane.kind };
   }
-  if (edge.fanout !== 'element' && edge.direction === 'artifact_to_step') {
+  if (edge.kind === 'data' && edge.fanout !== 'element' && edge.direction === 'artifact_to_step') {
     const lane = lanes.find((candidate) => candidate.outputArtifactIds.includes(edge.source));
-    if (lane !== undefined) return { concurrencyRole: 'converge', laneId: lane.id };
+    if (lane !== undefined)
+      return { concurrencyRole: 'converge', laneId: lane.id, laneKind: lane.kind };
   }
   return {};
 }

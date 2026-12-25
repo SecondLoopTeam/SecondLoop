@@ -1009,22 +1009,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
        * so the two card kinds no longer share a top-right badge. Hidden at overview zoom to
        * keep the bird's-eye map clean.
        */}
-      {lod === 'overview' ? (
-        concurrencyBadge === null ? null : (
-          <div className="flex justify-end px-3 pb-2">
-            <ConcurrencyBadge
-              badge={concurrencyBadge}
-              readOnly={concurrency.readOnly}
-              {...(concurrency.onOpenConcurrency === undefined
-                ? {}
-                : { onOpenConcurrency: concurrency.onOpenConcurrency })}
-              {...(concurrency.onHoverLane === undefined
-                ? {}
-                : { onHoverLane: concurrency.onHoverLane })}
-            />
-          </div>
-        )
-      ) : (
+      {lod === 'overview' ? null : (
         <footer className="flex items-center justify-between gap-2 rounded-b-[5px] border-t border-border-footer bg-card-footer px-3 py-1.5">
           <div className="relative" ref={switcherRef}>
             <button

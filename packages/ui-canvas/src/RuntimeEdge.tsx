@@ -189,8 +189,12 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   const concRole = data.concurrencyRole;
   const concShown =
     concRole !== undefined && selected !== true && (visual === 'valid' || visual === 'succeeded');
+  // Prefer the lane's own kind so a `lane` (step -> artifact) edge inside a same-source
+  // resume inherits Indigo instead of defaulting to independent Teal (Issue #126 P1-1).
+  // `lineageInherit` only rides the fan-out edge, so it stays the fallback for edges that
+  // predate `laneKind`.
   const concKind: 'same-source' | 'independent' =
-    data.lineageInherit === true ? 'same-source' : 'independent';
+    data.laneKind ?? (data.lineageInherit === true ? 'same-source' : 'independent');
   const concColor =
     concRole === 'converge'
       ? 'var(--sl-conc-converge)'
