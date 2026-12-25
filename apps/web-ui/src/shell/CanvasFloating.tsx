@@ -24,8 +24,14 @@ export interface CanvasFloatingBarProps {
   zoomOutDisabled?: boolean;
   /** The real viewport zoom is at the canvas maximum, so 「放大」 has nothing left to do. */
   zoomInDisabled?: boolean;
-  /** A frozen history snapshot is read-only, so Tidy Up (a draft write) is disabled. */
+  /** Unified disabled guard: frozen snapshot, new draft, or a tidy already in flight. */
   tidyDisabled?: boolean;
+  /** Dynamic label shared with the other tidy entries. */
+  tidyLabel?: string;
+  /** Tooltip/aria text carrying both Chinese label and its English equivalent. */
+  tidyTitle?: string;
+  /** True while a tidy layout is running, so the button shows a busy spinner. */
+  tidying?: boolean;
   onZoomIn(): void;
   onZoomOut(): void;
   onFitView(): void;
@@ -65,12 +71,23 @@ export function ZoomCluster(props: CanvasFloatingBarProps) {
       </button>
       <button
         type="button"
-        aria-label="重新排布"
+        data-tidy-entry="floating"
+        aria-label={props.tidyTitle ?? props.tidyLabel ?? '整理画布'}
+        title={props.tidyTitle ?? props.tidyLabel ?? '整理画布'}
+        aria-busy={props.tidying === true ? 'true' : undefined}
         onClick={props.onTidy}
-        disabled={props.tidyDisabled ?? false}
+        disabled={props.tidyDisabled === true || props.tidying === true}
         className="flex h-11 w-11 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent md:h-6 md:w-6"
       >
-        <Icon name="auto_fix_high" size={15} />
+        {props.tidying === true ? (
+          <span
+            data-tidy-spinner="true"
+            aria-hidden="true"
+            className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-border border-t-accent"
+          />
+        ) : (
+          <Icon name="auto_fix_high" size={15} />
+        )}
       </button>
     </div>
   );

@@ -58,8 +58,14 @@ export interface TopBarProps {
   /** Opens the unified right-hand 「上下游联动对齐」 drawer from the warning capsule. */
   onOpenAlignment?(): void;
   onTidy(): void;
-  /** False while a local new draft has nothing to lay out yet. */
-  canTidy?: boolean;
+  /** Dynamic label shared by every tidy entry: 整理所选 when >=2 nodes are selected. */
+  tidyLabel?: string;
+  /** Tooltip/aria text carrying both Chinese label and its English equivalent. */
+  tidyTitle?: string;
+  /** Unified disabled guard: snapshot, new draft, or a tidy already in flight. */
+  tidyDisabled?: boolean;
+  /** True while a tidy layout is running, so the button shows a busy spinner. */
+  tidying?: boolean;
   onUndo(): void;
   onRedo(): void;
   canUndo: boolean;
@@ -86,11 +92,22 @@ function BarButton(props: {
   children: ReactNode;
   onClick(): void;
   title?: string;
+  ariaLabel?: string;
   disabled?: boolean;
+  busy?: boolean;
   primary?: boolean;
   plain?: boolean;
 }) {
-  const { children, onClick, title, disabled = false, primary = false, plain = false } = props;
+  const {
+    children,
+    onClick,
+    title,
+    ariaLabel,
+    disabled = false,
+    busy = false,
+    primary = false,
+    plain = false,
+  } = props;
   const base =
     'flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 md:h-7 md:min-w-0 md:justify-start';
   const look = primary
@@ -99,7 +116,15 @@ function BarButton(props: {
       ? 'text-text-secondary hover:bg-surface-sunken hover:text-text-primary'
       : 'border border-border bg-surface text-text-primary hover:bg-surface-sunken';
   return (
-    <button type="button" className={`${base} ${look}`} onClick={onClick} title={title} disabled={disabled}>
+    <button
+      type="button"
+      className={`${base} ${look}`}
+      onClick={onClick}
+      title={title}
+      aria-label={ariaLabel}
+      aria-busy={busy ? 'true' : undefined}
+      disabled={disabled}
+    >
       {children}
     </button>
   );
@@ -294,9 +319,23 @@ export function TopBar(props: TopBarProps) {
 
         <span className="mx-0.5 h-4 w-px shrink-0 bg-border" />
 
-        <BarButton onClick={props.onTidy} disabled={props.canTidy === false} title="重新排布卡片">
-          <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
-          <span className="hidden lg:inline">整理画布</span>
+        <BarButton
+          onClick={props.onTidy}
+          disabled={props.tidyDisabled === true || props.tidying === true}
+          busy={props.tidying === true}
+          title={props.tidyTitle ?? props.tidyLabel ?? '整理画布'}
+          ariaLabel={props.tidyTitle ?? props.tidyLabel ?? '整理画布'}
+        >
+          {props.tidying === true ? (
+            <span
+              data-tidy-spinner="true"
+              aria-hidden="true"
+              className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-border border-t-accent"
+            />
+          ) : (
+            <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
+          )}
+          <span className="hidden lg:inline">{props.tidyLabel ?? '整理画布'}</span>
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />

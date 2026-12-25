@@ -848,3 +848,45 @@ describe('definitionStale artifact mark (Issue #83 3A)', () => {
     expect(artifactData(graphToFlow(g, {}).nodes[0]?.data).definitionStale).toBeUndefined();
   });
 });
+
+describe('graphToFlow multi-selection (Issue #120 §5)', () => {
+  it('marks every node whose id is in selectedNodeIds and ignores stale ids', () => {
+    const g = graph({
+      nodes: [
+        artifact('a', { media: 'text', cardinality: 'single' }),
+        step('b'),
+        artifact('c', { media: 'text', cardinality: 'single' }),
+      ],
+    });
+    const { nodes } = graphToFlow(g, {}, { selectedNodeIds: ['a', 'b', 'gone'] });
+    expect(nodes.filter((node) => node.selected === true).map((node) => node.id)).toEqual([
+      'a',
+      'b',
+    ]);
+    expect(nodes.find((node) => node.id === 'c')?.selected).toBe(false);
+  });
+
+  it('keeps preview added nodes non-draggable and ghosts non-selectable even when selected', () => {
+    const g = graph({
+      nodes: [
+        artifact('a', { media: 'text', cardinality: 'single' }),
+        step('b'),
+      ],
+    });
+    const added = step('new');
+    const ghost = artifact('old', { media: 'text', cardinality: 'single' });
+    const highlight = {
+      ...emptyHighlight(),
+      addedNodes: [added],
+      removedNodes: [ghost],
+    };
+    const { nodes } = graphToFlow(g, {}, { highlight, selectedNodeIds: ['new', 'old'] });
+    const addedNode = nodes.find((node) => node.id === 'new');
+    expect(addedNode?.draggable).toBe(false);
+    expect(addedNode?.connectable).toBe(false);
+    const ghostNode = nodes.find((node) => node.id === 'old');
+    expect(ghostNode?.selectable).toBe(false);
+    expect(ghostNode?.draggable).toBe(false);
+    expect(ghostNode?.selected).not.toBe(true);
+  });
+});

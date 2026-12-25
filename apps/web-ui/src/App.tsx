@@ -60,6 +60,7 @@ import {
   analyzeLinking,
   layoutGraph,
   layoutIncremental,
+  layoutSelection,
   initPreviewLayout,
   positionsForApply,
   discardPositions,
@@ -521,6 +522,34 @@ function tidyMovedEnough(
   return false;
 }
 
+/** Flow-space bounding box for a set of positioned nodes (Issue #120 selection fitBounds). */
+function boundsForPositions(
+  positions: CanvasPositions,
+  nodeIds: readonly string[],
+  nodeSizes: ReadonlyMap<string, { width: number; height: number }>,
+): { x: number; y: number; width: number; height: number } | null {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const id of nodeIds) {
+    const point = positions[id];
+    if (!isValidCanvasPoint(point)) continue;
+    const size = nodeSizes.get(id) ?? { width: 232, height: 68 };
+    minX = Math.min(minX, point!.x);
+    minY = Math.min(minY, point!.y);
+    maxX = Math.max(maxX, point!.x + size.width);
+    maxY = Math.max(maxY, point!.y + size.height);
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+}
+
 /**
  * What the preview machine needs from an agent reply: the sentence to show above the diff and
  * the conflicts the agent was not allowed to fix. The full `AgentMutateResponse` satisfies it,
@@ -805,6 +834,10 @@ export function App() {
   );
   // Bumped when the canvas should re-frame: first load of a graph and after Tidy Up.
   const [fitViewKey, setFitViewKey] = useState(0);
+  // Bumped after every programmatic layout change so the canvas briefly enables its
+  // node transform transition (Issue #120 §5).
+  const [layoutAnimationKey, setLayoutAnimationKey] = useState(0);
+  const bumpLayoutAnimation = useCallback(() => setLayoutAnimationKey((value) => value + 1), []);
   const workbenchLoadSeqRef = useRef(0);
   const latestWorkbenchLoadRef = useRef<{
     seq: number;
@@ -1055,7 +1088,19 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() =>
     newDraftRef.current ? null : readRunIdFromUrl(),
   );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeIdState] = useState<string | null>(null);
+  /**
+   * The canvas multi-selection (Issue #120 §5). A single click still mirrors into
+   * `selectedNodeId` so the existing drawer/inspector semantics are unchanged; >=2 ids
+   * clear `selectedNodeId` and only drive the tidy scope and highlight set.
+   */
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const setSelectedNodeId = useCallback((nodeId: string | null) => {
+    setSelectedNodeIdState(nodeId);
+    setSelectedNodeIds(nodeId === null ? [] : [nodeId]);
+  }, []);
+  const selectedNodeIdsRef = useRef<string[]>([]);
+  selectedNodeIdsRef.current = selectedNodeIds;
   /** The selected connection, kept in sync from the canvas so ⌫ can break it (F3). */
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   /** Which tab a freshly mounted node drawer should open on; `null` means its default. */
@@ -1269,6 +1314,7 @@ export function App() {
   );
   const renameNonceRef = useRef(0);
   const [tidying, setTidying] = useState(false);
+  const tidyingRef = useRef(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   /** Synchronous lock for the first-node write so a double click creates only one workflow. */
   const starterNodeBusyRef = useRef(false);
@@ -1353,6 +1399,24 @@ export function App() {
     nonce: number;
   } | null>(null);
   const focusBoundsNonceRef = useRef(0);
+  const focusPositionsBounds = useCallback(
+    (
+      positions: CanvasPositions,
+      nodeIds: readonly string[],
+      nodeSizes: ReadonlyMap<string, { width: number; height: number }>,
+    ) => {
+      const bounds = boundsForPositions(positions, nodeIds, nodeSizes);
+      if (bounds === null) return;
+      focusBoundsNonceRef.current += 1;
+      setFocusBounds({
+        bounds,
+        padding: 0.35,
+        duration: 250,
+        nonce: focusBoundsNonceRef.current,
+      });
+    },
+    [],
+  );
   /** The last pending approval the top-bar badge focused, so the next click advances. */
   const lastApprovalKeyRef = useRef<string | null>(null);
 
@@ -2168,6 +2232,52 @@ export function App() {
   const displayGraph = viewingSnapshot && snapshotGraph !== null ? snapshotGraph : graph;
   // Every draft-write handler consults this ref; keep it in lockstep with the derived flag.
   viewingSnapshotRef.current = viewingSnapshot;
+
+  /**
+   * Issue #120 §5: the one tidy source of truth every entry consumes — top bar, canvas
+   * floating bar, command palette and Shift+Alt+F. >=2 selected nodes means 整理所选.
+   */
+  const tidyScope: 'selection' | 'all' = selectedNodeIds.length >= 2 ? 'selection' : 'all';
+  const tidyLabel = tidyScope === 'selection' ? '整理所选' : '整理画布';
+  const tidyLabelEn = tidyScope === 'selection' ? 'Tidy selection' : 'Tidy canvas';
+  const tidyTitle = `${tidyLabel} (${tidyLabelEn})`;
+  const tidyDisabled = viewingSnapshot || newDraft || tidying;
+
+  /**
+   * The canvas selection seam (Issue #120 §5). React Flow reports Shift/Cmd/Ctrl click and
+   * Shift box-select results here; exactly one selected node keeps the single-node drawer,
+   * while >=2 closes it and leaves the selection highlighted for 整理所选.
+   */
+  const handleCanvasSelectionChange = useCallback((nodeIds: string[]) => {
+    const unique = [...new Set(nodeIds)];
+    setSelectedNodeIds(unique);
+    if (unique.length === 1) {
+      setSelectedNodeIdState(unique[0]!);
+      setSelectedEdgeId(null);
+      setDrawerTab(null);
+      setAgentNotice(null);
+      setAgentError(null);
+      setAgentPanelOpen(false);
+      setEvolutionDrawerOpen(false);
+      setStepEditTarget(null);
+      return;
+    }
+    setSelectedNodeIdState(null);
+    if (unique.length > 0) setSelectedEdgeId(null);
+  }, []);
+
+  // A workflow switch / preview close can leave ids that no longer exist: drop them so the
+  // tidy scope cannot stay stuck on 整理所选 for a graph that no longer has those nodes.
+  useEffect(() => {
+    if (selectedNodeIds.length === 0) return;
+    const target = displayGraph ?? graph;
+    const valid = new Set(target?.nodes.map((node) => node.id) ?? []);
+    for (const node of preview.preview?.diff.addedNodes ?? []) valid.add(node.id);
+    const next = selectedNodeIds.filter((id) => valid.has(id));
+    if (next.length === selectedNodeIds.length) return;
+    setSelectedNodeIds(next);
+    setSelectedNodeIdState(next.length === 1 ? next[0]! : null);
+  }, [displayGraph, graph, preview.preview, selectedNodeIds]);
 
   // --- Single-step AI edit tasks: badge / mini capsule / refresh recovery (Issue #82 WP2B) ---
   // The list is the single source of truth the canvas restores from after a reload; polling it
@@ -3324,6 +3434,7 @@ export function App() {
       }
 
       let revision = result.revision;
+      let layoutSaveFailed = false;
       if (shouldSave && positions !== undefined) {
         try {
           const saved = await saveWorkbench({
@@ -3341,6 +3452,7 @@ export function App() {
           if (!isDraftScopeCurrent(scope)) return false;
           // The mutate already landed; keep the applied graph and local coordinates, tell the
           // operator to retry the layout, and never surface a 409 conflict for this save.
+          layoutSaveFailed = true;
           setToast('布局保存失败，请重试整理画布');
         }
       }
@@ -3360,6 +3472,13 @@ export function App() {
         canRedo: result.canRedo,
         diff: result.diff,
       });
+
+      // Issue #120 §5: animate the programmatic move and give the added-node auto layout a
+      // restrained hint. A failed save already shows its own retry toast, so skip both then.
+      if (shouldSave && positions !== undefined && !layoutSaveFailed) {
+        bumpLayoutAnimation();
+        if (!dirtyPreview && addedIds.length > 0) setToast('已自动整理新增节点');
+      }
 
       // Viewport: a preview layout the operator already arranged should not jump again; a
       // full layout/new canvas frames the whole graph; otherwise focus the changed area.
@@ -3428,7 +3547,14 @@ export function App() {
       }
       return true;
     },
-    [captureDraftScope, isDraftScopeCurrent, sizeRuntimesFor, refreshSkills, updatePreviewLayout],
+    [
+      bumpLayoutAnimation,
+      captureDraftScope,
+      isDraftScopeCurrent,
+      sizeRuntimesFor,
+      refreshSkills,
+      updatePreviewLayout,
+    ],
   );
   // The queue reads the *latest* commit routine, so a write that was enqueued before a render
   // still adopts what the server returned with the current workbench closures.
@@ -4325,6 +4451,8 @@ export function App() {
         canRedo: result.canRedo,
         diff: result.diff,
       });
+      // Undo restores coordinates, so animate the move just like a tidy (Issue #120 §5).
+      bumpLayoutAnimation();
     } catch (cause) {
       if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
@@ -4337,7 +4465,16 @@ export function App() {
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [captureDraftScope, isDraftScopeCurrent, flushPendingPositions, workbench, reloadAfterConflict, resyncAfterExhausted, updatePreviewLayout]);
+  }, [
+    bumpLayoutAnimation,
+    captureDraftScope,
+    isDraftScopeCurrent,
+    flushPendingPositions,
+    workbench,
+    reloadAfterConflict,
+    resyncAfterExhausted,
+    updatePreviewLayout,
+  ]);
 
   const handleBootstrap = useCallback(async () => {
     const epoch = draftEpochRef.current;
@@ -5122,12 +5259,18 @@ export function App() {
   );
 
   const handleTidy = useCallback(async () => {
-    if (viewingSnapshotRef.current) return;
-    if (graph === null) return;
+    // `tidyingRef` is the synchronous re-entry lock: the state `tidying` disables the buttons
+    // but a burst of clicks/shortcut can arrive before React re-renders. Issue #120 §5.
+    if (tidyingRef.current) return;
+    if (viewingSnapshotRef.current || newDraftRef.current) return;
+    if (graph === null || graph.nodes.length === 0) return;
     const scope = captureDraftScope();
     if (scope === null) return;
+    tidyingRef.current = true;
     setTidying(true);
     setShellError(null);
+    const selectedIds = selectedNodeIdsRef.current;
+    const selectionIds = selectedIds.length >= 2 ? [...new Set(selectedIds)] : undefined;
     try {
       // ELK lays out the *whole* graph, so overlaps are relaxed after it, not before: the
       // relaxation pass exists for cards whose real height exceeds the box ELK was given.
@@ -5139,11 +5282,26 @@ export function App() {
       // #82 single-step hold: tidy only the in-memory hold; apply merges it into the same
       // undo row, discard restores the snapshot.
       if (layoutHoldRef.current !== null) {
-        const laid = relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes });
-        if (!isDraftScopeCurrent(scope)) return;
         const hold = layoutHoldRef.current;
-        if (hold !== null) updateLayoutHold({ ...hold, heldPositions: laid });
-        setFitViewKey((value) => value + 1);
+        const laid =
+          selectionIds === undefined
+            ? relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes })
+            : await layoutSelection({
+                graph,
+                selectedNodeIds: selectionIds,
+                positions: hold.heldPositions,
+                nodeSizes,
+              });
+        if (!isDraftScopeCurrent(scope)) return;
+        const currentHold = layoutHoldRef.current;
+        if (currentHold !== null) updateLayoutHold({ ...currentHold, heldPositions: laid });
+        if (selectionIds === undefined) {
+          setFitViewKey((value) => value + 1);
+        } else {
+          focusPositionsBounds(laid, selectionIds, nodeSizes);
+          setToast('已整理所选节点');
+        }
+        bumpLayoutAnimation();
         return;
       }
       // Pending proposal preview: tidy the composite result graph in memory only. No save,
@@ -5168,28 +5326,52 @@ export function App() {
           graph,
           mutations: preview.preview.mutations,
           nodeSizes,
+          ...(selectionIds === undefined ? {} : { selectedNodeIds: selectionIds }),
         });
         if (!isDraftScopeCurrent(scope)) return;
         updatePreviewLayout(tidied);
-        setFitViewKey((value) => value + 1);
+        if (selectionIds === undefined) {
+          setFitViewKey((value) => value + 1);
+        } else {
+          focusPositionsBounds(tidied.positions, selectionIds, nodeSizes);
+          setToast('已整理所选节点');
+        }
+        bumpLayoutAnimation();
         return;
       }
-      const laid = relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes });
+      const laid =
+        selectionIds === undefined
+          ? relaxOverlaps(await layoutGraph(graph, { nodeSizes }), { nodeSizes })
+          : await layoutSelection({
+              graph,
+              selectedNodeIds: selectionIds,
+              positions: workbenchRef.current.positions,
+              nodeSizes,
+            });
       if (!isDraftScopeCurrent(scope)) return;
-      await commitTidyPositions(laid);
+      const changed = await commitTidyPositions(laid);
       if (!isDraftScopeCurrent(scope)) return;
       // The whole point of Tidy Up is to see the new layout; without this the cards that
-      // moved right simply leave the viewport.
-      setFitViewKey((value) => value + 1);
+      // moved right simply leave the viewport (selection focuses its own bbox instead).
+      if (selectionIds === undefined) {
+        setFitViewKey((value) => value + 1);
+      } else {
+        focusPositionsBounds(laid, selectionIds, nodeSizes);
+        if (changed) setToast('已整理所选节点');
+      }
+      if (changed) bumpLayoutAnimation();
     } catch (cause) {
       if (!isDraftScopeCurrent(scope)) return;
       reportError(cause);
     } finally {
+      tidyingRef.current = false;
       setTidying(false);
     }
   }, [
+    bumpLayoutAnimation,
     captureDraftScope,
     commitTidyPositions,
+    focusPositionsBounds,
     graph,
     isDraftScopeCurrent,
     preview.preview,
@@ -5239,6 +5421,10 @@ export function App() {
           saved.canRedo,
           laid,
         );
+        // A freshly built/imported graph just moved from the fallback grid into its real
+        // layout: animate it in and leave a restrained hint (Issue #120 §5).
+        bumpLayoutAnimation();
+        setToast('已自动整理画布布局');
         return {
           ...state,
           positions: laid,
@@ -5251,7 +5437,7 @@ export function App() {
         return state;
       }
     },
-    [isDraftScopeCurrent, sizeRuntimesFor],
+    [bumpLayoutAnimation, isDraftScopeCurrent, sizeRuntimesFor],
   );
 
   const withNode = useCallback(
@@ -5699,6 +5885,8 @@ export function App() {
         canUndo: state.canUndo,
         canRedo: state.canRedo,
       });
+      // Redo restores coordinates too; animate it with the same short window (Issue #120 §5).
+      bumpLayoutAnimation();
     } catch (cause) {
       if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
@@ -5711,7 +5899,17 @@ export function App() {
       }
       reportError(cause);
     }
-  }, [captureDraftScope, isDraftScopeCurrent, flushPendingPositions, reloadAfterConflict, reportError, resyncAfterExhausted, workbench, updatePreviewLayout]);
+  }, [
+    bumpLayoutAnimation,
+    captureDraftScope,
+    isDraftScopeCurrent,
+    flushPendingPositions,
+    reloadAfterConflict,
+    reportError,
+    resyncAfterExhausted,
+    workbench,
+    updatePreviewLayout,
+  ]);
 
   /** Switch the canvas to another workflow, reloading draft, runs and approvals together. */
   const switchWorkflow = useCallback(
@@ -7793,6 +7991,7 @@ export function App() {
           canUndo: state.canUndo,
           canRedo,
         });
+        if (hold !== null) bumpLayoutAnimation();
       } catch (cause) {
         updateLayoutHold(null);
         reportError(cause);
@@ -7802,6 +8001,7 @@ export function App() {
       void stepEditTaskList.refresh();
     },
     [
+      bumpLayoutAnimation,
       captureDraftScope,
       isDraftScopeCurrent,
       workbench,
@@ -8093,7 +8293,8 @@ export function App() {
         return;
       }
       if (id === 'action:tidy') {
-        void handleTidy();
+        // The palette is one of the four tidy entries; it consumes the same unified guard.
+        if (!tidyDisabled) void handleTidy();
         return;
       }
       if (id === 'action:undo') {
@@ -8152,6 +8353,7 @@ export function App() {
       focusNextApproval,
       openSettings,
       switchWorkflow,
+      tidyDisabled,
     ],
   );
 
@@ -8176,8 +8378,11 @@ export function App() {
           statusLabel: RUN_STATUS_LABELS[entry.status] ?? entry.status,
         })),
         dataPanelExpanded,
+        tidyLabel,
+        tidyDisabled,
+        tidying,
       }),
-    [graph, workflows, runHistory, dataPanelExpanded],
+    [graph, workflows, runHistory, dataPanelExpanded, tidyLabel, tidyDisabled, tidying],
   );
 
   // Global keybindings (⌘K, ⌘⏎, undo/redo, F2/⌘D/⌫ …). Disabled until a graph is loaded;
@@ -8209,6 +8414,7 @@ export function App() {
     {
       enabled: graph !== null,
       paletteOpen,
+      tidyDisabled,
       // Every centred modal / dimming overlay owns the keyboard, Cmd+K included; otherwise
       // Delete/Backspace would edit the canvas behind it (F4).
       modalOpen:
@@ -8514,7 +8720,10 @@ export function App() {
         runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
-        canTidy={!newDraft}
+        tidyLabel={tidyLabel}
+        tidyTitle={tidyTitle}
+        tidyDisabled={tidyDisabled}
+        tidying={tidying}
         trialSlot={
           newDraft ? null : (
             <TrialRunControls
@@ -8941,6 +9150,9 @@ export function App() {
                 previews={previews}
                 previewErrors={previewErrors}
                 selectedNodeId={selectedNodeId}
+                selectedNodeIds={selectedNodeIds}
+                onNodeSelectionChange={handleCanvasSelectionChange}
+                layoutAnimationKey={layoutAnimationKey}
                 highlight={highlight}
                 diagnostics={previewDiagnostics}
                 onPositionsChange={handlePositionsChange}
@@ -9076,7 +9288,10 @@ export function App() {
                 zoomPercent={zoomPercent}
                 zoomOutDisabled={!canZoomOut}
                 zoomInDisabled={!canZoomIn}
-                tidyDisabled={viewingSnapshot}
+                tidyLabel={tidyLabel}
+                tidyTitle={tidyTitle}
+                tidyDisabled={tidyDisabled}
+                tidying={tidying}
                 onZoomIn={() => canvasRef.current?.zoomIn()}
                 onZoomOut={() => canvasRef.current?.zoomOut()}
                 onFitView={() => setFitViewKey((value) => value + 1)}

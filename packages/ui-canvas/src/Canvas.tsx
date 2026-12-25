@@ -11,12 +11,18 @@ import {
   useReactFlow,
   useViewport,
 } from '@xyflow/react';
-import type { Connection, FinalConnectionState, OnConnectStartParams } from '@xyflow/react';
+import type {
+  Connection,
+  FinalConnectionState,
+  OnConnectStartParams,
+  OnSelectionChangeParams,
+} from '@xyflow/react';
 import {
   forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -115,6 +121,13 @@ export interface CanvasProps extends CanvasActions {
   previews: Readonly<Record<string, ArtifactPreviewResponse>>;
   previewErrors: Readonly<Record<string, string>>;
   selectedNodeId: string | null;
+  /**
+   * The full multi-selection id set (Issue #120 §5). When omitted the canvas falls back to
+   * the single `selectedNodeId`, so existing callers keep working unchanged.
+   */
+  selectedNodeIds?: readonly string[];
+  /** Reports the selected node ids after a click, modifier-click or Shift box-select. */
+  onNodeSelectionChange?(nodeIds: string[]): void;
   highlight?: FlowHighlight;
   diagnostics?: readonly TypeDiagnostic[];
   /** Edges that are blocking a run; the canvas marks them as blocked. */
@@ -145,6 +158,11 @@ export interface CanvasProps extends CanvasActions {
    * otherwise leaves cards outside the viewport.
    */
   fitViewKey?: number;
+  /**
+   * Bumped by the shell whenever a programmatic layout change (tidy/undo/auto-layout) lands
+   * so the canvas can briefly enable the node transform transition (Issue #120 §5).
+   */
+  layoutAnimationKey?: number;
   /**
    * Suppress the one-shot overlap fix-up while a pending preview/hold owns the layout
    * (Issue #120 §2): a preview-triggered relax must neither persist coordinates nor mark the
@@ -257,6 +275,12 @@ const CONNECTION_RADIUS = 48;
  */
 const ZOOM_STEP_DURATION = 160;
 
+/** How long the programmatic-layout transition stays enabled before auto-clearing. */
+const LAYOUT_ANIMATION_MS = 260;
+
+/** Keys that extend a node selection by click: Shift, Cmd and Ctrl (Issue #120 §5). */
+const MULTI_SELECTION_KEYS = ['Shift', 'Meta', 'Control'];
+
 /**
  * The imperative handle the shell drives the canvas zoom with.
  *
@@ -306,6 +330,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     previews,
     previewErrors,
     selectedNodeId,
+    selectedNodeIds,
+    onNodeSelectionChange,
     highlight,
     diagnostics,
     blockedEdgeIds,
@@ -346,6 +372,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onEdgeSelectionChange,
     renameRequest,
     focusBounds,
+    layoutAnimationKey,
     suppressAutoRelax,
     onViewportChange,
     canvasHandleRef,
@@ -373,12 +400,24 @@ function CanvasSurface(props: CanvasSurfaceProps) {
    * the 断开连线 button stay put instead of vanishing under the operator's pointer.
    */
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const flowWrapRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+  const layoutAnimationTimerRef = useRef<number | null>(null);
+
+  const clearLayoutAnimation = useCallback(() => {
+    if (layoutAnimationTimerRef.current !== null) {
+      window.clearTimeout(layoutAnimationTimerRef.current);
+      layoutAnimationTimerRef.current = null;
+    }
+    flowWrapRef.current?.classList.remove('slc-canvas--animating');
+  }, []);
 
   const derived = useMemo(
     () =>
       graphToFlow(graph, positions, {
         highlight: highlight ?? emptyHighlight(),
         selectedNodeId,
+        ...(selectedNodeIds === undefined ? {} : { selectedNodeIds }),
         run,
         ...(blockedEdgeIds === undefined ? {} : { blockedEdgeIds }),
         ...(skillAvailability === undefined ? {} : { skillAvailability }),
@@ -394,6 +433,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       positions,
       highlight,
       selectedNodeId,
+      selectedNodeIds,
       blockedEdgeIds,
       run,
       dragSourceId,
@@ -479,6 +519,33 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   }, [nodes]);
 
   /**
+   * Programmatic layout animation window (Issue #120 §5).
+   *
+   * The shell bumps `layoutAnimationKey` in the same render that adopts new coordinates, so
+   * the class is applied before paint and the transform transition actually runs. It is
+   * cleared after a short window, on unmount, and immediately when a drag begins.
+   */
+  const handledLayoutAnimationRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (layoutAnimationKey === undefined) return;
+    if (handledLayoutAnimationRef.current === layoutAnimationKey) return;
+    handledLayoutAnimationRef.current = layoutAnimationKey;
+    if (layoutAnimationKey <= 0) return;
+    if (draggingRef.current || nodesRef.current.some((node) => node.dragging === true)) return;
+    const wrapper = flowWrapRef.current;
+    if (wrapper === null) return;
+    if (layoutAnimationTimerRef.current !== null) {
+      window.clearTimeout(layoutAnimationTimerRef.current);
+    }
+    wrapper.classList.add('slc-canvas--animating');
+    layoutAnimationTimerRef.current = window.setTimeout(() => {
+      layoutAnimationTimerRef.current = null;
+      wrapper.classList.remove('slc-canvas--animating');
+    }, LAYOUT_ANIMATION_MS);
+  }, [layoutAnimationKey]);
+  useEffect(() => () => clearLayoutAnimation(), [clearLayoutAnimation]);
+
+  /**
    * The boxes React Flow has actually measured, rebuilt only when one of them changed.
    *
    * The shell receives measurements and nothing else: an estimate mixed in here would be
@@ -529,16 +596,25 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     return () => cancelAnimationFrame(frame);
   }, [graph, measuredSignature, measuredCount, dragging, onPositionsChange, suppressAutoRelax]);
 
+  // Dragging must feel zero-latency: remove the programmatic transition the instant a drag
+  // starts, and keep it off for the whole gesture (Issue #120 §5).
+  const handleDragStart = useCallback(() => {
+    draggingRef.current = true;
+    clearLayoutAnimation();
+  }, [clearLayoutAnimation]);
+
   // The full node list, not just the dragged ones: `onPositionsChange` replaces the
   // position map, so reporting a partial map would erase every other card's position.
   const handleDragStop = useCallback(() => {
+    draggingRef.current = false;
+    clearLayoutAnimation();
     // The operator just placed these cards by hand, so the automatic fix-up has had its
     // chance for this graph: re-running it here would slide the cards out from under the
     // pointer that moved them. A drag inside a preview/hold must not mark the formal graph
     // as relaxed, because discard restores its original layout.
     if (suppressAutoRelax !== true) autoRelaxedForRef.current = graph;
     onPositionsChange(flowNodesToPositions(nodes));
-  }, [graph, nodes, onPositionsChange, suppressAutoRelax]);
+  }, [clearLayoutAnimation, graph, nodes, onPositionsChange, suppressAutoRelax]);
 
   /**
    * The local pre-check.
@@ -612,7 +688,6 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   );
   // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
   // docked agent panel finishes collapsing/expanding the canvas width.
-  const flowWrapRef = useRef<HTMLDivElement>(null);
   const fitPendingRef = useRef(false);
   const currentViewportSize = useCallback((): { width: number; height: number } | null => {
     const element = flowWrapRef.current;
@@ -947,8 +1022,12 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   }, [onSelectNode, setEdges, onEdgeSelectionChange]);
 
   const handleNodeClick = useCallback(
-    (_event: ReactMouseEvent, node: FlowNode) => {
-      onSelectNode(node.id);
+    (event: ReactMouseEvent, node: FlowNode) => {
+      const multiSelect = event.shiftKey || event.metaKey || event.ctrlKey;
+      // A plain click keeps the existing single-node drawer semantics. A modifier click lets
+      // React Flow toggle the node in its selection set and reports the result through
+      // `onSelectionChange`, so the shell decides whether the drawer stays open.
+      if (!multiSelect) onSelectNode(node.id);
       // Selecting a node drops any edge selection: React Flow still draws the edge as
       // selected otherwise, and Delete would have two candidate targets.
       setSelectedEdgeId(null);
@@ -956,6 +1035,24 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       setEdges((current) => applyEdgeSelection(current, null));
     },
     [onSelectNode, setEdges, onEdgeSelectionChange],
+  );
+
+  const handleSelectionChange = useCallback(
+    (params: OnSelectionChangeParams<FlowNode, FlowEdge>) => {
+      if (onNodeSelectionChange === undefined) return;
+      const ids: string[] = [];
+      for (const node of params.nodes) {
+        if (node.selectable === false || node.data.ghost === true) continue;
+        ids.push(node.id);
+      }
+      const currentIds =
+        selectedNodeIds ?? (selectedNodeId === null ? [] : [selectedNodeId]);
+      if (ids.length === currentIds.length && ids.every((id) => currentIds.includes(id))) {
+        return;
+      }
+      onNodeSelectionChange(ids);
+    },
+    [onNodeSelectionChange, selectedNodeId, selectedNodeIds],
   );
 
   const handleNodeContextMenu = useCallback(
@@ -1097,7 +1194,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
 
   return (
     <CanvasRuntimeContext.Provider value={runtimeValue}>
-      <div ref={flowWrapRef} className="relative h-full w-full">
+      <div ref={flowWrapRef} className="slc-canvas relative h-full w-full">
       <div className="relative z-10 h-full w-full">
       <EdgeDisconnectContext.Provider value={readOnly === true ? null : (onDisconnectEdge ?? null)}>
       <EdgeWarningContext.Provider
@@ -1118,8 +1215,10 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         edgeTypes={EDGE_TYPES}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        onNodeDragStart={readOnly === true ? undefined : handleDragStart}
         onNodeDragStop={readOnly === true ? undefined : handleDragStop}
         onNodeClick={handleNodeClick}
+        onSelectionChange={handleSelectionChange}
         onPaneClick={handlePaneClick}
         onEdgeClick={handleEdgeClick}
         onNodeContextMenu={readOnly === true ? undefined : handleNodeContextMenu}
@@ -1133,6 +1232,11 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         // Deletion always goes through the global shortcut → server mutation, so it stays
         // undoable. React Flow's own Backspace-driven local delete would bypass that (F2).
         deleteKeyCode={null}
+        // Issue #120 §5: blank left-drag keeps panning the canvas; Shift+drag draws the
+        // selection box and Shift/Cmd/Ctrl click extends the selection.
+        panOnDrag
+        selectionKeyCode="Shift"
+        multiSelectionKeyCode={MULTI_SELECTION_KEYS}
         snapToGrid
         snapGrid={SNAP_GRID}
         connectionRadius={CONNECTION_RADIUS}

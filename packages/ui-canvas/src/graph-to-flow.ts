@@ -612,6 +612,11 @@ export interface GraphToFlowOptions {
    */
   selectedNodeId?: string | null;
   /**
+   * The full multi-selection id set (Issue #120 §5). When present every id in the set is
+   * marked `selected`; `selectedNodeId` is still accepted for the single-node callers.
+   */
+  selectedNodeIds?: readonly string[];
+  /**
    * Per-node type-match state to surface while a connection is being dragged.
    *
    * The drag gesture derives these with `deriveDragPortHints` and folds them into the node
@@ -703,6 +708,11 @@ export function graphToFlow(
     ].filter((edge) => !removedEdgeIds.has(edge.id)),
   );
 
+  const selectedIds = new Set<string>(options.selectedNodeIds ?? []);
+  if (options.selectedNodeId !== undefined && options.selectedNodeId !== null) {
+    selectedIds.add(options.selectedNodeId);
+  }
+
   const nodes: FlowNode[] = graph.nodes.map((node, index) => {
     const position = positions[node.id] ?? fallbackPosition(index);
     const typeState = effectiveTypeState(node.id);
@@ -713,7 +723,7 @@ export function graphToFlow(
     ]
       .filter((name) => name.length > 0)
       .join(' ');
-    const selected = options.selectedNodeId === node.id;
+    const selected = selectedIds.has(node.id);
     const portHint = options.portHints?.[node.id];
 
     if (isArtifactNode(node)) {
@@ -780,6 +790,7 @@ export function graphToFlow(
         type: ARTIFACT_NODE_TYPE,
         position,
         data: artifactData(node, typeState, isPreviewEntry(node.id, graph, previewEdges), false),
+        selected: selectedIds.has(node.id),
         className: 'slc-node--added',
         draggable: false,
         connectable: false,
@@ -800,6 +811,7 @@ export function graphToFlow(
           undefined,
           options.mcpServerNames,
         ),
+        selected: selectedIds.has(node.id),
         className: 'slc-node--added',
         draggable: false,
         connectable: false,
