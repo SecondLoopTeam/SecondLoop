@@ -391,3 +391,34 @@ describe('toolActionSummary', () => {
     expect(toolActionSummary('read_file', undefined)).toBe('读取输入内容');
   });
 });
+
+describe('deriveNodeStreams — browser_scroll end detail (Live Watch top bar)', () => {
+  it('syncs the real scroll result onto the running capsule by call id', () => {
+    const streams = deriveNodeStreams([
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 1, ts: 1, kind: 'tool_start', payload: { toolCallId: 'c1', toolName: 'browser_scroll', detail: '向下滚动页面' } },
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 2, ts: 2, kind: 'tool_end', payload: { toolCallId: 'c1', toolName: 'browser_scroll', detail: '向下滚动页面（实际位移 720px，目标内部容器）' } },
+    ]);
+    const tool = streams['n1']?.tools.at(-1);
+    expect(tool?.status).toBe('succeeded');
+    expect(tool?.detail).toContain('位移');
+    expect(tool?.detail).toContain('720');
+  });
+
+  it('leaves another tool’s start detail untouched', () => {
+    const streams = deriveNodeStreams([
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 1, ts: 1, kind: 'tool_start', payload: { toolCallId: 'c2', toolName: 'browser_goto', detail: '打开 www.douyin.com/user/x' } },
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 2, ts: 2, kind: 'tool_end', payload: { toolCallId: 'c2', toolName: 'browser_goto', detail: '完成' } },
+    ]);
+    const tool = streams['n1']?.tools.at(-1);
+    expect(tool?.detail).toBe('打开 www.douyin.com/user/x');
+  });
+
+  it('does not guess when the end has no call id', () => {
+    const streams = deriveNodeStreams([
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 1, ts: 1, kind: 'tool_start', payload: { toolName: 'browser_scroll', detail: '向下滚动页面' } },
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 2, ts: 2, kind: 'tool_end', payload: { toolName: 'browser_scroll', detail: '向下滚动页面（实际位移 5px）' } },
+    ]);
+    const tool = streams['n1']?.tools.at(-1);
+    expect(tool?.detail).toBe('向下滚动页面');
+  });
+});

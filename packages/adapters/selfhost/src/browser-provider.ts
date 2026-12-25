@@ -58,6 +58,7 @@ import {
   type LocalAccessRequest,
 } from './browser-local-access.js';
 import {
+  readScrollDocTokenInPage,
   scrollInPage,
   scrollStatusMessage,
   type ScrollCandidateSummary,
@@ -435,6 +436,10 @@ export interface BrowserScrollResult {
   message?: string;
   /** Safe candidate selectors, only set when the outcome is `ambiguous_scroll_containers`. */
   candidates?: ScrollCandidateSummary[];
+  /** Per-step measurements for a multi-step (`bottom` maxScrolls) scroll; never a bare summary. */
+  steps?: Array<{ index: number; before: number; after: number; delta: number }>;
+  /** Short internal reason code (e.g. `target_detached`), safe for logs. */
+  reason?: string;
 }
 
 export interface BrowserWaitOptions {
@@ -847,7 +852,7 @@ interface SessionRecord {
    * scroll container the operator just touched; the URL tag stops a stale point from a
    * previous page steering a scroll after navigation (防跨页陈旧误用).
    */
-  lastInteraction?: { x: number; y: number; url: string; atMs: number };
+  lastInteraction?: { x: number; y: number; url: string; atMs: number; timeOrigin: number };
 }
 
 /**
@@ -3688,6 +3693,9 @@ function iso(ms: number): string {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A click point older than this is not reused to steer a scroll (stale layout). */
+const CLICK_POINT_TTL_MS = 5 * 60 * 1000;
 
 /** Snapshot payload budget kept below the 20 KiB MCP output window (Issue #30). */
 const SNAPSHOT_PAYLOAD_BUDGET_BYTES = 18 * 1024;
@@ -6551,14 +6559,6 @@ export function createSelfhostBrowserProvider(
           viewport,
         );
         await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
-        // Remember the click point (current page) so a later no-selector scroll can target the
-        // inner container the operator just touched instead of only the window.
-        record.lastInteraction = {
-          x: box.x + box.width / 2,
-          y: box.y + box.height / 2,
-          url: record.page.url(),
-          atMs: Date.now(),
-        };
       }
       try {
         // R3 P1-7: pacing lives here so `ref` and `selector` targets both get it. OFF (the
@@ -6590,6 +6590,21 @@ export function createSelfhostBrowserProvider(
       }
       await assertStillAllowed(record, 'click');
       touch(record);
+      // Record the click point only after a successful click, bound to the current document
+      // identity and only while visible, so a failed/stale/reloaded layout cannot steer a
+      // later no-selector scroll into the wrong container.
+      if (box !== null) {
+        const token = await record.page.evaluate(readScrollDocTokenInPage).catch(() => null);
+        if (token !== null && token.visibility === 'visible') {
+          record.lastInteraction = {
+            x: box.x + box.width / 2,
+            y: box.y + box.height / 2,
+            url: record.page.url(),
+            atMs: Date.now(),
+            timeOrigin: token.timeOrigin,
+          };
+        }
+      }
       const title = await record.page.title().catch(() => '');
       return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
     },
@@ -6616,7 +6631,6 @@ export function createSelfhostBrowserProvider(
       const viewport = record.page.viewportSize() ?? record.handle.viewport;
       const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
       await emitPointerEvent(record, 'browser_click_at', x, y, viewport);
-      record.lastInteraction = { x: point.x, y: point.y, url: record.page.url(), atMs: Date.now() };
       const knownTabs = new Set(record.pages.keys());
       try {
         await record.page.mouse.click(point.x, point.y);
@@ -6636,6 +6650,18 @@ export function createSelfhostBrowserProvider(
       }
       await assertStillAllowed(record, 'click_at');
       touch(record);
+      // Record only after a successful coordinate click, bound to the current document identity
+      // and only while visible.
+      const docToken = await record.page.evaluate(readScrollDocTokenInPage).catch(() => null);
+      if (docToken !== null && docToken.visibility === 'visible') {
+        record.lastInteraction = {
+          x: point.x,
+          y: point.y,
+          url: record.page.url(),
+          atMs: Date.now(),
+          timeOrigin: docToken.timeOrigin,
+        };
+      }
       const title = await record.page.title().catch(() => '');
       return { url: record.page.url(), title, ...(newTab === undefined ? {} : { newTab }) };
     },
@@ -6854,13 +6880,26 @@ export function createSelfhostBrowserProvider(
           : undefined;
       const selector = scrollOptions.selector ?? null;
       const humanize = scrollOptions.humanize === true;
-      // Only reuse the last click point when it happened on the *current* page, so a stale
-      // point from before a navigation cannot steer this scroll into the wrong container.
+      // Only reuse the last click point on the same document (a reload changes timeOrigin), when
+      // it is recent and the page is visible, so a stale/reloaded-layout point cannot steer
+      // this scroll into the wrong container.
       const interaction = record.lastInteraction;
-      const interactionPoint =
-        interaction !== undefined && interaction.url === page.url()
-          ? { x: interaction.x, y: interaction.y }
-          : null;
+      let interactionPoint: { x: number; y: number } | null = null;
+      if (
+        interaction !== undefined &&
+        Date.now() - interaction.atMs <= CLICK_POINT_TTL_MS &&
+        interaction.url === page.url()
+      ) {
+        const token = await page.evaluate(readScrollDocTokenInPage).catch(() => null);
+        if (
+          token !== null &&
+          token.visibility === 'visible' &&
+          token.timeOrigin === interaction.timeOrigin &&
+          token.href === interaction.url
+        ) {
+          interactionPoint = { x: interaction.x, y: interaction.y };
+        }
+      }
 
       const baseParams: ScrollInPageParams = {
         phase: 'resolve',
@@ -6873,6 +6912,7 @@ export function createSelfhostBrowserProvider(
       const resolveMessage = scrollStatusMessage(resolved.status, {
         direction: direction as ScrollDirection,
         ...(selector === null ? {} : { selector }),
+        ...(resolved.reason === undefined ? {} : { reason: resolved.reason }),
         ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
       });
 
@@ -6905,6 +6945,7 @@ export function createSelfhostBrowserProvider(
           atTop: beforeState.atTop,
           atBottom: beforeState.atBottom,
           status: resolved.status,
+          ...(resolved.reason === undefined ? {} : { reason: resolved.reason }),
           ...(resolved.target === undefined ? {} : { target: resolved.target }),
           ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
           remaining: beforeState.remaining,
@@ -6912,12 +6953,36 @@ export function createSelfhostBrowserProvider(
         };
       }
 
+      const descriptor = resolved.descriptor;
       const beforeSnapshot = beforeState;
+      const steps: Array<{ index: number; before: number; after: number; delta: number }> = [];
       let lastAfter = beforeSnapshot;
+      let detachedMid = false;
+
+      // Re-read until scrollTop and scrollHeight are stable, so a smooth/async-growing list is
+      // measured at its real final offset instead of mid-animation.
+      const stabilize = async (): Promise<typeof beforeSnapshot | null> => {
+        let prev: typeof beforeSnapshot | null = null;
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const res = await page.evaluate(scrollInPage, {
+            phase: 'measure',
+            direction: direction as ScrollDirection,
+            descriptor,
+          } satisfies ScrollInPageParams);
+          if (res.reason === 'target_detached' || res.after === undefined) return null;
+          const cur = res.after;
+          if (prev !== null && cur.scrollTop === prev.scrollTop && cur.scrollHeight === prev.scrollHeight) {
+            return cur;
+          }
+          prev = cur;
+          await sleep(120);
+        }
+        return prev;
+      };
 
       if (humanize && (direction === 'down' || direction === 'up') && resolved.hitPoint != null) {
-        // Humanoid: wheel at the target's visible hit point (never the page center over a
-        // sidebar), then measure the same target. One same-target fallback if it did not move.
+        // Humanoid: wheel at the verified visible hit point (never over a nested scroller), then
+        // measure the same target. One same-target fallback if it did not move.
         const step = amount ?? Math.round(beforeSnapshot.viewportHeight * 0.9);
         const wheelDelta = direction === 'down' ? step : -step;
         await page.mouse.move(resolved.hitPoint.x, resolved.hitPoint.y);
@@ -6925,17 +6990,39 @@ export function createSelfhostBrowserProvider(
         const measured = await page.evaluate(scrollInPage, {
           phase: 'measure',
           direction: direction as ScrollDirection,
-          descriptor: resolved.descriptor,
+          descriptor,
         } satisfies ScrollInPageParams);
-        lastAfter = measured.after ?? beforeSnapshot;
-        if (lastAfter.scrollTop === beforeSnapshot.scrollTop && beforeSnapshot.remaining > 0) {
-          const fallback = await page.evaluate(scrollInPage, {
-            phase: 'scroll',
-            direction: direction as ScrollDirection,
-            amount: amount ?? null,
-            descriptor: resolved.descriptor,
-          } satisfies ScrollInPageParams);
-          lastAfter = fallback.after ?? lastAfter;
+        if (measured.reason === 'target_detached' || measured.after === undefined) {
+          detachedMid = true;
+        } else {
+          lastAfter = measured.after;
+          if (lastAfter.scrollTop === beforeSnapshot.scrollTop && beforeSnapshot.remaining > 0) {
+            const fallback = await page.evaluate(scrollInPage, {
+              phase: 'scroll',
+              direction: direction as ScrollDirection,
+              amount: amount ?? null,
+              descriptor,
+            } satisfies ScrollInPageParams);
+            if (fallback.reason === 'target_detached' || fallback.after === undefined) {
+              detachedMid = true;
+            } else {
+              lastAfter = fallback.after;
+            }
+          }
+          if (!detachedMid) {
+            // Let a smooth/momentum wheel settle before recording the real final offset.
+            const stable = await stabilize();
+            if (stable === null) detachedMid = true;
+            else lastAfter = stable;
+          }
+          if (!detachedMid) {
+            steps.push({
+              index: 0,
+              before: beforeSnapshot.scrollTop,
+              after: lastAfter.scrollTop,
+              delta: lastAfter.scrollTop - beforeSnapshot.scrollTop,
+            });
+          }
         }
       } else {
         let lastHeight = beforeSnapshot.scrollHeight;
@@ -6944,19 +7031,60 @@ export function createSelfhostBrowserProvider(
             phase: 'scroll',
             direction: direction as ScrollDirection,
             amount: amount ?? null,
-            descriptor: resolved.descriptor,
+            descriptor,
           } satisfies ScrollInPageParams);
-          lastAfter = stepResult.after ?? lastAfter;
-          if (direction === 'bottom' && index < maxScrolls - 1) {
-            await sleep(350);
-            const grew = lastAfter.scrollHeight > lastHeight;
-            lastHeight = lastAfter.scrollHeight;
-            if (lastAfter.atBottom && !grew) break;
+          if (stepResult.reason === 'target_detached' || stepResult.after === undefined) {
+            detachedMid = true;
+            break;
           }
+          const stepBefore = stepResult.before?.scrollTop ?? lastAfter.scrollTop;
+          lastAfter = stepResult.after;
+          steps.push({ index, before: stepBefore, after: lastAfter.scrollTop, delta: lastAfter.scrollTop - stepBefore });
+          if (direction === 'bottom' && index < maxScrolls - 1) {
+            const stable = await stabilize();
+            if (stable === null) {
+              detachedMid = true;
+              break;
+            }
+            lastAfter = stable;
+            const grew = stable.scrollHeight > lastHeight;
+            lastHeight = stable.scrollHeight;
+            if (stable.atBottom && !grew) break;
+          }
+        }
+        if (!detachedMid) {
+          const finalStable = await stabilize();
+          if (finalStable === null) detachedMid = true;
+          else lastAfter = finalStable;
         }
       }
 
       touch(record);
+      if (detachedMid) {
+        // The target left the document mid-scroll: stop and say so; never read/roll the window.
+        return {
+          url: page.url(),
+          title,
+          scrollY: beforeSnapshot.scrollTop,
+          scrollHeight: beforeSnapshot.scrollHeight,
+          viewportHeight: beforeSnapshot.viewportHeight,
+          contentChanged: false,
+          visibleSummary: beforeSnapshot.visibleSummary,
+          moved: false,
+          delta: 0,
+          before: beforeSnapshot.scrollTop,
+          after: beforeSnapshot.scrollTop,
+          atTop: beforeSnapshot.atTop,
+          atBottom: beforeSnapshot.atBottom,
+          status: 'not_scrollable',
+          reason: 'target_detached',
+          ...(resolved.target === undefined ? {} : { target: resolved.target }),
+          remaining: beforeSnapshot.remaining,
+          message: '滚动目标在滚动过程中已脱离文档（页面重渲染或跳转），已停止且不会改滚到窗口。请重新获取页面快照后再试。',
+          ...(steps.length === 0 ? {} : { steps }),
+        };
+      }
+
       const delta = lastAfter.scrollTop - beforeSnapshot.scrollTop;
       const moved = delta !== 0;
       const atBoundary = !moved && lastAfter.remaining <= 0;
@@ -6987,6 +7115,7 @@ export function createSelfhostBrowserProvider(
         status,
         ...(resolved.target === undefined ? {} : { target: resolved.target }),
         remaining: lastAfter.remaining,
+        ...(steps.length === 0 ? {} : { steps }),
         ...(zeroMessage === undefined ? {} : { message: zeroMessage }),
       };
     },

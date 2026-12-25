@@ -487,40 +487,75 @@ async function countOutputArtifacts(outputDir: string): Promise<number | undefin
 /**
  * Persistent, desensitised per-scroll trace (stderr → the run's container.log).
  *
- * Keeps the resolved target label, the requested step, and the measured outcome/reason for
- * every scroll so a "reported success but the page never moved" case can be read back after
- * the fact. Never logs page text, a raw selector, or any credential — only the tag#id.class
- * target label and numeric geometry.
+ * Keeps the anonymous target label, the requested step, per-`maxScrolls` measured step and
+ * offset, and the outcome/reason for every scroll so a "reported success but the page never
+ * moved" case can be read back. Never logs a raw page id/class, email, newline or credential —
+ * only an anonymous tag label and numeric geometry.
  */
+function scrollLogToken(value: unknown, fallback = '?'): string {
+  if (typeof value !== 'string' || value === '') return fallback;
+  const clean = value
+    .replace(/[\r\n\t]+/gu, ' ')
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/gu, '<email>')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return clean === '' ? fallback : clean.slice(0, 80);
+}
+
+/** Anonymous target token only; a leaked raw id/class/email/newline collapses to `unknown`. */
+function scrollLogTarget(value: unknown): string {
+  if (typeof value !== 'string') return 'unknown';
+  return /^(?:window|[a-z][a-z0-9]*)(?:（嵌套）)?$/u.test(value) ? value : 'unknown';
+}
+
+export function formatScrollLog(args: unknown, record: Record<string, unknown>): string {
+  const direction = (args as { direction?: unknown } | null)?.direction;
+  const amount = (args as { amount?: unknown } | null)?.amount;
+  const maxScrolls = (args as { maxScrolls?: unknown } | null)?.maxScrolls;
+  const selectorArg = (args as { selector?: unknown } | null)?.selector;
+  const target = (record.target as { label?: unknown } | undefined)?.label;
+  const num = (value: unknown): string | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : undefined;
+  const parts: string[] = [
+    `dir=${scrollLogToken(direction)}`,
+    `amount=${num(amount) ?? 'auto'}`,
+    ...(num(maxScrolls) === undefined ? [] : [`maxScrolls=${num(maxScrolls) ?? ''}`]),
+    `selector=${typeof selectorArg === 'string' && selectorArg.trim() !== '' ? 'yes' : 'no'}`,
+    `target=${scrollLogTarget(target)}`,
+    `status=${scrollLogToken(record.status)}`,
+  ];
+  const before = num(record.before);
+  const after = num(record.after);
+  const delta = num(record.delta);
+  const remaining = num(record.remaining);
+  if (before !== undefined) parts.push(`before=${before}`);
+  if (after !== undefined) parts.push(`after=${after}`);
+  if (delta !== undefined) parts.push(`delta=${delta}`);
+  if (remaining !== undefined) parts.push(`remaining=${remaining}`);
+  parts.push(`moved=${record.moved === true ? 'true' : 'false'}`);
+  parts.push(`atTop=${record.atTop === true ? 'true' : 'false'}`);
+  parts.push(`atBottom=${record.atBottom === true ? 'true' : 'false'}`);
+  // Per-step real movement for a multi-step (bottom) scroll: never only a bare summary/auto.
+  const steps = record.steps;
+  if (Array.isArray(steps) && steps.length > 0) {
+    const encoded = steps
+      .map((raw) => {
+        const step = raw as { index?: unknown; before?: unknown; after?: unknown; delta?: unknown };
+        const idx = num(step.index) ?? '?';
+        const b = num(step.before) ?? '?';
+        const a = num(step.after) ?? '?';
+        const d = num(step.delta) ?? '?';
+        return `${idx}:${b}->${a}(${d >= '0' ? '+' : ''}${d})`;
+      })
+      .join(';');
+    parts.push(`steps=${encoded}`);
+  }
+  return parts.join(' ');
+}
+
 function logScrollOutcome(args: unknown, record: Record<string, unknown>): void {
   try {
-    const direction = (args as { direction?: unknown } | null)?.direction;
-    const amount = (args as { amount?: unknown } | null)?.amount;
-    const maxScrolls = (args as { maxScrolls?: unknown } | null)?.maxScrolls;
-    const selectorArg = (args as { selector?: unknown } | null)?.selector;
-    const target = (record.target as { label?: unknown } | undefined)?.label;
-    const num = (value: unknown): string | undefined =>
-      typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : undefined;
-    const parts: string[] = [
-      `dir=${typeof direction === 'string' ? direction : '?'}`,
-      `amount=${num(amount) ?? 'auto'}`,
-      ...(num(maxScrolls) === undefined ? [] : [`maxScrolls=${num(maxScrolls) ?? ''}`]),
-      `selector=${typeof selectorArg === 'string' && selectorArg !== '' ? 'yes' : 'no'}`,
-      `target=${typeof target === 'string' && target !== '' ? target : 'unknown'}`,
-      `status=${typeof record.status === 'string' ? record.status : '?'}`,
-    ];
-    const delta = num(record.delta);
-    const before = num(record.before);
-    const after = num(record.after);
-    const remaining = num(record.remaining);
-    if (before !== undefined) parts.push(`before=${before}`);
-    if (after !== undefined) parts.push(`after=${after}`);
-    if (delta !== undefined) parts.push(`delta=${delta}`);
-    if (remaining !== undefined) parts.push(`remaining=${remaining}`);
-    parts.push(`moved=${record.moved === true ? 'true' : 'false'}`);
-    parts.push(`atTop=${record.atTop === true ? 'true' : 'false'}`);
-    parts.push(`atBottom=${record.atBottom === true ? 'true' : 'false'}`);
-    console.error(`[scroll] ${parts.join(' ')}`);
+    console.error(`[scroll] ${formatScrollLog(args, record)}`);
   } catch {
     // Logging must never break the tool call it observes.
   }
@@ -616,7 +651,16 @@ function summarizeAction(name: string, args: unknown, result: unknown): {
       const argUrl = (args as { url?: unknown }).url;
       if (typeof argUrl === 'string') url = argUrl;
     }
-    return { summary: url === undefined ? bare : `${bare} ${url}`, ...(url === undefined ? {} : { currentUrl: url }) };
+    // The one-line stall summary may be persisted; strip credentials / query / hash so a token
+    // or email in the URL never reaches a log. `currentUrl` keeps the real URL for routing.
+    const summaryUrl =
+      url === undefined
+        ? undefined
+        : url.replace(/^(\w+:\/\/)[^/@]*@/u, '$1').split(/[?#]/u)[0];
+    return {
+      summary: summaryUrl === undefined ? bare : `${bare} ${summaryUrl}`,
+      ...(url === undefined ? {} : { currentUrl: url }),
+    };
   }
   const record = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
   const path = record?.['path'] ?? record?.['script'];

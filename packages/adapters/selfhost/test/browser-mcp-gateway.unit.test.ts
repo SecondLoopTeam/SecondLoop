@@ -2861,3 +2861,46 @@ describe('explicitProfileKey device-trust guard (Issue #57 R9 P2)', () => {
     expect(explicitProfileKey(claims(''))).toBeUndefined();
   });
 });
+
+describe('browser_scroll — blank explicit selector is preserved', () => {
+  it('forwards a blank/whitespace selector to the provider instead of dropping it (which would fall back to the window)', async () => {
+    const calls = newCalls();
+    const base = fakeProvider(calls) as unknown as Record<string, unknown>;
+    const captured: Array<Record<string, unknown>> = [];
+    const provider = {
+      ...base,
+      async scroll(_sessionId: string, options: Record<string, unknown>) {
+        captured.push(options);
+        return {
+          url: 'https://example.com/long',
+          title: 'Long',
+          scrollY: 0,
+          scrollHeight: 4000,
+          viewportHeight: 800,
+          contentChanged: false,
+          visibleSummary: '',
+          moved: false,
+          delta: 0,
+          before: 0,
+          after: 0,
+          atTop: true,
+          atBottom: false,
+          status: 'selector_not_found',
+          reason: 'blank_selector',
+        };
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({ provider, signingSecret: SECRET });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+    await callTool(gateway, token, 'browser_scroll', { direction: 'down', selector: '   ' });
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.['selector']).toBe('   ');
+  });
+});

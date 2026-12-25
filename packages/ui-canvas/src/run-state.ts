@@ -343,9 +343,22 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
         ...(currentUrl === undefined ? {} : { browserCurrentUrl: currentUrl }),
       };
       if (id === undefined) return base;
+      // Sync a browser_scroll's safe end detail onto the running capsule by call identity, so the
+      // Live Watch top bar (App.tsx) shows the real result instead of the start action, and an
+      // old event can never overwrite a newer call. Other tools keep their start detail.
+      const endDetail = readString(event.payload, ['detail']);
       return {
         ...base,
-        tools: stream.tools.map((tool) => (tool.id === id ? { ...tool, status } : tool)),
+        tools: stream.tools.map((tool) => {
+          if (tool.id !== id) return tool;
+          const isScroll =
+            tool.name === 'browser_scroll' || tool.name.endsWith('__browser_scroll');
+          return {
+            ...tool,
+            status,
+            ...(isScroll && endDetail !== undefined ? { detail: endDetail } : {}),
+          };
+        }),
       };
     }
 

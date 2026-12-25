@@ -5425,7 +5425,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         const result: BrowserScrollResult = await extras.scroll.call(provider, session.sessionId, {
           direction,
           ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
-          ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
+          // Preserve an explicit selector even when blank/whitespace: a blank explicit selector
+          // must be reported as selector_not_found, never silently fall back to the window.
+          ...(typeof args.selector === 'string' ? { selector: args.selector } : {}),
           ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
           ...(humanize ? { humanize: true } : {}),
         });
