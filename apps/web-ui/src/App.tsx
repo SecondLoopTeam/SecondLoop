@@ -1033,6 +1033,10 @@ export function App() {
   previewRevisionRef.current = preview.revision;
   const previewRef = useRef(preview);
   previewRef.current = preview;
+  // Set once `flushPendingPositions` is created (it is declared far below, after the layout
+  // helpers). `handleProposalArrived` uses this ref so it can kick the debounce convergence
+  // off without a temporal-dead-zone dependency on that later `const`.
+  const flushPendingPositionsRef = useRef<(() => Promise<number>) | null>(null);
   const workbenchRef = useRef(workbench);
   workbenchRef.current = workbench;
 
@@ -1473,6 +1477,28 @@ export function App() {
     pendingSupersedeRef.current = null;
     updateProposalStatus({ type: 'reset' });
   }, [updateProposalStatus]);
+  /**
+   * Clear the preview-only layout when a fresh proposal supersedes an open preview.
+   *
+   * Supersede is not a user-intent discard, so restore the pre-preview coordinates (the canvas
+   * must not keep showing the abandoned preview layout) but leave the viewport where it is —
+   * matching the #121 supersede behaviour, which only cancels the preview machine.
+   */
+  const restorePreviewLayoutForSupersede = useCallback(() => {
+    const layout = previewLayoutRef.current;
+    if (layout === null) return;
+    const wb = workbenchRef.current;
+    if (wb.graph !== null && wb.blackboard !== null) {
+      wb.replace(
+        wb.graph,
+        wb.blackboard,
+        previewRef.current.canUndo,
+        previewRef.current.canRedo,
+        discardPositions(layout).positions,
+      );
+    }
+    updatePreviewLayout(null);
+  }, [updatePreviewLayout]);
   const handleProposalArrived = useCallback(
     (proposalId: string, supersededIds: readonly string[]) => {
       const currentPreview = previewRef.current;
@@ -1494,16 +1520,23 @@ export function App() {
         return;
       }
       pendingSupersedeRef.current = null;
+      // Product revision 3 (Issue #120 §2): converge any in-flight 500ms layout debounce
+      // before the panel opens this proposal's streaming auto-preview, so a PUT cannot fire
+      // 500ms after the preview opens and bump the revision into a 409 (see the NOTE on
+      // `beginPreviewHold`). The `propose` that actually opens the preview awaits the same
+      // flush; this only kicks the convergence off one tick earlier.
+      void flushPendingPositionsRef.current?.();
       updateProposalStatus({ type: 'superseded', ids: supersededIds });
       if (
         openPreviewId !== undefined &&
         openPreviewId !== proposalId &&
         supersededIds.includes(openPreviewId)
       ) {
+        restorePreviewLayoutForSupersede();
         dispatch({ type: 'cancelled' });
       }
     },
-    [updateProposalStatus],
+    [restorePreviewLayoutForSupersede, updateProposalStatus],
   );
   useEffect(() => {
     const pending = pendingSupersedeRef.current;
@@ -1526,9 +1559,10 @@ export function App() {
       openPreviewId !== pending.proposalId &&
       pending.supersededIds.includes(openPreviewId)
     ) {
+      restorePreviewLayoutForSupersede();
       dispatch({ type: 'cancelled' });
     }
-  }, [preview, updateProposalStatus]);
+  }, [preview, restorePreviewLayoutForSupersede, updateProposalStatus]);
   useEffect(() => {
     saveProposalStatus(activeGraphIdRef.current, proposalStatus);
   }, [proposalStatus]);
@@ -3244,6 +3278,9 @@ export function App() {
     }
     return revision;
   }, [flushPositions]);
+  // Expose the debounce-convergence helper to `handleProposalArrived` (declared above, before
+  // this callback exists) through a ref so the streaming auto-preview entry can kick it off.
+  flushPendingPositionsRef.current = flushPendingPositions;
 
   /**
    * Shared preview-entry snapshot (Issue #120 §2, product revision 3).

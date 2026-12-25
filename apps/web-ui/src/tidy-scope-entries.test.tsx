@@ -394,8 +394,8 @@ vi.mock('./shell/WorkflowAgentPanel.js', async () => {
             'data-test-propose': 'true',
             onClick: () =>
               (props['onPreviewProposal'] as
-                | ((m: GraphMutation[], s: string, c: string[]) => void)
-                | undefined)?.(h.proposeMutations, '调整工作流', []),
+                | ((id: string, m: GraphMutation[], s: string, c: string[]) => void)
+                | undefined)?.('proposal-1', h.proposeMutations, '调整工作流', []),
           },
           'propose',
         ),
