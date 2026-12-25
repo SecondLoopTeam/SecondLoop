@@ -500,7 +500,13 @@ beforeEach(() => {
 async function flushTasks(): Promise<void> {
   for (let i = 0; i < 8; i += 1) {
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      // Under fake timers a real `setTimeout(0)` never resolves; advance the fake clock
+      // instead so the promise chain still drains between React commits.
+      if (vi.isFakeTimers()) {
+        await vi.advanceTimersByTimeAsync(0);
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
     });
   }
 }
@@ -972,6 +978,13 @@ describe('selection tidy ignores deleted-node residue (Issue #120 P2-4)', () => 
 describe('shared-settings write preserves a pending drag (Issue #120 P2-4)', () => {
   it('flushes the pending drag before the shared commit instead of dropping it', async () => {
     const container = await mountApp();
+    // Drive the two debounces (blackboard 600ms, drag 500ms) with fake timers so their
+    // interleaving is exact instead of depending on CI scheduling latency. With real timers a
+    // slow `setTimeout(550)` could overshoot the 600ms blackboard debounce, letting the shared
+    // commit fire before the drag was even registered (a pure test-timing flake, not a bug).
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
     await openRail(container);
     const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
     const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
@@ -986,19 +999,20 @@ describe('shared-settings write preserves a pending drag (Issue #120 P2-4)', () 
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
 
-    // Let the 600ms blackboard debounce get close to firing while the drag below is still
-    // inside its own 500ms debounce and therefore still pending at the shared commit.
+    // Advance to 550ms: the 600ms blackboard commit has not fired yet. Register a drag now,
+    // inside its own 500ms debounce, so it stays pending at the shared commit.
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 550));
+      await vi.advanceTimersByTimeAsync(550);
     });
     const dragged = { a: { x: 11, y: 22 }, s1: { x: 355, y: 22 }, b: { x: 645, y: 22 } };
     await act(async () => {
       (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
     });
 
-    // The blackboard timer fires now, while the drag is still pending.
+    // Cross the 600ms mark: the blackboard timer fires while the drag's 500ms timer is still
+    // pending (it would not fire until ~1050ms), so the shared commit must flush it first.
     await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await vi.advanceTimersByTimeAsync(100);
     });
     await flushTasks();
 
