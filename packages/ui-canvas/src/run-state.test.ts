@@ -422,3 +422,19 @@ describe('deriveNodeStreams — browser_scroll end detail (Live Watch top bar)',
     expect(tool?.detail).toBe('向下滚动页面');
   });
 });
+
+
+describe('deriveNodeStreams — concurrent duplicate call id', () => {
+  it('does not cross-write scroll detail when two tools share one call id', () => {
+    const streams = deriveNodeStreams([
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 1, ts: 1, kind: 'tool_start', payload: { toolCallId: 'dup', toolName: 'browser_scroll', detail: '向下滚动页面' } },
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 2, ts: 2, kind: 'tool_start', payload: { toolCallId: 'dup', toolName: 'browser_click', detail: '点击按钮' } },
+      { runId: 'r', nodeId: 'n1', attempt: 1, seq: 3, ts: 3, kind: 'tool_end', payload: { toolCallId: 'dup', toolName: 'browser_scroll', detail: '向下滚动页面（实际位移 5px）' } },
+    ]);
+    const tools = streams['n1']?.tools ?? [];
+    const scroll = tools.find((t) => t.name === 'browser_scroll');
+    const click = tools.find((t) => t.name === 'browser_click');
+    expect(scroll?.detail).toBe('向下滚动页面');
+    expect(click?.detail).toBe('点击按钮');
+  });
+});

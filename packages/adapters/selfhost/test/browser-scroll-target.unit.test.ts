@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  handleScrollOpInPage,
   readScrollDocTokenInPage,
   scrollInPage,
   scrollStatusMessage,
@@ -432,6 +433,7 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     doc.elementFromPoint = (x: number) => (x < 300 ? main : sidebar);
     const result = resolve({ direction: 'down', interactionPoint: { x: 200, y: 300 } });
     expect(result.status).toBe('already_at_boundary');
+    expect(result.before?.scrollTop).toBe(1500);
   });
 
   it('samples the right-edge band (850–1000 of a 1000px viewport)', () => {
@@ -445,10 +447,10 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     expect(result.target?.kind).toBe('element');
   });
 
-  it('finds a scroll container nested 10 layers deep', () => {
+  it('finds a scroll container nested 13 layers deep', () => {
     const doc = makeDoc();
     let parent = doc.documentElement;
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 13; i += 1) {
       parent = parent.append(makeEl(doc, { tagName: 'div', className: `layer l${String(i)}` })) as FEl;
     }
     const scroller = parent.append(makeEl(doc, { tagName: 'div', className: 'scroller', scrollHeight: 1800, clientHeight: 500 })) as FEl;
@@ -495,6 +497,56 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     expect(message).toContain('多个可滚动容器');
   });
 
+  it('finds a right column at 665–785 of a 1000px viewport via bounded traversal (sampling gap)', () => {
+    const doc = makeDoc();
+    const right = makeEl(doc, {
+      tagName: 'aside',
+      className: 'rail',
+      scrollHeight: 1800,
+      clientHeight: 500,
+      rect: { left: 665, top: 0, width: 120, height: 500 },
+    });
+    doc.documentElement.append(right);
+    installWindow(doc, { scrollHeight: 500, viewportHeight: 500, innerWidth: 1000 });
+    // elementFromPoint only resolves inside the rail; the 0.65/0.8 sample points fall outside.
+    doc.elementFromPoint = (x: number) => (x >= 665 && x < 785 ? right : doc.body);
+    const result = resolve({ direction: 'down' });
+    expect(result.status).toBe('ok');
+    expect(result.target?.kind).toBe('element');
+  });
+
+  it('locks the window when html alone is overflow:hidden', () => {
+    const doc = makeDoc();
+    doc.documentElement.style.overflowY = 'hidden';
+    installWindow(doc, { scrollHeight: 3000, viewportHeight: 800, scrollY: 0 });
+    const result = resolve({ direction: 'down' });
+    expect(result.target?.kind).not.toBe('window');
+  });
+
+  it('excludes script / display:none / off-screen text from a candidate anchor', () => {
+    const doc = makeDoc();
+    const left = makeEl(doc, { tagName: 'div', id: 'l', className: 'pane', scrollHeight: 1800, clientHeight: 500, rect: { left: 0, top: 0, width: 300, height: 500 } });
+    const right = makeEl(doc, { tagName: 'div', id: 'r', className: 'pane', scrollHeight: 1800, clientHeight: 500, rect: { left: 900, top: 0, width: 300, height: 500 } });
+    left.appendText('可见文本');
+    const script = makeEl(doc, { tagName: 'script' });
+    script.appendText('SECRET_SCRIPT');
+    left.append(script);
+    const hidden = makeEl(doc, { tagName: 'div', rect: { left: 0, top: 0, width: 0, height: 0 } });
+    hidden.appendText('SECRET_HIDDEN');
+    left.append(hidden);
+    const offscreen = makeEl(doc, { tagName: 'div', rect: { left: 0, top: 5000, width: 200, height: 100 } });
+    offscreen.appendText('SECRET_OFFSCREEN');
+    left.append(offscreen);
+    doc.documentElement.append(left);
+    doc.documentElement.append(right);
+    installWindow(doc, { scrollHeight: 500, viewportHeight: 500, innerWidth: 1200 });
+    doc.elementFromPoint = (x: number) => (x < 400 ? left : right);
+    const result = resolve({ direction: 'down' });
+    const anchors = (result.candidates ?? []).map((c) => c.anchor).join(' ');
+    expect(anchors).not.toContain('SECRET_');
+    expect(anchors).toContain('可见文本');
+  });
+
   it('reports not_scrollable when nothing on the page scrolls', () => {
     const doc = makeDoc();
     installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
@@ -525,5 +577,51 @@ describe('readScrollDocTokenInPage', () => {
       visibility: 'visible',
       href: 'https://example.com/a',
     });
+  });
+});
+
+
+describe('handleScrollOpInPage — held real node reference across steps', () => {
+  it('stops as detached when the held node was replaced (isConnected false)', () => {
+    const doc = makeDoc();
+    const el = makeEl(doc, { tagName: 'div', scrollHeight: 1800, clientHeight: 500 });
+    doc.documentElement.append(el);
+    installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
+    (el as any).isConnected = false; // cloneNode replacement / removal
+    const result = handleScrollOpInPage(el, { op: 'scroll', direction: 'down', amount: 300 });
+    expect(result.status).toBe('detached');
+  });
+
+  it('keeps scrolling the same node after a class mutation (no fingerprint re-check)', () => {
+    const doc = makeDoc();
+    const el = makeEl(doc, { tagName: 'div', scrollHeight: 1800, clientHeight: 500 });
+    doc.documentElement.append(el);
+    installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
+    (el as any).isConnected = true;
+    (el as any).className = 'added later';
+    const result = handleScrollOpInPage(el, { op: 'scroll', direction: 'down', amount: 300 });
+    expect(result.status).toBe('ok');
+    expect(result.delta).toBe(300);
+  });
+
+  it('drives the window through the same op when the handle is the window', () => {
+    const doc = makeDoc();
+    installWindow(doc, { scrollHeight: 3000, viewportHeight: 800, scrollY: 200 });
+    const result = handleScrollOpInPage(globalThis as any, { op: 'state', direction: 'down' });
+    expect(result.isWindow).toBe(true);
+    expect(result.status).toBe('ok');
+    expect(result.before?.scrollTop).toBe(200);
+  });
+
+  it('returns no wheel point when the target is covered by an unrelated overlay', () => {
+    const doc = makeDoc();
+    const el = makeEl(doc, { tagName: 'div', scrollHeight: 1800, clientHeight: 500, rect: { left: 0, top: 0, width: 400, height: 300 } });
+    doc.documentElement.append(el);
+    installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
+    (el as any).isConnected = true;
+    const overlay = makeEl(doc, { tagName: 'div' });
+    doc.elementFromPoint = () => overlay; // cover does not descend from `el`
+    const result = handleScrollOpInPage(el, { op: 'hit', direction: 'down' });
+    expect(result.hitPoint).toBeNull();
   });
 });

@@ -42,6 +42,15 @@ describe('formatScrollLog', () => {
     expect(line).not.toContain('\n');
   });
 
+  it('records the desensitised reason code for a zero/stopped scroll', () => {
+    const line = formatScrollLog(
+      { direction: 'bottom', maxScrolls: 2 },
+      { status: 'not_scrollable', reason: 'target_detached', target: { label: 'div' }, moved: false, steps: [{ index: 0, before: 0, after: 120, delta: 120 }] },
+    );
+    expect(line).toContain('reason=target_detached');
+    expect(line).toContain('steps=0:0->120(+120)');
+  });
+
   it('keeps an anonymous tag / nested label and single-lines it', () => {
     expect(formatScrollLog({ direction: 'down' }, { status: 'ok', target: { label: 'div（嵌套）' } })).toContain(
       'target=div（嵌套）',

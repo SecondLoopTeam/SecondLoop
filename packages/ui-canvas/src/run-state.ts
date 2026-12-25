@@ -347,6 +347,9 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
       // Live Watch top bar (App.tsx) shows the real result instead of the start action, and an
       // old event can never overwrite a newer call. Other tools keep their start detail.
       const endDetail = readString(event.payload, ['detail']);
+      // Guard against a concurrent duplicate call id: only sync when exactly one running tool
+      // carries this id, so a mixed same-id dispatch can never cross-write another tool's detail.
+      const sameIdCount = stream.tools.filter((tool) => tool.id === id).length;
       return {
         ...base,
         tools: stream.tools.map((tool) => {
@@ -356,7 +359,7 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
           return {
             ...tool,
             status,
-            ...(isScroll && endDetail !== undefined ? { detail: endDetail } : {}),
+            ...(isScroll && sameIdCount === 1 && endDetail !== undefined ? { detail: endDetail } : {}),
           };
         }),
       };

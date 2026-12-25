@@ -532,6 +532,7 @@ export function formatScrollLog(args: unknown, record: Record<string, unknown>):
   if (after !== undefined) parts.push(`after=${after}`);
   if (delta !== undefined) parts.push(`delta=${delta}`);
   if (remaining !== undefined) parts.push(`remaining=${remaining}`);
+  if (record.reason !== undefined) parts.push(`reason=${scrollLogToken(record.reason)}`);
   parts.push(`moved=${record.moved === true ? 'true' : 'false'}`);
   parts.push(`atTop=${record.atTop === true ? 'true' : 'false'}`);
   parts.push(`atBottom=${record.atBottom === true ? 'true' : 'false'}`);

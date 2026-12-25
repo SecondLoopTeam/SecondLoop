@@ -58,12 +58,15 @@ import {
   type LocalAccessRequest,
 } from './browser-local-access.js';
 import {
+  handleScrollOpInPage,
+  locateScrollTargetHandleInPage,
   readScrollDocTokenInPage,
   scrollInPage,
   scrollStatusMessage,
   type ScrollCandidateSummary,
   type ScrollDirection,
   type ScrollInPageParams,
+  type ScrollStateSnapshot,
   type ScrollStatus,
   type ScrollTargetSummary,
 } from './browser-scroll-target.js';
@@ -391,6 +394,17 @@ export interface BrowserScrollOptions {
    * programmatic (OFF) path is byte-for-byte the previous fast path.
    */
   humanize?: boolean;
+}
+
+/** Result of `handleScrollOpInPage` on a held real node/window handle. */
+interface HandleScrollOpResult {
+  connected: boolean;
+  status: 'ok' | 'detached';
+  before?: ScrollStateSnapshot;
+  after?: ScrollStateSnapshot;
+  delta?: number;
+  moved?: boolean;
+  hitPoint?: { x: number; y: number } | null;
 }
 
 export interface BrowserScrollResult {
@@ -852,7 +866,7 @@ interface SessionRecord {
    * scroll container the operator just touched; the URL tag stops a stale point from a
    * previous page steering a scroll after navigation (防跨页陈旧误用).
    */
-  lastInteraction?: { x: number; y: number; url: string; atMs: number; timeOrigin: number };
+  lastInteraction?: { x: number; y: number; url: string; atMs: number; timeOrigin: number; pageRef?: unknown };
 }
 
 /**
@@ -6455,7 +6469,11 @@ export function createSelfhostBrowserProvider(
       timeoutMs?: number,
       waitUntil?: BrowserWaitUntil,
     ): Promise<BrowserActionResult> {
-      return navigate(require(sessionId), url, timeoutMs, normalizeWaitUntil(waitUntil));
+      const record = require(sessionId);
+      const result = await navigate(record, url, timeoutMs, normalizeWaitUntil(waitUntil));
+      // A navigation invalidates any click point taken on the previous document.
+      record.lastInteraction = undefined;
+      return result;
     },
 
     async snapshot(
@@ -6602,6 +6620,7 @@ export function createSelfhostBrowserProvider(
             url: record.page.url(),
             atMs: Date.now(),
             timeOrigin: token.timeOrigin,
+            pageRef: record.page,
           };
         }
       }
@@ -6660,6 +6679,7 @@ export function createSelfhostBrowserProvider(
           url: record.page.url(),
           atMs: Date.now(),
           timeOrigin: docToken.timeOrigin,
+          pageRef: record.page,
         };
       }
       const title = await record.page.title().catch(() => '');
@@ -6888,7 +6908,8 @@ export function createSelfhostBrowserProvider(
       if (
         interaction !== undefined &&
         Date.now() - interaction.atMs <= CLICK_POINT_TTL_MS &&
-        interaction.url === page.url()
+        interaction.url === page.url() &&
+        (interaction.pageRef === undefined || interaction.pageRef === page)
       ) {
         const token = await page.evaluate(readScrollDocTokenInPage).catch(() => null);
         if (
@@ -6958,6 +6979,11 @@ export function createSelfhostBrowserProvider(
       const steps: Array<{ index: number; before: number; after: number; delta: number }> = [];
       let lastAfter = beforeSnapshot;
       let detachedMid = false;
+
+      const hasFrame = (descriptor.rootChain ?? []).some((hop) => hop.kind === 'iframe');
+      if (hasFrame) {
+        // Same-origin frame path keeps the in-page resolver; the message stays identical.
+
 
       // Re-read until scrollTop and scrollHeight are stable, so a smooth/async-growing list is
       // measured at its real final offset instead of mid-animation.
@@ -7059,28 +7085,153 @@ export function createSelfhostBrowserProvider(
         }
       }
 
+      } else {
+        // Hold ONE real node/window handle across every step: a class change or sibling re-order
+        // cannot retarget it, and a clone/replace leaves it disconnected so we stop (keeping the
+        // displacement already measured) instead of reading the fresh window.
+        let target: Awaited<ReturnType<typeof page.evaluateHandle>> | null = null;
+        try {
+          target = await page.evaluateHandle(locateScrollTargetHandleInPage, descriptor).catch(() => null);
+          const op = async (params: {
+            op: 'state' | 'scroll' | 'hit';
+            direction: ScrollDirection;
+            amount?: number;
+          }): Promise<HandleScrollOpResult> => {
+            if (target === null) return { connected: false, status: 'detached' };
+            try {
+              return (await target.evaluate(handleScrollOpInPage, params)) as HandleScrollOpResult;
+            } catch {
+              // The execution context is gone (navigation) — treat as detached, never re-read.
+              return { connected: false, status: 'detached' };
+            }
+          };
+          const initial = await op({ op: 'state', direction: direction as ScrollDirection });
+          if (initial.status === 'detached') detachedMid = true;
+          const stabilizeHandle = async (): Promise<ScrollStateSnapshot | null> => {
+            let prev: ScrollStateSnapshot | null = null;
+            for (let attempt = 0; attempt < 8; attempt += 1) {
+              const res = await op({ op: 'state', direction: direction as ScrollDirection });
+              if (res.status === 'detached' || res.before === undefined) return null;
+              const cur = res.before;
+              if (prev !== null && cur.scrollTop === prev.scrollTop && cur.scrollHeight === prev.scrollHeight) {
+                return cur;
+              }
+              prev = cur;
+              // Keep a >=350ms observation window so a 200ms async append is seen before deciding.
+              await sleep(350);
+            }
+            return prev;
+          };
+          if (!detachedMid) {
+            if (humanize && (direction === 'down' || direction === 'up') && resolved.hitPoint != null) {
+              // Re-verify the first wheel receiver at this instant (hover may have moved the target).
+              const hit = await op({ op: 'hit', direction: direction as ScrollDirection });
+              if (hit.status === 'detached') {
+                detachedMid = true;
+              } else if (hit.hitPoint !== null && hit.hitPoint !== undefined) {
+                const step = amount ?? Math.round(beforeSnapshot.viewportHeight * 0.9);
+                const wheelDelta = direction === 'down' ? step : -step;
+                await page.mouse.move(hit.hitPoint.x, hit.hitPoint.y);
+                await paceScroll(page as unknown as PacedPage, wheelDelta, { humanize: true });
+                const measured = await op({ op: 'state', direction: direction as ScrollDirection });
+                if (measured.status === 'detached' || measured.before === undefined) {
+                  detachedMid = true;
+                } else {
+                  lastAfter = measured.before;
+                  if (lastAfter.scrollTop === beforeSnapshot.scrollTop && beforeSnapshot.remaining > 0) {
+                    const fallback = await op({ op: 'scroll', direction: direction as ScrollDirection, ...(amount === undefined ? {} : { amount }) });
+                    if (fallback.status === 'detached' || fallback.after === undefined) detachedMid = true;
+                    else lastAfter = fallback.after;
+                  }
+                  if (!detachedMid) {
+                    const stable = await stabilizeHandle();
+                    if (stable === null) detachedMid = true;
+                    else lastAfter = stable;
+                  }
+                  if (!detachedMid) {
+                    steps.push({ index: 0, before: beforeSnapshot.scrollTop, after: lastAfter.scrollTop, delta: lastAfter.scrollTop - beforeSnapshot.scrollTop });
+                  }
+                }
+              } else {
+                // Cannot confirm a safe wheel receiver: fall back to one same-target programmatic move.
+                const fallback = await op({ op: 'scroll', direction: direction as ScrollDirection, ...(amount === undefined ? {} : { amount }) });
+                if (fallback.status === 'detached' || fallback.after === undefined) {
+                  detachedMid = true;
+                } else {
+                  const stepBefore = fallback.before?.scrollTop ?? lastAfter.scrollTop;
+                  lastAfter = fallback.after;
+                  steps.push({ index: 0, before: stepBefore, after: lastAfter.scrollTop, delta: lastAfter.scrollTop - stepBefore });
+                }
+              }
+            } else {
+              let lastHeight = beforeSnapshot.scrollHeight;
+              for (let index = 0; index < maxScrolls; index += 1) {
+                const result = await op({ op: 'scroll', direction: direction as ScrollDirection, ...(amount === undefined ? {} : { amount }) });
+                if (result.status === 'detached' || result.after === undefined) {
+                  detachedMid = true;
+                  break;
+                }
+                const stepBefore = result.before?.scrollTop ?? lastAfter.scrollTop;
+                lastAfter = result.after;
+                steps.push({ index, before: stepBefore, after: lastAfter.scrollTop, delta: lastAfter.scrollTop - stepBefore });
+                if (direction === 'bottom' && index < maxScrolls - 1) {
+                  const stable = await stabilizeHandle();
+                  if (stable === null) {
+                    detachedMid = true;
+                    break;
+                  }
+                  lastAfter = stable;
+                  const lastStep = steps[steps.length - 1];
+                  if (lastStep !== undefined) {
+                    steps[steps.length - 1] = { index: lastStep.index, before: lastStep.before, after: lastAfter.scrollTop, delta: lastAfter.scrollTop - lastStep.before };
+                  }
+                  const grew = stable.scrollHeight > lastHeight;
+                  lastHeight = stable.scrollHeight;
+                  if (stable.atBottom && !grew) break;
+                }
+              }
+              if (!detachedMid) {
+                const finalStable = await stabilizeHandle();
+                if (finalStable === null) detachedMid = true;
+                else lastAfter = finalStable;
+              }
+            }
+          }
+        } finally {
+          if (target !== null) {
+            try {
+              await target.dispose();
+            } catch {
+              // already released by a navigation
+            }
+          }
+        }
+      }
+
       touch(record);
       if (detachedMid) {
-        // The target left the document mid-scroll: stop and say so; never read/roll the window.
+        // The target left the document mid-scroll: stop and keep the displacement already
+        // measured; never read/roll the window.
+        const detDelta = lastAfter.scrollTop - beforeSnapshot.scrollTop;
         return {
           url: page.url(),
           title,
-          scrollY: beforeSnapshot.scrollTop,
-          scrollHeight: beforeSnapshot.scrollHeight,
-          viewportHeight: beforeSnapshot.viewportHeight,
-          contentChanged: false,
-          visibleSummary: beforeSnapshot.visibleSummary,
-          moved: false,
-          delta: 0,
+          scrollY: lastAfter.scrollTop,
+          scrollHeight: lastAfter.scrollHeight,
+          viewportHeight: lastAfter.viewportHeight,
+          contentChanged: lastAfter.scrollHeight !== beforeSnapshot.scrollHeight,
+          visibleSummary: lastAfter.visibleSummary,
+          moved: detDelta !== 0,
+          delta: detDelta,
           before: beforeSnapshot.scrollTop,
-          after: beforeSnapshot.scrollTop,
-          atTop: beforeSnapshot.atTop,
-          atBottom: beforeSnapshot.atBottom,
+          after: lastAfter.scrollTop,
+          atTop: lastAfter.atTop,
+          atBottom: lastAfter.atBottom,
           status: 'not_scrollable',
           reason: 'target_detached',
           ...(resolved.target === undefined ? {} : { target: resolved.target }),
-          remaining: beforeSnapshot.remaining,
-          message: '滚动目标在滚动过程中已脱离文档（页面重渲染或跳转），已停止且不会改滚到窗口。请重新获取页面快照后再试。',
+          remaining: lastAfter.remaining,
+          message: '滚动目标在滚动过程中已脱离文档（页面重渲染或跳转），已停止且不会改滚到窗口；已发生的位移已保留。请重新获取页面快照后再试。',
           ...(steps.length === 0 ? {} : { steps }),
         };
       }
@@ -7191,6 +7342,7 @@ export function createSelfhostBrowserProvider(
       await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
       await assertStillAllowed(record, 'back');
       touch(record);
+      record.lastInteraction = undefined;
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
@@ -7211,6 +7363,7 @@ export function createSelfhostBrowserProvider(
       await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
       await assertStillAllowed(record, 'forward');
       touch(record);
+      record.lastInteraction = undefined;
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
