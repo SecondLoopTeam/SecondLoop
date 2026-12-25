@@ -86,7 +86,7 @@ describe('new draft state entry and URL', () => {
     expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft}');
     expect(app).toContain("runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}");
     expect(app).toContain('tidyDisabled={tidyDisabled}');
-    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying;');
+    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');
     expect(app).toMatch(/trialSlot=\{\s*newDraft \? null : \(/u);
     expect(app).toContain('canUndo={!newDraft && preview.canUndo && !viewingSnapshot}');
     expect(app).toContain('canRedo={!newDraft && preview.canRedo && !viewingSnapshot}');
@@ -155,7 +155,7 @@ describe('new draft request guard', () => {
 
     const preflight = body('const handleAccountPreflightConfirm = useCallback(', 'const handleReplay = useCallback(');
     expect((preflight.match(/isDraftScopeCurrent\(scope\)/gu) ?? []).length).toBeGreaterThanOrEqual(4);
-    expect(preflight).toContain('await commitAppliedBatchRef.current(result);');
+    expect(preflight).toContain('await commitAppliedBatchRef.current(result, undefined, { flushPending: false });');
     expect(preflight).toContain('listRuns({ graphId })');
 
     const replay = body('const handleReplay = useCallback(', 'const handlePreflightAction = useCallback(');
@@ -169,7 +169,7 @@ describe('new draft request guard', () => {
     expect(redo).toMatch(/const state = await redoWorkbench\([\s\S]*?if \(!isDraftScopeCurrent\(scope\)\) return;\s*workbench\.replace/u);
 
     const flushPositions = body('const flushPositions = useCallback(', 'const handlePositionsChange = useCallback(');
-    expect(flushPositions).toMatch(/await saveWorkbench\([\s\S]*?if \(!isDraftScopeCurrent\(scope\)\) return;\s*dispatch/u);
+    expect(flushPositions).toMatch(/await saveWorkbench\([\s\S]*?if \(!isDraftScopeCurrent\(scope\)\) return \{ revision: null, conflict: false \};\s*dispatch/u);
     expect(flushPositions).toContain('graphId: scope.graphId');
 
     const reloadAfterConflict = body('const reloadAfterConflict = useCallback(', 'const propose = useCallback(');

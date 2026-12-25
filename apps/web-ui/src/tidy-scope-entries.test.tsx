@@ -165,6 +165,7 @@ const h = vi.hoisted(() => {
     agentProps: { current: null as Record<string, unknown> | null },
     importGraphId: 'g-import',
     proposeMutations: [] as GraphMutation[],
+    previewRemovedIds: [] as string[],
     saveCalls: [] as Array<Record<string, unknown>>,
     mutateCalls: [] as Array<Record<string, unknown>>,
     dryRunCalls: [] as Array<Record<string, unknown>>,
@@ -208,6 +209,7 @@ const h = vi.hoisted(() => {
           ...emptyDiff(),
           addedNodes: [h.newStep],
           addedEdges: [addedEdge],
+          removedNodeIds: [...h.previewRemovedIds],
         };
         const id = (request['graphId'] as string | undefined) ?? 'g1';
         const state = server.graphs.get(id) ?? defaultState(id);
@@ -479,6 +481,7 @@ beforeEach(() => {
     { kind: 'addStep', node: h.newStep },
     { kind: 'connect', edge: { source: 'b', target: 's2', slot: 'source', kind: 'data' } },
   ];
+  h.previewRemovedIds = [];
   h.saveCalls = [];
   h.mutateCalls = [];
   h.dryRunCalls = [];
@@ -558,6 +561,20 @@ async function enterPreview(container: HTMLElement): Promise<void> {
   await flushTasks();
 }
 
+/** Open the collapsed shared-settings rail. */
+async function openRail(container: HTMLElement): Promise<void> {
+  const trigger = Array.from(container.querySelectorAll('button')).find((candidate) =>
+    (candidate.textContent ?? '').includes('共享设定'),
+  );
+  await click(trigger as HTMLButtonElement | undefined);
+}
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+  const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input) as object, 'value');
+  descriptor?.set?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 describe('tidy scope and four entries (Issue #120 §5)', () => {
   it('derives 整理所选 vs 整理画布 and closes the single-node drawer at >=2 selected', async () => {
     const container = await mountApp();
@@ -582,7 +599,7 @@ describe('tidy scope and four entries (Issue #120 §5)', () => {
 
   it('uses one guard for snapshot, new draft and in-flight tidy', () => {
     const app = readFileSync('src/App.tsx', 'utf8');
-    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying;');
+    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');
     expect(app).toContain('tidyDisabled={tidyDisabled}');
   });
 
@@ -747,6 +764,25 @@ describe('preview selection tidy (Issue #120 §5)', () => {
       layoutBefore as number,
     );
   });
+
+  it('labels a preview tidy by the selection that survives the proposal, never 整理所选 over a full-graph tidy (P2-6)', async () => {
+    const container = await mountApp();
+    await selectNodes(container);
+    // The proposal deletes one of the two selected nodes: only one survives → the tidy must
+    // fall back to the whole graph, so the label must say 整理画布, not 整理所选.
+    h.previewRemovedIds = ['a'];
+    await enterPreview(container);
+
+    expect(tidyTopBar(container)?.textContent).toContain('整理画布');
+    expect(tidyTopBar(container)?.textContent).not.toContain('整理所选');
+    expect(floatingTidy(container)?.getAttribute('aria-label')).toBe('整理画布 (Tidy canvas)');
+
+    // And the action matches the label: it runs a full-graph preview tidy (in memory only).
+    await click(buttonByText(container, '整理画布'));
+    await flushTasks();
+    expect(h.saveCalls).toHaveLength(0);
+    expect(container.textContent).toContain('应用到画布');
+  });
 });
 
 describe('layout animation wiring (Issue #120 §5)', () => {
@@ -852,6 +888,8 @@ describe('first-screen / import auto tidy (Issue #120 §4)', () => {
       canRedo: false,
     });
     const container = await mountApp();
+    const fitViewBefore = (h.canvasProps.current?.['fitViewKey'] as number | undefined) ?? 0;
+    const layoutBefore = (h.canvasProps.current?.['layoutAnimationKey'] as number | undefined) ?? 0;
     const textarea = container.querySelector('textarea');
     if (textarea === null) throw new Error('prompt textarea missing');
     await act(async () => {
@@ -894,8 +932,10 @@ describe('first-screen / import auto tidy (Issue #120 §4)', () => {
     expect(h.saveCalls[0]?.['pushUndo']).toBe(false);
     const savedPositions = h.saveCalls[0]?.['positions'] as CanvasPositions;
     expect(savedPositions['a']).toBeDefined();
-    expect(h.canvasProps.current?.['fitViewKey'] as number).toBeGreaterThan(0);
-    expect(h.canvasProps.current?.['layoutAnimationKey'] as number).toBeGreaterThan(0);
+    // Distinguish a real post-settle fit from the initial mount fit: the key must advance
+    // beyond whatever the first mount already set (> 0 alone is satisfied by mount).
+    expect(h.canvasProps.current?.['fitViewKey'] as number).toBeGreaterThan(fitViewBefore);
+    expect(h.canvasProps.current?.['layoutAnimationKey'] as number).toBeGreaterThan(layoutBefore);
   });
 });
 
@@ -926,5 +966,46 @@ describe('selection tidy ignores deleted-node residue (Issue #120 P2-4)', () => 
       nodeSizes: resolveNodeSizes(graph.nodes, new Map()),
     });
     expect(saved).toEqual(expected);
+  });
+});
+
+describe('shared-settings write preserves a pending drag (Issue #120 P2-4)', () => {
+  it('flushes the pending drag before the shared commit instead of dropping it', async () => {
+    const container = await mountApp();
+    await openRail(container);
+    const keyInput = container.querySelector('input[aria-label="新参数名"]') as HTMLInputElement;
+    const valueInput = container.querySelector('input[aria-label="新参数值"]') as HTMLInputElement;
+    expect(keyInput).not.toBeNull();
+    await act(async () => {
+      setInputValue(keyInput, '报告语言');
+      setInputValue(valueInput, '简体中文');
+    });
+    const form = keyInput.closest('form');
+    if (form === null) throw new Error('new-param form missing');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    // Let the 600ms blackboard debounce get close to firing while the drag below is still
+    // inside its own 500ms debounce and therefore still pending at the shared commit.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    const dragged = { a: { x: 11, y: 22 }, s1: { x: 355, y: 22 }, b: { x: 645, y: 22 } };
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+
+    // The blackboard timer fires now, while the drag is still pending.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    await flushTasks();
+
+    // The drag must be persisted (pushUndo:false) before the shared write commits.
+    expect(h.saveCalls).toHaveLength(1);
+    expect(h.saveCalls[0]?.['pushUndo']).toBe(false);
+    expect(h.saveCalls[0]?.['positions']).toEqual(dragged);
+    expect(h.mutateCalls).toHaveLength(1);
   });
 });

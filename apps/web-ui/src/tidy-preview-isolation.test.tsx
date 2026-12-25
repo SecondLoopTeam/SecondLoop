@@ -147,10 +147,15 @@ const h = vi.hoisted(() => {
     dryRunCalls: [] as Array<Record<string, unknown>>,
     mutateCalls: [] as Array<Record<string, unknown>>,
     saveCalls: [] as Array<Record<string, unknown>>,
+    applyProposalResult: null as { ok: boolean; message?: string } | null,
     actualTidyPreview: null as unknown as (
       arg: Parameters<typeof import('@secondloop/ui-canvas').tidyPreviewLayout>[0],
     ) => Promise<import('@secondloop/ui-canvas').PreviewLayout>,
     tidyPreview: vi.fn(),
+    actualInitPreviewLayout: null as unknown as (
+      arg: Parameters<typeof import('@secondloop/ui-canvas').initPreviewLayout>[0],
+    ) => Promise<import('@secondloop/ui-canvas').PreviewLayout>,
+    initPreviewLayout: vi.fn(),
     getWorkbench: vi.fn(async () => ({
       graph: server.current.graph,
       blackboard: server.current.blackboard,
@@ -276,6 +281,10 @@ vi.mock('@secondloop/ui-canvas', async (importOriginal) => {
   h.tidyPreview.mockImplementation((arg: Parameters<typeof actual.tidyPreviewLayout>[0]) =>
     h.actualTidyPreview(arg),
   );
+  h.actualInitPreviewLayout = actual.initPreviewLayout;
+  h.initPreviewLayout.mockImplementation((arg: Parameters<typeof actual.initPreviewLayout>[0]) =>
+    h.actualInitPreviewLayout(arg),
+  );
   const Canvas = react.forwardRef((props: Record<string, unknown>, ref: unknown) => {
     h.canvasProps.current = props;
     react.useImperativeHandle(ref as never, () => ({
@@ -319,6 +328,9 @@ vi.mock('@secondloop/ui-canvas', async (importOriginal) => {
     tidyPreviewLayout: (
       arg: Parameters<typeof actual.tidyPreviewLayout>[0],
     ): Promise<import('@secondloop/ui-canvas').PreviewLayout> => h.tidyPreview(arg),
+    initPreviewLayout: (
+      arg: Parameters<typeof actual.initPreviewLayout>[0],
+    ): Promise<import('@secondloop/ui-canvas').PreviewLayout> => h.initPreviewLayout(arg),
   };
 });
 
@@ -354,6 +366,28 @@ vi.mock('./shell/WorkflowAgentPanel.js', async () => {
           },
           'proposal-arrived',
         ),
+        react.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-test-apply-proposal': 'true',
+            onClick: () => {
+              const apply = props['onApplyProposal'] as
+                | ((
+                    id: string,
+                    m: GraphMutation[],
+                    baseRevision: number,
+                  ) => Promise<{ ok: boolean; message?: string }>)
+                | undefined;
+              void apply?.('proposal-1', h.proposeMutations, h.server.current.revision).then(
+                (result) => {
+                  h.applyProposalResult = result;
+                },
+              );
+            },
+          },
+          'apply-proposal',
+        ),
       );
     },
   };
@@ -370,6 +404,8 @@ vi.mock('./shell/StepEditDrawer.js', async () => {
 });
 
 import { App } from './App.js';
+import { ApiRequestError } from '@secondloop/ui-canvas';
+import { PROPOSAL_CONFLICT_MESSAGE } from './apply-helpers.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -399,6 +435,7 @@ beforeEach(() => {
   h.dryRunCalls = [];
   h.mutateCalls = [];
   h.saveCalls = [];
+  h.applyProposalResult = null;
   h.proposeMutations = [
     { kind: 'addStep', node: h.newStep },
     { kind: 'connect', edge: { source: 'b', target: 's2', slot: 'source', kind: 'data' } },
@@ -418,6 +455,10 @@ beforeEach(() => {
   h.tidyPreview.mockReset();
   h.tidyPreview.mockImplementation((arg: Parameters<typeof h.actualTidyPreview>[0]) =>
     h.actualTidyPreview(arg),
+  );
+  h.initPreviewLayout.mockReset();
+  h.initPreviewLayout.mockImplementation(
+    (arg: Parameters<typeof h.actualInitPreviewLayout>[0]) => h.actualInitPreviewLayout(arg),
   );
 });
 
@@ -502,17 +543,21 @@ describe('preview layout isolation (Issue #120 §2)', () => {
     expect(h.saveCalls).toHaveLength(0);
 
     const previewPositions = h.canvasProps.current!['positions'] as CanvasPositions;
+    const highlightBefore = h.canvasProps.current!['highlight'];
     const dragged: CanvasPositions = {
       ...previewPositions,
       s1: { x: 999, y: 222 },
     };
-    // Simulates both a drag stop and the autoRelax callback (same App entry).
+    // Drives the same App entry the real Canvas uses for both a drag stop and its post-mount
+    // `autoRelax` callback — this is the isolation seam we care about (P1-1).
     await act(async () => {
       (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
     });
     expect(h.saveCalls).toHaveLength(0);
     expect(container.textContent).toContain('应用到画布');
     expect((h.canvasProps.current!['positions'] as CanvasPositions)['s1']).toEqual({ x: 999, y: 222 });
+    // The preview's diff highlight survives the in-memory layout change (only coordinates moved).
+    expect(h.canvasProps.current!['highlight']).toEqual(highlightBefore);
 
     // Tidy inside the preview: zero PUT, preview/diff retained.
     await click(buttonByText(container, '整理画布'));
@@ -802,6 +847,72 @@ describe('handleProposalArrived convergence and supersede (Tester P1)', () => {
     );
     await flushTasks();
     // The superseded preview is cancelled and the pre-preview coordinates come back.
+    expect(container.textContent).not.toContain('应用到画布');
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+    expect(h.saveCalls).toHaveLength(0);
+  });
+});
+
+describe('direct apply abort on an internal flush 409 (Issue #120 P1-A)', () => {
+  it('does not mutate, mark applied, or report success when the pre-apply flush reloads on 409', async () => {
+    const container = await mountApp();
+    const dragged = {
+      a: { x: 10, y: 20 },
+      s1: { x: 350, y: 20 },
+      b: { x: 640, y: 20 },
+    };
+    // Arm the 500ms layout debounce with a real drag.
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+    // The pre-apply flush loses the revision race: the layout PUT returns 409, which reloads
+    // the draft and drops the proposal preview.
+    h.saveWorkbench.mockImplementationOnce(async () => {
+      throw new ApiRequestError(409, { error: 'revision_conflict' } as never);
+    });
+
+    await click(container.querySelector<HTMLButtonElement>('[data-test-apply-proposal]') ?? undefined);
+    await flushTasks();
+
+    // The stale proposal must never be written, marked applied, or announced as success.
+    expect(h.mutateCalls).toHaveLength(0);
+    expect(h.applyProposalResult).not.toBeNull();
+    expect(h.applyProposalResult!.ok).toBe(false);
+    expect(h.applyProposalResult!.message).toBe(PROPOSAL_CONFLICT_MESSAGE);
+    expect(container.textContent).not.toContain('已应用到画布');
+  });
+});
+
+describe('preview layout init guard during discard (Issue #120 P2-1)', () => {
+  it('does not resurrect a stale preview layout when a discard lands during initPreviewLayout', async () => {
+    const container = await mountApp();
+    const basePositions = { ...h.server.current.positions };
+    // Force the preview to open with no layout, so the next tidy must initialise one.
+    h.initPreviewLayout.mockImplementationOnce(async () => null as never);
+    await enterPreview(container);
+    expect(container.textContent).toContain('应用到画布');
+    expect(h.saveCalls).toHaveLength(0);
+
+    // Defer the tidy's initPreviewLayout so a discard can land mid-await.
+    const gate = deferred<void>();
+    h.initPreviewLayout.mockImplementationOnce(async (arg) => {
+      await gate.promise;
+      return h.actualInitPreviewLayout(arg);
+    });
+    await click(buttonByText(container, '整理画布'));
+    await flushTasks();
+
+    // Discard while the init is still pending.
+    await click(buttonByText(container, '放弃'));
+    await flushTasks();
+    expect(container.textContent).not.toContain('应用到画布');
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+
+    // The late init result must not re-create the stale preview layout.
+    await act(async () => {
+      gate.resolve();
+    });
+    await flushTasks();
     expect(container.textContent).not.toContain('应用到画布');
     expect(h.canvasProps.current!['positions']).toEqual(basePositions);
     expect(h.saveCalls).toHaveLength(0);

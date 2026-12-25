@@ -62,7 +62,7 @@ describe('historical snapshot replay', () => {
     expect(app).toMatch(/viewingSnapshotRef\.current = viewingSnapshot/u);
     expect(app).toMatch(/if \(viewingSnapshotRef\.current\) return;/u);
     // The tidy and drawer controls visibly disable too.
-    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying;');
+    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');
     expect(app).toContain('tidyDisabled={tidyDisabled}');
     expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
   });

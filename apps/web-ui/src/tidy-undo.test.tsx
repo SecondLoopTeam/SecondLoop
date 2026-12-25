@@ -754,6 +754,66 @@ describe('hold lifecycle and legacy positions (Issue #120 P1-4/P2-3)', () => {
     expect(h.canvasProps.current!['suppressAutoRelax']).toBe(false);
   });
 
+  it('undo during the #82 opening await window does not let its late hold cover the undone layout (P2-2)', async () => {
+    const container = await mountApp();
+    await click(container.querySelector<HTMLButtonElement>('[data-test-open-step-edit]') ?? undefined);
+    await flushTasks();
+    const drawerProps = h.stepEditProps.current!;
+
+    // Arm a drag so the #82 opening flush is a real PUT we can hold unresolved.
+    const dragged = { a: { x: 10, y: 20 }, s1: { x: 350, y: 20 }, b: { x: 640, y: 20 } };
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+
+    let releaseSave!: () => void;
+    h.saveWorkbench.mockImplementationOnce(async (request: Record<string, unknown>) => {
+      h.saveCalls.push(request);
+      await new Promise<void>((resolve) => {
+        releaseSave = resolve;
+      });
+      h.server.current.positions = request['positions'] as CanvasPositions;
+      h.server.current.revision += 1;
+      h.server.current.canUndo = true;
+      return {
+        revision: h.server.current.revision,
+        blackboard: h.server.current.blackboard,
+        canRedo: false,
+      };
+    });
+
+    // Start the opening; it parks on the flush above.
+    let previewPromise!: Promise<number>;
+    await act(async () => {
+      previewPromise = (drawerProps['onBeforePreview'] as () => Promise<number>)();
+    });
+    await flushTasks();
+
+    // Undo while the opening await window is still open.
+    const undone = { a: { x: 1, y: 2 }, s1: { x: 300, y: 2 }, b: { x: 600, y: 2 } };
+    h.server.undoResult = {
+      revision: 2,
+      graph: h.server.current.graph,
+      positions: undone,
+      canUndo: false,
+      canRedo: true,
+    };
+    await click(buttonByTitle(container, '撤销上一次修改工作流'));
+
+    // Release the held flush; both the opening and the undo now continue.
+    await act(async () => {
+      releaseSave();
+    });
+    await act(async () => {
+      await previewPromise;
+    });
+    await flushTasks();
+
+    // The late hold must not exist: the undone coordinates stay visible.
+    expect(h.canvasProps.current!['positions']).toEqual(undone);
+    expect(h.canvasProps.current!['suppressAutoRelax']).toBe(false);
+  });
+
   it('keeps the on-screen coordinates when a legacy undo returns an empty positions map', async () => {
     const container = await mountApp();
     const basePositions = { ...h.server.current.positions };
