@@ -7,9 +7,11 @@ import { ArtifactCard } from './ArtifactCard.js';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
-import type { ArtifactEnvelope } from '@secondloop/core';
+import type { ArtifactEnvelope, GraphIR } from '@secondloop/core';
 import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
+import { ConcurrencyBadgeContext, deriveNodeConcurrencyBadges } from './ConcurrencyOverlay.js';
+import type { ConcurrencyBadgeContextValue } from './ConcurrencyOverlay.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -99,15 +101,22 @@ afterEach(async () => {
 async function mount(
   element: React.ReactElement,
   rt: CanvasRuntimeValue,
+  badgeContext?: ConcurrencyBadgeContextValue,
 ): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   mountedRoots.push(root);
+  const card =
+    badgeContext === undefined ? (
+      element
+    ) : (
+      <ConcurrencyBadgeContext.Provider value={badgeContext}>{element}</ConcurrencyBadgeContext.Provider>
+    );
   await act(async () => {
     root.render(
       <ReactFlowProvider>
-        <CanvasRuntimeContext.Provider value={rt}>{element}</CanvasRuntimeContext.Provider>
+        <CanvasRuntimeContext.Provider value={rt}>{card}</CanvasRuntimeContext.Provider>
       </ReactFlowProvider>,
     );
   });
@@ -336,5 +345,172 @@ describe('ArtifactCard markdown link clicks', () => {
       prose?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
     expect(onOpenReview).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * Issue #126: the ×N / ×<count> badge is embedded in the artifact card's footer status slot
+ * instead of a floating blob over the top-right corner. These drive the real card with the
+ * concurrency badge context the canvas provides, asserting the DOM contract, the click and
+ * hover wiring, the failure/takeover dots, and the read-only safety path.
+ */
+describe('ArtifactCard embedded concurrency badge (Issue #126)', () => {
+  const graphArtifact = (id: string, label: string) => ({
+    id,
+    nodeType: 'artifact' as const,
+    label,
+    dataType: { media: 'video' as const, cardinality: 'list' as const },
+  });
+  const graphStep = (id: string, label: string) => ({
+    id,
+    nodeType: 'step' as const,
+    label,
+    kind: 'light' as const,
+    executionTier: 'fast' as const,
+    lightSpec: { mode: 'inline_prompt' as const, prompt: 'x' },
+    inputs: [],
+    outputs: [],
+    config: {},
+  });
+
+  function concurrencyGraph(): GraphIR {
+    return {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [graphArtifact('src-list', '20个视频'), graphStep('s1', '抓评论'), graphArtifact('n1', '20份评论')],
+      edges: [
+        { id: 'e-fan', source: 'src-list', target: 's1', direction: 'artifact_to_step', slot: 'in', kind: 'data', fanout: 'element' },
+        { id: 'e-out', source: 's1', target: 'n1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      ],
+    } as GraphIR;
+  }
+
+  function badgeContext(
+    rt: CanvasRuntimeValue,
+    callbacks: { onOpenConcurrency?: (stepId: string) => void; onHoverLane?: (laneId: string | null) => void } = {},
+  ): ConcurrencyBadgeContextValue {
+    return {
+      badgesByNode: deriveNodeConcurrencyBadges(rt.graph ?? concurrencyGraph(), rt.nodeItems),
+      readOnly: rt.readOnly === true,
+      ...(callbacks.onOpenConcurrency === undefined
+        ? {}
+        : { onOpenConcurrency: callbacks.onOpenConcurrency }),
+      ...(callbacks.onHoverLane === undefined ? {} : { onHoverLane: callbacks.onHoverLane }),
+    };
+  }
+
+  it('renders a design-mode ×N badge in the footer status slot', async () => {
+    const rt = runtime({ graph: concurrencyGraph() });
+    const container = await mount(
+      React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never),
+      rt,
+      badgeContext(rt),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    expect(badge?.getAttribute('data-fanout-badge')).toBe('×N');
+    expect(badge?.getAttribute('data-fanout-badge-mode')).toBe('design');
+    expect(badge?.getAttribute('data-fanout-badge-lane')).toBe('lane:e-fan');
+    expect(badge?.getAttribute('data-fanout-badge-kind')).toBe('independent');
+    expect(badge?.getAttribute('title')).toBe('打开批量审校台');
+    expect(badge?.closest('footer')).not.toBeNull();
+  });
+
+  it('renders runtime ×<count> with a failure dot when items fail', async () => {
+    const rt = runtime({
+      graph: concurrencyGraph(),
+      nodeItems: { s1: [{ state: 'approved' }, { state: 'failed' }, { state: 'takeover' }] },
+    });
+    const container = await mount(
+      React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never),
+      rt,
+      badgeContext(rt),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge?.getAttribute('data-fanout-badge')).toBe('×3');
+    expect(badge?.getAttribute('data-fanout-badge-mode')).toBe('runtime');
+    expect(badge?.getAttribute('data-fanout-badge-alert')).toBe('failed');
+    expect(container.querySelector('[data-fanout-badge-dot="failed"]')).not.toBeNull();
+  });
+
+  it('renders a takeover dot when a runtime item awaits the operator', async () => {
+    const rt = runtime({
+      graph: concurrencyGraph(),
+      nodeItems: { s1: [{ state: 'approved' }, { state: 'takeover' }] },
+    });
+    const container = await mount(
+      React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never),
+      rt,
+      badgeContext(rt),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge?.getAttribute('data-fanout-badge')).toBe('×2');
+    expect(badge?.getAttribute('data-fanout-badge-alert')).toBe('takeover');
+    expect(container.querySelector('[data-fanout-badge-dot="takeover"]')).not.toBeNull();
+  });
+
+  it('click opens the batch console without triggering the card click', async () => {
+    const onOpenConcurrency = vi.fn();
+    const onHoverLane = vi.fn();
+    const onOpenReview = vi.fn();
+    const outerClick = vi.fn();
+    const rt = runtime({ graph: concurrencyGraph(), onOpenReview });
+    const container = await mount(
+      <div onClick={outerClick}>
+        {React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never)}
+      </div>,
+      rt,
+      badgeContext(rt, { onOpenConcurrency, onHoverLane }),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenConcurrency).toHaveBeenCalledWith('s1');
+    expect(onOpenReview).not.toHaveBeenCalled();
+    expect(outerClick).not.toHaveBeenCalled();
+  });
+
+  it('hovering the badge lights its lineage family through onHoverLane', async () => {
+    const onHoverLane = vi.fn();
+    const rt = runtime({ graph: concurrencyGraph() });
+    const container = await mount(
+      React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never),
+      rt,
+      badgeContext(rt, { onHoverLane }),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(onHoverLane).toHaveBeenCalledWith('lane:e-fan');
+    onHoverLane.mockClear();
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+    });
+    expect(onHoverLane).toHaveBeenCalledWith(null);
+  });
+
+  it('keeps the badge readable and inspect-only in a read-only snapshot', async () => {
+    const onOpenConcurrency = vi.fn();
+    const onRerun = vi.fn();
+    const rt = runtime({ graph: concurrencyGraph(), readOnly: true, onRerun });
+    const container = await mount(
+      React.createElement(ArtifactCard, { id: 'n1', data: artifactData(), selected: false } as never),
+      rt,
+      badgeContext(rt, { onOpenConcurrency }),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    expect(badge?.getAttribute('aria-label')).toContain('只读查看');
+    expect(badge?.className).toContain('saturate-[0.75]');
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // Opening the review console is inspect-only; it never re-runs the step.
+    expect(onOpenConcurrency).toHaveBeenCalledWith('s1');
+    expect(onRerun).not.toHaveBeenCalled();
   });
 });

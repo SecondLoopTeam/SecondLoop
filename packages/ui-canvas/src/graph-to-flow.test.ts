@@ -18,7 +18,7 @@ import {
   graphToFlow,
   highlightFromDiff,
 } from './graph-to-flow.js';
-import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
+import type { ArtifactFlowData, FlowEdgeData, StepFlowData } from './graph-to-flow.js';
 import { layoutGraph } from './layout.js';
 import { NODE_ANCHOR_Y } from './node-size.js';
 
@@ -888,5 +888,152 @@ describe('graphToFlow multi-selection (Issue #120 §5)', () => {
     expect(ghostNode?.selectable).toBe(false);
     expect(ghostNode?.draggable).toBe(false);
     expect(ghostNode?.selected).not.toBe(true);
+  });
+});
+
+describe('concurrency derivation (Issue #126)', () => {
+  // A same-source resume: a list fans element-wise into a per-item step whose output feeds a
+  // downstream step that consumes the whole list. The derivation attaches `fanout` / `lane` /
+  // `converge` roles and carries the lane's kind so a same-source lane edge stays Indigo.
+  const IMG_LIST: DataTypeSpec = {
+    media: 'image',
+    cardinality: 'list',
+    elementType: { media: 'image', cardinality: 'single' },
+  };
+  const IMG: DataTypeSpec = { media: 'image', cardinality: 'single' };
+
+  function sameSourceGraph(): GraphIR {
+    return graph({
+      nodes: [
+        artifact('list', IMG_LIST),
+        step('fan', {
+          inputs: [port('in', IMG)],
+          outputs: [port('card', IMG)],
+        }),
+        artifact('out', IMG),
+        step('agg', { inputs: [port('src', IMG)] }),
+      ],
+      edges: [
+        {
+          id: 'e-fan',
+          source: 'list',
+          target: 'fan',
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+          fanout: 'element',
+          lineageInherit: true,
+        },
+        {
+          id: 'e-out',
+          source: 'fan',
+          target: 'out',
+          direction: 'step_to_artifact',
+          slot: 'card',
+          kind: 'data',
+        },
+        {
+          id: 'e-agg',
+          source: 'out',
+          target: 'agg',
+          direction: 'artifact_to_step',
+          slot: 'src',
+          kind: 'data',
+        },
+      ],
+    });
+  }
+
+  function edgeDataById(g: GraphIR): Map<string, FlowEdgeData | undefined> {
+    const map = new Map<string, FlowEdgeData | undefined>();
+    for (const entry of graphToFlow(g, {}).edges) map.set(entry.id, entry.data);
+    return map;
+  }
+
+  it('marks an element fan-out edge as fanout with its lane id and same-source kind', () => {
+    const g = sameSourceGraph();
+    const fan = graphToFlow(g, {}).edges.find((entry) => entry.id === 'e-fan');
+    expect(fan?.data?.concurrencyRole).toBe('fanout');
+    expect(fan?.data?.laneId).toBe('lane:e-fan');
+    expect(fan?.data?.laneKind).toBe('same-source');
+  });
+
+  it('marks a same-source step -> artifact edge as lane carrying the same-source kind (guards P1-1)', () => {
+    const g = sameSourceGraph();
+    const out = graphToFlow(g, {}).edges.find((entry) => entry.id === 'e-out');
+    expect(out?.data?.concurrencyRole).toBe('lane');
+    expect(out?.data?.laneId).toBe('lane:e-fan');
+    expect(out?.data?.laneKind).toBe('same-source');
+  });
+
+  it('marks a whole-list convergence edge as converge with the lane kind', () => {
+    const g = sameSourceGraph();
+    const agg = graphToFlow(g, {}).edges.find((entry) => entry.id === 'e-agg');
+    expect(agg?.data?.concurrencyRole).toBe('converge');
+    expect(agg?.data?.laneId).toBe('lane:e-fan');
+    expect(agg?.data?.laneKind).toBe('same-source');
+  });
+
+  it('leaves plain data and branch edges without any concurrency fields', () => {
+    // A lane exists on `fan`; a branch edge out of it shares the step_to_artifact direction
+    // but is not data, so it must not be painted as a lane (P2-2). A plain whole-list data
+    // edge into an unrelated step must stay unmarked too.
+    const g = graph({
+      nodes: [
+        artifact('list', IMG_LIST),
+        step('fan', {
+          inputs: [port('in', IMG)],
+          outputs: [port('card', IMG)],
+        }),
+        artifact('out', IMG),
+        artifact('side', IMG),
+        artifact('plainA', IMG),
+        step('plainStep', { inputs: [port('src', IMG)] }),
+      ],
+      edges: [
+        {
+          id: 'e-fan',
+          source: 'list',
+          target: 'fan',
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+          fanout: 'element',
+          lineageInherit: true,
+        },
+        {
+          id: 'e-out',
+          source: 'fan',
+          target: 'out',
+          direction: 'step_to_artifact',
+          slot: 'card',
+          kind: 'data',
+        },
+        {
+          id: 'e-branch',
+          source: 'fan',
+          target: 'side',
+          direction: 'step_to_artifact',
+          slot: 'card',
+          kind: 'branch',
+        },
+        {
+          id: 'e-plain',
+          source: 'plainA',
+          target: 'plainStep',
+          direction: 'artifact_to_step',
+          slot: 'src',
+          kind: 'data',
+        },
+      ],
+    });
+    const data = edgeDataById(g);
+    for (const id of ['e-branch', 'e-plain']) {
+      expect(data.get(id)?.concurrencyRole).toBeUndefined();
+      expect(data.get(id)?.laneId).toBeUndefined();
+      expect(data.get(id)?.laneKind).toBeUndefined();
+    }
+    // The lane edge out of the same step is still marked, proving the filter is per-edge.
+    expect(data.get('e-out')?.concurrencyRole).toBe('lane');
   });
 });

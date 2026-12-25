@@ -268,9 +268,7 @@ export { StepCard } from './StepCard.js';
 export {
   STACK_LAYERS,
   aggregateItemProgress,
-  convergenceStrandPaths,
   deriveConcurrencyLanes,
-  fanoutStrandPaths,
   isRuntimeCount,
   isWholeListEdge,
   itemCountBadge,
@@ -285,10 +283,8 @@ export {
   lineageIdsOfItems,
   lineageRootOfSource,
   normalizeItemState,
-  parallelTrackLines,
   progressSegments,
   progressSummary,
-  stackOffset,
 } from './concurrency.js';
 export type {
   ConcurrencyLane,
@@ -297,8 +293,20 @@ export type {
   ItemUiState,
   LineageIdMap,
 } from './concurrency.js';
-export { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+export {
+  ARTIFACT_CARD_RADIUS,
+  ConcurrencyBadge,
+  ConcurrencyBadgeContext,
+  ConcurrencyHoverContext,
+  ConcurrencyOverlay,
+  STEP_CARD_RADIUS,
+  deriveNodeConcurrencyBadges,
+  useNodeConcurrencyBadge,
+} from './ConcurrencyOverlay.js';
 export type {
+  ConcurrencyBadgeContextValue,
+  ConcurrencyCardBadge,
+  ConcurrencyHoverValue,
   ConcurrencyOverlayProps,
   FlowBox,
   ViewportLike,

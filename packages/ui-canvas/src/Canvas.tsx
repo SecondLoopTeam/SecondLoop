@@ -51,8 +51,16 @@ import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasActions } from './canvas-context.js';
 import type { AiEditBadge } from './canvas-context.js';
 import { ArtifactCard } from './ArtifactCard.js';
-import { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+import {
+  ARTIFACT_CARD_RADIUS,
+  ConcurrencyBadgeContext,
+  ConcurrencyHoverContext,
+  ConcurrencyOverlay,
+  STEP_CARD_RADIUS,
+  deriveNodeConcurrencyBadges,
+} from './ConcurrencyOverlay.js';
 import type { FlowBox } from './ConcurrencyOverlay.js';
+import { lineageFamilyLaneIds, lineageIdsOfItems } from './concurrency.js';
 import { StepCard } from './StepCard.js';
 import { checkConnection, describeConnectionCheck } from './edge-check.js';
 import { deriveDragPortHints } from './drag-hints.js';
@@ -494,23 +502,59 @@ function CanvasSurface(props: CanvasSurfaceProps) {
   const measuredCount = useMemo(() => countMeasured(nodes), [nodes]);
   const dragging = useMemo(() => nodes.some((node) => node.dragging === true), [nodes]);
   // Flow-coordinate boxes for the concurrency overlay. Measured sizes when React Flow has
-  // them, a sensible estimate on the first frame so swimlanes do not flash at zero size.
+  // them, otherwise the real card fallback dimensions (276/232) so swimlanes never jump
+  // narrower-then-wider on the first frame. Diff ghost nodes are tagged so swimlanes skip them.
   const flowBoxes = useMemo<Record<string, FlowBox>>(() => {
     const boxes: Record<string, FlowBox> = {};
     for (const node of nodes) {
+      const isArtifact = node.type === ARTIFACT_NODE_TYPE;
+      const fallback = isArtifact ? ARTIFACT_NODE_SIZE : STEP_NODE_SIZE;
       const measured = node.measured;
-      const width = measured?.width ?? (node.type === ARTIFACT_NODE_TYPE ? 200 : 180);
-      const height = measured?.height ?? (node.type === ARTIFACT_NODE_TYPE ? 120 : 72);
+      const width =
+        measured?.width !== undefined && measured.width > 0 ? measured.width : fallback.width;
+      const height =
+        measured?.height !== undefined && measured.height > 0 ? measured.height : fallback.height;
+      const ghost =
+        node.data.ghost === true ||
+        (typeof node.className === 'string' && node.className.includes('slc-node--removed'));
       boxes[node.id] = {
         id: node.id,
         x: node.position.x,
         y: node.position.y,
         width,
         height,
+        radius: isArtifact ? ARTIFACT_CARD_RADIUS : STEP_CARD_RADIUS,
+        ...(ghost ? { ghost: true } : {}),
       };
     }
     return boxes;
   }, [nodes]);
+
+  const ghostNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const node of highlight?.removedNodes ?? []) ids.add(node.id);
+    return ids;
+  }, [highlight]);
+
+  const concurrencyBadgeValue = useMemo(
+    () => ({
+      badgesByNode: deriveNodeConcurrencyBadges(graph, nodeItems, ghostNodeIds),
+      onHoverLane: setHoveredLaneId,
+      ...(onOpenConcurrency === undefined ? {} : { onOpenConcurrency }),
+      readOnly: readOnly === true,
+    }),
+    [graph, nodeItems, ghostNodeIds, onOpenConcurrency, readOnly],
+  );
+
+  const lineageIds = useMemo(() => lineageIdsOfItems(nodeItems), [nodeItems]);
+  const litLaneIds = useMemo(
+    () => lineageFamilyLaneIds(graph, hoveredLaneId, lineageIds),
+    [graph, hoveredLaneId, lineageIds],
+  );
+  const concurrencyHoverValue = useMemo(
+    () => ({ hoveredLaneId, litLaneIds }),
+    [hoveredLaneId, litLaneIds],
+  );
 
   /** The rendered node list, for the effects that must read it without depending on it. */
   const nodesRef = useRef(nodes);
@@ -1207,6 +1251,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
               }
         }
       >
+      <ConcurrencyBadgeContext.Provider value={concurrencyBadgeValue}>
+      <ConcurrencyHoverContext.Provider value={concurrencyHoverValue}>
       <ReactFlow
         className="slc-flow"
         nodes={nodes}
@@ -1265,6 +1311,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
             nodeItems={nodeItems}
             hoveredLaneId={hoveredLaneId}
             onHoverLane={setHoveredLaneId}
+            readOnly={readOnly === true}
           />
         </ViewportPortal>
         {/*
@@ -1275,6 +1322,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
          */}
         <MiniMap pannable zoomable nodeColor={miniMapColor} className="hidden md:block" />
       </ReactFlow>
+      </ConcurrencyHoverContext.Provider>
+      </ConcurrencyBadgeContext.Provider>
       </EdgeWarningContext.Provider>
       </EdgeDisconnectContext.Provider>
       </div>
@@ -1287,6 +1336,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         hoveredLaneId={hoveredLaneId}
         onHoverLane={setHoveredLaneId}
         onOpenConcurrency={onOpenConcurrency}
+        readOnly={readOnly === true}
       />
       {pendingCreate === null ? null : (
         <NodeCreatorPopover

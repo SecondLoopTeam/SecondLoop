@@ -356,6 +356,46 @@
 }
 
 /*
+ * Issue #126: a real edge carrying concurrency paints its lane-family colour instead of
+ * the ordinary green, but only on a healthy idle/succeeded edge — RuntimeEdge omits these
+ * classes for running/failed/muted/diff/ghost/selected, so those keep their priority stroke.
+ * Same-source resume is indigo, independent concurrency teal, convergence a muted teal; the
+ * concrete colour is picked by `data-edge-conc-kind` on the same element, and family hover
+ * lifts stroke width + adds a restrained glow via `data-edge-conc-lit="true"`.
+ */
+.slc-edge--conc-fanout .react-flow__edge-path {
+  stroke: var(--sl-conc-independent);
+  stroke-width: 2;
+}
+
+.slc-edge--conc-lane .react-flow__edge-path {
+  stroke: var(--sl-conc-independent);
+  stroke-width: 1.75;
+}
+
+.slc-edge--conc-fanout[data-edge-conc-kind='same-source'] .react-flow__edge-path,
+.slc-edge--conc-lane[data-edge-conc-kind='same-source'] .react-flow__edge-path {
+  stroke: var(--sl-conc-same);
+}
+
+.slc-edge--conc-converge .react-flow__edge-path {
+  stroke: var(--sl-conc-converge);
+  stroke-width: 1.75;
+}
+
+.slc-edge--conc-fanout[data-edge-conc-lit='true'] .react-flow__edge-path,
+.slc-edge--conc-lane[data-edge-conc-lit='true'] .react-flow__edge-path,
+.slc-edge--conc-converge[data-edge-conc-lit='true'] .react-flow__edge-path {
+  stroke-width: 3;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--sl-conc-independent) 45%, transparent));
+}
+
+.slc-edge--conc-fanout[data-edge-conc-kind='same-source'][data-edge-conc-lit='true'] .react-flow__edge-path,
+.slc-edge--conc-lane[data-edge-conc-kind='same-source'][data-edge-conc-lit='true'] .react-flow__edge-path {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--sl-conc-same) 45%, transparent));
+}
+
+/*
  * A blocked edge pulses on the stroke, not on an overlay, so it cannot swallow pointer
  * events meant for editing or dragging. Removing the class removes the highlight at once.
  */

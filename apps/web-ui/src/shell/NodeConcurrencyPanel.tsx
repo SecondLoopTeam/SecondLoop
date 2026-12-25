@@ -435,7 +435,7 @@ export function ConcurrencyStepPanel(props: ConcurrencyStepPanelProps) {
             onClick={() => void props.onSetLineage?.(lane.edgeId, true)}
             className={`flex min-h-7 items-center justify-between gap-2 rounded-lg border px-2.5 py-1 text-left font-label-md text-label-md transition-colors disabled:opacity-50 ${
               lane.lineageInherit
-                ? 'border-lane-same-border bg-lane-same-bg text-accent-ink'
+                ? 'border-lane-same-border bg-lane-same-bg text-same-ink'
                 : 'border-border bg-surface text-text-secondary hover:text-text-primary'
             }`}
           >
