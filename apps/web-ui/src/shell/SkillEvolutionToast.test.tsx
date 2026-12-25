@@ -219,3 +219,101 @@ describe('SkillEvolutionToast (Issue #68 E1)', () => {
     await unmount();
   });
 });
+
+
+describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
+  it('renders a persistent role=alert with red accent, badge, reason and both actions', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="rolled_back"
+        rollbackReason="连续失败 3 次"
+        restoredVersionLabel="v1.4"
+        onViewDiff={() => undefined}
+        onViewBaseline={() => undefined}
+        onViewVersionRecords={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('data-evolution-toast-variant="rolled_back"');
+    expect(html).toContain('自动回滚 · 需确认');
+    expect(html).toContain('步骤「清洗商品数据」触发自动回滚：连续失败 3 次，已恢复至稳定版 v1.4');
+    expect(html).toContain('border-l-2');
+    expect(html).toContain('border-l-danger');
+    expect(html).toContain('data-evolution-toast-action="view-baseline"');
+    expect(html).toContain('查看基线对比');
+    expect(html).toContain('data-evolution-toast-action="view-version-records"');
+    expect(html).toContain('查看版本记录');
+    expect(html).not.toContain('一键恢复');
+  });
+
+  it('never auto-dismisses and waits for the close/action buttons', async () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    const onViewBaseline = vi.fn();
+    const onViewVersionRecords = vi.fn();
+    const { container, unmount } = await mount(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="rolled_back"
+        restoredVersionLabel="v1.4"
+        onViewDiff={() => undefined}
+        onViewBaseline={onViewBaseline}
+        onViewVersionRecords={onViewVersionRecords}
+        onClose={onClose}
+      />,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-evolution-toast-action="view-baseline"]')
+        ?.click();
+      container
+        .querySelector<HTMLButtonElement>('[data-evolution-toast-action="view-version-records"]')
+        ?.click();
+    });
+    expect(onViewBaseline).toHaveBeenCalledTimes(1);
+    expect(onViewVersionRecords).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="关闭自动回滚提醒"]')?.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('switching from an auto-dismissing toast to rolled_back cancels its countdown', async () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    const { rerender, unmount } = await mount(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="applied"
+        onViewDiff={() => undefined}
+        onClose={onClose}
+      />,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    await rerender(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="rolled_back"
+        restoredVersionLabel="v1.4"
+        onViewDiff={() => undefined}
+        onClose={onClose}
+      />,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    await unmount();
+  });
+});

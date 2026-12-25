@@ -1,0 +1,101 @@
+{
+  "name": "Issue #110 S2 · 记录抽屉版本时间线 (auto/manual rollback) (dark)",
+  "description": "Read-only guard for the #110 records-drawer 版本 timeline: the S2 node's 已回滚 rows must visually distinguish 系统自动回滚 (data-version-rollback-actor=auto, shield/danger) from 人工手动回滚 (data-version-rollback-actor=manual, undo/warning). Does not click 回退到此版本, so it never mutates version state and is repeatable.",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "goto",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-records",
+      "action": "click",
+      "target": "技能优化动态"
+    },
+    {
+      "name": "wait-records",
+      "action": "wait",
+      "ms": 700
+    },
+    {
+      "name": "tab-versions",
+      "action": "click",
+      "target": "[data-evolution-filter=versions]"
+    },
+    {
+      "name": "wait-versions",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "assert-auto-actor",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-rollback-actor=auto]"
+      }
+    },
+    {
+      "name": "assert-manual-actor",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-rollback-actor=manual]"
+      }
+    },
+    {
+      "name": "assert-auto-text",
+      "action": "assert",
+      "expect": {
+        "text": "系统自动回滚"
+      }
+    },
+    {
+      "name": "assert-manual-text",
+      "action": "assert",
+      "expect": {
+        "text": "人工手动回滚"
+      }
+    },
+    {
+      "name": "scroll-auto",
+      "action": "scroll",
+      "target": "[data-version-rollback-actor=auto]"
+    },
+    {
+      "name": "wait-auto",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-auto",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "scroll-manual",
+      "action": "scroll",
+      "target": "[data-version-rollback-actor=manual]"
+    },
+    {
+      "name": "wait-manual",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-manual",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    }
+  ]
+}

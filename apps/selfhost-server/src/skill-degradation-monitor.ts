@@ -19,15 +19,14 @@ import {
   buildSkillVariantOverride,
   latestAppliedSkillEvolutionProposal,
 } from './skill-evolve-guard.js';
-import {
-  freezePointerAfterAutoRollback,
-  loadNodeFrozenState,
-  recordSkillVersionEventIdempotent,
-  skillVersionRollbackEventId,
-  type SkillVersionPointerRow,
-} from './skill-evolve-runtime.js';
+import { loadNodeFrozenState, type SkillVersionPointerRow } from './skill-evolve-runtime.js';
 import { loadVersionStats } from './skill-run-insights.js';
-import { RevisionConflict, applyEvolutionRestore } from './workbench-routes.js';
+import {
+  SkillVersionPointerConflictError,
+  ensureStableVersionForRollback,
+  rollbackToVersion,
+} from './skill-version-state.js';
+import { RevisionConflict } from './workbench-routes.js';
 
 /**
  * Issue #108 L5: degradation monitoring and automatic rollback after a node's real run.
@@ -36,7 +35,7 @@ import { RevisionConflict, applyEvolutionRestore } from './workbench-routes.js';
  * samples, the version pointers/rows, and — on a Wave 1 database where nothing has promoted a
  * version row yet — the latest applied evolution proposal as the deployed baseline. A
  * successful rollback restores the previous package through the same CAS-guarded
- * `applyEvolutionRestore` the manual restore route uses, freezes the node
+ * `rollbackToVersion` the manual restore route uses, freezes the node
  * (`evolution_frozen_until = null`, indefinite) and writes an idempotent
  * `rolled_back(actor='auto')` event, preventing the "change → break → rollback → change
  * again" oscillation until an operator intervenes.
@@ -511,18 +510,50 @@ export async function autoRollback(
       }
     }
   }
+  const reason = assessment.reasons.join(',') || 'degraded';
+  // R6: delegate to the unified version rollback service (pointer CAS + draft restore +
+  // rolled_back event + auto freeze). The target may predate A3 version registration (Wave 1
+  // applied-proposal fallback), so ensure its stable row first.
+  await ensureStableVersionForRollback(deps, {
+    workspaceId,
+    graphId,
+    nodeId,
+    variant: target.variant,
+    contentHash: target.contentHash,
+    node: context.node,
+    now,
+  });
   let appliedRevision: number;
   try {
-    const applied = await applyEvolutionRestore(deps, {
+    const rolledBack = await rollbackToVersion(deps, {
+      workspaceId,
       graphId,
       nodeId,
+      targetVersionId: target.versionId,
+      actor: 'auto',
+      reasonCode: reason,
       baseRevision: context.baseRevision,
-      previousVariant: target.variant,
+      fromVersionId: context.activeVersionId,
       ...(proposalIdToRollBack === undefined ? {} : { proposalId: proposalIdToRollBack }),
       label: 'skill auto rollback',
+      freeze: true,
+      now,
+      detail: {
+        reasons: assessment.reasons,
+        ...(assessment.evidence === undefined ? {} : { evidence: assessment.evidence }),
+      },
     });
-    if (applied.revision === undefined) throw new Error('mutateDraft 未返回 revision');
-    appliedRevision = applied.revision;
+    if (!rolledBack.changed) {
+      return {
+        action: 'skipped',
+        reason: 'already_rolled_back',
+        fromVersionId: context.activeVersionId,
+        toVersionId: target.versionId,
+        assessment,
+      };
+    }
+    if (rolledBack.revision === undefined) throw new Error('mutateDraft 未返回 revision');
+    appliedRevision = rolledBack.revision;
   } catch (error) {
     if (error instanceof RevisionConflict) {
       return {
@@ -533,39 +564,17 @@ export async function autoRollback(
         assessment,
       };
     }
+    if (error instanceof SkillVersionPointerConflictError) {
+      return {
+        action: 'skipped_conflict',
+        reason: 'version_conflict',
+        fromVersionId: context.activeVersionId,
+        toVersionId: target.versionId,
+        assessment,
+      };
+    }
     throw error;
   }
-
-  const reason = assessment.reasons.join(',') || 'degraded';
-  await freezePointerAfterAutoRollback(deps.db, {
-    workspaceId,
-    graphId,
-    nodeId,
-    targetVersionId: target.versionId,
-    reason,
-    now,
-  });
-  await recordSkillVersionEventIdempotent(deps.db, {
-    id: skillVersionRollbackEventId({
-      graphId,
-      nodeId,
-      versionId: context.activeVersionId,
-      baselineVersionId: target.versionId,
-    }),
-    workspaceId,
-    graphId,
-    nodeId,
-    versionId: context.activeVersionId,
-    baselineVersionId: target.versionId,
-    kind: 'rolled_back',
-    actor: 'auto',
-    detail: {
-      reason,
-      reasons: assessment.reasons,
-      restoredContentHash: target.contentHash,
-      ...(assessment.evidence === undefined ? {} : { evidence: assessment.evidence }),
-    },
-  });
   return {
     action: 'rolled_back',
     reason,

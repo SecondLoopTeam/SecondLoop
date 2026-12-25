@@ -18,6 +18,7 @@ import { registerMcpGatewayRoutes } from './mcp-gateway-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
+import { createSkillTrialDeadlineFunction } from './skill-trial-deadline-function.js';
 
 /**
  * The self-hosted control plane: one Node process serving the workbench, the API, the
@@ -168,7 +169,11 @@ async function main(): Promise<void> {
     '/inngest',
     inngestServe({
       client: deps.inngest,
-      functions: [runFunction, createSkillEvolveFunction(deps)],
+      functions: [runFunction, createSkillEvolveFunction(deps)].concat(
+        createSkillTrialDeadlineFunction(deps) as unknown as ReturnType<
+          typeof createSkillEvolveFunction
+        >,
+      ),
       serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
     }),
   );

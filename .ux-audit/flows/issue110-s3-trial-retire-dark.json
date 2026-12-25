@@ -1,0 +1,252 @@
+{
+  "name": "Issue #110 S3 · 受控试跑弹窗 + 停用确认弹窗 (dark)",
+  "description": "Read-only guard for the #110 S3 dialogs: the SkillVersionTrialDialog normal state (shadow/nextN radios + sampling params + hard-budget/auto-stop panel) on the pure-local candidate; the含副作用 safety-block state on S3b (lists blocked tools/script primitives, 0 次实际运行, 改为人工晋升); and the 停用当前生效版本 forced single-select confirm dialog (red confirm). Never clicks 开始 on the eligible node, never confirms the retire, so no run/state change.",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "goto",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-s3",
+      "action": "click",
+      "target": "S3 · 可试跑候选(纯本地)"
+    },
+    {
+      "name": "wait-s3",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-s3",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-s3tab",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "open-trial",
+      "action": "click",
+      "target": "发起试跑"
+    },
+    {
+      "name": "wait-trial",
+      "action": "wait",
+      "ms": 650
+    },
+    {
+      "name": "assert-shadow",
+      "action": "assert",
+      "expect": {
+        "text": "影子试跑"
+      }
+    },
+    {
+      "name": "assert-nextn",
+      "action": "assert",
+      "expect": {
+        "text": "后续 N 次抽样"
+      }
+    },
+    {
+      "name": "assert-budget",
+      "action": "assert",
+      "expect": {
+        "text": "硬预算与自动止损保护"
+      }
+    },
+    {
+      "name": "shot-trial-normal",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "cancel-trial",
+      "action": "click",
+      "target": "取消"
+    },
+    {
+      "name": "wait-cancel",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "close-s3",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "wait-cs3",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "open-s3b",
+      "action": "click",
+      "target": "S3b · 含副作用不可试跑"
+    },
+    {
+      "name": "wait-s3b",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-s3b",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-s3btab",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "open-trial-blocked",
+      "action": "click",
+      "target": "发起试跑"
+    },
+    {
+      "name": "wait-trial2",
+      "action": "wait",
+      "ms": 650
+    },
+    {
+      "name": "start-trial",
+      "action": "click",
+      "target": "开始受控试跑"
+    },
+    {
+      "name": "wait-blocked",
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "name": "assert-blocked-title",
+      "action": "assert",
+      "expect": {
+        "text": "当前步骤不可自动试跑（安全阻断）"
+      }
+    },
+    {
+      "name": "assert-blocked-tool",
+      "action": "assert",
+      "expect": {
+        "text": "browser_click"
+      }
+    },
+    {
+      "name": "assert-blocked-guide",
+      "action": "assert",
+      "expect": {
+        "text": "改为人工晋升"
+      }
+    },
+    {
+      "name": "shot-blocked",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "close-blocked",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "wait-cb",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "close-s3b",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "wait-cs3b",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "open-retire",
+      "action": "click",
+      "target": "停用 · 当前生效版本确认"
+    },
+    {
+      "name": "wait-retire",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-retire",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-retiretab",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "open-retire-confirm",
+      "action": "click",
+      "target": "停用当前生效版本"
+    },
+    {
+      "name": "wait-confirm",
+      "action": "wait",
+      "ms": 650
+    },
+    {
+      "name": "assert-confirm-hint",
+      "action": "assert",
+      "expect": {
+        "text": "停用当前生效版本必须选择回退目标"
+      }
+    },
+    {
+      "name": "assert-confirm-v18",
+      "action": "assert",
+      "expect": {
+        "text": "回退到历史稳定版本 v1.8"
+      }
+    },
+    {
+      "name": "assert-confirm-baseline",
+      "action": "assert",
+      "expect": {
+        "text": "恢复公共技能基线"
+      }
+    },
+    {
+      "name": "shot-retire-confirm",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "cancel-retire",
+      "action": "click",
+      "target": "取消"
+    },
+    {
+      "name": "wait-cr",
+      "action": "wait",
+      "ms": 300
+    }
+  ]
+}

@@ -33,6 +33,8 @@ import {
   applyMutations,
   assertNoRemoveReaddSameNode,
   canRun,
+  computeSkillVersionId,
+  skillVariantHash,
   dropArtifactOnlyMutationsOnSteps,
   enforceStepProvenance,
   isStepNode,
@@ -68,6 +70,30 @@ import type { SkillVariantPackage } from '@secondloop/core';
 import { applyScriptsPatches, variantGateCandidates, type ScriptsPatch } from './linkage-scripts.js';
 import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
+import {
+  ActiveFallbackRequiredError,
+  SkillVersionNotFoundError,
+  SkillVersionPointerConflictError,
+  SkillVersionTransitionError,
+  TrialIneligibleError,
+  TrialNotFoundError,
+  TrialRequestError,
+  backfillHistoricalAppliedProposals,
+  decorateVersionNodeStates,
+  ensureStableVersionForRollback,
+  isOptionalVersionSchemaError,
+  listSkillVersionsWithStats,
+  promoteVersion,
+  registerVersionCandidate,
+  retireVersion,
+  rollbackToVersion,
+} from './skill-version-state.js';
+import {
+  listSkillVersionTrials,
+  reconcileActiveTrials,
+  reconcileTrialProgress,
+  startSkillVersionTrial,
+} from './skill-version-trial.js';
 import { and, asc, eq } from 'drizzle-orm';
 import { artifacts } from '@secondloop/db/schema';
 import { listSkillCatalog, listSkills } from './skills.js';
@@ -922,6 +948,42 @@ function requireEvolutionStepNode(graph: GraphIR, nodeId: string): StepNode {
   return found;
 }
 
+
+/**
+ * Force the draft to a specific version package. Used by accept/restore when the pointer is
+ * already at the target (or the target row exists in a stable state) so idempotent service
+ * calls return `changed:false` without a mutation; the operator still needs a response graph.
+ */
+async function applyPackageToDraft(
+  deps: Dependencies,
+  params: {
+    graphId: string;
+    nodeId: string;
+    variant: SkillVariantPackage;
+    label: string;
+    baseRevision: number;
+  },
+): Promise<MutateWorkbenchResponse & { revision: number }> {
+  const draft = await deps.workbench.load(deps.config.workspaceId, params.graphId);
+  if (draft === null) throw new DraftMissing();
+  if (draft.revision !== params.baseRevision) throw new RevisionConflict(draft.revision);
+  const node = requireEvolutionStepNode(draft.graph, params.nodeId);
+  const applied = await mutateDraft(deps, {
+    graphId: params.graphId,
+    baseRevision: draft.revision,
+    mutations: [
+      {
+        kind: 'updateStep',
+        nodeId: params.nodeId,
+        patch: { variant: buildSkillVariantOverride(node, params.variant) },
+      },
+    ],
+    label: params.label,
+  });
+  if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+  return { ...applied, revision: applied.revision };
+}
+
 /**
  * Accept one pending proposal: apply its `proposedVariant` to that single node through the
  * ordinary mutation path (CAS + undo) and mark the proposal `applied`.
@@ -1010,13 +1072,109 @@ export async function acceptSkillEvolutionProposal(
   }
   let applied: MutateWorkbenchResponse;
   try {
-    applied = await mutateDraft(deps, {
-      graphId: row.graphId,
-      baseRevision: draft.revision,
-      mutations: [mutation],
-      label: 'skill evolution accept',
-    });
-    if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+    try {
+      // Issue #110 A3: delegate to the unified version service — register the immutable
+      // content-addressed candidate and promote it to active (pointer CAS + draft apply).
+      const override = buildSkillVariantOverride(node, row.proposedVariant);
+      const contentHash = skillVariantHash(override);
+      const targetVersionId = computeSkillVersionId(row.graphId, row.nodeId, contentHash);
+      // P1-1: the package being replaced must become a stable `retired` row so the first
+      // accept can still be auto-rolled-back by R6 after the new active version degrades.
+      let parentVersionId: string | undefined;
+      if (currentVariant !== undefined) {
+        const previousHash = skillVariantHash(currentVariant);
+        if (previousHash !== contentHash) {
+          const previousStable = await ensureStableVersionForRollback(deps, {
+            workspaceId,
+            graphId: row.graphId,
+            nodeId: row.nodeId,
+            variant: currentPackage,
+            contentHash: previousHash,
+            node,
+          });
+          if (previousStable.id !== targetVersionId) parentVersionId = previousStable.id;
+        }
+      }
+      const registered = await registerVersionCandidate(deps, {
+        workspaceId,
+        graphId: row.graphId,
+        nodeId: row.nodeId,
+        variant: row.proposedVariant,
+        contentHash,
+        node,
+        summary: row.summary,
+        sourceProposalId: proposalId,
+        ...(parentVersionId === undefined ? {} : { parentVersionId }),
+        ...(node.skillRef?.skillId === undefined ? {} : { skillId: node.skillRef.skillId }),
+        ...(node.skillRef?.skillVersion === undefined
+          ? {}
+          : { baseSkillVersion: node.skillRef.skillVersion }),
+        now: new Date(),
+      });
+      const status = registered.version.status;
+      if (status === 'candidate' || status === 'trial' || status === 'canary') {
+        const promoted = await promoteVersion(deps, {
+          versionId: registered.version.id,
+          workspaceId,
+          graphId: row.graphId,
+          nodeId: row.nodeId,
+          node,
+          draftRevision: draft.revision,
+          label: 'skill evolution accept',
+          actor: 'manual',
+          detail: { proposalId },
+        });
+        applied =
+          promoted.mutate === undefined
+            ? await applyPackageToDraft(deps, {
+                graphId: row.graphId,
+                nodeId: row.nodeId,
+                variant: row.proposedVariant,
+                label: 'skill evolution accept',
+                baseRevision: draft.revision,
+              })
+            : promoted.mutate;
+      } else {
+        // P1-2: content-addressed collision with an existing active/retired/rolled_back row.
+        // Rolling back to it keeps the label/event semantics; when the pointer is already
+        // there (changed:false) we still synchronise the draft so the response has a graph.
+        const rolled = await rollbackToVersion(deps, {
+          workspaceId,
+          graphId: row.graphId,
+          nodeId: row.nodeId,
+          targetVersionId: registered.version.id,
+          actor: 'manual',
+          reasonCode: 'skill_evolution_accept',
+          baseRevision: draft.revision,
+          label: 'skill evolution accept',
+          detail: { proposalId },
+        });
+        applied =
+          rolled.mutate === undefined
+            ? await applyPackageToDraft(deps, {
+                graphId: row.graphId,
+                nodeId: row.nodeId,
+                variant: row.proposedVariant,
+                label: 'skill evolution accept',
+                baseRevision: draft.revision,
+              })
+            : rolled.mutate;
+      }
+      if (applied.revision === undefined) {
+        throw new Error('mutateDraft returned no revision');
+      }
+    } catch (versionError) {
+      // Backward compatibility for minimal pre-#107 test databases without version tables:
+      // fall back to the plain draft apply while keeping the exact legacy response/label.
+      if (!isOptionalVersionSchemaError(versionError)) throw versionError;
+      applied = await mutateDraft(deps, {
+        graphId: row.graphId,
+        baseRevision: draft.revision,
+        mutations: [mutation],
+        label: 'skill evolution accept',
+      });
+      if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
+    }
   } catch (error) {
     await setSkillEvolutionProposalStatus(deps, workspaceId, proposalId, 'pending', {
       expectedStatus: 'applied',
@@ -1043,12 +1201,16 @@ export async function acceptSkillEvolutionProposal(
     );
     if (fingerprinted !== null) updatedRow = fingerprinted;
   }
-  const nodeState = await loadSkillEvolutionNodeState(
+  let nodeState = await loadSkillEvolutionNodeState(
     deps,
     workspaceId,
     row.graphId,
     row.nodeId,
   );
+  nodeState =
+    (await decorateVersionNodeStates(deps, applied.graph, {
+      [row.nodeId]: nodeState,
+    }))[row.nodeId] ?? nodeState;
   const record = (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record;
   const proposalView =
     record?.kind === 'proposal' ? record : toSkillEvolutionProposalView(updatedRow);
@@ -1078,7 +1240,14 @@ export async function rejectSkillEvolutionProposal(
       ...row,
       status: 'rejected' as const,
     };
-  const node = await loadSkillEvolutionNodeState(deps, workspaceId, row.graphId, row.nodeId);
+  let node = await loadSkillEvolutionNodeState(deps, workspaceId, row.graphId, row.nodeId);
+  const draftAfter = await deps.workbench.load(workspaceId, row.graphId).catch(() => null);
+  if (draftAfter !== null) {
+    node =
+      (await decorateVersionNodeStates(deps, draftAfter.graph, {
+        [row.nodeId]: node,
+      }))[row.nodeId] ?? node;
+  }
   const record = (await getSkillEvolutionRecord(deps, workspaceId, proposalId))?.record;
   const proposalView =
     record?.kind === 'proposal' ? record : toSkillEvolutionProposalView(updatedRow);
@@ -1172,20 +1341,76 @@ export async function restoreSkillEvolution(
   );
   if (appliedRow === null) throw new ProposalNotFound();
 
-  const applied = await applyEvolutionRestore(deps, {
-    graphId: request.graphId,
-    nodeId: request.nodeId,
-    baseRevision: draft.revision,
-    previousVariant: appliedRow.previousVariant,
-    proposalId: appliedRow.id,
-    label: 'skill evolution restore',
-  });
-  const nodeState = await loadSkillEvolutionNodeState(
+  let applied: MutateWorkbenchResponse & { revision: number };
+  try {
+    const restoreNode = requireEvolutionStepNode(draft.graph, request.nodeId);
+    const previousHash = skillVariantHash(
+      buildSkillVariantOverride(restoreNode, appliedRow.previousVariant),
+    );
+    const targetVersionId = computeSkillVersionId(
+      request.graphId,
+      request.nodeId,
+      previousHash,
+    );
+    await ensureStableVersionForRollback(deps, {
+      workspaceId,
+      graphId: request.graphId,
+      nodeId: request.nodeId,
+      variant: appliedRow.previousVariant,
+      contentHash: previousHash,
+      node: restoreNode,
+    });
+    const rolled = await rollbackToVersion(deps, {
+      workspaceId,
+      graphId: request.graphId,
+      nodeId: request.nodeId,
+      targetVersionId,
+      actor: 'manual',
+      reasonCode: 'skill_evolution_restore',
+      baseRevision: draft.revision,
+      proposalId: appliedRow.id,
+      label: 'skill evolution restore',
+    });
+    if (rolled.mutate === undefined || rolled.mutate.revision === undefined) {
+      applied = await applyPackageToDraft(deps, {
+        graphId: request.graphId,
+        nodeId: request.nodeId,
+        variant: appliedRow.previousVariant,
+        label: 'skill evolution restore',
+        baseRevision: draft.revision,
+      });
+      // rollbackToVersion's idempotent pointer-already-target branch skips its proposal
+      // write; close the applied proposal here so restore still records rolled_back.
+      await setSkillEvolutionProposalStatus(
+        deps,
+        workspaceId,
+        appliedRow.id,
+        'rolled_back',
+      );
+    } else {
+      applied = { ...rolled.mutate, revision: rolled.mutate.revision };
+    }
+  } catch (versionError) {
+    if (!isOptionalVersionSchemaError(versionError)) throw versionError;
+    applied = await applyEvolutionRestore(deps, {
+      graphId: request.graphId,
+      nodeId: request.nodeId,
+      baseRevision: draft.revision,
+      previousVariant: appliedRow.previousVariant,
+      proposalId: appliedRow.id,
+      label: 'skill evolution restore',
+    });
+  }
+  let nodeState = await loadSkillEvolutionNodeState(
     deps,
     workspaceId,
     request.graphId,
     request.nodeId,
   );
+  nodeState =
+    (await decorateVersionNodeStates(deps, applied.graph, {
+      [request.nodeId]: nodeState,
+    }))[request.nodeId] ?? nodeState;
   return {
     revision: applied.revision,
     graph: applied.graph,
@@ -1237,6 +1462,38 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
     if (error instanceof ProposalReviewError) {
       return c.json({ error: error.code, message: error.message }, 400);
     }
+    if (error instanceof SkillVersionNotFoundError || error instanceof TrialNotFoundError) {
+      return c.json({ error: error.code, message: error.message }, 404);
+    }
+    if (error instanceof ActiveFallbackRequiredError) {
+      return c.json({ error: 'active_fallback_required', message: error.message }, 400);
+    }
+    if (error instanceof SkillVersionTransitionError) {
+      return c.json({ error: error.code, message: error.message }, 400);
+    }
+    if (error instanceof SkillVersionPointerConflictError) {
+      return c.json(
+        {
+          error: 'version_conflict',
+          message: error.message,
+          ...(error.expectedEpoch === undefined ? {} : { expectedEpoch: error.expectedEpoch }),
+          ...(error.actualEpoch === undefined ? {} : { epoch: error.actualEpoch }),
+          ...(error.actualActiveVersionId === undefined
+            ? {}
+            : { activeVersionId: error.actualActiveVersionId }),
+        },
+        409,
+      );
+    }
+    if (error instanceof TrialIneligibleError) {
+      return c.json(
+        { error: 'trial_ineligible', reasons: error.reasons, message: error.message },
+        400,
+      );
+    }
+    if (error instanceof TrialRequestError) {
+      return c.json({ error: error.code, message: error.message }, error.status);
+    }
     return c.json(
       { error: error instanceof Error ? error.message : String(error) },
       400,
@@ -1251,13 +1508,23 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
     if (resolvedGraphId === null) return c.json({ error: 'no draft' }, 404);
     try {
       const draft = await loadDraft(deps, resolvedGraphId);
+      try {
+        await backfillHistoricalAppliedProposals(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId: resolvedGraphId,
+          graph: draft.graph,
+        });
+      } catch (backfillError) {
+        if (!isOptionalVersionSchemaError(backfillError)) throw backfillError;
+      }
       const state: GetSkillEvolutionStateResponse = await computeSkillEvolutionState(
         deps,
         deps.config.workspaceId,
         resolvedGraphId,
         draft.graph,
       );
-      return c.json(state);
+      const decorated = await decorateVersionNodeStates(deps, draft.graph, state.nodes);
+      return c.json({ nodes: decorated } satisfies GetSkillEvolutionStateResponse);
     } catch (error) {
       return errorResponse(c, error);
     }
@@ -1404,6 +1671,357 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
         ...(body.baseRevision === undefined ? {} : { baseRevision: body.baseRevision }),
       });
       return c.json(result);
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #110 A3: version state machine, controlled trials and read model
+  // -------------------------------------------------------------------------
+
+  const parseObjectBody = async (c: {
+    req: { json: () => Promise<unknown> };
+    json: (body: unknown, status?: 400 | 401 | 403 | 404 | 409 | 500) => Response;
+  }): Promise<Record<string, unknown> | Response> => {
+    const raw = await c.req.json().catch(() => null);
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return c.json({ error: '请求体必须是 JSON 对象' }, 400);
+    }
+    return raw as Record<string, unknown>;
+  };
+
+  api.get(SKILL_EVOLUTION_ROUTES.versions, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const graphId = c.req.query('graphId');
+    const nodeId = c.req.query('nodeId');
+    if (typeof graphId !== 'string' || graphId === '' || typeof nodeId !== 'string' || nodeId === '') {
+      return c.json({ error: 'graphId 和 nodeId 必填' }, 400);
+    }
+    try {
+      try {
+        await backfillHistoricalAppliedProposals(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId,
+          nodeId,
+        });
+      } catch (backfillError) {
+        if (!isOptionalVersionSchemaError(backfillError)) throw backfillError;
+      }
+      const versions = await listSkillVersionsWithStats(deps, {
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        nodeId,
+      });
+      return c.json({ versions });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.promote, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const versionId = c.req.param('id');
+    const parsed = await parseObjectBody(c);
+    if (parsed instanceof Response) return parsed;
+    const { graphId, nodeId } = parsed;
+    if (typeof graphId !== 'string' || graphId === '' || typeof nodeId !== 'string' || nodeId === '') {
+      return c.json({ error: 'graphId 和 nodeId 必填' }, 400);
+    }
+    const rawEpoch = parsed['epoch'] ?? parsed['expectedEpoch'];
+    if (
+      rawEpoch !== undefined &&
+      (typeof rawEpoch !== 'number' || !Number.isInteger(rawEpoch) || rawEpoch < 0)
+    ) {
+      return c.json({ error: 'epoch 必须是非负整数' }, 400);
+    }
+    const rawExpectedActive = parsed['expectedActiveVersionId'];
+    if (
+      rawExpectedActive !== undefined &&
+      rawExpectedActive !== null &&
+      typeof rawExpectedActive !== 'string'
+    ) {
+      return c.json({ error: 'expectedActiveVersionId 必须是字符串' }, 400);
+    }
+    try {
+      const result = await promoteVersion(deps, {
+        versionId,
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        nodeId,
+        ...(rawEpoch === undefined ? {} : { expectedEpoch: rawEpoch as number }),
+        ...(rawExpectedActive === undefined
+          ? {}
+          : { expectedActiveVersionId: rawExpectedActive as string | null }),
+        actor: 'manual',
+      });
+      return c.json({
+        changed: result.changed,
+        version: result.version,
+        ...(result.revision === undefined ? {} : { revision: result.revision }),
+        ...(result.mutate === undefined
+          ? {}
+          : {
+              graph: result.mutate.graph,
+              blackboard: result.mutate.blackboard,
+              diff: result.mutate.diff,
+              canUndo: result.mutate.canUndo,
+              canRedo: result.mutate.canRedo,
+            }),
+        ...(result.epoch === undefined ? {} : { epoch: result.epoch }),
+      });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.retire, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const versionId = c.req.param('id');
+    const parsed = await parseObjectBody(c);
+    if (parsed instanceof Response) return parsed;
+    const { graphId, nodeId } = parsed;
+    if (typeof graphId !== 'string' || graphId === '' || typeof nodeId !== 'string' || nodeId === '') {
+      return c.json({ error: 'graphId 和 nodeId 必填' }, 400);
+    }
+    const reason = parsed['reason'];
+    if (reason !== undefined && typeof reason !== 'string') {
+      return c.json({ error: 'reason 必须是字符串' }, 400);
+    }
+    const fallbackVersionId = parsed['fallbackVersionId'];
+    if (
+      fallbackVersionId !== undefined &&
+      fallbackVersionId !== null &&
+      (typeof fallbackVersionId !== 'string' || fallbackVersionId === '')
+    ) {
+      return c.json({ error: 'fallbackVersionId 必须是非空字符串' }, 400);
+    }
+    const restoreBase = parsed['restoreBase'];
+    if (restoreBase !== undefined && typeof restoreBase !== 'boolean') {
+      return c.json({ error: 'restoreBase 必须是布尔值' }, 400);
+    }
+    const rawEpoch = parsed['epoch'] ?? parsed['expectedEpoch'];
+    if (
+      rawEpoch !== undefined &&
+      (typeof rawEpoch !== 'number' || !Number.isInteger(rawEpoch) || rawEpoch < 0)
+    ) {
+      return c.json({ error: 'epoch 必须是非负整数' }, 400);
+    }
+    try {
+      const result = await retireVersion(deps, {
+        versionId,
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        nodeId,
+        ...(reason === undefined ? {} : { reason: reason as string }),
+        ...(fallbackVersionId === undefined || fallbackVersionId === null
+          ? {}
+          : { fallbackVersionId: fallbackVersionId as string }),
+        ...(restoreBase === undefined ? {} : { restoreBase: restoreBase as boolean }),
+        ...(rawEpoch === undefined ? {} : { expectedEpoch: rawEpoch as number }),
+        actor: 'manual',
+      });
+      return c.json({
+        changed: result.changed,
+        version: result.version,
+        ...(result.revision === undefined ? {} : { revision: result.revision }),
+        ...(result.mutate === undefined
+          ? {}
+          : {
+              graph: result.mutate.graph,
+              blackboard: result.mutate.blackboard,
+              diff: result.mutate.diff,
+              canUndo: result.mutate.canUndo,
+              canRedo: result.mutate.canRedo,
+            }),
+        ...(result.epoch === undefined ? {} : { epoch: result.epoch }),
+        ...(result.toVersionId === undefined ? {} : { toVersionId: result.toVersionId }),
+      });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.rollbackTo, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const parsed = await parseObjectBody(c);
+    if (parsed instanceof Response) return parsed;
+    const { graphId, nodeId, targetVersionId } = parsed;
+    if (
+      typeof graphId !== 'string' ||
+      graphId === '' ||
+      typeof nodeId !== 'string' ||
+      nodeId === '' ||
+      typeof targetVersionId !== 'string' ||
+      targetVersionId === ''
+    ) {
+      return c.json({ error: 'graphId、nodeId 和 targetVersionId 必填' }, 400);
+    }
+    const reasonRaw = parsed['reason'] ?? parsed['reasonCode'];
+    if (reasonRaw !== undefined && typeof reasonRaw !== 'string') {
+      return c.json({ error: 'reason 必须是字符串' }, 400);
+    }
+    const rawEpoch = parsed['epoch'] ?? parsed['expectedEpoch'];
+    if (
+      rawEpoch !== undefined &&
+      (typeof rawEpoch !== 'number' || !Number.isInteger(rawEpoch) || rawEpoch < 0)
+    ) {
+      return c.json({ error: 'epoch 必须是非负整数' }, 400);
+    }
+    try {
+      const result = await rollbackToVersion(deps, {
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        nodeId,
+        targetVersionId,
+        actor: 'manual',
+        reasonCode:
+          typeof reasonRaw === 'string' && reasonRaw !== '' ? reasonRaw : 'manual_rollback',
+        ...(rawEpoch === undefined ? {} : { expectedEpoch: rawEpoch as number }),
+      });
+      return c.json({
+        changed: result.changed,
+        version: result.version,
+        ...(result.fromVersionId === undefined ? {} : { fromVersionId: result.fromVersionId }),
+        ...(result.toVersionId === undefined ? {} : { toVersionId: result.toVersionId }),
+        ...(result.revision === undefined ? {} : { revision: result.revision }),
+        ...(result.mutate === undefined
+          ? {}
+          : {
+              graph: result.mutate.graph,
+              blackboard: result.mutate.blackboard,
+              diff: result.mutate.diff,
+              canUndo: result.mutate.canUndo,
+              canRedo: result.mutate.canRedo,
+            }),
+        ...(result.epoch === undefined ? {} : { epoch: result.epoch }),
+      });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.post(SKILL_EVOLUTION_ROUTES.trials, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const parsed = await parseObjectBody(c);
+    if (parsed instanceof Response) return parsed;
+    const { graphId, nodeId, candidateVersionId, mode } = parsed;
+    if (
+      typeof graphId !== 'string' ||
+      graphId === '' ||
+      typeof nodeId !== 'string' ||
+      nodeId === '' ||
+      typeof candidateVersionId !== 'string' ||
+      candidateVersionId === ''
+    ) {
+      return c.json({ error: 'graphId、nodeId 和 candidateVersionId 必填' }, 400);
+    }
+    if (mode !== 'shadow' && mode !== 'nextN') {
+      return c.json({ error: 'mode 必须是 shadow 或 nextN' }, 400);
+    }
+    const baselineVersionId = parsed['baselineVersionId'];
+    if (
+      baselineVersionId !== undefined &&
+      baselineVersionId !== null &&
+      (typeof baselineVersionId !== 'string' || baselineVersionId === '')
+    ) {
+      return c.json({ error: 'baselineVersionId 必须是非空字符串' }, 400);
+    }
+    const sourceRunId = parsed['sourceRunId'];
+    if (
+      sourceRunId !== undefined &&
+      sourceRunId !== null &&
+      (typeof sourceRunId !== 'string' || sourceRunId === '')
+    ) {
+      return c.json({ error: 'sourceRunId 必须是非空字符串' }, 400);
+    }
+    const itemKey = parsed['itemKey'];
+    if (itemKey !== undefined && itemKey !== null && typeof itemKey !== 'string') {
+      return c.json({ error: 'itemKey 必须是字符串' }, 400);
+    }
+    const itemKeys = parsed['itemKeys'];
+    if (
+      itemKeys !== undefined &&
+      (!Array.isArray(itemKeys) ||
+        itemKeys.some((key) => typeof key !== 'string' || key === ''))
+    ) {
+      return c.json({ error: 'itemKeys 必须是字符串数组' }, 400);
+    }
+    const sampleN = parsed['sampleN'];
+    if (
+      sampleN !== undefined &&
+      (typeof sampleN !== 'number' || !Number.isInteger(sampleN) || sampleN < 1)
+    ) {
+      return c.json({ error: 'sampleN 必须是正整数' }, 400);
+    }
+    try {
+      const result = await startSkillVersionTrial(deps, {
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        nodeId,
+        candidateVersionId,
+        mode,
+        ...(baselineVersionId === undefined || baselineVersionId === null
+          ? {}
+          : { baselineVersionId: baselineVersionId as string }),
+        ...(sourceRunId === undefined || sourceRunId === null
+          ? {}
+          : { sourceRunId: sourceRunId as string }),
+        ...(typeof itemKey === 'string' ? { itemKey } : {}),
+        ...(itemKeys === undefined ? {} : { itemKeys: itemKeys as string[] }),
+        ...(sampleN === undefined ? {} : { sampleN: sampleN as number }),
+      });
+      return c.json({
+        trial: result.trial,
+        ...(result.runId === undefined ? {} : { runId: result.runId }),
+      });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.get(SKILL_EVOLUTION_ROUTES.trials, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const graphId = c.req.query('graphId');
+    if (typeof graphId !== 'string' || graphId === '') {
+      return c.json({ error: 'graphId 必填' }, 400);
+    }
+    const nodeId = c.req.query('nodeId');
+    try {
+      await reconcileActiveTrials(deps, {
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        ...(typeof nodeId === 'string' && nodeId !== '' ? { nodeId } : {}),
+      });
+      const trials = await listSkillVersionTrials(deps, {
+        workspaceId: deps.config.workspaceId,
+        graphId,
+        ...(typeof nodeId === 'string' && nodeId !== '' ? { nodeId } : {}),
+      });
+      return c.json({ trials });
+    } catch (error) {
+      return errorResponse(c, error);
+    }
+  });
+
+  api.get(SKILL_EVOLUTION_ROUTES.trial, async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    const trialId = c.req.param('id');
+    try {
+      const result = await reconcileTrialProgress(deps, trialId, {
+        workspaceId: deps.config.workspaceId,
+      });
+      return c.json({
+        trial: result.trial,
+        ...(result.comparison === undefined ? {} : { comparison: result.comparison }),
+      });
     } catch (error) {
       return errorResponse(c, error);
     }

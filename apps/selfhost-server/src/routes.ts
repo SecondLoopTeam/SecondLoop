@@ -133,6 +133,8 @@ import {
   validateBlackboardForStore,
 } from './workbench-routes.js';
 import { SkillEvolutionGateError } from './skill-evolve-guard.js';
+import { isOptionalVersionSchemaError } from './skill-version-state.js';
+import { injectNextNCanaryForRun, releaseNextNCanaryRun } from './skill-version-trial.js';
 import { computeArtifactDefinitionStale } from './linkage-stale.js';
 import {
   findForbiddenAgentPayload,
@@ -957,13 +959,33 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // value into the draft would churn its undo history and make every run overwrite the
     // last run's input. Only nodes that exist in the graph and are actually entries (no
     // producing step) accept a value, so a stray key is ignored rather than creating a node.
-    const graphSnapshot = applyModelOverridesToSteps(
+    const baseGraphSnapshot = applyModelOverridesToSteps(
       applyAccountSelections(
         applyEntryInputs(draft.graph, body.entryInputs),
         body.accountSelections,
       ),
       modelOverrides,
     );
+
+    // Issue #110 A3: nextN canary injection happens ONLY here, while POST /runs assembles
+    // its frozen snapshot (reruns and sample-trials never participate). A slot claim is an
+    // atomic `run_ids` append guarded by `jsonb_array_length(run_ids) < target_samples`;
+    // over-capacity runs keep the base snapshot unchanged.
+    let graphSnapshot = baseGraphSnapshot;
+    if (deps.db !== undefined && trialScope === undefined) {
+      try {
+        const injected = await injectNextNCanaryForRun(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId: draft.graph.graphId,
+          runId,
+          graph: baseGraphSnapshot,
+          ...(startNodeIds === undefined ? {} : { startNodeIds }),
+        });
+        graphSnapshot = injected.graph;
+      } catch (injectionError) {
+        if (!isOptionalVersionSchemaError(injectionError)) throw injectionError;
+      }
+    }
 
     // Write the entry artifacts *before* the durable function starts.
     //
@@ -972,17 +994,28 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // asks for steps the first one never created and Inngest fails it with "could not find
     // step ... to run". Materialising them here keeps every execution of the function looking
     // at an identical artifact set.
-    await seedEntryArtifacts(deps, runId, graphSnapshot);
+    try {
+      await seedEntryArtifacts(deps, runId, graphSnapshot);
 
-    await deps.durableRunner.runner.triggerRun({
-      runId,
-      graphSnapshot,
-      blackboardSnapshot: draft.blackboard,
-      ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
-      ...(startNodeIds === undefined ? {} : { startNodeIds }),
-      ...(trialScope === undefined ? {} : { trialScope }),
-      ...(frozenListsBody.value === undefined ? {} : { frozenLists: frozenListsBody.value }),
-    });
+      await deps.durableRunner.runner.triggerRun({
+        runId,
+        graphSnapshot,
+        blackboardSnapshot: draft.blackboard,
+        ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
+        ...(startNodeIds === undefined ? {} : { startNodeIds }),
+        ...(trialScope === undefined ? {} : { trialScope }),
+        ...(frozenListsBody.value === undefined ? {} : { frozenLists: frozenListsBody.value }),
+      });
+    } catch (triggerError) {
+      if (deps.db !== undefined && trialScope === undefined) {
+        await releaseNextNCanaryRun(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId: draft.graph.graphId,
+          runId,
+        });
+      }
+      throw triggerError;
+    }
 
     const response: StartRunResponse = { runId, status: 'queued' };
     return c.json(response, 201);

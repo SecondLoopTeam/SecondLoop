@@ -29,6 +29,8 @@ import type {
   SharedParamMeta,
   SkillEvolutionNodeState,
   SkillEvolutionRecordView,
+  SkillVersionEvent,
+  SkillVersionView,
   SkillSummary,
   SourceAttachment,
   SourceInput,
@@ -136,6 +138,14 @@ import {
   listWorkflowTemplates,
   markSkillEvolutionRecordsRead,
   mcpPreflightFailureItems,
+  listSkillVersions,
+  promoteSkillVersion,
+  retireSkillVersion,
+  rollbackSkillVersion,
+  startSkillVersionTrial,
+  isSkillVersionConflict,
+  trialIneligibleReasons,
+  SKILL_VERSION_CONFLICT_MESSAGE,
   modelPreflightFailureSteps,
   mutateWorkbench,
   operatorToken,
@@ -171,7 +181,13 @@ import type {
   RunNodeEvolutionStatusResponse,
   RunNodeItem,
   SampleTrialResponse,
+  RetireSkillVersionClientRequest,
 } from './api.js';
+import {
+  SKILL_VERSION_STATUS_LABEL,
+  formatSkillVersionLabel,
+} from './lib/evolution-status.js';
+import type { TrialBlockedReason } from './lib/evolution-status.js';
 import type { RelayPayload } from './lib/useRelay.js';
 import { groupForArtifact, groupImageCandidates } from './lib/branchGroups.js';
 import { deriveWorkflowName } from './lib/workflowName.js';
@@ -262,6 +278,27 @@ import { BuildWorkspace } from './shell/BuildWorkspace.js';
 import { BuildCompletionToast } from './shell/BuildCompletionToast.js';
 import { SkillEvolutionToast } from './shell/SkillEvolutionToast.js';
 import { SkillEvolutionRecordsDrawer } from './shell/SkillEvolutionRecordsDrawer.js';
+import type { EvolutionFilter } from './shell/SkillEvolutionRecordsDrawer.js';
+import {
+  SkillVersionActionsContext,
+} from './shell/SkillEvolutionPanel.js';
+import type {
+  SkillVersionActions,
+  SkillVersionTrialSafety,
+} from './shell/SkillEvolutionPanel.js';
+import {
+  SkillVersionRetireDialog,
+  SkillVersionTrialDialog,
+} from './shell/SkillVersionTrialDialog.js';
+import type {
+  SkillVersionRetireSelection,
+  SkillVersionRetireTarget,
+  TrialStartRequest,
+} from './shell/SkillVersionTrialDialog.js';
+import {
+  extractVersionScoreMetrics,
+  formatScorePercent,
+} from './shell/SkillVersionScoreTable.js';
 import { BuildResumeBadge } from './shell/BuildResumeBadge.js';
 import { BuildStatusPill } from './shell/BuildStatusPill.js';
 import { approvalKey, nextApprovalTarget } from './shell/approval-cycle.js';
@@ -551,6 +588,131 @@ function modelRejectedMessage(error: unknown): string {
   const detail = error instanceof Error ? error.message.trim() : '';
   if (/[\u4e00-\u9fff]/u.test(detail)) return detail;
   return '所选模型当前不可用，请重新选择可用模型后再试';
+}
+
+function compactBlockedReasons(reasons: readonly TrialBlockedReason[]): string[] {
+  return reasons.map((reason) =>
+    reason.code !== undefined && reason.code.length > 0
+      ? `${reason.message}：${reason.code.join('、')}`
+      : reason.message,
+  );
+}
+
+function trialSafetyFromBlockedReasons(
+  reasons: readonly TrialBlockedReason[],
+): SkillVersionTrialSafety {
+  return { eligible: false, reasons: compactBlockedReasons(reasons) };
+}
+
+function rollbackEventReason(event: SkillVersionEvent): string | undefined {
+  const detail = event.detail;
+  if (typeof detail !== 'object' || detail === null) return undefined;
+  for (const key of ['reason', 'reasonMessage', 'message', 'summary', 'reasonCode']) {
+    const value = detail[key];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return undefined;
+}
+
+function findNodeSkillVersion(
+  nodes: Readonly<Record<string, SkillEvolutionNodeState>>,
+  versionsByNode: Readonly<Record<string, readonly SkillVersionView[]>>,
+  nodeId: string,
+  versionId: string,
+): SkillVersionView | undefined {
+  const node = nodes[nodeId];
+  const pool: SkillVersionView[] = [
+    ...(versionsByNode[nodeId] ?? []),
+    ...(node?.versions ?? []),
+    ...(node?.activeVersion === undefined ? [] : [node.activeVersion]),
+  ];
+  return pool.find((version) => version.id === versionId);
+}
+
+function skillVersionLabelFor(
+  nodes: Readonly<Record<string, SkillEvolutionNodeState>>,
+  versionsByNode: Readonly<Record<string, readonly SkillVersionView[]>>,
+  nodeId: string,
+  versionId: string | undefined,
+): string | undefined {
+  if (versionId === undefined || versionId === '') return undefined;
+  const version = findNodeSkillVersion(nodes, versionsByNode, nodeId, versionId);
+  if (version !== undefined) return formatSkillVersionLabel(version);
+  return versionId.startsWith('skv_') ? `v${versionId.slice(4, 8)}` : versionId.slice(0, 8);
+}
+
+function rollbackRestoredLabel(
+  state: SkillEvolutionNodeState,
+  event: SkillVersionEvent,
+): string | undefined {
+  if (state.activeVersion !== undefined) return formatSkillVersionLabel(state.activeVersion);
+  const targetId = event.baselineVersionId ?? event.versionId;
+  if (targetId === undefined) return undefined;
+  const version = state.versions?.find((candidate) => candidate.id === targetId);
+  if (version === undefined) return targetId.startsWith('skv_') ? `v${targetId.slice(4, 8)}` : undefined;
+  return formatSkillVersionLabel(version);
+}
+
+function hasActiveSkillVersionTrial(
+  nodes: Readonly<Record<string, SkillEvolutionNodeState>>,
+): boolean {
+  return Object.values(nodes).some(
+    (node) => node.trial?.status === 'pending' || node.trial?.status === 'running',
+  );
+}
+
+function retireDialogDataFor(
+  nodeId: string,
+  versionId: string,
+  nodes: Readonly<Record<string, SkillEvolutionNodeState>>,
+  versionsByNode: Readonly<Record<string, readonly SkillVersionView[]>>,
+): { activeLabel: string; targets: SkillVersionRetireTarget[] } {
+  const node = nodes[nodeId];
+  const pool: SkillVersionView[] = [
+    ...(node?.activeVersion === undefined ? [] : [node.activeVersion]),
+    ...(node?.versions ?? []),
+    ...(versionsByNode[nodeId] ?? []),
+  ];
+  const seen = new Set<string>();
+  const targets: SkillVersionRetireTarget[] = [];
+  for (const version of pool) {
+    if (version.id === versionId || seen.has(version.id)) continue;
+    if (
+      version.status !== 'active' &&
+      version.status !== 'retired' &&
+      version.status !== 'rolled_back'
+    ) {
+      continue;
+    }
+    seen.add(version.id);
+    const metrics = extractVersionScoreMetrics(version);
+    const metaParts: string[] = [];
+    if (metrics?.successRate !== undefined) {
+      metaParts.push(`成功率 ${formatScorePercent(metrics.successRate)}`);
+    }
+    if (metrics !== undefined) metaParts.push(`样本 ${String(metrics.sampleCount)} 次`);
+    const date = version.createdAt.slice(0, 10);
+    if (date !== '') metaParts.push(date);
+    targets.push({
+      id: version.id,
+      label: formatSkillVersionLabel(version),
+      meta:
+        metaParts.length > 0
+          ? metaParts.join(' · ')
+          : version.summary ?? SKILL_VERSION_STATUS_LABEL[version.status],
+      ...(targets.length === 0 ? { recommended: true } : {}),
+    });
+  }
+  const active = pool.find((version) => version.id === versionId);
+  return {
+    activeLabel:
+      active !== undefined
+        ? formatSkillVersionLabel(active)
+        : versionId.startsWith('skv_')
+          ? `v${versionId.slice(4, 8)}`
+          : versionId.slice(0, 8),
+    targets,
+  };
 }
 
 export function App() {
@@ -906,12 +1068,42 @@ export function App() {
     recordId?: string;
     runId?: string;
   } | null>(null);
-  /** In-place toast for a newly settled evolution attempt. */
+  /** In-place toast for a newly settled evolution attempt or auto rollback. */
   const [evolutionToast, setEvolutionToast] = useState<{
     nodeId: string;
-    kind: 'applied' | 'failed';
+    kind: 'applied' | 'failed' | 'rolled_back';
     recordId?: string;
+    rollbackReason?: string;
+    restoredVersionLabel?: string;
   } | null>(null);
+  /** Issue 110: per-node versions/trials loaded from the dedicated version routes. */
+  const [skillVersionDetails, setSkillVersionDetails] = useState<{
+    graphId: string;
+    versionsByNode: Record<string, SkillVersionView[]>;
+  } | null>(null);
+  /** Issue 110: controlled-trial dialog state machine (normal or safety-blocked). */
+  const [versionTrialDialog, setVersionTrialDialog] = useState<{
+    nodeId: string;
+    versionId: string;
+    blockedReasons?: TrialBlockedReason[];
+    error?: string | null;
+    submitting?: boolean;
+  } | null>(null);
+  /** Issue 110: retire-active-version confirmation dialog state machine. */
+  const [versionRetireDialog, setVersionRetireDialog] = useState<{
+    nodeId: string;
+    versionId: string;
+    error?: string | null;
+    submitting?: boolean;
+  } | null>(null);
+  /** Issue 110: last fail-closed safety verdict per node, so the panel disables 发起试跑. */
+  const [versionTrialSafety, setVersionTrialSafety] = useState<
+    Record<string, SkillVersionTrialSafety>
+  >({});
+  /** Issue 110: which filter the records drawer opens on (version timeline from a toast). */
+  const [evolutionDrawerInitialFilter, setEvolutionDrawerInitialFilter] = useState<
+    EvolutionFilter | undefined
+  >(undefined);
   /** Records already toasted / primed, so old records do not re-toast on load. */
   const evolutionNotifiedRef = useRef<Set<string>>(new Set());
   const evolutionPrimedGraphRef = useRef<string | null>(null);
@@ -1846,6 +2038,40 @@ export function App() {
   useEffect(() => {
     void reloadEvolution(evolutionGraphId);
   }, [evolutionGraphId, preview.revision, reloadEvolution]);
+  const reloadSkillVersionDetails = useCallback(async (graphId: string | null): Promise<void> => {
+    if (graphId === null || graphId === '' || newDraftRef.current) return;
+    const nodeIds =
+      evolutionRef.current?.graphId === graphId ? Object.keys(evolutionRef.current.nodes) : [];
+    if (nodeIds.length === 0) {
+      setSkillVersionDetails((current) => (current?.graphId === graphId ? current : null));
+      return;
+    }
+    const results = await Promise.all(
+      nodeIds.map(async (nodeId) => {
+        const versionsResult = await Promise.allSettled([listSkillVersions(graphId, nodeId)]);
+        return {
+          nodeId,
+          versions:
+            versionsResult[0]?.status === 'fulfilled' ? versionsResult[0].value : undefined,
+        };
+      }),
+    );
+    if (evolutionGraphIdRef.current !== graphId) return;
+    setSkillVersionDetails((current) => {
+      const versionsByNode: Record<string, SkillVersionView[]> =
+        current?.graphId === graphId ? { ...current.versionsByNode } : {};
+      for (const result of results) {
+        if (result.versions !== undefined) versionsByNode[result.nodeId] = result.versions;
+      }
+      return { graphId, versionsByNode };
+    });
+  }, []);
+  useEffect(() => {
+    if (evolutionGraphId === null || evolution === null || evolution.graphId !== evolutionGraphId) {
+      return;
+    }
+    void reloadSkillVersionDetails(evolutionGraphId);
+  }, [evolution, evolutionGraphId, reloadSkillVersionDetails]);
   const evolutionNodes = useMemo(
     () => (evolution !== null && evolution.graphId === evolutionGraphId ? evolution.nodes : {}),
     [evolution, evolutionGraphId],
@@ -1856,6 +2082,27 @@ export function App() {
         ? evolutionRecords.records
         : [],
     [evolutionRecords, evolutionGraphId],
+  );
+  const skillVersionData = useMemo(() => {
+    const details =
+      skillVersionDetails !== null && skillVersionDetails.graphId === evolutionGraphId
+        ? skillVersionDetails
+        : null;
+    const versionsByNode: Record<string, SkillVersionView[]> = {
+      ...(details?.versionsByNode ?? {}),
+    };
+    for (const [nodeId, node] of Object.entries(evolutionNodes)) {
+      const fromState: SkillVersionView[] =
+        node.versions ?? (node.activeVersion === undefined ? [] : [node.activeVersion]);
+      if ((versionsByNode[nodeId] ?? []).length === 0 && fromState.length > 0) {
+        versionsByNode[nodeId] = fromState;
+      }
+    }
+    return { versionsByNode };
+  }, [evolutionGraphId, evolutionNodes, skillVersionDetails]);
+  const allSkillVersions = useMemo(
+    () => Object.values(skillVersionData.versionsByNode).flat(),
+    [skillVersionData],
   );
   /*
    * Issue #68 P2-7 ①: the server owns the unread rule (unread applied/pending proposals plus
@@ -1886,9 +2133,10 @@ export function App() {
   );
 
   const openEvolutionRecords = useCallback(
-    (focus?: { recordId?: string; runId?: string } | null) => {
+    (focus?: { recordId?: string; runId?: string } | null, initialFilter?: EvolutionFilter) => {
       setEvolutionDrawerOpen(true);
       setEvolutionDrawerFocus(focus ?? null);
+      setEvolutionDrawerInitialFilter(initialFilter);
       // The node drawer and the records drawer share the right dock; close one for the other.
       setSelectedNodeId(null);
       setDrawerTab(null);
@@ -1912,8 +2160,10 @@ export function App() {
     const entries: Array<{
       key: string;
       nodeId: string;
-      kind: 'applied' | 'failed';
+      kind: 'applied' | 'failed' | 'rolled_back';
       recordId?: string;
+      rollbackReason?: string;
+      restoredVersionLabel?: string;
     }> = [];
     for (const [nodeId, state] of Object.entries(evolutionNodes)) {
       if (state.applied !== undefined) {
@@ -1939,6 +2189,18 @@ export function App() {
           ...(record === undefined ? {} : { recordId: record.id }),
         });
       }
+      const lastRollback = state.lastRollback;
+      if (lastRollback !== undefined && lastRollback.kind === 'rolled_back') {
+        const rollbackReason = rollbackEventReason(lastRollback);
+        const restoredVersionLabel = rollbackRestoredLabel(state, lastRollback);
+        entries.push({
+          key: `rolled_back:${lastRollback.id}`,
+          nodeId,
+          kind: 'rolled_back',
+          ...(rollbackReason === undefined ? {} : { rollbackReason }),
+          ...(restoredVersionLabel === undefined ? {} : { restoredVersionLabel }),
+        });
+      }
     }
     if (evolutionPrimedGraphRef.current !== evolutionGraphId) {
       for (const entry of entries) notified.add(entry.key);
@@ -1952,6 +2214,10 @@ export function App() {
         nodeId: entry.nodeId,
         kind: entry.kind,
         ...(entry.recordId === undefined ? {} : { recordId: entry.recordId }),
+        ...(entry.rollbackReason === undefined ? {} : { rollbackReason: entry.rollbackReason }),
+        ...(entry.restoredVersionLabel === undefined
+          ? {}
+          : { restoredVersionLabel: entry.restoredVersionLabel }),
       });
     }
   }, [evolution, evolutionGraphId, evolutionNodes, evolutionRecordList]);
@@ -1967,7 +2233,8 @@ export function App() {
     if (selectedRunId === null || evolutionGraphId === null) return;
     const runningNow =
       evolutionRef.current?.graphId === evolutionGraphId &&
-      Object.values(evolutionRef.current.nodes).some((node) => evolutionNodeActive(node));
+      (Object.values(evolutionRef.current.nodes).some((node) => evolutionNodeActive(node)) ||
+        hasActiveSkillVersionTrial(evolutionRef.current.nodes));
     if (!selectedRunTerminal && !runningNow) return;
     const graphId = evolutionGraphId;
     const scope = captureDraftScope();
@@ -2015,7 +2282,9 @@ export function App() {
         if (cancelled || !isDraftScopeCurrent(activeScope)) return;
         if (stateResult.status === 'fulfilled') {
           const state = stateResult.value;
-          active = Object.values(state.nodes ?? {}).some((node) => evolutionNodeActive(node));
+          active =
+            Object.values(state.nodes ?? {}).some((node) => evolutionNodeActive(node)) ||
+            hasActiveSkillVersionTrial(state.nodes ?? {});
           const currentNodes =
             evolutionRef.current?.graphId === graphId ? evolutionRef.current.nodes : {};
           const currentRecords =
@@ -3153,6 +3422,307 @@ export function App() {
       }
     },
     [adoptEvolutionWrite, applyEvolutionNode, captureDraftScope, isDraftScopeCurrent, reloadAfterConflict, reloadEvolution],
+  );
+
+  /** Issue 110: re-read evolution state plus the dedicated versions/trials lists. */
+  const refreshVersionState = useCallback(
+    async (graphId: string): Promise<void> => {
+      await reloadEvolution(graphId);
+      await reloadSkillVersionDetails(graphId);
+    },
+    [reloadEvolution, reloadSkillVersionDetails],
+  );
+
+  /** Re-read the draft after a version write mutated the node's active variant. */
+  const reloadDraftAfterVersionWrite = useCallback(
+    async (scope: DraftScope): Promise<void> => {
+      try {
+        const state = await workbenchRef.current.reload();
+        if (!isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
+      } catch {
+        // Best-effort: the version write itself already succeeded.
+      }
+    },
+    [isDraftScopeCurrent],
+  );
+
+  const handlePromoteVersion = useCallback(
+    async (nodeId: string, versionId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const graphId = evolutionGraphIdRef.current;
+      if (graphId === null) return;
+      try {
+        await promoteSkillVersion(versionId, { graphId, nodeId });
+        if (!isDraftScopeCurrent(scope)) return;
+        await reloadDraftAfterVersionWrite(scope);
+        if (!isDraftScopeCurrent(scope)) return;
+        await refreshVersionState(graphId);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        if (isSkillVersionConflict(cause) || isEvolutionRevisionConflict(cause)) {
+          await refreshVersionState(graphId);
+          throw new Error(SKILL_VERSION_CONFLICT_MESSAGE);
+        }
+        throw cause;
+      }
+    },
+    [captureDraftScope, isDraftScopeCurrent, refreshVersionState, reloadDraftAfterVersionWrite],
+  );
+
+  const handleRollbackVersion = useCallback(
+    async (nodeId: string, versionId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const graphId = evolutionGraphIdRef.current;
+      if (graphId === null) return;
+      try {
+        await rollbackSkillVersion({ graphId, nodeId, targetVersionId: versionId });
+        if (!isDraftScopeCurrent(scope)) return;
+        await reloadDraftAfterVersionWrite(scope);
+        if (!isDraftScopeCurrent(scope)) return;
+        await refreshVersionState(graphId);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        if (isSkillVersionConflict(cause) || isEvolutionRevisionConflict(cause)) {
+          await refreshVersionState(graphId);
+          throw new Error(SKILL_VERSION_CONFLICT_MESSAGE);
+        }
+        throw cause;
+      }
+    },
+    [captureDraftScope, isDraftScopeCurrent, refreshVersionState, reloadDraftAfterVersionWrite],
+  );
+
+  const handleRetireVersion = useCallback(
+    async (
+      nodeId: string,
+      versionId: string,
+      selection?: SkillVersionRetireSelection,
+    ): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const graphId = evolutionGraphIdRef.current;
+      if (graphId === null) return;
+      const request: RetireSkillVersionClientRequest = { graphId, nodeId };
+      if (selection?.restoreBase === true) request.restoreBase = true;
+      else if (selection?.targetVersionId !== undefined) {
+        request.fallbackVersionId = selection.targetVersionId;
+      }
+      try {
+        await retireSkillVersion(versionId, request);
+        if (!isDraftScopeCurrent(scope)) return;
+        await reloadDraftAfterVersionWrite(scope);
+        if (!isDraftScopeCurrent(scope)) return;
+        await refreshVersionState(graphId);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        if (isSkillVersionConflict(cause) || isEvolutionRevisionConflict(cause)) {
+          await refreshVersionState(graphId);
+          throw new Error(SKILL_VERSION_CONFLICT_MESSAGE);
+        }
+        throw cause;
+      }
+    },
+    [captureDraftScope, isDraftScopeCurrent, refreshVersionState, reloadDraftAfterVersionWrite],
+  );
+
+  const promptRetireVersion = useCallback(
+    (nodeId: string, versionId: string): void => {
+      if (viewingSnapshotRef.current) return;
+      const version = findNodeSkillVersion(
+        evolutionNodes,
+        skillVersionData.versionsByNode,
+        nodeId,
+        versionId,
+      );
+      const isActive =
+        version?.status === 'active' || evolutionNodes[nodeId]?.activeVersion?.id === versionId;
+      if (isActive || version === undefined) {
+        setVersionRetireDialog({ nodeId, versionId, error: null, submitting: false });
+        return;
+      }
+      void handleRetireVersion(nodeId, versionId).catch((cause: unknown) => reportError(cause));
+    },
+    [evolutionNodes, handleRetireVersion, reportError, skillVersionData.versionsByNode],
+  );
+
+  const handleConfirmRetireVersion = useCallback(
+    async (selection: SkillVersionRetireSelection): Promise<void> => {
+      const dialog = versionRetireDialog;
+      if (dialog === null) return;
+      setVersionRetireDialog((current) =>
+        current === null ? current : { ...current, submitting: true, error: null },
+      );
+      try {
+        await handleRetireVersion(dialog.nodeId, dialog.versionId, selection);
+        setVersionRetireDialog(null);
+      } catch (cause) {
+        setVersionRetireDialog((current) =>
+          current === null
+            ? current
+            : {
+                ...current,
+                submitting: false,
+                error: cause instanceof Error ? cause.message : String(cause),
+              },
+        );
+      }
+    },
+    [handleRetireVersion, versionRetireDialog],
+  );
+
+  const promptStartVersionTrial = useCallback(
+    (nodeId: string, versionId: string): void => {
+      if (viewingSnapshotRef.current) return;
+      const safety = versionTrialSafety[nodeId];
+      const blockedReasons: TrialBlockedReason[] | undefined =
+        safety?.eligible === false
+          ? [
+              {
+                message:
+                  safety.reasons !== undefined && safety.reasons.length > 0
+                    ? safety.reasons.join('；')
+                    : '当前步骤存在外部副作用或不支持的脚本原语，不支持自动试跑',
+              },
+            ]
+          : undefined;
+      setVersionTrialDialog({
+        nodeId,
+        versionId,
+        error: null,
+        submitting: false,
+        ...(blockedReasons === undefined ? {} : { blockedReasons }),
+      });
+    },
+    [versionTrialSafety],
+  );
+
+  const handleStartVersionTrial = useCallback(
+    async (request: TrialStartRequest): Promise<void> => {
+      const dialog = versionTrialDialog;
+      if (dialog === null || viewingSnapshotRef.current) return;
+      const scope = captureDraftScope();
+      if (scope === null) return;
+      const graphId = evolutionGraphIdRef.current;
+      if (graphId === null) return;
+      const nodeState = evolutionNodes[dialog.nodeId];
+      const baselineVersionId = nodeState?.activeVersion?.id;
+      setVersionTrialDialog((current) =>
+        current === null ? current : { ...current, submitting: true, error: null },
+      );
+      try {
+        await startSkillVersionTrial({
+          graphId,
+          nodeId: dialog.nodeId,
+          candidateVersionId: dialog.versionId,
+          ...(baselineVersionId === undefined ? {} : { baselineVersionId }),
+          mode: request.mode,
+          sampleN: request.sampleCount,
+          ...(request.itemKeys === undefined ? {} : { itemKeys: request.itemKeys }),
+        });
+        if (!isDraftScopeCurrent(scope)) return;
+        setVersionTrialDialog(null);
+        setVersionTrialSafety((current) => {
+          if (!(dialog.nodeId in current)) return current;
+          const next = { ...current };
+          delete next[dialog.nodeId];
+          return next;
+        });
+        await refreshVersionState(graphId);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        const reasons = trialIneligibleReasons(cause);
+        if (reasons !== null) {
+          setVersionTrialSafety((current) => ({
+            ...current,
+            [dialog.nodeId]: trialSafetyFromBlockedReasons(reasons),
+          }));
+          setVersionTrialDialog((current) =>
+            current === null
+              ? current
+              : { ...current, submitting: false, error: null, blockedReasons: reasons },
+          );
+          return;
+        }
+        setVersionTrialDialog((current) =>
+          current === null
+            ? current
+            : {
+                ...current,
+                submitting: false,
+                error: cause instanceof Error ? cause.message : String(cause),
+              },
+        );
+      }
+    },
+    [
+      captureDraftScope,
+      evolutionNodes,
+      isDraftScopeCurrent,
+      refreshVersionState,
+      versionTrialDialog,
+    ],
+  );
+
+  const handleManualPromoteFromTrial = useCallback(async (): Promise<void> => {
+    const dialog = versionTrialDialog;
+    if (dialog === null) return;
+    setVersionTrialDialog((current) =>
+      current === null ? current : { ...current, submitting: true, error: null },
+    );
+    try {
+      await handlePromoteVersion(dialog.nodeId, dialog.versionId);
+      setVersionTrialDialog(null);
+    } catch (cause) {
+      setVersionTrialDialog((current) =>
+        current === null
+          ? current
+          : {
+              ...current,
+              submitting: false,
+              error: cause instanceof Error ? cause.message : String(cause),
+            },
+      );
+    }
+  }, [handlePromoteVersion, versionTrialDialog]);
+
+  const skillVersionActions = useMemo<SkillVersionActions>(
+    () => ({
+      onStartTrial: promptStartVersionTrial,
+      onPromoteVersion: (nodeId, versionId) => handlePromoteVersion(nodeId, versionId),
+      onRetireVersion: promptRetireVersion,
+      onRollbackVersion: (nodeId, versionId) => handleRollbackVersion(nodeId, versionId),
+      onRefreshVersions: () => {
+        const graphId = evolutionGraphIdRef.current;
+        if (graphId === null) return;
+        return refreshVersionState(graphId);
+      },
+      trialSafety: (nodeId) => versionTrialSafety[nodeId],
+      versionScores: (nodeId, versionId) => {
+        const version = findNodeSkillVersion(
+          evolutionNodes,
+          skillVersionData.versionsByNode,
+          nodeId,
+          versionId,
+        );
+        return version === undefined ? undefined : extractVersionScoreMetrics(version);
+      },
+    }),
+    [
+      evolutionNodes,
+      handlePromoteVersion,
+      handleRollbackVersion,
+      promptRetireVersion,
+      promptStartVersionTrial,
+      refreshVersionState,
+      skillVersionData.versionsByNode,
+      versionTrialSafety,
+    ],
   );
 
   /**
@@ -7153,6 +7723,42 @@ export function App() {
               )),
         )?.nodeId;
 
+  const versionTrialDialogCandidate =
+    versionTrialDialog === null
+      ? undefined
+      : findNodeSkillVersion(
+          evolutionNodes,
+          skillVersionData.versionsByNode,
+          versionTrialDialog.nodeId,
+          versionTrialDialog.versionId,
+        );
+  const versionTrialDialogBaseline =
+    versionTrialDialog === null
+      ? undefined
+      : evolutionNodes[versionTrialDialog.nodeId]?.activeVersion;
+  const versionTrialCandidateLabel =
+    versionTrialDialog === null
+      ? ''
+      : skillVersionLabelFor(
+          evolutionNodes,
+          skillVersionData.versionsByNode,
+          versionTrialDialog.nodeId,
+          versionTrialDialog.versionId,
+        ) ?? formatSkillVersionLabel(versionTrialDialogCandidate ?? { id: versionTrialDialog.versionId });
+  const versionTrialBaselineLabel =
+    versionTrialDialogBaseline === undefined
+      ? undefined
+      : formatSkillVersionLabel(versionTrialDialogBaseline);
+  const retireDialogData =
+    versionRetireDialog === null
+      ? null
+      : retireDialogDataFor(
+          versionRetireDialog.nodeId,
+          versionRetireDialog.versionId,
+          evolutionNodes,
+          skillVersionData.versionsByNode,
+        );
+
   return (
     // `relative` is load-bearing: the step drawer and the trace panel anchor to this box,
     // and without it they resolve against the window and slide up under the top bar.
@@ -7336,6 +7942,22 @@ export function App() {
               stepName={evolutionNodeLabel(evolutionToast.nodeId)}
               variant={evolutionToast.kind}
               readOnly={viewingSnapshot}
+              {...(evolutionToast.rollbackReason === undefined
+                ? {}
+                : { rollbackReason: evolutionToast.rollbackReason })}
+              {...(evolutionToast.restoredVersionLabel === undefined
+                ? {}
+                : { restoredVersionLabel: evolutionToast.restoredVersionLabel })}
+              onViewBaseline={() => {
+                const nodeId = evolutionToast.nodeId;
+                setEvolutionToast(null);
+                setEvolutionDrawerOpen(false);
+                setSelectedNodeId(nodeId);
+              }}
+              onViewVersionRecords={() => {
+                setEvolutionToast(null);
+                openEvolutionRecords(null, 'versions');
+              }}
               onViewDiff={() => {
                 const focus =
                   evolutionToast.recordId === undefined
@@ -7858,7 +8480,18 @@ export function App() {
             runNumber={evolutionRunNumber}
             focusRecordId={evolutionDrawerFocus?.recordId ?? null}
             focusRunId={evolutionDrawerFocus?.runId ?? null}
+            initialFilter={evolutionDrawerInitialFilter}
+            versions={allSkillVersions}
             readOnly={viewingSnapshot}
+            onStartTrial={promptStartVersionTrial}
+            onPromoteVersion={handlePromoteVersion}
+            onRetireVersion={promptRetireVersion}
+            onRollbackVersion={handleRollbackVersion}
+            onRefreshVersions={() => {
+              const graphId = evolutionGraphIdRef.current;
+              if (graphId === null) return;
+              return refreshVersionState(graphId);
+            }}
             onMarkAllRead={() => {
               if (evolutionGraphId === null) return;
               return handleMarkEvolutionRecordsRead({ graphId: evolutionGraphId });
@@ -7871,7 +8504,36 @@ export function App() {
           />
         ) : null}
 
+        {versionTrialDialog === null ? null : (
+          <SkillVersionTrialDialog
+            key={`${versionTrialDialog.nodeId}:${versionTrialDialog.versionId}:${versionTrialDialog.blockedReasons === undefined ? 'normal' : 'blocked'}`}
+            stepName={evolutionNodeLabel(versionTrialDialog.nodeId)}
+            candidateLabel={versionTrialCandidateLabel}
+            baselineLabel={versionTrialBaselineLabel}
+            {...(versionTrialDialog.blockedReasons === undefined
+              ? {}
+              : { blockedReasons: versionTrialDialog.blockedReasons })}
+            submitting={versionTrialDialog.submitting === true}
+            error={versionTrialDialog.error ?? null}
+            onStart={handleStartVersionTrial}
+            onManualPromote={handleManualPromoteFromTrial}
+            onClose={() => setVersionTrialDialog(null)}
+          />
+        )}
+
+        {versionRetireDialog === null || retireDialogData === null ? null : (
+          <SkillVersionRetireDialog
+            activeLabel={retireDialogData.activeLabel}
+            targets={retireDialogData.targets}
+            submitting={versionRetireDialog.submitting === true}
+            error={versionRetireDialog.error ?? null}
+            onConfirm={handleConfirmRetireVersion}
+            onClose={() => setVersionRetireDialog(null)}
+          />
+        )}
+
         {selectedNode === undefined ? null : (
+          <SkillVersionActionsContext.Provider value={skillVersionActions}>
           <NodeDetailDrawer
             key={selectedNode.id}
             node={selectedNode}
@@ -7944,6 +8606,7 @@ export function App() {
             onRestoreArtifact={(nodeId) => void handleRestoreArtifact(nodeId)}
             onUploadSourceAsset={handleUploadSourceAsset}
           />
+          </SkillVersionActionsContext.Provider>
         )}
 
         {stepEditTarget === null ||

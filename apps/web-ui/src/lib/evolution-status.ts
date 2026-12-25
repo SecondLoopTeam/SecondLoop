@@ -1,4 +1,9 @@
-import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
+import type {
+  SkillEvolutionNodeState,
+  SkillEvolutionRecordView,
+  SkillVersionEventKind,
+  SkillVersionStatus,
+} from '@secondloop/core';
 
 /**
  * The single source of truth for Skill evolution wording in the web shell (Issue #68 P2 ①).
@@ -56,7 +61,83 @@ export const EVOLUTION_CARD_LABEL = {
 export const EVOLUTION_TOAST_TEXT = {
   applied: (stepName: string) => `步骤「${stepName}」已完成自动优化`,
   failed: (stepName: string) => `步骤「${stepName}」自动优化失败`,
+  rolled_back: (stepName: string) => `步骤「${stepName}」连续失败触发自动回滚`,
 } as const;
+
+/**
+ * Issue #110: the six immutable version lifecycle badges, drawn from existing semantic tokens.
+ * Both surfaces (the step drawer's version block and the records drawer's version timeline)
+ * read this one table so a lifecycle state cannot drift between them.
+ */
+export const SKILL_VERSION_STATUS_LABEL: Record<SkillVersionStatus, string> = {
+  candidate: '候选',
+  trial: '试跑中',
+  canary: '灰度抽样',
+  active: '当前生效',
+  retired: '已停用',
+  rolled_back: '已回滚',
+};
+
+export const SKILL_VERSION_STATUS_TONE: Record<SkillVersionStatus, string> = {
+  candidate: 'bg-accent-soft text-accent-ink',
+  trial: 'bg-accent-soft text-accent-ink',
+  canary: 'bg-warning-soft text-warning-ink',
+  active: 'bg-success-soft text-success-ink',
+  retired: 'bg-surface-sunken text-text-secondary',
+  rolled_back: 'bg-danger-soft text-danger-ink',
+};
+
+/** Timeline wording for the append-only version audit events. */
+export const SKILL_VERSION_EVENT_LABEL: Record<SkillVersionEventKind, string> = {
+  registered: '登记版本',
+  trial_started: '发起试跑',
+  trial_passed: '试跑通过',
+  trial_failed: '试跑未通过',
+  promoted: '晋升生效',
+  canary_started: '开始灰度抽样',
+  degraded: '检测到退化',
+  rolled_back: '已回滚',
+  retired: '已停用',
+};
+
+/** Issue #110: rollback actors are shown with an explicit badge, never inferred from status. */
+export const SKILL_VERSION_ROLLBACK_ACTOR_LABEL = {
+  auto: '系统自动回滚',
+  manual: '人工手动回滚',
+} as const;
+
+export const EVOLUTION_ROLLBACK_BADGE = '自动回滚 · 需确认';
+
+/** One safety-block reason shown by the controlled-trial dialog (Issue #110). */
+export interface TrialBlockedReason {
+  /** Plain-language explanation (中文). */
+  message: string;
+  /** Concrete blocked tool / script primitives rendered as code chips. */
+  code?: readonly string[];
+}
+
+
+/** Stable short label (v1.4 / v1a2b3c) for a version row in both themes. */
+/**
+ * Issue 110 P2-1: the rollback actor the version row carries from the server
+ * (`SkillVersionView.rollbackActor`). Absent means the version was not rolled back, so the
+ * timeline must NOT fall back to a node-level lastRollback event.
+ */
+export function skillVersionRollbackActor(version: object): 'auto' | 'manual' | undefined {
+  const actor = (version as { rollbackActor?: unknown }).rollbackActor;
+  return actor === 'auto' || actor === 'manual' ? actor : undefined;
+}
+
+export function formatSkillVersionLabel(version: {
+  baseSkillVersion?: string;
+  contentHash?: string;
+  id: string;
+}): string {
+  const base = version.baseSkillVersion?.trim();
+  if (base !== undefined && base !== '') return base.startsWith('v') ? base : `v${base}`;
+  const digest = version.contentHash ?? version.id;
+  return `v${digest.slice(0, 6)}`;
+}
 
 const KNOWN_PROPOSAL_STATUSES: readonly string[] = [
   'pending',

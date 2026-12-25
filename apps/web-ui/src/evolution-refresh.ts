@@ -92,6 +92,24 @@ export function evolutionNodeActive(state: SkillEvolutionNodeState | undefined):
   return true;
 }
 
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+}
+
+/** Issue #110: version lifecycle, active pointer, trial progress and rollback/freeze changes. */
+function sameVersionState(
+  left: SkillEvolutionNodeState,
+  right: SkillEvolutionNodeState,
+): boolean {
+  return (
+    sameJson(left.activeVersion, right.activeVersion) &&
+    sameJson(left.versions, right.versions) &&
+    sameJson(left.trial, right.trial) &&
+    sameJson(left.lastRollback, right.lastRollback) &&
+    sameJson(left.frozen, right.frozen)
+  );
+}
+
 function sameRunning(
   left: SkillEvolutionNodeState['running'],
   right: SkillEvolutionNodeState['running'],
@@ -135,6 +153,7 @@ export function evolutionStateChanged(
     if ((left.unreadCount ?? 0) !== (right.unreadCount ?? 0)) return true;
     if (!sameRunning(left.running, right.running)) return true;
     if (!sameAttempt(left.latestAttempt, right.latestAttempt)) return true;
+    if (!sameVersionState(left, right)) return true;
   }
   const previousFirst = previousRecords?.[0]?.id;
   const nextFirst = nextRecords?.[0]?.id;

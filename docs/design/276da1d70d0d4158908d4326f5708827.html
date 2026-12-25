@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 技能优化记录 · 版本时间线</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary": "#ffffff",
+            "inverse-primary": "#b4c5ff",
+            "on-tertiary-container": "#ffede1",
+            "surface-container-highest": "#dae2fd",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-primary": "#ffffff",
+            "inverse-surface": "#283044",
+            "secondary-fixed-dim": "#62df7d",
+            "on-surface-variant": "#434655",
+            "on-error-container": "#93000a",
+            "surface": "#faf8ff",
+            "on-background": "#131b2e",
+            "on-primary-fixed-variant": "#003ea8",
+            "primary-fixed": "#dbe1ff",
+            "surface-bright": "#faf8ff",
+            "surface-variant": "#dae2fd",
+            "surface-container-low": "#f2f3ff",
+            "primary-container": "#2563eb",
+            "surface-container": "#eaedff",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-high": "#e2e7ff",
+            "on-error": "#ffffff",
+            "on-surface": "#131b2e",
+            "on-tertiary-fixed": "#2f1500",
+            "tertiary": "#824500",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary-container": "#a65900",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary-container": "#eeefff",
+            "primary": "#004ac6",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "background": "#faf8ff",
+            "on-secondary-fixed-variant": "#005320",
+            "tertiary-fixed": "#ffdcc3",
+            "outline-variant": "#c3c6d7",
+            "tertiary-fixed-dim": "#ffb77d",
+            "error-container": "#ffdad6",
+            "outline": "#737686",
+            "on-secondary-fixed": "#002109",
+            "secondary-fixed": "#7ffc97",
+            "surface-dim": "#d2d9f4",
+            "surface-tint": "#0053db",
+            "on-primary-fixed": "#00174b",
+            "error": "#ba1a1a",
+            "on-tertiary": "#ffffff",
+            "secondary": "#006e2d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    :root {
+      --sl-canvas: #0b0f17;
+      --sl-dot: #1e293b;
+      --sl-surface: #111827;
+      --sl-raised: #1e293b;
+      --sl-sunken: #0f172a;
+      --sl-border: #263147;
+      --sl-text-primary: #f1f5f9;
+      --sl-text-secondary: #aebccd;
+      --sl-text-muted: #8a97a8;
+    }
+
+    body {
+      background-color: var(--sl-canvas);
+      color: var(--sl-text-primary);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      overflow: hidden;
+    }
+
+    .dot-grid-canvas {
+      background-color: var(--sl-canvas);
+      background-image: radial-gradient(var(--sl-dot) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      user-select: none;
+    }
+
+    /* Custom subtle scrollbar for dark drawer */
+    .sl-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .sl-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .sl-scroll::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 3px;
+    }
+    .sl-scroll::-webkit-scrollbar-thumb:hover {
+      background: #3b4b6b;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col select-none">
+<!-- 1. Top Navigation Bar (48px) -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0 border-b" style="background-color: #111827; border-color: #263147;">
+<div class="flex items-center gap-6">
+<!-- Brand Logo -->
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-lg flex items-center justify-center bg-primary-container text-on-primary font-mono-md text-mono-md font-semibold">
+          S
+        </div>
+<span class="text-headline-sm font-headline-sm font-semibold tracking-tight" style="color: #f1f5f9;">SecondLoop</span>
+</div>
+<!-- Navigation Links -->
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md font-semibold transition-all duration-150 active:scale-95" href="#" style="color: #93c5fd; background-color: rgba(23, 37, 84, 0.55);">Workflows</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md transition-all duration-150 active:scale-95 hover:bg-slate-800/60" href="#" style="color: #aebccd;">Run History</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md transition-all duration-150 active:scale-95 hover:bg-slate-800/60" href="#" style="color: #aebccd;">Validation</a>
+<a class="px-2.5 py-1 rounded-lg text-label-md font-label-md transition-all duration-150 active:scale-95 hover:bg-slate-800/60" href="#" style="color: #aebccd;">Approvals</a>
+</nav>
+</div>
+<!-- Trailing Actions -->
+<div class="flex items-center gap-2">
+<div class="flex items-center gap-0.5 mr-1">
+<button class="w-7 h-7 rounded-lg flex items-center justify-center transition-all duration-150 active:scale-95 hover:bg-slate-800" style="color: #aebccd;" title="Play">
+<span class="material-symbols-outlined text-[18px]">play_arrow</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center transition-all duration-150 active:scale-95 hover:bg-slate-800" style="color: #aebccd;" title="Stop">
+<span class="material-symbols-outlined text-[18px]">stop</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center transition-all duration-150 active:scale-95 hover:bg-slate-800" style="color: #aebccd;" title="Download">
+<span class="material-symbols-outlined text-[18px]">download</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center transition-all duration-150 active:scale-95 hover:bg-slate-800" style="color: #aebccd;" title="Settings">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+<button class="h-7 px-3 rounded-lg text-label-md font-label-md border transition-all duration-150 active:scale-95 hover:bg-slate-800" style="background-color: #1e293b; border-color: #263147; color: #f1f5f9;">
+        Export
+      </button>
+<button class="h-7 px-3 rounded-lg text-label-md font-label-md bg-primary-container text-on-primary transition-all duration-150 active:scale-95 hover:opacity-90 flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>Run</span>
+</button>
+</div>
+</header>
+<!-- Main Workbench Body -->
+<div class="flex-1 flex min-h-0 relative">
+<!-- 3. Left Canvas Area (#0b0f17 dot-grid background) -->
+<main class="flex-1 dot-grid-canvas relative overflow-hidden">
+<!-- Top-right of canvas: Persistent Auto-Rollback Alert Toast -->
+<div class="absolute top-4 right-4 z-30 rounded-xl border shadow-2xl overflow-hidden" id="rollback-toast" role="alert" style="width: 540px; max-width: 560px; background-color: #1e293b; border-color: #7f1d1d; border-left-width: 3px; border-left-color: #c81e1e; box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);">
+<div class="p-3.5 flex items-start gap-3">
+<div class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5" style="background-color: #2c1518; color: #fca5a5;">
+<span class="material-symbols-outlined text-[18px]">error</span>
+</div>
+<div class="flex-1 min-w-0">
+<div class="flex items-center justify-between gap-2 mb-1">
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2c1518; color: #fca5a5;">
+                自动回滚 · 需确认
+              </span>
+<button aria-label="关闭" class="w-5 h-5 rounded flex items-center justify-center hover:bg-slate-700/60 transition-colors" onclick="document.getElementById('rollback-toast').style.display='none'" style="color: #8a97a8;">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<p class="text-body-md font-body-md leading-snug mb-3" style="color: #f1f5f9;">
+              步骤「清洗商品数据」连续失败触发自动回滚，已恢复至稳定版 v1.4
+            </p>
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md bg-primary-container text-on-primary hover:opacity-90 transition-all active:scale-95">
+                查看基线对比
+              </button>
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md border hover:bg-slate-700/50 transition-all active:scale-95" style="background-color: #111827; border-color: #263147; color: #aebccd;">
+                查看版本记录
+              </button>
+</div>
+</div>
+</div>
+</div>
+<!-- Middle-left of canvas: Subtle SecondLoop Workflow Step Card -->
+<div class="absolute top-1/2 left-12 -translate-y-1/2">
+<div class="w-[290px] rounded-xl border p-3 shadow-lg" style="background-color: #132038; border-color: #2a436e; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);">
+<div class="flex items-center justify-between gap-2 mb-2">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px]" style="color: #93c5fd;">cleaning_services</span>
+<span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-mono-sm font-mono-sm" style="background-color: #0d261a; color: #4ade80;">
+<span class="w-1.5 h-1.5 rounded-full" style="background-color: #4ade80;"></span>
+              v1.4 当前生效
+            </span>
+</div>
+<div class="flex items-center justify-between pt-2 border-t text-body-sm font-body-sm" style="border-color: #263147;"><span class="text-body-sm font-body-sm" style="color: #aebccd;">SKU 标准化 · 字段校验</span><span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2c1518; color: #fca5a5;"><span class="material-symbols-outlined text-[12px]">shield</span>已自动回滚</span></div>
+</div>
+</div>
+<!-- Bottom-left of canvas: Compact Reference Strip for Drawer Bottom Action Bar Variants -->
+<div class="absolute bottom-4 left-4 rounded-xl border px-3 py-2.5 flex flex-col gap-1.5" style="background-color: rgba(17, 24, 39, 0.9); border-color: #263147;"><div class="text-label-sm font-label-sm" style="color: #8a97a8;">抽屉底部操作栏状态变体参考</div><div class="flex flex-wrap items-center gap-2.5 text-body-sm font-body-sm"><div class="rounded-lg border px-2.5 py-2 flex items-center gap-2" style="background-color: #1e293b; border-color: #263147;"><span style="color: #aebccd;">选中候选版 (candidate):</span><span class="px-2 py-0.5 rounded border text-label-sm font-label-sm" style="background-color: #111827; border-color: #263147; color: #f1f5f9;">发起试跑</span><span class="px-2 py-0.5 rounded bg-primary-container text-on-primary text-label-sm font-label-sm">晋升生效</span></div><div class="rounded-lg border px-2.5 py-2 flex items-center gap-2" style="background-color: #1e293b; border-color: #263147;"><span style="color: #aebccd;">选中当前生效版 (active):</span><span class="px-2 py-0.5 rounded border text-label-sm font-label-sm" style="border-color: #7f1d1d; background-color: #2c1518; color: #fca5a5;">停用当前生效版本</span></div><div class="rounded-lg border px-2.5 py-2 flex items-center gap-2" style="background-color: #1e293b; border-color: #263147;"><span style="color: #aebccd;">选中已停用/已回滚版 (retired/rolled_back):</span><span class="px-2 py-0.5 rounded border text-label-sm font-label-sm" style="background-color: #111827; border-color: #263147; color: #f1f5f9;">发起试跑</span><span class="px-2 py-0.5 rounded border text-label-sm font-label-sm" style="background-color: #172554; border-color: #2563eb; color: #93c5fd;">回退到此版本</span></div></div></div>
+</main>
+<!-- 2. Right side: Full-height 520px "技能优化记录" Drawer -->
+<aside class="w-[520px] shrink-0 h-full flex flex-col border-l" style="background-color: #1e293b; border-color: #263147;">
+<!-- Drawer Header (48px) -->
+<div class="h-12 px-4 flex items-center justify-between border-b shrink-0" style="background-color: #111827; border-color: #263147;">
+<div class="flex items-center gap-2.5">
+<h2 class="text-headline-sm font-headline-sm" style="color: #f1f5f9;">技能优化记录</h2>
+<span class="px-2 py-0.5 rounded-full text-label-sm font-label-sm" style="background-color: #172554; color: #93c5fd;">
+            2 条未读
+          </span>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md hover:bg-slate-800 transition-colors" style="color: #aebccd;">
+            全部标为已读
+          </button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-slate-800 transition-colors" style="color: #8a97a8;">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- Filter Tab Bar (#0f172a background) -->
+<div class="px-4 py-2 flex items-center gap-1.5 border-b shrink-0" style="background-color: #0f172a; border-color: #263147;">
+<button class="px-2.5 py-1 rounded-lg text-label-md font-label-md hover:bg-slate-800/70 transition-colors" style="color: #aebccd;">全部</button>
+<button class="px-2.5 py-1 rounded-lg text-label-md font-label-md hover:bg-slate-800/70 transition-colors" style="color: #aebccd;">未读</button>
+<button class="px-2.5 py-1 rounded-lg text-label-md font-label-md hover:bg-slate-800/70 transition-colors" style="color: #aebccd;">待确认</button>
+<button class="px-2.5 py-1 rounded-lg text-label-md font-label-md hover:bg-slate-800/70 transition-colors" style="color: #aebccd;">已忽略·已过期</button>
+<button class="px-2.5 py-1 rounded-lg text-label-md font-label-md bg-primary-container text-on-primary font-semibold">版本</button>
+</div>
+<!-- Upper Scrollable Timeline List -->
+<div class="flex-1 min-h-0 overflow-y-auto sl-scroll px-4 py-3 relative" style="background-color: #1e293b;">
+<div class="relative pl-5 space-y-2.5"><div class="absolute left-[7px] top-3 bottom-3 w-px" style="background-color: #263147;"></div><div class="timeline-row relative p-3 border-l-2 cursor-pointer transition-colors" onclick="selectRow(this)" style="background-color: rgba(23, 37, 84, 0.5); border-left-color: #2563eb; border-bottom: 1px solid rgba(38, 49, 71, 0.5);"><span class="absolute -left-[17px] top-4 w-2.5 h-2.5 rounded-full border-2" style="background-color: #2563eb; border-color: #1e293b;"></span><div class="flex items-center justify-between gap-2 mb-1"><div class="flex items-center gap-1.5 flex-wrap"><span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: #3b82f6;"></span><span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据 · v1.5</span><span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2c1518; color: #fca5a5;">已回滚</span><span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm border" style="background-color: #2c1518; border-color: #7f1d1d; color: #fca5a5;"><span class="material-symbols-outlined text-[12px]">shield</span>系统自动回滚</span></div><span class="font-mono-sm text-mono-sm shrink-0" style="color: #8a97a8;">12-25 03:42</span></div><p class="text-body-sm font-body-sm" style="color: #aebccd;">连续失败 3 次触发自动回滚，已自动恢复至稳定版 v1.4</p></div><div class="timeline-row relative p-3 cursor-pointer hover:bg-slate-800/60 transition-colors" onclick="selectRow(this)" style="background-color: transparent; border-bottom: 1px solid rgba(38, 49, 71, 0.5);"><span class="absolute -left-[17px] top-4 w-2.5 h-2.5 rounded-full border-2" style="background-color: #4ade80; border-color: #1e293b;"></span><div class="flex items-center justify-between gap-2 mb-1"><div class="flex items-center gap-1.5 flex-wrap"><span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: #3b82f6;"></span><span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据 · v1.4</span><span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #0d261a; color: #4ade80;">当前生效</span><span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm border" style="background-color: #0f172a; border-color: #263147; color: #aebccd;">回滚恢复</span></div><span class="font-mono-sm text-mono-sm shrink-0" style="color: #8a97a8;">12-25 03:42</span></div><p class="text-body-sm font-body-sm" style="color: #aebccd;">稳定基线版 · 成功率 96% · 样本 12 次</p></div><div class="timeline-row relative p-3 cursor-pointer hover:bg-slate-800/60 transition-colors" onclick="selectRow(this)" style="background-color: transparent; border-bottom: 1px solid rgba(38, 49, 71, 0.5);"><span class="absolute -left-[17px] top-4 w-2.5 h-2.5 rounded-full border-2" style="background-color: #fbbf24; border-color: #1e293b;"></span><div class="flex items-center justify-between gap-2 mb-1"><div class="flex items-center gap-1.5 flex-wrap"><span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据 · v1.3</span><span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2c1518; color: #fca5a5;">已回滚</span><span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2a1f10; color: #fbbf24;"><span class="material-symbols-outlined text-[12px]">undo</span>人工手动回滚</span></div><span class="font-mono-sm text-mono-sm shrink-0" style="color: #8a97a8;">12-24 19:15</span></div><p class="text-body-sm font-body-sm" style="color: #aebccd;">由操作员手动回退至 v1.2</p></div><div class="timeline-row relative p-3 cursor-pointer hover:bg-slate-800/60 transition-colors" onclick="selectRow(this)" style="background-color: transparent;"><span class="absolute -left-[17px] top-4 w-2.5 h-2.5 rounded-full border-2" style="background-color: #8a97a8; border-color: #1e293b;"></span><div class="flex items-center justify-between gap-2 mb-1"><div class="flex items-center gap-1.5 flex-wrap"><span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据 · v1.2</span><span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #0f172a; color: #8a97a8;">已停用</span></div><span class="font-mono-sm text-mono-sm shrink-0" style="color: #8a97a8;">12-24 14:10</span></div><p class="text-body-sm font-body-sm" style="color: #aebccd;">被 v1.4 取代后自动停用</p></div></div>
+</div>
+<!-- Lower Detail Pane (#111827) for selected "v1.5" -->
+<div class="shrink-0 border-t px-4 py-3 space-y-2.5" style="background-color: #111827; border-color: #263147;">
+<!-- Title Row -->
+<div class="flex items-center justify-between gap-2">
+<div class="flex items-center gap-1.5">
+<span class="text-title-md font-title-md" style="color: #f1f5f9;">清洗商品数据 · v1.5</span>
+<span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm" style="background-color: #2c1518; color: #fca5a5;">已回滚</span>
+<span class="px-1.5 py-0.5 rounded-lg text-label-sm font-label-sm border" style="background-color: #2c1518; border-color: #7f1d1d; color: #fca5a5;">系统自动回滚</span>
+</div>
+<span class="font-mono-sm text-mono-sm" style="color: #8a97a8;">Run #48 · 12-25 03:42</span>
+</div>
+<!-- Rollback Reason Callout -->
+<div class="rounded-lg px-3 py-2 text-body-sm font-body-sm" style="background-color: #2c1518; color: #fca5a5;">
+          退化触发原因：成功率由 96% 降至 62%（-34%），连续 3 次运行出现字段缺失错误，系统已自动回滚至 v1.4。
+        </div>
+<!-- Compact Score Comparison Summary Row -->
+<div class="rounded-lg px-3 py-2 border flex items-center justify-between text-mono-sm font-mono-sm" style="background-color: #0f172a; border-color: #263147;">
+<span style="color: #8a97a8;">基线 v1.4 vs v1.5</span>
+<div class="flex items-center gap-3">
+<span style="color: #aebccd;">成功率 <span style="color: #4ade80;">96%</span> → <span style="color: #fca5a5;">62%</span></span>
+<span style="color: #aebccd;">耗时 <span style="color: #f1f5f9;">2.1s</span> → <span style="color: #fbbf24;">3.8s</span></span>
+<span style="color: #aebccd;">失败 <span style="color: #4ade80;">0</span> → <span style="color: #fca5a5;">3</span></span>
+</div>
+</div>
+<!-- File Diff Preview Tab ("SKILL.md") -->
+<div class="rounded-lg border overflow-hidden" style="background-color: #0b0f17; border-color: #263147;"><div class="px-2.5 py-1 border-b flex items-center justify-between" style="background-color: #0f172a; border-color: #263147;"><span class="font-mono-sm text-mono-sm font-medium" style="color: #93c5fd;">SKILL.md</span><span class="font-mono-sm text-mono-sm" style="color: #8a97a8;">@@ -14,3 +14,4 @@</span></div><div class="p-2 font-mono-sm text-mono-sm space-y-0.5 leading-relaxed"><div class="px-1.5" style="color: #aebccd;">  extract_fields: ["sku_id", "title", "price"]</div><div class="px-1.5 rounded" style="background-color: rgba(200, 30, 30, 0.16); color: #fca5a5;">- strict_schema: true</div><div class="px-1.5 rounded" style="background-color: rgba(22, 163, 74, 0.16); color: #4ade80;">+ strict_schema: false</div><div class="px-1.5 rounded" style="background-color: rgba(22, 163, 74, 0.16); color: #4ade80;">+ fallback_null_on_missing: true</div></div></div>
+</div>
+<!-- Fixed Bottom Action Bar (48px) -->
+<div class="h-12 px-4 flex items-center justify-between border-t shrink-0" style="background-color: #0f172a; border-color: #263147;">
+<span class="text-body-sm font-body-sm" style="color: #8a97a8;">历史回滚版本可重新试跑或手动回退</span>
+<div class="flex items-center gap-2">
+<button class="h-7 px-3 rounded-lg text-label-md font-label-md border hover:bg-slate-800 transition-all active:scale-95" style="background-color: #1e293b; border-color: #263147; color: #f1f5f9;">
+            发起试跑
+          </button>
+<button class="h-7 px-3 rounded-lg text-label-md font-label-md border hover:bg-blue-950/60 transition-all active:scale-95" style="background-color: #172554; border-color: #2563eb; color: #93c5fd;">
+            回退到此版本
+          </button>
+</div>
+</div>
+</aside>
+</div>
+<script>
+    function selectRow(el) {
+      document.querySelectorAll('.timeline-row').forEach(row => {
+        row.style.backgroundColor = '#111827';
+        row.style.borderLeftColor = '#263147';
+        row.style.borderLeftWidth = '1px';
+      });
+      el.style.backgroundColor = 'rgba(23, 37, 84, 0.5)';
+      el.style.borderLeftColor = '#2563eb';
+      el.style.borderLeftWidth = '2px';
+    }
+  </script>
+</body></html>

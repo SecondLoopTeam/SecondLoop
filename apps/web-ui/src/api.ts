@@ -17,6 +17,12 @@ import type {
   ListPendingApprovalsResponse,
   ListRunsResponse,
   ListWorkflowsResponse,
+  PromoteSkillVersionRequest,
+  RetireSkillVersionRequest,
+  RollbackSkillVersionRequest,
+  SkillVersionTrialMode,
+  SkillVersionTrialView,
+  SkillVersionView,
   GetSkillEvolutionStateResponse,
   GetSkillEvolutionRecordRequest,
   GetSkillEvolutionRecordResponse,
@@ -93,6 +99,7 @@ import type {
 } from '@secondloop/core';
 import { SKILL_EVOLUTION_ROUTES } from '@secondloop/core';
 import { ApiRequestError } from '@secondloop/ui-canvas';
+import type { TrialBlockedReason } from './lib/evolution-status.js';
 
 /**
  * Every HTTP call the workbench makes.
@@ -127,16 +134,25 @@ function headers(json: boolean): HeadersInit {
 export type ApiRequestFailure = ApiRequestError & {
   code?: string;
   details?: unknown;
+  /** Top-level `reasons` field used by fail-closed trial_ineligible responses. */
+  reasons?: unknown;
 };
 
 export async function parseFailure(response: Response): Promise<ApiRequestError> {
-  let body: { error?: string; message?: string; code?: string; details?: unknown } = {};
+  let body: {
+    error?: string;
+    message?: string;
+    code?: string;
+    details?: unknown;
+    reasons?: unknown;
+  } = {};
   try {
     body = (await response.json()) as {
       error?: string;
       message?: string;
       code?: string;
       details?: unknown;
+      reasons?: unknown;
     };
   } catch {
     // A proxy or a crash can answer with a non-JSON body; the status is still the fact
@@ -157,6 +173,7 @@ export async function parseFailure(response: Response): Promise<ApiRequestError>
   if (typeof body.code === 'string') failure.code = body.code;
   else if (typeof body.error === 'string') failure.code = body.error;
   if (body.details !== undefined) failure.details = body.details;
+  if (body.reasons !== undefined) failure.reasons = body.reasons;
   return failure;
 }
 
@@ -376,6 +393,182 @@ export function restoreSkillEvolutionNode(
   request: RestoreSkillEvolutionRequest,
 ): Promise<RestoreSkillEvolutionResponse> {
   return sendJson<RestoreSkillEvolutionResponse>(SKILL_EVOLUTION_ROUTES.restore, 'POST', request);
+}
+
+
+/* ---- Issue #110: immutable skill versions, controlled trials and rollback ---- */
+
+/** The single-line CAS conflict copy shared by the drawer, the panel and the retire dialog. */
+export const SKILL_VERSION_CONFLICT_MESSAGE = '版本已被其他操作更新，请刷新后重试';
+
+export interface StartSkillVersionTrialRequest {
+  graphId: string;
+  nodeId: string;
+  /** The candidate version being trialled. */
+  candidateVersionId: string;
+  /** Current active version the candidate is compared against. */
+  baselineVersionId?: string;
+  mode: SkillVersionTrialMode;
+  /** Requested number of trial samples (default 3, hard cap 10). */
+  sampleN: number;
+  /**
+   * Optional shadow sample item keys. When omitted the server derives the first `sampleN`
+   * items from the most recent run; a single key is also accepted as `itemKey` by the server.
+   */
+  itemKeys?: string[];
+  /** Source run the shadow sample inputs are frozen from; absent uses the latest run. */
+  sourceRunId?: string;
+}
+
+/** Retire request: the contract shape plus the safety fallback target the server requires. */
+export interface RetireSkillVersionClientRequest extends RetireSkillVersionRequest {
+  /** Historical stable version to fall back to when retiring the active version. */
+  fallbackVersionId?: string;
+  /** Restore the public skill baseline instead of another version. */
+  restoreBase?: boolean;
+  /** Optional pointer epoch CAS guard. */
+  epoch?: number;
+}
+
+function unwrapSkillVersion(
+  value: SkillVersionView | { version?: SkillVersionView; activeVersion?: SkillVersionView },
+): SkillVersionView {
+  if (typeof value === 'object' && value !== null && 'version' in value && value.version !== undefined) {
+    return value.version;
+  }
+  return value as SkillVersionView;
+}
+
+function unwrapSkillVersionList(
+  value: SkillVersionView[] | { versions?: SkillVersionView[] },
+): SkillVersionView[] {
+  if (Array.isArray(value)) return value;
+  return Array.isArray(value?.versions) ? value.versions : [];
+}
+
+function unwrapSkillVersionTrial(
+  value: SkillVersionTrialView | { trial?: SkillVersionTrialView },
+): SkillVersionTrialView {
+  if (typeof value === 'object' && value !== null && 'trial' in value && value.trial !== undefined) {
+    return value.trial;
+  }
+  return value as SkillVersionTrialView;
+}
+
+function unwrapSkillVersionTrialList(
+  value: SkillVersionTrialView[] | { trials?: SkillVersionTrialView[] },
+): SkillVersionTrialView[] {
+  if (Array.isArray(value)) return value;
+  return Array.isArray(value?.trials) ? value.trials : [];
+}
+
+/** List a node's immutable versions, newest first (`GET /workbench/evolution/versions`). */
+export async function listSkillVersions(
+  graphId: string,
+  nodeId: string,
+): Promise<SkillVersionView[]> {
+  const query = new URLSearchParams({ graphId, nodeId });
+  const result = await sendJson<
+    SkillVersionView[] | { versions?: SkillVersionView[] }
+  >(`${SKILL_EVOLUTION_ROUTES.versions}?${query.toString()}`, 'GET');
+  return unwrapSkillVersionList(result);
+}
+
+/** Promote one immutable version to be the node's active version (`POST .../versions/:id/promote`). */
+export async function promoteSkillVersion(
+  versionId: string,
+  request: PromoteSkillVersionRequest,
+): Promise<SkillVersionView> {
+  const result = await sendJson<
+    SkillVersionView | { version?: SkillVersionView; activeVersion?: SkillVersionView }
+  >(SKILL_EVOLUTION_ROUTES.promote.replace(':id', encodeURIComponent(versionId)), 'POST', request);
+  return unwrapSkillVersion(result);
+}
+
+/** Retire a version; retiring the active one requires a fallback target or baseline restore. */
+export async function retireSkillVersion(
+  versionId: string,
+  request: RetireSkillVersionClientRequest,
+): Promise<SkillVersionView> {
+  const result = await sendJson<
+    SkillVersionView | { version?: SkillVersionView; activeVersion?: SkillVersionView }
+  >(SKILL_EVOLUTION_ROUTES.retire.replace(':id', encodeURIComponent(versionId)), 'POST', request);
+  return unwrapSkillVersion(result);
+}
+
+/** Manually roll the node back to a retired/rolled-back/active version. */
+export async function rollbackSkillVersion(
+  request: RollbackSkillVersionRequest,
+): Promise<SkillVersionView> {
+  const result = await sendJson<
+    SkillVersionView | { version?: SkillVersionView; activeVersion?: SkillVersionView }
+  >(SKILL_EVOLUTION_ROUTES.rollbackTo, 'POST', request);
+  return unwrapSkillVersion(result);
+}
+
+/** Start a controlled shadow/nextN trial for one candidate version. */
+export async function startSkillVersionTrial(
+  request: StartSkillVersionTrialRequest,
+): Promise<SkillVersionTrialView> {
+  const result = await sendJson<
+    SkillVersionTrialView | { trial?: SkillVersionTrialView }
+  >(SKILL_EVOLUTION_ROUTES.trials, 'POST', request);
+  return unwrapSkillVersionTrial(result);
+}
+
+/** List a node's controlled trials, newest first (`GET /workbench/evolution/trials`). */
+export async function listSkillVersionTrials(
+  graphId: string,
+  nodeId: string,
+): Promise<SkillVersionTrialView[]> {
+  const query = new URLSearchParams({ graphId, nodeId });
+  const result = await sendJson<
+    SkillVersionTrialView[] | { trials?: SkillVersionTrialView[] }
+  >(`${SKILL_EVOLUTION_ROUTES.trials}?${query.toString()}`, 'GET');
+  return unwrapSkillVersionTrialList(result);
+}
+
+/** Whether a failed version action lost the pointer CAS race (409). */
+export function isSkillVersionConflict(cause: unknown): boolean {
+  if (cause instanceof ApiRequestError && cause.status === 409) return true;
+  if (!(cause instanceof Error)) return false;
+  return /version_conflict|epoch_conflict|版本已被其他操作更新/i.test(cause.message);
+}
+
+/**
+ * Extract the fail-closed safety blockers from a 400 `trial_ineligible` response.
+ *
+ * Returns `null` for any other failure so callers can rethrow it as a normal error. The
+ * dialog renders these exact reasons and never triggers a run when present.
+ */
+export function trialIneligibleReasons(cause: unknown): TrialBlockedReason[] | null {
+  const code = cause instanceof ApiRequestError ? (cause as ApiRequestFailure).code : undefined;
+  const message = cause instanceof Error ? cause.message : '';
+  const ineligible =
+    code === 'trial_ineligible' ||
+    message === 'trial_ineligible' ||
+    /不可自动试跑|trial_ineligible/i.test(message);
+  if (!ineligible) return null;
+  const details = cause instanceof ApiRequestError ? (cause as ApiRequestFailure).details : undefined;
+  const topLevel = cause instanceof ApiRequestError ? (cause as ApiRequestFailure).reasons : undefined;
+  const raw =
+    topLevel !== undefined
+      ? topLevel
+      : typeof details === 'object' && details !== null
+        ? (details as { reasons?: unknown }).reasons
+        : undefined;
+  const list = Array.isArray(raw)
+    ? raw.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    : [];
+  if (list.length > 0) return list.map((message) => ({ message }));
+  return [
+    {
+      message:
+        message !== '' && message !== 'trial_ineligible'
+          ? message
+          : '当前步骤存在外部副作用或不受支持的脚本原语，已按 fail-closed 拦截，0 次触发实际运行',
+    },
+  ];
 }
 
 /**

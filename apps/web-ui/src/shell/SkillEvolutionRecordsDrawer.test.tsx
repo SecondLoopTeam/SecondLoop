@@ -3,7 +3,12 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
+import type {
+  SkillEvolutionNodeState,
+  SkillEvolutionRecordView,
+  SkillVersionEvent,
+  SkillVersionView,
+} from '@secondloop/core';
 import {
   SkillEvolutionRecordsDrawer,
   formatGateStatus,
@@ -175,6 +180,7 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
       ['unread', '未读'],
       ['pending', '待确认'],
       ['history', '已忽略·已过期'],
+      ['versions', '版本'],
     ]);
     const history = container.querySelector<HTMLButtonElement>(
       '[data-evolution-filter="history"]',
@@ -646,6 +652,266 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     expect(container.querySelector('[data-evolution-drawer-error="true"]')?.textContent).toContain(
       '版本冲突',
     );
+    await unmount();
+  });
+});
+
+function makeVersion(
+  over: Partial<SkillVersionView> & { rollbackActor?: 'auto' | 'manual' | null } = {},
+): SkillVersionView {
+  return ({
+    id: 'skv-1',
+    workspaceId: 'ws',
+    graphId: 'g1',
+    nodeId: 'n1',
+    contentHash: 'hash-1',
+    baseSkillVersion: '1.4',
+    status: 'active',
+    summary: '稳定基线版',
+    createdAt: '2026-12-25T03:42:00.000Z',
+    ...over,
+  } as SkillVersionView);
+}
+
+function makeVersionEvent(over: Partial<SkillVersionEvent> = {}): SkillVersionEvent {
+  return {
+    id: 'evt-1',
+    workspaceId: 'ws',
+    graphId: 'g1',
+    nodeId: 'n1',
+    kind: 'rolled_back',
+    actor: 'auto',
+    createdAt: '2026-12-25T03:42:00.000Z',
+    ...over,
+  };
+}
+
+describe('SkillEvolutionRecordsDrawer version timeline (Issue 110)', () => {
+  it('renders the 版本 tab timeline with auto vs manual rollback distinctions and unread dots', () => {
+    const versions: SkillVersionView[] = [
+      makeVersion({
+        id: 'skv-1.5',
+        baseSkillVersion: '1.5',
+        status: 'rolled_back',
+        rollbackActor: 'auto',
+        summary: '连续失败 3 次触发自动回滚，已自动恢复至稳定版 v1.4',
+        createdAt: '2026-12-25T03:42:00.000Z',
+      }),
+      makeVersion({
+        id: 'skv-1.4',
+        baseSkillVersion: '1.4',
+        status: 'active',
+        summary: '稳定基线版 · 成功率 96% · 样本 12 次',
+        createdAt: '2026-12-25T03:40:00.000Z',
+      }),
+      makeVersion({
+        id: 'skv-1.3',
+        baseSkillVersion: '1.3',
+        status: 'rolled_back',
+        rollbackActor: 'manual',
+        summary: '由操作员手动回退至 v1.2',
+        createdAt: '2026-12-24T19:15:00.000Z',
+      }),
+      makeVersion({
+        id: 'skv-1.2',
+        baseSkillVersion: '1.2',
+        status: 'retired',
+        summary: '被 v1.4 取代后自动停用',
+        createdAt: '2026-12-24T14:10:00.000Z',
+      }),
+    ];
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({
+          unreadCount: 2,
+          versions,
+          initialFilter: 'versions',
+        })}
+      />,
+    );
+    expect(html).toContain('data-evolution-filter="versions"');
+    expect(html).toContain('版本');
+    expect(html).toContain('2 条未读');
+    expect(html).toContain('data-evolution-version-timeline="true"');
+    expect(html).toContain('系统自动回滚');
+    expect(html).toContain('人工手动回滚');
+    expect(html).toMatch(/data-version-rollback-actor="auto"[^>]*text-danger-ink/u);
+    expect(html).toMatch(/data-version-rollback-actor="manual"[^>]*text-warning-ink/u);
+    // Header count and timeline dots agree (the first two rows are unread).
+    expect(html.match(/data-version-unread-dot="true"/gu)).toHaveLength(2);
+    expect(html).toContain('data-version-status="rolled_back"');
+    expect(html).toContain('data-version-status="active"');
+    expect(html).toContain('data-version-status="retired"');
+  });
+
+  it('switches the 48px action bar by selected version status and invokes version actions', async () => {
+    const onStartTrial = vi.fn(async () => undefined);
+    const onPromoteVersion = vi.fn(async () => undefined);
+    const onRetireVersion = vi.fn(async () => undefined);
+    const onRollbackVersion = vi.fn(async () => undefined);
+
+    const candidate = await mount(
+      baseProps({
+        versions: [
+          makeVersion({
+            id: 'skv-cand',
+            baseSkillVersion: '1.6',
+            status: 'candidate',
+            createdAt: '2026-12-25T04:00:00.000Z',
+          }),
+        ],
+        initialFilter: 'versions',
+        onStartTrial,
+        onPromoteVersion,
+      }),
+    );
+    expect(candidate.container.textContent).toContain('候选版本可发起试跑或直接晋升');
+    expect(candidate.container.textContent).toContain('发起试跑');
+    expect(candidate.container.textContent).toContain('晋升生效');
+    await act(async () => {
+      candidate.container
+        .querySelector<HTMLButtonElement>('[data-version-action="promote"]')
+        ?.click();
+    });
+    expect(onPromoteVersion).toHaveBeenCalledWith('n1', 'skv-cand');
+    await act(async () => {
+      candidate.container
+        .querySelector<HTMLButtonElement>('[data-version-action="start-trial"]')
+        ?.click();
+    });
+    expect(onStartTrial).toHaveBeenCalledWith('n1', 'skv-cand');
+    await candidate.unmount();
+
+    const active = await mount(
+      baseProps({
+        versions: [makeVersion({ id: 'skv-active', status: 'active' })],
+        initialFilter: 'versions',
+        onRetireVersion,
+      }),
+    );
+    expect(active.container.textContent).toContain('停用当前生效版本');
+    await act(async () => {
+      active.container
+        .querySelector<HTMLButtonElement>('[data-version-action="retire"]')
+        ?.click();
+    });
+    expect(onRetireVersion).toHaveBeenCalledWith('n1', 'skv-active');
+    await active.unmount();
+
+    const retired = await mount(
+      baseProps({
+        versions: [
+          makeVersion({
+            id: 'skv-retired',
+            baseSkillVersion: '1.2',
+            status: 'retired',
+            createdAt: '2026-12-24T14:10:00.000Z',
+          }),
+        ],
+        initialFilter: 'versions',
+        onStartTrial,
+        onRollbackVersion,
+      }),
+    );
+    expect(retired.container.textContent).toContain('历史回滚版本可重新试跑或手动回退');
+    expect(retired.container.textContent).toContain('回退到此版本');
+    await act(async () => {
+      retired.container
+        .querySelector<HTMLButtonElement>('[data-version-action="rollback-to"]')
+        ?.click();
+    });
+    expect(onRollbackVersion).toHaveBeenCalledWith('n1', 'skv-retired');
+    await retired.unmount();
+  });
+});
+
+
+describe('SkillEvolutionRecordsDrawer version rollback actor and conflicts (Issue 110)', () => {
+  it('uses each version rollbackActor and never falls back to node lastRollback', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({
+          unreadCount: 0,
+          initialFilter: 'versions',
+          nodeStates: {
+            n1: {
+              lastRollback: {
+                id: 'evt-new-auto',
+                workspaceId: 'ws',
+                graphId: 'g1',
+                nodeId: 'n1',
+                kind: 'rolled_back',
+                actor: 'auto',
+                createdAt: '2026-12-25T04:00:00.000Z',
+              },
+            },
+          },
+          versions: [
+            makeVersion({
+              id: 'skv-auto-new',
+              baseSkillVersion: '1.6',
+              status: 'rolled_back',
+              rollbackActor: 'auto',
+              createdAt: '2026-12-25T04:00:00.000Z',
+            }),
+            makeVersion({
+              id: 'skv-old-manual',
+              baseSkillVersion: '1.3',
+              status: 'rolled_back',
+              rollbackActor: 'manual',
+              createdAt: '2026-12-24T19:15:00.000Z',
+            }),
+          ],
+        })}
+      />,
+    );
+    expect(html).toContain('data-version-rollback-actor="auto"');
+    expect(html).toContain('data-version-rollback-actor="manual"');
+    expect(html).toMatch(/data-evolution-version-row="skv-old-manual"[\s\S]*?data-version-actor="manual"/u);
+  });
+
+  it('shows a neutral 刷新状态 action when a version action hits a 409 conflict', async () => {
+    const onPromoteVersion = vi.fn(async () => {
+      throw new Error('版本已被其他操作更新，请刷新后重试');
+    });
+    const onRefreshVersions = vi.fn(async () => undefined);
+    const { container, unmount } = await mount(
+      baseProps({
+        initialFilter: 'versions',
+        versions: [
+          makeVersion({
+            id: 'skv-cand',
+            baseSkillVersion: '1.6',
+            status: 'candidate',
+            createdAt: '2026-12-25T04:00:00.000Z',
+          }),
+        ],
+        onPromoteVersion,
+        onRefreshVersions,
+      }),
+    );
+    const promote = container.querySelector<HTMLButtonElement>(
+      '[data-version-action="promote"]',
+    );
+    await act(async () => {
+      promote?.click();
+      await Promise.resolve();
+    });
+    const conflict = container.querySelector<HTMLElement>(
+      '[data-evolution-version-conflict="true"]',
+    );
+    expect(conflict?.textContent).toContain('版本已被其他操作更新，请刷新后重试');
+    const refresh = container.querySelector<HTMLButtonElement>(
+      '[data-version-action="refresh"]',
+    );
+    expect(refresh?.className).toContain('border-border');
+    expect(refresh?.className).toContain('bg-surface-raised');
+    expect(refresh?.className).not.toContain('bg-danger-solid');
+    await act(async () => {
+      refresh?.click();
+      await Promise.resolve();
+    });
+    expect(onRefreshVersions).toHaveBeenCalledWith('n1');
     await unmount();
   });
 });
