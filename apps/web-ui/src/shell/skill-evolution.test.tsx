@@ -8,6 +8,7 @@ import type {
   SkillEvolutionNodeState,
   SkillEvolutionProposalView,
   SkillVariantPackage,
+  SkillVersionView,
   StepNode,
 } from '@secondloop/core';
 import { NodeDetailDrawer } from './NodeDetailDrawer.js';
@@ -444,5 +445,209 @@ describe('SkillSettings script list and save', () => {
     expect(container.textContent).toContain('待查看优化建议');
     await click(buttonByText(container, '采纳'));
     expect(onAcceptEvolution).toHaveBeenCalledWith('prop-1');
+  });
+});
+
+
+function makeVersion(over: Partial<SkillVersionView> = {}): SkillVersionView {
+  return {
+    id: 'skv-1',
+    workspaceId: 'ws',
+    graphId: 'g1',
+    nodeId: 'step-1',
+    contentHash: 'hash-1',
+    baseSkillVersion: '1.4',
+    status: 'active',
+    summary: '稳定基线版本',
+    createdAt: '2026-12-25T03:00:00.000Z',
+    ...over,
+  };
+}
+
+describe('SkillEvolutionPanel version section (Issue 110)', () => {
+  it('renders all six version status badges with semantic tones and the score table', () => {
+    const active = makeVersion({ id: 'skv-active', status: 'active', baseSkillVersion: '1.4' });
+    const versions: SkillVersionView[] = [
+      makeVersion({ id: 'skv-cand', status: 'candidate', baseSkillVersion: '1.5' }),
+      makeVersion({ id: 'skv-trial', status: 'trial', baseSkillVersion: '1.6' }),
+      makeVersion({ id: 'skv-canary', status: 'canary', baseSkillVersion: '1.7' }),
+      active,
+      makeVersion({ id: 'skv-retired', status: 'retired', baseSkillVersion: '1.3' }),
+      makeVersion({ id: 'skv-rolled', status: 'rolled_back', baseSkillVersion: '1.2' }),
+    ];
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions }}
+      />,
+    );
+    expect(html).toContain('data-evolution-panel="versions"');
+    expect(html).toContain('技能版本');
+    for (const label of ['候选', '试跑中', '灰度抽样', '当前生效', '已停用', '已回滚']) {
+      expect(html).toContain(label);
+    }
+    expect(html).toContain('bg-accent-soft text-accent-ink');
+    expect(html).toContain('bg-warning-soft text-warning-ink');
+    expect(html).toContain('bg-success-soft text-success-ink');
+    expect(html).toContain('bg-surface-sunken text-text-secondary');
+    expect(html).toContain('bg-danger-soft text-danger-ink');
+    expect(html).toContain('data-skill-version-score-table="true"');
+    expect(html).toContain('样本不足（需 ≥3 次有效运行才评估）');
+    expect(html).toContain('发起试跑');
+    expect(html).toContain('晋升生效');
+    expect(html).toContain('停用');
+    expect(html).toContain('回退到此版本');
+  });
+
+  it('invokes version actions and shows the submitting promote label', async () => {
+    let resolvePromote: (() => void) | undefined;
+    const onPromoteVersion = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePromote = resolve;
+        }),
+    );
+    const onStartTrial = vi.fn(async () => undefined);
+    const active = makeVersion({ id: 'skv-active', status: 'active' });
+    const candidate = makeVersion({ id: 'skv-cand', status: 'candidate', baseSkillVersion: '1.5' });
+    const container = await mount(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [candidate, active] }}
+        onStartTrial={onStartTrial}
+        onPromoteVersion={onPromoteVersion}
+      />,
+    );
+    const activePromote = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-active"][data-version-action="promote"]',
+    );
+    expect(activePromote).toBeNull();
+    const activeRollback = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-active"][data-version-action="rollback-to"]',
+    );
+    expect(activeRollback).toBeNull();
+    const activeRetire = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-active"][data-version-action="retire"]',
+    );
+    expect(activeRetire?.textContent).toContain('停用当前生效版本');
+
+    const promote = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-cand"][data-version-action="promote"]',
+    );
+    await act(async () => {
+      promote?.click();
+    });
+    expect(onPromoteVersion).toHaveBeenCalledWith('step-1', 'skv-cand');
+    expect(promote?.textContent).toContain('晋升中…');
+    expect(promote?.disabled).toBe(true);
+    await act(async () => {
+      resolvePromote?.();
+      await Promise.resolve();
+    });
+    expect(promote?.textContent).toContain('晋升生效');
+
+    const trial = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-cand"][data-version-action="start-trial"]',
+    );
+    await click(trial);
+    expect(onStartTrial).toHaveBeenCalledWith('step-1', 'skv-cand');
+  });
+
+  it('disables every version action in read-only replay and explains why', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{
+          activeVersion: makeVersion({ id: 'skv-active', status: 'active' }),
+          versions: [makeVersion({ id: 'skv-cand', status: 'candidate' })],
+        }}
+        onStartTrial={() => undefined}
+        onPromoteVersion={() => undefined}
+        onRetireVersion={() => undefined}
+        onRollbackVersion={() => undefined}
+        readOnly
+      />,
+    );
+    expect(html).toContain('data-version-readonly="true"');
+    expect(html).toContain('只读态（历史回看不可修改）');
+    expect(html).toContain('历史回看为只读，无法修改草稿');
+    const buttons = html.match(/<button[^>]*data-version-action="(start-trial|promote|retire|rollback-to)"[^>]*>/gu) ?? [];
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const tag of buttons) {
+      expect(tag).toContain('disabled');
+      expect(tag).toContain('disabled:opacity-40');
+    }
+  });
+
+  it('shows the side-effect warning and disables 发起试跑 when trial safety is blocked', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{
+          activeVersion: makeVersion({ id: 'skv-active', status: 'active' }),
+          versions: [makeVersion({ id: 'skv-cand', status: 'candidate' })],
+        }}
+        trialSafety={{ eligible: false }}
+        onStartTrial={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-version-trial-blocked="true"');
+    expect(html).toContain('步骤含浏览器/MCP/外网脚本，不支持自动试跑，请人工审核后晋升');
+    expect(html).toContain('bg-warning-soft');
+    expect(html).toContain('text-warning-ink');
+    const trial =
+      [...html.matchAll(/<button[^>]*>/gu)]
+        .map((match) => match[0])
+        .find(
+          (tag) =>
+            tag.includes('data-version-action="start-trial"') &&
+            tag.includes('data-version-id="skv-cand"'),
+        ) ?? '';
+    expect(trial).toContain('disabled');
+  });
+
+  it('shows the single-line CAS conflict with a neutral 刷新状态 button and recovers on refresh', async () => {
+    const onPromoteVersion = vi.fn(async () => {
+      throw new Error('版本已被其他操作更新，请刷新后重试');
+    });
+    let resolveRefresh: (() => void) | undefined;
+    const onRefreshVersions = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    const active = makeVersion({ id: 'skv-active', status: 'active' });
+    const candidate = makeVersion({ id: 'skv-cand', status: 'candidate' });
+    const container = await mount(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [candidate, active] }}
+        onPromoteVersion={onPromoteVersion}
+        onRefreshVersions={onRefreshVersions}
+      />,
+    );
+    const promote = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-cand"][data-version-action="promote"]',
+    );
+    await click(promote);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const conflict = container.querySelector<HTMLElement>('[data-version-conflict="true"]');
+    expect(conflict?.textContent).toContain('版本已被其他操作更新，请刷新后重试');
+    expect(conflict?.className).toContain('bg-danger-soft');
+    expect(conflict?.className).toContain('text-danger-ink');
+    const refresh = container.querySelector<HTMLButtonElement>('[data-version-action="refresh"]');
+    expect(refresh?.className).toContain('border-border');
+    expect(refresh?.className).toContain('bg-surface-raised');
+    expect(refresh?.className).not.toContain('bg-danger-solid');
+    await click(refresh);
+    expect(onRefreshVersions).toHaveBeenCalledWith('step-1');
+    await act(async () => {
+      resolveRefresh?.();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-version-conflict="true"]')).toBeNull();
   });
 });

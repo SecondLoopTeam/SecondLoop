@@ -1,0 +1,272 @@
+{
+  "name": "Issue #110 S1 · 技能版本六态 + 成绩对比 (dark)",
+  "description": "Read-only guard for the #110 S1 step-drawer 技能版本 block: the six version status badges (候选/试跑中/灰度抽样/当前生效/已停用/已回滚), the normal 成绩对比 table (可晋升), plus the S1b 样本不足(<3) and S1c 明显退化 data states. Does not mutate any version state.",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux",
+  "viewport": "desktop",
+  "colorScheme": "dark",
+  "networkPolicy": "none",
+  "steps": [
+    {
+      "name": "goto",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "open-s1",
+      "action": "click",
+      "target": "S1 · 技能版本六态 + 成绩对比"
+    },
+    {
+      "name": "wait-drawer",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-settings",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-tab",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "assert-active",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=active]"
+      }
+    },
+    {
+      "name": "assert-candidate",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=candidate]"
+      }
+    },
+    {
+      "name": "assert-trial",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=trial]"
+      }
+    },
+    {
+      "name": "assert-canary",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=canary]"
+      }
+    },
+    {
+      "name": "assert-retired",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=retired]"
+      }
+    },
+    {
+      "name": "assert-rolledback",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-version-card=rolled_back]"
+      }
+    },
+    {
+      "name": "scroll-top",
+      "action": "scroll",
+      "target": "[data-version-card=active]"
+    },
+    {
+      "name": "wait-top",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-badges-top",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "scroll-bottom",
+      "action": "scroll",
+      "target": "[data-version-card=rolled_back]"
+    },
+    {
+      "name": "wait-bottom",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-badges-bottom",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "assert-score-normal",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-score-state=normal]"
+      }
+    },
+    {
+      "name": "assert-promote",
+      "action": "assert",
+      "expect": {
+        "text": "可晋升"
+      }
+    },
+    {
+      "name": "scroll-score",
+      "action": "scroll",
+      "target": "[data-skill-version-score-table=true]"
+    },
+    {
+      "name": "wait-score",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-score",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "close1",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "wait-c1",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "open-s1b",
+      "action": "click",
+      "target": "S1b · 样本不足候选(<3)"
+    },
+    {
+      "name": "wait-d1",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-settings2",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-t2",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "assert-insufficient",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-score-state=insufficient]"
+      }
+    },
+    {
+      "name": "assert-inc-text",
+      "action": "assert",
+      "expect": {
+        "text": "样本不足（需 ≥3 次有效运行才评估）"
+      }
+    },
+    {
+      "name": "scroll-inc",
+      "action": "scroll",
+      "target": "[data-score-state=insufficient]"
+    },
+    {
+      "name": "wait-inc",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-insufficient",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    },
+    {
+      "name": "close2",
+      "action": "press",
+      "key": "Escape"
+    },
+    {
+      "name": "wait-c2",
+      "action": "wait",
+      "ms": 400
+    },
+    {
+      "name": "open-s1c",
+      "action": "click",
+      "target": "S1c · 明显退化候选"
+    },
+    {
+      "name": "wait-d2",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "tab-settings3",
+      "action": "click",
+      "target": "设置与指令"
+    },
+    {
+      "name": "wait-t3",
+      "action": "wait",
+      "ms": 450
+    },
+    {
+      "name": "assert-degraded",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-score-state=degraded]"
+      }
+    },
+    {
+      "name": "assert-degraded-alert",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-score-degraded-alert=true]"
+      }
+    },
+    {
+      "name": "assert-deg-text",
+      "action": "assert",
+      "expect": {
+        "text": "明显退化，不建议晋升"
+      }
+    },
+    {
+      "name": "scroll-deg",
+      "action": "scroll",
+      "target": "[data-score-degraded-alert=true]"
+    },
+    {
+      "name": "wait-deg",
+      "action": "wait",
+      "ms": 300
+    },
+    {
+      "name": "shot-degraded",
+      "action": "wait",
+      "ms": 200,
+      "screenshot": "viewport"
+    }
+  ]
+}

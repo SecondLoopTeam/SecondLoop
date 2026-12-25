@@ -1,14 +1,31 @@
-import { useMemo, useState } from 'react';
+import { createContext, useContext, useMemo, useState } from 'react';
 import type {
   SkillEvolutionNodeState,
   SkillPackageDiff,
   SkillVariantPackage,
   SkillVariantSnapshot,
+  SkillVersionStatus,
+  SkillVersionView,
 } from '@secondloop/core';
 import { diffSkillVariants } from '@secondloop/core';
 import { diffTextLines } from '../lib/textDiff.js';
 import type { TextDiffLine, TextDiffSegment } from '../lib/textDiff.js';
 import { Icon } from '../icons/Icon.js';
+import { SKILL_VERSION_CONFLICT_MESSAGE, isSkillVersionConflict } from '../api.js';
+import {
+  formatSkillVersionLabel,
+  SKILL_VERSION_STATUS_LABEL,
+  SKILL_VERSION_STATUS_TONE,
+} from '../lib/evolution-status.js';
+import type { TrialBlockedReason } from '../lib/evolution-status.js';
+import {
+  SkillVersionScoreTable,
+  extractVersionScoreMetrics,
+  formatScoreDuration,
+  formatScorePercent,
+  formatScoreTokens,
+} from './SkillVersionScoreTable.js';
+import type { SkillVersionScoreMetrics } from './SkillVersionScoreTable.js';
 
 /**
  * One file-level script change in a variant package diff.
@@ -401,6 +418,26 @@ export function SkillPackageDiffView(props: {
   );
 }
 
+export interface SkillVersionTrialSafety {
+  eligible: boolean;
+  reasons?: readonly string[];
+}
+
+/** Shared version-action wiring: App provides it via context so NodeDetailDrawer stays untouched. */
+export interface SkillVersionActions {
+  onStartTrial?(nodeId: string, versionId: string): Promise<void> | void;
+  onPromoteVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRetireVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRollbackVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRefreshVersions?(nodeId: string): Promise<void> | void;
+  trialSafety?(nodeId: string, versionId?: string): SkillVersionTrialSafety | undefined;
+  versionScores?(nodeId: string, versionId: string): SkillVersionScoreMetrics | undefined;
+}
+
+export const SkillVersionActionsContext = createContext<SkillVersionActions | undefined>(
+  undefined,
+);
+
 export interface SkillEvolutionPanelProps {
   nodeId: string;
   state: SkillEvolutionNodeState | undefined;
@@ -411,6 +448,61 @@ export interface SkillEvolutionPanelProps {
   onRestore?(nodeId: string): Promise<void> | void;
   /** History snapshot replay is inspect-only: decisions disable with an explanation. */
   readOnly?: boolean;
+  /* Issue 110: immutable version actions; context supplies the same callbacks from App. */
+  onStartTrial?(nodeId: string, versionId: string): Promise<void> | void;
+  onPromoteVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRetireVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRollbackVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRefreshVersions?(nodeId: string): Promise<void> | void;
+  trialSafety?: SkillVersionTrialSafety;
+  versionScores?: Readonly<Record<string, SkillVersionScoreMetrics>>;
+}
+
+type VersionAction = 'trial' | 'promote' | 'retire' | 'rollback' | 'refresh';
+
+function VersionStatusBadge(props: { status: SkillVersionStatus }) {
+  return (
+    <span
+      data-version-status-badge={props.status}
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-0.5 font-mono-sm text-mono-sm font-medium ${SKILL_VERSION_STATUS_TONE[props.status]}`}
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${
+          props.status === 'active'
+            ? 'bg-success-ink'
+            : props.status === 'rolled_back'
+              ? 'bg-danger-ink'
+              : props.status === 'retired'
+                ? 'bg-text-secondary'
+                : props.status === 'canary'
+                  ? 'bg-warning-ink'
+                  : 'bg-accent-ink'
+        }`}
+      />
+      {SKILL_VERSION_STATUS_LABEL[props.status]}
+    </span>
+  );
+}
+
+function trialSafetyFromState(state: SkillEvolutionNodeState | undefined): SkillVersionTrialSafety | undefined {
+  const safety = state?.trial?.safety;
+  if (typeof safety !== 'object' || safety === null) return undefined;
+  const record = safety as Record<string, unknown>;
+  if (typeof record['eligible'] !== 'boolean') return undefined;
+  const rawReasons = record['reasons'];
+  const reasons = Array.isArray(rawReasons)
+    ? rawReasons.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    : undefined;
+  return {
+    eligible: record['eligible'],
+    ...(reasons === undefined || reasons.length === 0 ? {} : { reasons }),
+  };
+}
+
+function blockedTrialCopy(safety: SkillVersionTrialSafety): string {
+  const reasons = safety.reasons ?? [];
+  if (reasons.length > 0) return reasons.join('；');
+  return '步骤含浏览器/MCP/外网脚本，不支持自动试跑，请人工审核后晋升';
 }
 
 type EvolutionAction = 'accept' | 'reject' | 'restore';
@@ -419,12 +511,87 @@ const EMPTY_VARIANT: SkillVariantPackage = { skillMarkdown: '', scripts: {} };
 
 export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
   const { state } = props;
+  const actions = useContext(SkillVersionActionsContext);
   const [submitting, setSubmitting] = useState<EvolutionAction | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [versionSubmitting, setVersionSubmitting] = useState<VersionAction | null>(null);
+  const [versionError, setVersionError] = useState<string | null>(null);
+  const [versionConflict, setVersionConflict] = useState(false);
   const pending = state?.pending;
   const applied = state?.applied;
+  const versions = useMemo(() => {
+    const list = state?.versions ?? [];
+    if (state?.activeVersion === undefined) return list;
+    return list.some((version) => version.id === state.activeVersion?.id)
+      ? list
+      : [state.activeVersion, ...list];
+  }, [state?.activeVersion, state?.versions]);
+  const activeVersion =
+    state?.activeVersion ?? versions.find((version) => version.status === 'active');
+  const candidateVersions = versions.filter((version) => version.id !== activeVersion?.id);
+  const trial = state?.trial;
+  const hasVersionSection =
+    activeVersion !== undefined ||
+    versions.length > 0 ||
+    trial !== undefined ||
+    state?.lastRollback !== undefined;
 
-  if (pending === undefined && applied === undefined) return null;
+  const resolveSafety = (versionId?: string): SkillVersionTrialSafety | undefined =>
+    props.trialSafety ??
+    actions?.trialSafety?.(props.nodeId, versionId) ??
+    trialSafetyFromState(state);
+  const resolveScore = (version: SkillVersionView): SkillVersionScoreMetrics =>
+    props.versionScores?.[version.id] ??
+    actions?.versionScores?.(props.nodeId, version.id) ??
+    extractVersionScoreMetrics(version) ?? { sampleCount: 0 };
+
+  const trialCandidate =
+    (trial === undefined
+      ? undefined
+      : versions.find((version) => version.id === trial.candidateVersionId)) ??
+    versions.find(
+      (version) =>
+        version.status === 'candidate' ||
+        version.status === 'trial' ||
+        version.status === 'canary',
+    ) ??
+    candidateVersions[0];
+  const trialBaseline =
+    (trial?.baselineVersionId === undefined
+      ? undefined
+      : versions.find((version) => version.id === trial.baselineVersionId)) ??
+    activeVersion ??
+    versions.find((version) => version.id !== trialCandidate?.id);
+
+  const onStartTrial = props.onStartTrial ?? actions?.onStartTrial;
+  const onPromoteVersion = props.onPromoteVersion ?? actions?.onPromoteVersion;
+  const onRetireVersion = props.onRetireVersion ?? actions?.onRetireVersion;
+  const onRollbackVersion = props.onRollbackVersion ?? actions?.onRollbackVersion;
+  const onRefreshVersions = props.onRefreshVersions ?? actions?.onRefreshVersions;
+
+  const runVersionAction = async (
+    kind: VersionAction,
+    action: (() => void | Promise<void>) | undefined,
+  ): Promise<void> => {
+    if (action === undefined || versionSubmitting !== null) return;
+    setVersionSubmitting(kind);
+    setVersionError(null);
+    if (kind !== 'refresh') setVersionConflict(false);
+    try {
+      await action();
+      if (kind === 'refresh') setVersionConflict(false);
+    } catch (cause) {
+      if (isSkillVersionConflict(cause)) {
+        setVersionConflict(true);
+      } else {
+        setVersionError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      setVersionSubmitting(null);
+    }
+  };
+
+  if (pending === undefined && applied === undefined && !hasVersionSection) return null;
 
   const runAction = async (kind: EvolutionAction, action: (() => void | Promise<void>) | undefined): Promise<void> => {
     if (action === undefined || submitting !== null) return;
@@ -439,8 +606,288 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
     }
   };
 
+  const versionCard = (version: SkillVersionView) => {
+    const status = version.status;
+    const isActive = status === 'active';
+    const canPromote = status === 'candidate' || status === 'trial' || status === 'canary';
+    const canRollback = status === 'retired' || status === 'rolled_back';
+    const canTrial = !isActive && status !== 'trial';
+    const safety = resolveSafety(version.id);
+    const metrics = resolveScore(version);
+    const metricParts: string[] = [];
+    if (metrics.successRate !== undefined) {
+      metricParts.push(`成功率 ${formatScorePercent(metrics.successRate)}`);
+    }
+    if (metrics.avgDurationMs !== undefined) {
+      metricParts.push(`耗时 ${formatScoreDuration(metrics.avgDurationMs)}`);
+    }
+    const tokens =
+      metrics.avgTokens ??
+      (metrics.avgPromptTokens !== undefined || metrics.avgCompletionTokens !== undefined
+        ? (metrics.avgPromptTokens ?? 0) + (metrics.avgCompletionTokens ?? 0)
+        : undefined);
+    if (tokens !== undefined) {
+      metricParts.push(`Token ${formatScoreTokens(tokens)} tok`);
+    }
+    const trialBlocked = !isActive && safety?.eligible === false;
+    const disabledBase = versionSubmitting !== null || props.readOnly === true;
+    const label = formatSkillVersionLabel(version);
+    const isTrialCandidate = trial?.candidateVersionId === version.id;
+    const trialSummary =
+      trial === undefined || !isTrialCandidate
+        ? null
+        : `候选优化 · ${trial.mode === 'shadow' ? '影子试跑' : '灰度抽样'} ${String(
+            trial.completedSamples,
+          )}/${String(trial.targetSamples)} 样本`;
+    const readOnlyTitle = props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined;
+    return (
+      <div
+        key={version.id}
+        data-version-card={status}
+        data-version-id={version.id}
+        className={`flex flex-col gap-2 rounded-xl border p-space-md ${
+          isActive
+            ? 'border-border bg-surface-raised'
+            : 'border-accent-solid/40 bg-accent-soft/20'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="rounded-lg border border-border/60 bg-surface-raised px-1.5 py-0.5 font-mono-md text-mono-md text-text-primary">
+              {label}
+            </span>
+            <VersionStatusBadge status={status} />
+          </div>
+          <span className="font-body-sm text-body-sm text-text-secondary">
+            {isActive ? '当前生效版本' : status === 'rolled_back' ? '已回滚版本' : '历史版本'}
+          </span>
+        </div>
+        {version.summary === undefined || version.summary.trim() === '' ? null : (
+          <p className="break-words font-body-sm text-body-sm leading-snug text-text-primary">
+            {version.summary}
+          </p>
+        )}
+        {metricParts.length === 0 ? null : (
+          <p
+            data-version-metrics="true"
+            className="break-words font-mono-sm text-mono-sm text-text-secondary"
+          >
+            {metricParts.join(' · ')}
+          </p>
+        )}
+        {trialSummary === null ? null : (
+          <p
+            data-version-trial-progress="true"
+            className="font-body-sm text-body-sm text-text-secondary"
+          >
+            {trialSummary}
+          </p>
+        )}
+        {!trialBlocked ? null : (
+          <div
+            data-version-trial-blocked="true"
+            className="flex items-start gap-1.5 rounded-lg bg-warning-soft p-2 font-body-sm text-body-sm text-warning-ink"
+          >
+            <Icon name="warning" size={16} className="mt-0.5 shrink-0" />
+            <span className="break-words">{blockedTrialCopy(safety)}</span>
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          {isActive ? (
+            <button
+              type="button"
+              data-version-action="retire"
+              data-version-id={version.id}
+              disabled={disabledBase || onRetireVersion === undefined}
+              title={props.readOnly === true ? readOnlyTitle : undefined}
+              onClick={() =>
+                void runVersionAction(
+                  'retire',
+                  props.readOnly === true || onRetireVersion === undefined
+                    ? undefined
+                    : () => onRetireVersion(props.nodeId, version.id),
+                )
+              }
+              className="h-7 rounded-lg border border-danger/40 bg-surface-raised px-2.5 font-label-md text-label-md text-danger-ink transition-all hover:bg-danger-soft/40 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            >
+              {versionSubmitting === 'retire' ? '停用中…' : '停用当前生效版本'}
+            </button>
+          ) : (
+            <>
+          <button
+            type="button"
+            data-version-action="start-trial"
+            data-version-id={version.id}
+            disabled={disabledBase || !canTrial || trialBlocked || onStartTrial === undefined}
+            title={
+              props.readOnly === true
+                ? readOnlyTitle
+                : trialBlocked
+                  ? blockedTrialCopy(safety)
+                  : undefined
+            }
+            onClick={() =>
+              void runVersionAction(
+                'trial',
+                props.readOnly === true || !canTrial || trialBlocked || onStartTrial === undefined
+                  ? undefined
+                  : () => onStartTrial(props.nodeId, version.id),
+              )
+            }
+            className="h-7 rounded-lg bg-accent-solid px-2.5 font-label-md text-label-md text-white transition-all hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          >
+            {versionSubmitting === 'trial' ? '发起中…' : '发起试跑'}
+          </button>
+          <button
+            type="button"
+            data-version-action="promote"
+            data-version-id={version.id}
+            disabled={disabledBase || !canPromote || onPromoteVersion === undefined}
+            title={props.readOnly === true ? readOnlyTitle : undefined}
+            onClick={() =>
+              void runVersionAction(
+                'promote',
+                props.readOnly === true || !canPromote || onPromoteVersion === undefined
+                  ? undefined
+                  : () => onPromoteVersion(props.nodeId, version.id),
+              )
+            }
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          >
+            {versionSubmitting === 'promote' ? '晋升中…' : '晋升生效'}
+          </button>
+          <button
+            type="button"
+            data-version-action="retire"
+            data-version-id={version.id}
+            disabled={disabledBase || onRetireVersion === undefined}
+            title={props.readOnly === true ? readOnlyTitle : undefined}
+            onClick={() =>
+              void runVersionAction(
+                'retire',
+                props.readOnly === true || onRetireVersion === undefined
+                  ? undefined
+                  : () => onRetireVersion(props.nodeId, version.id),
+              )
+            }
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          >
+            {versionSubmitting === 'retire' ? '停用中…' : '停用'}
+          </button>
+          <button
+            type="button"
+            data-version-action="rollback-to"
+            data-version-id={version.id}
+            disabled={disabledBase || !canRollback || onRollbackVersion === undefined}
+            title={props.readOnly === true ? readOnlyTitle : undefined}
+            onClick={() =>
+              void runVersionAction(
+                'rollback',
+                props.readOnly === true || !canRollback || onRollbackVersion === undefined
+                  ? undefined
+                  : () => onRollbackVersion(props.nodeId, version.id),
+              )
+            }
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          >
+            {versionSubmitting === 'rollback' ? '回退中…' : '回退到此版本'}
+          </button>
+
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-space-md" data-evolution-panel-root="true">
+      {!hasVersionSection ? null : (
+        <section
+          data-evolution-panel="versions"
+          aria-label="技能版本"
+          className="space-y-2"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-label-md text-label-md text-text-primary">技能版本</h3>
+          </div>
+          {state?.lastRollback === undefined ? null : (
+            <div
+              data-version-last-rollback={state.lastRollback.actor ?? 'auto'}
+              className="flex items-start gap-1.5 rounded-lg bg-danger-soft px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+            >
+              <Icon name="history" size={15} className="mt-0.5 shrink-0" />
+              <span className="break-words">
+                {state.lastRollback.actor === 'manual' ? '人工手动回滚' : '系统自动回滚'}
+                ：已恢复到稳定版本
+              </span>
+            </div>
+          )}
+          {props.readOnly !== true ? null : (
+            <p
+              data-version-readonly="true"
+              className="flex items-center gap-1 rounded-lg bg-surface-sunken px-2.5 py-1.5 font-body-sm text-body-sm text-text-secondary"
+            >
+              <Icon name="info" size={14} className="shrink-0" />
+              只读态（历史回看不可修改）
+            </p>
+          )}
+          {activeVersion === undefined ? null : versionCard(activeVersion)}
+          {candidateVersions.map((version) => versionCard(version))}
+          {trialBaseline === undefined && trialCandidate === undefined ? null : (
+            <SkillVersionScoreTable
+              baseline={trialBaseline === undefined ? { sampleCount: 0 } : resolveScore(trialBaseline)}
+              candidate={
+                trialCandidate === undefined ? { sampleCount: 0 } : resolveScore(trialCandidate)
+              }
+              baselineLabel={
+                trialBaseline === undefined ? undefined : formatSkillVersionLabel(trialBaseline)
+              }
+              candidateLabel={
+                trialCandidate === undefined ? undefined : formatSkillVersionLabel(trialCandidate)
+              }
+            />
+          )}
+          {versionConflict ? (
+            <div
+              data-version-conflict="true"
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Icon name="error" size={15} className="shrink-0" />
+                <span className="break-words">{SKILL_VERSION_CONFLICT_MESSAGE}</span>
+              </span>
+              <button
+                type="button"
+                data-version-action="refresh"
+                disabled={versionSubmitting !== null || onRefreshVersions === undefined}
+                onClick={() =>
+                  void runVersionAction(
+                    'refresh',
+                    onRefreshVersions === undefined
+                      ? undefined
+                      : () => onRefreshVersions(props.nodeId),
+                  )
+                }
+                className="flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+              >
+                <Icon name="refresh" size={14} />
+                {versionSubmitting === 'refresh' ? '刷新中…' : '刷新状态'}
+              </button>
+            </div>
+          ) : null}
+          {versionError === null ? null : (
+            <p
+              role="alert"
+              data-version-error="true"
+              className="rounded-lg bg-danger-soft/70 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+            >
+              {versionError}
+            </p>
+          )}
+        </section>
+      )}
       {applied === undefined ? null : (
         <section
           data-evolution-panel="applied"

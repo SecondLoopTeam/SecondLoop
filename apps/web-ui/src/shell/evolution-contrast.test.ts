@@ -91,6 +91,8 @@ describe('Issue #68 明暗双主题对比度', () => {
       new URL('../shell/SkillEvolutionToast.tsx', import.meta.url),
       new URL('../shell/SkillEvolutionRecordsDrawer.tsx', import.meta.url),
       new URL('../shell/SkillEvolutionPanel.tsx', import.meta.url),
+      new URL('../shell/SkillVersionScoreTable.tsx', import.meta.url),
+      new URL('../shell/SkillVersionTrialDialog.tsx', import.meta.url),
       new URL('../../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
     ];
     for (const file of files) {

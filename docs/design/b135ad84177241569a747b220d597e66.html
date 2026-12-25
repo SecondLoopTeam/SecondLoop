@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — Controlled Trial &amp; Safe Retire Dialogs</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary": "#824500",
+            "surface-container": "#eaedff",
+            "secondary": "#006e2d",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "inverse-surface": "#283044",
+            "outline": "#737686",
+            "on-background": "#131b2e",
+            "primary-fixed-dim": "#b4c5ff",
+            "on-surface": "#131b2e",
+            "on-secondary-fixed-variant": "#005320",
+            "tertiary-container": "#a65900",
+            "surface-variant": "#dae2fd",
+            "on-primary-fixed": "#00174b",
+            "primary-container": "#2563eb",
+            "on-surface-variant": "#434655",
+            "on-primary-container": "#eeefff",
+            "surface-bright": "#faf8ff",
+            "error": "#ba1a1a",
+            "secondary-fixed": "#7ffc97",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-secondary": "#ffffff",
+            "surface-tint": "#0053db",
+            "inverse-on-surface": "#eef0ff",
+            "secondary-container": "#7cf994",
+            "on-tertiary-fixed": "#2f1500",
+            "primary-fixed": "#dbe1ff",
+            "on-error": "#ffffff",
+            "surface": "#faf8ff",
+            "on-tertiary": "#ffffff",
+            "secondary-fixed-dim": "#62df7d",
+            "on-secondary-fixed": "#002109",
+            "inverse-primary": "#b4c5ff",
+            "surface-dim": "#d2d9f4",
+            "on-tertiary-container": "#ffede1",
+            "surface-container-high": "#e2e7ff",
+            "error-container": "#ffdad6",
+            "surface-container-highest": "#dae2fd",
+            "on-error-container": "#93000a",
+            "on-primary": "#ffffff",
+            "surface-container-low": "#f2f3ff",
+            "background": "#faf8ff",
+            "surface-container-lowest": "#ffffff",
+            "primary": "#004ac6",
+            "outline-variant": "#c3c6d7",
+            "tertiary-fixed": "#ffdcc3",
+            "on-secondary-container": "#007230"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-md": "0.75rem",
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"],
+            "title-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .workbench-dot-grid {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .workbench-scrim {
+      background-color: rgba(19, 27, 46, 0.18);
+    }
+    .modal-elevation {
+      box-shadow: 0 12px 32px rgba(19, 27, 46, 0.12);
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-x-hidden">
+<!-- Docked TopNavBar -->
+<header class="fixed top-0 left-0 right-0 bg-surface-container-lowest dark:bg-inverse-surface flex justify-between items-center w-full px-space-lg h-12 z-40">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-md bg-[#2563eb] text-white flex items-center justify-center text-xs font-bold">S</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface dark:text-inverse-on-surface tracking-tight">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface active:scale-95 transition-all duration-150" href="#">Workflows</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface active:scale-95 transition-all duration-150" href="#">Run History</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-primary dark:text-inverse-primary font-semibold hover:bg-surface-container-low dark:hover:bg-surface-container-high active:scale-95 transition-all duration-150" href="#">Validation</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface active:scale-95 transition-all duration-150" href="#">Approvals</a>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<div class="hidden sm:flex items-center gap-1 mr-1">
+<button class="w-7 h-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="play_arrow" type="button">
+<span class="material-symbols-outlined text-[18px]">play_arrow</span>
+</button>
+<button class="w-7 h-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="stop" type="button">
+<span class="material-symbols-outlined text-[18px]">stop</span>
+</button>
+<button class="w-7 h-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="download" type="button">
+<span class="material-symbols-outlined text-[18px]">download</span>
+</button>
+<button class="w-7 h-7 flex items-center justify-center rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="settings" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+<button class="h-7 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface font-label-md text-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150" type="button">Export</button>
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary active:scale-95 transition-all duration-150" type="button">Run</button>
+</div>
+</header>
+<!-- Workbench Dot-Grid Canvas + Scrim -->
+<main class="workbench-dot-grid relative min-h-screen w-full pt-12 flex items-center justify-center">
+<div class="workbench-scrim absolute inset-0 pointer-events-none"></div>
+<!-- Centered 2-Column Showcase (1440x900 fit, 32px column gap) -->
+<div class="relative z-10 w-full max-w-[1152px] mx-auto px-4 py-4 flex flex-col lg:flex-row justify-center gap-[32px] items-start">
+<!-- LEFT COLUMN (560px): 受控试跑弹窗 · 正常可试跑态 (SkillVersionTrialDialog) -->
+<section aria-label="受控试跑弹窗正常可试跑态" class="w-full max-w-[560px] bg-surface-container-lowest rounded-xl border border-outline-variant modal-elevation flex flex-col overflow-hidden">
+<!-- Header -->
+<div class="px-5 pt-4 pb-3 border-b border-outline-variant/60 flex items-start justify-between gap-3">
+<div>
+<div class="flex items-center gap-2.5">
+<h2 class="font-headline-md text-headline-md text-on-surface">发起受控试跑</h2>
+<span class="px-2 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-mono-sm text-mono-sm font-medium">v1.5 候选</span>
+</div>
+<p class="mt-1 font-body-sm text-body-sm text-on-surface-variant">步骤：清洗商品数据 · 对比基线：v1.4（当前生效）</p>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- Body -->
+<div class="px-5 py-4 flex flex-col gap-4">
+<!-- Mode Selection (2 selectable radio cards) -->
+<div class="flex flex-col gap-2.5" id="trial-mode-group">
+<!-- Card 1 (Selected) -->
+<label class="cursor-pointer rounded-xl border border-primary-container bg-primary-fixed/30 p-3 flex items-start gap-3 transition-all" data-mode-card="shadow">
+<input checked="" class="mt-0.5 h-4 w-4 text-primary-container border-outline-variant focus:ring-primary-container/30" name="trial_mode" type="radio" value="shadow"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">影子试跑 (shadow)</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">推荐</span>
+</div>
+<p class="mt-1 font-body-sm text-body-sm text-on-surface-variant">复用冻结历史输入独立运行，不修改线上草稿与当前生效版本，完成后汇总基线对比。</p>
+</div>
+</label>
+<!-- Card 2 (Unselected) -->
+<label class="cursor-pointer rounded-xl border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low/50 p-3 flex items-start gap-3 transition-all" data-mode-card="nextN">
+<input class="mt-0.5 h-4 w-4 text-primary-container border-outline-variant focus:ring-primary-container/30" name="trial_mode" type="radio" value="nextN"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center gap-2">
+<span class="font-title-md text-title-md text-on-surface">后续 N 次抽样 (nextN)</span>
+</div>
+<p class="mt-1 font-body-sm text-body-sm text-on-surface-variant">在后续真实运行中按名额抽样灰度执行，超 24 小时自动失效，绝不自动晋升。</p>
+</div>
+</label>
+</div>
+<!-- Parameters Row (2 columns) -->
+<div class="grid grid-cols-2 gap-3">
+<div class="flex flex-col gap-1">
+<label class="font-label-md text-label-md text-on-surface" for="sample-count">抽样样本数</label>
+<input class="h-8 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-mono-md text-mono-md text-on-surface focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 outline-none" id="sample-count" max="10" min="1" type="number" value="3"/>
+<span class="font-body-sm text-body-sm text-on-surface-variant">默认 3 次，上限 10 次</span>
+</div>
+<div class="flex flex-col gap-1">
+<label class="font-label-md text-label-md text-on-surface" for="sample-method">抽样方式</label>
+<select class="h-8 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-body-sm text-body-sm text-on-surface focus:border-primary-container focus:ring-2 focus:ring-primary-container/15 outline-none" id="sample-method">
+<option selected="" value="recent">冻结最近有效运行 (Run #40–#42)</option>
+<option value="random">随机抽取历史基线样本</option>
+</select>
+</div>
+</div>
+<!-- Hard budget & auto-stop box (#f2f3ff sunken panel) -->
+<div class="rounded-xl bg-surface-container-low border border-outline-variant/60 p-3 flex flex-col gap-2">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-primary">shield</span>
+<span class="font-label-md text-label-md text-on-surface">硬预算与自动止损保护</span>
+</div>
+<div class="grid grid-cols-2 gap-x-4 gap-y-1.5 font-mono-sm text-mono-sm text-on-surface">
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>样本上限：10 次</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>墙钟上限：10 分钟</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>单次 Token 上限：120,000</span>
+</div>
+<div class="flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+<span>模型调用 ≤ 30 次 · 沙箱 ≤ 300s</span>
+</div>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface-variant">触发任一上限或超时将后台自动中止并结算，关闭页面同样生效，绝不自动晋升上线。</p>
+</div>
+</div>
+<!-- Footer -->
+<div class="px-5 py-3 border-t border-outline-variant/60 bg-surface-container-lowest flex items-center justify-end gap-2">
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">取消</button>
+<button class="h-8 px-3.5 rounded-lg bg-primary-container font-label-md text-label-md text-on-primary hover:bg-primary active:scale-95 transition-all" type="button">开始受控试跑</button>
+</div>
+</section>
+<!-- RIGHT COLUMN (560px, stacked 2 compact modals with 24px vertical gap) -->
+<div class="w-full max-w-[560px] flex flex-col gap-[24px]">
+<!-- Top Modal: 受控试跑弹窗 · 含副作用安全阻断态 (SkillVersionTrialDialog Blocked) -->
+<section aria-label="受控试跑弹窗含副作用安全阻断态" class="w-full bg-surface-container-lowest rounded-xl border border-outline-variant modal-elevation flex flex-col overflow-hidden">
+<!-- Header -->
+<div class="px-5 pt-3.5 pb-2.5 border-b border-outline-variant/60 flex items-center justify-between gap-3">
+<div class="flex items-center gap-2.5">
+<h2 class="font-headline-md text-headline-md text-on-surface">发起受控试跑</h2>
+<span class="px-2 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-mono-sm text-mono-sm font-medium">v2.1 候选</span>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- Body -->
+<div class="px-5 py-3.5 flex flex-col gap-3">
+<!-- Danger alert banner -->
+<div class="rounded-xl bg-error-container px-3 py-2 flex items-center gap-2 text-on-error-container">
+<span class="material-symbols-outlined text-[18px] text-error shrink-0">error</span>
+<span class="font-label-md text-label-md font-semibold">当前步骤不可自动试跑（安全阻断）</span>
+</div>
+<!-- Blocked reasons list -->
+<ul class="rounded-xl bg-surface-container-low border border-outline-variant/60 px-3.5 py-2.5 flex flex-col gap-1.5 font-body-sm text-body-sm text-on-surface">
+<li class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-error mt-1.5 shrink-0"></span>
+<span>检测到外部写副作用工具：<code class="font-mono-sm text-mono-sm text-on-error-container bg-error-container/60 px-1 rounded">browser_click</code>、<code class="font-mono-sm text-mono-sm text-on-error-container bg-error-container/60 px-1 rounded">mcp__slack</code></span>
+</li>
+<li class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-error mt-1.5 shrink-0"></span>
+<span>脚本命中外网调用原语：<code class="font-mono-sm text-mono-sm text-on-error-container bg-error-container/60 px-1 rounded">fetch(</code></span>
+</li>
+<li class="flex items-start gap-2">
+<span class="w-1.5 h-1.5 rounded-full bg-error mt-1.5 shrink-0"></span>
+<span>已按 fail-closed 拦截，0 次触发实际运行</span>
+</li>
+</ul>
+<!-- Guidance text -->
+<p class="font-body-sm text-body-sm text-on-surface-variant">如需应用此版本，请人工核对改动差异后直接晋升。</p>
+</div>
+<!-- Footer -->
+<div class="px-5 py-2.5 border-t border-outline-variant/60 bg-surface-container-lowest flex items-center justify-end gap-2">
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">关闭</button>
+<button class="h-8 px-3.5 rounded-lg bg-primary-container font-label-md text-label-md text-on-primary hover:bg-primary active:scale-95 transition-all" type="button">改为人工晋升</button>
+</div>
+</section>
+<!-- Bottom Modal: 停用当前生效版本安全确认弹窗 -->
+<section aria-label="停用当前生效版本安全确认弹窗" class="w-full bg-surface-container-lowest rounded-xl border border-outline-variant modal-elevation flex flex-col overflow-hidden">
+<!-- Header -->
+<div class="px-5 pt-3.5 pb-2.5 border-b border-outline-variant/60 flex items-center justify-between gap-3">
+<div class="flex items-center gap-2.5">
+<h2 class="font-headline-md text-headline-md text-on-surface">停用当前生效版本</h2>
+<span class="px-2 py-0.5 rounded-lg bg-secondary-container/40 text-secondary font-mono-sm text-mono-sm font-medium">v1.4 当前生效</span>
+</div>
+<button aria-label="关闭" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- Body -->
+<div class="px-5 py-3.5 flex flex-col gap-3">
+<!-- Warning note -->
+<div class="rounded-xl bg-tertiary-fixed/50 px-3 py-2 flex items-center gap-2 text-on-tertiary-fixed-variant">
+<span class="material-symbols-outlined text-[17px] text-tertiary shrink-0">warning</span>
+<span class="font-body-sm text-body-sm font-medium">停用当前生效版本必须选择回退目标，以防步骤悬空无可用技能。</span>
+</div>
+<!-- Target selection radio list (3 compact cards) -->
+<div class="flex flex-col gap-2" id="retire-target-group">
+<!-- Option 1 (Selected) -->
+<label class="cursor-pointer rounded-xl border border-primary-container bg-primary-fixed/20 px-3 py-2 flex items-start gap-2.5 transition-all" data-retire-card="v1.3">
+<input checked="" class="mt-0.5 h-4 w-4 text-primary-container border-outline-variant focus:ring-primary-container/30" name="retire_target" type="radio" value="v1.3"/>
+<div class="flex-1 min-w-0">
+<div class="flex items-center gap-2">
+<span class="font-label-md text-label-md font-semibold text-on-surface">回退到历史稳定版本 v1.3</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">推荐</span>
+</div>
+<p class="mt-0.5 font-mono-sm text-mono-sm text-on-surface-variant">成功率 94% · 样本 18 次 · 2026-12-20</p>
+</div>
+</label>
+<!-- Option 2 (Unselected) -->
+<label class="cursor-pointer rounded-xl border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low/50 px-3 py-2 flex items-start gap-2.5 transition-all" data-retire-card="v1.2">
+<input class="mt-0.5 h-4 w-4 text-primary-container border-outline-variant focus:ring-primary-container/30" name="retire_target" type="radio" value="v1.2"/>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md font-semibold text-on-surface">回退到历史稳定版本 v1.2</span>
+<p class="mt-0.5 font-mono-sm text-mono-sm text-on-surface-variant">成功率 91% · 样本 10 次 · 2026-12-18</p>
+</div>
+</label>
+<!-- Option 3 (Unselected) -->
+<label class="cursor-pointer rounded-xl border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low/50 px-3 py-2 flex items-start gap-2.5 transition-all" data-retire-card="baseline">
+<input class="mt-0.5 h-4 w-4 text-primary-container border-outline-variant focus:ring-primary-container/30" name="retire_target" type="radio" value="baseline"/>
+<div class="flex-1 min-w-0">
+<span class="font-label-md text-label-md font-semibold text-on-surface">恢复公共技能基线</span>
+<p class="mt-0.5 font-body-sm text-body-sm text-on-surface-variant">重置为工作流初始默认技能配置</p>
+</div>
+</label>
+</div>
+</div>
+<!-- Footer -->
+<div class="px-5 py-2.5 border-t border-outline-variant/60 bg-surface-container-lowest flex items-center justify-end gap-2">
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">取消</button>
+<button class="h-8 px-3.5 rounded-lg bg-error font-label-md text-label-md text-on-error hover:opacity-90 active:scale-95 transition-all" type="button">确认停用并回退</button>
+</div>
+</section>
+</div>
+</div>
+</main>
+<script>
+    (function () {
+      function bindRadioCards(containerId, attrName, selectedClasses, unselectedClasses) {
+        var container = document.getElementById(containerId);
+        if (!container) return;
+        var inputs = container.querySelectorAll('input[type="radio"]');
+        inputs.forEach(function (input) {
+          input.addEventListener('change', function () {
+            var cards = container.querySelectorAll('[' + attrName + ']');
+            cards.forEach(function (card) {
+              var radio = card.querySelector('input[type="radio"]');
+              if (radio && radio.checked) {
+                unselectedClasses.forEach(function (c) { card.classList.remove(c); });
+                selectedClasses.forEach(function (c) { card.classList.add(c); });
+              } else {
+                selectedClasses.forEach(function (c) { card.classList.remove(c); });
+                unselectedClasses.forEach(function (c) { card.classList.add(c); });
+              }
+            });
+          });
+        });
+      }
+
+      bindRadioCards(
+        'trial-mode-group',
+        'data-mode-card',
+        ['border-primary-container', 'bg-primary-fixed/30'],
+        ['border-outline-variant', 'bg-surface-container-lowest', 'hover:bg-surface-container-low/50']
+      );
+
+      bindRadioCards(
+        'retire-target-group',
+        'data-retire-card',
+        ['border-primary-container', 'bg-primary-fixed/20'],
+        ['border-outline-variant', 'bg-surface-container-lowest', 'hover:bg-surface-container-low/50']
+      );
+    })();
+  </script>
+</body></html>

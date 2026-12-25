@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 技能优化记录</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed-dim": "#62df7d",
+            "background": "#faf8ff",
+            "on-surface": "#131b2e",
+            "outline-variant": "#c3c6d7",
+            "tertiary-fixed": "#ffdcc3",
+            "on-error-container": "#93000a",
+            "surface-container": "#eaedff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "on-surface-variant": "#434655",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "on-tertiary": "#ffffff",
+            "surface-dim": "#d2d9f4",
+            "surface-tint": "#0053db",
+            "on-background": "#131b2e",
+            "on-primary-container": "#eeefff",
+            "on-secondary": "#ffffff",
+            "outline": "#737686",
+            "secondary-fixed": "#7ffc97",
+            "tertiary-container": "#a65900",
+            "primary-container": "#2563eb",
+            "on-secondary-fixed-variant": "#005320",
+            "surface-container-highest": "#dae2fd",
+            "surface": "#faf8ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "surface-variant": "#dae2fd",
+            "error": "#ba1a1a",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "primary-fixed": "#dbe1ff",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-container": "#ffede1",
+            "on-secondary-container": "#007230",
+            "surface-container-high": "#e2e7ff",
+            "on-primary-fixed-variant": "#003ea8",
+            "inverse-primary": "#b4c5ff",
+            "secondary": "#006e2d",
+            "on-primary": "#ffffff",
+            "inverse-on-surface": "#eef0ff",
+            "surface-bright": "#faf8ff",
+            "on-error": "#ffffff",
+            "primary": "#004ac6",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-container-low": "#f2f3ff",
+            "secondary-container": "#7cf994",
+            "error-container": "#ffdad6",
+            "surface-container-lowest": "#ffffff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "space-lg": "1rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .toast-shadow {
+      box-shadow: 0 4px 12px rgba(19, 27, 46, 0.08);
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #c3c6d7;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #737686;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md h-screen w-screen overflow-hidden flex flex-col select-none">
+<!-- TopNavBar -->
+<header class="bg-surface-container-lowest dark:bg-inverse-surface docked full-width top-0 border-b border-outline-variant dark:border-outline flex justify-between items-center w-full px-space-lg h-12 z-40 shrink-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary"><span class="text-[14px] font-semibold leading-none">S</span></div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface dark:text-inverse-on-surface tracking-tight">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-space-md py-1.5 rounded-lg text-label-md font-label-md text-primary dark:text-inverse-primary font-semibold hover:bg-surface-container-low dark:hover:bg-surface-container-high transition-all duration-150" href="#">Workflows</a>
+<a class="px-space-md py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface transition-all duration-150" href="#">Run History</a>
+<a class="px-space-md py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface transition-all duration-150" href="#">Validation</a>
+<a class="px-space-md py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant dark:text-surface-variant hover:bg-surface-container-low dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-inverse-on-surface transition-all duration-150" href="#">Approvals</a>
+</nav>
+</div>
+<div class="flex items-center gap-space-sm">
+<div class="flex items-center gap-1 mr-space-sm">
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="play_arrow" type="button">
+<span class="material-symbols-outlined text-[18px]">play_arrow</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="stop" type="button">
+<span class="material-symbols-outlined text-[18px]">stop</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="download" type="button">
+<span class="material-symbols-outlined text-[18px]">download</span>
+</button>
+<button class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface active:scale-95 transition-all duration-150" title="settings" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+<button class="h-7 px-space-md rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150" type="button">Export</button>
+<button class="h-7 px-space-md rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-95 transition-all duration-150 flex items-center gap-1" type="button"><span class="text-[14px] font-semibold leading-none">S</span></button>
+</div>
+</header>
+<!-- Main Workbench Area -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Left Canvas Area -->
+<main class="flex-1 relative dot-grid-canvas overflow-hidden">
+<!-- Floating Persistent Auto-Rollback Alert Toast (Top-Right of Canvas) -->
+<div class="absolute top-4 right-4 z-30 w-[440px] bg-surface-container-lowest border border-error/40 border-l-2 border-l-error rounded-xl toast-shadow p-space-md flex flex-col gap-space-sm" id="auto-rollback-toast" role="alert">
+<div class="flex items-start justify-between gap-space-sm">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-error text-[18px]">error</span>
+<span class="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-error-container text-on-error-container font-mono-sm text-mono-sm font-medium">自动回滚 · 需确认</span>
+</div>
+<button aria-label="关闭" class="w-5 h-5 rounded-lg flex items-center justify-center hover:bg-surface-container-low hover:text-on-surface transition-colors text-on-surface-variant" onclick="document.getElementById('auto-rollback-toast').style.display='none'" type="button">
+<span class="material-symbols-outlined text-[16px]">close</span>
+</button>
+</div>
+<p class="text-body-md font-body-md text-on-surface leading-snug">
+          步骤「清洗商品数据」连续失败触发自动回滚，已恢复至稳定版 <span class="font-mono-md text-mono-md font-semibold">v1.4</span>
+</p>
+<div class="flex items-center gap-space-sm pt-0.5">
+<button class="h-7 px-space-md rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary active:scale-95 transition-all duration-150" type="button">查看基线对比</button>
+<button class="h-7 px-space-md rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150" type="button">查看版本记录</button>
+</div>
+</div>
+<!-- Middle-Left Workflow Step Card -->
+<div class="absolute top-[220px] left-[72px] w-[280px] bg-surface-container-low border border-primary-fixed-dim rounded-xl p-space-md toast-shadow">
+<div class="flex items-center justify-between mb-space-sm">
+<div class="flex items-center gap-space-sm">
+<div class="w-6 h-6 rounded-lg bg-primary-fixed text-on-primary-fixed-variant flex items-center justify-center">
+<span class="material-symbols-outlined text-[15px]">cleaning_services</span>
+</div>
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据</span>
+</div>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-secondary-container/60 text-on-secondary-fixed-variant font-mono-sm text-mono-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+            v1.4 当前生效
+          </span>
+</div>
+<div class="flex items-center justify-between pt-space-xs border-t border-primary-fixed-dim/60">
+<span class="text-body-sm font-body-sm text-on-surface-variant">SKU 标准化 · 字段校验</span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-error-container/70 text-on-error-container font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[12px]">history</span>
+            已自动回滚
+          </span>
+</div>
+</div>
+<!-- Bottom-Left Reference Strip: Drawer Bottom Action Bar Variants -->
+<div class="absolute bottom-4 left-4 bg-surface-container-lowest/95 border border-outline-variant rounded-xl p-space-md toast-shadow flex flex-col gap-space-sm max-w-[660px]">
+<div class="flex items-center gap-space-sm text-label-sm font-label-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px]">tune</span>
+<span>抽屉底部操作栏状态变体参考</span>
+</div>
+<div class="grid grid-cols-3 gap-space-md">
+<!-- Candidate -->
+<div class="bg-surface-container-low/60 border border-outline-variant/70 rounded-lg p-space-sm flex flex-col gap-1.5">
+<span class="text-label-sm font-label-sm text-on-surface-variant">选中候选版 (candidate)</span>
+<div class="flex items-center gap-1.5">
+<button class="h-6 px-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-sm font-label-sm" type="button">发起试跑</button>
+<button class="h-6 px-2 rounded-lg bg-primary-container text-on-primary text-label-sm font-label-sm" type="button">晋升生效</button>
+</div>
+</div>
+<!-- Active -->
+<div class="bg-surface-container-low/60 border border-outline-variant/70 rounded-lg p-space-sm flex flex-col gap-1.5">
+<span class="text-label-sm font-label-sm text-on-surface-variant">选中当前生效版 (active)</span>
+<div class="flex items-center gap-1.5">
+<button class="h-6 px-2 rounded-lg border border-error/40 bg-surface-container-lowest text-error text-label-sm font-label-sm" type="button">停用当前生效版本</button>
+</div>
+</div>
+<!-- Retired / Rolled Back -->
+<div class="bg-surface-container-low/60 border border-outline-variant/70 rounded-lg p-space-sm flex flex-col gap-1.5">
+<span class="text-label-sm font-label-sm text-on-surface-variant">选中已停用/已回滚版</span>
+<div class="flex items-center gap-1.5">
+<button class="h-6 px-2 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-sm font-label-sm" type="button">发起试跑</button>
+<button class="h-6 px-2 rounded-lg border border-primary-container bg-surface-container-lowest text-primary text-label-sm font-label-sm" type="button">回退到此版本</button>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- Right Side: Full-height 520px "技能优化记录" Drawer -->
+<aside class="w-[520px] shrink-0 bg-surface-container-lowest border-l border-outline-variant flex flex-col h-full">
+<!-- Drawer Header (48px) -->
+<div class="h-12 px-space-lg border-b border-outline-variant flex items-center justify-between shrink-0">
+<div class="flex items-center gap-space-sm">
+<h2 class="text-headline-sm font-headline-sm text-on-surface">技能优化记录</h2>
+<span class="px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant text-label-sm font-label-sm">2 条未读</span>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-space-sm rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">全部标为已读</button>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+</div>
+<!-- Filter Tab Bar -->
+<div class="bg-surface-container-low/40 px-space-lg py-space-sm border-b border-outline-variant flex items-center gap-1.5 shrink-0">
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" type="button">全部</button>
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" type="button">未读</button>
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" type="button">待确认</button>
+<button class="h-7 px-2.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low transition-colors" type="button">已忽略·已过期</button>
+<button class="h-7 px-3 rounded-lg text-label-md font-label-md bg-primary-container text-on-primary font-medium" type="button">版本</button>
+</div>
+<!-- Upper Scrollable Timeline List -->
+<div class="flex-1 overflow-y-auto px-space-lg py-space-md relative">
+<!-- Vertical Timeline Connector Line -->
+<div class="absolute left-[27px] top-6 bottom-6 w-px bg-outline-variant"></div>
+<div class="flex flex-col gap-space-sm">
+<!-- Row 1 (Selected: v1.5) -->
+<div class="relative pl-6 pr-space-md py-space-sm rounded-lg border-l-2 border-l-primary-container bg-primary-fixed/20 border border-primary-fixed-dim/60 cursor-pointer">
+<span class="absolute left-[6px] top-3.5 w-2.5 h-2.5 rounded-full bg-error ring-2 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between gap-space-sm mb-1">
+<div class="flex items-center gap-1.5 flex-wrap"><span class="w-1.5 h-1.5 rounded-full bg-primary-container shrink-0"></span>
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据 · v1.5</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-error-container text-on-error-container font-mono-sm text-mono-sm">已回滚</span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg border border-error/40 bg-surface-container-lowest text-on-error-container font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[12px]">shield</span>
+                  系统自动回滚
+                </span>
+</div>
+<span class="font-mono-sm text-mono-sm shrink-0 text-on-surface-variant">12-25 03:42</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">连续失败 3 次触发自动回滚，已自动恢复至稳定版 v1.4</p>
+</div>
+<!-- Row 2 (v1.4) -->
+<div class="relative pl-6 pr-space-md py-space-sm rounded-lg border border-transparent hover:bg-surface-container-low/60 cursor-pointer transition-colors">
+<span class="absolute left-[6px] top-3.5 w-2.5 h-2.5 rounded-full bg-secondary ring-2 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between gap-space-sm mb-1">
+<div class="flex items-center gap-1.5 flex-wrap"><span class="w-1.5 h-1.5 rounded-full bg-primary-container shrink-0"></span>
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据 · v1.4</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-secondary-container/70 text-on-secondary-fixed-variant font-mono-sm text-mono-sm">当前生效</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm">回滚恢复</span>
+</div>
+<span class="font-mono-sm text-mono-sm shrink-0 text-on-surface-variant">12-25 03:42</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">稳定基线版 · 成功率 96% · 样本 12 次</p>
+</div>
+<!-- Row 3 (v1.3) -->
+<div class="relative pl-6 pr-space-md py-space-sm rounded-lg border border-transparent hover:bg-surface-container-low/60 cursor-pointer transition-colors">
+<span class="absolute left-[6px] top-3.5 w-2.5 h-2.5 rounded-full bg-tertiary ring-2 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between gap-space-sm mb-1">
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据 · v1.3</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-error-container text-on-error-container font-mono-sm text-mono-sm">已回滚</span>
+<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant font-mono-sm text-mono-sm">
+<span class="material-symbols-outlined text-[12px]">undo</span>
+                  人工手动回滚
+                </span>
+</div>
+<span class="font-mono-sm text-mono-sm shrink-0 text-on-surface-variant">12-24 19:15</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">由操作员手动回退至 v1.2</p>
+</div>
+<!-- Row 4 (v1.2) -->
+<div class="relative pl-6 pr-space-md py-space-sm rounded-lg border border-transparent hover:bg-surface-container-low/60 cursor-pointer transition-colors">
+<span class="absolute left-[6px] top-3.5 w-2.5 h-2.5 rounded-full bg-outline-variant ring-2 ring-surface-container-lowest"></span>
+<div class="flex items-center justify-between gap-space-sm mb-1">
+<div class="flex items-center gap-1.5 flex-wrap">
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据 · v1.2</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low font-mono-sm text-mono-sm text-on-surface-variant">已停用</span>
+</div>
+<span class="font-mono-sm text-mono-sm shrink-0 text-on-surface-variant">12-24 14:10</span>
+</div>
+<p class="text-body-sm font-body-sm text-on-surface-variant">被 v1.4 取代后自动停用</p>
+</div>
+</div>
+</div>
+<!-- Lower Detail Pane for Selected "v1.5" -->
+<div class="border-t border-outline-variant bg-surface-container-lowest px-space-lg py-space-md flex flex-col gap-space-sm shrink-0">
+<!-- Title Row -->
+<div class="flex items-center justify-between gap-space-sm">
+<div class="flex items-center gap-1.5">
+<span class="text-title-md font-title-md text-on-surface">清洗商品数据 · v1.5</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-error-container text-on-error-container font-mono-sm text-mono-sm">已回滚</span>
+<span class="px-1.5 py-0.5 rounded-lg border border-error/40 text-on-error-container font-mono-sm text-mono-sm">系统自动回滚</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">Run #48 · 12-25 03:42</span>
+</div>
+<!-- Rollback Reason Callout -->
+<div class="bg-error-container/50 border border-error/25 rounded-lg p-space-sm text-body-sm font-body-sm text-on-error-container leading-relaxed">
+          退化触发原因：成功率由 96% 降至 62%（-34%），连续 3 次运行出现字段缺失错误，系统已自动回滚至 v1.4。
+        </div>
+<!-- Compact Score Comparison Summary Row -->
+<div class="bg-surface-container-low/60 border border-outline-variant/70 rounded-lg px-space-md py-space-sm flex items-center justify-between font-mono-sm text-mono-sm">
+<span class="text-on-surface-variant font-medium">基线 v1.4 vs v1.5</span>
+<div class="flex items-center gap-space-md">
+<span>成功率 <span class="text-secondary">96%</span> → <span class="text-error font-semibold">62%</span></span>
+<span>耗时 <span class="text-on-surface">2.1s</span> → <span class="text-error font-semibold">3.8s</span></span>
+<span>失败 <span class="text-on-surface">0</span> → <span class="text-error font-semibold">3</span></span>
+</div>
+</div>
+<!-- File Diff Preview Tab ("SKILL.md") -->
+<div class="border border-outline-variant rounded-lg overflow-hidden">
+<div class="bg-surface-container-low px-space-sm py-1 border-b border-outline-variant flex items-center justify-between">
+<span class="font-mono-sm text-mono-sm text-on-surface font-medium">SKILL.md</span>
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">Unified Diff</span>
+</div>
+<div class="bg-surface-container-lowest p-space-sm font-mono-sm text-mono-sm leading-relaxed overflow-x-auto">
+<div class="text-on-surface-variant">@@ -14,3 +14,4 @@</div>
+<div class="text-on-surface-variant">  extract_fields: ["sku_id", "title", "price"]</div>
+<div class="bg-error-container/40 text-on-error-container px-1">- strict_schema: true</div>
+<div class="bg-secondary-container/40 text-on-secondary-fixed-variant px-1">+ strict_schema: false</div>
+<div class="bg-secondary-container/40 text-on-secondary-fixed-variant px-1">+ fallback_null_on_missing: true</div>
+</div>
+</div>
+</div>
+<!-- Fixed Bottom Action Bar (48px) -->
+<div class="h-12 bg-surface-container-low/50 border-t border-outline-variant px-space-lg flex items-center justify-between shrink-0">
+<span class="text-body-sm font-body-sm text-on-surface-variant">历史回滚版本可重新试跑或手动回退</span>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-space-md rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low active:scale-95 transition-all duration-150" type="button">发起试跑</button>
+<button class="h-7 px-space-md rounded-lg border border-primary-container bg-surface-container-lowest text-primary text-label-md font-label-md hover:bg-primary-fixed/40 active:scale-95 transition-all duration-150" type="button">回退到此版本</button>
+</div>
+</div>
+</aside>
+</div>
+</body></html>

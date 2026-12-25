@@ -214,3 +214,82 @@ describe('evolutionNodeActive (P2-7 ③)', () => {
     ).toBe(false);
   });
 });
+
+
+describe('evolutionStateChanged version lifecycle (Issue 110)', () => {
+  const baseState: Record<string, SkillEvolutionNodeState> = {
+    's-1': {
+      activeVersion: {
+        id: 'skv-1',
+        workspaceId: 'ws',
+        graphId: 'g',
+        nodeId: 's-1',
+        contentHash: 'h1',
+        status: 'active',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      versions: [
+        {
+          id: 'skv-2',
+          workspaceId: 'ws',
+          graphId: 'g',
+          nodeId: 's-1',
+          contentHash: 'h2',
+          status: 'candidate',
+          createdAt: '2026-01-01T00:01:00.000Z',
+        },
+      ],
+      trial: {
+        id: 'tr-1',
+        workspaceId: 'ws',
+        graphId: 'g',
+        nodeId: 's-1',
+        candidateVersionId: 'skv-2',
+        baselineVersionId: 'skv-1',
+        mode: 'shadow',
+        status: 'running',
+        targetSamples: 3,
+        completedSamples: 1,
+        runIds: [],
+        createdAt: '2026-01-01T00:02:00.000Z',
+      },
+    },
+  };
+
+  it('is false for an unchanged version/trial snapshot and true for each meaningful change', () => {
+    expect(evolutionStateChanged(baseState, structuredClone(baseState))).toBe(false);
+
+    const activeChanged = structuredClone(baseState);
+    activeChanged['s-1']!.activeVersion = {
+      ...activeChanged['s-1']!.activeVersion!,
+      id: 'skv-3',
+    };
+    expect(evolutionStateChanged(baseState, activeChanged)).toBe(true);
+
+    const versionsChanged = structuredClone(baseState);
+    versionsChanged['s-1']!.versions = [
+      ...(versionsChanged['s-1']!.versions ?? []),
+      { ...versionsChanged['s-1']!.versions![0]!, id: 'skv-4' },
+    ];
+    expect(evolutionStateChanged(baseState, versionsChanged)).toBe(true);
+
+    const trialChanged = structuredClone(baseState);
+    trialChanged['s-1']!.trial = {
+      ...trialChanged['s-1']!.trial!,
+      completedSamples: 2,
+    };
+    expect(evolutionStateChanged(baseState, trialChanged)).toBe(true);
+
+    const rollbackChanged = structuredClone(baseState);
+    rollbackChanged['s-1']!.lastRollback = {
+      id: 'evt-1',
+      workspaceId: 'ws',
+      graphId: 'g',
+      nodeId: 's-1',
+      kind: 'rolled_back',
+      actor: 'auto',
+      createdAt: '2026-01-01T00:05:00.000Z',
+    };
+    expect(evolutionStateChanged(baseState, rollbackChanged)).toBe(true);
+  });
+});

@@ -1,15 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SkillEvolutionNodeState, SkillEvolutionRecordView } from '@secondloop/core';
+import type {
+  SkillEvolutionNodeState,
+  SkillEvolutionRecordView,
+  SkillVersionEvent,
+  SkillVersionStatus,
+  SkillVersionView,
+} from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
 import {
   EVOLUTION_STATUS_LABEL,
   EVOLUTION_STATUS_TONE,
+  SKILL_VERSION_EVENT_LABEL,
+  SKILL_VERSION_ROLLBACK_ACTOR_LABEL,
+  SKILL_VERSION_STATUS_LABEL,
+  SKILL_VERSION_STATUS_TONE,
   evolutionAttemptInterrupted,
   evolutionRecordStatus,
   evolutionRecordSummary,
   evolutionRecordUnread,
+  formatSkillVersionLabel,
+  skillVersionRollbackActor,
 } from '../lib/evolution-status.js';
+import {
+  SKILL_VERSION_CONFLICT_MESSAGE,
+  isSkillVersionConflict,
+} from '../api.js';
+import {
+  extractVersionScoreMetrics,
+  formatScoreDuration,
+  formatScorePercent,
+} from './SkillVersionScoreTable.js';
 import type { EvolutionDisplayStatus } from '../lib/evolution-status.js';
 
 /**
@@ -23,7 +44,7 @@ import type { EvolutionDisplayStatus } from '../lib/evolution-status.js';
  * only offers decisions on proposals — an attempt row is read-only.
  */
 
-export type EvolutionFilter = 'all' | 'unread' | 'pending' | 'history';
+export type EvolutionFilter = 'all' | 'unread' | 'pending' | 'history' | 'versions';
 
 /** The drawer's filter pills, exactly as the design labels them (add4:377-380). */
 const FILTER_LABEL: Record<EvolutionFilter, string> = {
@@ -31,9 +52,10 @@ const FILTER_LABEL: Record<EvolutionFilter, string> = {
   unread: '未读',
   pending: '待确认',
   history: '已忽略·已过期',
+  versions: '版本',
 };
 
-const FILTERS: readonly EvolutionFilter[] = ['all', 'unread', 'pending', 'history'];
+const FILTERS: readonly EvolutionFilter[] = ['all', 'unread', 'pending', 'history', 'versions'];
 
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
@@ -64,6 +86,8 @@ export interface SkillEvolutionRecordsDrawerProps {
   runNumber?(runId: string): number | undefined;
   /** A record to select on open (from a toast or run-history tag). */
   focusRecordId?: string | null;
+  /** Initial filter (the rollback toast opens straight onto the version timeline). */
+  initialFilter?: EvolutionFilter;
   /** All records of a run to focus on open (from the run-history tag). */
   focusRunId?: string | null;
   onMarkAllRead(): Promise<void> | void;
@@ -71,6 +95,17 @@ export interface SkillEvolutionRecordsDrawerProps {
   onAccept(proposalId: string): Promise<void> | void;
   onReject(proposalId: string): Promise<void> | void;
   onRestore(nodeId: string): Promise<void> | void;
+  /* Issue 110: immutable version timeline view and its action bar. */
+  versions?: readonly SkillVersionView[];
+  versionEvents?: readonly SkillVersionEvent[];
+  /** Explicit unread ids; omitted falls back to the first `unreadCount` rows. */
+  versionUnreadIds?: readonly string[];
+  onStartTrial?(nodeId: string, versionId: string): Promise<void> | void;
+  onPromoteVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRetireVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  onRollbackVersion?(nodeId: string, versionId: string): Promise<void> | void;
+  /** Re-read versions/trials after a 409 pointer conflict. */
+  onRefreshVersions?(nodeId: string): Promise<void> | void;
   onClose(): void;
   /** History snapshot replay is inspect-only: decision buttons disable with an explanation. */
   readOnly?: boolean;
@@ -92,7 +127,7 @@ export function formatGateStatus(status: string): string {
   }
 }
 
-type ActionKind = 'accept' | 'reject' | 'restore' | 'read';
+type ActionKind = 'accept' | 'reject' | 'restore' | 'read' | 'trial' | 'promote' | 'retire' | 'rollback' | 'versionRefresh';
 
 /**
  * The run a record came from: a proposal joins its source run through `sourceRunId`, while an
@@ -110,6 +145,7 @@ function matchesFilter(
   nodeState: SkillEvolutionNodeState | undefined,
 ): boolean {
   if (filter === 'all') return true;
+  if (filter === 'versions') return false;
   if (filter === 'unread') return evolutionRecordUnread(record);
   const status = evolutionRecordStatus(record, nodeState);
   if (filter === 'pending') return status === 'pending';
@@ -127,12 +163,72 @@ function StatusBadge(props: { status: EvolutionDisplayStatus }) {
   );
 }
 
+type VersionRow = {
+  key: string;
+  nodeId: string;
+  label: string;
+  status: SkillVersionStatus;
+  version?: SkillVersionView;
+  event?: SkillVersionEvent;
+  actor?: 'auto' | 'manual';
+  summary: string;
+  createdAt: string;
+  unread: boolean;
+};
+
+function eventReason(event: SkillVersionEvent | undefined): string | undefined {
+  const detail = event?.detail;
+  if (typeof detail !== 'object' || detail === null) return undefined;
+  for (const key of ['reason', 'reasonMessage', 'message', 'summary', 'reasonCode']) {
+    const value = detail[key];
+    if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  }
+  return undefined;
+}
+
+function versionStatusFromEvent(event: SkillVersionEvent): SkillVersionStatus {
+  switch (event.kind) {
+    case 'rolled_back':
+      return 'rolled_back';
+    case 'retired':
+      return 'retired';
+    case 'promoted':
+      return 'active';
+    case 'canary_started':
+      return 'canary';
+    case 'trial_started':
+    case 'trial_passed':
+    case 'trial_failed':
+    case 'degraded':
+      return 'candidate';
+    default:
+      return 'candidate';
+  }
+}
+
+function VersionRowBadge(props: { status: SkillVersionStatus }) {
+  return (
+    <span
+      data-evolution-version-status-badge={props.status}
+      className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 font-label-sm text-label-sm font-medium ${SKILL_VERSION_STATUS_TONE[props.status]}`}
+    >
+      {SKILL_VERSION_STATUS_LABEL[props.status]}
+    </span>
+  );
+}
+
 export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerProps) {
   const { records, nodeLabel } = props;
-  const [filter, setFilter] = useState<EvolutionFilter>('all');
+  const [filter, setFilter] = useState<EvolutionFilter>(props.initialFilter ?? 'all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedVersionKey, setSelectedVersionKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<ActionKind | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [versionActionConflict, setVersionActionConflict] = useState(false);
+
+  useEffect(() => {
+    setFilter(props.initialFilter ?? 'all');
+  }, [props.initialFilter]);
 
   const stateOf = (record: SkillEvolutionRecordView): SkillEvolutionNodeState | undefined =>
     props.nodeStates?.[record.nodeId];
@@ -151,6 +247,90 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     // shell, so the sorted list is the only real input here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [sorted, filter, props.nodeStates],
+  );
+
+  const versionTimeline = useMemo<VersionRow[]>(() => {
+    const versions = props.versions ?? [];
+    const events = props.versionEvents ?? [];
+    const rows: VersionRow[] = [];
+    if (versions.length > 0) {
+      const sortedVersions = [...versions].sort(
+        (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
+      );
+      for (const version of sortedVersions) {
+        const matchingEvents = events
+          .filter(
+            (event) =>
+              event.versionId === version.id ||
+              (event.kind === 'rolled_back' && event.baselineVersionId === version.id),
+          )
+          .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+        const latestEvent = matchingEvents[0];
+        // P2-1: the actor belongs to this version row (`rollbackActor`), never to a node-level
+        // lastRollback event; an old manual rollback must not inherit a newer auto rollback.
+        const explicitActor = skillVersionRollbackActor(version);
+        const eventActor =
+          latestEvent?.kind === 'rolled_back' && latestEvent.versionId === version.id
+            ? latestEvent.actor
+            : undefined;
+        const actor = explicitActor ?? eventActor;
+        const summary =
+          version.summary?.trim() !== undefined && version.summary?.trim() !== ''
+            ? (version.summary?.trim() as string)
+            : eventReason(latestEvent) ??
+              (latestEvent === undefined
+                ? SKILL_VERSION_STATUS_LABEL[version.status]
+                : SKILL_VERSION_EVENT_LABEL[latestEvent.kind]);
+        rows.push({
+          key: version.id,
+          nodeId: version.nodeId,
+          label: formatSkillVersionLabel(version),
+          status: version.status,
+          version,
+          ...(latestEvent === undefined ? {} : { event: latestEvent }),
+          ...(actor === undefined ? {} : { actor }),
+          summary,
+          createdAt: version.createdAt,
+          unread: false,
+        });
+      }
+    } else {
+      const sortedEvents = [...events].sort(
+        (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
+      );
+      for (const event of sortedEvents) {
+        const actor = event.kind === 'rolled_back' ? (event.actor ?? 'auto') : undefined;
+        rows.push({
+          key: event.id,
+          nodeId: event.nodeId,
+          label: event.versionId === undefined ? '版本事件' : formatSkillVersionLabel({ id: event.versionId }),
+          status: versionStatusFromEvent(event),
+          event,
+          ...(actor === undefined ? {} : { actor }),
+          summary:
+            eventReason(event) ??
+            SKILL_VERSION_EVENT_LABEL[event.kind],
+          createdAt: event.createdAt,
+          unread: false,
+        });
+      }
+    }
+    const explicit = props.versionUnreadIds;
+    if (explicit !== undefined) {
+      const unreadSet = new Set(explicit);
+      for (const row of rows) row.unread = unreadSet.has(row.key) || unreadSet.has(row.nodeId);
+    } else if (props.unreadCount > 0) {
+      for (const row of rows.slice(0, Math.min(props.unreadCount, rows.length))) row.unread = true;
+    }
+    return rows;
+  }, [props.unreadCount, props.versionEvents, props.versionUnreadIds, props.versions]);
+
+  const selectedVersionRow = useMemo(
+    () =>
+      versionTimeline.find((row) => row.key === selectedVersionKey) ??
+      versionTimeline[0] ??
+      null,
+    [selectedVersionKey, versionTimeline],
   );
 
   const focusKey = `${props.focusRecordId ?? ''}|${props.focusRunId ?? ''}`;
@@ -226,10 +406,15 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     if (busy !== null) return;
     setBusy(kind);
     setActionError(null);
+    setVersionActionConflict(false);
     try {
       await action();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : String(cause));
+      if (isSkillVersionConflict(cause)) {
+        setVersionActionConflict(true);
+      } else {
+        setActionError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
       setBusy(null);
     }
@@ -340,12 +525,89 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
               {props.error}
             </p>
           ) : null}
-          {props.loading !== true && visible.length === 0 ? (
+          {props.loading !== true && filter === 'versions' && versionTimeline.length === 0 ? (
+            <p
+              data-evolution-versions-empty="true"
+              className="px-4 py-3 font-body-sm text-body-sm text-text-secondary"
+            >
+              暂无技能版本记录。
+            </p>
+          ) : null}
+          {props.loading !== true && filter !== 'versions' && visible.length === 0 ? (
             <p data-evolution-records-empty="true" className="px-4 py-3 font-body-sm text-body-sm text-text-muted">
               暂无技能优化记录。
             </p>
           ) : null}
-          {visible.map((record) => {
+          {filter === 'versions' ? (
+            <div data-evolution-version-timeline="true" className="relative px-2 py-1">
+              <div className="pointer-events-none absolute bottom-3 left-[19px] top-3 w-px bg-border" />
+              {versionTimeline.map((row) => {
+                const isSelected = selectedVersionRow?.key === row.key;
+                const rollback = row.status === 'rolled_back' || row.actor !== undefined;
+                return (
+                  <button
+                    key={row.key}
+                    type="button"
+                    data-evolution-version-row={row.key}
+                    data-version-status={row.status}
+                    data-version-actor={row.actor}
+                    aria-current={isSelected ? 'true' : undefined}
+                    onClick={() => {
+                      setSelectedVersionKey(row.key);
+                      setActionError(null);
+                    }}
+                    className={`relative flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${
+                      isSelected
+                        ? 'border-accent-solid/60 border-l-2 border-l-accent-solid bg-accent-soft/25'
+                        : 'border-transparent hover:bg-surface-sunken/60'
+                    }`}
+                  >
+                    <span
+                      data-version-unread-dot={row.unread ? 'true' : 'false'}
+                      title={row.unread ? '未读' : undefined}
+                      className={`relative z-10 mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-surface-raised ${
+                        row.unread ? 'bg-accent-solid' : 'bg-border'
+                      }`}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="mb-0.5 flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span className="truncate font-title-md text-title-md text-text-primary">
+                            {nodeLabel(row.nodeId)} · {row.label}
+                          </span>
+                          <VersionRowBadge status={row.status} />
+                          {row.actor === 'auto' ? (
+                            <span
+                              data-version-rollback-actor="auto"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-danger/40 bg-surface-raised px-1.5 py-0.5 font-mono-sm text-mono-sm text-danger-ink"
+                            >
+                              <Icon name="verified_user" size={12} />
+                              {SKILL_VERSION_ROLLBACK_ACTOR_LABEL.auto}
+                            </span>
+                          ) : row.actor === 'manual' ? (
+                            <span
+                              data-version-rollback-actor="manual"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-warning-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-warning-ink"
+                            >
+                              <Icon name="undo" size={12} />
+                              {SKILL_VERSION_ROLLBACK_ACTOR_LABEL.manual}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="shrink-0 whitespace-nowrap font-mono-sm text-mono-sm text-text-secondary">
+                          {formatEvolutionTime(row.createdAt)}
+                        </span>
+                      </span>
+                      <span className="block break-words font-body-sm text-body-sm text-text-secondary">
+                        {row.summary}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+          {filter === 'versions' ? null : visible.map((record) => {
             const status = evolutionRecordStatus(record, stateOf(record));
             const unread = evolutionRecordUnread(record);
             const isSelected = record.id === selectedId;
@@ -409,7 +671,86 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col bg-surface">
-        {selected === null ? (
+        {filter === 'versions' ? (
+          selectedVersionRow === null ? (
+            <p className="px-4 py-4 font-body-sm text-body-sm text-text-secondary">
+              选择一个版本查看详情。
+            </p>
+          ) : (
+            <div
+              data-evolution-version-detail="true"
+              className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-4 py-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <span className="truncate font-title-md text-title-md text-text-primary">
+                    {nodeLabel(selectedVersionRow.nodeId)} · {selectedVersionRow.label}
+                  </span>
+                  <VersionRowBadge status={selectedVersionRow.status} />
+                  {selectedVersionRow.actor === 'auto' ? (
+                    <span className="rounded border border-danger/40 px-1.5 py-0.5 font-mono-sm text-mono-sm text-danger-ink">
+                      {SKILL_VERSION_ROLLBACK_ACTOR_LABEL.auto}
+                    </span>
+                  ) : selectedVersionRow.actor === 'manual' ? (
+                    <span className="rounded bg-warning-soft px-1.5 py-0.5 font-mono-sm text-mono-sm text-warning-ink">
+                      {SKILL_VERSION_ROLLBACK_ACTOR_LABEL.manual}
+                    </span>
+                  ) : null}
+                </div>
+                <span className="whitespace-nowrap font-mono-sm text-mono-sm text-text-secondary">
+                  {formatEvolutionTime(selectedVersionRow.createdAt)}
+                </span>
+              </div>
+              <div
+                data-version-detail-reason="true"
+                className={`rounded-lg border p-2.5 font-body-sm text-body-sm leading-relaxed ${
+                  selectedVersionRow.status === 'rolled_back'
+                    ? 'border-danger/25 bg-danger-soft/50 text-danger-ink'
+                    : 'border-border bg-surface-sunken text-text-secondary'
+                }`}
+              >
+                {selectedVersionRow.status === 'rolled_back'
+                  ? `退化触发原因：${
+                      eventReason(selectedVersionRow.event) ?? selectedVersionRow.summary
+                    }`
+                  : selectedVersionRow.summary}
+              </div>
+              {(() => {
+                const version = selectedVersionRow.version;
+                if (version === undefined) return null;
+                const metrics = extractVersionScoreMetrics(version);
+                if (metrics === undefined) return null;
+                return (
+                  <div
+                    data-version-detail-stats="true"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-surface-sunken/60 px-3 py-1.5 font-mono-sm text-mono-sm text-text-secondary"
+                  >
+                    <span className="font-medium text-text-primary">
+                      基线 vs {selectedVersionRow.label}
+                    </span>
+                    <span>
+                      成功率 {formatScorePercent(metrics.successRate)} · 平均耗时{' '}
+                      {formatScoreDuration(metrics.avgDurationMs)} · 样本{' '}
+                      {String(metrics.sampleCount)} 次
+                    </span>
+                  </div>
+                );
+              })()}
+              {selectedVersionRow.version?.variant?.skillMarkdown !== undefined &&
+              selectedVersionRow.version.variant.skillMarkdown.trim() !== '' ? (
+                <div className="overflow-hidden rounded-lg border border-border">
+                  <div className="flex items-center justify-between border-b border-border bg-surface-sunken px-2 py-1 font-mono-sm text-mono-sm">
+                    <span className="font-medium text-text-primary">SKILL.md</span>
+                    <span className="text-text-secondary">版本快照</span>
+                  </div>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words bg-surface-raised p-2 font-mono-sm text-mono-sm leading-relaxed text-text-primary">
+                    {selectedVersionRow.version.variant.skillMarkdown}
+                  </pre>
+                </div>
+              ) : null}
+            </div>
+          )
+        ) : selected === null ? (
           <p className="px-4 py-4 font-body-sm text-body-sm text-text-muted">
             选择一条记录查看改动对比。
           </p>
@@ -480,8 +821,166 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
           </p>
         )}
 
+        {versionActionConflict ? (
+          <div
+            data-evolution-version-conflict="true"
+            role="alert"
+            className="mx-4 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-danger-soft px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Icon name="error" size={15} className="shrink-0" />
+              <span className="break-words">{SKILL_VERSION_CONFLICT_MESSAGE}</span>
+            </span>
+            <button
+              type="button"
+              data-version-action="refresh"
+              disabled={busy !== null || props.onRefreshVersions === undefined}
+              onClick={() =>
+                void run('versionRefresh', async () => {
+                  const nodeId = selectedVersionRow?.nodeId;
+                  if (nodeId !== undefined) await props.onRefreshVersions?.(nodeId);
+                  setVersionActionConflict(false);
+                })
+              }
+              className="flex h-7 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+            >
+              <Icon name="refresh" size={14} />
+              {busy === 'versionRefresh' ? '刷新中…' : '刷新状态'}
+            </button>
+          </div>
+        ) : null}
+
         <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-t border-border bg-surface-sunken/40 px-4">
-          {selected === null ? (
+          {filter === 'versions' ? (
+            selectedVersionRow === null ? (
+              <span className="font-body-sm text-body-sm text-text-muted">无选中版本</span>
+            ) : selectedVersionRow.status === 'active' ? (
+              <>
+                <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+                  {props.readOnly === true
+                    ? '历史回看为只读，无法修改草稿'
+                    : '停用前必须选择回退目标'}
+                </span>
+                <button
+                  type="button"
+                  data-version-action="retire"
+                  disabled={busy !== null || props.readOnly === true || props.onRetireVersion === undefined}
+                  title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
+                  onClick={() =>
+                    void run('retire', () => props.onRetireVersion?.(selectedVersionRow.nodeId, selectedVersionRow.key))
+                  }
+                  className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-danger/40 bg-surface-raised px-3 font-label-md text-label-md font-medium text-danger-ink transition-all hover:bg-danger-soft/40 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                >
+                  <Icon name="warning" size={15} />
+                  <span>{busy === 'retire' ? '停用中…' : '停用当前生效版本'}</span>
+                </button>
+              </>
+            ) : selectedVersionRow.status === 'candidate' ||
+              selectedVersionRow.status === 'trial' ||
+              selectedVersionRow.status === 'canary' ? (
+              <>
+                <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+                  {props.readOnly === true
+                    ? '历史回看为只读，无法修改草稿'
+                    : '候选版本可发起试跑或直接晋升'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-version-action="start-trial"
+                    disabled={
+                      busy !== null ||
+                      props.readOnly === true ||
+                      props.onStartTrial === undefined ||
+                      selectedVersionRow.status === 'trial'
+                    }
+                    title={
+                      props.readOnly === true
+                        ? '历史回看为只读，无法修改草稿'
+                        : selectedVersionRow.status === 'trial'
+                          ? '试跑进行中'
+                          : undefined
+                    }
+                    onClick={() =>
+                      void run('trial', () =>
+                        props.onStartTrial?.(selectedVersionRow.nodeId, selectedVersionRow.key),
+                      )
+                    }
+                    className="flex h-8 items-center justify-center rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {busy === 'trial' ? '发起中…' : '发起试跑'}
+                  </button>
+                  <button
+                    type="button"
+                    data-version-action="promote"
+                    disabled={
+                      busy !== null ||
+                      props.readOnly === true ||
+                      props.onPromoteVersion === undefined
+                    }
+                    title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
+                    onClick={() =>
+                      void run('promote', () =>
+                        props.onPromoteVersion?.(selectedVersionRow.nodeId, selectedVersionRow.key),
+                      )
+                    }
+                    className="flex h-8 items-center justify-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white transition-all hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {busy === 'promote' ? '晋升中…' : '晋升生效'}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
+                  {props.readOnly === true
+                    ? '历史回看为只读，无法修改草稿'
+                    : '历史回滚版本可重新试跑或手动回退'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-version-action="start-trial"
+                    disabled={
+                      busy !== null ||
+                      props.readOnly === true ||
+                      props.onStartTrial === undefined
+                    }
+                    title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
+                    onClick={() =>
+                      void run('trial', () =>
+                        props.onStartTrial?.(selectedVersionRow.nodeId, selectedVersionRow.key),
+                      )
+                    }
+                    className="flex h-8 items-center justify-center rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {busy === 'trial' ? '发起中…' : '发起试跑'}
+                  </button>
+                  <button
+                    type="button"
+                    data-version-action="rollback-to"
+                    disabled={
+                      busy !== null ||
+                      props.readOnly === true ||
+                      props.onRollbackVersion === undefined
+                    }
+                    title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
+                    onClick={() =>
+                      void run('rollback', () =>
+                        props.onRollbackVersion?.(
+                          selectedVersionRow.nodeId,
+                          selectedVersionRow.key,
+                        ),
+                      )
+                    }
+                    className="flex h-8 items-center justify-center rounded-lg border border-accent-solid bg-surface-raised px-3 font-label-md text-label-md text-accent-ink transition-all hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    {busy === 'rollback' ? '回退中…' : '回退到此版本'}
+                  </button>
+                </div>
+              </>
+            )
+          ) : selected === null ? (
             <span className="font-body-sm text-body-sm text-text-muted">无选中记录</span>
           ) : selected.kind === 'attempt' ? (
             <span data-evolution-readonly="true" className="font-body-sm text-body-sm text-text-muted">

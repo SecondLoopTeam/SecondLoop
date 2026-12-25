@@ -1,0 +1,30 @@
+{
+  "name": "Issue #110 S2 · 自动回滚常驻 Toast (light, 状态变更)",
+  "description": "Verifies the persistent auto-rollback Toast (role=alert, no auto-dismiss): select a rolled_back version row in the records-drawer 版本 timeline and click 回退到此版本 to surface the persistent red alert with 查看基线对比 / 查看版本记录 actions. NOTE: this flow performs a real rollback, so it mutates version state and is NOT part of the repeatable suite; re-seed afterwards.",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=sl110ux-issue110-ux" },
+    { "name": "settle", "action": "wait", "ms": 2600 },
+    { "name": "open-records", "action": "click", "target": "技能优化动态" },
+    { "name": "wait-records", "action": "wait", "ms": 700 },
+    { "name": "tab-versions", "action": "click", "target": "[data-evolution-filter=versions]" },
+    { "name": "wait-versions", "action": "wait", "ms": 500 },
+    { "name": "scroll-manual-row", "action": "scroll", "target": "[data-evolution-version-row=\"skv_67ab1826571a381919a02737277e159f\"]" },
+    { "name": "wait-row", "action": "wait", "ms": 300 },
+    { "name": "select-manual-row", "action": "click", "target": "[data-evolution-version-row=\"skv_67ab1826571a381919a02737277e159f\"]" },
+    { "name": "wait-sel", "action": "wait", "ms": 400 },
+    { "name": "click-rollback", "action": "click", "target": "回退到此版本" },
+    { "name": "wait-toast", "action": "wait", "ms": 900 },
+    { "name": "assert-toast", "action": "assert", "expect": { "visible": "[data-evolution-toast-variant=rolled_back]" } },
+    { "name": "assert-view-records", "action": "assert", "expect": { "text": "查看版本记录" } },
+    { "name": "assert-view-baseline", "action": "assert", "expect": { "text": "查看基线对比" } },
+    { "name": "shot-toast", "action": "wait", "ms": 200, "screenshot": "viewport" },
+    { "name": "persist-wait", "action": "wait", "ms": 6500 },
+    { "name": "assert-toast-persist", "action": "assert", "expect": { "visible": "[data-evolution-toast-variant=rolled_back]" } },
+    { "name": "shot-toast-persist", "action": "wait", "ms": 200, "screenshot": "viewport" }
+  ]
+}
