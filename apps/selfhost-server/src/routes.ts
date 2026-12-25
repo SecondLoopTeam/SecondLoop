@@ -108,6 +108,7 @@ import {
 } from '@secondloop/core';
 import type { SandboxResultStatus, SkillRunSignals } from '@secondloop/core';
 import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
+import { hydrateListArtifactItems } from './artifact-items.js';
 import type { Dependencies } from './deps.js';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC } from './config.js';
 import { listSkills } from './skills.js';
@@ -1495,10 +1496,15 @@ export function createApiRoutes(deps: Dependencies): Hono {
       if (frozenMatch !== undefined) {
         frozenRefs = { [sourceNodeId]: frozenMatch.id };
       } else {
-        const baseSourceRows = await deps.db
+        const rawBaseSourceRows = await deps.db
           .select()
           .from(artifactsTable)
           .where(and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, sourceNodeId)));
+        const baseSourceRows = await hydrateArtifactRows(
+          deps,
+          graph.nodes.find((node) => node.id === sourceNodeId),
+          rawBaseSourceRows,
+        );
         let derivedRows: typeof baseSourceRows | undefined;
         let derivedItems = artifactItemsOfRows(baseSourceRows);
         if (!artifactItemsInclude(derivedItems, itemKey)) {
@@ -1512,12 +1518,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
               edge.kind === 'data',
           )?.target;
           if (outputArtifactId !== undefined) {
-            const outRows = await deps.db
+            const rawOutRows = await deps.db
               .select()
               .from(artifactsTable)
               .where(
                 and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, outputArtifactId)),
               );
+            const outRows = await hydrateArtifactRows(
+              deps,
+              graph.nodes.find((node) => node.id === outputArtifactId),
+              rawOutRows,
+            );
             const outItems = artifactItemsOfRows(outRows);
             if (artifactItemsInclude(outItems, itemKey)) {
               derivedRows = outRows;
@@ -5256,7 +5267,7 @@ async function seedEntryArtifacts(
     const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[body.type]}`;
     const storageUri = await deps.storage.putObject(key, body.bytes, body.contentType);
 
-    await deps.recordArtifact({
+    const artifact: ArtifactEnvelope = {
       artifactId: randomUUID(),
       runId,
       nodeId: node.id,
@@ -5271,7 +5282,10 @@ async function seedEntryArtifacts(
       storageUri,
       sizeBytes: body.bytes.byteLength,
       origin: 'run',
-    });
+    };
+    // A JSON list entry used as an element source needs its `items` too; derive them from the
+    // body we just stored so the row is consistent with a produced list.
+    await deps.recordArtifact(await hydrateListArtifactItems(deps, node, artifact));
   }
 }
 
@@ -5708,6 +5722,33 @@ function artifactItemsOfRows(
     });
   }
   return ordered;
+}
+
+/**
+ * Backfill the `items` of a stored list-artifact node's rows from the real stored body.
+ *
+ * Older rows (written before the item dimension was wired) carry `items = NULL` even though
+ * the bytes in storage are a real JSON array. The sample-trial / single-item path derives its
+ * upstream list from these rows, so without this an old cached list yields zero items and the
+ * route returns `400 upstream list ... unavailable` (or plans zero steps). Reusing the one
+ * production hydrator keeps the elementIds identical to what a fresh run would derive.
+ */
+async function hydrateArtifactRows(
+  deps: Dependencies,
+  graphNode: GraphIR['nodes'][number] | undefined,
+  rows: ReadonlyArray<typeof artifactsTable.$inferSelect>,
+): Promise<Array<typeof artifactsTable.$inferSelect>> {
+  if (graphNode === undefined || graphNode.nodeType !== 'artifact') return [...rows];
+  const out: Array<typeof artifactsTable.$inferSelect> = [];
+  for (const row of rows) {
+    if (row.items !== null && row.items !== undefined) {
+      out.push(row);
+      continue;
+    }
+    const hydrated = await hydrateListArtifactItems(deps, graphNode, toEnvelope(row));
+    out.push(hydrated.items === undefined ? row : { ...row, items: hydrated.items });
+  }
+  return out;
 }
 
 /** Apply a partial step patch to a copied graph snapshot for a sample trial only. */
