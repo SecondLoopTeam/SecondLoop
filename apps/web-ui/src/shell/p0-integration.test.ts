@@ -110,7 +110,7 @@ describe('pre-run check wiring (module D)', () => {
     // Still enabled on an error graph (the preflight check explains the errors); it is only
     // additionally disabled while a build job owns the canvas, because Run is meaningless
     // against a draft that has not settled yet.
-    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft}');
+    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft && !viewingSnapshot}');
     expect(app).not.toContain('errors.length === 0');
   });
 
@@ -192,7 +192,10 @@ describe('AI change preview wiring (module B)', () => {
   it('shows the unapplied banner above the draft-isolation banner and returns to the active run', () => {
     expect(app).toContain('PreviewPendingBanner');
     expect(app.indexOf('<PreviewPendingBanner')).toBeGreaterThan(-1);
-    expect(app.indexOf('<PreviewPendingBanner')).toBeLessThan(app.indexOf('<DraftIsolationBanner'));
+    // The old standalone draft-isolation banner is gone; the running notice is the single
+    // top-of-canvas hint now (Issue #122 review P1-5).
+    expect(app).not.toContain('<DraftIsolationBanner');
+    expect(app).toContain('data-running-notice');
     expect(app).toMatch(/onReturnToActiveRun: \(\) => \{[\s\S]*?setSelectedRunId\(activeRun\.runId\)/u);
   });
 
@@ -301,7 +304,8 @@ describe('canvas deletion and edge-selection wiring (F2)', () => {
     );
     expect(nodeBranch).toContain('setSelectedEdgeId(null);');
     const runBranch = paletteBody.slice(paletteBody.indexOf("if (id.startsWith('run:'))"));
-    expect(runBranch).toContain('setSelectedEdgeId(null);');
+    // The run branch routes through the shared history entry, which clears node/edge/drawer.
+    expect(runBranch).toContain('enterHistoryRun(');
     // The canvas drops its own selection once the edge leaves the graph, so a cut that
     // arrives from a shortcut or an undo cannot resurrect the button.
     expect(canvas).toContain('if (derived.edges.some((edge) => edge.id === selectedEdgeId)) return;');
@@ -585,7 +589,7 @@ describe('WP5b rework: SSE immediacy, resolved cleanup and suspended handling', 
     expect(app).toContain('sanitizeStreamEvents');
     expect(app).toContain("entry.checkpointKind !== 'browser_login'");
     expect(app).toMatch(/if \(checkpoint\.suspended === true\) return;/u);
-    expect(app).toContain('events={displayEvents}');
-    expect(app).toContain('deriveNodeStreams(displayEvents');
+    expect(app).toContain('events={canvasEvents}');
+    expect(app).toContain('deriveNodeStreams(canvasEvents');
   });
 });

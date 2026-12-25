@@ -1,0 +1,27 @@
+{
+  "name": "issue122-mode-switch-sequence",
+  "description": "SL-122 场景 H（可驱动部分）：编辑工作台→历史运行A→历史运行B→返回草稿，URL 与画布模式/横幅双向一致（进入历史显示只读横幅+第N次，返回草稿显示未运行+可编辑）。注：浏览器前进/后退按钮手势 ux-audit 无法注入（无 goBack 原语、headless 不响应 Alt+方向键），该部分由源码 popstate 处理器与单测覆盖。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开编辑工作台", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g" },
+    { "name": "等待草稿", "action": "wait", "ms": 3000 },
+    { "name": "草稿-未运行", "action": "assert", "expect": { "visible": "text=未运行" } },
+    { "name": "打开运行历史", "action": "click", "target": "[data-run-menu-trigger=\"true\"]" },
+    { "name": "等待菜单", "action": "wait", "ms": 700 },
+    { "name": "选第1个运行(进入历史)", "action": "click", "target": "[data-run-locked] > div > button >> nth=0" },
+    { "name": "等待历史A", "action": "wait", "ms": 2500, "screenshot": "viewport" },
+    { "name": "历史A-只读横幅", "action": "assert", "expect": { "visible": "[data-snapshot-banner=\"true\"]" } },
+    { "name": "打开运行历史-切换", "action": "click", "target": "[data-run-menu-trigger=\"true\"]" },
+    { "name": "等待菜单2", "action": "wait", "ms": 700 },
+    { "name": "选第2个运行(切换历史)", "action": "click", "target": "[data-run-locked] > div > button >> nth=1" },
+    { "name": "等待历史B", "action": "wait", "ms": 2200, "screenshot": "viewport" },
+    { "name": "历史B-只读横幅", "action": "assert", "expect": { "visible": "[data-snapshot-banner=\"true\"]" } },
+    { "name": "返回编辑草稿", "action": "click", "target": "[data-snapshot-banner=\"true\"] button" },
+    { "name": "等待返回", "action": "wait", "ms": 1600, "screenshot": "viewport" },
+    { "name": "返回-未运行", "action": "assert", "expect": { "visible": "text=未运行" } },
+    { "name": "返回-可编辑", "action": "assert", "expect": { "visible": "button[title=\"运行整图\"]:not([disabled])" }, "screenshot": "viewport" }
+  ]
+}

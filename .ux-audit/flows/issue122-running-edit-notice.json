@@ -1,0 +1,23 @@
+{
+  "name": "issue122-running-edit-notice",
+  "description": "SL-122 场景 D：运行进行中（存在非终态 run）修改草稿 -> 画布保持可编辑并展示最新草稿、URL 不含 run，顶部出现『当前运行使用的是修改前版本…』轻提示。前置：需先为 sl122-ux-g 预置一条 status=running 的最新 run（见交付说明）。",
+  "skip": true,
+  "skipReason": "需先预置一条 status=running 的最新 run（默认 seed 无运行态 run）；按前置 seed 后人工已跑绿 11/11。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开编辑工作台(运行中)", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g" },
+    { "name": "等待运行被采纳", "action": "wait", "ms": 3000, "screenshot": "viewport" },
+    { "name": "打开写初稿节点抽屉", "action": "click", "target": "[data-node-id=\"g-step-a\"]" },
+    { "name": "等待抽屉", "action": "wait", "ms": 800 },
+    { "name": "改步骤名(模拟手动改草稿)", "action": "fill", "target": "textarea[aria-label=\"步骤名称\"]", "value": "写初稿·运行中改" },
+    { "name": "提交改动生成方案", "action": "press", "target": "textarea[aria-label=\"步骤名称\"]", "key": "Enter" },
+    { "name": "等待方案预览", "action": "wait", "ms": 1200, "screenshot": "viewport" },
+    { "name": "应用到画布", "action": "click", "target": "[data-diff-preview=\"true\"] footer > button" },
+    { "name": "等待应用与revision推进", "action": "wait", "ms": 2200, "screenshot": "viewport" },
+    { "name": "断言运行中改草稿轻提示", "action": "assert", "expect": { "visible": "[data-running-notice=\"true\"]", "text": "当前运行使用的是修改前版本，新修改将在下次运行生效" } },
+    { "name": "URL仍为编辑工作台不含run", "action": "assert", "expect": { "url": "graph=sl122-ux-g" }, "screenshot": "viewport" }
+  ]
+}

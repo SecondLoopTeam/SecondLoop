@@ -1,0 +1,16 @@
+{
+  "name": "issue122-history-same-topology-readonly",
+  "description": "SL-122 场景 E：即使是拓扑相同的历史运行 sl122-run-same，也统一进入只读历史回看（横幅 + 返回按钮 + 运行按钮禁用），不因拓扑一致退回编辑态。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g&run=sl122-run-same",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开历史回看-拓扑相同", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g&run=sl122-run-same" },
+    { "name": "等待快照加载", "action": "wait", "ms": 2500, "screenshot": "viewport" },
+    { "name": "断言只读横幅存在", "action": "assert", "expect": { "visible": "[data-snapshot-banner=\"true\"]", "text": "正在查看历史运行快照" } },
+    { "name": "断言URL含run-same", "action": "assert", "expect": { "url": "run=sl122-run-same" }, "screenshot": "viewport" },
+    { "name": "运行按钮只读禁用(标题)", "action": "assert", "expect": { "visible": "button[title=\"正在查看历史运行快照，返回编辑草稿后可运行\"]:disabled" } },
+    { "name": "拓扑相同仍展示5节点(润色发布在)", "action": "assert", "expect": { "visible": "text=润色发布" }, "screenshot": "viewport" }
+  ]
+}

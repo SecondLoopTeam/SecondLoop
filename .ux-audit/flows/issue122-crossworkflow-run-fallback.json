@@ -1,0 +1,15 @@
+{
+  "name": "issue122-crossworkflow-run-fallback",
+  "description": "SL-122 场景 G（跨流）：?graph=sl122-ux-g&run=sl122-run-other（run 属另一工作流 H）不得把 H 快照错叠到 G，提示后 replaceState 回落 ?graph=sl122-ux-g 编辑工作台（顶栏未运行、运行按钮可点）并清掉无效 run。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g&run=sl122-run-other",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "打开跨流run", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g&run=sl122-run-other" },
+    { "name": "等待归属校验与提示", "action": "wait", "ms": 1200, "screenshot": "viewport" },
+    { "name": "回落至编辑工作台(未运行)", "action": "wait", "ms": 2400, "screenshot": "viewport" },
+    { "name": "顶栏未运行", "action": "assert", "expect": { "visible": "text=未运行" } },
+    { "name": "运行按钮可点(回落草稿)", "action": "assert", "expect": { "visible": "button[title=\"运行整图\"]:not([disabled])" }, "screenshot": "viewport" }
+  ]
+}

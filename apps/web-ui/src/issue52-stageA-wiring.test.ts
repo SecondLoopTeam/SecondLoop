@@ -21,12 +21,18 @@ const storageSettings = readFileSync(new URL('./shell/StorageSettings.tsx', impo
 describe('URL run restore + sync', () => {
   it('reads ?run= and initialises the selection from it', () => {
     expect(app).toMatch(/function readRunIdFromUrl\(/u);
-    expect(app).toMatch(/useState<string \| null>\(\(\) =>\s*newDraftRef\.current \? null : readRunIdFromUrl\(\)/u);
+    // The selection is restored only after the snapshot is fetched and its ownership verified
+    // (Issue #122 review P1-3), never straight from the URL.
+    expect(app).toMatch(/setSnapshotRunId\(runId\)/u);
   });
 
-  it('writes the selected run back to ?run= with replaceState', () => {
-    expect(app).toMatch(/url\.searchParams\.set\('run', selectedRunId\)/u);
-    expect(app).toMatch(/url\.searchParams\.delete\('run'\)/u);
+  it('routes ?run= through the view-mode router instead of a passive selection write', () => {
+    // Issue #122: entering/switching/leaving history are explicit navigations on the router.
+    expect(app).toMatch(/viewMode\.enterHistory\(/u);
+    expect(app).toMatch(/viewMode\.switchHistoryRun\(/u);
+    expect(app).toMatch(/viewMode\.returnToDraft\(/u);
+    // The old unconditional "selection -> ?run=" replaceState effect is gone.
+    expect(app).not.toMatch(/url\.searchParams\.set\('run', selectedRunId\)/u);
   });
 
   it('preserves a link run across the initial graph resolution only', () => {
@@ -36,18 +42,20 @@ describe('URL run restore + sync', () => {
 });
 
 describe('historical snapshot replay', () => {
-  it('fetches the frozen graph and compares topology', () => {
-    expect(app).toMatch(/getRunGraph\(selectedRunId\)/u);
-    expect(app).toMatch(/topologyDiffersFromDraft\(snapshotGraph, graph\)/u);
+  it('fetches the frozen graph only for a history run and checks ownership', () => {
+    expect(app).toMatch(/getRunGraph\(runId\)/u);
+    expect(app).toContain('checkRunGraphOwnership(');
+    // Topology-based read-only inference is gone; the URL run id is the only mode source.
+    expect(app).not.toMatch(/topologyDiffersFromDraft\(snapshotGraph, graph\)/u);
   });
 
   it('renders the snapshot read-only with a banner', () => {
     expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
     expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
-    // Stage B P2: the banner text is deduped — a single 「正在查看历史运行快照」 label and
-    // one 「切回编辑草稿」 button, never the old joined string.
-    expect(app).toMatch(/正在查看历史运行快照/u);
-    expect(app).toMatch(/切回编辑草稿/u);
+    // The banner is deduped and consistent: one 「正在查看历史运行快照（只读）」 label and one
+    // prominent 「返回编辑草稿」 button (Issue #122 review P2-1).
+    expect(app).toMatch(/正在查看历史运行快照（只读）/u);
+    expect(app).toMatch(/返回编辑草稿/u);
     expect(app).not.toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
   });
 

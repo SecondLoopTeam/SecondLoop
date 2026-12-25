@@ -1693,7 +1693,7 @@ describe('new draft async race guards', () => {
         {
           runId: 'run-old',
           graphId: 'g1',
-          status: 'succeeded',
+          status: 'running',
           createdAt: '',
           updatedAt: '',
           runNumber: 1,
@@ -1708,7 +1708,7 @@ describe('new draft async race guards', () => {
       graphId: 'g1',
       graphVersion: 1,
       runNumber: 1,
-      status: 'succeeded',
+      status: 'running',
       createdAt: '',
       updatedAt: '',
       nodes: [

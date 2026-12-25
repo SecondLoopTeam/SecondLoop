@@ -1519,3 +1519,30 @@ describe('底栏重跑下游 entry (Issue #83 UX R1 P1)', () => {
     expect(onRerun).toHaveBeenCalledWith('step-1', 'downstream');
   });
 });
+
+describe('read-only history replay (Issue #122 review P0-1)', () => {
+  it('hides the AI diagnosis and revision-retry controls and disables retry in the step drawer', async () => {
+    const failedRun = runWithNodes([
+      { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },
+      { nodeId: 'art-1', state: 'skipped', attempt: 1 },
+    ]);
+    const onDiagnoseFailure = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(step())}
+        run={failedRun}
+        readOnly
+        onDiagnoseFailure={onDiagnoseFailure}
+      />,
+    );
+    // The #95 diagnose entry is gone, and the "带修改意见重试" block is withheld.
+    expect(container.querySelector('[data-node-diagnose]')).toBeNull();
+    expect(container.textContent).not.toContain('按本次报错 AI 诊断修复');
+    expect(container.querySelector('[data-rerun-instruction]')).toBeNull();
+    // The retry scopes remain visible but disabled, so nothing can be written.
+    const single = buttonByText(container, '仅重试此步');
+    const downstream = buttonByText(container, '重跑下游');
+    expect(single?.disabled).toBe(true);
+    expect(downstream?.disabled).toBe(true);
+  });
+});

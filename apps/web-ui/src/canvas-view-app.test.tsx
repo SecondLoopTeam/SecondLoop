@@ -1,0 +1,734 @@
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  BlackboardSnapshot,
+  GraphIR,
+  GraphMutation,
+  MutateWorkbenchResponse,
+  WorkflowSummary,
+  WorkflowTemplate,
+} from '@secondloop/core';
+
+const h = vi.hoisted(() => {
+  const workflows: { list: WorkflowSummary[]; activeGraphId: string | null } = {
+    list: [],
+    activeGraphId: 'g1',
+  };
+  const graphs = new Map<string, GraphIR>();
+  const templates: { list: WorkflowTemplate[] } = { list: [] };
+  const revision = { value: 1 };
+  const flags = { canUndo: false, canRedo: false };
+
+  const makeGraph = (graphId: string, nodes: GraphIR['nodes'] = []): GraphIR => ({
+    graphId,
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes,
+    edges: [],
+  });
+  const emptyBoard = (): BlackboardSnapshot => ({
+    version: 2,
+    contentHash: '',
+    entries: {},
+    assetUris: {},
+    params: [],
+    secretRefs: {},
+    assets: [],
+  });
+  const workflow = (graphId: string, name: string, nodeCount = 0): WorkflowSummary => ({
+    graphId,
+    name,
+    createdAt: '',
+    updatedAt: '',
+    nodeCount,
+  });
+
+  const resetState = (): void => {
+    workflows.list = [workflow('g1', 'W')];
+    workflows.activeGraphId = 'g1';
+    graphs.clear();
+    graphs.set('g1', makeGraph('g1'));
+    templates.list = [];
+    revision.value = 1;
+    flags.canUndo = false;
+    flags.canRedo = false;
+  };
+
+  const emptyDiff = () => ({
+    addedNodes: [],
+    removedNodeIds: [],
+    modifiedNodes: [],
+    addedEdges: [],
+    removedEdgeIds: [],
+    modifiedEdges: [],
+    variants: [],
+    promotedSkillIds: [],
+    blackboardChanged: false,
+  });
+
+  const getWorkbench = vi.fn(async (graphId?: string) => {
+    const id = graphId ?? workflows.activeGraphId ?? 'g1';
+    if (id === 'gone') {
+      const { ApiRequestError } = await import('@secondloop/ui-canvas');
+      throw new ApiRequestError(404, { error: 'draft_missing' });
+    }
+    return {
+      graph: graphs.get(id) ?? makeGraph(id),
+      blackboard: emptyBoard(),
+      positions: {},
+      revision: id === 'g1' ? revision.value : 1,
+      canUndo: flags.canUndo,
+      canRedo: flags.canRedo,
+    };
+  });
+
+  const createWorkflow = vi.fn(
+    async (request: { name: string; seed?: string; templateId?: string }) => {
+      const graphId = request.seed === 'template' ? `g-tpl-${request.templateId ?? 'x'}` : 'g-new';
+      const created = workflow(graphId, request.name);
+      workflows.list = [...workflows.list, created];
+      graphs.set(graphId, makeGraph(graphId));
+      return { workflow: created };
+    },
+  );
+
+  const mutateWorkbench = vi.fn(
+    async (request: {
+      graphId?: string;
+      baseRevision?: number;
+      mutations: GraphMutation[];
+      dryRun?: boolean;
+    }) => {
+      const graphId = request.graphId ?? workflows.activeGraphId ?? 'g1';
+      const base = graphs.get(graphId) ?? makeGraph(graphId);
+      if (request.dryRun === true) {
+        return {
+          graph: base,
+          blackboard: emptyBoard(),
+          diff: {
+            addedNodes: [],
+            removedNodeIds: [],
+            modifiedNodes: [],
+            addedEdges: [],
+            removedEdgeIds: [],
+            modifiedEdges: [],
+            variants: [],
+            promotedSkillIds: [],
+            blackboardChanged: false,
+          },
+          diagnostics: [],
+          issues: [],
+          canUndo: false,
+          canRedo: false,
+        };
+      }
+      let nodes = [...base.nodes];
+      const added: string[] = [];
+      for (const mutation of request.mutations) {
+        if (mutation.kind === 'addArtifact' || mutation.kind === 'addStep') {
+          nodes = [...nodes, mutation.node];
+          added.push(mutation.node.id);
+        }
+      }
+      const graph = { ...base, nodes };
+      graphs.set(graphId, graph);
+      revision.value += 1;
+      const result: MutateWorkbenchResponse = {
+        revision: revision.value,
+        graph,
+        blackboard: emptyBoard(),
+        diff: {
+          addedNodes: added.map((id) => ({ id }) as never),
+          removedNodeIds: [],
+          modifiedNodes: [],
+          addedEdges: [],
+          removedEdgeIds: [],
+          modifiedEdges: [],
+          variants: [],
+          promotedSkillIds: [],
+          blackboardChanged: false,
+        },
+        diagnostics: [],
+        issues: [],
+        canUndo: true,
+        canRedo: false,
+      };
+      return result;
+    },
+  );
+
+  const deleteWorkflow = vi.fn(async (graphId: string) => {
+    workflows.list = workflows.list.filter((entry) => entry.graphId !== graphId);
+    workflows.activeGraphId = workflows.list[0]?.graphId ?? null;
+    return { workflows: workflows.list, activeGraphId: workflows.activeGraphId };
+  });
+
+  const createBuildJob = vi.fn(async (request: { name: string; instruction: string }) => {
+    void request;
+    return { creationId: 'job-1', graphId: 'g-ai' };
+  });
+
+  const listWorkflows = vi.fn(async () => ({
+    workflows: workflows.list,
+    activeGraphId: workflows.activeGraphId,
+  }));
+
+  const listRuns = vi.fn(async (): Promise<{ runs: unknown[]; nextCursor?: string }> => ({
+    runs: [],
+  }));
+  const listPendingApprovals = vi.fn(async (): Promise<{ approvals: unknown[] }> => ({
+    approvals: [],
+  }));
+  const listSkills = vi.fn(async (): Promise<unknown[]> => []);
+  const startRun = vi.fn(
+    async (_request: { graphId?: string; acknowledgeWarnings?: boolean } = {}) => ({
+      runId: 'run-1',
+      status: 'queued' as const,
+    }),
+  );
+  const saveWorkbench = vi.fn(async () => ({
+    revision: 2,
+    blackboard: emptyBoard(),
+    canRedo: false,
+  }));
+  const undoWorkbench = vi.fn(async () => ({
+    revision: 2,
+    graph: graphs.get('g1') ?? makeGraph('g1'),
+    blackboard: emptyBoard(),
+    canUndo: false,
+    canRedo: true,
+    diff: emptyDiff(),
+  }));
+  const redoWorkbench = vi.fn(async () => ({
+    revision: 3,
+    graph: graphs.get('g1') ?? makeGraph('g1'),
+    blackboard: emptyBoard(),
+    canUndo: true,
+    canRedo: false,
+    diff: emptyDiff(),
+  }));
+  const getRun = vi.fn(async (): Promise<unknown> => {
+    throw new Error('no run in test');
+  });
+  const getRunGraph = vi.fn(async (): Promise<unknown> => {
+    throw new Error('no run graph in test');
+  });
+  const issueBrowserLiveViewTicket = vi.fn(async (sessionId: string) => ({
+    sessionId,
+    embedUrl: `/api/browser/sessions/${sessionId}/live-view?ticket=t1`,
+    expiresAt: new Date(Date.now() + 300_000).toISOString(),
+  }));
+  const submitInterruptionDecision = vi.fn(async () => ({
+    status: 'active',
+    resolved: false,
+    resumed: false,
+  }));
+  const resumeBrowserCheckpoint = vi.fn(async () => ({ ok: true, runId: 'run-new' }));
+  const releaseBrowserSession = vi.fn(async () => undefined);
+  const abortBrowserCheckpoint = vi.fn(async () => ({ ok: true }));
+
+  const addWorkflow = (graphId: string, name: string, nodeCount = 0): void => {
+    workflows.list = [...workflows.list, workflow(graphId, name, nodeCount)];
+    graphs.set(graphId, makeGraph(graphId));
+  };
+
+  return {
+    workflows,
+    graphs,
+    templates,
+    revision,
+    flags,
+    makeGraph,
+    emptyBoard,
+    emptyDiff,
+    workflow,
+    resetState,
+    addWorkflow,
+    getWorkbench,
+    createWorkflow,
+    mutateWorkbench,
+    deleteWorkflow,
+    createBuildJob,
+    listWorkflows,
+    listRuns,
+    listPendingApprovals,
+    listSkills,
+    startRun,
+    saveWorkbench,
+    undoWorkbench,
+    redoWorkbench,
+    getRun,
+    getRunGraph,
+    issueBrowserLiveViewTicket,
+    submitInterruptionDecision,
+    resumeBrowserCheckpoint,
+    releaseBrowserSession,
+    abortBrowserCheckpoint,
+  };
+});
+
+vi.mock('./api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./api.js')>();
+  return {
+    ...actual,
+    getWorkbench: h.getWorkbench,
+    createWorkflow: h.createWorkflow,
+    mutateWorkbench: h.mutateWorkbench,
+    deleteWorkflow: h.deleteWorkflow,
+    createBuildJob: h.createBuildJob,
+    listWorkflows: h.listWorkflows,
+    listWorkflowTemplates: vi.fn(async () => ({ templates: h.templates.list })),
+    listSkills: h.listSkills,
+    listRuns: h.listRuns,
+    listPendingApprovals: h.listPendingApprovals,
+    startRun: h.startRun,
+    saveWorkbench: h.saveWorkbench,
+    undoWorkbench: h.undoWorkbench,
+    redoWorkbench: h.redoWorkbench,
+    getRun: h.getRun,
+    getRunGraph: h.getRunGraph,
+    issueBrowserLiveViewTicket: h.issueBrowserLiveViewTicket,
+    submitInterruptionDecision: h.submitInterruptionDecision,
+    resumeBrowserCheckpoint: h.resumeBrowserCheckpoint,
+    releaseBrowserSession: h.releaseBrowserSession,
+    abortBrowserCheckpoint: h.abortBrowserCheckpoint,
+    listBrowserProfiles: vi.fn(async () => ({ profiles: [] })),
+    listDeliverables: vi.fn(async () => ({ deliverables: [] })),
+    listActiveBuildJobs: vi.fn(async () => []),
+    getSkillEvolutionState: vi.fn(async () => ({ nodes: {} })),
+    getWorkflowFrozenLists: vi.fn(async () => ({ lists: [] })),
+    listBrowserAccounts: vi.fn(async () => ({ accounts: [] })),
+    listEnvironmentVariables: vi.fn(async () => ({ variables: [] })),
+    getProxyOverview: vi.fn(async () => {
+      throw new Error('proxy overview skipped in test');
+    }),
+    abandonBuildJob: vi.fn(async () => undefined),
+    getSettings: vi.fn(async () => ({
+      agent: {},
+      fastText: {},
+      image: {},
+      ready: { agent: true, fastText: true, image: true },
+    })),
+  };
+});
+
+import { App } from './App.js';
+import { starterGraph } from './starter-graph.js';
+
+vi.setConfig({ testTimeout: 20000 });
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const roots: Array<ReturnType<typeof createRoot>> = [];
+const originalEventSource = globalThis.EventSource;
+
+class FakeEventSource {
+  static instances: FakeEventSource[] = [];
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  closed = false;
+  constructor(readonly url: string) {
+    FakeEventSource.instances.push(this);
+  }
+  close(): void {
+    this.closed = true;
+  }
+  emit(payload: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(payload) } as MessageEvent<string>);
+  }
+}
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) await act(async () => root.unmount());
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+  globalThis.EventSource = originalEventSource;
+  window.history.replaceState(null, '', '/');
+});
+
+/**
+ * Mount the real <App> over the same mocked API the new-draft scaffolding uses. These tests
+ * drive real handlers / DOM (banner button, popstate, palette, undo) rather than pure helpers,
+ * which is what the independent review asked for: the six wiring bugs slipped past the
+ * pure-function tests precisely because nothing exercised the whole tree.
+ */
+async function mountApp(): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  await act(async () => {
+    root.render(<App />);
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  await flushTasks();
+  return container;
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find(
+    (candidate) => (candidate.textContent ?? '').trim() === text,
+  ) as HTMLButtonElement | undefined;
+}
+
+function buttonContaining(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find((candidate) =>
+    (candidate.textContent ?? '').includes(text),
+  ) as HTMLButtonElement | undefined;
+}
+
+function buttonByTitle(container: HTMLElement, title: string): HTMLButtonElement | undefined {
+  return container.querySelector(`button[title="${title}"]`) as HTMLButtonElement | undefined;
+}
+
+async function click(el: HTMLElement | undefined): Promise<void> {
+  if (el === undefined) throw new Error('element not found');
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+async function flushTasks(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+function makeRun(overrides: Record<string, unknown> = {}): unknown {
+  return {
+    runId: 'r1',
+    workspaceId: 'ws',
+    graphId: 'g1',
+    graphVersion: 1,
+    runNumber: 1,
+    status: 'succeeded',
+    createdAt: '',
+    updatedAt: '',
+    nodes: [],
+    lastSeq: 0,
+    ...overrides,
+  };
+}
+
+function runSummary(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    runId: 'r1',
+    graphId: 'g1',
+    status: 'succeeded',
+    runNumber: 1,
+    createdAt: '2024-01-01',
+    updatedAt: '',
+    statusLabel: '成功',
+    entrySummary: '',
+    pendingApprovals: 0,
+    ...overrides,
+  };
+}
+
+function failedStepGraph(): GraphIR {
+  return {
+    graphId: 'g1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 's1',
+        nodeType: 'step',
+        label: '抓取商品详情',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'xhs', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxTokens: 1 },
+      },
+    ],
+    edges: [],
+  } as unknown as GraphIR;
+}
+
+function failedRun(): unknown {
+  return makeRun({
+    runId: 'r1',
+    status: 'failed',
+    graphVersion: 1,
+    nodes: [
+      { nodeId: 's1', state: 'failed', attempt: 1, error: '技能脚本语法错误：unexpected indentation', failureClass: 'skill' },
+    ],
+  });
+}
+
+beforeEach(() => {
+  h.resetState();
+  FakeEventSource.instances = [];
+  globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+  window.history.replaceState(null, '', '/');
+  h.getWorkbench.mockClear();
+  h.startRun.mockReset().mockResolvedValue({ runId: 'run-1', status: 'queued' as const });
+  h.saveWorkbench.mockReset().mockResolvedValue({ revision: 2, blackboard: h.emptyBoard(), canRedo: false });
+  h.undoWorkbench.mockReset().mockResolvedValue({
+    revision: 2,
+    graph: h.graphs.get('g1') ?? h.makeGraph('g1'),
+    blackboard: h.emptyBoard(),
+    canUndo: false,
+    canRedo: true,
+    diff: h.emptyDiff(),
+  });
+  h.mutateWorkbench.mockClear();
+  h.listRuns.mockReset().mockResolvedValue({ runs: [] });
+  h.listPendingApprovals.mockReset().mockResolvedValue({ approvals: [] });
+  h.listSkills.mockReset().mockResolvedValue([]);
+  h.getRun.mockReset().mockRejectedValue(new Error('no run in test'));
+  h.getRunGraph.mockReset().mockRejectedValue(new Error('no run graph in test'));
+  h.revision.value = 1;
+  h.flags.canUndo = false;
+  h.flags.canRedo = false;
+});
+
+describe('Scenario A — a finished run does not lock the workbench into a snapshot', () => {
+  it('a persisted draft write after the run un/overlays it while the URL stays run-free', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    h.flags.canUndo = true;
+    // The run list's newest is in flight once (so it is followed), but the run detail reports
+    // it has already finished at the draft's current revision.
+    h.listRuns
+      .mockResolvedValueOnce({ runs: [runSummary({ runId: 'run-1', status: 'running', statusLabel: '运行中' })] })
+      .mockResolvedValue({ runs: [] });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'run-1', status: 'succeeded', graphVersion: 1 }));
+    const container = await mountApp();
+    await flushTasks();
+
+    // A persisted draft write (Undo) advances the revision past the frozen run — the same
+    // unified unbind effect fires for an agent apply.
+    await click(buttonByTitle(container, '撤销上一次修改工作流'));
+    await flushTasks();
+
+    expect(h.undoWorkbench).toHaveBeenCalledTimes(1);
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
+    // It never fetched a frozen graph: a live run never becomes a read-only replay.
+    expect(h.getRunGraph).not.toHaveBeenCalled();
+  });
+});
+
+describe('Scenario B — history replay returns to the draft with the preview re-synced', () => {
+  it('drops ?run=, reloads the newest draft, and seeds the preview so the next edit is not 409', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    h.revision.value = 5;
+    h.flags.canUndo = true;
+    h.getRunGraph.mockResolvedValue({
+      graph: { ...starterGraph(), graphId: 'g1' },
+      graphVersion: 1,
+      graphId: 'g1',
+      runId: 'r1',
+    });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'succeeded', graphVersion: 1 }));
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(container.textContent).toContain('正在查看历史运行快照（只读）');
+
+    // Another tab moved the draft on while we were looking at history.
+    h.revision.value = 7;
+    h.getWorkbench.mockClear();
+    await click(buttonContaining(container, '返回编辑草稿'));
+    await flushTasks();
+
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('graph')).toBe('g1');
+    expect(h.getWorkbench).toHaveBeenCalled();
+
+    // The next edit must build on the reloaded revision (7), not the stale one (5) → no 409.
+    h.undoWorkbench.mockClear();
+    await click(buttonByTitle(container, '撤销上一次修改工作流'));
+    await flushTasks();
+    expect(h.undoWorkbench).toHaveBeenCalledTimes(1);
+    const undoCall = h.undoWorkbench.mock.calls[0] as unknown as [
+      { baseRevision: number; graphId: string },
+    ];
+    expect(undoCall[0].baseRevision).toBe(7);
+    expect(undoCall[0].graphId).toBe('g1');
+  });
+});
+
+describe('Scenario E — a same-topology history run is fully read-only (failed step)', () => {
+  it('hides/disables the #95 diagnose and every rerun/retry entry while a history run is shown', async () => {
+    const graph = failedStepGraph();
+    h.graphs.set('g1', graph);
+    h.getRunGraph.mockResolvedValue({ graph, graphVersion: 1, graphId: 'g1', runId: 'r1' });
+    h.getRun.mockResolvedValue(failedRun());
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+
+    // 场景 E: topology identical to the draft, but ?run= still enters the read-only replay.
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(container.textContent).toContain('正在查看历史运行快照（只读）');
+
+    // Open the failed step's detail drawer the way an operator does: click the node card.
+    // (A real canvas click keeps React Flow's own selection in sync; driving selection purely
+    // through props triggers a React Flow controlled-selection echo that is unrelated to this
+    // read-only behaviour and is out of scope here.)
+    const flowNode = container.querySelector('.react-flow__node[data-id="s1"]');
+    expect(flowNode).not.toBeNull();
+    await act(async () => {
+      flowNode!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+
+    // The drawer is read-only: no #95 diagnose, no "带修改意见重试", retry scopes disabled.
+    expect(container.querySelector('[data-readonly-banner]')).not.toBeNull();
+    expect(container.querySelector('[data-node-diagnose]')).toBeNull();
+    expect(container.textContent).not.toContain('按本次报错 AI 诊断修复');
+    expect(container.querySelector('[data-rerun-instruction]')).toBeNull();
+    expect(buttonByText(container, '仅重试此步')?.disabled).toBe(true);
+    expect(buttonByText(container, '单步重跑')?.disabled).toBe(true);
+  });
+});
+
+describe('Scenario G — a cross-workflow / dead ?run= never paints over the draft', () => {
+  it('shows a notice, clears the bad run with replaceState, and never streams the unverified run', async () => {
+    h.addWorkflow('g2', 'B');
+    h.getRunGraph.mockResolvedValue({
+      graph: { ...h.makeGraph('g2') },
+      graphVersion: 1,
+      graphId: 'g2',
+      runId: 'rb',
+    });
+    window.history.replaceState(null, '', '/?graph=g1&run=rb');
+    const container = await mountApp();
+    await flushTasks();
+
+    expect(container.textContent).toContain('该历史运行不存在或不属于当前工作流');
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('graph')).toBe('g1');
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
+    // No run/stream request was made against the unverified cross-workflow id.
+    expect(h.getRun).not.toHaveBeenCalled();
+  });
+});
+
+describe('Scenario H — browser back/forward stays in sync', () => {
+  it('back to the draft clears the overlay + reloads; forward re-enters the verified replay', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    h.getRunGraph.mockResolvedValue({
+      graph: { ...starterGraph(), graphId: 'g1' },
+      graphVersion: 1,
+      graphId: 'g1',
+      runId: 'r1',
+    });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'succeeded', graphVersion: 1 }));
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+    h.getWorkbench.mockClear();
+    await act(async () => {
+      window.history.replaceState(null, '', '/?graph=g1');
+      window.dispatchEvent(new window.PopStateEvent('popstate'));
+    });
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(h.getWorkbench).toHaveBeenCalled();
+
+    await act(async () => {
+      window.history.replaceState(null, '', '/?graph=g1&run=r1');
+      window.dispatchEvent(new window.PopStateEvent('popstate'));
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+  });
+});
+
+describe('focusNextApproval — leaving history before selecting a live run (P1-2)', () => {
+  it('returns to the draft and clears ?run= before selecting the next pending run', async () => {
+    const graph = failedStepGraph();
+    h.graphs.set('g1', graph);
+    h.getRunGraph.mockResolvedValue({ graph, graphVersion: 1, graphId: 'g1', runId: 'r1' });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'running', graphVersion: 1 }));
+    // The pending approval targets a node that is not in this draft: we are asserting the
+    // exit-history routing (URL/snapshot), and the target node's drawer is irrelevant here.
+    // (Selecting an in-graph node purely through props triggers a React Flow controlled-
+    // selection echo unrelated to this routing behaviour — see Scenario E's note.)
+    h.listPendingApprovals.mockResolvedValue({
+      approvals: [
+        { runId: 'r2', nodeId: 'ghost-node', artifactNodeId: 'ghost-node', attempt: 1 },
+      ],
+    });
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+    const pendingButton = buttonContaining(container, '待拍板');
+    expect(pendingButton).toBeTruthy();
+    await click(pendingButton);
+    await flushTasks();
+
+    // Left history for the workbench; nothing stale remains in the URL.
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('graph')).toBe('g1');
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
+  });
+});
+
+describe('Command palette — selecting a history run enters the read-only replay', () => {
+  it('routes a palette run: command through the shared history entry', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    h.getRunGraph.mockResolvedValue({
+      graph: { ...starterGraph(), graphId: 'g1' },
+      graphVersion: 1,
+      graphId: 'g1',
+      runId: 'r1',
+    });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'succeeded', graphVersion: 1 }));
+    h.listRuns.mockResolvedValue({ runs: [runSummary({ runId: 'r1', status: 'succeeded', statusLabel: '成功' })] });
+    const container = await mountApp();
+    await flushTasks();
+
+    await act(async () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    });
+    await flushTasks();
+
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const runButton = Array.from(dialog!.querySelectorAll('button')).find((candidate) =>
+      (candidate.textContent ?? '').includes('第 1 次'),
+    ) as HTMLButtonElement | undefined;
+    expect(runButton).toBeTruthy();
+    await click(runButton);
+    await flushTasks();
+
+    expect(new URLSearchParams(window.location.search).get('run')).toBe('r1');
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+    expect(h.getRunGraph).toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,15 @@
+{
+  "name": "issue122-first-open-stays-draft",
+  "description": "SL-122 场景 F：首次打开 ?graph=sl122-ux-g（存在多个终态历史运行）不被 follow-newest 抢选，稳稳停在编辑工作台最新草稿（顶栏未运行、运行按钮可点、无只读横幅）。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=sl122-ux-g",
+  "viewport": { "width": 1440, "height": 900 },
+  "networkPolicy": "none",
+  "steps": [
+    { "name": "首次打开编辑工作台", "action": "goto", "url": "{{baseUrl}}/?graph=sl122-ux-g" },
+    { "name": "等待加载", "action": "wait", "ms": 2500, "screenshot": "viewport" },
+    { "name": "顶栏未运行(未被拉进历史运行)", "action": "assert", "expect": { "visible": "text=未运行" } },
+    { "name": "工作台最新草稿5节点可见", "action": "assert", "expect": { "visible": "text=润色发布" } },
+    { "name": "运行按钮可点(可编辑草稿,无只读横幅)", "action": "assert", "expect": { "visible": "button[title=\"运行整图\"]:not([disabled])" }, "screenshot": "viewport" }
+  ]
+}

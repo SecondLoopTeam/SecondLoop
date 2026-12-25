@@ -907,7 +907,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             <p className="rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
               {failureMessage}
             </p>
-            {lod === 'overview' ? null : (
+            {lod === 'overview' || readOnly ? null : (
               <div className="nodrag nopan flex flex-wrap gap-1">
                 <button
                   type="button"
@@ -950,7 +950,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             <p className="rounded-[4px] border border-warning/40 bg-warning-soft/50 px-2 py-1.5 font-body-sm text-body-sm leading-snug text-warning-ink">
               已中止，未生成
             </p>
-            {lod === 'overview' ? null : (
+            {lod === 'overview' || readOnly ? null : (
               <div className="nodrag nopan flex flex-wrap gap-1">
                 <button
                   type="button"
