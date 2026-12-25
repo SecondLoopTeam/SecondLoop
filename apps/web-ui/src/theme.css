@@ -90,19 +90,21 @@
   --sl-card-pruned-bg: #eef1f7;
   --sl-card-pruned-border: #cbd5e1;
   --sl-card-pruned-ink: #3d4658;
-  /* Issue #52 stage B: concurrency lanes, independent-concurrency fills and the
-     selected/review states. Values mirror the delivery dark-calibrated tokens; each
-     pairing below is pinned by the stage-B contrast test. */
-  --sl-lane-same-bg: #f2f6ff;
-  --sl-lane-same-border: #b4c5ff;
-  --sl-lane-indep-bg: #f0fdf4;
-  --sl-lane-indep-border: #86efac;
-  --sl-independent-solid: #006e2d;
-  --sl-independent-ink: #006e2d;
-  --sl-independent-soft: #dcfce7;
-  /* Issue #126 T0: real-edge concurrency colours, one per lane family. Independent
-     concurrency is teal, same-source resume is indigo, convergence a muted teal. Only the
-     RuntimeEdge lines read these; the lane fills stay --sl-lane-* until the T1 pass. */
+  /* Issue #126: dedicated Teal (independent) and Indigo (same-source) concurrency palettes,
+     clearly separated from green normal edges/deliverables and blue AI accent/selection.
+     Every foreground/background pair is pinned for WCAG AA in both themes. */
+  --sl-lane-same-bg: #eef2ff;
+  --sl-lane-same-border: #6366f1;
+  --sl-lane-indep-bg: #f0fdfa;
+  --sl-lane-indep-border: #0d9488;
+  --sl-independent-solid: #0f766e;
+  --sl-independent-ink: #0f766e;
+  --sl-independent-soft: #f0fdfa;
+  --sl-same-solid: #4f46e5;
+  --sl-same-ink: #4338ca;
+  --sl-same-soft: #eef2ff;
+  /* Real-edge concurrency colours, one per lane family (Teal independent, Indigo same-source,
+     muted Teal convergence). */
   --sl-conc-independent: #0f766e;
   --sl-conc-same: #4f46e5;
   --sl-conc-converge: #0d9488;
@@ -197,17 +199,19 @@
   --sl-card-pruned-bg: #141b29;
   --sl-card-pruned-border: #334155;
   --sl-card-pruned-ink: #cbd5e1;
-  /* Issue #52 stage B dark calibration (delivery doc §4): primary #2563eb/white 5.17:1,
-     selected blue #93c5fd on #1e293b 8.11:1, independent #047857/white 5.48:1, and the
-     two swimlane tints (blue 8% / green 8%). */
-  --sl-lane-same-bg: #0f1d33;
-  --sl-lane-same-border: #3b82f6;
-  --sl-lane-indep-bg: #06251d;
-  --sl-lane-indep-border: #10b981;
-  --sl-independent-solid: #047857;
-  --sl-independent-ink: #6ee7b7;
-  --sl-independent-soft: #052e23;
-  /* Issue #126 T0: the same three edge roles, lifted so they stay legible on the dark ground. */
+  /* Issue #126 dark calibration: Teal independent (#0f766e/white 5.47:1, #5eead4 on #042f2e
+     9.78:1) and Indigo same-source (#4f46e5/white 6.29:1, #a5b4fc on #1e1b4b 8.02:1). */
+  --sl-lane-same-bg: #1e1b4b;
+  --sl-lane-same-border: #6366f1;
+  --sl-lane-indep-bg: #042f2e;
+  --sl-lane-indep-border: #0d9488;
+  --sl-independent-solid: #0f766e;
+  --sl-independent-ink: #5eead4;
+  --sl-independent-soft: #042f2e;
+  --sl-same-solid: #4f46e5;
+  --sl-same-ink: #a5b4fc;
+  --sl-same-soft: #1e1b4b;
+  /* Real-edge concurrency colours lifted for dark-canvas legibility. */
   --sl-conc-independent: #2dd4bf;
   --sl-conc-same: #818cf8;
   --sl-conc-converge: #5eead4;
@@ -396,6 +400,9 @@
   --color-independent-solid: var(--sl-independent-solid);
   --color-independent-ink: var(--sl-independent-ink);
   --color-independent-soft: var(--sl-independent-soft);
+  --color-same-solid: var(--sl-same-solid);
+  --color-same-ink: var(--sl-same-ink);
+  --color-same-soft: var(--sl-same-soft);
   --color-selected-bg: var(--sl-selected-bg);
   --color-selected-ink: var(--sl-selected-ink);
   --color-excluded-ink: var(--sl-excluded-ink);

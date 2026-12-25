@@ -25,6 +25,7 @@ import { ArtifactPreview } from './ArtifactPreview.js';
 import { CardIcon } from './icons.js';
 import { NODE_ANCHOR_Y } from './node-size.js';
 import type { CardIconName } from './icons.js';
+import { ConcurrencyBadge, useNodeConcurrencyBadge } from './ConcurrencyOverlay.js';
 
 /**
  * The clamp class per preview height. Literal class names, because Tailwind only emits the
@@ -204,6 +205,8 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   // A frozen history snapshot is inspect-only: every inline control that would write the
   // draft is disabled here so a click cannot reach the (also no-op'd) mutation path.
   const readOnly = runtime.readOnly === true;
+  const concurrency = useNodeConcurrencyBadge(id, graph, runtime.nodeItems, readOnly);
+  const concurrencyBadge = data.ghost ? null : concurrency.badge;
 
   const state = node?.state ?? 'queued';
   const status = node === undefined ? 'idle' : statusOf(state);
@@ -1006,7 +1009,22 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
        * so the two card kinds no longer share a top-right badge. Hidden at overview zoom to
        * keep the bird's-eye map clean.
        */}
-      {lod === 'overview' ? null : (
+      {lod === 'overview' ? (
+        concurrencyBadge === null ? null : (
+          <div className="flex justify-end px-3 pb-2">
+            <ConcurrencyBadge
+              badge={concurrencyBadge}
+              readOnly={concurrency.readOnly}
+              {...(concurrency.onOpenConcurrency === undefined
+                ? {}
+                : { onOpenConcurrency: concurrency.onOpenConcurrency })}
+              {...(concurrency.onHoverLane === undefined
+                ? {}
+                : { onHoverLane: concurrency.onHoverLane })}
+            />
+          </div>
+        )
+      ) : (
         <footer className="flex items-center justify-between gap-2 rounded-b-[5px] border-t border-border-footer bg-card-footer px-3 py-1.5">
           <div className="relative" ref={switcherRef}>
             <button
@@ -1027,7 +1045,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               <TypeSwitcher media={data.media} cardinality={data.cardinality} onApply={applyType} />
             ) : null}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1">
             {manual ? (
               <span className="inline-flex items-center rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
                 已手动改稿
@@ -1041,6 +1059,18 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 <CardIcon name="bolt" size={12} />已复用缓存结果（未重跑）
               </span>
             ) : null}
+            {concurrencyBadge === null ? null : (
+              <ConcurrencyBadge
+                badge={concurrencyBadge}
+                readOnly={concurrency.readOnly}
+                {...(concurrency.onOpenConcurrency === undefined
+                  ? {}
+                  : { onOpenConcurrency: concurrency.onOpenConcurrency })}
+                {...(concurrency.onHoverLane === undefined
+                  ? {}
+                  : { onHoverLane: concurrency.onHoverLane })}
+              />
+            )}
           </div>
         </footer>
       )}

@@ -221,27 +221,21 @@ export function lineageFamilySourceIds(
 /** The swimlane label: same-source keeps the source's identity, independent names its origin. */
 export function laneBadgeLabel(lane: Pick<ConcurrencyLane, 'kind' | 'sourceLabel'>): string {
   return lane.kind === 'same-source'
-    ? `🔗 同源续跑 · 沿用「${lane.sourceLabel}」ID`
-    : `◆ 独立并发 · 源自「${lane.sourceLabel}」`;
+    ? `同源续跑 · 沿用「${lane.sourceLabel}」`
+    : `按项并发 · 源自「${lane.sourceLabel}」`;
 }
 
-/** The fan-out connector label. */
+/** The fan-out edge micro-label. */
 export function laneFanoutLabel(lane: Pick<ConcurrencyLane, 'kind'>): string {
-  return lane.kind === 'same-source' ? '🔗 按原条目并发' : '按项并发';
+  return lane.kind === 'same-source' ? '同源续跑' : '按项并发';
 }
 
-/** The convergence connector label: a per-item lane always folds back into a whole list. */
+/** The convergence edge micro-label: a per-item lane always folds back into a whole list. */
 export function laneConvergenceLabel(): string {
-  return '整表汇总';
+  return '汇总';
 }
 
-/** The fixed stacked-card offset (4px per layer) the design uses for concurrent cards. */
-export function stackOffset(layer: number): { x: number; y: number } {
-  const step = layer > 0 ? layer : 0;
-  return { x: step * 4, y: step * 4 };
-}
-
-/** How many stacked shadow layers a concurrency card draws behind itself. */
+/** How many stacked paper layers a concurrency card draws behind itself. */
 export const STACK_LAYERS = 2;
 
 /* ------------------------------------------------------------------ *
@@ -369,64 +363,6 @@ export function itemCountBadge(items: readonly unknown[] | undefined): string {
 /** Whether a lane's `×N` badge is in runtime mode (real count) rather than design mode. */
 export function isRuntimeCount(items: readonly unknown[] | undefined): boolean {
   return items !== undefined && items.length > 0;
-}
-
-/* ------------------------------------------------------------------ *
- * Connector geometry (screen-independent local coordinates)
- * ------------------------------------------------------------------ */
-
-/**
- * Four-strand fan-out curves from the left middle edge to the right edge, matching the
- * design's `M0 44 C…` strands. `count` is fixed at 4 in the design; other counts spread
- * evenly so a 3- or 5-strand lane still reads as a bundle.
- */
-export function fanoutStrandPaths(count: number, width: number, height: number): string[] {
-  const strands = Math.max(1, count);
-  const startY = height / 2;
-  const paths: string[] = [];
-  for (let index = 0; index < strands; index += 1) {
-    const ratio = strands === 1 ? 0.5 : index / (strands - 1);
-    const endY = height * (0.14 + ratio * 0.72);
-    const c1x = width * 0.36;
-    const c2x = width * 0.46;
-    const c1y = startY;
-    const c2y = endY;
-    paths.push(
-      `M0 ${startY} C${c1x} ${c1y}, ${c2x} ${c2y}, ${width} ${endY}`,
-    );
-  }
-  return paths;
-}
-
-/** Convergence curves mirroring the fan-out: several strands fold back to one middle point. */
-export function convergenceStrandPaths(count: number, width: number, height: number): string[] {
-  const strands = Math.max(1, count);
-  const endY = height / 2;
-  const paths: string[] = [];
-  for (let index = 0; index < strands; index += 1) {
-    const ratio = strands === 1 ? 0.5 : index / (strands - 1);
-    const startY = height * (0.16 + ratio * 0.68);
-    const c1x = width * 0.5;
-    const c2x = width * 0.6;
-    paths.push(`M0 ${startY} C${c1x} ${startY}, ${c2x} ${endY}, ${width} ${endY}`);
-  }
-  return paths;
-}
-
-/** Parallel multi-track lines between a concurrent step and its stacked output card. */
-export function parallelTrackLines(
-  count: number,
-  width: number,
-  height: number,
-): Array<{ x1: number; y1: number; x2: number; y2: number }> {
-  const tracks = Math.max(1, count);
-  const lines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
-  for (let index = 0; index < tracks; index += 1) {
-    const ratio = tracks === 1 ? 0.5 : index / (tracks - 1);
-    const y = height * (0.18 + ratio * 0.64);
-    lines.push({ x1: 0, y1: y, x2: width, y2: y });
-  }
-  return lines;
 }
 
 /**

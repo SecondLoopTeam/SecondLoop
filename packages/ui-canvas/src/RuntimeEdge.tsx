@@ -1,6 +1,8 @@
 import { BaseEdge, EdgeLabelRenderer, getBezierPath, useInternalNode } from '@xyflow/react';
 import type { EdgeProps, InternalNode } from '@xyflow/react';
 import { createContext, useContext } from 'react';
+import { ConcurrencyHoverContext } from './ConcurrencyOverlay.js';
+import { laneConvergenceLabel, laneFanoutLabel } from './concurrency.js';
 import type { EdgePillBox } from './edge-pill.js';
 import { EDGE_PILL_GAP, estimatePillSize, placeEdgePill } from './edge-pill.js';
 import type { FlowEdge, FlowEdgeData } from './graph-to-flow.js';
@@ -164,6 +166,7 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   } = props;
   const onDisconnectEdge = useContext(EdgeDisconnectContext);
   const edgeWarn = useContext(EdgeWarningContext);
+  const { litLaneIds } = useContext(ConcurrencyHoverContext);
   const sourceNode = useInternalNode(source);
   const targetNode = useInternalNode(target);
   const [edgePath, labelX, labelY] = getBezierPath({
@@ -203,7 +206,9 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
         : 'slc-edge--conc-lane';
   const markerColor = concShown ? concColor : MARKER_COLOR[visual];
   const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const markerId = `slc-arrow-${safeId}-${visual}`;
+  const markerId = concShown
+    ? `slc-arrow-${safeId}-${visual}-${concRole}-${concKind}`
+    : `slc-arrow-${safeId}-${visual}`;
   const markerUrl = `url(#${markerId})`;
   const isLoop = data.kind === 'loop';
 
@@ -226,17 +231,15 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           gap: EDGE_PILL_GAP,
         });
   const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
-  // Issue #126 T0: the always-on micro label names the edge's concurrency role, positioned
+  // Issue #126: the always-on micro label names the edge's concurrency role, positioned
   // by the same card-clearing clamp as the data pill, and suppressed when a pill or static
   // label is already drawn so one line never carries two labels.
   const concLabel = !concShown
     ? undefined
     : concRole === 'fanout'
-      ? data.lineageInherit === true
-        ? '同源续跑'
-        : '按项并发'
+      ? laneFanoutLabel({ kind: concKind })
       : concRole === 'converge'
-        ? '汇总'
+        ? laneConvergenceLabel()
         : undefined;
   const concPlacement =
     concLabel === undefined
@@ -264,11 +267,21 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   const showDisconnect =
     selected === true && onDisconnectEdge !== null && data.kind === 'data' && !data.ghost;
 
-  // TODO(#126 T1): light the edge when its lane joins the hovered lane family. The canvas
-  // holds `hoveredLaneId` in its own state and exposes no edge-facing prop yet, so the flag
-  // is reserved here; T1 wires a hover context and sets `data-edge-conc-lit` from
-  // `data.laneId`'s family, then styles the matching class.
-  const concLit: boolean | undefined = undefined;
+  // Issue #126 T1: light the concurrency edge and its micro-label when its lane joins the
+  // currently hovered lineage family (driven by Canvas's ConcurrencyHoverContext).
+  const concLit = concShown && data.laneId !== undefined && litLaneIds.has(data.laneId);
+  const concLabelTone =
+    concRole === 'converge'
+      ? concLit
+        ? 'border-lane-indep-border bg-independent-soft text-independent-ink shadow-sm'
+        : 'border-lane-indep-border/60 bg-surface/95 text-independent-ink'
+      : concKind === 'same-source'
+        ? concLit
+          ? 'border-lane-same-border bg-same-soft text-same-ink shadow-sm'
+          : 'border-lane-same-border/65 bg-same-soft/90 text-same-ink'
+        : concLit
+          ? 'border-lane-indep-border bg-independent-soft text-independent-ink shadow-sm'
+          : 'border-lane-indep-border/65 bg-independent-soft/90 text-independent-ink';
 
   return (
     <>
@@ -344,11 +357,12 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
         concPlacement !== null &&
         concPlacement.visible ? (
           <div
-            className="nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border border-pill-border bg-pill-bg px-1.5 py-0.5 font-label-sm text-label-sm text-pill-ink opacity-90"
+            className={`nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border px-1.5 py-0.5 font-label-sm text-label-sm transition-colors ${concLabelTone}`}
             style={{
               transform: `translate(-50%, -50%) translate(${String(concPlacement.x)}px, ${String(concPlacement.y)}px)`,
             }}
             data-edge-conc-label={concLabel}
+            data-edge-conc-lit={concLit ? 'true' : undefined}
           >
             {concLabel}
           </div>

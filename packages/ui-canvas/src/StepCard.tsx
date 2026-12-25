@@ -17,6 +17,7 @@ import {
   progressSegments,
   progressSummary,
 } from './concurrency.js';
+import { ConcurrencyBadge, useNodeConcurrencyBadge } from './ConcurrencyOverlay.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
 import {
@@ -408,6 +409,8 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    */
   const itemProgress = aggregateItemProgress(runtime.nodeItems?.[id]);
   const showItemProgress = itemProgress.total > 0;
+  const concurrency = useNodeConcurrencyBadge(id, runtime.graph, runtime.nodeItems, runtime.readOnly);
+  const concurrencyBadge = data.ghost ? null : concurrency.badge;
   // Issue #83 regression: a field-gap warning is a full-width row under the head, so an
   // otherwise-idle/completed step must switch to the vertical card layout. Left in the
   // horizontal `items-center` row it was squeezed into a one-character-wide column and blew
@@ -517,6 +520,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     evolutionUnread,
     fromCache,
     fieldGap,
+    showItemProgress,
     hasMountedMcp,
     mountedMcpNames.join('|'),
   ]);
@@ -624,7 +628,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             size={19}
           />
         </div>
-        <div className="min-w-0 flex flex-col">
+        <div className="min-w-0 flex-1 flex flex-col">
           {/*
            * Two lines, wrapped, never a fixed header height: a Chinese step name is often
            * longer than one line, and clipping it at 32px is what made the card unreadable.
@@ -639,19 +643,36 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             {data.label}
           </h3>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1.5" data-step-status-line="true">
-            <span
-              className={`min-w-0 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${subtitle.className}`}
-              title={subtitle.text}
-            >
-              {subtitle.text}
-            </span>
-            {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
-              <ModelBadgeChip badge={data.modelBadge} />
+          <div
+            className="mt-0.5 flex min-w-0 items-center justify-between gap-1.5"
+            data-step-status-line="true"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`min-w-0 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${subtitle.className}`}
+                title={subtitle.text}
+              >
+                {subtitle.text}
+              </span>
+              {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
+                <ModelBadgeChip badge={data.modelBadge} />
+              ) : null}
+              {aiEdit === undefined ? null : (
+                <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
+              )}
+            </div>
+            {concurrencyBadge !== null && !showItemProgress ? (
+              <ConcurrencyBadge
+                badge={concurrencyBadge}
+                readOnly={concurrency.readOnly}
+                {...(concurrency.onOpenConcurrency === undefined
+                  ? {}
+                  : { onOpenConcurrency: concurrency.onOpenConcurrency })}
+                {...(concurrency.onHoverLane === undefined
+                  ? {}
+                  : { onHoverLane: concurrency.onHoverLane })}
+              />
             ) : null}
-            {aiEdit === undefined ? null : (
-              <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
-            )}
           </div>
           {data.kind === 'mcp' && data.mcpToolName !== undefined ? (
             <span
@@ -1035,9 +1056,24 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               style={{ width: `${String(progressSegments(itemProgress).takeover)}%` }}
             />
           </div>
-          <p className="whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary">
-            {progressSummary(itemProgress)}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
+            <p className="min-w-0 font-mono-sm text-[10px] leading-tight text-text-secondary">
+              {progressSummary(itemProgress)}
+            </p>
+            {concurrencyBadge === null ? null : (
+              <ConcurrencyBadge
+                badge={concurrencyBadge}
+                readOnly={concurrency.readOnly}
+                className="ml-auto"
+                {...(concurrency.onOpenConcurrency === undefined
+                  ? {}
+                  : { onOpenConcurrency: concurrency.onOpenConcurrency })}
+                {...(concurrency.onHoverLane === undefined
+                  ? {}
+                  : { onHoverLane: concurrency.onHoverLane })}
+              />
+            )}
+          </div>
         </div>
       ) : null}
 
