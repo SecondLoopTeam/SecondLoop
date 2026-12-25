@@ -1081,6 +1081,17 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     [onSelectNode, setEdges, onEdgeSelectionChange],
   );
 
+  // React Flow re-runs its SelectionListener effect whenever `onSelectionChange`'s identity
+  // changes, and our handler's identity used to change with every shell selection update. That
+  // turned a programmatic clear (closing the drawer / Esc) into a feedback loop: the external
+  // clear changed the callback identity while React Flow's own node lookup still reported the
+  // old selected node, so the effect echoed that stale node back and the shell re-selected it.
+  // Keep the handler identity stable and read the latest ids from a ref so the dedupe guard
+  // still compares against the current shell state.
+  const selectedIdsRef = useRef<readonly string[]>(
+    selectedNodeIds ?? (selectedNodeId === null ? [] : [selectedNodeId]),
+  );
+  selectedIdsRef.current = selectedNodeIds ?? (selectedNodeId === null ? [] : [selectedNodeId]);
   const handleSelectionChange = useCallback(
     (params: OnSelectionChangeParams<FlowNode, FlowEdge>) => {
       if (onNodeSelectionChange === undefined) return;
@@ -1089,14 +1100,13 @@ function CanvasSurface(props: CanvasSurfaceProps) {
         if (node.selectable === false || node.data.ghost === true) continue;
         ids.push(node.id);
       }
-      const currentIds =
-        selectedNodeIds ?? (selectedNodeId === null ? [] : [selectedNodeId]);
+      const currentIds = selectedIdsRef.current;
       if (ids.length === currentIds.length && ids.every((id) => currentIds.includes(id))) {
         return;
       }
       onNodeSelectionChange(ids);
     },
-    [onNodeSelectionChange, selectedNodeId, selectedNodeIds],
+    [onNodeSelectionChange],
   );
 
   const handleNodeContextMenu = useCallback(
