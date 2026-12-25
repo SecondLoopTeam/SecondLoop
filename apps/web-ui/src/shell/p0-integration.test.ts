@@ -432,6 +432,16 @@ describe('canvas bottom dock (unified centring)', () => {
     expect(dock).toBeLessThan(app.indexOf('</section>'));
   });
 
+  it('makes the canvas a container and anchors the diff preview between both bottom clusters', () => {
+    expect(app).toContain(
+      '<section className="@container relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">',
+    );
+    const preview = read('./DiffAndDraft.tsx');
+    expect(preview).toContain('@min-[48rem]:left-[192px]');
+    expect(preview).toContain('@min-[48rem]:right-[232px]');
+    expect(preview).toContain('max-w-[620px]');
+  });
+
   it('never puts a container-query variant on the @container element itself', () => {
     // A container query matches an ANCESTOR container, never the element declaring
     // `@container`, so a self-query (e.g. `@container ... @min-[48rem]:pb-3`) is a permanently

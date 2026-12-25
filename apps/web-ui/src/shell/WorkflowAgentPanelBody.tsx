@@ -37,6 +37,7 @@ import {
   type WorkflowAgentPanelProps,
 } from './workflow-agent-shared.js';
 import {
+  PROPOSAL_STATUS_LABEL,
   isProposalActionable,
   type ProposalStatus,
   type ProposalStatusMap,
@@ -1091,8 +1092,8 @@ function ProposalCard(props: {
   const failed = status === 'error' || (output !== null && output.ok === false);
   const running = status === 'running';
   const aborted = status === 'aborted';
-  const applied = props.proposalStatus === 'applied';
-  const actionable = props.proposalStatus === undefined;
+  const settledStatus = props.proposalStatus;
+  const actionable = settledStatus === undefined;
   const proposalId = hasToolCallId(part.toolCallId) ? part.toolCallId : undefined;
   const canPreview = output?.mutations !== undefined && proposalId !== undefined;
   const canApply =
@@ -1121,11 +1122,18 @@ function ProposalCard(props: {
       <div className="flex items-center gap-1.5 border-b border-accent/20 px-2.5 py-1.5">
         <StatusDot state={failed ? 'error' : status} />
         <span className="flex-1 font-label-md text-label-md text-text-primary">{title}</span>
-        {applied ? (
-          <span className="rounded bg-success/15 px-1.5 py-0.5 font-label-sm text-label-sm text-success">
-            已应用
+        {settledStatus === undefined ? null : (
+          <span
+            data-proposal-status={settledStatus}
+            className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${
+              settledStatus === 'applied'
+                ? 'bg-success/15 text-success'
+                : 'bg-surface-sunken text-text-muted'
+            }`}
+          >
+            {PROPOSAL_STATUS_LABEL[settledStatus]}
           </span>
-        ) : null}
+        )}
       </div>
 
       <div className="space-y-1.5 px-2.5 py-2">

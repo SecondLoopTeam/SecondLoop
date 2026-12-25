@@ -130,13 +130,14 @@ async function click(el: HTMLElement | undefined): Promise<void> {
 
 function Harness(props: {
   initialManualPreview?: boolean;
+  initialStatus?: ProposalStatusMap;
   busyCanvas?: boolean;
   onPreview?: (proposalId: string) => void;
   onApply?: (proposalId: string) => void;
 }) {
   const [proposalStatus, dispatchStatus] = useReducer(
     proposalStatusReducer,
-    {} as ProposalStatusMap,
+    props.initialStatus ?? ({} as ProposalStatusMap),
   );
   const [preview, setPreview] = useState<{ hasOpen: boolean; proposalId: string | null }>({
     hasOpen: props.initialManualPreview === true,
@@ -252,5 +253,29 @@ describe('WorkflowAgentPanelBody proposal auto-preview guards', () => {
 
     expect(buttonByText(container, '预览差异')?.disabled).toBe(true);
     expect(buttonByText(container, '直接应用到画布')?.disabled).toBe(true);
+  });
+
+  it('shows distinct read-only 已放弃 and 已覆盖 badges without mislabeling them as 已应用', async () => {
+    h.chat.messages = [
+      message('a1', [outputPart('tc1', '放弃方案')]),
+      message('a2', [outputPart('tc2', '被覆盖方案')]),
+    ];
+    h.chat.version = 1;
+    const container = await mount(
+      <Harness initialStatus={{ tc1: 'dismissed', tc2: 'superseded' }} />,
+    );
+
+    const dismissed = container.querySelector('[data-proposal-status="dismissed"]');
+    const superseded = container.querySelector('[data-proposal-status="superseded"]');
+    expect(dismissed?.textContent).toBe('已放弃');
+    expect(dismissed?.className).toContain('bg-surface-sunken');
+    expect(dismissed?.className).toContain('text-text-muted');
+    expect(superseded?.textContent).toBe('已覆盖');
+    expect(superseded?.className).toContain('bg-surface-sunken');
+    expect(superseded?.className).toContain('text-text-muted');
+    expect(container.querySelector('[data-proposal-status="applied"]')).toBeNull();
+    expect(container.textContent).not.toContain('已应用');
+    expect(buttonByText(container, '预览差异')).toBeUndefined();
+    expect(buttonByText(container, '直接应用到画布')).toBeUndefined();
   });
 });

@@ -493,6 +493,10 @@ describe('agent proposal sync between sidebar and canvas', () => {
     expect(buttonByText(container, '直接应用到画布')).toBeUndefined();
     expect(container.textContent).toContain('修改说明：把封面改成暖色调');
     expect(container.textContent).not.toContain('已应用');
+    expect(container.querySelector('[data-proposal-status="dismissed"]')?.textContent).toBe(
+      '已放弃',
+    );
+    expect(container.querySelector('[data-proposal-status="applied"]')).toBeNull();
   });
 
   it('a newer proposal supersedes the older one in both surfaces', async () => {
@@ -710,6 +714,13 @@ describe('agent proposal sync between sidebar and canvas', () => {
     h.setChatMessages([dismissed, superseded, latest]);
     await flush();
     expect(buttonsByText(container, '预览差异')).toHaveLength(1);
+    expect(container.querySelector('[data-proposal-status="dismissed"]')?.textContent).toBe(
+      '已放弃',
+    );
+    expect(container.querySelector('[data-proposal-status="superseded"]')?.textContent).toBe(
+      '已覆盖',
+    );
+    expect(container.querySelector('[data-proposal-status="applied"]')).toBeNull();
 
     for (const root of roots.splice(0)) await act(async () => root.unmount());
     document.body.innerHTML = '';
@@ -720,11 +731,59 @@ describe('agent proposal sync between sidebar and canvas', () => {
     expect(buttonsByText(refreshed, '预览差异')).toHaveLength(1);
     expect(buttonsByText(refreshed, '直接应用到画布')).toHaveLength(1);
     expect(refreshed.querySelector('[data-diff-preview="true"]')).toBeNull();
+    expect(refreshed.querySelector('[data-proposal-status="dismissed"]')?.textContent).toBe(
+      '已放弃',
+    );
+    expect(refreshed.querySelector('[data-proposal-status="superseded"]')?.textContent).toBe(
+      '已覆盖',
+    );
+    expect(refreshed.querySelector('[data-proposal-status="applied"]')).toBeNull();
 
     await click(buttonByText(refreshed, '直接应用到画布'));
     await flush();
     expect(buttonByText(refreshed, '预览差异')).toBeUndefined();
-    expect(refreshed.textContent).toContain('已应用');
+    expect(refreshed.querySelector('[data-proposal-status="applied"]')?.textContent).toBe(
+      '已应用',
+    );
+    expect(refreshed.querySelector('[data-proposal-status="dismissed"]')?.textContent).toBe(
+      '已放弃',
+    );
+    expect(refreshed.querySelector('[data-proposal-status="superseded"]')?.textContent).toBe(
+      '已覆盖',
+    );
+  });
+
+  it('restores 已放弃 and 已覆盖 badges after switching workflows away and back', async () => {
+    const dismissed = proposalMessage('a1', 'tc1', '放弃方案');
+    const superseded = proposalMessage('a2', 'tc2', '被覆盖方案');
+    const latest = proposalMessage('a3', 'tc3', '最新方案');
+    const container = await mountApp();
+    await openAgentPanel(container);
+    h.setChatMessages([dismissed]);
+    await flush();
+    await click(buttonByText(container, '放弃'));
+    await flush();
+    h.setChatMessages([dismissed, superseded]);
+    await flush();
+    h.setChatMessages([dismissed, superseded, latest]);
+    await flush();
+
+    await switchWorkflow(container, 'W2');
+    h.setChatMessages([]);
+    await flush();
+    await switchWorkflow(container, 'W1');
+    h.setChatMessages([dismissed, superseded, latest]);
+    if (container.querySelector('textarea') === null) await openAgentPanel(container);
+    await flush();
+
+    expect(container.querySelector('[data-proposal-status="dismissed"]')?.textContent).toBe(
+      '已放弃',
+    );
+    expect(container.querySelector('[data-proposal-status="superseded"]')?.textContent).toBe(
+      '已覆盖',
+    );
+    expect(container.querySelector('[data-proposal-status="applied"]')).toBeNull();
+    expect(buttonsByText(container, '预览差异')).toHaveLength(1);
   });
 
   it('keeps a deferred supersede on its original graph when switching workflows mid-apply', async () => {

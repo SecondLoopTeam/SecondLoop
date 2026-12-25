@@ -194,9 +194,13 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
   const summary = props.summary?.trim() ?? '';
 
   return (
+    // On a narrow desktop canvas (e.g. 1280 with the agent panel open) a centred 620px
+    // sheet overlaps both the bottom-left zoom/tidy cluster and the ~202px minimap. The
+    // container query keeps the full-width sheet on phones but insets it between the two
+    // clusters once the visible canvas is wide enough to still lay out the actions.
     <div
       data-diff-preview="true"
-      className="absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[620px] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow"
+      className="absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[620px] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow @min-[48rem]:left-[192px] @min-[48rem]:right-[232px]"
     >
       <header className="flex items-center justify-between gap-2 border-b border-border/60 px-space-lg py-space-sm">
         <div className="flex min-w-0 items-center gap-1.5">

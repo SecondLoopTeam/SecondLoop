@@ -8037,7 +8037,7 @@ export function App() {
           />
         )}
 
-        <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
+        <section className="@container relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
           {/* The live build surface (Issue #35). It fills the canvas as an overlay so the top
               bar, menus and toasts keep working and the blank/template content underneath is
               untouched; it unmounts itself the moment the job settles. */}

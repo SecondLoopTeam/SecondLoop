@@ -186,6 +186,14 @@ describe('DiffPreviewPanel', () => {
     expect(markup).toContain('data-diff-item-tone="removed"');
   });
 
+  it('keeps the preview clear of both bottom canvas clusters on a narrow desktop canvas', () => {
+    const markup = renderToStaticMarkup(<DiffPreviewPanel {...props()} />);
+    expect(markup).toContain('absolute inset-x-0 bottom-0');
+    expect(markup).toContain('max-w-[620px]');
+    expect(markup).toContain('@min-[48rem]:left-[192px]');
+    expect(markup).toContain('@min-[48rem]:right-[232px]');
+  });
+
   it('shows issues, conflicts and post-apply diagnostics in Chinese with distinct states', () => {
     const markup = renderToStaticMarkup(<DiffPreviewPanel {...props()} />);
     const text = textOf(markup);

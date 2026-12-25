@@ -11,6 +11,13 @@ import { agentStorageKey } from './workflow-agent-shared.js';
 export type ProposalStatus = 'applied' | 'dismissed' | 'superseded';
 export type ProposalStatusMap = Record<string, ProposalStatus>;
 
+/** Short read-only labels shown on the sidebar proposal card for settled outcomes. */
+export const PROPOSAL_STATUS_LABEL: Record<ProposalStatus, string> = {
+  applied: '已应用',
+  dismissed: '已放弃',
+  superseded: '已覆盖',
+};
+
 export type ProposalStatusAction =
   | { type: 'applied'; id: string }
   | { type: 'dismissed'; id: string }
