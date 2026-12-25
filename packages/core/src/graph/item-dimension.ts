@@ -189,6 +189,32 @@ export function itemsOfArtifact(artifact: ArtifactEnvelope | undefined): Artifac
 }
 
 /**
+ * Materialise a raw list body (a JSON array) into its per-element rows.
+ *
+ * A list-producing step writes a JSON array but has no notion of `elementId`; the item
+ * dimension needs one id per row so a downstream fan-out can address and re-run a single
+ * entry. The id must be reproducible: the same entry keeps its id across re-runs, sample
+ * trials and single-item retries, even when the list is reordered, so it is derived from the
+ * entry's canonical content rather than its position. Two byte-identical entries are
+ * disambiguated by occurrence order so they still get two distinct ids (a value that appears
+ * twice cannot be told apart by content alone).
+ */
+export function materializeListItems(entries: readonly unknown[]): ArtifactItem[] {
+  const occurrences = new Map<string, number>();
+  const items: ArtifactItem[] = [];
+  for (const entry of entries) {
+    const digest = sha256Hex(canonicalJson(entry)).slice(0, 16);
+    const occurrence = (occurrences.get(digest) ?? 0) + 1;
+    occurrences.set(digest, occurrence);
+    items.push({
+      elementId: occurrence === 1 ? digest : `${digest}-${String(occurrence)}`,
+      inline: entry,
+    });
+  }
+  return items;
+}
+
+/**
  * Resolve the artifact that carries the element items for a source artifact node.
  *
  * When the immediate source is produced by an element step its aggregate may not exist yet

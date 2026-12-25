@@ -48,6 +48,7 @@ import {
   stepPath,
 } from './executors.js';
 import { executeMcpStep } from './mcp-step.js';
+import { hydrateListArtifactItems } from './artifact-items.js';
 import { loadApprovalDecision } from './approvals.js';
 import { withApprovedManualArtifact } from './artifact-routes.js';
 import { loadRecordedSandboxResult, loadSandboxResult } from './sandbox-results.js';
@@ -292,6 +293,10 @@ export function createRunFunction(deps: Dependencies) {
         eventBus: deps.eventBus,
         repository: deps.repository,
         recordArtifact: (artifact) => deps.recordArtifact(artifact),
+        // A cached list artifact from before the item dimension was wired (or an old DB row
+        // with `items = NULL`) is backfilled from its stored body so a cache-hit trial can
+        // still fan out one item without forcing the operator to clear the cache.
+        hydrateListArtifact: (node, artifact) => hydrateListArtifactItems(deps, node, artifact),
       });
 
       const executeNodeCore = async (context: NodeExecutionContext): Promise<NodeOutcome> => {
@@ -319,9 +324,15 @@ export function createRunFunction(deps: Dependencies) {
             // The attempt is part of the step id (review P0-1): a rejection re-runs this node as
             // attempt 2, and without it the retry replayed attempt 1's memoized step — returning
             // its old artifact instead of recording the retried one.
+            const artifact = await hydrateListArtifactItems(
+              deps,
+              context.outputArtifact,
+              stampedForRecord(outcome.artifact),
+            );
             await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
+              await recordScrubbedArtifact(deps, context.runId, artifact);
             });
+            return { ...outcome, artifact };
           }
           return outcome;
         }
@@ -333,9 +344,15 @@ export function createRunFunction(deps: Dependencies) {
           // `node_failed` with the adapter's Chinese message (single-step retry reuses it).
           const outcome = await executeMcpStep(deps, context);
           if (outcome.status === 'succeeded') {
+            const artifact = await hydrateListArtifactItems(
+              deps,
+              context.outputArtifact,
+              stampedForRecord(outcome.artifact),
+            );
             await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
+              await recordScrubbedArtifact(deps, context.runId, artifact);
             });
+            return { ...outcome, artifact };
           }
           return outcome;
         }
@@ -347,9 +364,15 @@ export function createRunFunction(deps: Dependencies) {
           // hold no matter how correct the input hash is.
           if (outcome.status === 'succeeded') {
             // Attempt-scoped for the same reason as `builtin_transform` above (review P0-1).
+            const artifact = await hydrateListArtifactItems(
+              deps,
+              context.outputArtifact,
+              stampedForRecord(outcome.artifact),
+            );
             await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, stampedForRecord(outcome.artifact));
+              await recordScrubbedArtifact(deps, context.runId, artifact);
             });
+            return { ...outcome, artifact };
           }
           return outcome;
         }
@@ -494,8 +517,16 @@ export function createRunFunction(deps: Dependencies) {
         // A sandbox artifact is a first-class cache entry too. Without this row the next
         // run of an unchanged agentic node re-dispatches a container, so the "parallel
         // branch hits the cache 100%" criterion can only ever hold for fast steps.
+        // A list output arrives with no `items` (the container knows nothing of the item
+        // dimension); materialise them here so the envelope that fans out and the row that
+        // is cached both carry them.
+        const hydratedArtifact = await hydrateListArtifactItems(
+          deps,
+          context.outputArtifact,
+          artifact,
+        );
         const stamped: ArtifactEnvelope = {
-          ...artifact,
+          ...hydratedArtifact,
           nodeId: context.outputArtifact.id,
           attempt: context.attempt,
           inputHash: context.planned.inputHash,

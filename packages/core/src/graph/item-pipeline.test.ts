@@ -20,7 +20,7 @@ import type {
   TrialScope,
 } from '../index.js';
 import { GraphInterpreter } from './interpreter.js';
-import { itemArtifactKey } from './item-dimension.js';
+import { itemArtifactKey, materializeListItems } from './item-dimension.js';
 import { planExecution } from './plan.js';
 
 /**
@@ -1467,5 +1467,208 @@ describe('item pipeline seed preflight (F1c)', () => {
     const kinds = eventBus.events.map((event) => `${event.nodeId}:${event.kind}`);
     expect(kinds).toContain('s-2:node_skipped');
     expect(kinds).not.toContain('s-2:node_failed');
+  });
+});
+
+describe('materializeListItems (list body -> element rows)', () => {
+  it('derives stable content-based elementIds that survive reordering', () => {
+    const entries = [{ link: 'a' }, { link: 'b' }, { link: 'c' }];
+    const forward = materializeListItems(entries);
+    const reordered = materializeListItems([entries[2], entries[0], entries[1]]);
+    const idByLink = new Map(
+      forward.map((item) => [(item.inline as { link: string }).link, item.elementId]),
+    );
+    for (const item of reordered) {
+      expect(idByLink.get((item.inline as { link: string }).link)).toBe(item.elementId);
+    }
+    // Same order, same run: reproducible.
+    expect(materializeListItems(entries)).toEqual(forward);
+  });
+
+  it('keeps byte-identical duplicate rows distinct by occurrence', () => {
+    const items = materializeListItems([{ link: 'x' }, { link: 'x' }, { link: 'x' }]);
+    expect(new Set(items.map((item) => item.elementId)).size).toBe(3);
+  });
+
+  it('returns an empty list for an empty body', () => {
+    expect(materializeListItems([])).toEqual([]);
+  });
+});
+
+/** Entry single artifact -> collect step -> videos list -> fan-out element step -> out list. */
+function cacheReuseGraph(): GraphIR {
+  const nodes: GraphNode[] = [
+    artifactNode('a-in', JSON_SINGLE),
+    stepNode('s-collect', { inputs: [port('in', JSON_SINGLE)], outputs: [port('out', JSON_LIST)] }),
+    artifactNode('a-videos', JSON_LIST),
+    stepNode('s-fan'),
+    artifactNode('a-out', JSON_LIST),
+  ];
+  const edges: BipartiteEdge[] = [
+    {
+      id: 'e-in-collect',
+      source: 'a-in',
+      target: 's-collect',
+      direction: 'artifact_to_step',
+      slot: 'in',
+      kind: 'data',
+    },
+    {
+      id: 'e-collect-videos',
+      source: 's-collect',
+      target: 'a-videos',
+      direction: 'step_to_artifact',
+      slot: 'out',
+      kind: 'data',
+    },
+    {
+      id: 'e-videos-fan',
+      source: 'a-videos',
+      target: 's-fan',
+      direction: 'artifact_to_step',
+      slot: 'item',
+      kind: 'data',
+      fanout: 'element',
+    },
+    {
+      id: 'e-fan-out',
+      source: 's-fan',
+      target: 'a-out',
+      direction: 'step_to_artifact',
+      slot: 'out',
+      kind: 'data',
+    },
+  ];
+  return { graphId: 'g-reuse', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+}
+
+function singleArtifact(nodeId: string): ArtifactEnvelope {
+  return {
+    artifactId: `artifact-${nodeId}`,
+    runId: 'seed-run',
+    nodeId,
+    attempt: 1,
+    inputHash: `${nodeId}-hash`,
+    type: 'json',
+    summary: nodeId,
+    storageUri: `artifacts/${nodeId}.json`,
+    sizeBytes: 1,
+  };
+}
+
+describe('cached list reuse (P0 backfill)', () => {
+  it('backfills items on a cached list so a trial still fans out exactly one item', async () => {
+    const repository = createItemRepo();
+    const eventBus = createEventBus();
+    const graph = cacheReuseGraph();
+    const entry = singleArtifact('a-in');
+    const rawBody = [{ link: 'u1' }, { link: 'u2' }, { link: 'u3' }];
+
+    // First run: the collect step produces a list envelope with NO items (the shape a
+    // pre-wiring build wrote). Its row is cached just as the host records it.
+    const first = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus,
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const firstRun = await first.run({
+      runId: 'run-reuse-1',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-in', entry]]),
+      executeNode: async (context) => {
+        if (context.planned.node.id === 's-collect') {
+          const artifact: ArtifactEnvelope = {
+            artifactId: 'artifact-a-videos',
+            runId: 'run-reuse-1',
+            nodeId: 'a-videos',
+            attempt: 1,
+            inputHash: context.planned.inputHash,
+            type: 'json',
+            summary: 'videos',
+            storageUri: 'sl://local/artifacts/videos.json',
+            sizeBytes: 10,
+          };
+          repository.cache.set(context.planned.inputHash, artifact);
+          return { status: 'succeeded', artifact };
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(
+            context.outputArtifact.id,
+            context.itemKey ?? '',
+            context.planned.inputHash,
+          ),
+        };
+      },
+    });
+    // The cached list has no items, so the fan-out planned zero tasks.
+    expect(firstRun.executed).toEqual(['s-collect']);
+
+    // Second run (trial): the cache-hit list is backfilled by the hydrator, so one item runs.
+    const calls: string[] = [];
+    const second = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus,
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+      hydrateListArtifact: async (node, artifact) =>
+        node.id === 'a-videos'
+          ? { ...artifact, items: materializeListItems(rawBody) }
+          : artifact,
+    });
+    const secondRun = await second.run({
+      runId: 'run-reuse-2',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-in', entry]]),
+      trialScope: { mode: 'firstN', n: 1 },
+      executeNode: async (context) => {
+        calls.push(`${context.planned.node.id}#${context.itemKey ?? ''}`);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(
+            context.outputArtifact.id,
+            context.itemKey ?? '',
+            context.planned.inputHash,
+          ),
+        };
+      },
+    });
+
+    expect(secondRun.status).toBe('succeeded');
+    expect(calls.filter((entry) => entry.startsWith('s-fan#'))).toHaveLength(1);
+    expect(secondRun.runItems?.filter((row) => row.nodeId === 's-fan')).toHaveLength(1);
+  });
+});
+
+describe('empty-list trial guard (P1)', () => {
+  it('fails with a readable Chinese error instead of silently succeeding', async () => {
+    const { interpreter, eventBus } = harness();
+    const empty: ArtifactEnvelope = { ...listArtifact('a-src', []), items: [] };
+    const calls: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-empty-trial',
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', empty]]),
+      trialScope: { mode: 'firstN', n: 1 },
+      executeNode: succeedItems({ calls }),
+    });
+
+    expect(result.status).toBe('failed');
+    expect(calls).toEqual([]);
+    expect(result.errors[0]?.error).toContain('暂无可执行条目');
+    expect(
+      eventBus.events.some((event) => event.nodeId === 's-a' && event.kind === 'node_failed'),
+    ).toBe(true);
   });
 });

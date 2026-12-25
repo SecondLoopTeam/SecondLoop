@@ -270,6 +270,17 @@ export interface GraphInterpreterDeps {
    * step). Optional so in-memory tests that only inspect the returned maps keep working.
    */
   recordArtifact?: (artifact: ArtifactEnvelope) => Promise<void>;
+  /**
+   * Optional host-supplied backfill for a list artifact whose stored row has no `items` yet
+   * (a row written before the item dimension was wired, or a cross-run cache hit that predates
+   * it). Core owns no storage, so the host reads the artifact body and materialises `items`;
+   * it must be a no-op when the artifact already carries items or is not a whole-step list.
+   * Without it a re-used `videos` blob stays "list-shaped but empty" and its fan-out starves.
+   */
+  hydrateListArtifact?: (
+    node: ArtifactNode,
+    artifact: ArtifactEnvelope,
+  ) => Promise<ArtifactEnvelope>;
 }
 
 /**
@@ -302,6 +313,21 @@ export class GraphInterpreter {
 
   constructor(deps: GraphInterpreterDeps) {
     this.deps = deps;
+  }
+
+  /**
+   * Backfill a list artifact's `items` from its stored body when the host wired a hydrator.
+   *
+   * Applied only where an artifact enters the map from a *cached* row; freshly produced
+   * artifacts are hydrated by the host before they are recorded and returned.
+   */
+  private async hydrateCachedArtifact(
+    node: ArtifactNode | undefined,
+    artifact: ArtifactEnvelope,
+  ): Promise<ArtifactEnvelope> {
+    const hydrate = this.deps.hydrateListArtifact;
+    if (hydrate === undefined || node === undefined) return artifact;
+    return hydrate(node, artifact);
   }
 
   /**
@@ -567,15 +593,18 @@ export class GraphInterpreter {
           });
           return null;
         }
-        artifactsByNode.set(outputArtifact.id, cached);
+        // A historical list row may predate the item-dimension wiring and carry no `items`;
+        // backfill them from the stored body so a re-used list can still fan out.
+        const hydrated = await this.hydrateCachedArtifact(outputArtifact, cached);
+        artifactsByNode.set(outputArtifact.id, hydrated);
         // A row written by this same run is a durable-replay hit, not a cache hit from an
         // earlier run: it must not be reported as `fromCache` (P0-4).
-        const sameRunReplay = cached.runId === runId;
+        const sameRunReplay = hydrated.runId === runId;
         if (!sameRunReplay) cacheHits.push(outputArtifact.id);
-        await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
-          artifactId: cached.artifactId,
+        await emit(outputArtifact.id, hydrated.attempt, 'artifact_ready', {
+          artifactId: hydrated.artifactId,
           fromCache: !sameRunReplay,
-          ...(sameRunReplay ? {} : { sourceRunId: cached.runId }),
+          ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
         return null;
       }
@@ -1706,13 +1735,15 @@ export class GraphInterpreter {
           });
           return;
         }
-        artifactsByNode.set(outputArtifact.id, cached);
-        const sameRunReplay = cached.runId === runId;
+        // Backfill a historical list row's `items` from its body before it fans out.
+        const hydrated = await this.hydrateCachedArtifact(outputArtifact, cached);
+        artifactsByNode.set(outputArtifact.id, hydrated);
+        const sameRunReplay = hydrated.runId === runId;
         if (!sameRunReplay) cacheHits.push(outputArtifact.id);
-        await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
-          artifactId: cached.artifactId,
+        await emit(outputArtifact.id, hydrated.attempt, 'artifact_ready', {
+          artifactId: hydrated.artifactId,
           fromCache: !sameRunReplay,
-          ...(sameRunReplay ? {} : { sourceRunId: cached.runId }),
+          ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
         return;
       }
@@ -2234,6 +2265,44 @@ export class GraphInterpreter {
     const finalPlan = buildPlan(selectedBranchNodeId);
     for (const skipped of finalPlan.skipped) {
       await emit(skipped.nodeId, 1, 'node_skipped', { reason: skipped.reason });
+    }
+
+    // A trial (or item-scoped) run whose source list is genuinely empty plans zero items for
+    // the fan-out step, so the scheduler above has nothing to do and would return `succeeded`
+    // with no `run_items` — the "it never ran but says success" bug. Surface a readable error
+    // instead. Seeded runs already fail in the preflight above (`blockedWhole`), and steps the
+    // plan skipped (out of scope / stale) are not trial targets, so both are excluded here.
+    const trialTargeted =
+      params.trialScope !== undefined || (params.itemSeedKeys?.length ?? 0) > 0;
+    if (trialTargeted) {
+      const skippedIds = new Set(finalPlan.skipped.map((entry) => entry.nodeId));
+      const reported = new Set<string>();
+      for (const node of graph.nodes) {
+        if (node.nodeType !== 'step') continue;
+        if (blockedWhole.has(node.id) || skippedIds.has(node.id) || reported.has(node.id)) continue;
+        if (errors.some((entry) => entry.nodeId === node.id)) continue;
+        const edge = elementSourceEdge(graph, node.id);
+        if (edge === undefined) continue;
+        const resolved = resolveElementSourceArtifact(graph, edge.source, artifactsByNode);
+        if (resolved === undefined) continue;
+        const sourceItems = itemsOfArtifact(resolved.artifact);
+        const scoped = applyTrialScope(sourceItems, params.trialScope);
+        const chosen =
+          params.itemSeedKeys !== undefined && params.itemSeedKeys.length > 0
+            ? applyItemSeed(scoped.items, params.itemSeedKeys)
+            : scoped.items;
+        if (chosen.length > 0) continue;
+        const sourceLabel =
+          graph.nodes.find((candidate) => candidate.id === edge.source)?.label ?? edge.source;
+        const message =
+          sourceItems.length === 0
+            ? `上游列表「${sourceLabel}」暂无可执行条目，无法试跑。`
+            : `试跑所选条目在列表「${sourceLabel}」中不存在，无法试跑。`;
+        reported.add(node.id);
+        errors.push({ nodeId: node.id, error: message });
+        failedSteps.add(node.id);
+        await emit(node.id, 1, 'node_failed', { error: message });
+      }
     }
 
     return {

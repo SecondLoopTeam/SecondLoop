@@ -117,6 +117,7 @@ export {
   itemsOfArtifact,
   lineageMetaOf,
   lineageRootArtifactNode,
+  materializeListItems,
   resolveElementSourceArtifact,
   sliceArtifactToItem,
   splitVirtualNodeId,
