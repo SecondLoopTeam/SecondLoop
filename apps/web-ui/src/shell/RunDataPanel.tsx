@@ -45,6 +45,12 @@ export interface RunDataPanelProps {
   onReplay(): void;
   replayBusy?: boolean;
   /**
+   * The panel is describing a frozen historical run being replayed read-only (Issue #122):
+   * replay would start a new run from a snapshot the operator cannot edit, so it is disabled
+   * with a hint to return to the workbench first.
+   */
+  readOnly?: boolean;
+  /**
    * The frozen graph this run rendered, for turning `nodeId`/`producerStepId` into the
    * operator-facing Chinese label. Optional: without it the panel falls back to the ids so
    * it still works when the shell has not loaded a graph.
@@ -476,7 +482,8 @@ export function RunDataPanel(props: RunDataPanelProps) {
           <button
             type="button"
             onClick={props.onReplay}
-            disabled={run === null || props.replayBusy === true}
+            disabled={run === null || props.replayBusy === true || props.readOnly === true}
+            title={props.readOnly === true ? '请先返回编辑草稿再重放' : undefined}
             className="inline-flex items-center gap-1 rounded-lg bg-accent-solid px-2.5 py-1.5 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
           >
             <Icon name="refresh" size={15} />

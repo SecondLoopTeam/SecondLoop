@@ -65,6 +65,10 @@ export function useCanvasViewMode(): CanvasViewMode {
   const navigate = useCallback(
     (patch: { graphId?: string | null; runId?: string | null }, replace: boolean) => {
       const next = buildCanvasSearch(window.location.search, patch);
+      // A navigation to the same URL would push a duplicate history entry for no change (e.g. a
+      // second click on the run already being replayed). Corrections (replace) still run so the
+      // state re-reads after an external write.
+      if (!replace && next === window.location.search) return;
       applySearch(next, replace);
       setSearch(window.location.search);
     },

@@ -21,7 +21,9 @@ const storageSettings = readFileSync(new URL('./shell/StorageSettings.tsx', impo
 describe('URL run restore + sync', () => {
   it('reads ?run= and initialises the selection from it', () => {
     expect(app).toMatch(/function readRunIdFromUrl\(/u);
-    expect(app).toMatch(/useState<string \| null>\(\(\) =>\s*newDraftRef\.current \? null : readRunIdFromUrl\(\)/u);
+    // The selection is restored only after the snapshot is fetched and its ownership verified
+    // (Issue #122 review P1-3), never straight from the URL.
+    expect(app).toMatch(/setSnapshotRunId\(runId\)/u);
   });
 
   it('routes ?run= through the view-mode router instead of a passive selection write', () => {
@@ -50,10 +52,10 @@ describe('historical snapshot replay', () => {
   it('renders the snapshot read-only with a banner', () => {
     expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
     expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
-    // Stage B P2: the banner text is deduped — a single 「正在查看历史运行快照」 label and
-    // one 「切回编辑草稿」 button, never the old joined string.
-    expect(app).toMatch(/正在查看历史运行快照/u);
-    expect(app).toMatch(/切回编辑草稿/u);
+    // The banner is deduped and consistent: one 「正在查看历史运行快照（只读）」 label and one
+    // prominent 「返回编辑草稿」 button (Issue #122 review P2-1).
+    expect(app).toMatch(/正在查看历史运行快照（只读）/u);
+    expect(app).toMatch(/返回编辑草稿/u);
     expect(app).not.toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
   });
 

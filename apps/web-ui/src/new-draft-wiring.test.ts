@@ -43,7 +43,7 @@ describe('new draft state entry and URL', () => {
     expect(app).toContain("readNewDraftFromUrl");
     expect(app).toContain("get('new') === '1'");
     // ?new=1&graph=old is normalised on load: the stale graph parameter is removed.
-    expect(app).toMatch(/if \(!newDraftRef\.current\) return;\s*const url = new URL\(window\.location\.href\);\s*if \(url\.searchParams\.get\('new'\) === '1' && !url\.searchParams\.has\('graph'\)\) return;/u);
+    expect(app).toMatch(/if \(!newDraftRef\.current\) return;\s*const url = new URL\(window\.location\.href\);\s*if \(url\.searchParams\.get\('new'\) !== '1'\) return;/u);
   });
 
   it('clears every workflow-scoped slice and resets preview when entering the new draft', () => {
@@ -84,7 +84,8 @@ describe('new draft state entry and URL', () => {
 
   it('hides or disables every workflow-scoped chrome while in the new draft', () => {
     expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft && !viewingSnapshot}');
-    expect(app).toContain("runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}");
+    expect(app).toMatch(/runDisabledTitle=\{/u);
+    expect(app).toContain('新建工作流草稿尚未保存，暂不能运行');
     expect(app).toContain('tidyDisabled={tidyDisabled}');
     expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');
     expect(app).toMatch(/trialSlot=\{\s*newDraft \? null : \(/u);

@@ -10,6 +10,10 @@ import { describe, expect, it } from 'vitest';
 
 const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
 const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
+const stepCard = readFileSync(
+  new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
+  'utf8',
+);
 
 describe('mode is derived from the URL, not from topology', () => {
   it('uses the view-mode router and historyMode', () => {
@@ -56,16 +60,23 @@ describe('entry / exit navigation is atomic and routed', () => {
   it('history selection pushes ?run= and collapses any open preview first', () => {
     expect(app).toMatch(/viewMode\.enterHistory\(/u);
     expect(app).toMatch(/viewMode\.switchHistoryRun\(/u);
-    // The preview is cancelled before the replay opens.
+    // Both the run-history menu and the palette route through the one history entry, which
+    // cancels any open preview before the replay opens (review P1-2).
     const onSelect = app.slice(app.indexOf('onSelect={(runId) => {'), app.indexOf('onLoadMore='));
-    expect(onSelect).toContain("dispatch({ type: 'cancelled' })");
-    expect(onSelect).toContain('viewMode.enterHistory(');
+    expect(onSelect).toContain('enterHistoryRun(runId);');
+    const enter = app.slice(
+      app.indexOf('const enterHistoryRun = useCallback('),
+      app.indexOf('const handleOpenDefaultGraph = useCallback('),
+    );
+    expect(enter).toContain("dispatch({ type: 'cancelled' })");
+    expect(enter).toContain('viewMode.enterHistory(');
+    expect(enter).toContain('viewMode.switchHistoryRun(');
   });
 
   it('returning to the draft uses returnToDraft and reloads the latest draft', () => {
     expect(app).toMatch(/const handleReturnToDraft = useCallback/u);
     expect(app).toMatch(/viewMode\.returnToDraft\(activeGraphIdRef\.current\)/u);
-    expect(app).toContain('void workbench.reload()');
+    expect(app).toMatch(/handleReturnToDraft[\s\S]*?workbench[\s\S]*?\.reload\(\)[\s\S]*?resetPreviewFromWorkbench/u);
     // Both exit affordances (top banner + drawer button) call it.
     expect(app).toContain('onClick={() => handleReturnToDraft()}');
     expect(app).toContain('onExitSnapshot={() => handleReturnToDraft()}');
@@ -95,9 +106,11 @@ describe('browser back / forward reconciliation', () => {
     expect(effect).toContain('setSelectedRunId(null)');
     expect(effect).toContain('setSnapshotGraph(null)');
     expect(effect).toContain('workbenchRef.current.reload()');
-    // Forward into history selects the run and cancels any open preview.
     expect(effect).toContain("dispatch({ type: 'cancelled' })");
-    expect(effect).toContain('setSelectedRunId(loc.runId)');
+    // Forward into history clears verification and cancels the preview; the snapshot effect
+    // re-selects the run only after ownership is verified (review P1-3).
+    expect(effect).toContain('setVerifiedHistoryRunId(null)');
+    expect(app).toMatch(/setSnapshotRunId\(runId\)/u);
   });
 });
 
@@ -115,10 +128,22 @@ describe('read-only safety guards survive (#95 / #82)', () => {
     expect(app).toMatch(/tidyDisabled=\{viewingSnapshot\}/u);
   });
 
+  it('hides the #95 diagnose / rerun controls in the drawer and the step card when read-only', () => {
+    // Drawer: diagnose requires onDiagnoseFailure AND not readOnly; rerun controls are disabled
+    // and the revision-retry block is withheld entirely (review P0-1).
+    expect(drawer).toMatch(/props\.readOnly !== true &&[\s\S]*?props\.onDiagnoseFailure !== undefined/u);
+    expect(drawer).toMatch(/disabled=\{!props\.runAvailable \|\| props\.readOnly === true\}/u);
+    expect(drawer).toContain('{props.readOnly === true ? null : (');
+    // StepCard: canDiagnoseFailure is gated on readOnly, and the floating/detailed rerun
+    // actions are hidden while read-only.
+    expect(stepCard).toMatch(/runtime\.readOnly !== true &&[\s\S]*?runtime\.onDiagnoseFailure !== undefined/u);
+    expect(stepCard).toContain('{detailed && runtime.readOnly !== true ? (');
+  });
+
   it('makes the drawer read-only with the exit action', () => {
     expect(drawer).toContain('readOnly');
     expect(drawer).toContain('正在查看历史运行快照');
-    expect(drawer).toContain('切回编辑草稿');
+    expect(drawer).toContain('返回编辑草稿');
   });
 });
 

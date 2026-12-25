@@ -233,14 +233,14 @@ export function NodeDetailDrawer(props: NodeDetailDrawerProps) {
           className="flex items-center gap-1.5 border-b border-warning/30 bg-warning-soft/60 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink"
         >
           <Icon name="history" size={14} className="shrink-0" />
-          <span className="min-w-0 flex-1 truncate">正在查看历史运行快照</span>
+          <span className="min-w-0 flex-1 truncate">正在查看历史运行快照（只读）</span>
           <button
             type="button"
             data-exit-snapshot="true"
             onClick={() => props.onExitSnapshot?.()}
-            className="shrink-0 underline"
+            className="shrink-0 rounded-md bg-accent-solid px-2 py-0.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
           >
-            切回编辑草稿
+            返回编辑草稿
           </button>
         </div>
       ) : null}
@@ -712,7 +712,10 @@ function StepOverview(
   // unknown failures offer the AI-diagnose entry (only on a `skill` step).
   const externalFailure = runNode?.failureClass === 'external';
   const canDiagnoseFailure =
-    !externalFailure && node.kind === 'skill' && props.onDiagnoseFailure !== undefined;
+    props.readOnly !== true &&
+    !externalFailure &&
+    node.kind === 'skill' &&
+    props.onDiagnoseFailure !== undefined;
 
   return (
     <div className="space-y-space-lg">
@@ -973,7 +976,7 @@ function StepOverview(
               <button
                 type="button"
                 className={`${PRIMARY_BTN} flex-1`}
-                disabled={!props.runAvailable}
+                disabled={!props.runAvailable || props.readOnly === true}
                 onClick={() => props.onRerun(node.id, 'single')}
               >
                 仅重试此步
@@ -981,7 +984,7 @@ function StepOverview(
               <button
                 type="button"
                 className={`${SECONDARY_BTN} flex-1`}
-                disabled={!props.runAvailable}
+                disabled={!props.runAvailable || props.readOnly === true}
                 onClick={() => props.onRerun(node.id, 'downstream')}
               >
                 重跑下游
@@ -998,6 +1001,8 @@ function StepOverview(
             ) : null}
           </div>
 
+          {props.readOnly === true ? null : (
+            <>
           <div className="space-y-2 rounded-xl border border-border bg-surface-raised p-space-md" data-rerun-instruction="true">
             <label className="block font-label-md text-label-md text-text-primary">带修改意见重试</label>
             <textarea
@@ -1035,6 +1040,8 @@ function StepOverview(
             runId={props.run?.runId ?? null}
             busy={props.busy}
           />
+            </>
+          )}
         </div>
       ) : null}
 

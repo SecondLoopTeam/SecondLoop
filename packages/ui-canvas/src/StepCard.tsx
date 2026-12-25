@@ -294,7 +294,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const failureClass = node?.failureClass;
   const externalFailure = failureClass === 'external';
   const canDiagnoseFailure =
-    !externalFailure && data.kind === 'skill' && runtime.onDiagnoseFailure !== undefined;
+    runtime.readOnly !== true &&
+    !externalFailure &&
+    data.kind === 'skill' &&
+    runtime.onDiagnoseFailure !== undefined;
   const pruned = node?.state === 'skipped' || node?.branchOutcome === 'rejected';
   const diffBadge: 'added' | 'modified' | 'removed' | null = data.ghost
     ? 'removed'
@@ -561,18 +564,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           className={`nodrag nopan absolute bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2 transition-opacity ${floatingBarVisible}`}
         >
           <div className="floating-shadow flex flex-nowrap items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
-            <FloatingAction
-              icon="play_arrow"
-              label="仅重试此步"
-              onClick={() => runtime.onRerun(id, 'single')}
-            />
-            <FloatingDivider />
-            <FloatingAction
-              icon="fast_forward"
-              label="重跑下游"
-              onClick={() => runtime.onRerun(id, 'downstream')}
-            />
-            <FloatingDivider />
+            {runtime.readOnly === true ? null : (
+              <>
+                <FloatingAction
+                  icon="play_arrow"
+                  label="仅重试此步"
+                  onClick={() => runtime.onRerun(id, 'single')}
+                />
+                <FloatingDivider />
+                <FloatingAction
+                  icon="fast_forward"
+                  label="重跑下游"
+                  onClick={() => runtime.onRerun(id, 'downstream')}
+                />
+                <FloatingDivider />
+              </>
+            )}
             <FloatingAction
               icon="info"
               label="查看详情"
@@ -794,7 +801,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               按本次报错 AI 诊断修复
             </button>
           ) : null}
-          {detailed ? (
+          {detailed && runtime.readOnly !== true ? (
             <div className="nodrag nopan flex flex-wrap gap-1">
               <button
                 type="button"
@@ -835,7 +842,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               <p className="mt-1 font-mono-sm text-mono-sm text-text-secondary">{usageLine}</p>
             )}
           </div>
-          {detailed ? (
+          {detailed && runtime.readOnly !== true ? (
             <div className="nodrag nopan flex flex-wrap gap-1">
               <button
                 type="button"

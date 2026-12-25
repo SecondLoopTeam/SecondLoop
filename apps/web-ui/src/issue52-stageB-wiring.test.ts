@@ -238,11 +238,16 @@ describe('trial-run three tiers + freeze list', () => {
 });
 
 describe('stage A P2 cleanups', () => {
-  it('dedupes the snapshot banner and hides the draft-isolation banner during replay', () => {
-    expect(app).toMatch(/<span className="min-w-0 truncate">正在查看历史运行快照<\/span>/u);
-    expect(app).toContain('切回编辑草稿');
+  it('dedupes the snapshot banner and drives the running notice from the overlay', () => {
+    // The single read-only banner copy + prominent exit button (Issue #122 review P2-1).
+    expect(app).toMatch(/<span className="min-w-0 truncate">正在查看历史运行快照（只读）<\/span>/u);
+    expect(app).toContain('返回编辑草稿');
     expect(app).not.toContain('正在查看历史运行快照 · 切回编辑草稿');
-    expect(app).toMatch(/drifted=\{overlay\.stale\}/u);
+    // The old separate draft-isolation banner is gone (review P1-5); the running-run hint is
+    // driven solely by `overlay.showRunningNotice` with the spec copy.
+    expect(app).not.toContain('<DraftIsolationBanner');
+    expect(app).toMatch(/overlay\.showRunningNotice \? \(/u);
+    expect(app).toContain('当前运行使用的是修改前版本，新修改将在下次运行生效');
     // The drawer's read-only banner carries the same snapshot copy + exit action.
     expect(drawer).toContain('正在查看历史运行快照');
     expect(drawer).toContain('onExitSnapshot');
