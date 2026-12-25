@@ -2015,7 +2015,9 @@ export function createWorkflowAgentTools(
     propose_workflow_changes: tool({
       description: proposeDescription,
       inputSchema: z.object({
-        summary: z.string().describe('一句话说明这次改了什么，用操作者的语言。'),
+        summary: z
+          .string()
+          .describe('一句话说明这次改了什么，用操作者的语言；只描述修改内容本身，不要写卡片方位或操作指引。'),
         mutations: z
           .array(
             z
@@ -2286,7 +2288,8 @@ export function buildSystemPrompt(
     'MCP 渐进式探查工具（按需逐级调用，全模型一致可用）：list_mcp_servers（已启用服务器总览，无参数结构）、search_mcp_tools（按关键词检索工具）、list_mcp_tools（列一台服务器的工具）、get_mcp_tool_schema（仅加载最终要编排的 1~3 个工具的完整参数结构）。切勿一次性索取全部工具定义。',
     '环境与账号工具（按上下文限权）：list_environment_variables / list_browser_accounts（仅元数据）、bind_step_environment（绑定步骤环境变量或网站账号）、create_environment_variable（普通可带值；敏感只能创建空占位）、update_environment_variable（仅普通且落历史）、request_browser_account_login（创建待登录占位）、read_environment_variable（仅运行时读取普通变量并记审计）。',
     '修改流程：先 inspect_workflow 了解现状；规划步骤前必须先调用 list_skills 检索当前可用的公共步骤（可用 query/role 过滤，系统元技能默认不返回，仅当用户明确要求创建/编辑技能包时放行），再按下方「步骤来源三态分流」规则确定每个步骤是直接复用公共步骤、微调为定制还是新建轻量步骤；最后用 propose_workflow_changes 一次性提交完整方案；如果返回校验错误，请阅读错误、修正后再次提交；不要假装已经应用。',
-    '不要直接声称你改动了画布——真正的改动由操作者点击“预览 / 应用”完成。',
+    '不要直接声称你改动了画布——真正的改动由操作者在界面上确认后完成。',
+    '提交方案后的回复只说明这次改了什么（围绕修改内容本身），不要写卡片所在方位或“预览 / 应用”等操作指令，界面按钮本身就是引导。',
     '若 propose_workflow_changes 返回 notices（哪些模型槽位因已手动指定或模型不可用而未被改动），必须用中文如实告知操作者，不要静默忽略。',
     '',
     '## 网站账号连接（浏览器步骤专用）',

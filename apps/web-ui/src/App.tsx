@@ -8540,38 +8540,47 @@ export function App() {
           )}
 
           {preview.preview === null ? null : (
-            <DiffPreviewPanel
-              label={preview.preview.label}
-              // The scope tag is only shown for an AI proposal, whose label is already a
-              // plain-Chinese phrase. A manual edit's label ("connect step-<uuid> → …")
-              // must not leak onto the sheet.
-              scopeLabel={preview.preview.summary === undefined ? undefined : preview.preview.label}
-              graph={graph}
-              summary={preview.preview.summary}
-              issues={preview.preview.issues}
-              graphIssues={preview.preview.graphIssues}
-              conflicts={preview.preview.conflicts}
-              diff={preview.preview.diff}
-              diagnostics={preview.preview.diagnostics}
-              busy={busy}
-              error={preview.error}
-              onApply={() => void applyPreview()}
-              onDiscard={() => {
-                if (preview.status === 'applying') return;
-                const proposalId = preview.preview?.proposalId;
-                dispatch({ type: 'cancelled' });
-                if (proposalId !== undefined) {
-                  updateProposalStatus({ type: 'dismissed', id: proposalId });
-                }
-              }}
-              onOpenConversation={() => {
-                // A second way back to the conversation when the diff sheet would otherwise
-                // sit on top of the collapsed agent capsule on a phone.
-                setSelectedNodeId(null);
-                setAgentPanelOpen(true);
-                setStepEditTarget(null);
-              }}
-            />
+            // Only the diff sheet lives in this container: it must be a container query
+            // scope for the sheet's own width rules, while the Canvas section above must NOT
+            // get `container-type` because that would become the containing block for its
+            // `position: fixed` node menus/popovers and shift them away from the viewport.
+            <div
+              data-diff-preview-layer=""
+              className="pointer-events-none absolute inset-0 z-40 @container"
+            >
+              <DiffPreviewPanel
+                label={preview.preview.label}
+                // The scope tag is only shown for an AI proposal, whose label is already a
+                // plain-Chinese phrase. A manual edit's label ("connect step-<uuid> → …")
+                // must not leak onto the sheet.
+                scopeLabel={preview.preview.summary === undefined ? undefined : preview.preview.label}
+                graph={graph}
+                summary={preview.preview.summary}
+                issues={preview.preview.issues}
+                graphIssues={preview.preview.graphIssues}
+                conflicts={preview.preview.conflicts}
+                diff={preview.preview.diff}
+                diagnostics={preview.preview.diagnostics}
+                busy={busy}
+                error={preview.error}
+                onApply={() => void applyPreview()}
+                onDiscard={() => {
+                  if (preview.status === 'applying') return;
+                  const proposalId = preview.preview?.proposalId;
+                  dispatch({ type: 'cancelled' });
+                  if (proposalId !== undefined) {
+                    updateProposalStatus({ type: 'dismissed', id: proposalId });
+                  }
+                }}
+                onOpenConversation={() => {
+                  // A second way back to the conversation when the diff sheet would otherwise
+                  // sit on top of the collapsed agent capsule on a phone.
+                  setSelectedNodeId(null);
+                  setAgentPanelOpen(true);
+                  setStepEditTarget(null);
+                }}
+              />
+            </div>
           )}
 
           {linkingIssue === null ? null : (

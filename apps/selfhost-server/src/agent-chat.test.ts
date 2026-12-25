@@ -371,6 +371,23 @@ describe('GraphMutation contract is in the prompt and the tool description', () 
     }
   });
 
+  it('keeps post-proposal prose about the change itself, not card position or button instructions', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).toContain('围绕修改内容本身');
+    expect(prompt).toContain('不要写卡片所在方位');
+    expect(prompt).toContain('界面按钮本身就是引导');
+  });
+
+  it('documents the same summary rule on the propose_workflow_changes tool schema', () => {
+    const tools = createWorkflowAgentTools(snapshot()) as Record<string, unknown>;
+    const tool = tools['propose_workflow_changes'] as {
+      inputSchema?: { shape?: Record<string, { description?: string }> };
+    };
+    const description = tool.inputSchema?.shape?.summary?.description ?? '';
+    expect(description).toContain('只描述修改内容本身');
+    expect(description).toContain('不要写卡片方位或操作指引');
+  });
+
   it('the documented minimal example is a clean, self-contained build', () => {
     const result = proposeWorkflowChanges(snapshot(), '最小示例', GRAPH_MUTATION_EXAMPLE);
     expect(result.ok).toBe(true);
