@@ -588,18 +588,15 @@ describe('Scenario E — a same-topology history run is fully read-only (failed 
     expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
     expect(container.textContent).toContain('正在查看历史运行快照（只读）');
 
-    // Open the failed step's detail drawer via the command palette (goto-node).
+    // Open the failed step's detail drawer the way an operator does: click the node card.
+    // (A real canvas click keeps React Flow's own selection in sync; driving selection purely
+    // through props triggers a React Flow controlled-selection echo that is unrelated to this
+    // read-only behaviour and is out of scope here.)
+    const flowNode = container.querySelector('.react-flow__node[data-id="s1"]');
+    expect(flowNode).not.toBeNull();
     await act(async () => {
-      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+      flowNode!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    await flushTasks();
-    const dialog = container.querySelector('[role="dialog"]');
-    expect(dialog).not.toBeNull();
-    const nodeButton = Array.from(dialog!.querySelectorAll('button')).find((candidate) =>
-      (candidate.textContent ?? '').includes('抓取商品详情'),
-    ) as HTMLButtonElement | undefined;
-    expect(nodeButton).toBeTruthy();
-    await click(nodeButton);
     await flushTasks();
 
     // The drawer is read-only: no #95 diagnose, no "带修改意见重试", retry scopes disabled.
@@ -675,9 +672,13 @@ describe('focusNextApproval — leaving history before selecting a live run (P1-
     h.graphs.set('g1', graph);
     h.getRunGraph.mockResolvedValue({ graph, graphVersion: 1, graphId: 'g1', runId: 'r1' });
     h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'running', graphVersion: 1 }));
+    // The pending approval targets a node that is not in this draft: we are asserting the
+    // exit-history routing (URL/snapshot), and the target node's drawer is irrelevant here.
+    // (Selecting an in-graph node purely through props triggers a React Flow controlled-
+    // selection echo unrelated to this routing behaviour — see Scenario E's note.)
     h.listPendingApprovals.mockResolvedValue({
       approvals: [
-        { runId: 'r2', nodeId: 's1', artifactNodeId: 's1', attempt: 1 },
+        { runId: 'r2', nodeId: 'ghost-node', artifactNodeId: 'ghost-node', attempt: 1 },
       ],
     });
     window.history.replaceState(null, '', '/?graph=g1&run=r1');

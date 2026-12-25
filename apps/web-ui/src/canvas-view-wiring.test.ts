@@ -125,7 +125,10 @@ describe('read-only safety guards survive (#95 / #82)', () => {
   it('disables single-step AI and the visible edit affordances in history', () => {
     expect(app).toContain('useStepEditTasks(graph?.graphId ?? null, graph !== null && !viewingSnapshot)');
     expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
-    expect(app).toMatch(/tidyDisabled=\{viewingSnapshot\}/u);
+    // #120 renamed the tidy flag: the tidy button is disabled through one derived var that
+    // already folds in the history read-only state.
+    expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');
+    expect(app).toMatch(/tidyDisabled=\{tidyDisabled\}/u);
   });
 
   it('hides the #95 diagnose / rerun controls in the drawer and the step card when read-only', () => {
