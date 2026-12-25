@@ -343,7 +343,8 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
           <button
             type="button"
             onClick={props.onDiscard}
-            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+            disabled={props.busy}
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
           >
             放弃
           </button>

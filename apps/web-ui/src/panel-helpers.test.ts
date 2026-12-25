@@ -40,6 +40,20 @@ describe('extractProposeToolIds', () => {
     ];
     expect(extractProposeToolIds(messages as never)).toEqual([]);
   });
+
+  it('ignores proposals with an empty toolCallId', () => {
+    const messages = [
+      {
+        id: 'a1',
+        role: 'assistant',
+        parts: [
+          { type: 'tool-propose_workflow_changes', toolCallId: '', state: 'output-available' },
+          { type: 'tool-propose_workflow_changes', toolCallId: '   ', state: 'output-available' },
+        ],
+      },
+    ];
+    expect(extractProposeToolIds(messages as never)).toEqual([]);
+  });
 });
 
 describe('readableError', () => {

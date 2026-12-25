@@ -54,6 +54,10 @@ function props(): React.ComponentProps<typeof WorkflowAgentPanelBody> {
     onOpenSettings: noop,
     busyCanvas: false,
     hasOpenPreview: false,
+    proposalStatus: {},
+    openPreviewProposalId: null,
+    onProposalArrived: noop,
+    onResetProposals: noop,
     onPreviewProposal: noop,
     onApplyProposal: async () => ({ ok: true as const }),
   };

@@ -233,11 +233,15 @@ describe('AI change preview wiring (module B)', () => {
     expect(app).toContain("'只改本次结果'");
   });
 
-  it('carries conflicts from the agent panel through to the preview', () => {
-    expect(agentShared).toMatch(/onPreviewProposal\(mutations: GraphMutation\[\], summary: string, conflicts\?: string\[\]\): void/u);
-    expect(agentBody).toContain('props.onPreviewProposal(mutations, summary, conflicts)');
+  it('carries conflicts and the proposal id from the agent panel through to the preview', () => {
+    expect(agentShared).toMatch(
+      /onPreviewProposal\(\s*proposalId: string,\s*mutations: GraphMutation\[\],\s*summary: string,\s*conflicts\?: string\[\],\s*\): void/u,
+    );
+    expect(agentBody).toContain('props.onPreviewProposal(proposalId, mutations, summary, conflicts)');
     expect(agentBody).toContain('output.conflicts ?? []');
-    expect(app).toMatch(/onPreviewProposal=\{\(mutations, summary, conflicts\)[\s\S]*?conflicts: conflicts \?\? \[\]/u);
+    expect(app).toMatch(
+      /onPreviewProposal=\{\(proposalId, mutations, summary, conflicts\)[\s\S]*?conflicts: conflicts \?\? \[\][\s\S]*?proposalId,/u,
+    );
   });
 });
 

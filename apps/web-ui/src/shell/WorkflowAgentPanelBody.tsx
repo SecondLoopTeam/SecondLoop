@@ -18,15 +18,14 @@ import {
   collectInteractionCardIds,
   extractInteractionCardParts,
   extractProposeToolIds,
+  hasToolCallId,
   interactionCardViewFromOutput,
   interactionStateFromCard,
-  loadApplied,
   loadInteractionStates,
   loadSession,
   applyInteractionState,
   mergeRemoteInteractionStates,
   readableError,
-  saveApplied,
   saveInteractionStates,
   saveSession,
   toInteractionCardOutput,
@@ -37,6 +36,11 @@ import {
   type ProposeOutput,
   type WorkflowAgentPanelProps,
 } from './workflow-agent-shared.js';
+import {
+  isProposalActionable,
+  type ProposalStatus,
+  type ProposalStatusMap,
+} from './proposal-status.js';
 
 /**
  * The workflow agent conversation body.
@@ -105,7 +109,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   );
 
   // Read once per mount; the shell keys this component by graph id, so a switch remounts it
-  // with that workflow's own transcript and applied-card flags.
+  // with that workflow's own transcript and shared proposal outcome state.
   const initialMessages = useMemo(() => loadSession(activeGraphId), [activeGraphId]);
 
   // ---------------------------------------------------------------------------------
@@ -153,14 +157,17 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.seedNonce]);
-  const [appliedIds, setAppliedIds] = useState<Record<string, boolean>>(() =>
-    loadApplied(activeGraphId),
-  );
   const [applyFeedback, setApplyFeedback] = useState<Record<string, string>>({});
-  // Historical proposals are marked as already-handled so a refresh never re-opens their
-  // diff preview (the storm the review reproduced). Only proposals that arrive *after* mount
-  // are eligible for auto-preview.
-  const autoPreviewed = useRef<Set<string>>(new Set(extractProposeToolIds(initialMessages)));
+  // Historical proposals are marked as already-seen so a refresh never re-opens their diff
+  // preview (the storm the review reproduced). Only proposals that arrive *after* mount are
+  // eligible for supersede handling and auto-preview.
+  const seenProposals = useRef<Set<string>>(new Set(extractProposeToolIds(initialMessages)));
+  const pendingAutoPreview = useRef<{
+    id: string;
+    mutations: GraphMutation[];
+    summary: string;
+    conflicts: string[];
+  } | null>(null);
   const applyingRef = useRef<Set<string>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -406,10 +413,6 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     saveSession(activeGraphId, chat.messages);
   }, [activeGraphId, chat.messages]);
 
-  useEffect(() => {
-    saveApplied(activeGraphId, appliedIds);
-  }, [activeGraphId, appliedIds]);
-
   // Follow new output, but only while the operator is already at the bottom: someone who has
   // scrolled up to read history must not be yanked back down by the next token.
   useEffect(() => {
@@ -433,19 +436,20 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   const applyProposal = useCallback(
     async (part: AnyPart, output: ProposeOutput) => {
       const id = part.toolCallId;
-      if (id === undefined || output.mutations === undefined || output.baseRevision === undefined) {
+      if (!hasToolCallId(id) || output.mutations === undefined || output.baseRevision === undefined) {
         return;
       }
+      if (!isProposalActionable(props.proposalStatus, id)) return;
       // Synchronous guard: two rapid clicks in one tick both pass a state check, but not a ref.
       if (applyingRef.current.has(id)) return;
       applyingRef.current.add(id);
       try {
         const result: ApplyProposalResult = await props.onApplyProposal(
+          id,
           output.mutations,
           output.baseRevision,
         );
         if (result.ok) {
-          setAppliedIds((current) => ({ ...current, [id]: true }));
           setApplyFeedback((current) => {
             const next = { ...current };
             delete next[id];
@@ -462,8 +466,8 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   );
 
   const previewProposal = useCallback(
-    (mutations: GraphMutation[], summary: string, conflicts?: string[]) => {
-      props.onPreviewProposal(mutations, summary, conflicts);
+    (proposalId: string, mutations: GraphMutation[], summary: string, conflicts?: string[]) => {
+      props.onPreviewProposal(proposalId, mutations, summary, conflicts);
       // On a phone the panel is a bottom sheet over the canvas; collapse it so the operator
       // sees the diff preview and the highlighted cards it just opened.
       if (typeof window !== 'undefined' && window.matchMedia('(max-width: 639px)').matches) {
@@ -474,12 +478,18 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
   );
 
   /*
-   * Auto-open the diff preview for a fresh, valid proposal — only when no preview is already
-   * open (so a hand-opened one is never replaced), only for proposals that arrived this
-   * session, and at most one per effect run.
+   * A fresh, valid proposal supersedes any older pending proposal in both surfaces, then
+   * auto-opens its diff preview unless an unrelated preview is already open. Historical
+   * proposals (present at mount) are already in `seenProposals`, so a refresh never replays
+   * them or resurrects their buttons.
    */
   useEffect(() => {
-    if (props.busyCanvas || props.hasOpenPreview) return;
+    const arrivedIds: string[] = [];
+    const arrivedSet = new Set<string>();
+    const freshById = new Map<
+      string,
+      { output: ProposeOutput; mutations: GraphMutation[] }
+    >();
     for (const message of chat.messages) {
       const parts = message.parts as unknown as AnyPart[];
       for (const part of parts) {
@@ -487,19 +497,69 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
           continue;
         }
         const id = part.toolCallId;
-        if (id === undefined || autoPreviewed.current.has(id)) continue;
-        autoPreviewed.current.add(id);
+        if (!hasToolCallId(id)) continue;
+        const alreadySeen = seenProposals.current.has(id);
+        if (!alreadySeen) seenProposals.current.add(id);
         const output = toProposeOutput(part.output);
-        if (output === null || output.ok !== true || output.mutations === undefined) continue;
-        previewProposal(
-          output.mutations,
-          output.summary ?? 'Agent 建议的修改',
-          output.conflicts ?? [],
-        );
-        return; // trigger one, then stop — do not open a pile of previews.
+        const mutations = output?.mutations;
+        // Only valid, renderable/applicable proposals participate in ordering; a failed
+        // proposal after a valid one must not become the "latest" and supersede it.
+        if (output === null || output.ok !== true || mutations === undefined) continue;
+        if (!arrivedSet.has(id)) {
+          arrivedSet.add(id);
+          arrivedIds.push(id);
+        }
+        if (alreadySeen) continue;
+        freshById.set(id, { output, mutations });
       }
     }
-  }, [chat.messages, props.busyCanvas, props.hasOpenPreview, previewProposal]);
+    const latestArrivedId = arrivedIds[arrivedIds.length - 1];
+    if (freshById.size > 0 && latestArrivedId !== undefined) {
+      // Supersede direction follows transcript order (generation order), not the order the
+      // parallel tool calls finish in. If an older call completes after a newer one, the
+      // newer proposal stays the latest and the late older one is the one superseded.
+      const superseded = arrivedIds.filter((id) => id !== latestArrivedId);
+      props.onProposalArrived(latestArrivedId, superseded);
+      const newestFresh = freshById.get(latestArrivedId);
+      if (newestFresh !== undefined) {
+        pendingAutoPreview.current = {
+          id: latestArrivedId,
+          mutations: newestFresh.mutations,
+          summary: newestFresh.output.summary ?? 'Agent 建议的修改',
+          conflicts: newestFresh.output.conflicts ?? [],
+        };
+      }
+    }
+    const candidate = pendingAutoPreview.current;
+    if (candidate === null) return;
+    if (!isProposalActionable(props.proposalStatus, candidate.id)) {
+      pendingAutoPreview.current = null;
+      return;
+    }
+    if (props.busyCanvas) return;
+    const openPreviewId = props.openPreviewProposalId ?? null;
+    if (props.hasOpenPreview) {
+      if (openPreviewId === candidate.id) {
+        pendingAutoPreview.current = null;
+        return;
+      }
+      // A hand-opened (non-proposal) preview must not be replaced; wait until it closes.
+      if (openPreviewId === null) return;
+      // An older proposal that is still actionable is waiting for the shell to supersede it
+      // (e.g. while its apply is still in flight); do not replace its preview early.
+      if (isProposalActionable(props.proposalStatus, openPreviewId)) return;
+    }
+    pendingAutoPreview.current = null;
+    previewProposal(candidate.id, candidate.mutations, candidate.summary, candidate.conflicts);
+  }, [
+    chat.messages,
+    props.busyCanvas,
+    props.hasOpenPreview,
+    props.openPreviewProposalId,
+    props.proposalStatus,
+    props.onProposalArrived,
+    previewProposal,
+  ]);
 
   const newConversation = useCallback(async () => {
     // Stop any in-flight turn first: clearing the message list mid-stream leaves the run's
@@ -508,9 +568,9 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     await chat.stop();
     chat.setMessages([]);
     saveSession(activeGraphId, []);
-    autoPreviewed.current = new Set();
-    setAppliedIds({});
-    saveApplied(activeGraphId, {});
+    seenProposals.current = new Set();
+    pendingAutoPreview.current = null;
+    props.onResetProposals();
     setApplyFeedback({});
     setInput('');
     setRestoredCards([]);
@@ -521,7 +581,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
     continuationAttemptRef.current = null;
     saveInteractionStates(activeGraphId, {});
     void chat.clearError();
-  }, [activeGraphId, chat]);
+  }, [activeGraphId, chat, props.onResetProposals]);
 
   if (!props.open) {
     return <WorkflowAgentTriggerSurface running={running} hasOpenPreview={props.hasOpenPreview} suppressed={props.suppressed} onOpen={props.onOpen} portalTarget={props.triggerPortalTarget} />;
@@ -608,7 +668,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
             message={message}
             graphId={activeGraphId}
             interaction={interaction}
-            appliedIds={appliedIds}
+            proposalStatus={props.proposalStatus}
             applyFeedback={applyFeedback}
             chatRunning={running}
             busyCanvas={props.busyCanvas}
@@ -761,11 +821,16 @@ function MessageBubble(props: {
   message: UIMessage;
   graphId: string | null;
   interaction: InteractionController;
-  appliedIds: Record<string, boolean>;
+  proposalStatus: ProposalStatusMap;
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
+  onPreview(
+    proposalId: string,
+    mutations: GraphMutation[],
+    summary: string,
+    conflicts?: string[],
+  ): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const isUser = props.message.role === 'user';
@@ -790,11 +855,11 @@ function MessageBubble(props: {
             )
           : parts.map((part, index) => (
               <AssistantPart
-                key={part.toolCallId ?? `${String(index)}-${part.type}`}
+                key={hasToolCallId(part.toolCallId) ? part.toolCallId : `${String(index)}-${part.type}`}
                 part={part}
                 graphId={props.graphId}
                 interaction={props.interaction}
-                appliedIds={props.appliedIds}
+                proposalStatus={props.proposalStatus}
                 applyFeedback={props.applyFeedback}
                 chatRunning={props.chatRunning}
                 busyCanvas={props.busyCanvas}
@@ -811,11 +876,16 @@ function AssistantPart(props: {
   part: AnyPart;
   graphId: string | null;
   interaction: InteractionController;
-  appliedIds: Record<string, boolean>;
+  proposalStatus: ProposalStatusMap;
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
+  onPreview(
+    proposalId: string,
+    mutations: GraphMutation[],
+    summary: string,
+    conflicts?: string[],
+  ): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { part } = props;
@@ -868,7 +938,7 @@ function AssistantPart(props: {
       <ToolCard
         name={part.type.slice('tool-'.length)}
         part={part}
-        appliedIds={props.appliedIds}
+        proposalStatus={props.proposalStatus}
         applyFeedback={props.applyFeedback}
         chatRunning={props.chatRunning}
         busyCanvas={props.busyCanvas}
@@ -926,11 +996,16 @@ function toolStatus(part: AnyPart, chatRunning: boolean): ToolStatus {
 function ToolCard(props: {
   name: string;
   part: AnyPart;
-  appliedIds: Record<string, boolean>;
+  proposalStatus: ProposalStatusMap;
   applyFeedback: Record<string, string>;
   chatRunning: boolean;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
+  onPreview(
+    proposalId: string,
+    mutations: GraphMutation[],
+    summary: string,
+    conflicts?: string[],
+  ): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { part, name } = props;
@@ -946,8 +1021,10 @@ function ToolCard(props: {
         part={part}
         status={status}
         output={output}
-        applied={part.toolCallId !== undefined && props.appliedIds[part.toolCallId] === true}
-        feedback={part.toolCallId === undefined ? undefined : props.applyFeedback[part.toolCallId]}
+        proposalStatus={
+          hasToolCallId(part.toolCallId) ? props.proposalStatus[part.toolCallId] : undefined
+        }
+        feedback={hasToolCallId(part.toolCallId) ? props.applyFeedback[part.toolCallId] : undefined}
         busyCanvas={props.busyCanvas}
         onPreview={props.onPreview}
         onApply={props.onApply}
@@ -999,16 +1076,30 @@ function ProposalCard(props: {
   part: AnyPart;
   status: ToolStatus;
   output: ProposeOutput | null;
-  applied: boolean;
+  proposalStatus?: ProposalStatus;
   feedback?: string;
   busyCanvas: boolean;
-  onPreview(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
+  onPreview(
+    proposalId: string,
+    mutations: GraphMutation[],
+    summary: string,
+    conflicts?: string[],
+  ): void;
   onApply(part: AnyPart, output: ProposeOutput): Promise<void>;
 }) {
   const { output, status, part } = props;
   const failed = status === 'error' || (output !== null && output.ok === false);
   const running = status === 'running';
   const aborted = status === 'aborted';
+  const applied = props.proposalStatus === 'applied';
+  const actionable = props.proposalStatus === undefined;
+  const proposalId = hasToolCallId(part.toolCallId) ? part.toolCallId : undefined;
+  const canPreview = output?.mutations !== undefined && proposalId !== undefined;
+  const canApply =
+    output !== null &&
+    output.mutations !== undefined &&
+    output.baseRevision !== undefined &&
+    proposalId !== undefined;
 
   const addedNodes = output?.addedNodes?.length ?? 0;
   const updatedNodes = output?.updatedNodes?.length ?? 0;
@@ -1030,7 +1121,7 @@ function ProposalCard(props: {
       <div className="flex items-center gap-1.5 border-b border-accent/20 px-2.5 py-1.5">
         <StatusDot state={failed ? 'error' : status} />
         <span className="flex-1 font-label-md text-label-md text-text-primary">{title}</span>
-        {props.applied ? (
+        {applied ? (
           <span className="rounded bg-success/15 px-1.5 py-0.5 font-label-sm text-label-sm text-success">
             已应用
           </span>
@@ -1095,19 +1186,20 @@ function ProposalCard(props: {
           </p>
         )}
 
-        {status === 'ok' && !failed ? (
+        {status === 'ok' && !failed && actionable ? (
           <div className="flex items-center gap-1.5 pt-0.5">
             <button
               type="button"
-              disabled={output?.mutations === undefined}
+              disabled={props.busyCanvas || !canPreview}
               onClick={() =>
-                output?.mutations === undefined
-                  ? undefined
-                  : props.onPreview(
+                canPreview && output?.mutations !== undefined && proposalId !== undefined
+                  ? props.onPreview(
+                      proposalId,
                       output.mutations,
                       output.summary ?? 'Agent 建议的修改',
                       output.conflicts ?? [],
                     )
+                  : undefined
               }
               className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
             >
@@ -1115,11 +1207,11 @@ function ProposalCard(props: {
             </button>
             <button
               type="button"
-              disabled={props.applied || props.busyCanvas || output === null}
-              onClick={() => (output === null ? undefined : void props.onApply(part, output))}
+              disabled={props.busyCanvas || !canApply}
+              onClick={() => (canApply && output !== null ? void props.onApply(part, output) : undefined)}
               className="h-7 rounded-lg bg-accent-solid px-2.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
             >
-              {props.applied ? '已应用' : '直接应用到画布'}
+              直接应用到画布
             </button>
           </div>
         ) : null}
