@@ -1,0 +1,66 @@
+{
+  "name": "issue126-concurrency-fanout-light",
+  "description": "Issue #126 独立并发（Teal）画布明色版本，同 issue126-concurrency-fanout-dark。依赖验收画布 graph=593c7504-4c95-4fc8-bc5e-fc335e05c7c1。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=593c7504-4c95-4fc8-bc5e-fc335e05c7c1",
+  "colorScheme": "light",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=593c7504-4c95-4fc8-bc5e-fc335e05c7c1"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "concurrency-step-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "div.react-flow__node:has-text(\"采集每个视频最多50条评论\")"
+      }
+    },
+    {
+      "name": "frame-header-label",
+      "action": "assert",
+      "expect": {
+        "text": "按项并发 · 源自「最近20条视频链接与点赞数」"
+      }
+    },
+    {
+      "name": "fanout-badge",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-fanout-badge]"
+      }
+    },
+    {
+      "name": "hover-toolbar",
+      "action": "hover",
+      "target": ".react-flow__node[data-id=\"fetch-video-comments\"]"
+    },
+    {
+      "name": "hover-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "toolbar-visible",
+      "action": "assert",
+      "expect": {
+        "text": "查看详情"
+      }
+    },
+    {
+      "name": "probe-clean",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "contrast",
+        "overlap"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "name": "issue126-concurrency-same-source-dark",
+  "description": "Issue #126 同源续跑（Indigo 靛紫）画布暗色：泳道框/扇出边/泳道内连线均靛紫（不与青靛混色），汇聚边常驻『汇总』标签。依赖同源示例图 graph=ux126-lineage（元素 fan-out 边 lineageInherit=true + 一条汇聚边；夹具见验收报告，可在隔离库用 593c7504 复制并把 fan-out 边置 lineageInherit:true、追加汇聚步骤构造）。",
+  "targetType": "web",
+  "url": "{{baseUrl}}/?graph=ux126-lineage",
+  "colorScheme": "dark",
+  "steps": [
+    {
+      "name": "open",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=ux126-lineage"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "concurrency-step-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "div.react-flow__node:has-text(\"采集每个视频最多50条评论\")"
+      }
+    },
+    {
+      "name": "frame-header-label",
+      "action": "assert",
+      "expect": {
+        "text": "同源续跑 · 沿用「最近20条视频链接与点赞数」"
+      }
+    },
+    {
+      "name": "fanout-badge",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-fanout-badge]"
+      }
+    },
+    {
+      "name": "converge-label",
+      "action": "assert",
+      "expect": {
+        "text": "汇总"
+      }
+    },
+    {
+      "name": "hover-toolbar",
+      "action": "hover",
+      "target": ".react-flow__node[data-id=\"fetch-video-comments\"]"
+    },
+    {
+      "name": "hover-settle",
+      "action": "wait",
+      "ms": 500
+    },
+    {
+      "name": "toolbar-visible",
+      "action": "assert",
+      "expect": {
+        "text": "查看详情"
+      }
+    },
+    {
+      "name": "probe-clean",
+      "action": "assert",
+      "probe": [
+        "truncation",
+        "contrast",
+        "overlap"
+      ]
+    }
+  ]
+}
