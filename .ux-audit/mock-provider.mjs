@@ -274,7 +274,8 @@ function mockTurn(parsed, round, raw) {
         content: '',
       };
     }
-    return { toolCall: null, content: '方案已经提交好了，你可以在下面的卡片里预览差异，或直接应用到画布。' };
+    const proposal = wantsP0Diff ? P0DIFF_PROPOSAL : WORKFLOW_PROPOSAL;
+    return { toolCall: null, content: `修改方案：${proposal.summary}` };
   }
 
   const toolCall = agentToolCall(parsed, round);

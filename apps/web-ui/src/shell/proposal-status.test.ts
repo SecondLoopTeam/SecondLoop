@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  PROPOSAL_STATUS_LABEL,
   initialProposalStatusMap,
   isProposalActionable,
   loadProposalStatus,
@@ -14,6 +15,14 @@ beforeEach(() => {
 });
 
 describe('proposal status state machine', () => {
+  it('maps every settled outcome to its read-only badge label', () => {
+    expect(PROPOSAL_STATUS_LABEL).toEqual({
+      applied: '已应用',
+      dismissed: '已放弃',
+      superseded: '已覆盖',
+    });
+  });
+
   it('treats an absent proposal as actionable and every recorded outcome as settled', () => {
     const empty = initialProposalStatusMap();
     expect(isProposalActionable(empty, 'p1')).toBe(true);

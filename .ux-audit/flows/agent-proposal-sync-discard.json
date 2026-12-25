@@ -1,7 +1,7 @@
 {
   "targetType": "web",
   "name": "agent-proposal-sync-discard",
-  "description": "Agent 改流方案同步（sl-agent-proposal-sync）。场景 D1 + E：双端同现基线 → 画布预览点「放弃」→ 画布预览与侧边栏「预览差异 / 直接应用到画布」同步移除、不出现幽灵可点按钮、不误显示「已应用」、画布不应用节点、说明文字保留；刷新与切到对照工作流再切回均不复活。前置：`node /tmp/sl-aps/fixture.mjs reset`。",
+  "description": "Agent 改流方案同步（sl-agent-proposal-sync）。场景 D1 + E：双端同现基线 → 画布预览点「放弃」→ 画布预览与侧边栏「预览差异 / 直接应用到画布」同步移除、不出现幽灵可点按钮、显示中性「已放弃」徽标且不误显示「已应用」、画布不应用节点、说明文字保留；刷新与切到对照工作流再切回均不复活。前置：`node /tmp/sl-aps/fixture.mjs reset`。",
   "url": "{{baseUrl}}/?graph=sl-proposal-sync",
   "viewport": { "width": 1440, "height": 900 },
   "liveVerifiedAt": "2026-12-25",
@@ -22,8 +22,11 @@
     { "name": "sidebar-no-preview-button", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(button:has-text(\"预览差异\")))" } },
     { "name": "sidebar-no-apply-button", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(button:has-text(\"直接应用到画布\")))" } },
     { "name": "sidebar-no-applied-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(span:has-text(\"已应用\")))" } },
+    { "name": "sidebar-dismissed-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"] [data-proposal-status=\"dismissed\"]" } },
     { "name": "canvas-not-applied", "action": "assert", "expect": { "visible": "body:not(:has([data-node-id=\"ux-write\"]))" } },
     { "name": "explanation-retained", "action": "assert", "expect": { "text": "搭一条极简图文流水线" } },
+    { "name": "explanation-no-card-position", "action": "assert", "expect": { "visible": "body:not(:has-text(\"下面的卡片\"))" } },
+    { "name": "explanation-no-submitted-buttons", "action": "assert", "expect": { "visible": "body:not(:has-text(\"方案已经提交好了\"))" } },
     { "name": "shot-discarded", "action": "assert", "expect": { "visible": "body:not(:has([data-diff-preview=\"true\"]))" }, "screenshot": "viewport" },
     { "name": "reload-after-discard", "action": "goto", "url": "{{baseUrl}}/?graph=sl-proposal-sync" },
     { "name": "reload-settle", "action": "wait", "ms": 1800 },
@@ -33,6 +36,7 @@
     { "name": "refresh-no-sidebar-apply", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(button:has-text(\"直接应用到画布\")))" } },
     { "name": "refresh-no-canvas-preview", "action": "assert", "expect": { "visible": "body:not(:has([data-diff-preview=\"true\"]))" } },
     { "name": "refresh-no-applied-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(span:has-text(\"已应用\")))" } },
+    { "name": "refresh-dismissed-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"] [data-proposal-status=\"dismissed\"]" } },
     { "name": "refresh-explanation-retained", "action": "assert", "expect": { "text": "搭一条极简图文流水线" } },
     { "name": "shot-after-refresh", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(button:has-text(\"预览差异\")))" }, "screenshot": "viewport" },
     { "name": "open-workflow-switcher", "action": "click", "target": "header button:has-text(\"Agent 修改方案同步验收\")" },
@@ -49,6 +53,7 @@
     { "name": "switch-no-sidebar-apply", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(button:has-text(\"直接应用到画布\")))" } },
     { "name": "switch-no-canvas-preview", "action": "assert", "expect": { "visible": "body:not(:has([data-diff-preview=\"true\"]))" } },
     { "name": "switch-no-applied-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"]:not(:has(span:has-text(\"已应用\")))" } },
+    { "name": "switch-dismissed-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"] [data-proposal-status=\"dismissed\"]" } },
     { "name": "switch-explanation-retained", "action": "assert", "expect": { "text": "搭一条极简图文流水线" } },
     { "name": "shot-after-switch", "action": "assert", "expect": { "visible": "body:not(:has([data-diff-preview=\"true\"]))" }, "screenshot": "viewport" }
   ]

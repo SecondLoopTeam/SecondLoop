@@ -2,6 +2,7 @@ import type { GraphDiff, GraphIR, GraphIssue, TypeDiagnostic } from '@secondloop
 import { describeDiffDetail } from '@secondloop/ui-canvas';
 import type { DiffDetailItem, DiffDetailTone } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
+import { diffPreviewFloorStyle } from './canvas-floor-layout.js';
 
 /**
  * The diff preview, and the draft-isolation banner above it.
@@ -194,9 +195,16 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
   const summary = props.summary?.trim() ?? '';
 
   return (
+    // A centred 620px sheet overlaps both bottom clusters on a narrow desktop canvas (e.g.
+    // 1280 with the agent panel open). It therefore has three placements by container width
+    // (see canvas-floor-layout.ts): full-width phone sheet, lifted above the clusters on a
+    // narrow canvas, or inset between them once there is room. The pointer-events-none
+    // wrapper in App owns the container query so the Canvas section itself stays free of
+    // layout containment (fixed node menus must remain viewport-anchored).
     <div
       data-diff-preview="true"
-      className="absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[620px] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow"
+      style={diffPreviewFloorStyle()}
+      className="pointer-events-auto absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[var(--sl-diff-preview-max-width)] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow @min-[36rem]:inset-x-[var(--sl-diff-preview-narrow-margin)] @min-[36rem]:bottom-[var(--sl-diff-preview-floor-lift)] @min-[52rem]:left-[var(--sl-diff-preview-left-clearance)] @min-[52rem]:right-[var(--sl-diff-preview-right-clearance)] @min-[52rem]:bottom-0"
     >
       <header className="flex items-center justify-between gap-2 border-b border-border/60 px-space-lg py-space-sm">
         <div className="flex min-w-0 items-center gap-1.5">

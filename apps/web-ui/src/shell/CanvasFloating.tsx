@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { BuildJobUiStatus } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { BuildMiniCapsule } from './BuildMiniCapsule.js';
+import { CANVAS_FLOOR_INSET_PX } from './canvas-floor-layout.js';
 
 /**
  * The floating pieces over the canvas.
@@ -40,7 +41,10 @@ export interface CanvasFloatingBarProps {
 
 export function ZoomCluster(props: CanvasFloatingBarProps) {
   return (
-    <div className="absolute bottom-3 left-3 z-30 flex h-auto min-h-11 items-center gap-0.5 rounded-lg border border-border bg-surface px-1 floating-shadow md:h-8 md:min-h-0">
+    <div
+      style={{ left: CANVAS_FLOOR_INSET_PX, bottom: CANVAS_FLOOR_INSET_PX }}
+      className="absolute z-30 flex h-auto min-h-11 items-center gap-0.5 rounded-lg border border-border bg-surface px-1 floating-shadow md:h-8 md:min-h-0"
+    >
       <button
         type="button"
         aria-label="缩小"
@@ -260,7 +264,10 @@ export function WorkflowAgentTrigger(props: WorkflowAgentTriggerProps) {
  */
 export function MiniMapFrame(props: { children: React.ReactNode }) {
   return (
-    <div className="absolute bottom-3 right-3 z-30 h-[96px] w-[160px] overflow-hidden rounded-lg border border-border bg-surface p-2 floating-shadow">
+    <div
+      style={{ right: CANVAS_FLOOR_INSET_PX, bottom: CANVAS_FLOOR_INSET_PX }}
+      className="absolute z-30 h-[96px] w-[160px] overflow-hidden rounded-lg border border-border bg-surface p-2 floating-shadow"
+    >
       <div className="relative h-full w-full overflow-hidden rounded border border-border/40 bg-surface-sunken/60">
         {props.children}
       </div>
