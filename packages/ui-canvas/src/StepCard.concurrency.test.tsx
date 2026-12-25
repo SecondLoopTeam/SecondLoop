@@ -1,26 +1,41 @@
-import React from 'react';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReactFlowProvider } from '@xyflow/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ArtifactNode, BipartiteEdge, GraphIR, StepNode } from '@secondloop/core';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
+import {
+  ConcurrencyBadgeContext,
+  deriveNodeConcurrencyBadges,
+} from './ConcurrencyOverlay.js';
+import type { ConcurrencyBadgeContextValue } from './ConcurrencyOverlay.js';
 import type { StepFlowData } from './graph-to-flow.js';
 import { estimateNodeSize, STEP_NODE_SIZE } from './node-size.js';
 import type { GraphNode } from '@secondloop/core';
 
 /**
- * The per-item concurrency progress line lives inside the step card it belongs to.
+ * The per-item concurrency progress line and the embedded ×N badge live inside the step
+ * card they belong to (Issue #126).
  *
- * As a floating box under the card it was 190px+ wide and painted straight across the
- * artifact card beside it, which is what the audit caught. Contained here, the card grows —
- * and `estimateNodeSize` reserves the same growth so the layout does not place a neighbour
- * where the progress line will land.
+ * As a floating box / corner blob they collided with the floating hover toolbar and the
+ * card's y=24 ports. Contained here, the card grows — and `estimateNodeSize` reserves the
+ * same growth so the layout does not place a neighbour where the progress line will land.
  */
 
 const noop = (): void => undefined;
 
-function runtime(items?: CanvasRuntimeValue['nodeItems']): CanvasRuntimeValue {
+interface RuntimeOptions {
+  nodeItems?: CanvasRuntimeValue['nodeItems'];
+  graph?: GraphIR;
+  readOnly?: boolean;
+  onSelectNode?: (nodeId: string | null) => void;
+}
+
+function runtime(options: RuntimeOptions = {}): CanvasRuntimeValue {
   return {
     onRerun: noop,
     onAbort: noop,
@@ -32,7 +47,7 @@ function runtime(items?: CanvasRuntimeValue['nodeItems']): CanvasRuntimeValue {
     onOpenLogin: noop,
     onOpenLiveWatch: noop,
     onOpenStalled: noop,
-    onSelectNode: noop,
+    onSelectNode: options.onSelectNode ?? noop,
     onEditArtifactType: noop,
     onEditSourceInput: noop,
     onUploadSourceAsset: async () => undefined,
@@ -53,8 +68,46 @@ function runtime(items?: CanvasRuntimeValue['nodeItems']): CanvasRuntimeValue {
       removedEdges: [],
     },
     diagnostics: [],
-    ...(items === undefined ? {} : { nodeItems: items }),
+    ...(options.graph === undefined ? {} : { graph: options.graph }),
+    ...(options.nodeItems === undefined ? {} : { nodeItems: options.nodeItems }),
+    ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
   } as unknown as CanvasRuntimeValue;
+}
+
+const artifactNode = (id: string, label: string): ArtifactNode => ({
+  id,
+  nodeType: 'artifact',
+  label,
+  dataType: { media: 'video', cardinality: 'list' },
+});
+
+const stepNode = (id: string, label: string): StepNode => ({
+  id,
+  nodeType: 'step',
+  label,
+  kind: 'light',
+  executionTier: 'fast',
+  lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+  inputs: [],
+  outputs: [],
+  config: {},
+});
+
+const edgeOf = (
+  over: Partial<BipartiteEdge> & Pick<BipartiteEdge, 'id' | 'source' | 'target'>,
+): BipartiteEdge => ({ direction: 'artifact_to_step', slot: 'in', kind: 'data', ...over });
+
+function concurrencyGraph(lineageInherit = false): GraphIR {
+  return {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [artifactNode('src-list', '20个视频'), stepNode('n1', '抓评论'), artifactNode('out-1', '20份评论')],
+    edges: [
+      edgeOf({ id: 'e-fan', source: 'src-list', target: 'n1', fanout: 'element', lineageInherit }),
+      edgeOf({ id: 'e-out', source: 'n1', target: 'out-1', direction: 'step_to_artifact', slot: 'out' }),
+    ],
+  };
 }
 
 function stepData(): StepFlowData {
@@ -87,16 +140,66 @@ function render(rt: CanvasRuntimeValue): string {
   );
 }
 
+const mountedRoots: Array<ReturnType<typeof createRoot>> = [];
+
+afterEach(async () => {
+  for (const root of mountedRoots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+});
+
+function badgeContext(
+  rt: CanvasRuntimeValue,
+  callbacks: { onOpenConcurrency?: (stepId: string) => void; onHoverLane?: (laneId: string | null) => void } = {},
+): ConcurrencyBadgeContextValue {
+  return {
+    badgesByNode: deriveNodeConcurrencyBadges(rt.graph ?? concurrencyGraph(), rt.nodeItems),
+    readOnly: rt.readOnly === true,
+    ...(callbacks.onOpenConcurrency === undefined
+      ? {}
+      : { onOpenConcurrency: callbacks.onOpenConcurrency }),
+    ...(callbacks.onHoverLane === undefined ? {} : { onHoverLane: callbacks.onHoverLane }),
+  };
+}
+
+async function mount(
+  element: React.ReactElement,
+  rt: CanvasRuntimeValue,
+  context?: ConcurrencyBadgeContextValue,
+): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  mountedRoots.push(root);
+  const card = context === undefined ? element : (
+    <ConcurrencyBadgeContext.Provider value={context}>{element}</ConcurrencyBadgeContext.Provider>
+  );
+  await act(async () => {
+    root.render(
+      <ReactFlowProvider>
+        <CanvasRuntimeContext.Provider value={rt}>{card}</CanvasRuntimeContext.Provider>
+      </ReactFlowProvider>,
+    );
+  });
+  return container;
+}
+
 describe('StepCard in-card concurrency progress', () => {
-  it('draws the aggregate progress bar and counts inside the card', () => {
+  it('draws the aggregate progress bar, embedded ×count badge and counts inside the card', () => {
     const html = render(
       runtime({
-        n1: [
-          ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
-          ...Array.from({ length: 4 }, () => ({ state: 'running' })),
-          ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
-          { state: 'takeover' },
-        ],
+        graph: concurrencyGraph(),
+        nodeItems: {
+          n1: [
+            ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
+            ...Array.from({ length: 4 }, () => ({ state: 'running' })),
+            ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
+            { state: 'takeover' },
+          ],
+        },
       }),
     );
     expect(html).toContain('data-concurrency-progress="n1"');
@@ -104,11 +207,99 @@ describe('StepCard in-card concurrency progress', () => {
     expect(html).toContain('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
     // Segments are percentages of the total, drawn inside the card.
     expect(html).toContain('width:65%');
+    // The ×<count> badge now rides the progress summary row, with failure/takeover dots.
+    expect(html).toMatch(/data-concurrency-progress="n1"[\s\S]*?data-fanout-badge="×20"/u);
+    expect(html).toContain('data-fanout-badge-mode="runtime"');
+    expect(html).toContain('data-fanout-badge-alert="failed"');
+    expect(html).toContain('data-fanout-badge-dot="failed"');
   });
 
   it('renders no progress line for a step without items', () => {
-    const html = render(runtime());
+    const html = render(runtime({ graph: concurrencyGraph() }));
     expect(html).not.toContain('data-concurrency-progress');
+  });
+});
+
+describe('StepCard embedded concurrency badge', () => {
+  it('renders a design-mode ×N badge in the status row, never the source list', () => {
+    const html = render(runtime({ graph: concurrencyGraph() }));
+    expect(html).toMatch(/data-step-status-line="true"[\s\S]*?data-fanout-badge="×N"/u);
+    expect(html).toContain('data-fanout-badge-mode="design"');
+    expect(html).toContain('data-fanout-badge-lane="lane:e-fan"');
+    expect(html).toContain('data-fanout-badge-kind="independent"');
+    expect(html).toContain('title="打开批量审校台"');
+    expect(html).not.toContain('data-fanout-badge-alert');
+    expect(html).not.toContain('data-fanout-badge-dot');
+  });
+
+  it('uses the same-source kind when the fan-out inherits lineage', () => {
+    const html = render(runtime({ graph: concurrencyGraph(true) }));
+    expect(html).toContain('data-fanout-badge-kind="same-source"');
+  });
+
+  it('surfaces a takeover dot when a runtime item is waiting for the operator', () => {
+    const html = render(
+      runtime({
+        graph: concurrencyGraph(),
+        nodeItems: {
+          n1: [
+            { state: 'approved' },
+            { state: 'takeover' },
+            { state: 'takeover' },
+          ],
+        },
+      }),
+    );
+    expect(html).toContain('data-fanout-badge="×3"');
+    expect(html).toContain('data-fanout-badge-mode="runtime"');
+    expect(html).toContain('data-fanout-badge-alert="takeover"');
+    expect(html).toContain('data-fanout-badge-dot="takeover"');
+  });
+
+  it('click opens the concurrency console without selecting the card', async () => {
+    const onOpenConcurrency = vi.fn();
+    const onHoverLane = vi.fn();
+    const onSelectNode = vi.fn();
+    const outerClick = vi.fn();
+    const rt = runtime({ graph: concurrencyGraph(), onSelectNode });
+    const container = await mount(
+      <div onClick={outerClick}>
+        {React.createElement(StepCard, { id: 'n1', data: stepData(), selected: false } as never)}
+      </div>,
+      rt,
+      badgeContext(rt, { onOpenConcurrency, onHoverLane }),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenConcurrency).toHaveBeenCalledWith('n1');
+    expect(onSelectNode).not.toHaveBeenCalled();
+    // The badge stops the bubble so the card's selection click never fires.
+    expect(outerClick).not.toHaveBeenCalled();
+  });
+
+  it('hovering the badge lights its lineage family through onHoverLane', async () => {
+    const onOpenConcurrency = vi.fn();
+    const onHoverLane = vi.fn();
+    const rt = runtime({ graph: concurrencyGraph() });
+    const container = await mount(
+      React.createElement(StepCard, { id: 'n1', data: stepData(), selected: false } as never),
+      rt,
+      badgeContext(rt, { onOpenConcurrency, onHoverLane }),
+    );
+    const badge = container.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    });
+    expect(onHoverLane).toHaveBeenCalledWith('lane:e-fan');
+    onHoverLane.mockClear();
+    await act(async () => {
+      badge?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+    });
+    expect(onHoverLane).toHaveBeenCalledWith(null);
   });
 });
 

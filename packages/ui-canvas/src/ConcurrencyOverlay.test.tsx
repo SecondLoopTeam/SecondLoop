@@ -2,7 +2,12 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import type { ArtifactNode, BipartiteEdge, GraphIR, PortSpec, StepNode } from '@secondloop/core';
-import { ConcurrencyOverlay } from './ConcurrencyOverlay.js';
+import {
+  ARTIFACT_CARD_RADIUS,
+  ConcurrencyOverlay,
+  STEP_CARD_RADIUS,
+  deriveNodeConcurrencyBadges,
+} from './ConcurrencyOverlay.js';
 import type { FlowBox } from './ConcurrencyOverlay.js';
 
 function artifact(id: string, label: string): ArtifactNode {
@@ -52,31 +57,230 @@ const graph: GraphIR = {
 };
 
 const boxes: Record<string, FlowBox> = {
-  'list-videos': { id: 'list-videos', x: 0, y: 0, width: 120, height: 80 },
-  's-comments': { id: 's-comments', x: 200, y: 0, width: 180, height: 72 },
-  'out-comments': { id: 'out-comments', x: 440, y: 0, width: 120, height: 100 },
-  'list-topics': { id: 'list-topics', x: 0, y: 200, width: 120, height: 80 },
-  's-outline': { id: 's-outline', x: 200, y: 200, width: 180, height: 72 },
-  'out-outline': { id: 'out-outline', x: 440, y: 200, width: 120, height: 100 },
+  'list-videos': { id: 'list-videos', x: 0, y: 0, width: 120, height: 80, radius: ARTIFACT_CARD_RADIUS },
+  's-comments': { id: 's-comments', x: 200, y: 0, width: 180, height: 72, radius: STEP_CARD_RADIUS },
+  'out-comments': { id: 'out-comments', x: 440, y: 0, width: 120, height: 100, radius: ARTIFACT_CARD_RADIUS },
+  'list-topics': { id: 'list-topics', x: 0, y: 200, width: 120, height: 80, radius: ARTIFACT_CARD_RADIUS },
+  's-outline': { id: 's-outline', x: 200, y: 200, width: 180, height: 72, radius: STEP_CARD_RADIUS },
+  'out-outline': { id: 'out-outline', x: 440, y: 200, width: 120, height: 100, radius: ARTIFACT_CARD_RADIUS },
 };
 
+function parseStyle(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf(':');
+    if (idx < 0) continue;
+    const key = part
+      .slice(0, idx)
+      .trim()
+      .replace(/-([a-z])/gu, (_, char: string) => char.toUpperCase());
+    out[key] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+function styleFor(html: string, marker: string): Record<string, string> {
+  const match = new RegExp(
+    `<div[^>]*${marker.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}[^>]*style="([^"]*)"`,
+    'u',
+  ).exec(html);
+  if (match === null) throw new Error(`missing style for ${marker}`);
+  return parseStyle(match[1] ?? '');
+}
+
+function px(style: Record<string, string>, key: string): number {
+  const raw = style[key];
+  if (raw === undefined || !raw.endsWith('px')) throw new Error(`missing px ${key}: ${String(raw)}`);
+  return Number.parseFloat(raw);
+}
+
+function laneSegment(html: string, laneId: string): string {
+  const marker = `data-lane-id="${laneId}"`;
+  const start = html.indexOf(marker);
+  if (start < 0) throw new Error(`missing lane ${laneId}`);
+  const next = html.indexOf('data-lane-id="', start + marker.length);
+  return html.slice(start, next < 0 ? html.length : next);
+}
+
+function stackStyles(segment: string): Array<Record<string, string>> {
+  const out: Array<Record<string, string>> = [];
+  const pattern = /<div[^>]*data-stack-shadow="true"[^>]*style="([^"]*)"/gu;
+  for (const match of segment.matchAll(pattern)) {
+    out.push(parseStyle(match[1] ?? ''));
+  }
+  return out;
+}
+
 describe('ConcurrencyOverlay background', () => {
-  it('draws one dashed swimlane per lane with the design label and connectors', () => {
+  it('draws one solid swimlane per lane with the new header copy and no decorative connectors', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyOverlay layer="background" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
     );
     expect(html).toContain('data-concurrency-lane="same-source"');
     expect(html).toContain('data-concurrency-lane="independent"');
-    expect(html).toContain('🔗 同源续跑 · 沿用「20个视频」ID');
-    expect(html).toContain('◆ 独立并发 · 源自「5个新选题」');
-    expect(html).toContain('🔗 按原条目并发');
-    expect(html).toContain('按项并发');
-    expect(html).toContain('data-connector="fanout"');
-    expect(html).toContain('data-connector="parallel-tracks"');
-    expect(html).toContain('border-dashed');
+    expect(html).toContain('data-lane-swimlane="lane:e-same"');
+    expect(html).toContain('data-lane-swimlane="lane:e-indep"');
+    expect(html).toContain('同源续跑 · 沿用「20个视频」');
+    expect(html).toContain('按项并发 · 源自「5个新选题」');
+    expect(html).not.toContain('🔗');
+    expect(html).not.toContain('◆');
+    expect(html).toContain('title="同源续跑 · 沿用「20个视频」"');
+    expect(html).toContain('title="按项并发 · 源自「5个新选题」"');
+    expect(html).toContain('truncate');
+    expect(html).toContain('rounded-[20px]');
+    expect(html).not.toContain('border-dashed');
+    expect(html).not.toContain('data-connector');
+    expect(html).not.toContain('data-fanout-badge');
+    expect(html).not.toContain('data-concurrency-progress');
   });
 
-  it('lights the hovered lane label and adds the hover ring', () => {
+  it('excludes the upstream source card from the swimlane union and keeps breathing padding', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="background" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    const lane = styleFor(html, 'data-lane-swimlane="lane:e-same"');
+    const left = px(lane, 'left');
+    const top = px(lane, 'top');
+    const width = px(lane, 'width');
+    const height = px(lane, 'height');
+    const right = left + width;
+    const bottom = top + height;
+
+    const source = boxes['list-videos']!;
+    const step = boxes['s-comments']!;
+    const output = boxes['out-comments']!;
+    // The source list card sits outside the swimlane, which wraps only the step and outputs.
+    expect(left).toBeGreaterThan(source.x + source.width);
+    expect(left).toBe(step.x - 24);
+    expect(right).toBe(output.x + output.width + 24);
+    // Issue #126 padding: top 68 (>=52), left/right/bottom 24.
+    expect(step.y - top).toBe(68);
+    expect(step.y - top).toBeGreaterThanOrEqual(52);
+    expect(step.x - left).toBeGreaterThanOrEqual(24);
+    expect(right - (output.x + output.width)).toBeGreaterThanOrEqual(24);
+    expect(bottom - (output.y + output.height)).toBeGreaterThanOrEqual(24);
+    expect(px(lane, 'height')).toBe(bottom - top);
+  });
+
+  it('keeps MIN_SOURCE_GAP from sticking the lane to the source card', () => {
+    const tightBoxes: Record<string, FlowBox> = {
+      ...boxes,
+      // source right = 160, step left = 200: raw left 176 would be within 32px of the source.
+      'list-videos': { ...boxes['list-videos']!, x: 40, width: 120 },
+    };
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="background" graph={graph} boxes={tightBoxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    const lane = styleFor(html, 'data-lane-swimlane="lane:e-same"');
+    const left = px(lane, 'left');
+    const source = tightBoxes['list-videos']!;
+    const step = tightBoxes['s-comments']!;
+    expect(left).toBeGreaterThanOrEqual(source.x + source.width + 32);
+    expect(left).toBe(192);
+    expect(left).toBeLessThan(step.x);
+  });
+
+  it('excludes diff ghost outputs from the lane bounds and skips a ghost step lane', () => {
+    const ghostGraph: GraphIR = {
+      ...graph,
+      nodes: [...graph.nodes, artifact('out-ghost', '将删除的产物')],
+      edges: [
+        ...graph.edges,
+        edge({ id: 'e-ghost', source: 's-comments', target: 'out-ghost', direction: 'step_to_artifact', slot: 'out' }),
+      ],
+    };
+    const ghostBoxes: Record<string, FlowBox> = {
+      ...boxes,
+      'out-ghost': { id: 'out-ghost', x: 2000, y: 0, width: 300, height: 100, ghost: true },
+    };
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="background" graph={ghostGraph} boxes={ghostBoxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    const lane = styleFor(html, 'data-lane-swimlane="lane:e-same"');
+    const left = px(lane, 'left');
+    const width = px(lane, 'width');
+    // The ghost output sits at x=2000; the lane must stop at the real output's right + 24.
+    expect(left + width).toBe(584);
+    expect(left + width).toBeLessThan(2000);
+    expect(stackStyles(laneSegment(html, 'lane:e-same'))).toHaveLength(4);
+
+    const ghostStepBoxes: Record<string, FlowBox> = {
+      ...boxes,
+      's-comments': { ...boxes['s-comments']!, ghost: true },
+    };
+    const stepGhostHtml = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="background" graph={graph} boxes={ghostStepBoxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    expect(stepGhostHtml).not.toContain('data-lane-swimlane="lane:e-same"');
+    expect(stepGhostHtml).toContain('data-lane-swimlane="lane:e-indep"');
+  });
+
+  it('draws two card-matched paper stack layers per card with radii matching box.radius', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="background" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    const segment = laneSegment(html, 'lane:e-same');
+    const stacks = stackStyles(segment);
+    expect(stacks).toHaveLength(4);
+    expect(segment.match(/data-stack-layer="2"/gu)).toHaveLength(2);
+    expect(segment.match(/data-stack-layer="1"/gu)).toHaveLength(2);
+
+    // Step card (radius 24): back layer L=2 then front layer L=1, inset and shifted down.
+    const stepBack = stacks[0]!;
+    expect(px(stepBack, 'left')).toBe(200 + 2 * 2);
+    expect(px(stepBack, 'top')).toBe(0 + 4 * 2);
+    expect(px(stepBack, 'width')).toBe(180 - 4 * 2);
+    expect(px(stepBack, 'height')).toBe(72);
+    expect(px(stepBack, 'borderRadius')).toBe(24 - 2);
+
+    const stepFront = stacks[1]!;
+    expect(px(stepFront, 'left')).toBe(200 + 2);
+    expect(px(stepFront, 'top')).toBe(0 + 4);
+    expect(px(stepFront, 'width')).toBe(180 - 4);
+    expect(px(stepFront, 'borderRadius')).toBe(24 - 1);
+
+    // Artifact card (radius 6) keeps the smaller 6px-derived corners.
+    const artifactBack = stacks[2]!;
+    expect(px(artifactBack, 'left')).toBe(440 + 2 * 2);
+    expect(px(artifactBack, 'top')).toBe(0 + 4 * 2);
+    expect(px(artifactBack, 'width')).toBe(120 - 4 * 2);
+    expect(px(artifactBack, 'borderRadius')).toBe(6 - 2);
+    const artifactFront = stacks[3]!;
+    expect(px(artifactFront, 'borderRadius')).toBe(6 - 1);
+  });
+
+  it('uses flow coordinates when space="flow" and ignores the screen viewport transform', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay
+        layer="background"
+        space="flow"
+        graph={graph}
+        boxes={boxes}
+        viewport={{ x: 100, y: 50, zoom: 2 }}
+      />,
+    );
+    expect(html).toContain('data-overlay-space="flow"');
+    const lane = styleFor(html, 'data-lane-swimlane="lane:e-same"');
+    expect(px(lane, 'left')).toBe(176);
+    expect(px(lane, 'top')).toBe(-68);
+    expect(px(lane, 'width')).toBe(408);
+  });
+
+  it('marks read-only snapshots with data-overlay-readonly and calmer saturation', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay
+        layer="background"
+        graph={graph}
+        boxes={boxes}
+        viewport={{ x: 0, y: 0, zoom: 1 }}
+        readOnly
+      />,
+    );
+    expect(html).toContain('data-overlay-readonly="true"');
+    expect(html).toContain('saturate-[0.75]');
+  });
+
+  it('lights the hovered lane label and adds the family hover ring', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyOverlay
         layer="background"
@@ -87,8 +291,10 @@ describe('ConcurrencyOverlay background', () => {
       />,
     );
     expect(html).toContain('data-lane-family-lit="true"');
-    expect(html).toContain('ring-accent/40');
-    expect(html).toContain('data-connector-lit="true"');
+    expect(html).toContain('data-lane-hovered="true"');
+    expect(html).toContain('ring-same-solid/30');
+    expect(html).not.toContain('ring-accent/40');
+    expect(html).not.toContain('data-connector-lit');
   });
 
   it('lights the whole lineage family and its source card, not an independent sibling lane', () => {
@@ -128,51 +334,114 @@ describe('ConcurrencyOverlay background', () => {
 });
 
 describe('ConcurrencyOverlay foreground', () => {
-  it('shows ×N in design mode and runtime counts + aggregate progress with items', () => {
-    const design = renderToStaticMarkup(
+  it('no longer renders floating badges or progress boxes over the canvas', () => {
+    const html = renderToStaticMarkup(
       <ConcurrencyOverlay layer="foreground" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
     );
-    expect(design).toContain('data-fanout-badge="×N"');
-    expect(design).toContain('data-fanout-badge-mode="design"');
-    expect(design).not.toContain('data-concurrency-progress');
-
-    const runtime = renderToStaticMarkup(
-      <ConcurrencyOverlay
-        layer="foreground"
-        graph={graph}
-        boxes={boxes}
-        viewport={{ x: 0, y: 0, zoom: 1 }}
-        nodeItems={{
-          's-comments': [
-            ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
-            ...Array.from({ length: 4 }, () => ({ state: 'running' })),
-            ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
-            { state: 'takeover' },
-          ],
-        }}
-      />,
-    );
-    expect(runtime).toContain('data-fanout-badge="×20"');
-    expect(runtime).toContain('data-fanout-badge-mode="runtime"');
-    // The aggregate progress line is no longer a floating box over the canvas: it is inside
-    // the step card (see StepCard.concurrency.test), so the overlay draws badges only.
-    expect(runtime).not.toContain('data-concurrency-progress');
-    expect(design).not.toContain('data-source-highlight');
-    // The independent lane has no items yet, so it keeps the design-mode ×N.
-    expect(runtime).toContain('data-fanout-badge="×N"');
+    expect(html).not.toContain('data-fanout-badge');
+    expect(html).not.toContain('data-concurrency-progress');
+    expect(html).not.toContain('data-source-highlight');
+    expect(html).not.toContain('data-lane-highlight');
   });
 
-  it('applies the viewport transform to the badge positions', () => {
+  it('highlights the hovered family lanes and the out-of-lane source card with the viewport transform', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyOverlay
         layer="foreground"
         graph={graph}
         boxes={boxes}
         viewport={{ x: 100, y: 50, zoom: 2 }}
+        hoveredLaneId="lane:e-same"
       />,
     );
-    // step box right = (200 + 180) * 2 + 100 = 860; badge is offset +6.
-    expect(html).toContain('left:866px');
+    expect(html).not.toContain('data-fanout-badge');
+    expect(html).not.toContain('data-concurrency-progress');
+    expect(html).toContain('data-source-highlight="list-videos"');
+    expect(html).not.toContain('data-source-highlight="list-topics"');
+    expect(html).toContain('data-lane-highlight="lane:e-same"');
+    expect(html).not.toContain('data-lane-highlight="lane:e-indep"');
+
+    // step box: left (200*2+100)=500, top (0*2+50)=50, 360×144; ring adds 2px*zoom.
+    const stepRing = styleFor(html, 'data-lane-highlight="lane:e-same"');
+    expect(px(stepRing, 'left')).toBe(500 - 4);
+    expect(px(stepRing, 'top')).toBe(50 - 4);
+    expect(px(stepRing, 'width')).toBe(360 + 8);
+    expect(px(stepRing, 'height')).toBe(144 + 8);
+    expect(px(stepRing, 'borderRadius')).toBe(24 * 2 + 4);
+
+    // source box: left 100, top 50, 240×160; glow adds 3px*zoom.
+    const sourceGlow = styleFor(html, 'data-source-highlight="list-videos"');
+    expect(px(sourceGlow, 'left')).toBe(100 - 6);
+    expect(px(sourceGlow, 'top')).toBe(50 - 6);
+    expect(px(sourceGlow, 'width')).toBe(240 + 12);
+    expect(px(sourceGlow, 'height')).toBe(160 + 12);
+    expect(px(sourceGlow, 'borderRadius')).toBe(6 * 2 + 4);
+  });
+
+  it('does not ring the source or lanes without a hovered family', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay layer="foreground" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,
+    );
+    expect(html).not.toContain('data-source-highlight');
+    expect(html).not.toContain('data-lane-highlight');
+  });
+});
+
+describe('deriveNodeConcurrencyBadges', () => {
+  it('derives design-mode ×N badges for steps and outputs but never the source list', () => {
+    const badges = deriveNodeConcurrencyBadges(graph);
+    expect(Object.keys(badges).sort()).toEqual(['out-comments', 'out-outline', 's-comments', 's-outline']);
+    expect(badges['list-videos']).toBeUndefined();
+    expect(badges['list-topics']).toBeUndefined();
+    expect(badges['s-comments']).toMatchObject({
+      laneId: 'lane:e-same',
+      stepId: 's-comments',
+      kind: 'same-source',
+      mode: 'design',
+      text: '×N',
+      count: 0,
+      hasFailure: false,
+      hasTakeover: false,
+    });
+    expect(badges['out-comments']).toEqual(badges['s-comments']);
+    expect(badges['s-outline']).toMatchObject({
+      laneId: 'lane:e-indep',
+      kind: 'independent',
+      mode: 'design',
+      text: '×N',
+    });
+  });
+
+  it('switches to runtime ×<count> and reports failure/takeover flags', () => {
+    const items = [
+      ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
+      ...Array.from({ length: 4 }, () => ({ state: 'running' })),
+      ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
+      { state: 'takeover' },
+    ];
+    const badges = deriveNodeConcurrencyBadges(graph, { 's-comments': items });
+    expect(badges['s-comments']).toMatchObject({
+      mode: 'runtime',
+      text: '×20',
+      count: 20,
+      hasFailure: true,
+      hasTakeover: true,
+    });
+    // Outputs share their producing step's badge.
+    expect(badges['out-comments']).toEqual(badges['s-comments']);
+    // The independent lane has no items yet, so it stays design-mode ×N.
+    expect(badges['s-outline']).toMatchObject({ mode: 'design', text: '×N' });
+  });
+
+  it('omits ghost steps and ghost outputs from badge derivation', () => {
+    const ghostStep = deriveNodeConcurrencyBadges(graph, undefined, new Set(['s-comments']));
+    expect(ghostStep['s-comments']).toBeUndefined();
+    expect(ghostStep['out-comments']).toBeUndefined();
+    expect(ghostStep['s-outline']).toBeDefined();
+
+    const ghostOutput = deriveNodeConcurrencyBadges(graph, undefined, new Set(['out-comments']));
+    expect(ghostOutput['s-comments']).toBeDefined();
+    expect(ghostOutput['out-comments']).toBeUndefined();
   });
 });
 
@@ -182,8 +451,8 @@ describe('ConcurrencyOverlay foreground', () => {
  *
  * `step-fan1` and `step-fan2` name different immediate source lists (整理后清单 vs 合并表),
  * and the graph chains them through a whole-list step in between. Their run_items share
- * `lineage:videos`, so hovering either lane must light both swimlanes, both lineage arcs and
- * both immediate source cards; the independent lane (`lineage:independent-1`) stays dark.
+ * `lineage:videos`, so hovering either lane must light both swimlanes, both source cards
+ * and both lanes' foreground rings; the independent lane (`lineage:independent-1`) stays dark.
  */
 function v5Graph(): GraphIR {
   return {
@@ -263,8 +532,8 @@ describe('v5 lineage family hover', () => {
     expect(html).toMatch(/data-lane-id="lane:e-main1-fan1"[^>]*data-lane-family-lit="true"/u);
     expect(html).toMatch(/data-lane-id="lane:e-main2-fan2"[^>]*data-lane-family-lit="true"/u);
     expect(html).not.toMatch(/data-lane-id="lane:e-alt-fanx"[^>]*data-lane-family-lit/u);
-    // Both lanes' lineage arcs carry the lit flag.
-    expect(html.split('data-connector-lit="true"').length - 1).toBeGreaterThanOrEqual(4);
+    // Both family lane headers mark themselves hovered.
+    expect(html.split('data-lane-hovered="true"').length - 1).toBe(2);
   });
 
   it('groups by the runtime run_items lineage even when the graph chain would not merge them', () => {

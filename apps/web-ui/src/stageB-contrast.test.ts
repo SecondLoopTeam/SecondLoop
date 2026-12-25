@@ -61,9 +61,24 @@ describe('stage B dark token calibration', () => {
     ).toBeGreaterThanOrEqual(5);
   });
 
-  it('keeps the independent concurrency solid at #047857 with white ≥ 5:1', () => {
-    expect(token(dark, '--sl-independent-solid')).toBe('#047857');
-    expect(contrast('#ffffff', token(dark, '--sl-independent-solid'))).toBeGreaterThanOrEqual(5);
+  it('repaints the independent concurrency solid to Teal #0f766e in both themes with white ≥ 5:1', () => {
+    for (const [name, block] of [
+      ['light', light],
+      ['dark', dark],
+    ] as const) {
+      expect(token(block, '--sl-independent-solid'), name).toBe('#0f766e');
+      expect(contrast('#ffffff', token(block, '--sl-independent-solid')), name).toBeGreaterThanOrEqual(5);
+    }
+  });
+
+  it('paints same-source resume Indigo #4f46e5 in both themes with white ≥ 4.5:1', () => {
+    for (const [name, block] of [
+      ['light', light],
+      ['dark', dark],
+    ] as const) {
+      expect(token(block, '--sl-same-solid'), name).toBe('#4f46e5');
+      expect(contrast('#ffffff', token(block, '--sl-same-solid')), name).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it('maps the new tokens into the Tailwind theme', () => {
@@ -72,6 +87,10 @@ describe('stage B dark token calibration', () => {
     expect(css).toContain('--color-lane-same-bg: var(--sl-lane-same-bg);');
     expect(css).toContain('--color-lane-indep-bg: var(--sl-lane-indep-bg);');
     expect(css).toContain('--color-excluded-ink: var(--sl-excluded-ink);');
+    // Issue #126: the Indigo same-source family is a first-class Tailwind colour too.
+    expect(css).toContain('--color-same-solid: var(--sl-same-solid);');
+    expect(css).toContain('--color-same-ink: var(--sl-same-ink);');
+    expect(css).toContain('--color-same-soft: var(--sl-same-soft);');
   });
 });
 
@@ -95,6 +114,18 @@ describe('stage B legibility floors', () => {
     ] as const) {
       expect(
         contrast(token(block, '--sl-independent-ink'), token(block, '--sl-independent-soft')),
+        name,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('keeps the same-source Indigo ink readable on its soft ground in both themes', () => {
+    for (const [name, block] of [
+      ['light', light],
+      ['dark', dark],
+    ] as const) {
+      expect(
+        contrast(token(block, '--sl-same-ink'), token(block, '--sl-same-soft')),
         name,
       ).toBeGreaterThanOrEqual(4.5);
     }

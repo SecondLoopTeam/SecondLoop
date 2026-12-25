@@ -25,6 +25,15 @@ const overlay = readFileSync(
   new URL('../../../packages/ui-canvas/src/ConcurrencyOverlay.tsx', import.meta.url),
   'utf8',
 );
+const graphToFlow = readFileSync(
+  new URL('../../../packages/ui-canvas/src/graph-to-flow.ts', import.meta.url),
+  'utf8',
+);
+const runtimeEdge = readFileSync(
+  new URL('../../../packages/ui-canvas/src/RuntimeEdge.tsx', import.meta.url),
+  'utf8',
+);
+const styles = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
 const artifactCard = readFileSync(
   new URL('../../../packages/ui-canvas/src/ArtifactCard.tsx', import.meta.url),
   'utf8',
@@ -119,23 +128,95 @@ describe('canvas flat-tiled concurrency visuals', () => {
     expect(artifactCard).toContain('试跑预览');
   });
 
-  it('draws swimlanes, fan-out strands, parallel tracks, convergence and ×N badges', () => {
+  it('draws solid swimlanes, card-matched stacks and embedded badges without decorative strands', () => {
     expect(overlay).toContain('laneBadgeLabel');
-    expect(overlay).toContain('laneFanoutLabel');
-    expect(overlay).toContain('laneConvergenceLabel');
-    expect(overlay).toContain('fanoutStrandPaths');
-    expect(overlay).toContain('parallelTrackLines');
-    expect(overlay).toContain('convergenceStrandPaths');
     expect(overlay).toContain('itemCountBadge');
+    expect(overlay).toContain('ConcurrencyBadge');
+    expect(overlay).toContain('ConcurrencyBadgeContext');
+    expect(overlay).toContain('ConcurrencyHoverContext');
+    expect(overlay).toContain('useNodeConcurrencyBadge');
     expect(overlay).toContain('data-fanout-badge');
-    expect(overlay).toContain('border-dashed');
-    // The progress line lives inside the step card now, so the layout sizes can contain it.
+    expect(overlay).toContain('data-fanout-badge-mode');
+    expect(overlay).toContain('data-stack-shadow');
+    expect(overlay).toContain('data-stack-layer');
+    expect(overlay).toContain('data-lane-swimlane');
+    expect(overlay).toContain('data-overlay-readonly');
+    expect(overlay).toContain('data-lane-family-lit');
+    expect(overlay).toContain('data-lane-highlight');
+    expect(overlay).toContain('data-source-highlight');
+    // The old decorative second geometry is gone: no strand paths, parallel tracks or
+    // dashed connector boxes; the real RuntimeEdge carries every connection now.
+    expect(overlay).not.toContain('fanoutStrandPaths');
+    expect(overlay).not.toContain('parallelTrackLines');
+    expect(overlay).not.toContain('convergenceStrandPaths');
+    expect(overlay).not.toContain('stackOffset');
+    expect(overlay).not.toContain('data-connector');
+    expect(overlay).not.toContain('border-dashed');
+    expect(overlay).not.toContain('ring-accent/40');
+    expect(overlay).not.toContain('🔗');
+    expect(overlay).not.toContain('◆');
+    // The progress line lives inside the step card now, which also carries its badge.
     expect(stepCard).toContain('data-concurrency-progress');
     expect(stepCard).toContain('progressSummary');
+    expect(stepCard).toContain('ConcurrencyBadge');
     expect(overlay).not.toContain('data-concurrency-progress');
     // The swimlanes are painted inside the flow viewport, not under its opaque canvas layer.
     expect(canvas).toContain('ViewportPortal');
     expect(canvas).toContain('space="flow"');
+    // First-frame boxes use the real card widths/radii and tag diff ghosts.
+    expect(canvas).toContain('ARTIFACT_NODE_SIZE');
+    expect(canvas).toContain('STEP_NODE_SIZE');
+    expect(canvas).toContain('ARTIFACT_CARD_RADIUS');
+    expect(canvas).toContain('STEP_CARD_RADIUS');
+    expect(canvas).toContain('ghost: true');
+    expect(canvas).toContain('ConcurrencyBadgeContext.Provider');
+    expect(canvas).toContain('ConcurrencyHoverContext.Provider');
+  });
+
+  it('wires the real-edge concurrencyRole across graph-to-flow, RuntimeEdge and styles', () => {
+    expect(graphToFlow).toContain('concurrencyRole');
+    expect(graphToFlow).toContain('laneId');
+    expect(graphToFlow).toContain('edgeConcurrencyOf');
+    expect(graphToFlow).toContain('deriveConcurrencyLanes');
+    expect(graphToFlow).toContain("concurrencyRole: 'fanout'");
+    expect(graphToFlow).toContain("concurrencyRole: 'lane'");
+    expect(graphToFlow).toContain("concurrencyRole: 'converge'");
+
+    expect(runtimeEdge).toContain('data.concurrencyRole');
+    expect(runtimeEdge).toContain('data-edge-conc-role');
+    expect(runtimeEdge).toContain('data-edge-conc-kind');
+    expect(runtimeEdge).toContain('data-edge-conc-label');
+    expect(runtimeEdge).toContain('data-edge-conc-lit');
+    expect(runtimeEdge).toContain('slc-edge--conc-fanout');
+    expect(runtimeEdge).toContain('slc-edge--conc-lane');
+    expect(runtimeEdge).toContain('slc-edge--conc-converge');
+    expect(runtimeEdge).toContain('placeEdgePill');
+    expect(runtimeEdge).toContain('laneFanoutLabel');
+    expect(runtimeEdge).toContain('laneConvergenceLabel');
+    expect(runtimeEdge).toContain('ConcurrencyHoverContext');
+    expect(runtimeEdge).toContain('litLaneIds');
+
+    expect(styles).toContain('.slc-edge--conc-fanout');
+    expect(styles).toContain('.slc-edge--conc-lane');
+    expect(styles).toContain('.slc-edge--conc-converge');
+    expect(styles).toContain('var(--sl-conc-independent)');
+    expect(styles).toContain('var(--sl-conc-same)');
+    expect(styles).toContain('var(--sl-conc-converge)');
+  });
+
+  it('keeps the four batch review entry points intact', () => {
+    // 1) Top bar pending-review entry.
+    expect(topBar).toContain('data-pending-review-entry');
+    // 2) Right-hand drawer concurrency panel.
+    expect(panel).toContain('data-concurrency-panel');
+    // 3) The in-card ×N badge opens the batch console.
+    expect(overlay).toContain('data-fanout-badge');
+    expect(overlay).toContain('title="打开批量审校台"');
+    expect(overlay).toContain('onOpenConcurrency');
+    // 4) The deliverable artifact card review button.
+    expect(artifactCard).toContain('onOpenReview');
+    expect(artifactCard).toContain('全屏审校');
+    expect(artifactCard).toContain('审校');
   });
 });
 

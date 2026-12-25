@@ -3,9 +3,7 @@ import type { ArtifactNode, BipartiteEdge, GraphIR, PortSpec, StepNode } from '@
 import {
   STACK_LAYERS,
   aggregateItemProgress,
-  convergenceStrandPaths,
   deriveConcurrencyLanes,
-  fanoutStrandPaths,
   isRuntimeCount,
   itemCountBadge,
   laneBadgeLabel,
@@ -19,10 +17,8 @@ import {
   lineageIdsOfItems,
   lineageRootOfSource,
   normalizeItemState,
-  parallelTrackLines,
   progressSegments,
   progressSummary,
-  stackOffset,
 } from './concurrency.js';
 
 function artifact(id: string, label: string, cardinality: 'single' | 'list' = 'list'): ArtifactNode {
@@ -127,33 +123,22 @@ describe('deriveConcurrencyLanes', () => {
 });
 
 describe('lane labels', () => {
-  it('uses the design copy for both lane kinds', () => {
+  it('uses the Issue #126 copy for both lane kinds and the edge micro-labels', () => {
     expect(laneBadgeLabel({ kind: 'same-source', sourceLabel: '20个视频' })).toBe(
-      '🔗 同源续跑 · 沿用「20个视频」ID',
+      '同源续跑 · 沿用「20个视频」',
     );
     expect(laneBadgeLabel({ kind: 'independent', sourceLabel: '5个新选题' })).toBe(
-      '◆ 独立并发 · 源自「5个新选题」',
+      '按项并发 · 源自「5个新选题」',
     );
-    expect(laneFanoutLabel({ kind: 'same-source' })).toBe('🔗 按原条目并发');
+    expect(laneFanoutLabel({ kind: 'same-source' })).toBe('同源续跑');
     expect(laneFanoutLabel({ kind: 'independent' })).toBe('按项并发');
-    expect(laneConvergenceLabel()).toBe('整表汇总');
+    expect(laneConvergenceLabel()).toBe('汇总');
   });
 });
 
-describe('stack offsets and connectors', () => {
-  it('offsets stacked cards 4px per layer and caps at the design layer count', () => {
-    expect(stackOffset(0)).toEqual({ x: 0, y: 0 });
-    expect(stackOffset(1)).toEqual({ x: 4, y: 4 });
-    expect(stackOffset(2)).toEqual({ x: 8, y: 8 });
+describe('paper stack layers', () => {
+  it('keeps the two card-matched stack layers', () => {
     expect(STACK_LAYERS).toBe(2);
-  });
-
-  it('draws a strand per branch for fan-out, convergence and parallel tracks', () => {
-    expect(fanoutStrandPaths(4, 56, 88)).toHaveLength(4);
-    expect(fanoutStrandPaths(4, 56, 88)[0]).toMatch(/^M0 44 C/u);
-    expect(convergenceStrandPaths(3, 60, 96)).toHaveLength(3);
-    expect(parallelTrackLines(4, 24, 56)).toHaveLength(4);
-    expect(parallelTrackLines(4, 24, 56)[1]?.y1).toBeCloseTo(56 * (0.18 + (1 / 3) * 0.64));
   });
 });
 
