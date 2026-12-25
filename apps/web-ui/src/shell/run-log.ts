@@ -205,7 +205,7 @@ export function buildRunLog(
         const row = openRows[i];
         if (row === undefined) continue;
         if (toolCallId !== undefined) {
-          if (row.callId === toolCallId) {
+          if (row.callId === toolCallId && (toolName === 'tool' || row.tool === toolName)) {
             openIndex = i;
             break;
           }

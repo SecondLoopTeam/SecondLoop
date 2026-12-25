@@ -1594,6 +1594,17 @@ describe('browser_scroll end action summary', () => {
     return { gateway, token, events };
   }
 
+  it('keeps interrupted displacement and pairs concurrent calls with the same RPC id', async () => {
+    const { gateway, token, events } = setup({
+      status: 'not_scrollable', reason: 'target_detached', moved: true, delta: 200,
+    });
+    await Promise.all(['down', 'up'].map((direction) =>
+      callTool(gateway, token, 'browser_scroll', { direction })));
+    const ends = events.filter((event) => event.phase === 'end');
+    expect(new Set(ends.map((event) => event.toolCallId)).size).toBe(2);
+    for (const end of ends) expect(end.detail).toMatch(/位移 200px.*脱离/u);
+  });
+
   it('reports the real displacement when the scroll moved', async () => {
     const { gateway, token, events } = setup({
       url: 'https://example.com/list',

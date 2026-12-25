@@ -82,9 +82,15 @@ export function browserImage(): string {
  */
 export async function probeBrowserDocker(): Promise<DockerProbe> {
   const probe = await probeDocker();
-  if (!probe.available || probe.engine === undefined) return probe;
+  // An explicitly selected image makes this a requested contract run, never a silent skip.
+  const required = Boolean(process.env.SECONDLOOP_BROWSER_IMAGE);
+  if (!probe.available || probe.engine === undefined) {
+    if (required) throw new Error(probe.reason);
+    return probe;
+  }
   const imageReady = await probe.engine.imageExists(browserImage()).catch(() => false);
   if (!imageReady) {
+    if (required) throw new Error(`Required browser image unavailable: ${browserImage()}`);
     return {
       ...probe,
       available: false,

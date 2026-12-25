@@ -12,7 +12,7 @@ describe('formatScrollLog', () => {
       { direction: 'bottom', maxScrolls: 3 },
       {
         status: 'ok',
-        target: { label: 'div' },
+        target: { label: 'div', ordinal: 31 },
         before: 0,
         after: 600,
         delta: 600,
@@ -21,12 +21,14 @@ describe('formatScrollLog', () => {
         atTop: false,
         atBottom: false,
         steps: [
-          { index: 0, before: 0, after: 300, delta: 300 },
+          { index: 0, before: 0, after: 300, delta: 300, amount: 300, remaining: 700, atTop: false, atBottom: false, reason: 'moved' },
           { index: 1, before: 300, after: 600, delta: 300 },
         ],
       },
     );
     expect(line).toContain('maxScrolls=3');
+    expect(line).toContain('ordinal=31');
+    expect(line).toContain('step[0] amount=300 remaining=700 atTop=false atBottom=false reason=moved');
     expect(line).toContain('steps=0:0->300(+300);1:300->600(+300)');
     expect(line).toContain('delta=600');
   });

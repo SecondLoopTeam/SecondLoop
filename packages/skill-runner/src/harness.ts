@@ -518,10 +518,11 @@ export function formatScrollLog(args: unknown, record: Record<string, unknown>):
     typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : undefined;
   const parts: string[] = [
     `dir=${scrollLogToken(direction)}`,
-    `amount=${num(amount) ?? 'auto'}`,
+    `amount=${num((record.steps as { amount?: number }[] | undefined)?.[0]?.amount) ?? num(amount) ?? '0'}`,
     ...(num(maxScrolls) === undefined ? [] : [`maxScrolls=${num(maxScrolls) ?? ''}`]),
     `selector=${typeof selectorArg === 'string' && selectorArg.trim() !== '' ? 'yes' : 'no'}`,
     `target=${scrollLogTarget(target)}`,
+    `ordinal=${num((record.target as { ordinal?: number } | undefined)?.ordinal) ?? '0'}`,
     `status=${scrollLogToken(record.status)}`,
   ];
   const before = num(record.before);
@@ -550,6 +551,10 @@ export function formatScrollLog(args: unknown, record: Record<string, unknown>):
       })
       .join(';');
     parts.push(`steps=${encoded}`);
+    for (const step of steps) {
+      if (num(step.amount) === undefined) continue;
+      parts.push(`step[${num(step.index)}] amount=${num(step.amount)} remaining=${num(step.remaining)} atTop=${step.atTop === true} atBottom=${step.atBottom === true} reason=${scrollLogToken(step.reason)}`);
+    }
   }
   return parts.join(' ');
 }
@@ -619,7 +624,6 @@ async function computeStepObservation(params: {
         if (typeof record.visibleSummary === 'string') {
           observation.visibleSummary = record.visibleSummary;
         }
-        logScrollOutcome(params.args, record);
       }
     }
   }
@@ -1154,6 +1158,13 @@ export class SkillHarness {
       // result-state guard must live. It records the result fingerprint (or error) and, when
       // the streak trips, either soft-pauses for a decision or falls back to a hard stop.
       afterToolCall: async (context) => {
+        if (bareToolName(context.toolCall.name) === 'browser_scroll' && !context.isError) {
+          try {
+            logScrollOutcome(context.args, JSON.parse(resultTextOf(context.result)));
+          } catch {
+            // An unstructured legacy response has no measurements to persist.
+          }
+        }
         if (guard.stalled) return { terminate: true };
         const stepKey = batchKeyFor(context.assistantMessage);
         const name = context.toolCall.name;

@@ -402,6 +402,7 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     host.getRootNode = () => doc;
     doc.documentElement.append(host);
     doc.activeElement = host;
+    doc.elementFromPoint = () => host;
     installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
     const result = resolve({ direction: 'down' });
     expect(result.status).toBe('ok');
@@ -417,7 +418,7 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     doc.documentElement.append(clickBox);
     installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
     doc.activeElement = focusBox;
-    doc.elementFromPoint = () => clickBox;
+    doc.elementFromPoint = (x) => x < 200 ? focusBox : clickBox;
     const result = resolve({ direction: 'down', interactionPoint: { x: 400, y: 300 } });
     expect(result.status).toBe('ambiguous_scroll_containers');
     expect((result.candidates ?? []).length).toBeGreaterThanOrEqual(2);
@@ -562,7 +563,7 @@ describe('no selector — window, focus/point disambiguation, bounded probe', ()
     }
     installWindow(doc, { scrollHeight: 500, viewportHeight: 500 });
     const result = resolve({ direction: 'down', selector: 'no-such-node' });
-    expect(result.status).toBe('not_scrollable');
+    expect(result.status).toBe('selector_not_found');
     expect(result.reason).toBe('traversal_budget_exhausted');
   });
 });

@@ -436,5 +436,7 @@ describe('deriveNodeStreams — concurrent duplicate call id', () => {
     const click = tools.find((t) => t.name === 'browser_click');
     expect(scroll?.detail).toBe('向下滚动页面');
     expect(click?.detail).toBe('点击按钮');
+    expect(click?.status).toBe('running');
+    expect(scroll?.status).toBe('succeeded');
   });
 });

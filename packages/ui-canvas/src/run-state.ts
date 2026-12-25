@@ -349,17 +349,20 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
       const endDetail = readString(event.payload, ['detail']);
       // Guard against a concurrent duplicate call id: only sync when exactly one running tool
       // carries this id, so a mixed same-id dispatch can never cross-write another tool's detail.
-      const sameIdCount = stream.tools.filter((tool) => tool.id === id).length;
+      const name = readString(event.payload, ['toolName', 'name', 'tool']);
+      const running = stream.tools.filter((tool) => tool.id === id && tool.status === 'running');
+      const matches = running.filter((tool) => name === undefined || tool.name === name);
+      if (matches.length !== 1) return base;
       return {
         ...base,
         tools: stream.tools.map((tool) => {
-          if (tool.id !== id) return tool;
+          if (tool !== matches[0]) return tool;
           const isScroll =
             tool.name === 'browser_scroll' || tool.name.endsWith('__browser_scroll');
           return {
             ...tool,
             status,
-            ...(isScroll && sameIdCount === 1 && endDetail !== undefined ? { detail: endDetail } : {}),
+            ...(isScroll && running.length === 1 && endDetail !== undefined ? { detail: endDetail } : {}),
           };
         }),
       };

@@ -34,6 +34,7 @@ import {
 } from '@secondloop/core';
 import type { EgressPolicySnapshot } from './egress-protocol.js';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
+import { scrollStatusMessage } from './browser-scroll-target.js';
 import { scrubRunText } from './secret-registry.js';
 import { workspaceObjectKey } from './storage.js';
 import type {
@@ -1720,6 +1721,14 @@ function scrollEndDetailFromResultText(text: string, fallback: string): string |
   const r = parsed as Record<string, unknown>;
   const clip = (value: string): string => (value.length > 120 ? `${value.slice(0, 120)}…` : value);
   const status = typeof r.status === 'string' ? r.status : undefined;
+  if (r.reason === 'target_detached' || r.reason === 'no_displacement') {
+    return scrollStatusMessage('not_scrollable', {
+      reason: r.reason, moved: r.moved === true, delta: typeof r.delta === 'number' ? r.delta : undefined,
+    });
+  }
+  if (r.reason === 'detection_budget_exhausted' || r.reason === 'traversal_budget_exhausted') {
+    return '探测已达上限，无法确认滚动目标，本次未滚动';
+  }
   if (status !== undefined && status !== 'ok') {
     // Keep the operator-facing line free of the raw selector / candidate anchors / page text:
     // those stay in the model-facing `message` inside the tool result, never in the log.
@@ -2247,6 +2256,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   }
 
   const sessions = new Map<string, GatewaySession>();
+  const liveToolIds = new Set<string>();
   const creating = new Map<string, Promise<GatewaySession>>();
   /** Cancels a create still queued for a concurrency slot when its job is released/aborted. */
   const creatingAborts = new Map<string, AbortController>();
@@ -5682,7 +5692,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         typeof params.arguments === 'object' && params.arguments !== null
           ? (params.arguments as Record<string, unknown>)
           : {};
-      const toolCallId = typeof id === 'string' ? id : String(id);
+      // JSON-RPC ids are client-local. Concurrent clients may use the same number.
+      const toolCallId = liveToolIds.has(String(id)) ? randomUUID() : String(id);
+      liveToolIds.add(toolCallId);
       try {
         const result = await executeTool(toolName, toolArgs, claims, toolCallId);
         return { jsonrpc: '2.0', id, result };
@@ -5696,6 +5708,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             isError: true,
           },
         };
+      } finally {
+        liveToolIds.delete(toolCallId);
       }
     }
     return {

@@ -193,6 +193,16 @@ describe('buildRunLog — vision downgrade (Issue #25 Cap1)', () => {
 });
 
 describe('buildRunLog — browser_scroll result summary (Live Watch)', () => {
+  it('keeps an interrupted scroll on its own row when another tool reuses the id', () => {
+    const log = buildRunLog([
+      event(1, 'tool_start', { toolCallId: '1', toolName: 'browser_scroll' }),
+      event(2, 'tool_start', { toolCallId: '1', toolName: 'browser_click' }),
+      event(3, 'tool_end', { toolCallId: '1', toolName: 'browser_scroll', detail: '实际位移 200px，目标已脱离' }),
+    ], 'n1');
+    expect(log[0]?.detailZh).toContain('200px');
+    expect(log[1]?.detailZh).toBeUndefined();
+  });
+
   it('shows the real displacement of a successful scroll on the ok row', () => {
     const log = buildRunLog(
       [
