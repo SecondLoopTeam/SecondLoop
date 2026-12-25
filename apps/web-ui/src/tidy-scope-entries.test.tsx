@@ -898,3 +898,33 @@ describe('first-screen / import auto tidy (Issue #120 §4)', () => {
     expect(h.canvasProps.current?.['layoutAnimationKey'] as number).toBeGreaterThan(0);
   });
 });
+
+describe('selection tidy ignores deleted-node residue (Issue #120 P2-4)', () => {
+  it('drops ghost ids from the saved positions and does not treat them as obstacles', async () => {
+    const graph = h.makeGraph();
+    const before = { a: { x: 0, y: 0 }, s1: { x: 324, y: 0 }, b: { x: 604, y: 0 } };
+    h.server.graphs.set('g1', {
+      graph,
+      blackboard: h.emptyBoard(),
+      positions: { ...before, ghost: { x: 900, y: 900 } },
+      revision: 1,
+      canUndo: true,
+      canRedo: false,
+    });
+    const container = await mountApp();
+    await selectNodes(container);
+    await click(buttonByText(container, '整理所选'));
+    await flushTasks();
+
+    expect(h.saveCalls).toHaveLength(1);
+    const saved = h.saveCalls[0]?.['positions'] as CanvasPositions;
+    expect(saved['ghost']).toBeUndefined();
+    const expected = await layoutSelection({
+      graph,
+      selectedNodeIds: ['a', 's1'],
+      positions: before,
+      nodeSizes: resolveNodeSizes(graph.nodes, new Map()),
+    });
+    expect(saved).toEqual(expected);
+  });
+});

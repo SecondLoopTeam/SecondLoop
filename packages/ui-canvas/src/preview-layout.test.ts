@@ -332,3 +332,17 @@ describe('tidyPreviewLayout full', () => {
     assertNoOverlap(layout.positions, Object.fromEntries(sizes));
   });
 });
+
+describe('positionsForApply ghost filtering (Tester P2)', () => {
+  it('drops ids absent from the result graph when a keep-set is supplied', () => {
+    const layout = {
+      basePositions: { a: { x: 0, y: 0 } },
+      baseViewport: { x: 0, y: 0, zoom: 1 },
+      positions: { a: { x: 1, y: 2 }, ghost: { x: 9, y: 9 } },
+      layoutDirty: true,
+    };
+    expect(positionsForApply(layout, new Set(['a']))).toEqual({ a: { x: 1, y: 2 } });
+    // Without a filter the raw composite (including ghosts) is returned as before.
+    expect(positionsForApply(layout)).toEqual(layout.positions);
+  });
+});

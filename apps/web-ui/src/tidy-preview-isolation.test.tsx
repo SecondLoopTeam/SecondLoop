@@ -147,6 +147,10 @@ const h = vi.hoisted(() => {
     dryRunCalls: [] as Array<Record<string, unknown>>,
     mutateCalls: [] as Array<Record<string, unknown>>,
     saveCalls: [] as Array<Record<string, unknown>>,
+    actualTidyPreview: null as unknown as (
+      arg: Parameters<typeof import('@secondloop/ui-canvas').tidyPreviewLayout>[0],
+    ) => Promise<import('@secondloop/ui-canvas').PreviewLayout>,
+    tidyPreview: vi.fn(),
     getWorkbench: vi.fn(async () => ({
       graph: server.current.graph,
       blackboard: server.current.blackboard,
@@ -268,6 +272,10 @@ vi.mock('./api.js', async (importOriginal) => {
 vi.mock('@secondloop/ui-canvas', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@secondloop/ui-canvas')>();
   const react = await import('react');
+  h.actualTidyPreview = actual.tidyPreviewLayout;
+  h.tidyPreview.mockImplementation((arg: Parameters<typeof actual.tidyPreviewLayout>[0]) =>
+    h.actualTidyPreview(arg),
+  );
   const Canvas = react.forwardRef((props: Record<string, unknown>, ref: unknown) => {
     h.canvasProps.current = props;
     react.useImperativeHandle(ref as never, () => ({
@@ -291,9 +299,27 @@ vi.mock('@secondloop/ui-canvas', async (importOriginal) => {
         },
         'open-step-edit',
       ),
+      react.createElement(
+        'button',
+        {
+          type: 'button',
+          'data-test-connect': 'true',
+          onClick: () =>
+            (props['onConnectEdge'] as
+              | ((source: string, target: string, slot: string, fanout: 'element' | 'whole') => void)
+              | undefined)?.('a', 's1', 'source', 'whole'),
+        },
+        'connect',
+      ),
     );
   });
-  return { ...actual, Canvas };
+  return {
+    ...actual,
+    Canvas,
+    tidyPreviewLayout: (
+      arg: Parameters<typeof actual.tidyPreviewLayout>[0],
+    ): Promise<import('@secondloop/ui-canvas').PreviewLayout> => h.tidyPreview(arg),
+  };
 });
 
 vi.mock('./shell/WorkflowAgentPanel.js', async () => {
@@ -315,6 +341,18 @@ vi.mock('./shell/WorkflowAgentPanel.js', async () => {
                 | undefined)?.('proposal-1', h.proposeMutations, '调整工作流', []),
           },
           'propose',
+        ),
+        react.createElement(
+          'button',
+          {
+            type: 'button',
+            'data-test-proposal-arrived': 'true',
+            onClick: () =>
+              (props['onProposalArrived'] as
+                | ((id: string, superseded: readonly string[]) => void)
+                | undefined)?.('proposal-2', ['proposal-1']),
+          },
+          'proposal-arrived',
         ),
       );
     },
@@ -377,6 +415,10 @@ beforeEach(() => {
     };
   });
   h.mutateWorkbench.mockClear();
+  h.tidyPreview.mockReset();
+  h.tidyPreview.mockImplementation((arg: Parameters<typeof h.actualTidyPreview>[0]) =>
+    h.actualTidyPreview(arg),
+  );
 });
 
 async function flushTasks(): Promise<void> {
@@ -560,5 +602,208 @@ describe('preview layout isolation (Issue #120 §2)', () => {
     expect(h.canvasProps.current!['positions']).toEqual(preHold);
     expect(h.setViewportCalls.at(-1)).toEqual(baseViewport);
     expect(h.canvasProps.current!['suppressAutoRelax']).toBe(false);
+  });
+});
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+describe('preview opening window and stale tidy guards (Issue #120 P1-1/P1-2)', () => {
+  it('keeps drag/tidy inside the opening window in memory with zero PUT and no 409 (P1-1)', async () => {
+    const container = await mountApp();
+    const dragged = {
+      a: { x: 10, y: 20 },
+      s1: { x: 350, y: 20 },
+      b: { x: 640, y: 20 },
+    };
+    // A drag is still debouncing when the preview starts opening.
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+    // Hold the dry-run so the machine stays in `previewing` for the window.
+    const gate = deferred<void>();
+    const originalDry = h.mutateWorkbench.getMockImplementation()!;
+    h.mutateWorkbench.mockImplementationOnce(async (request: Record<string, unknown>) => {
+      if (request['dryRun'] === true) await gate.promise;
+      return originalDry(request);
+    });
+
+    await click(container.querySelector<HTMLButtonElement>('[data-test-propose]') ?? undefined);
+    await flushTasks();
+    // beginPreviewHold flushed the pre-preview drag exactly once.
+    expect(h.saveCalls).toHaveLength(1);
+    expect(h.saveCalls[0]?.['pushUndo']).toBe(false);
+    expect(h.saveCalls[0]?.['positions']).toEqual(dragged);
+    expect(h.dryRunCalls).toHaveLength(0);
+
+    // Opening window: drag again and run tidy; neither may start a debounce or PUT.
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)({
+        ...dragged,
+        a: { x: 55, y: 66 },
+      });
+    });
+    await click(buttonByText(container, '整理画布'));
+    expect(h.saveCalls).toHaveLength(1);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(h.saveCalls).toHaveLength(1);
+
+    await act(async () => {
+      gate.resolve();
+    });
+    await flushTasks();
+    expect(h.dryRunCalls).toHaveLength(1);
+    expect(container.textContent).toContain('应用到画布');
+    // The old debounce still must not fire after the preview opened.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(h.saveCalls).toHaveLength(1);
+    expect(container.textContent).not.toContain('版本冲突');
+  });
+
+  it('discard during an in-flight preview tidy is not overwritten by the late result (P1-2)', async () => {
+    const container = await mountApp();
+    const basePositions = { ...h.server.current.positions };
+    await enterPreview(container);
+    expect(container.textContent).toContain('应用到画布');
+
+    const gate = deferred<void>();
+    h.tidyPreview.mockImplementationOnce(async (arg) => {
+      await gate.promise;
+      return h.actualTidyPreview(arg);
+    });
+    await click(buttonByText(container, '整理画布'));
+    await flushTasks();
+    expect(container.textContent).toContain('应用到画布');
+
+    // Discard before the slow tidy returns.
+    await click(buttonByText(container, '放弃'));
+    await flushTasks();
+    expect(container.textContent).not.toContain('应用到画布');
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+
+    // Late tidy must not resurrect the preview layout over the discard.
+    await act(async () => {
+      gate.resolve();
+    });
+    await flushTasks();
+    expect(container.textContent).not.toContain('应用到画布');
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+    expect(h.saveCalls).toHaveLength(0);
+  });
+
+  it('apply during an in-flight preview tidy keeps the applied canvas (P1-2)', async () => {
+    const container = await mountApp();
+    await enterPreview(container);
+
+    const gate = deferred<void>();
+    h.tidyPreview.mockImplementationOnce(async (arg) => {
+      await gate.promise;
+      return h.actualTidyPreview(arg);
+    });
+    await click(buttonByText(container, '整理画布'));
+    await flushTasks();
+
+    // Apply before the slow tidy returns.
+    await click(buttonByText(container, '应用到画布'));
+    await flushTasks();
+    expect(h.mutateCalls).toHaveLength(1);
+    expect(container.textContent).not.toContain('应用到画布');
+    const appliedPositions = h.canvasProps.current!['positions'] as CanvasPositions;
+    expect(appliedPositions['s2']).toBeDefined();
+
+    const savesAfterApply = h.saveCalls.length;
+    await act(async () => {
+      gate.resolve();
+    });
+    await flushTasks();
+    // The late tidy result is discarded; the applied layout stays put.
+    expect(h.canvasProps.current!['positions']).toEqual(appliedPositions);
+    expect(h.saveCalls).toHaveLength(savesAfterApply);
+  });
+
+  it('a drag inside the debounce window cannot overwrite a direct apply (P1-3)', async () => {
+    const container = await mountApp();
+    const dragged = {
+      a: { x: 15, y: 25 },
+      s1: { x: 360, y: 25 },
+      b: { x: 650, y: 25 },
+    };
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+    // Structural gesture (connect) within the 500ms debounce: applyMutationsDirect.
+    await click(container.querySelector<HTMLButtonElement>('[data-test-connect]') ?? undefined);
+    await flushTasks();
+    expect(h.mutateCalls.length).toBeGreaterThanOrEqual(1);
+    const afterApply = h.canvasProps.current!['positions'] as CanvasPositions;
+    expect(afterApply['a']).toEqual(dragged.a);
+
+    // The old debounce was dropped; nothing fires 500ms later to overwrite the apply.
+    const savesAfterApply = h.saveCalls.length;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(h.saveCalls).toHaveLength(savesAfterApply);
+    expect((h.canvasProps.current!['positions'] as CanvasPositions)['a']).toEqual(dragged.a);
+  });
+});
+
+describe('handleProposalArrived convergence and supersede (Tester P1)', () => {
+  it('converges an in-flight debounce when a streaming proposal arrives', async () => {
+    const container = await mountApp();
+    const dragged = {
+      a: { x: 7, y: 8 },
+      s1: { x: 330, y: 8 },
+      b: { x: 610, y: 8 },
+    };
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(dragged);
+    });
+    await click(
+      container.querySelector<HTMLButtonElement>('[data-test-proposal-arrived]') ?? undefined,
+    );
+    await flushTasks();
+    expect(h.saveCalls).toHaveLength(1);
+    expect(h.saveCalls[0]?.['pushUndo']).toBe(false);
+    expect(h.saveCalls[0]?.['positions']).toEqual(dragged);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(h.saveCalls).toHaveLength(1);
+  });
+
+  it('restores the base layout when a newer proposal supersedes the open preview', async () => {
+    const container = await mountApp();
+    const basePositions = { ...h.server.current.positions };
+    await enterPreview(container);
+    const previewPositions = h.canvasProps.current!['positions'] as CanvasPositions;
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)({
+        ...previewPositions,
+        a: { x: 900, y: 900 },
+      });
+    });
+    expect((h.canvasProps.current!['positions'] as CanvasPositions)['a']).toEqual({
+      x: 900,
+      y: 900,
+    });
+
+    await click(
+      container.querySelector<HTMLButtonElement>('[data-test-proposal-arrived]') ?? undefined,
+    );
+    await flushTasks();
+    // The superseded preview is cancelled and the pre-preview coordinates come back.
+    expect(container.textContent).not.toContain('应用到画布');
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+    expect(h.saveCalls).toHaveLength(0);
   });
 });

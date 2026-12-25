@@ -497,6 +497,26 @@ function cloneCanvasPositions(positions: CanvasPositions): CanvasPositions {
   return copy;
 }
 
+/** Coordinates restricted to the nodes the graph still contains (drops deleted-node ghosts). */
+function positionsForGraphNodes(
+  positions: CanvasPositions,
+  graph: GraphIR,
+): CanvasPositions {
+  const keep = new Set(graph.nodes.map((node) => node.id));
+  const picked: CanvasPositions = {};
+  for (const [id, point] of Object.entries(positions)) {
+    if (keep.has(id)) picked[id] = { x: point.x, y: point.y };
+  }
+  return picked;
+}
+
+/** A legacy undo/redo snapshot with no positions comes back as `{}`; keep the canvas as-is. */
+function nonEmptyPositions(
+  positions: CanvasPositions | undefined,
+): CanvasPositions | undefined {
+  return positions !== undefined && Object.keys(positions).length > 0 ? positions : undefined;
+}
+
 function isValidCanvasPoint(point: { x: number; y: number } | undefined): boolean {
   return point !== undefined && Number.isFinite(point.x) && Number.isFinite(point.y);
 }
@@ -1059,9 +1079,50 @@ export function App() {
     layoutHoldRef.current = next;
     setLayoutHoldState(next);
   }, []);
-  const previewActive = preview.preview !== null || layoutHold !== null;
-  const previewActiveRef = useRef(previewActive);
-  previewActiveRef.current = previewActive;
+  /**
+   * Synchronous "a preview is opening" flag, covering the window between an entry point
+   * (`propose` / the #82 `handleStepEditPreviewBegin`) and the layout snapshot landing.
+   *
+   * Dragging, tidying or `autoRelax` in that window used to start the 500ms debounce (or a
+   * direct tidy save) because `preview.preview`/`layoutHold` were still null, so a PUT fired
+   * after the preview opened and bumped the revision into a 409 (Issue #120 P1-1). The flag
+   * is set synchronously before the first await and folded into `previewActive`, so layout
+   * edits stay in memory for the whole window.
+   */
+  const previewOpeningRef = useRef(false);
+  const [previewOpening, setPreviewOpeningState] = useState(false);
+  const computePreviewActive = useCallback(
+    (): boolean =>
+      previewRef.current.preview !== null ||
+      layoutHoldRef.current !== null ||
+      previewLayoutRef.current !== null ||
+      previewOpeningRef.current,
+    [],
+  );
+  const setPreviewOpening = useCallback(
+    (open: boolean) => {
+      previewOpeningRef.current = open;
+      setPreviewOpeningState(open);
+      previewActiveRef.current = computePreviewActive();
+    },
+    [computePreviewActive],
+  );
+  /**
+   * Invalidates an in-flight preview tidy whose result would otherwise land after the preview
+   * was applied, discarded or undone — leaving the canvas stuck on stale composite coordinates
+   * (Issue #120 P1-2). Bumped on every preview-session boundary.
+   */
+  const previewTidyGenerationRef = useRef(0);
+  const bumpPreviewTidyGeneration = useCallback(() => {
+    previewTidyGenerationRef.current += 1;
+  }, []);
+  const previewActive = preview.preview !== null || layoutHold !== null || previewOpening;
+  const previewActiveRef = useRef(false);
+  previewActiveRef.current =
+    preview.preview !== null ||
+    layoutHold !== null ||
+    previewLayoutRef.current !== null ||
+    previewOpeningRef.current;
   /** Fallback viewport when the canvas handle is unavailable (tests / first frame). */
   const lastViewportRef = useRef<PreviewViewport>({ x: 0, y: 0, zoom: 1 });
 
@@ -1319,6 +1380,9 @@ export function App() {
   const renameNonceRef = useRef(0);
   const [tidying, setTidying] = useState(false);
   const tidyingRef = useRef(false);
+  /** True while a first-screen/import auto-tidy is laying out and saving; suppresses the
+   * Canvas `autoRelax` so the two never race a duplicate save (Issue #120 P2-9). */
+  const [autoTidying, setAutoTidying] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
   /** Synchronous lock for the first-node write so a double click creates only one workflow. */
   const starterNodeBusyRef = useRef(false);
@@ -1443,6 +1507,12 @@ export function App() {
   const [activeGraphId, setActiveGraphId] = useState<string | null>(() =>
     newDraftRef.current ? null : readGraphIdFromUrl(),
   );
+  // P2-5: a pending focus-bounds request belongs to the graph it was computed for. Switching
+  // workflows (and a reload that remounts the Canvas) clears it so stale coordinates never
+  // override the new graph's fitView.
+  useEffect(() => {
+    setFocusBounds(null);
+  }, [activeGraphId]);
   /**
    * Single source of truth for agent-proposal outcomes on the active graph.
    *
@@ -1487,6 +1557,8 @@ export function App() {
   const restorePreviewLayoutForSupersede = useCallback(() => {
     const layout = previewLayoutRef.current;
     if (layout === null) return;
+    // Any tidy still running against the superseded preview must not resurrect its layout.
+    bumpPreviewTidyGeneration();
     const wb = workbenchRef.current;
     if (wb.graph !== null && wb.blackboard !== null) {
       wb.replace(
@@ -1498,7 +1570,7 @@ export function App() {
       );
     }
     updatePreviewLayout(null);
-  }, [updatePreviewLayout]);
+  }, [bumpPreviewTidyGeneration, updatePreviewLayout]);
   const handleProposalArrived = useCallback(
     (proposalId: string, supersededIds: readonly string[]) => {
       const currentPreview = previewRef.current;
@@ -3266,17 +3338,17 @@ export function App() {
     }
     const pending = pendingPositionsRef.current;
     pendingPositionsRef.current = null;
-    let revision = previewRevisionRef.current;
     if (pending !== null) {
-      const saved = await flushPositions(pending);
-      if (saved !== null) revision = Math.max(revision, saved);
+      await flushPositions(pending);
     }
     const inFlight = positionsFlushInFlightRef.current;
     if (inFlight !== null) {
-      const saved = await inFlight;
-      if (saved !== null) revision = Math.max(revision, saved);
+      await inFlight;
     }
-    return revision;
+    // Read the ref *after* the awaits: a 409 inside flushPositions reloads the draft and
+    // advances previewRevisionRef, and callers about to open/apply a preview must base on
+    // that newer revision rather than the stale one this call started with (Issue #120 P2-10).
+    return previewRevisionRef.current;
   }, [flushPositions]);
   // Expose the debounce-convergence helper to `handleProposalArrived` (declared above, before
   // this callback exists) through a ref so the streaming auto-preview entry can kick it off.
@@ -3316,6 +3388,9 @@ export function App() {
       if (viewingSnapshotRef.current) return;
       const scope = captureDraftScope();
       if (scope === null) return;
+      // P1-1: cover the whole dry-run + ELK window synchronously, so a drag/tidy/autoRelax
+      // in it cannot start a debounce that later fires a PUT against the opened preview.
+      setPreviewOpening(true);
       dispatch({ type: 'previewStarted' });
       try {
         // Product revision 3: converge any in-flight 500ms layout debounce *before* the dry
@@ -3350,6 +3425,12 @@ export function App() {
           });
           if (!isDraftScopeCurrent(scope)) return;
         }
+        // Defensive convergence: no debounce may be left armed as the preview becomes ready.
+        if (positionsTimer.current !== null) {
+          clearTimeout(positionsTimer.current);
+          positionsTimer.current = null;
+        }
+        pendingPositionsRef.current = null;
         const pending: PendingPreview = {
           baseRevision: hold.revision,
           mutations,
@@ -3362,6 +3443,9 @@ export function App() {
           ...(reply?.proposalId === undefined ? {} : { proposalId: reply.proposalId }),
           conflicts: reply?.conflicts ?? [],
         };
+        // A fresh preview is a new tidy session: any tidy in flight from a superseded one
+        // must not land on top of it.
+        bumpPreviewTidyGeneration();
         dispatch({ type: 'previewReady', preview: pending });
         updatePreviewLayout(layout);
       } catch (cause) {
@@ -3372,14 +3456,18 @@ export function App() {
           return;
         }
         dispatch({ type: 'previewFailed', error: messageOf(cause) });
+      } finally {
+        setPreviewOpening(false);
       }
     },
     [
       beginPreviewHold,
+      bumpPreviewTidyGeneration,
       captureDraftScope,
       graph,
       isDraftScopeCurrent,
       reloadAfterConflict,
+      setPreviewOpening,
       sizeRuntimesFor,
       updatePreviewLayout,
     ],
@@ -3403,7 +3491,10 @@ export function App() {
    * (one Ctrl/Cmd+Z reverts both graph and layout).
    */
   const commitAppliedBatch = useCallback(
-    async (result: MutateWorkbenchResponse): Promise<boolean> => {
+    async (
+      result: MutateWorkbenchResponse,
+      applyingPreview?: PendingPreview,
+    ): Promise<boolean> => {
       const scope = captureDraftScope();
       if (scope === null) return false;
       if (result.revision === undefined) {
@@ -3412,8 +3503,25 @@ export function App() {
         dispatch({ type: 'applyFailed', error: 'the server did not commit this batch' });
         return false;
       }
-      const layout = previewLayoutRef.current;
-      const dirtyPositions = layout === null ? null : positionsForApply(layout);
+      // P1-3: drop any layout debounce that was still armed when this apply started, so a
+      // pending drag cannot fire a PUT after the batch lands and overwrite the applied layout
+      // (or corrupt this batch's undo row coordinates).
+      if (positionsTimer.current !== null) {
+        clearTimeout(positionsTimer.current);
+        positionsTimer.current = null;
+      }
+      pendingPositionsRef.current = null;
+      // Any preview tidy still in flight is now stale: the batch replaced the preview layout.
+      bumpPreviewTidyGeneration();
+      // P2-8: only reuse the preview layout being applied — never an unrelated preview that
+      // happens to be open while a direct apply runs.
+      const layout =
+        applyingPreview !== undefined && previewRef.current.preview === applyingPreview
+          ? previewLayoutRef.current
+          : null;
+      const resultIds = new Set(result.graph.nodes.map((node) => node.id));
+      // Tester P2: never persist ghost ids of nodes the result graph no longer contains.
+      const dirtyPositions = layout === null ? null : positionsForApply(layout, resultIds);
       const dropped = pendingDropPositions.current;
       pendingDropPositions.current = {};
       const introduced: CanvasPositions = {};
@@ -3586,6 +3694,7 @@ export function App() {
     },
     [
       bumpLayoutAnimation,
+      bumpPreviewTidyGeneration,
       captureDraftScope,
       isDraftScopeCurrent,
       sizeRuntimesFor,
@@ -3605,17 +3714,20 @@ export function App() {
     if (viewingSnapshotRef.current) return;
     const scope = captureDraftScope();
     if (scope === null) return;
-    const proposalId = preview.preview.proposalId;
+    const applyingPreview = preview.preview;
+    const proposalId = applyingPreview.proposalId;
+    // Invalidate any preview tidy still running: the apply owns the layout from here.
+    bumpPreviewTidyGeneration();
     dispatch({ type: 'applyStarted' });
     try {
       const result = await mutateWorkbench({
-        mutations: [...preview.preview.mutations],
-        baseRevision: preview.preview.baseRevision,
-        label: preview.preview.label,
+        mutations: [...applyingPreview.mutations],
+        baseRevision: applyingPreview.baseRevision,
+        label: applyingPreview.label,
         graphId: scope.graphId,
       });
       if (!isDraftScopeCurrent(scope)) return;
-      const committed = await commitAppliedBatch(result);
+      const committed = await commitAppliedBatch(result, applyingPreview);
       if (!committed) return;
       if (proposalId !== undefined) {
         updateProposalStatus({ type: 'applied', id: proposalId });
@@ -3629,6 +3741,7 @@ export function App() {
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
   }, [
+    bumpPreviewTidyGeneration,
     captureDraftScope,
     isDraftScopeCurrent,
     preview.preview,
@@ -3645,6 +3758,8 @@ export function App() {
    */
   const handleDiscardPreview = useCallback(() => {
     if (preview.status === 'applying') return;
+    // A tidy still running for this preview must not resurrect its layout after the discard.
+    bumpPreviewTidyGeneration();
     const layout = previewLayoutRef.current;
     if (layout !== null) {
       const restored = discardPositions(layout);
@@ -3666,7 +3781,7 @@ export function App() {
     if (proposalId !== undefined) {
       updateProposalStatus({ type: 'dismissed', id: proposalId });
     }
-  }, [preview.canRedo, preview.canUndo, preview.preview, preview.status, updatePreviewLayout, updateProposalStatus]);
+  }, [bumpPreviewTidyGeneration, preview.canRedo, preview.canUndo, preview.preview, preview.status, updatePreviewLayout, updateProposalStatus]);
 
   /**
    * Apply a validated agent proposal straight to the canvas.
@@ -3690,11 +3805,23 @@ export function App() {
       if (scope === null) {
         return { ok: false, message: '新建工作流尚未保存，无法应用改动' };
       }
+      // P1-3: converge any armed layout debounce before the batch lands, so a pending drag can
+      // neither fire a late PUT over the applied layout nor corrupt the undo row's coordinates.
+      const desiredBase = proposalBaseRevision(baseRevision, preview.revision);
+      const beforeFlush = previewRevisionRef.current;
+      const flushed = await flushPendingPositions();
+      if (!isDraftScopeCurrent(scope)) return { ok: false };
+      // A layout-only flush bumps the revision even though the graph is unchanged. If the
+      // proposal was still current before that flush, apply against the flushed revision so
+      // our own convergence cannot manufacture a 409; a proposal that was already stale keeps
+      // its base and still 409s, preserving the stale-proposal guard.
+      const applyBase = desiredBase === beforeFlush ? Math.max(flushed, desiredBase) : desiredBase;
+      bumpPreviewTidyGeneration();
       dispatch({ type: 'applyStarted' });
       try {
         const result = await mutateWorkbench({
           mutations,
-          baseRevision: proposalBaseRevision(baseRevision, preview.revision),
+          baseRevision: applyBase,
           label: '应用 Agent 建议的修改',
           graphId: scope.graphId,
         });
@@ -3721,7 +3848,9 @@ export function App() {
       }
     },
     [
+      bumpPreviewTidyGeneration,
       captureDraftScope,
+      flushPendingPositions,
       isDraftScopeCurrent,
       preview.revision,
       commitAppliedBatch,
@@ -3753,10 +3882,15 @@ export function App() {
       if (directApplyingRef.current) return;
       directApplyingRef.current = true;
       try {
+        // P1-3: converge any armed layout debounce before the batch lands, so a pending drag
+        // cannot fire a late PUT over this apply's layout/undo row.
+        const baseRevision = await flushPendingPositions();
+        if (!isDraftScopeCurrent(scope)) return;
+        bumpPreviewTidyGeneration();
         dispatch({ type: 'applyStarted' });
         const result = await mutateWorkbench({
           mutations,
-          baseRevision: preview.revision,
+          baseRevision,
           label,
           graphId: scope.graphId,
         });
@@ -3776,7 +3910,16 @@ export function App() {
         directApplyingRef.current = false;
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, preview.revision, commitAppliedBatch, reloadAfterConflict, reportError],
+    [
+      bumpPreviewTidyGeneration,
+      captureDraftScope,
+      flushPendingPositions,
+      isDraftScopeCurrent,
+      preview.revision,
+      commitAppliedBatch,
+      reloadAfterConflict,
+      reportError,
+    ],
   );
 
   /* ---- Issue #52 stage B: per-item approval / trial / freeze handlers ---- */
@@ -4472,15 +4615,18 @@ export function App() {
         baseRevision,
         graphId: scope.graphId,
       });
+      // P2-3: a legacy snapshot without positions comes back as `{}`; an empty/missing map must
+      // keep the coordinates on screen rather than snap every card onto the fallback grid.
       if (!isDraftScopeCurrent(scope)) return;
       workbench.replace(
         result.graph,
         result.blackboard,
         result.canUndo,
         result.canRedo,
-        (result as { positions?: CanvasPositions }).positions,
+        nonEmptyPositions((result as { positions?: CanvasPositions }).positions),
       );
       updatePreviewLayout(null);
+      bumpPreviewTidyGeneration();
       dispatch({
         type: 'undone',
         revision: result.revision,
@@ -4501,15 +4647,21 @@ export function App() {
         return;
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
+    } finally {
+      // An undo reloads the whole draft, so any #82 hold is meaningless — release it so the
+      // canvas is not left permanently "preview-suspended" (Issue #120 P1-4).
+      updateLayoutHold(null);
     }
   }, [
     bumpLayoutAnimation,
+    bumpPreviewTidyGeneration,
     captureDraftScope,
     isDraftScopeCurrent,
     flushPendingPositions,
     workbench,
     reloadAfterConflict,
     resyncAfterExhausted,
+    updateLayoutHold,
     updatePreviewLayout,
   ]);
 
@@ -5186,6 +5338,11 @@ export function App() {
           updatePreviewLayout({ ...layout, positions, layoutDirty: true });
         } else if (layoutHoldRef.current !== null) {
           updateLayoutHold({ ...layoutHoldRef.current, heldPositions: positions });
+        } else {
+          // Opening window (P1-1): keep the drag visible in local memory but never arm the
+          // debounce or touch the server; the preview will base its layout on the flushed
+          // snapshot when it is ready.
+          workbench.setPositions(positions);
         }
         return;
       }
@@ -5250,11 +5407,11 @@ export function App() {
     async (next: CanvasPositions): Promise<boolean> => {
       const scope = captureDraftScope();
       if (scope === null) return false;
-      if (positionsTimer.current !== null) {
-        clearTimeout(positionsTimer.current);
-        positionsTimer.current = null;
-      }
-      pendingPositionsRef.current = null;
+      // P2-1: converge an in-flight drag flush before we pushUndo, so a stale PUT cannot race
+      // this tidy into a 409. This also satisfies P2-2: a no-op/single-node tidy must not
+      // swallow a pending drag — flushing first persists it instead of dropping the timer.
+      await flushPendingPositions();
+      if (!isDraftScopeCurrent(scope)) return false;
       const wb = workbenchRef.current;
       const graph = wb.graph;
       const blackboard = wb.blackboard;
@@ -5292,7 +5449,7 @@ export function App() {
         return false;
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, reloadAfterConflict, reportError],
+    [captureDraftScope, flushPendingPositions, isDraftScopeCurrent, reloadAfterConflict, reportError],
   );
 
   const handleTidy = useCallback(async () => {
@@ -5301,6 +5458,11 @@ export function App() {
     if (tidyingRef.current) return;
     if (viewingSnapshotRef.current || newDraftRef.current) return;
     if (graph === null || graph.nodes.length === 0) return;
+    // P1-1: while a preview is opening (status previewing, or the synchronous opening marker
+    // is set — a layout flush inside `beginPreviewHold` resets the machine to idle) or applying,
+    // a tidy must not run: there is no settled snapshot to tidy and a direct tidy would race
+    // the open preview and persist to the server.
+    if (previewRef.current.status !== 'idle' || previewOpeningRef.current) return;
     const scope = captureDraftScope();
     if (scope === null) return;
     tidyingRef.current = true;
@@ -5331,7 +5493,11 @@ export function App() {
               });
         if (!isDraftScopeCurrent(scope)) return;
         const currentHold = layoutHoldRef.current;
-        if (currentHold !== null) updateLayoutHold({ ...currentHold, heldPositions: laid });
+        // P2-12: if the hold was released while the layout was computing (e.g. the #82
+        // drawer closed), there is nothing to update — bail before any viewport/toast/animation
+        // side effect fires against a preview the operator already left.
+        if (currentHold === null) return;
+        updateLayoutHold({ ...currentHold, heldPositions: laid });
         if (selectionIds === undefined) {
           setFitViewKey((value) => value + 1);
         } else {
@@ -5343,7 +5509,11 @@ export function App() {
       }
       // Pending proposal preview: tidy the composite result graph in memory only. No save,
       // no undo entry; a subsequent apply reuses these exact coordinates.
-      if (preview.preview !== null) {
+      const currentPreview = previewRef.current.preview;
+      if (currentPreview !== null) {
+        // P1-2: capture the generation this tidy runs under; a discard/apply/undo during the
+        // awaits bumps it and voids this result.
+        const tidyGeneration = previewTidyGenerationRef.current;
         let layout = previewLayoutRef.current;
         if (layout === null) {
           const basePositions = cloneCanvasPositions(workbenchRef.current.positions);
@@ -5351,26 +5521,53 @@ export function App() {
             canvasRef.current?.getViewport() ?? { ...lastViewportRef.current };
           layout = await initPreviewLayout({
             graph,
-            mutations: preview.preview.mutations,
+            mutations: currentPreview.mutations,
             basePositions,
             baseViewport,
             nodeSizes,
           });
           if (!isDraftScopeCurrent(scope)) return;
+          updatePreviewLayout(layout);
         }
+        // P2-7: only count selection ids that still exist in the result graph, so a selection
+        // whose members the proposal deleted does not read as 「整理所选」 but move the whole graph.
+        const removed = new Set(currentPreview.diff.removedNodeIds);
+        const resultIds = new Set(
+          graph.nodes.filter((node) => !removed.has(node.id)).map((node) => node.id),
+        );
+        for (const node of currentPreview.diff.addedNodes) resultIds.add(node.id);
+        const previewSelection =
+          selectionIds === undefined
+            ? undefined
+            : selectionIds.filter((id) => resultIds.has(id));
+        const effectiveSelection =
+          previewSelection !== undefined && previewSelection.length >= 2
+            ? previewSelection
+            : undefined;
         const tidied = await tidyPreviewLayout({
           layout,
           graph,
-          mutations: preview.preview.mutations,
+          mutations: currentPreview.mutations,
           nodeSizes,
-          ...(selectionIds === undefined ? {} : { selectedNodeIds: selectionIds }),
+          ...(effectiveSelection === undefined ? {} : { selectedNodeIds: effectiveSelection }),
         });
         if (!isDraftScopeCurrent(scope)) return;
+        // Stale tidy guard: the preview may have been applied, discarded, undone, superseded
+        // or replaced while ELK ran. Only land the result on the exact layout it started from.
+        const after = previewRef.current;
+        if (
+          previewTidyGenerationRef.current !== tidyGeneration ||
+          after.status !== 'idle' ||
+          after.preview === null ||
+          previewLayoutRef.current !== layout
+        ) {
+          return;
+        }
         updatePreviewLayout(tidied);
-        if (selectionIds === undefined) {
+        if (effectiveSelection === undefined) {
           setFitViewKey((value) => value + 1);
         } else {
-          focusPositionsBounds(tidied.positions, selectionIds, nodeSizes);
+          focusPositionsBounds(tidied.positions, effectiveSelection, nodeSizes);
           setToast('已整理所选节点');
         }
         bumpLayoutAnimation();
@@ -5382,7 +5579,7 @@ export function App() {
           : await layoutSelection({
               graph,
               selectedNodeIds: selectionIds,
-              positions: workbenchRef.current.positions,
+              positions: positionsForGraphNodes(workbenchRef.current.positions, graph),
               nodeSizes,
             });
       if (!isDraftScopeCurrent(scope)) return;
@@ -5411,7 +5608,6 @@ export function App() {
     focusPositionsBounds,
     graph,
     isDraftScopeCurrent,
-    preview.preview,
     reportError,
     sizeRuntimesFor,
     updateLayoutHold,
@@ -5907,15 +6103,17 @@ export function App() {
         baseRevision,
         graphId: scope.graphId,
       });
+      // P2-3: an empty/missing legacy positions map must keep the canvas as-is.
       if (!isDraftScopeCurrent(scope)) return;
       workbench.replace(
         state.graph,
         state.blackboard,
         state.canUndo,
         state.canRedo,
-        (state as { positions?: CanvasPositions }).positions,
+        nonEmptyPositions((state as { positions?: CanvasPositions }).positions),
       );
       updatePreviewLayout(null);
+      bumpPreviewTidyGeneration();
       dispatch({
         type: 'reset',
         revision: state.revision,
@@ -5935,15 +6133,21 @@ export function App() {
         return;
       }
       reportError(cause);
+    } finally {
+      // Redo reloads the whole draft: release any #82 hold so the canvas is not frozen
+      // (Issue #120 P1-4).
+      updateLayoutHold(null);
     }
   }, [
     bumpLayoutAnimation,
+    bumpPreviewTidyGeneration,
     captureDraftScope,
     isDraftScopeCurrent,
     flushPendingPositions,
     reloadAfterConflict,
     reportError,
     resyncAfterExhausted,
+    updateLayoutHold,
     workbench,
     updatePreviewLayout,
   ]);
@@ -6374,6 +6578,9 @@ export function App() {
           if (scope !== null && isDraftScopeCurrent(scope)) reportError(cause);
         }
         if (scope === null || !isDraftScopeCurrent(scope)) return;
+        // P2-9: keep the Canvas `autoRelax` suppressed while we lay out and save the settled
+        // graph, so it cannot fire its own PUT against the auto-tidy save.
+        setAutoTidying(true);
         try {
           const state = await workbench.reload();
           if (!isDraftScopeCurrent(scope)) return;
@@ -6394,6 +6601,8 @@ export function App() {
         } catch (cause) {
           if (!isDraftScopeCurrent(scope)) return;
           adoptUnloadedGraphFallback(scope.graphId, cause);
+        } finally {
+          setAutoTidying(false);
         }
       } finally {
         setBuildJob(null);
@@ -6664,6 +6873,8 @@ export function App() {
         if (scope !== null && isDraftScopeCurrent(scope)) reportError(cause);
       }
       if (!isDraftScopeCurrent(scope)) return;
+      // P2-9: suppress Canvas `autoRelax` for the import auto-tidy so the two writes cannot race.
+      setAutoTidying(true);
       try {
         const state = await workbench.reload();
         if (!isDraftScopeCurrent(scope)) return;
@@ -6677,6 +6888,8 @@ export function App() {
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return;
         adoptUnloadedGraphFallback(scope.graphId, cause);
+      } finally {
+        setAutoTidying(false);
       }
     },
     [
@@ -7933,20 +8146,35 @@ export function App() {
     [submitAgent, selectedRunId, run?.status],
   );
 
+  const layoutHoldOpeningRef = useRef(false);
+  const layoutHoldCancelRequestedRef = useRef(false);
   /**
    * Issue #120 §2: before the #82 single-step preview dry-run, converge the layout debounce
    * and snapshot the canvas into `layoutHold`. Returns the converged revision so the task
    * previews/applies against the same base.
    */
   const handleStepEditPreviewBegin = useCallback(async (): Promise<number> => {
+    // P1-4: establish the opening marker synchronously before the await, so (a) a drag during
+    // the flush stays in memory (P1-1) and (b) a cleanup/unmount can still release the hold
+    // even while `beginPreviewHold` is still in flight.
+    layoutHoldCancelRequestedRef.current = false;
+    layoutHoldOpeningRef.current = true;
+    setPreviewOpening(true);
     const snapshot = await beginPreviewHold();
+    if (layoutHoldCancelRequestedRef.current) {
+      layoutHoldOpeningRef.current = false;
+      setPreviewOpening(false);
+      return snapshot.revision;
+    }
+    layoutHoldOpeningRef.current = false;
     updateLayoutHold({
       basePositions: snapshot.basePositions,
       baseViewport: snapshot.baseViewport,
       heldPositions: cloneCanvasPositions(snapshot.basePositions),
     });
+    setPreviewOpening(false);
     return snapshot.revision;
-  }, [beginPreviewHold, updateLayoutHold]);
+  }, [beginPreviewHold, setPreviewOpening, updateLayoutHold]);
 
   /**
    * Release the #82 preview hold without applying: restore the pre-preview coordinates and
@@ -7955,8 +8183,13 @@ export function App() {
   const handleStepEditLayoutHoldChange = useCallback(
     (held: boolean) => {
       if (held) return;
+      layoutHoldCancelRequestedRef.current = true;
+      layoutHoldOpeningRef.current = false;
       const hold = layoutHoldRef.current;
-      if (hold === null) return;
+      if (hold === null) {
+        setPreviewOpening(false);
+        return;
+      }
       const wb = workbenchRef.current;
       if (wb.graph !== null && wb.blackboard !== null) {
         wb.replace(
@@ -7968,9 +8201,10 @@ export function App() {
         );
       }
       updateLayoutHold(null);
+      setPreviewOpening(false);
       canvasRef.current?.setViewport(hold.baseViewport);
     },
-    [preview.canRedo, preview.canUndo, updateLayoutHold],
+    [preview.canRedo, preview.canUndo, setPreviewOpening, updateLayoutHold],
   );
 
   /**
@@ -7985,12 +8219,16 @@ export function App() {
     async (nodeId: string) => {
       const scope = captureDraftScope();
       const hold = layoutHoldRef.current;
+      let layoutSaveFailed = false;
       try {
         // Keep the shell mounted: a non-silent reload flips `workbench.loading` and early-returns
         // the loading screen, unmounting an open StepEditDrawer (WP6 D1). The applied/restored
         // panel must stay on screen through the reload.
         const state = await workbench.reload({ silent: true });
-        if (scope !== null && !isDraftScopeCurrent(scope)) return;
+        if (scope !== null && !isDraftScopeCurrent(scope)) {
+          updateLayoutHold(null);
+          return;
+        }
         let revision = state.revision;
         let canRedo = state.canRedo;
         if (hold !== null) {
@@ -8004,12 +8242,19 @@ export function App() {
               pushUndo: false,
               ...(scope === null ? {} : { graphId: scope.graphId }),
             });
-            if (scope !== null && !isDraftScopeCurrent(scope)) return;
+            if (scope !== null && !isDraftScopeCurrent(scope)) {
+              updateLayoutHold(null);
+              return;
+            }
             revision = saved.revision;
             canRedo = saved.canRedo;
             previewRevisionRef.current = revision;
           } catch {
-            if (scope !== null && !isDraftScopeCurrent(scope)) return;
+            if (scope !== null && !isDraftScopeCurrent(scope)) {
+              updateLayoutHold(null);
+              return;
+            }
+            layoutSaveFailed = true;
             setToast('布局保存失败，请重试整理画布');
           }
           workbench.replace(
@@ -8034,7 +8279,9 @@ export function App() {
         reportError(cause);
       }
       setStepEditAppliedNode(nodeId);
-      setToast('已应用到画布，可用 ⌘Z 撤销');
+      // P2-6: a failed layout save already showed its retry hint; do not clobber it with the
+      // success toast.
+      if (!layoutSaveFailed) setToast('已应用到画布，可用 ⌘Z 撤销');
       void stepEditTaskList.refresh();
     },
     [
@@ -9166,7 +9413,7 @@ export function App() {
                 ref={canvasRef}
                 fitViewKey={fitViewKey}
                 focusBounds={focusBounds ?? undefined}
-                suppressAutoRelax={previewActive}
+                suppressAutoRelax={previewActive || autoTidying}
                 onViewportChange={setCanvasZoom}
                 graph={displayGraph ?? graph}
                 positions={

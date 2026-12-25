@@ -285,6 +285,8 @@ describe('workbench undo/redo positions passthrough', () => {
     } as unknown as Dependencies;
 
     const result = await undoDraft(deps, 2, GRAPH_ID);
-    expect((result as unknown as { positions: CanvasPositions }).positions).toEqual({});
+    // A legacy snapshot with no positions must stay undefined (not `{}`), so the client keeps
+    // its on-screen coordinates instead of resetting every card to the fallback grid (P2-3).
+    expect((result as unknown as { positions?: CanvasPositions }).positions).toBeUndefined();
   });
 });

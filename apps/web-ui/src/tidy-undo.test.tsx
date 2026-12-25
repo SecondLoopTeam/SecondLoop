@@ -710,3 +710,62 @@ describe('#82 hold apply (Issue #120 §2/§5)', () => {
     });
   });
 });
+
+describe('hold lifecycle and legacy positions (Issue #120 P1-4/P2-3)', () => {
+  it('undo releases an open #82 hold so the undone coordinates are visible', async () => {
+    const container = await mountApp();
+    await click(container.querySelector<HTMLButtonElement>('[data-test-open-step-edit]') ?? undefined);
+    await flushTasks();
+    const drawerProps = h.stepEditProps.current;
+    expect(drawerProps).not.toBeNull();
+
+    await act(async () => {
+      await (drawerProps!['onBeforePreview'] as () => Promise<number>)();
+      (drawerProps!['onLayoutHoldChange'] as (held: boolean) => void)(true);
+    });
+    const held = {
+      a: { x: 10, y: 20 },
+      s1: { x: 350, y: 20 },
+      b: { x: 640, y: 20 },
+    };
+    await act(async () => {
+      (h.canvasProps.current!['onPositionsChange'] as (p: CanvasPositions) => void)(held);
+    });
+    expect(h.canvasProps.current!['positions']).toEqual(held);
+    expect(h.canvasProps.current!['suppressAutoRelax']).toBe(true);
+
+    const undone = {
+      a: { x: 1, y: 2 },
+      s1: { x: 300, y: 2 },
+      b: { x: 600, y: 2 },
+    };
+    h.server.undoResult = {
+      revision: 2,
+      graph: h.server.current.graph,
+      positions: undone,
+      canUndo: false,
+      canRedo: true,
+    };
+    await click(buttonByTitle(container, '撤销上一次修改工作流'));
+    await flushTasks();
+
+    // Without releasing the hold the canvas would still render `heldPositions`.
+    expect(h.canvasProps.current!['positions']).toEqual(undone);
+    expect(h.canvasProps.current!['suppressAutoRelax']).toBe(false);
+  });
+
+  it('keeps the on-screen coordinates when a legacy undo returns an empty positions map', async () => {
+    const container = await mountApp();
+    const basePositions = { ...h.server.current.positions };
+    h.server.undoResult = {
+      revision: 2,
+      graph: h.server.current.graph,
+      positions: {},
+      canUndo: false,
+      canRedo: true,
+    };
+    await click(buttonByTitle(container, '撤销上一次修改工作流'));
+    await flushTasks();
+    expect(h.canvasProps.current!['positions']).toEqual(basePositions);
+  });
+});

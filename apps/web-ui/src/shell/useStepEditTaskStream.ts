@@ -363,16 +363,24 @@ export function useStepEditTaskStream(
   }, []);
   const holdActiveRef = useRef(false);
   const appliedRef = useRef(false);
+  // Distinguishes "onBeforePreview was called" (App may be holding the canvas before
+  // notifyLayoutHold(true) ran) so unmount during that await still releases the hold (P1-4).
+  const previewHoldRequestedRef = useRef(false);
   const notifyLayoutHold = useCallback((held: boolean) => {
+    if (!held) previewHoldRequestedRef.current = false;
     if (holdActiveRef.current === held) return;
     holdActiveRef.current = held;
     onLayoutHoldChangeRef.current?.(held);
   }, []);
   // Releasing on unmount without an apply restores the pre-preview canvas (cancel/close).
+  // Covers both the normal case (hold active) and the await window where App already set its
+  // hold but `notifyLayoutHold(true)` has not fired yet.
   useEffect(
     () => () => {
-      if (holdActiveRef.current && !appliedRef.current) {
+      if (appliedRef.current) return;
+      if (holdActiveRef.current || previewHoldRequestedRef.current) {
         holdActiveRef.current = false;
+        previewHoldRequestedRef.current = false;
         onLayoutHoldChangeRef.current?.(false);
       }
     },
@@ -503,6 +511,7 @@ export function useStepEditTaskStream(
       try {
         // Issue #120 product revision 3: converge the pending layout debounce before the
         // preview dry-run so a delayed PUT cannot race the preview/apply and cause a 409.
+        previewHoldRequestedRef.current = true;
         const converged = await onBeforePreviewRef.current?.();
         if (cancelled) return;
         if (typeof converged === 'number' && Number.isFinite(converged)) {

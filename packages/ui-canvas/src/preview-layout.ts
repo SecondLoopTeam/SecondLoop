@@ -415,9 +415,19 @@ export async function tidyPreviewLayout(input: TidyPreviewLayoutInput): Promise<
  * When the operator tidied inside the preview, apply reuses exactly that layout; otherwise
  * `null` tells the caller to run its normal incremental/no-op decision.
  */
-export function positionsForApply(layout: PreviewLayout): CanvasPositions | null {
+export function positionsForApply(
+  layout: PreviewLayout,
+  keepIds?: ReadonlySet<string>,
+): CanvasPositions | null {
   if (!layout.layoutDirty) return null;
-  return clonePositions(layout.positions);
+  if (keepIds === undefined) return clonePositions(layout.positions);
+  // Only persist ids the result graph still contains; a preview layout also carries ghost
+  // entries for deleted nodes, which must not be written back to the draft (Tester P2).
+  const kept: CanvasPositions = {};
+  for (const [id, point] of Object.entries(layout.positions)) {
+    if (keepIds.has(id)) kept[id] = { x: point.x, y: point.y };
+  }
+  return kept;
 }
 
 /** Coordinates and viewport to restore on discard — the complete pre-preview snapshot. */
