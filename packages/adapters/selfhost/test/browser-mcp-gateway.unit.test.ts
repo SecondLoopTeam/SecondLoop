@@ -1560,6 +1560,91 @@ describe('browser_scroll real change signal', () => {
   });
 });
 
+/**
+ * The `end` tool event drives the Live Watch backend action summary. A scroll must say what
+ * actually happened (real displacement / unmoved / at boundary / selector miss), never echo
+ * the static "向下滚动页面" as if it succeeded.
+ */
+describe('browser_scroll end action summary', () => {
+  function setup(scrollResult: Record<string, unknown>) {
+    const calls = newCalls();
+    const base = fakeProvider(calls) as unknown as Record<string, unknown>;
+    const events: Array<Record<string, unknown>> = [];
+    const provider = {
+      ...base,
+      async scroll() {
+        return scrollResult;
+      },
+    } as unknown as BrowserProviderPort;
+    const gateway = createBrowserMcpGateway({
+      provider,
+      signingSecret: SECRET,
+      onToolEvent: (event) => {
+        events.push(event as unknown as Record<string, unknown>);
+      },
+    });
+    const { token } = gateway.issueToken({
+      actorId: 'actor-1',
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      allowedDomains: ['example.com'],
+    });
+    return { gateway, token, events };
+  }
+
+  it('reports the real displacement when the scroll moved', async () => {
+    const { gateway, token, events } = setup({
+      url: 'https://example.com/list',
+      title: 'List',
+      scrollY: 1800,
+      scrollHeight: 6000,
+      viewportHeight: 800,
+      contentChanged: true,
+      visibleSummary: 'items',
+      moved: true,
+      delta: 600,
+      before: 1200,
+      after: 1800,
+      atTop: false,
+      atBottom: false,
+      status: 'ok',
+      target: { kind: 'element', label: 'div#comments', nested: false },
+      remaining: 3400,
+    });
+    await callTool(gateway, token, 'browser_scroll', { direction: 'down' });
+    const end = events.find((event) => event['phase'] === 'end' && event['tool'] === 'browser_scroll');
+    expect(String(end?.['detail'])).toContain('位移');
+    expect(String(end?.['detail'])).toContain('600');
+  });
+
+  it('states a zero-displacement boundary instead of a fake success', async () => {
+    const { gateway, token, events } = setup({
+      url: 'https://example.com/list',
+      title: 'List',
+      scrollY: 1600,
+      scrollHeight: 2000,
+      viewportHeight: 400,
+      contentChanged: false,
+      visibleSummary: 'items',
+      moved: false,
+      delta: 0,
+      before: 1600,
+      after: 1600,
+      atTop: false,
+      atBottom: true,
+      status: 'already_at_boundary',
+      remaining: 0,
+      message: '已到可滚动内容的底部，没有更多内容可向下滚动（already_at_boundary）。',
+    });
+    await callTool(gateway, token, 'browser_scroll', { direction: 'down' });
+    const end = events.find((event) => event['phase'] === 'end' && event['tool'] === 'browser_scroll');
+    expect(String(end?.['detail'])).toContain('边界');
+    expect(String(end?.['detail'])).not.toContain('实际位移');
+  });
+});
+
 describe('browser_fill structured quick-fail (P2-4)', () => {
   it('returns {status,reason,nextStep} when fill fails instead of throwing a bare error', async () => {
     const calls = newCalls();

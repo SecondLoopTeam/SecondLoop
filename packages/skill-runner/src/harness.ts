@@ -485,6 +485,48 @@ async function countOutputArtifacts(outputDir: string): Promise<number | undefin
 }
 
 /**
+ * Persistent, desensitised per-scroll trace (stderr → the run's container.log).
+ *
+ * Keeps the resolved target label, the requested step, and the measured outcome/reason for
+ * every scroll so a "reported success but the page never moved" case can be read back after
+ * the fact. Never logs page text, a raw selector, or any credential — only the tag#id.class
+ * target label and numeric geometry.
+ */
+function logScrollOutcome(args: unknown, record: Record<string, unknown>): void {
+  try {
+    const direction = (args as { direction?: unknown } | null)?.direction;
+    const amount = (args as { amount?: unknown } | null)?.amount;
+    const maxScrolls = (args as { maxScrolls?: unknown } | null)?.maxScrolls;
+    const selectorArg = (args as { selector?: unknown } | null)?.selector;
+    const target = (record.target as { label?: unknown } | undefined)?.label;
+    const num = (value: unknown): string | undefined =>
+      typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : undefined;
+    const parts: string[] = [
+      `dir=${typeof direction === 'string' ? direction : '?'}`,
+      `amount=${num(amount) ?? 'auto'}`,
+      ...(num(maxScrolls) === undefined ? [] : [`maxScrolls=${num(maxScrolls) ?? ''}`]),
+      `selector=${typeof selectorArg === 'string' && selectorArg !== '' ? 'yes' : 'no'}`,
+      `target=${typeof target === 'string' && target !== '' ? target : 'unknown'}`,
+      `status=${typeof record.status === 'string' ? record.status : '?'}`,
+    ];
+    const delta = num(record.delta);
+    const before = num(record.before);
+    const after = num(record.after);
+    const remaining = num(record.remaining);
+    if (before !== undefined) parts.push(`before=${before}`);
+    if (after !== undefined) parts.push(`after=${after}`);
+    if (delta !== undefined) parts.push(`delta=${delta}`);
+    if (remaining !== undefined) parts.push(`remaining=${remaining}`);
+    parts.push(`moved=${record.moved === true ? 'true' : 'false'}`);
+    parts.push(`atTop=${record.atTop === true ? 'true' : 'false'}`);
+    parts.push(`atBottom=${record.atBottom === true ? 'true' : 'false'}`);
+    console.error(`[scroll] ${parts.join(' ')}`);
+  } catch {
+    // Logging must never break the tool call it observes.
+  }
+}
+
+/**
  * Extract the result-state signal the sliding-window stall detector judges (Issue #25 Cap3).
  *
  * This reads the *result*, not the call: the page URL it reports (or the last one carried
@@ -541,6 +583,7 @@ async function computeStepObservation(params: {
         if (typeof record.visibleSummary === 'string') {
           observation.visibleSummary = record.visibleSummary;
         }
+        logScrollOutcome(params.args, record);
       }
     }
   }

@@ -728,3 +728,43 @@ describe('dynamic MCP mounts and tool-call events (Issue #93)', () => {
     });
   });
 });
+
+describe('buildTraceTimeline — browser_scroll result summary', () => {
+  it('shows the real displacement under the completed scroll action', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', {
+        toolName: 'browser_scroll',
+        detail: '向下滚动页面（实际位移 720px，目标内部容器）',
+      }),
+    ]);
+    expect(timeline[0]?.title).toBe('滚动页面完成');
+    expect(timeline[0]?.detail).toContain('位移');
+    expect(timeline[0]?.detail).toContain('720');
+  });
+
+  it('shows a not-moved outcome and redacts any selector token', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', {
+        toolName: 'browser_scroll',
+        detail: '向下滚动页面（实际位移 0px，目标 div#comments.col，未滚动）',
+      }),
+    ]);
+    expect(timeline[0]?.detail).toContain('未滚动');
+    expect(timeline[0]?.detail).not.toContain('div#comments');
+  });
+
+  it('does not duplicate the static action label on a legacy scroll end', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', { toolName: 'browser_scroll', detail: '向下滚动页面' }),
+    ]);
+    expect(timeline[0]?.title).toBe('滚动页面完成');
+    expect(timeline[0]?.detail).toBeUndefined();
+  });
+
+  it('does not surface a scroll-looking detail on a different tool', () => {
+    const timeline = buildTraceTimeline([
+      event(1, 'tool_end', { toolName: 'browser_wait', detail: '向下滚动页面（实际位移 9px）' }),
+    ]);
+    expect(timeline[0]?.detail).toBeUndefined();
+  });
+});

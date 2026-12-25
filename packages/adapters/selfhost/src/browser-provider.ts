@@ -58,6 +58,15 @@ import {
   type LocalAccessRequest,
 } from './browser-local-access.js';
 import {
+  scrollInPage,
+  scrollStatusMessage,
+  type ScrollCandidateSummary,
+  type ScrollDirection,
+  type ScrollInPageParams,
+  type ScrollStatus,
+  type ScrollTargetSummary,
+} from './browser-scroll-target.js';
+import {
   egressTierFor,
   guardEgressTarget,
   type EgressResolver,
@@ -375,6 +384,12 @@ export interface BrowserScrollOptions {
   selector?: string;
   /** For `bottom`: how many successive scrolls to try for infinite lists. */
   maxScrolls?: number;
+  /**
+   * Light human pacing (site-scoped, global default OFF): move the pointer to the target's
+   * visible hit point and scroll with a real wheel, then measure the same target. The
+   * programmatic (OFF) path is byte-for-byte the previous fast path.
+   */
+  humanize?: boolean;
 }
 
 export interface BrowserScrollResult {
@@ -395,6 +410,31 @@ export interface BrowserScrollResult {
    * its stability — is a second, content-level progress signal independent of scrollHeight.
    */
   visibleSummary: string;
+  /** Whether the target's real scroll offset changed during this call. */
+  moved: boolean;
+  /** Signed change in the target's scroll offset (px); 0 when nothing moved. */
+  delta: number;
+  /** Target scroll offset before the call (px). */
+  before: number;
+  /** Target scroll offset after the call (px). */
+  after: number;
+  atTop: boolean;
+  atBottom: boolean;
+  /**
+   * Resolution outcome. `ok` moved a real scroll target; `selector_not_found` means the
+   * explicit selector missed (and the window was NOT substituted); `ambiguous_scroll_containers`
+   * means several containers qualified and none was guessed; `already_at_boundary` /
+   * `not_scrollable` explain a no-op.
+   */
+  status: ScrollStatus;
+  /** Which element (or the window) the step targeted, when one was resolved. */
+  target?: ScrollTargetSummary;
+  /** Scrollable pixels left in the requested direction after the call. */
+  remaining?: number;
+  /** Operator/model-facing Chinese explanation for a non-`ok` — or a zero-displacement — result. */
+  message?: string;
+  /** Safe candidate selectors, only set when the outcome is `ambiguous_scroll_containers`. */
+  candidates?: ScrollCandidateSummary[];
 }
 
 export interface BrowserWaitOptions {
@@ -801,6 +841,13 @@ interface SessionRecord {
    * dedup-suppressed snapshot did not resend stay valid (Issue #32 P0-1).
    */
   snapshotFingerprint?: string;
+  /**
+   * Last pointer interaction (click / coordinate click) in top-document CSS px, tagged with
+   * the page URL it happened on. The no-selector scroll heuristic uses it to find the inner
+   * scroll container the operator just touched; the URL tag stops a stale point from a
+   * previous page steering a scroll after navigation (防跨页陈旧误用).
+   */
+  lastInteraction?: { x: number; y: number; url: string; atMs: number };
 }
 
 /**
@@ -6504,6 +6551,14 @@ export function createSelfhostBrowserProvider(
           viewport,
         );
         await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
+        // Remember the click point (current page) so a later no-selector scroll can target the
+        // inner container the operator just touched instead of only the window.
+        record.lastInteraction = {
+          x: box.x + box.width / 2,
+          y: box.y + box.height / 2,
+          url: record.page.url(),
+          atMs: Date.now(),
+        };
       }
       try {
         // R3 P1-7: pacing lives here so `ref` and `selector` targets both get it. OFF (the
@@ -6561,6 +6616,7 @@ export function createSelfhostBrowserProvider(
       const viewport = record.page.viewportSize() ?? record.handle.viewport;
       const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
       await emitPointerEvent(record, 'browser_click_at', x, y, viewport);
+      record.lastInteraction = { x: point.x, y: point.y, url: record.page.url(), atMs: Date.now() };
       const knownTabs = new Set(record.pages.keys());
       try {
         await record.page.mouse.click(point.x, point.y);
@@ -6797,72 +6853,141 @@ export function createSelfhostBrowserProvider(
           ? scrollOptions.amount
           : undefined;
       const selector = scrollOptions.selector ?? null;
-      // Snapshot the pre-scroll content so `contentChanged` reflects this scroll, not the
-      // page's baseline. A scroll pinned at the bottom of a dead page leaves both unchanged.
-      const before = await page.evaluate(readScrollStateInPage, selector);
-      for (let index = 0; index < maxScrolls; index += 1) {
-        const step = await page.evaluate(
-          (params: {
-            direction: string;
-            amount: number | null;
-            selector: string | null;
-          }) => {
-            const g = globalThis as unknown as {
-              document: any;
-              innerHeight: number;
-              scrollY: number;
-              scrollTo(x: number, y: number): void;
-              scrollBy(x: number, y: number): void;
-            };
-            const stepPx = params.amount ?? Math.floor(g.innerHeight * 0.9);
-            if (params.selector !== null) {
-              const element = g.document.querySelector(params.selector);
-              if (element !== null) {
-                if (params.direction === 'top') element.scrollTop = 0;
-                else if (params.direction === 'bottom') element.scrollTop = element.scrollHeight;
-                else if (params.direction === 'up') element.scrollTop -= stepPx;
-                else element.scrollTop += stepPx;
-                return {
-                  scrollY: Number(element.scrollTop ?? 0),
-                  scrollHeight: Number(element.scrollHeight ?? 0),
-                  viewportHeight: Number(element.clientHeight ?? 0),
-                };
-              }
-            }
-            if (params.direction === 'top') g.scrollTo(0, 0);
-            else if (params.direction === 'bottom') {
-              g.scrollTo(0, Number(g.document.documentElement.scrollHeight ?? 0));
-            } else if (params.direction === 'up') g.scrollBy(0, -stepPx);
-            else g.scrollBy(0, stepPx);
-            return {
-              scrollY: Number(g.scrollY ?? 0),
-              scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
-              viewportHeight: Number(g.innerHeight ?? 0),
-            };
-          },
-          { direction, amount: amount ?? null, selector },
-        );
-        if (direction === 'bottom' && index < maxScrolls - 1) {
-          await sleep(350);
-          const after = await page.evaluate(scrollAtBottomInPage, selector);
-          if (after.atBottom && after.scrollHeight <= step.scrollHeight) break;
+      const humanize = scrollOptions.humanize === true;
+      // Only reuse the last click point when it happened on the *current* page, so a stale
+      // point from before a navigation cannot steer this scroll into the wrong container.
+      const interaction = record.lastInteraction;
+      const interactionPoint =
+        interaction !== undefined && interaction.url === page.url()
+          ? { x: interaction.x, y: interaction.y }
+          : null;
+
+      const baseParams: ScrollInPageParams = {
+        phase: 'resolve',
+        direction: direction as ScrollDirection,
+        amount: amount ?? null,
+        selector,
+        interactionPoint,
+      };
+      const resolved = await page.evaluate(scrollInPage, baseParams);
+      const resolveMessage = scrollStatusMessage(resolved.status, {
+        direction: direction as ScrollDirection,
+        ...(selector === null ? {} : { selector }),
+        ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
+      });
+
+      const title = await page.title().catch(() => '');
+      const beforeState = resolved.before ?? {
+        scrollTop: 0,
+        scrollHeight: 0,
+        viewportHeight: 0,
+        visibleSummary: '',
+        atTop: true,
+        atBottom: true,
+        remaining: 0,
+      };
+
+      // A resolution miss or ambiguity never scrolls and never substitutes the window.
+      if (resolved.status !== 'ok' || resolved.descriptor === undefined) {
+        touch(record);
+        return {
+          url: page.url(),
+          title,
+          scrollY: beforeState.scrollTop,
+          scrollHeight: beforeState.scrollHeight,
+          viewportHeight: beforeState.viewportHeight,
+          contentChanged: false,
+          visibleSummary: beforeState.visibleSummary,
+          moved: false,
+          delta: 0,
+          before: beforeState.scrollTop,
+          after: beforeState.scrollTop,
+          atTop: beforeState.atTop,
+          atBottom: beforeState.atBottom,
+          status: resolved.status,
+          ...(resolved.target === undefined ? {} : { target: resolved.target }),
+          ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
+          remaining: beforeState.remaining,
+          ...(resolveMessage === undefined ? {} : { message: resolveMessage }),
+        };
+      }
+
+      const beforeSnapshot = beforeState;
+      let lastAfter = beforeSnapshot;
+
+      if (humanize && (direction === 'down' || direction === 'up') && resolved.hitPoint != null) {
+        // Humanoid: wheel at the target's visible hit point (never the page center over a
+        // sidebar), then measure the same target. One same-target fallback if it did not move.
+        const step = amount ?? Math.round(beforeSnapshot.viewportHeight * 0.9);
+        const wheelDelta = direction === 'down' ? step : -step;
+        await page.mouse.move(resolved.hitPoint.x, resolved.hitPoint.y);
+        await paceScroll(page as unknown as PacedPage, wheelDelta, { humanize: true });
+        const measured = await page.evaluate(scrollInPage, {
+          phase: 'measure',
+          direction: direction as ScrollDirection,
+          descriptor: resolved.descriptor,
+        } satisfies ScrollInPageParams);
+        lastAfter = measured.after ?? beforeSnapshot;
+        if (lastAfter.scrollTop === beforeSnapshot.scrollTop && beforeSnapshot.remaining > 0) {
+          const fallback = await page.evaluate(scrollInPage, {
+            phase: 'scroll',
+            direction: direction as ScrollDirection,
+            amount: amount ?? null,
+            descriptor: resolved.descriptor,
+          } satisfies ScrollInPageParams);
+          lastAfter = fallback.after ?? lastAfter;
+        }
+      } else {
+        let lastHeight = beforeSnapshot.scrollHeight;
+        for (let index = 0; index < maxScrolls; index += 1) {
+          const stepResult = await page.evaluate(scrollInPage, {
+            phase: 'scroll',
+            direction: direction as ScrollDirection,
+            amount: amount ?? null,
+            descriptor: resolved.descriptor,
+          } satisfies ScrollInPageParams);
+          lastAfter = stepResult.after ?? lastAfter;
+          if (direction === 'bottom' && index < maxScrolls - 1) {
+            await sleep(350);
+            const grew = lastAfter.scrollHeight > lastHeight;
+            lastHeight = lastAfter.scrollHeight;
+            if (lastAfter.atBottom && !grew) break;
+          }
         }
       }
+
       touch(record);
-      // `final` reads the target element's own scroll position/height when a selector was
-      // given (not the window's always-zero scrollY), so local scroll containers and virtual
-      // lists fingerprint on real movement (Issue #23 P1-4).
-      const final = await page.evaluate(readScrollStateInPage, selector);
+      const delta = lastAfter.scrollTop - beforeSnapshot.scrollTop;
+      const moved = delta !== 0;
+      const atBoundary = !moved && lastAfter.remaining <= 0;
+      const status: ScrollStatus = atBoundary ? 'already_at_boundary' : 'ok';
+      // Zero displacement (or hitting the edge) gets an explicit, operator-facing Chinese
+      // explanation instead of a silent "success" — the exact failure this contract fixes.
+      const zeroMessage = moved
+        ? undefined
+        : atBoundary
+          ? scrollStatusMessage('already_at_boundary', { direction: direction as ScrollDirection })
+          : `本次滚动实际未发生位移（目标可滚动仍有余量 ${String(Math.round(lastAfter.remaining))}px）：可能页面拦截了滚动、需要先聚焦/等待渲染，或命中容器不是真正的滚动区。可重试，或改用 selector 明确指定容器。`;
       return {
         url: page.url(),
-        title: await page.title().catch(() => ''),
-        scrollY: final.scrollY,
-        scrollHeight: final.scrollHeight,
-        viewportHeight: final.viewportHeight,
+        title,
+        scrollY: lastAfter.scrollTop,
+        scrollHeight: lastAfter.scrollHeight,
+        viewportHeight: lastAfter.viewportHeight,
         contentChanged:
-          final.scrollHeight !== before.scrollHeight ||
-          final.visibleSummary !== before.visibleSummary,
-        visibleSummary: final.visibleSummary,
+          lastAfter.scrollHeight !== beforeSnapshot.scrollHeight ||
+          lastAfter.visibleSummary !== beforeSnapshot.visibleSummary,
+        visibleSummary: lastAfter.visibleSummary,
+        moved,
+        delta,
+        before: beforeSnapshot.scrollTop,
+        after: lastAfter.scrollTop,
+        atTop: lastAfter.atTop,
+        atBottom: lastAfter.atBottom,
+        status,
+        ...(resolved.target === undefined ? {} : { target: resolved.target }),
+        remaining: lastAfter.remaining,
+        ...(zeroMessage === undefined ? {} : { message: zeroMessage }),
       };
     },
 
