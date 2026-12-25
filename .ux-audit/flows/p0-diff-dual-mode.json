@@ -47,6 +47,7 @@
     { "name": "send-agent", "action": "click", "target": "发送" },
     { "name": "agent-thinking", "action": "wait", "ms": 5000 },
     { "name": "diff-open", "action": "assert", "expect": { "text": "AI 改动方案预览" } },
+    { "name": "diff-prose-no-card-position", "action": "assert", "expect": { "visible": "body:not(:has-text(\"下面的卡片\"))" } },
     { "name": "diff-summary", "action": "assert", "expect": { "text": "把「写初稿」改名为「写小红书初稿」并细化指令，选题简报改为纯文本，新增「合规润色」步骤与「最终文案」，移除旧版封面。" } },
     { "name": "diff-added-nodes", "action": "assert", "expect": { "text": "新增 2 个节点" } },
     { "name": "diff-modified-nodes", "action": "assert", "expect": { "text": "修改 2 个节点" } },

@@ -432,14 +432,34 @@ describe('canvas bottom dock (unified centring)', () => {
     expect(dock).toBeLessThan(app.indexOf('</section>'));
   });
 
-  it('makes the canvas a container and anchors the diff preview between both bottom clusters', () => {
-    expect(app).toContain(
-      '<section className="@container relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">',
-    );
+  it('wraps only the diff preview in a container, never the Canvas section', () => {
+    const sectionClass =
+      app.match(/<section className="([^"]*)" aria-label="工作流画布">/u)?.[1] ?? '';
+    expect(sectionClass).not.toContain('@container');
+    const layer = app.match(/data-diff-preview-layer=""[\s\S]*?<DiffPreviewPanel/u)?.[0] ?? '';
+    expect(layer).toContain('data-diff-preview-layer=""');
+    expect(layer).toContain('pointer-events-none absolute inset-0 z-40 @container');
+    expect(layer).toContain('<DiffPreviewPanel');
     const preview = read('./DiffAndDraft.tsx');
-    expect(preview).toContain('@min-[48rem]:left-[192px]');
-    expect(preview).toContain('@min-[48rem]:right-[232px]');
-    expect(preview).toContain('max-w-[620px]');
+    expect(preview).toContain('pointer-events-auto');
+    expect(preview).toContain('max-w-[var(--sl-diff-preview-max-width)]');
+    expect(preview).toContain('@min-[36rem]:bottom-[var(--sl-diff-preview-floor-lift)]');
+    expect(preview).toContain('@min-[52rem]:left-[var(--sl-diff-preview-left-clearance)]');
+    expect(preview).toContain('@min-[52rem]:right-[var(--sl-diff-preview-right-clearance)]');
+  });
+
+  it('keeps the fixed canvas popovers outside any layout-containment scope', () => {
+    // Node menus and rename editors are position:fixed so they align to the viewport. The
+    // Canvas section must not become their containing block / stacking context.
+    for (const relative of [
+      '../../../../packages/ui-canvas/src/NodeCreatorPopover.tsx',
+      '../../../../packages/ui-canvas/src/NodeContextMenu.tsx',
+      '../../../../packages/ui-canvas/src/NodeRenameEditor.tsx',
+    ]) {
+      expect(read(relative)).toContain('fixed z-50');
+    }
+    // RunHistoryMenu is rendered by App but its shell is fixed in ShellMenus.
+    expect(read('./ShellMenus.tsx')).toContain("style={{ position: 'fixed'");
   });
 
   it('never puts a container-query variant on the @container element itself', () => {

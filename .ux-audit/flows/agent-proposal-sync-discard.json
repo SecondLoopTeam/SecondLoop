@@ -25,6 +25,8 @@
     { "name": "sidebar-dismissed-badge", "action": "assert", "expect": { "visible": "aside[aria-label=\"修改工作流\"] [data-proposal-status=\"dismissed\"]" } },
     { "name": "canvas-not-applied", "action": "assert", "expect": { "visible": "body:not(:has([data-node-id=\"ux-write\"]))" } },
     { "name": "explanation-retained", "action": "assert", "expect": { "text": "搭一条极简图文流水线" } },
+    { "name": "explanation-no-card-position", "action": "assert", "expect": { "visible": "body:not(:has-text(\"下面的卡片\"))" } },
+    { "name": "explanation-no-submitted-buttons", "action": "assert", "expect": { "visible": "body:not(:has-text(\"方案已经提交好了\"))" } },
     { "name": "shot-discarded", "action": "assert", "expect": { "visible": "body:not(:has([data-diff-preview=\"true\"]))" }, "screenshot": "viewport" },
     { "name": "reload-after-discard", "action": "goto", "url": "{{baseUrl}}/?graph=sl-proposal-sync" },
     { "name": "reload-settle", "action": "wait", "ms": 1800 },

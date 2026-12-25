@@ -18,6 +18,13 @@ import {
   PreviewingNotice,
 } from './DiffAndDraft.js';
 import type { DiffPreviewPanelProps } from './DiffAndDraft.js';
+import {
+  DIFF_PREVIEW_FLOOR_LIFT_PX,
+  DIFF_PREVIEW_LEFT_CLEARANCE_PX,
+  DIFF_PREVIEW_MAX_WIDTH_PX,
+  DIFF_PREVIEW_NARROW_MARGIN_PX,
+  DIFF_PREVIEW_RIGHT_CLEARANCE_PX,
+} from './canvas-floor-layout.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -186,12 +193,21 @@ describe('DiffPreviewPanel', () => {
     expect(markup).toContain('data-diff-item-tone="removed"');
   });
 
-  it('keeps the preview clear of both bottom canvas clusters on a narrow desktop canvas', () => {
+  it('uses the shared canvas-floor variables for every responsive placement', () => {
     const markup = renderToStaticMarkup(<DiffPreviewPanel {...props()} />);
-    expect(markup).toContain('absolute inset-x-0 bottom-0');
-    expect(markup).toContain('max-w-[620px]');
-    expect(markup).toContain('@min-[48rem]:left-[192px]');
-    expect(markup).toContain('@min-[48rem]:right-[232px]');
+    expect(markup).toContain('pointer-events-auto absolute inset-x-0 bottom-0');
+    expect(markup).toContain('max-w-[var(--sl-diff-preview-max-width)]');
+    expect(markup).toContain('@min-[36rem]:inset-x-[var(--sl-diff-preview-narrow-margin)]');
+    expect(markup).toContain('@min-[36rem]:bottom-[var(--sl-diff-preview-floor-lift)]');
+    expect(markup).toContain('@min-[52rem]:left-[var(--sl-diff-preview-left-clearance)]');
+    expect(markup).toContain('@min-[52rem]:right-[var(--sl-diff-preview-right-clearance)]');
+    expect(markup).toContain('@min-[52rem]:bottom-0');
+    // The numeric geometry lives in one module and is injected as CSS variables.
+    expect(markup).toContain(`--sl-diff-preview-left-clearance:${DIFF_PREVIEW_LEFT_CLEARANCE_PX}px`);
+    expect(markup).toContain(`--sl-diff-preview-right-clearance:${DIFF_PREVIEW_RIGHT_CLEARANCE_PX}px`);
+    expect(markup).toContain(`--sl-diff-preview-floor-lift:${DIFF_PREVIEW_FLOOR_LIFT_PX}px`);
+    expect(markup).toContain(`--sl-diff-preview-max-width:${DIFF_PREVIEW_MAX_WIDTH_PX}px`);
+    expect(markup).toContain(`--sl-diff-preview-narrow-margin:${DIFF_PREVIEW_NARROW_MARGIN_PX}px`);
   });
 
   it('shows issues, conflicts and post-apply diagnostics in Chinese with distinct states', () => {
