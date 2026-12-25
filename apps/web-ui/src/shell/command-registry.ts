@@ -18,6 +18,12 @@ export interface CommandContext {
   workflows: { graphId: string; name: string; nodeCount: number }[];
   runs: { runId: string; runNumber: number; createdAt: string; statusLabel: string }[];
   dataPanelExpanded: boolean;
+  /** Shared tidy label from the shell: 整理所选 (>=2 selected) or 整理画布. */
+  tidyLabel?: string;
+  /** Unified disabled guard for the tidy action. */
+  tidyDisabled?: boolean;
+  /** True while a tidy layout is in flight. */
+  tidying?: boolean;
 }
 
 /** Chinese nouns for the two node kinds, used in the node group's keywords. */
@@ -56,8 +62,19 @@ export function buildCommands(ctx: CommandContext): PaletteCommand[] {
     {
       id: 'action:tidy',
       group: 'action',
-      title: '整理画布',
-      keywords: ['tidy', '整理', '排布', 'layout'],
+      title:
+        ctx.tidying === true
+          ? `${ctx.tidyLabel ?? '整理画布'}（整理中…）`
+          : (ctx.tidyLabel ?? '整理画布'),
+      keywords: [
+        'tidy',
+        '整理',
+        '排布',
+        'layout',
+        ctx.tidyLabel ?? '整理画布',
+        ctx.tidyLabel === '整理所选' ? 'Tidy selection' : 'Tidy canvas',
+        ...(ctx.tidyDisabled === true ? ['不可用'] : []),
+      ],
       hint: '⇧⌥F',
     },
     {

@@ -38,6 +38,6 @@ describe('manual shared-settings write path (FIX-D)', () => {
     );
     expect(persist).toContain('mutations: [mutation],');
     expect(persist).not.toContain('dryRun');
-    expect(persist).toContain('commitAppliedBatchRef.current(result)');
+    expect(persist).toContain('commitAppliedBatchRef.current(result, undefined, { flushPending: false })');
   });
 });

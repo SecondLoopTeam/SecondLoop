@@ -38,6 +38,8 @@ export interface ShortcutState {
   enabled: boolean;
   paletteOpen: boolean;
   modalOpen: boolean;
+  /** Shared tidy guard (snapshot/new draft/in-flight) so Shift+Alt+F respects it too. */
+  tidyDisabled?: boolean;
 }
 
 /** The action a key event resolves to, or `null` when it is left for something else. */
@@ -72,8 +74,11 @@ export function resolveShortcut(
   // Run the whole graph.
   if (mod && !e.shiftKey && !e.altKey && e.key === 'Enter') return 'onRun';
 
-  // Tidy the canvas: `Shift+Alt+F`, with no command/control modifier.
-  if (e.shiftKey && e.altKey && !mod && key === 'f') return 'onTidy';
+  // Tidy the canvas: `Shift+Alt+F`, with no command/control modifier. The unified tidy
+  // guard (snapshot / new draft / already tidying) disables the shortcut with the buttons.
+  if (e.shiftKey && e.altKey && !mod && key === 'f') {
+    return state.tidyDisabled === true ? null : 'onTidy';
+  }
 
   // Jump to the next pending decision.
   if (mod && !e.shiftKey && !e.altKey && key === 'j') return 'onFocusNextPending';

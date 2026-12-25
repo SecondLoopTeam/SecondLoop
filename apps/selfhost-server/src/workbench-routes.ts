@@ -625,6 +625,7 @@ export async function undoDraft(
     revision: undone.revision,
     graph: undone.restored.graph,
     blackboard,
+    positions: undone.restored.positions,
     diff: applied.diff,
     canUndo: undone.canUndo,
     canRedo: undone.canRedo,

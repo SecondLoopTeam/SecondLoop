@@ -390,6 +390,16 @@ export interface UndoWorkbenchResponse {
   revision: number;
   graph: GraphIR;
   blackboard: BlackboardSnapshot;
+  /**
+   * 撤销/重做恢复后的画布坐标快照（undo 与 redo 都返回）。
+   *
+   * Positions live beside the graph, so undoing a tidy or a merged apply+tidy step has to
+   * restore the canvas layout together with the graph instead of leaving cards at the
+   * coordinates that belonged to the newer state. Optional: a legacy snapshot may have no
+   * positions at all, and the client must keep its current coordinates rather than reset to
+   * the fallback grid (Issue #120 P2-3).
+   */
+  positions?: CanvasPositions;
   /** What the undone batch changed, so the canvas can re-highlight it. */
   diff: GraphDiff;
   canUndo: boolean;

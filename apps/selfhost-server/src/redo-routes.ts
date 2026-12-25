@@ -55,6 +55,7 @@ export async function redoDraft(
     revision: redone.revision,
     graph: redone.restored.graph,
     blackboard,
+    positions: redone.restored.positions,
     diff: applied.diff,
     canUndo: redone.canUndo,
     canRedo: redone.canRedo,

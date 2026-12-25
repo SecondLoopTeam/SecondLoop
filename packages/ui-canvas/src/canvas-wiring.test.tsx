@@ -76,6 +76,11 @@ const roots: Array<ReturnType<typeof createRoot>> = [];
 async function mountCanvas(
   graph: GraphIR,
   handlers: { onOpenAlignment?: (nodeId?: string) => void; onOpenEdgeWarning?: (nodeId: string) => void },
+  extra: {
+    layoutAnimationKey?: number;
+    selectedNodeIds?: string[];
+    onNodeSelectionChange?: (nodeIds: string[]) => void;
+  } = {},
 ): Promise<HTMLDivElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -109,6 +114,7 @@ async function mountCanvas(
         onUploadSourceAsset={async () => undefined}
         onLoadPreview={noop}
         {...handlers}
+        {...extra}
       />,
     );
   });
@@ -183,5 +189,66 @@ describe('Canvas — onOpenAlignment reaches cards through runtimeValue (R2b P1-
     routeEdgeWarning('warning', 'y', { onOpenEdgeWarning: onlyEdge });
     expect(onlyEdge).toHaveBeenCalledWith('y');
     routeEdgeWarning('valid', 'z', { onOpenAlignment, onOpenEdgeWarning });
+  });
+});
+
+
+describe('Canvas multi-selection (Issue #120 §5)', () => {
+  it('reports a modifier-clicked node through onNodeSelectionChange', async () => {
+    const onNodeSelectionChange = vi.fn();
+    const container = await mountCanvas(
+      fieldGraph(),
+      {},
+      { selectedNodeIds: [], onNodeSelectionChange },
+    );
+    const node = container.querySelector('.react-flow__node[data-id="scrape"]');
+    expect(node).not.toBeNull();
+    await act(async () => {
+      node!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(onNodeSelectionChange).toHaveBeenCalled();
+    expect(onNodeSelectionChange.mock.calls.at(-1)?.[0]).toContain('scrape');
+  });
+});
+
+describe('Canvas layout transition (Issue #120 §5)', () => {
+  it('briefly enables the transform transition and clears it after the window', async () => {
+    const container = await mountCanvas(fieldGraph(), {}, { layoutAnimationKey: 1 });
+    const wrapper = container.querySelector('.slc-canvas');
+    expect(wrapper).not.toBeNull();
+    expect(wrapper!.classList.contains('slc-canvas--animating')).toBe(true);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+    expect(wrapper!.classList.contains('slc-canvas--animating')).toBe(false);
+  });
+
+  it('removes the transition the moment a node drag starts', async () => {
+    const container = await mountCanvas(fieldGraph(), {}, { layoutAnimationKey: 1 });
+    const wrapper = container.querySelector('.slc-canvas');
+    expect(wrapper!.classList.contains('slc-canvas--animating')).toBe(true);
+    const node = container.querySelector('.react-flow__node');
+    expect(node).not.toBeNull();
+    await act(async () => {
+      const down = new MouseEvent('mousedown', {
+        bubbles: true,
+        clientX: 20,
+        clientY: 20,
+        buttons: 1,
+      });
+      Object.defineProperty(down, 'view', { value: window });
+      node!.dispatchEvent(down);
+      const move = new MouseEvent('mousemove', {
+        bubbles: true,
+        clientX: 60,
+        clientY: 60,
+        buttons: 1,
+      });
+      Object.defineProperty(move, 'view', { value: window });
+      window.dispatchEvent(move);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(wrapper!.classList.contains('slc-canvas--animating')).toBe(false);
   });
 });
