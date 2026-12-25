@@ -1,0 +1,21 @@
+{
+  "targetType": "web",
+  "name": "issue120-tidy-scope-single-node",
+  "description": "Issue #120 §5 整理作用域基线：无选中时顶栏/悬浮条整理入口标题恒为「整理画布 (Tidy canvas)」；点击单个步骤节点会打开节点详情抽屉（含「设置与指令」页签）而不是进入多选整理；抽屉打开期间整理标签仍为「整理画布」。多选（≥2）翻转为「整理所选」需 Shift/Cmd/Ctrl 修饰点击，ux-audit 无修饰键无法动态驱动（见报告 inconclusive，由 tidy-scope-entries.test.tsx / canvas-wiring.test.tsx 覆盖）。前置：库中存在 graph 24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0。",
+  "url": "{{baseUrl}}/?graph=24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0",
+  "viewport": { "width": 1440, "height": 900 },
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0" },
+    { "name": "settle", "action": "wait", "ms": 1800 },
+    { "name": "node-baseline-visible", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" } },
+    { "name": "default-tidy-label-all", "action": "assert", "expect": { "visible": "button[title=\"整理画布 (Tidy canvas)\"]" } },
+    { "name": "click-single-step-node", "action": "click", "target": "[data-node-id=\"S1\"]" },
+    { "name": "wait-drawer", "action": "wait", "ms": 900 },
+    { "name": "drawer-settings-tab", "action": "assert", "expect": { "text": "设置与指令" } },
+    { "name": "label-still-all-with-drawer", "action": "assert", "expect": { "visible": "button[title=\"整理画布 (Tidy canvas)\"]" }, "screenshot": "viewport" },
+    { "name": "escape-close-drawer", "action": "press", "key": "Escape" },
+    { "name": "wait-after-escape", "action": "wait", "ms": 600 },
+    { "name": "canvas-still-there", "action": "assert", "expect": { "visible": "[data-node-id=\"S1\"]" } },
+    { "name": "label-still-all-after", "action": "assert", "expect": { "visible": "button[title=\"整理画布 (Tidy canvas)\"]" }, "screenshot": "viewport", "probe": ["console"] }
+  ]
+}

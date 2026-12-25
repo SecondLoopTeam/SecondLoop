@@ -1,0 +1,31 @@
+{
+  "targetType": "web",
+  "name": "issue120-tidy-entries-undo-smoke",
+  "description": "Issue #120 整理画布四处入口与撤销/重做冒烟：顶栏/左下悬浮条/Shift+Alt+F 三个整理入口对同一 10 节点工作流均可用，整理后撤销按钮可用、重做可用，画布节点仍在、全程零 console 报错。前置：库中存在 graph 24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0（10 节点分支拓扑）。坐标正确性由单测与 DB 取证覆盖；本剧本守护入口一致性与崩溃回归。",
+  "url": "{{baseUrl}}/?graph=24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0",
+  "viewport": { "width": 1440, "height": 900 },
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}/?graph=24c798b0-aa4e-4ef1-ba57-e7b9cf81a8f0" },
+    { "name": "settle", "action": "wait", "ms": 1800 },
+    { "name": "topbar-tidy-visible", "action": "assert", "expect": { "visible": "button[title=\"整理画布 (Tidy canvas)\"]" } },
+    { "name": "floating-tidy-visible", "action": "assert", "expect": { "visible": "button[data-tidy-entry=\"floating\"]" } },
+    { "name": "node-visible-baseline", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" } },
+    { "name": "shot-baseline", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" }, "screenshot": "viewport" },
+    { "name": "click-floating-tidy", "action": "click", "target": "button[data-tidy-entry=\"floating\"]" },
+    { "name": "wait-floating-tidy", "action": "wait", "ms": 800 },
+    { "name": "undo-enabled-after-floating", "action": "assert", "expect": { "visible": "button[title=\"撤销上一次修改工作流\"]:not([disabled])" } },
+    { "name": "hotkey-tidy", "action": "hotkey", "keys": ["shift", "alt", "f"] },
+    { "name": "wait-hotkey-tidy", "action": "wait", "ms": 800 },
+    { "name": "click-topbar-tidy", "action": "click", "target": "button[title=\"整理画布 (Tidy canvas)\"]:has-text(\"整理画布\")" },
+    { "name": "wait-topbar-tidy", "action": "wait", "ms": 800 },
+    { "name": "shot-after-tidy", "action": "assert", "expect": { "visible": "button[title=\"撤销上一次修改工作流\"]:not([disabled])" }, "screenshot": "viewport" },
+    { "name": "click-undo", "action": "click", "target": "button[title=\"撤销上一次修改工作流\"]" },
+    { "name": "wait-undo", "action": "wait", "ms": 900 },
+    { "name": "redo-enabled-after-undo", "action": "assert", "expect": { "visible": "button[title=\"重做\"]:not([disabled])" } },
+    { "name": "shot-after-undo", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" }, "screenshot": "viewport" },
+    { "name": "click-redo", "action": "click", "target": "button[title=\"重做\"]" },
+    { "name": "wait-redo", "action": "wait", "ms": 900 },
+    { "name": "nodes-intact-after-redo", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" } },
+    { "name": "shot-final", "action": "assert", "expect": { "visible": "[data-node-id=\"A\"]" }, "screenshot": "viewport", "probe": ["console"] }
+  ]
+}
