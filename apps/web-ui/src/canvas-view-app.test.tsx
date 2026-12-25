@@ -732,3 +732,77 @@ describe('Command palette — selecting a history run enters the read-only repla
     expect(h.getRunGraph).toHaveBeenCalled();
   });
 });
+
+describe('Closing the node drawer — the canvas survives an external deselect', () => {
+  // Regression: closing the drawer via its × (or any other shell path that clears the node
+  // selection) used to flip `selectedNodeIds` and React Flow's own selection back and forth
+  // forever. React bailed out with "Maximum update depth exceeded" and, in the browser (no
+  // ErrorBoundary), the whole tree blanked out until a manual reload. The close must deselect
+  // the card and leave the canvas mounted.
+  it('closes via × for a step and an artifact node without crashing or leaving a selected card', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    const container = await mountApp();
+    await flushTasks();
+
+    for (const nodeId of ['format', 'document']) {
+      const flowNode = container.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
+      expect(flowNode).not.toBeNull();
+      await act(async () => {
+        flowNode!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      await flushTasks();
+      expect(container.querySelector('[data-node-drawer]')).not.toBeNull();
+
+      const closeBtn = container.querySelector(
+        'button[aria-label="关闭抽屉"]',
+      ) as HTMLButtonElement | null;
+      expect(closeBtn).not.toBeNull();
+      await click(closeBtn!);
+      await flushTasks();
+
+      expect(container.querySelector('[data-node-drawer]')).toBeNull();
+      expect(container.querySelector('.react-flow')).not.toBeNull();
+      // The deselected card must not linger as a React Flow selection.
+      expect(container.querySelector('.react-flow__node.selected')).toBeNull();
+    }
+  });
+
+  it('closes via a canvas pane click and by switching nodes without crashing', async () => {
+    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
+    const container = await mountApp();
+    await flushTasks();
+
+    // Pane click.
+    await act(async () => {
+      container
+        .querySelector('.react-flow__node[data-id="brief"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+    expect(container.querySelector('[data-node-drawer]')).not.toBeNull();
+    await act(async () => {
+      (container.querySelector('.react-flow__pane') as HTMLElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await flushTasks();
+    expect(container.querySelector('[data-node-drawer]')).toBeNull();
+    expect(container.querySelector('.react-flow')).not.toBeNull();
+
+    // Switching straight from one node to another must also settle.
+    await act(async () => {
+      container
+        .querySelector('.react-flow__node[data-id="brief"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+    await act(async () => {
+      container
+        .querySelector('.react-flow__node[data-id="format"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+    expect(container.querySelector('[data-node-drawer]')?.getAttribute('data-node-id')).toBe('format');
+    expect(container.querySelector('.react-flow')).not.toBeNull();
+  });
+});
