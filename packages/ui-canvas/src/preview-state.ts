@@ -35,6 +35,8 @@ export interface PendingPreview {
   conflicts: readonly string[];
   /** Structured structural issues from the dry run, for plain-Chinese rendering. */
   graphIssues?: readonly GraphIssue[];
+  /** The agent proposal (tool-call id) this preview came from, when there is one. */
+  proposalId?: string;
 }
 
 export interface PreviewState {

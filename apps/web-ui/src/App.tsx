@@ -237,6 +237,13 @@ import {
   visibleCapsuleTasks,
 } from './shell/useStepEditTasks.js';
 import { WorkflowAgentPanel } from './shell/WorkflowAgentPanel.js';
+import {
+  loadProposalStatus,
+  proposalStatusReducer,
+  saveProposalStatus,
+  type ProposalStatusAction,
+  type ProposalStatusMap,
+} from './shell/proposal-status.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
 import { buildStepModelBadges } from './shell/model-badge/catalog.js';
@@ -469,6 +476,8 @@ const POSITIONS_DEBOUNCE_MS = 500;
  */
 type AgentReply = Pick<AgentMutateResponse, 'summary' | 'conflicts'> & {
   mutations?: GraphMutation[];
+  /** The agent proposal (tool-call id) this reply previews, when it came from the panel. */
+  proposalId?: string;
 };
 
 /**
@@ -937,6 +946,8 @@ export function App() {
    */
   const previewRevisionRef = useRef(preview.revision);
   previewRevisionRef.current = preview.revision;
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
   const workbenchRef = useRef(workbench);
   workbenchRef.current = workbench;
   /** Clear the canvas after a create/settle when the follow-up reload fails; the URL keeps
@@ -1271,6 +1282,99 @@ export function App() {
   const [activeGraphId, setActiveGraphId] = useState<string | null>(() =>
     newDraftRef.current ? null : readGraphIdFromUrl(),
   );
+  /**
+   * Single source of truth for agent-proposal outcomes on the active graph.
+   *
+   * Both the sidebar proposal card and the canvas diff preview read this map; the shell is
+   * the only writer, so applying/discarding in one place removes the other's actions in the
+   * same commit. Absent = still actionable; settled outcomes persist per graph in
+   * sessionStorage so a refresh or workflow switch cannot resurrect old buttons.
+   */
+  const [proposalStatus, setProposalStatus] = useState<ProposalStatusMap>(() =>
+    loadProposalStatus(newDraftRef.current ? null : readGraphIdFromUrl()),
+  );
+  const pendingSupersedeRef = useRef<{
+    graphId: string | null;
+    proposalId: string;
+    supersededIds: readonly string[];
+  } | null>(null);
+  const updateProposalStatus = useCallback((action: ProposalStatusAction) => {
+    setProposalStatus((current) => proposalStatusReducer(current, action));
+  }, []);
+  const flushPendingSupersedeToStorage = useCallback(() => {
+    const pending = pendingSupersedeRef.current;
+    if (pending === null) return;
+    pendingSupersedeRef.current = null;
+    const stored = loadProposalStatus(pending.graphId);
+    saveProposalStatus(
+      pending.graphId,
+      proposalStatusReducer(stored, { type: 'superseded', ids: pending.supersededIds }),
+    );
+  }, []);
+  const resetProposalStatuses = useCallback(() => {
+    // A new conversation discards its pending supersede together with the transcript.
+    pendingSupersedeRef.current = null;
+    updateProposalStatus({ type: 'reset' });
+  }, [updateProposalStatus]);
+  const handleProposalArrived = useCallback(
+    (proposalId: string, supersededIds: readonly string[]) => {
+      const currentPreview = previewRef.current;
+      const openPreviewId = currentPreview.preview?.proposalId;
+      if (
+        currentPreview.status === 'applying' &&
+        openPreviewId !== undefined &&
+        openPreviewId !== proposalId &&
+        supersededIds.includes(openPreviewId)
+      ) {
+        // An old proposal is mid-apply: keep the preview machine in 'applying' until it
+        // settles, then supersede/cancel in the effect below. Bind it to the graph so a
+        // workflow switch can never write the old graph's ids into the new graph.
+        pendingSupersedeRef.current = {
+          graphId: activeGraphIdRef.current,
+          proposalId,
+          supersededIds,
+        };
+        return;
+      }
+      pendingSupersedeRef.current = null;
+      updateProposalStatus({ type: 'superseded', ids: supersededIds });
+      if (
+        openPreviewId !== undefined &&
+        openPreviewId !== proposalId &&
+        supersededIds.includes(openPreviewId)
+      ) {
+        dispatch({ type: 'cancelled' });
+      }
+    },
+    [updateProposalStatus],
+  );
+  useEffect(() => {
+    const pending = pendingSupersedeRef.current;
+    if (pending === null || preview.status === 'applying') return;
+    pendingSupersedeRef.current = null;
+    if (pending.graphId !== activeGraphIdRef.current) {
+      // The active graph changed while this was deferred: settle against the original
+      // graph's stored state instead of polluting the newly active graph.
+      const stored = loadProposalStatus(pending.graphId);
+      saveProposalStatus(
+        pending.graphId,
+        proposalStatusReducer(stored, { type: 'superseded', ids: pending.supersededIds }),
+      );
+      return;
+    }
+    updateProposalStatus({ type: 'superseded', ids: pending.supersededIds });
+    const openPreviewId = preview.preview?.proposalId;
+    if (
+      openPreviewId !== undefined &&
+      openPreviewId !== pending.proposalId &&
+      pending.supersededIds.includes(openPreviewId)
+    ) {
+      dispatch({ type: 'cancelled' });
+    }
+  }, [preview, updateProposalStatus]);
+  useEffect(() => {
+    saveProposalStatus(activeGraphIdRef.current, proposalStatus);
+  }, [proposalStatus]);
   /** Leave the local new-draft state and drop `?new=1`; idempotent. */
   const exitNewDraft = useCallback(() => {
     if (!newDraftRef.current) return;
@@ -1316,6 +1420,12 @@ export function App() {
     if (switching) setRuns([]);
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
+    if (switching || leavingNewDraft) {
+      // Any supersede deferred by an in-flight apply belongs to the graph we are leaving;
+      // persist it there before loading the next graph's statuses.
+      flushPendingSupersedeToStorage();
+      setProposalStatus(loadProposalStatus(graphId));
+    }
     // Measurements belong to the graph that produced them: node ids are only unique within
     // a graph, so a same-id card in the next workflow would inherit a size it never drew.
     measuredNodeSizes.current = new Map();
@@ -1329,7 +1439,7 @@ export function App() {
       url.searchParams.delete('new');
     }
     window.history.replaceState(null, '', url);
-  }, []);
+  }, [flushPendingSupersedeToStorage]);
   // A reload of `?new=1&graph=old` keeps the new draft (graphId is ignored); drop the stale
   // graph parameter so the URL cannot later be mistaken for a request for that workflow.
   useEffect(() => {
@@ -2875,6 +2985,7 @@ export function App() {
           label,
           ...(result.graphIssues === undefined ? {} : { graphIssues: result.graphIssues }),
           ...(reply === undefined ? {} : { summary: reply.summary }),
+          ...(reply?.proposalId === undefined ? {} : { proposalId: reply.proposalId }),
           conflicts: reply?.conflicts ?? [],
         };
         dispatch({ type: 'previewReady', preview: pending });
@@ -2900,14 +3011,14 @@ export function App() {
    * are laid out, and the layout write rides a `pushUndo:false` save so it costs no undo step.
    */
   const commitAppliedBatch = useCallback(
-    async (result: MutateWorkbenchResponse): Promise<void> => {
+    async (result: MutateWorkbenchResponse): Promise<boolean> => {
       const scope = captureDraftScope();
-      if (scope === null) return;
+      if (scope === null) return false;
       if (result.revision === undefined) {
         // A dry run that came back without a revision means the batch did not land; the
         // preview stays open so the operator can retry rather than silently losing it.
         dispatch({ type: 'applyFailed', error: 'the server did not commit this batch' });
-        return;
+        return false;
       }
       const dropped = pendingDropPositions.current;
       pendingDropPositions.current = {};
@@ -2940,7 +3051,7 @@ export function App() {
           const laid = relaxOverlaps(await layoutGraph(result.graph, { nodeSizes }), {
             nodeSizes,
           });
-          if (!isDraftScopeCurrent(scope)) return;
+          if (!isDraftScopeCurrent(scope)) return false;
           positions = { ...laid, ...introduced };
           const saved = await saveWorkbench({
             graph: result.graph,
@@ -2950,16 +3061,16 @@ export function App() {
             pushUndo: false,
             graphId: scope.graphId,
           });
-          if (!isDraftScopeCurrent(scope)) return;
+          if (!isDraftScopeCurrent(scope)) return false;
           revision = saved.revision;
         } catch {
-          if (!isDraftScopeCurrent(scope)) return;
+          if (!isDraftScopeCurrent(scope)) return false;
           // A failed layout write is best-effort: the batch is still applied, just at default
           // positions the operator can drag or Tidy Up.
           positions = basePositions;
         }
       }
-      if (!isDraftScopeCurrent(scope)) return;
+      if (!isDraftScopeCurrent(scope)) return false;
       workbench.replace(result.graph, appliedBlackboard, result.canUndo, result.canRedo, positions);
       dispatch({
         type: 'applied',
@@ -2993,6 +3104,7 @@ export function App() {
         });
         void refreshSkills();
       }
+      return true;
     },
     [captureDraftScope, isDraftScopeCurrent, workbench, sizeRuntimesFor, refreshSkills],
   );
@@ -3008,6 +3120,7 @@ export function App() {
     if (viewingSnapshotRef.current) return;
     const scope = captureDraftScope();
     if (scope === null) return;
+    const proposalId = preview.preview.proposalId;
     dispatch({ type: 'applyStarted' });
     try {
       const result = await mutateWorkbench({
@@ -3017,7 +3130,11 @@ export function App() {
         graphId: scope.graphId,
       });
       if (!isDraftScopeCurrent(scope)) return;
-      await commitAppliedBatch(result);
+      const committed = await commitAppliedBatch(result);
+      if (!committed) return;
+      if (proposalId !== undefined) {
+        updateProposalStatus({ type: 'applied', id: proposalId });
+      }
     } catch (cause) {
       if (!isDraftScopeCurrent(scope)) return;
       if (cause instanceof ApiRequestError && cause.status === 409) {
@@ -3026,7 +3143,14 @@ export function App() {
       }
       dispatch({ type: 'applyFailed', error: messageOf(cause) });
     }
-  }, [captureDraftScope, isDraftScopeCurrent, preview.preview, commitAppliedBatch, reloadAfterConflict]);
+  }, [
+    captureDraftScope,
+    isDraftScopeCurrent,
+    preview.preview,
+    commitAppliedBatch,
+    reloadAfterConflict,
+    updateProposalStatus,
+  ]);
 
   /**
    * Apply a validated agent proposal straight to the canvas.
@@ -3039,6 +3163,7 @@ export function App() {
    */
   const applyProposalDirect = useCallback(
     async (
+      proposalId: string,
       mutations: GraphMutation[],
       baseRevision: number,
     ): Promise<{ ok: boolean; message?: string }> => {
@@ -3062,8 +3187,9 @@ export function App() {
           dispatch({ type: 'applyFailed', error: '服务器没有提交这次改动，请重试' });
           return { ok: false, message: '服务器没有提交这次改动，请重试。' };
         }
-        await commitAppliedBatch(result);
-        if (!isDraftScopeCurrent(scope)) return { ok: false };
+        const committed = await commitAppliedBatch(result);
+        if (!committed) return { ok: false };
+        updateProposalStatus({ type: 'applied', id: proposalId });
         return { ok: true };
       } catch (cause) {
         if (!isDraftScopeCurrent(scope)) return { ok: false };
@@ -3078,7 +3204,14 @@ export function App() {
         return { ok: false, message: messageOf(cause) };
       }
     },
-    [captureDraftScope, isDraftScopeCurrent, preview.revision, commitAppliedBatch, reloadAfterConflict],
+    [
+      captureDraftScope,
+      isDraftScopeCurrent,
+      preview.revision,
+      commitAppliedBatch,
+      reloadAfterConflict,
+      updateProposalStatus,
+    ],
   );
 
   /**
@@ -8423,7 +8556,14 @@ export function App() {
               busy={busy}
               error={preview.error}
               onApply={() => void applyPreview()}
-              onDiscard={() => dispatch({ type: 'cancelled' })}
+              onDiscard={() => {
+                if (preview.status === 'applying') return;
+                const proposalId = preview.preview?.proposalId;
+                dispatch({ type: 'cancelled' });
+                if (proposalId !== undefined) {
+                  updateProposalStatus({ type: 'dismissed', id: proposalId });
+                }
+              }}
               onOpenConversation={() => {
                 // A second way back to the conversation when the diff sheet would otherwise
                 // sit on top of the collapsed agent capsule on a phone.
@@ -8456,13 +8596,18 @@ export function App() {
           onOpenSettings={() => openSettings()}
           busyCanvas={preview.status !== 'idle'}
           hasOpenPreview={preview.preview !== null}
+          openPreviewProposalId={preview.preview?.proposalId ?? null}
+          proposalStatus={proposalStatus}
+          onProposalArrived={handleProposalArrived}
+          onResetProposals={resetProposalStatuses}
           suppressed={dataPanelExpanded}
           triggerPortalTarget={agentTriggerTarget}
-          onPreviewProposal={(mutations, summary, conflicts) =>
+          onPreviewProposal={(proposalId, mutations, summary, conflicts) =>
             void propose(mutations, '调整工作流', {
               mutations,
               summary,
               conflicts: conflicts ?? [],
+              proposalId,
             })
           }
           onApplyProposal={applyProposalDirect}

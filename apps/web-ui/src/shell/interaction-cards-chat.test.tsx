@@ -85,6 +85,10 @@ function panelProps(): React.ComponentProps<typeof WorkflowAgentPanelBody> {
     onOpenSettings: () => undefined,
     busyCanvas: false,
     hasOpenPreview: false,
+    proposalStatus: {},
+    openPreviewProposalId: null,
+    onProposalArrived: () => undefined,
+    onResetProposals: () => undefined,
     onPreviewProposal: () => undefined,
     onApplyProposal: async () => ({ ok: true as const }),
   };

@@ -6,6 +6,7 @@ import type {
 } from '@secondloop/core';
 import type { UIMessage } from 'ai';
 import type { InteractionCardDisplayStatus } from './interaction-cards/types.js';
+import type { ProposalStatusMap } from './proposal-status.js';
 
 /**
  * Shared, dependency-light bits for the workflow agent panel.
@@ -69,10 +70,27 @@ export interface WorkflowAgentPanelProps {
    * centred row with the run-data capsule and is measured against the visible canvas.
    */
   triggerPortalTarget?: HTMLElement | null;
+  /** Shared proposal outcome map owned by the shell; an absent id is still actionable. */
+  proposalStatus: ProposalStatusMap;
+  /** The proposal whose diff preview is currently open on the canvas, if any. */
+  openPreviewProposalId?: string | null;
+  /** A fresh valid proposal arrived; older pending proposals are superseded. */
+  onProposalArrived(proposalId: string, supersededIds: readonly string[]): void;
+  /** Clear proposal outcomes for this graph when starting a new conversation. */
+  onResetProposals(): void;
   /** Open the diff preview for a validated proposal. */
-  onPreviewProposal(mutations: GraphMutation[], summary: string, conflicts?: string[]): void;
+  onPreviewProposal(
+    proposalId: string,
+    mutations: GraphMutation[],
+    summary: string,
+    conflicts?: string[],
+  ): void;
   /** Apply a validated proposal directly; resolves with whether the draft was written. */
-  onApplyProposal(mutations: GraphMutation[], baseRevision: number): Promise<ApplyProposalResult>;
+  onApplyProposal(
+    proposalId: string,
+    mutations: GraphMutation[],
+    baseRevision: number,
+  ): Promise<ApplyProposalResult>;
   /**
    * A one-shot instruction to pre-fill the composer, used by the edge warning's
    * "交给助手修复". It seeds the input; the operator still presses Send.
@@ -97,6 +115,11 @@ export const TOOL_LABELS: Record<string, string> = {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+/** Whether a tool-call id is present and usable (empty/whitespace strings are missing ids). */
+export function hasToolCallId(value: string | undefined): value is string {
+  return typeof value === 'string' && value.trim() !== '';
 }
 
 export function toProposeOutput(value: unknown): ProposeOutput | null {
@@ -128,7 +151,7 @@ export function extractProposeToolIds(messages: readonly UIMessage[]): string[] 
   for (const message of messages) {
     const parts = message.parts as unknown as AnyPart[];
     for (const part of parts) {
-      if (part.type === 'tool-propose_workflow_changes' && typeof part.toolCallId === 'string') {
+      if (part.type === 'tool-propose_workflow_changes' && hasToolCallId(part.toolCallId)) {
         ids.push(part.toolCallId);
       }
     }
@@ -310,16 +333,19 @@ export function applyInteractionState(
   };
 }
 
-function chatKey(graphId: string | null): string {
-  return `secondloop-agent-chat:${graphId ?? 'default'}`;
+export type AgentStorageKind = 'chat' | 'interactions' | 'applied' | 'proposal-status';
+
+/** One storage-key prefix for every agent-panel slice, so a graph switch and refresh agree. */
+export function agentStorageKey(kind: AgentStorageKind, graphId: string | null): string {
+  return `secondloop-agent-${kind}:${graphId ?? 'default'}`;
 }
 
-function appliedKey(graphId: string | null): string {
-  return `secondloop-agent-applied:${graphId ?? 'default'}`;
+function chatKey(graphId: string | null): string {
+  return agentStorageKey('chat', graphId);
 }
 
 function interactionsKey(graphId: string | null): string {
-  return `secondloop-agent-interactions:${graphId ?? 'default'}`;
+  return agentStorageKey('interactions', graphId);
 }
 
 /**
@@ -399,24 +425,5 @@ export function saveSession(graphId: string | null, messages: UIMessage[]): void
     window.sessionStorage.setItem(chatKey(graphId), JSON.stringify(messages));
   } catch {
     // Storage can be full or disabled; losing persistence is not worth breaking the chat.
-  }
-}
-
-export function loadApplied(graphId: string | null): Record<string, boolean> {
-  try {
-    const raw = window.sessionStorage.getItem(appliedKey(graphId));
-    if (raw === null) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    return isRecord(parsed) ? (parsed as Record<string, boolean>) : {};
-  } catch {
-    return {};
-  }
-}
-
-export function saveApplied(graphId: string | null, applied: Record<string, boolean>): void {
-  try {
-    window.sessionStorage.setItem(appliedKey(graphId), JSON.stringify(applied));
-  } catch {
-    // Best-effort persistence; a full store must not break the panel.
   }
 }
