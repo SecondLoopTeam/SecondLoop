@@ -901,6 +901,10 @@ export function getRun(runId: string): Promise<RunView> {
 export interface RunGraphResponse {
   graph: GraphIR;
   graphVersion: number;
+  /** The run the frozen graph belongs to (Issue #122); the server already returns it. */
+  runId?: string;
+  /** The workflow the run belongs to, for cross-workflow ownership checks. */
+  graphId?: string;
 }
 
 export function getRunGraph(runId: string): Promise<RunGraphResponse> {

@@ -83,7 +83,7 @@ describe('new draft state entry and URL', () => {
   });
 
   it('hides or disables every workflow-scoped chrome while in the new draft', () => {
-    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft}');
+    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft && !viewingSnapshot}');
     expect(app).toContain("runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}");
     expect(app).toContain('tidyDisabled={tidyDisabled}');
     expect(app).toContain('const tidyDisabled = viewingSnapshot || newDraft || tidying || autoTidying;');

@@ -242,11 +242,11 @@ describe('stage A P2 cleanups', () => {
     expect(app).toMatch(/<span className="min-w-0 truncate">正在查看历史运行快照<\/span>/u);
     expect(app).toContain('切回编辑草稿');
     expect(app).not.toContain('正在查看历史运行快照 · 切回编辑草稿');
-    expect(app).toMatch(/drifted=\{!viewingSnapshot && run !== null && run\.graphVersion < preview\.revision\}/u);
+    expect(app).toMatch(/drifted=\{overlay\.stale\}/u);
     // The drawer's read-only banner carries the same snapshot copy + exit action.
     expect(drawer).toContain('正在查看历史运行快照');
     expect(drawer).toContain('onExitSnapshot');
-    expect(app).toContain('onExitSnapshot={() => setSnapshotDismissed(true)}');
+    expect(app).toContain('onExitSnapshot={() => handleReturnToDraft()}');
   });
 
   it('clears the stale auto-prune notice the moment the switch is toggled', () => {

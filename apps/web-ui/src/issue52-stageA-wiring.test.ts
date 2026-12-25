@@ -24,9 +24,13 @@ describe('URL run restore + sync', () => {
     expect(app).toMatch(/useState<string \| null>\(\(\) =>\s*newDraftRef\.current \? null : readRunIdFromUrl\(\)/u);
   });
 
-  it('writes the selected run back to ?run= with replaceState', () => {
-    expect(app).toMatch(/url\.searchParams\.set\('run', selectedRunId\)/u);
-    expect(app).toMatch(/url\.searchParams\.delete\('run'\)/u);
+  it('routes ?run= through the view-mode router instead of a passive selection write', () => {
+    // Issue #122: entering/switching/leaving history are explicit navigations on the router.
+    expect(app).toMatch(/viewMode\.enterHistory\(/u);
+    expect(app).toMatch(/viewMode\.switchHistoryRun\(/u);
+    expect(app).toMatch(/viewMode\.returnToDraft\(/u);
+    // The old unconditional "selection -> ?run=" replaceState effect is gone.
+    expect(app).not.toMatch(/url\.searchParams\.set\('run', selectedRunId\)/u);
   });
 
   it('preserves a link run across the initial graph resolution only', () => {
@@ -36,9 +40,11 @@ describe('URL run restore + sync', () => {
 });
 
 describe('historical snapshot replay', () => {
-  it('fetches the frozen graph and compares topology', () => {
-    expect(app).toMatch(/getRunGraph\(selectedRunId\)/u);
-    expect(app).toMatch(/topologyDiffersFromDraft\(snapshotGraph, graph\)/u);
+  it('fetches the frozen graph only for a history run and checks ownership', () => {
+    expect(app).toMatch(/getRunGraph\(runId\)/u);
+    expect(app).toContain('checkRunGraphOwnership(');
+    // Topology-based read-only inference is gone; the URL run id is the only mode source.
+    expect(app).not.toMatch(/topologyDiffersFromDraft\(snapshotGraph, graph\)/u);
   });
 
   it('renders the snapshot read-only with a banner', () => {

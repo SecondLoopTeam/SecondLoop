@@ -1,0 +1,130 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+/**
+ * Source-level wiring locks for Issue #122 (separate the editing workbench from the history
+ * replay). The pure decisions live in `canvas-view/*`; the behavioural scenarios in
+ * `canvas-view-scenarios.test.ts`. This file pins that `App.tsx` actually feeds those seams
+ * and that the read-only safety guards (#95 / #82) survive the refactor.
+ */
+
+const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
+
+describe('mode is derived from the URL, not from topology', () => {
+  it('uses the view-mode router and historyMode', () => {
+    expect(app).toContain('useCanvasViewMode()');
+    expect(app).toMatch(/const historyMode = viewMode\.mode === 'history';/u);
+    expect(app).toContain('const viewingSnapshot = historyMode;');
+  });
+
+  it('drops the old implicit snapshot inference entirely', () => {
+    expect(app).not.toContain('snapshotDismissed');
+    expect(app).not.toContain('topologyDiffersFromDraft');
+    expect(app).not.toMatch(/snapshotDiffers/u);
+  });
+
+  it('banners are driven by historyMode', () => {
+    // The read-only banner condition is the mode, so a same-topology run still shows it.
+    expect(app).toContain('data-snapshot-banner="true"');
+    expect(app).toMatch(/\{viewingSnapshot \? \(/u);
+  });
+});
+
+describe('overlay keep / unbind seam', () => {
+  it('derives the live overlay and gates the canvas run on it', () => {
+    expect(app).toContain('decideLiveOverlay({');
+    expect(app).toContain('const canvasRun = historyMode ? run : overlay.keepOverlay ? run : null;');
+    expect(app).toContain('const canvasEvents = canvasRun === null ? [] : displayEvents;');
+    // The canvas and the drawer receive the gated run/events, not the raw ones.
+    expect(app).toMatch(/run=\{canvasRun\}/u);
+    expect(app).toMatch(/events=\{canvasEvents\}/u);
+  });
+
+  it('unbinds a stale run through one effect keyed on clearSelection', () => {
+    expect(app).toContain('if (!overlay.clearSelection) return;');
+    expect(app).toContain('}, [historyMode, selectedRunId, overlay.clearSelection]);');
+  });
+
+  it('surfaces the "takes effect next run" notice while a running run is superseded', () => {
+    expect(app).toContain('data-running-notice="true"');
+    expect(app).toContain('当前运行使用的是修改前版本，新修改将在下次运行生效');
+  });
+});
+
+describe('entry / exit navigation is atomic and routed', () => {
+  it('history selection pushes ?run= and collapses any open preview first', () => {
+    expect(app).toMatch(/viewMode\.enterHistory\(/u);
+    expect(app).toMatch(/viewMode\.switchHistoryRun\(/u);
+    // The preview is cancelled before the replay opens.
+    const onSelect = app.slice(app.indexOf('onSelect={(runId) => {'), app.indexOf('onLoadMore='));
+    expect(onSelect).toContain("dispatch({ type: 'cancelled' })");
+    expect(onSelect).toContain('viewMode.enterHistory(');
+  });
+
+  it('returning to the draft uses returnToDraft and reloads the latest draft', () => {
+    expect(app).toMatch(/const handleReturnToDraft = useCallback/u);
+    expect(app).toMatch(/viewMode\.returnToDraft\(activeGraphIdRef\.current\)/u);
+    expect(app).toContain('void workbench.reload()');
+    // Both exit affordances (top banner + drawer button) call it.
+    expect(app).toContain('onClick={() => handleReturnToDraft()}');
+    expect(app).toContain('onExitSnapshot={() => handleReturnToDraft()}');
+    expect(drawer).toContain('onExitSnapshot');
+  });
+
+  it('a real workflow switch leaves history and clears ?run=', () => {
+    // chooseGraphId drops the run on a real switch (but keeps a link run on first resolution).
+    expect(app).toMatch(/if \(!keepInitialRun\) url\.searchParams\.delete\('run'\);/u);
+    expect(app).toContain('viewMode.syncFromUrl();');
+  });
+});
+
+describe('deep-link ownership and fallback', () => {
+  it('checks ownership and falls back with the router (replaceState, never push)', () => {
+    expect(app).toContain('checkRunGraphOwnership({');
+    expect(app).toMatch(/getRunGraph\(runId\)/u);
+    expect(app).toContain('viewMode.replaceInvalidRunFallback(');
+    expect(app).toMatch(/该历史运行不存在或不属于当前工作流/u);
+  });
+});
+
+describe('browser back / forward reconciliation', () => {
+  it('listens to popstate and reconciles selection + snapshot + reload', () => {
+    expect(app).toContain("addEventListener('popstate', onPopState)");
+    const effect = app.slice(app.indexOf('const onPopState = '), app.indexOf("addEventListener('popstate'"));
+    expect(effect).toContain('setSelectedRunId(null)');
+    expect(effect).toContain('setSnapshotGraph(null)');
+    expect(effect).toContain('workbenchRef.current.reload()');
+    // Forward into history selects the run and cancels any open preview.
+    expect(effect).toContain("dispatch({ type: 'cancelled' })");
+    expect(effect).toContain('setSelectedRunId(loc.runId)');
+  });
+});
+
+describe('read-only safety guards survive (#95 / #82)', () => {
+  it('keeps the shared write guard on every draft handler', () => {
+    const guards = (app.match(/viewingSnapshotRef\.current/gu) ?? []).length;
+    expect(guards).toBeGreaterThanOrEqual(30);
+    expect(app).toContain('viewingSnapshotRef.current = viewingSnapshot;');
+    expect(app).toMatch(/if \(viewingSnapshotRef\.current\) return;/u);
+  });
+
+  it('disables single-step AI and the visible edit affordances in history', () => {
+    expect(app).toContain('useStepEditTasks(graph?.graphId ?? null, graph !== null && !viewingSnapshot)');
+    expect(app).toMatch(/readOnly=\{viewingSnapshot\}/u);
+    expect(app).toMatch(/tidyDisabled=\{viewingSnapshot\}/u);
+  });
+
+  it('makes the drawer read-only with the exit action', () => {
+    expect(drawer).toContain('readOnly');
+    expect(drawer).toContain('正在查看历史运行快照');
+    expect(drawer).toContain('切回编辑草稿');
+  });
+});
+
+describe('follow-newest never pulls a finished run onto the draft', () => {
+  it('routes auto-adoption through shouldAutoAdoptNewest', () => {
+    expect(app).toContain('shouldAutoAdoptNewest({');
+    expect(app).toContain('isTerminal: isTerminalRunStatus,');
+  });
+});

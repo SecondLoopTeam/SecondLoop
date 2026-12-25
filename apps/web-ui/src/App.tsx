@@ -327,7 +327,12 @@ import { useTheme } from './useTheme.js';
 import { Icon } from './icons/Icon.js';
 import { STARTER_POSITIONS, starterBlackboard, starterGraph } from './starter-graph.js';
 import { useRunView } from './useRunView.js';
-import { isRunLockedConflict, topologyDiffersFromDraft } from './run-extras.js';
+import { isRunLockedConflict } from './run-extras.js';
+import { checkRunGraphOwnership } from './canvas-view/ownership.js';
+import { decideLiveOverlay } from './canvas-view/overlay.js';
+import { shouldAutoAdoptNewest } from './canvas-view/follow-newest.js';
+import { useCanvasViewMode } from './canvas-view/useCanvasViewMode.js';
+import { canvasModeOf, readCanvasLocation } from './canvas-view/url.js';
 import { resetPreviewFromWorkbench, resolveInitialGraph } from './graph-request.js';
 import {
   PROPOSAL_CONFLICT_MESSAGE,
@@ -839,6 +844,16 @@ function retireDialogDataFor(
 }
 
 export function App() {
+  /**
+   * The canvas view-mode router (Issue #122). The URL — specifically whether `?run=` names a
+   * run — is the only truth for whether the canvas shows the editing workbench or a read-only
+   * history replay. Instantiated before the run selection so both read the same location.
+   */
+  const viewMode = useCanvasViewMode();
+  const historyMode = viewMode.mode === 'history';
+  /** Latest parsed location, read by effects that must not refetch on a graph-only change. */
+  const canvasLocationRef = useRef(viewMode.location);
+  canvasLocationRef.current = viewMode.location;
   // The active workflow has to be part of the load call, not just of the mutations: a bare
   // `GET /workbench` answers about the *most recently updated* workflow, so switching to B
   // and calling `reload()` would re-read A and leave the canvas showing the wrong draft.
@@ -1746,15 +1761,23 @@ export function App() {
     measuredNodeSizes.current = new Map();
     // Keep the URL in step so a reload or a shared link opens the same workflow. `replace`
     // rather than `push`: switching workflows is not a navigation the back button should
-    // walk back through one at a time.
+    // walk back through one at a time. A real switch also leaves any history replay, dropping
+    // the stale `?run=` (Issue #122) — the initial resolution keeps a link's run, above.
     const url = new URL(window.location.href);
     if (graphId === null) url.searchParams.delete('graph');
     else {
       url.searchParams.set('graph', graphId);
       url.searchParams.delete('new');
     }
+    if (!keepInitialRun) url.searchParams.delete('run');
     window.history.replaceState(null, '', url);
-  }, [flushPendingSupersedeToStorage]);
+    // The router caches the query string; a direct write above must be re-read so the derived
+    // `historyMode` follows this switch (the router's own navigations update it themselves).
+    viewMode.syncFromUrl();
+  }, [flushPendingSupersedeToStorage, viewMode.syncFromUrl]);
+  /** A ref so async effects can switch workflow without depending on this callback's identity. */
+  const chooseGraphIdRef = useRef(chooseGraphId);
+  chooseGraphIdRef.current = chooseGraphId;
   // A reload of `?new=1&graph=old` keeps the new draft (graphId is ignored); drop the stale
   // graph parameter so the URL cannot later be mistaken for a request for that workflow.
   useEffect(() => {
@@ -1779,17 +1802,15 @@ export function App() {
   const [deleteBlockedRunId, setDeleteBlockedRunId] = useState<string | null>(null);
 
   /*
-   * The frozen graph of the selected run, for historical-snapshot replay (Issue #52 §3).
+   * The frozen graph of the selected history run, for a read-only replay (Issue #122).
    *
-   * `snapshotGraph` is fetched per selected run; it is only *rendered* when its topology
-   * differs from the current draft, so a normal live run still overlays its state on the
-   * editable canvas. `snapshotDismissed` lets 「切回编辑草稿」drop back to the draft without
-   * clearing the run selection.
+   * `snapshotGraph` is fetched only while a history replay is on screen (`?run=`). The
+   * editable workbench never renders it — it shows the live draft, with any in-flight run
+   * overlaid — so the old "topology differs → snapshot" inference is gone.
    */
   const [snapshotGraph, setSnapshotGraph] = useState<GraphIR | null>(null);
   const [snapshotVersion, setSnapshotVersion] = useState<number | null>(null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
-  const [snapshotDismissed, setSnapshotDismissed] = useState(false);
   /** True only until the first workflow resolution, so a URL `?run=` survives it. */
   const bootstrappingGraphRef = useRef(true);
 
@@ -2197,14 +2218,20 @@ export function App() {
     void reloadBrowserProfiles();
   }, [reloadBrowserProfiles]);
 
-  // Follow the newest run, but never override a selection made by hand.
+  // Follow the newest run, but only while it is still in flight and nothing is selected — and
+  // never while a history replay is on screen. A finished run must not be pulled onto an idle
+  // workbench, which used to yank the canvas into a read-only snapshot (Issue #122 scenario F).
   useEffect(() => {
     if (!hasValidGraphId()) return;
-    if (selectedRunId !== null) return;
-    const newest = runs[0];
-    if (newest === undefined) return;
-    setSelectedRunId(newest.runId);
-  }, [runs, selectedRunId]);
+    const newest = runs[0] ?? null;
+    const adopt = shouldAutoAdoptNewest({
+      historyMode,
+      hasSelection: selectedRunId !== null,
+      newest: newest === null ? null : { runId: newest.runId, status: newest.status },
+      isTerminal: isTerminalRunStatus,
+    });
+    if (adopt !== null) setSelectedRunId(adopt);
+  }, [runs, selectedRunId, historyMode, hasValidGraphId]);
 
   /* ---- M1.6 loading ---- */
 
@@ -2342,42 +2369,61 @@ export function App() {
   const blackboard = workbench.blackboard;
 
   /*
-   * Keep `?run=` in step with the selection so a reload restores the same run, alongside the
-   * `?graph=` the workflow chooser already writes. `replaceState` (not push) so selecting a
-   * run is not a back-button stop of its own.
+   * Read the run's frozen graph so a history replay can paint its exact shape (Issue #122).
+   * This only runs in history mode — a live run in the workbench overlays the current draft
+   * and never becomes a read-only snapshot just because the draft moved on.
+   *
+   * Ownership is enforced here: a URL `run` that no longer exists, or that belongs to another
+   * workflow, must not paint its snapshot over this graph. We surface a calm notice and fall
+   * back to the workbench with `replaceState` (never `pushState`) so the bad link is corrected
+   * without adding a back-button dead end.
    */
   useEffect(() => {
-    const url = new URL(window.location.href);
-    if (selectedRunId === null) url.searchParams.delete('run');
-    else url.searchParams.set('run', selectedRunId);
-    window.history.replaceState(null, '', url);
-  }, [selectedRunId]);
-
-  /*
-   * Read the selected run's frozen graph so the canvas can replay a historical shape (Issue
-   * #52 §3). A missing endpoint or a failed read simply leaves no snapshot to show; the live
-   * run still overlays the current draft.
-   */
-  useEffect(() => {
-    if (selectedRunId === null) {
+    if (!historyMode || viewMode.location.runId === null) {
       setSnapshotGraph(null);
       setSnapshotVersion(null);
-      setSnapshotDismissed(false);
       return;
     }
+    const runId = viewMode.location.runId;
+    const urlGraphId = canvasLocationRef.current.graphId;
     let active = true;
     setSnapshotLoading(true);
-    setSnapshotDismissed(false);
-    getRunGraph(selectedRunId)
+    getRunGraph(runId)
       .then((result) => {
         if (!active) return;
+        const ownership = checkRunGraphOwnership({
+          urlGraphId,
+          fetchedGraphId: result.graphId,
+          runExists: true,
+        });
+        if (!ownership.ok) {
+          setSnapshotGraph(null);
+          setSnapshotVersion(null);
+          setSelectedRunId(null);
+          setToast('该历史运行不存在或不属于当前工作流');
+          viewMode.replaceInvalidRunFallback(urlGraphId ?? activeGraphIdRef.current);
+          return;
+        }
+        // A `?run=`-only deep link: adopt the run's own graph so a reload can reopen it, and
+        // switch the workbench onto that workflow when it differs from the current one.
+        if (urlGraphId === null && result.graphId !== undefined) {
+          if (activeGraphIdRef.current !== result.graphId) {
+            chooseGraphIdRef.current(result.graphId);
+            void workbenchRef.current.reload().catch(() => undefined);
+          }
+          viewMode.normalizeDeepLinkRun(result.graphId, runId);
+        }
         setSnapshotGraph(result.graph);
         setSnapshotVersion(result.graphVersion);
+        setSelectedRunId(runId);
       })
       .catch(() => {
         if (!active) return;
         setSnapshotGraph(null);
         setSnapshotVersion(null);
+        setSelectedRunId(null);
+        setToast('该历史运行不存在或不属于当前工作流');
+        viewMode.replaceInvalidRunFallback(urlGraphId ?? activeGraphIdRef.current);
       })
       .finally(() => {
         if (active) setSnapshotLoading(false);
@@ -2385,11 +2431,42 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [selectedRunId]);
+    // Re-run only when the named run (or the mode) changes; the graph id is read from a ref so
+    // a normalising `replaceState` does not retrigger the fetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyMode, viewMode.location.runId]);
 
-  const snapshotDiffers = topologyDiffersFromDraft(snapshotGraph, graph);
-  const viewingSnapshot = snapshotDiffers && snapshotGraph !== null && !snapshotDismissed;
-  const displayGraph = viewingSnapshot && snapshotGraph !== null ? snapshotGraph : graph;
+  /*
+   * Browser back/forward: the router re-reads `?run=`, and this reconciles the shell's
+   * selection with it. Going back to the workbench clears the run overlay and reloads the
+   * newest draft; going into history selects the named run (and collapses any open preview).
+   */
+  useEffect(() => {
+    const onPopState = (): void => {
+      const loc = readCanvasLocation(window.location.search);
+      if (canvasModeOf(loc) === 'history') {
+        if (loc.runId !== null) {
+          if (previewRef.current.preview !== null) dispatch({ type: 'cancelled' });
+          setSelectedRunId(loc.runId);
+        }
+      } else {
+        const wasHistory = selectedRunIdRef.current !== null;
+        setSelectedRunId(null);
+        setSnapshotGraph(null);
+        setSnapshotVersion(null);
+        if (wasHistory) void workbenchRef.current.reload().catch(() => undefined);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, []);
+
+  // The two explicit modes. A run id in the URL is a read-only history replay; otherwise the
+  // editable workbench shows the current draft (with any still-live run overlaid).
+  const viewingSnapshot = historyMode;
+  const displayGraph = historyMode ? (snapshotGraph ?? graph) : graph;
   // Every draft-write handler consults this ref; keep it in lockstep with the derived flag.
   viewingSnapshotRef.current = viewingSnapshot;
 
@@ -2863,6 +2940,33 @@ export function App() {
   // resolves. Acting on it would post decisions to the run the operator just left.
   const run = fetchedRun !== null && fetchedRun.runId === selectedRunId ? fetchedRun : null;
   const runId = run?.runId ?? null;
+
+  /*
+   * The live-run overlay decision (Issue #122). In draft mode a live run's status is painted
+   * only while it still describes the shown revision; once the workbench moves past the run,
+   * its overlay is dropped and the selection released. In history mode the run *is* the
+   * canvas, so it is always kept.
+   */
+  const overlay = decideLiveOverlay({
+    mode: viewMode.mode,
+    liveRun: run === null ? null : { runId: run.runId, graphVersion: run.graphVersion },
+    draftRevision: preview.revision,
+    isTerminal: selectedRunTerminal,
+  });
+  const canvasRun = historyMode ? run : overlay.keepOverlay ? run : null;
+  const canvasEvents = canvasRun === null ? [] : displayEvents;
+
+  /*
+   * Unify run unbinding (Issue #122): any draft write that advances the revision past the
+   * shown run drops the stale selection here, in one place — covering agent apply, manual
+   * edits, undo/redo and single-step writes without touching each handler.
+   */
+  useEffect(() => {
+    if (historyMode) return;
+    if (selectedRunId === null) return;
+    if (!overlay.clearSelection) return;
+    setSelectedRunId(null);
+  }, [historyMode, selectedRunId, overlay.clearSelection]);
   /** Per-node run state, shared by the drawer's status pills and the step overview. */
   const runtimes = useMemo(() => (run === null ? {} : runtimesFromRunView(run)), [run]);
 
@@ -4860,6 +4964,8 @@ export function App() {
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
       if (graph === null) return;
+      // Starting a run is a draft action; a read-only history replay must not launch one.
+      if (viewingSnapshotRef.current) return;
       // Capture the draft generation and graph id before any await: entering the local new
       // draft (or switching workflows) while skills/accounts/startRun are in flight must stop
       // this handler from posting to "latest" or writing old-graph run state.
@@ -5252,6 +5358,8 @@ export function App() {
    */
   const handleReplay = useCallback(async () => {
     if (run === null || graph === null) return;
+    // A read-only history replay is not a place to start a fresh run from.
+    if (viewingSnapshotRef.current) return;
     const scope = captureDraftScope();
     if (scope === null) return;
     const { graphId } = scope;
@@ -6330,6 +6438,25 @@ export function App() {
     [refreshSkills],
   );
 
+  /**
+   * Leave the read-only history replay and return to the editable workbench (Issue #122).
+   *
+   * Atomic by design: the URL drops `?run=` (pushing a real history entry so back returns to
+   * the replay), the run overlay and any snapshot/detail binding are cleared, and the newest
+   * draft is reloaded — so a refresh after this lands on the workbench, never the snapshot.
+   */
+  const handleReturnToDraft = useCallback(() => {
+    viewMode.returnToDraft(activeGraphIdRef.current);
+    setSelectedRunId(null);
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setDrawerTab(null);
+    setSnapshotGraph(null);
+    setSnapshotVersion(null);
+    if (previewRef.current.preview !== null) dispatch({ type: 'cancelled' });
+    void workbench.reload().catch((cause: unknown) => reportError(cause));
+  }, [viewMode.returnToDraft, workbench, reportError]);
+
   const handleOpenDefaultGraph = useCallback(async () => {
     if (defaultGraphId === null) return;
     exitNewDraft();
@@ -6458,7 +6585,6 @@ export function App() {
     setDrawerTab(null);
     setSnapshotGraph(null);
     setSnapshotVersion(null);
-    setSnapshotDismissed(false);
     setFrozenLists({});
     setItemsByNode({});
     setItemsLoading({});
@@ -6483,11 +6609,12 @@ export function App() {
     url.searchParams.delete('graph');
     url.searchParams.set('new', '1');
     window.history.replaceState(null, '', url);
+    viewMode.syncFromUrl();
     dispatch(resetPreviewFromWorkbench({ revision: 0, canUndo: false, canRedo: false }));
     // The load seam answers the local empty draft while `newDraftRef` is true, so this makes
     // the canvas paint EmptyWorkbench with no network request.
     void workbench.reload().catch((cause: unknown) => reportError(cause));
-  }, [chooseGraphId, reportError, workbench]);
+  }, [chooseGraphId, reportError, viewMode.syncFromUrl, workbench]);
 
   const handleCreateWorkflow = useCallback(async () => {
     // A brand-new blank workflow replaces the build view; the build keeps running in the
@@ -8079,8 +8206,13 @@ export function App() {
   const deleteRunNow = useCallback(async (runId: string): Promise<void> => {
     await deleteRun(runId);
     setRunHistory((list) => list.filter((entry) => entry.runId !== runId));
-    if (selectedRunIdRef.current === runId) setSelectedRunId(null);
-  }, []);
+    if (selectedRunIdRef.current === runId) {
+      setSelectedRunId(null);
+      // If the deleted run was the one being replayed, drop `?run=` so a reload does not open
+      // a dead history link (Issue #122 scenario F).
+      viewMode.setDraftGraph(activeGraphIdRef.current);
+    }
+  }, [viewMode.setDraftGraph]);
 
   /**
    * Delete one run after confirmation. A locked run answers 409 `run_locked`; that is not a
@@ -9136,7 +9268,7 @@ export function App() {
           pendingApprovals.filter((entry) => entry.checkpointKind === 'sensitive_action').length
         }
         deliverableCount={deliverables.length}
-        canRun={graph !== null && buildJob === null && !newDraft}
+        canRun={graph !== null && buildJob === null && !newDraft && !viewingSnapshot}
         runDisabledTitle={newDraft ? '新建工作流草稿尚未保存，暂不能运行' : undefined}
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
@@ -9226,8 +9358,22 @@ export function App() {
 
       <DraftIsolationBanner
         frozenRevision={run?.graphVersion ?? 0}
-        drifted={!viewingSnapshot && run !== null && run.graphVersion < preview.revision}
+        drifted={overlay.stale}
       />
+
+      {/* While a run is in flight and the draft has moved past it, say so plainly: the run keeps
+          its own frozen version, the edits land on the next run, and nothing locks the canvas. */}
+      {overlay.showRunningNotice ? (
+        <div
+          data-running-notice="true"
+          className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning-soft/40 px-space-lg py-1.5"
+        >
+          <Icon name="info" size={15} className="shrink-0 text-warning" />
+          <span className="font-body-sm text-body-sm text-warning">
+            当前运行使用的是修改前版本，新修改将在下次运行生效。
+          </span>
+        </div>
+      ) : null}
 
       <div className="relative flex min-h-0 flex-1">
         {newDraft ? null : (
@@ -9424,6 +9570,11 @@ export function App() {
                 }}
                 onSelect={(runId) => {
                   setRunMenuOpen(false);
+                  // Entering history is an explicit navigation: collapse any unapplied preview
+                  // (it belongs to the draft) and push `?run=` so back/refresh can restore it.
+                  if (previewRef.current.preview !== null) dispatch({ type: 'cancelled' });
+                  if (historyMode) viewMode.switchHistoryRun(runId);
+                  else viewMode.enterHistory(activeGraphIdRef.current, runId);
                   setSelectedRunId(runId);
                   setSelectedNodeId(null);
                   setDrawerTab(null);
@@ -9447,10 +9598,13 @@ export function App() {
             >
               <Icon name="history" size={15} className="shrink-0" />
               <span className="min-w-0 truncate">正在查看历史运行快照</span>
+              {run === null ? null : (
+                <span className="shrink-0 opacity-80">· {runLabel(run)}</span>
+              )}
               <button
                 type="button"
                 className="shrink-0 underline"
-                onClick={() => setSnapshotDismissed(true)}
+                onClick={() => handleReturnToDraft()}
               >
                 切回编辑草稿
               </button>
@@ -9557,7 +9711,7 @@ export function App() {
                   layoutHold?.heldPositions ??
                   workbench.positions
                 }
-                run={run}
+                run={canvasRun}
                 readOnly={viewingSnapshot}
                 trialRun={trialRun}
                 nodeItems={canvasNodeItems}
@@ -9566,7 +9720,7 @@ export function App() {
                   void handleFreezeList(nodeId);
                 }}
                 frozenListIds={frozenLists}
-                events={displayEvents}
+                events={canvasEvents}
                 previews={previews}
                 previewErrors={previewErrors}
                 selectedNodeId={selectedNodeId}
@@ -9910,8 +10064,8 @@ export function App() {
             key={selectedNode.id}
             node={selectedNode}
             graph={displayGraph ?? graph}
-            run={run}
-            events={displayEvents}
+            run={canvasRun}
+            events={canvasEvents}
             runtimes={runtimes}
             streams={streams}
             skills={skills}
@@ -9926,7 +10080,7 @@ export function App() {
             initialTab={drawerTab ?? undefined}
             initialTabNonce={drawerTabNonce}
             readOnly={viewingSnapshot}
-            onExitSnapshot={() => setSnapshotDismissed(true)}
+            onExitSnapshot={() => handleReturnToDraft()}
             itemsByNode={itemsByNode}
             itemsLoading={itemsLoading}
             itemsError={itemsError}

@@ -110,7 +110,7 @@ describe('pre-run check wiring (module D)', () => {
     // Still enabled on an error graph (the preflight check explains the errors); it is only
     // additionally disabled while a build job owns the canvas, because Run is meaningless
     // against a draft that has not settled yet.
-    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft}');
+    expect(app).toContain('canRun={graph !== null && buildJob === null && !newDraft && !viewingSnapshot}');
     expect(app).not.toContain('errors.length === 0');
   });
 
@@ -585,7 +585,7 @@ describe('WP5b rework: SSE immediacy, resolved cleanup and suspended handling', 
     expect(app).toContain('sanitizeStreamEvents');
     expect(app).toContain("entry.checkpointKind !== 'browser_login'");
     expect(app).toMatch(/if \(checkpoint\.suspended === true\) return;/u);
-    expect(app).toContain('events={displayEvents}');
+    expect(app).toContain('events={canvasEvents}');
     expect(app).toContain('deriveNodeStreams(displayEvents');
   });
 });
