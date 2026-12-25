@@ -163,6 +163,24 @@ export type {
 export { DEFAULT_NODE_HEIGHT, DEFAULT_NODE_WIDTH, layoutGraph } from './layout.js';
 export type { LayoutGraphOptions } from './layout.js';
 
+export { layoutIncremental, resolveAddedOverlaps, shouldFullLayout } from './incremental-layout.js';
+export type { IncrementalLayoutInput } from './incremental-layout.js';
+export { layoutSelection } from './selection-layout.js';
+export type { SelectionLayoutInput } from './selection-layout.js';
+export {
+  discardPositions,
+  initPreviewLayout,
+  positionsForApply,
+  tidyPreviewLayout,
+} from './preview-layout.js';
+export type {
+  DiscardPreviewResult,
+  InitPreviewLayoutInput,
+  PreviewLayout,
+  PreviewViewport,
+  TidyPreviewLayoutInput,
+} from './preview-layout.js';
+
 export {
   FOLDED_ARTIFACT_SIZE,
   estimateNodeSize,

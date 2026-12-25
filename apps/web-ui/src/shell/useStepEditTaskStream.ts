@@ -135,6 +135,17 @@ export interface UseStepEditTaskStreamOptions {
    * badge and mini capsule can refresh immediately instead of waiting for the 3s poll.
    */
   onTaskStateChange?: () => void;
+  /**
+   * Issue #120 §2 (product revision 3): before the preview dry-run leaves, let the shell flush
+   * any in-flight layout debounce and snapshot the canvas for the preview hold. Returning a
+   * number updates the task's base revision so the preview/apply use the converged revision.
+   */
+  onBeforePreview?: () => Promise<number | undefined> | number | undefined;
+  /**
+   * Issue #120 §2: whether the drawer currently holds a pending preview. While held the shell
+   * keeps layout changes in memory and never writes positions.
+   */
+  onLayoutHoldChange?: (held: boolean) => void;
 }
 
 function authHeaders(json: boolean, token: string): HeadersInit {
@@ -339,9 +350,34 @@ export function useStepEditTaskStream(
   useEffect(() => {
     onTaskStateChangeRef.current = options.onTaskStateChange;
   }, [options.onTaskStateChange]);
+  const onBeforePreviewRef = useRef(options.onBeforePreview);
+  useEffect(() => {
+    onBeforePreviewRef.current = options.onBeforePreview;
+  }, [options.onBeforePreview]);
+  const onLayoutHoldChangeRef = useRef(options.onLayoutHoldChange);
+  useEffect(() => {
+    onLayoutHoldChangeRef.current = options.onLayoutHoldChange;
+  }, [options.onLayoutHoldChange]);
   const notifyTaskStateChange = useCallback(() => {
     onTaskStateChangeRef.current?.();
   }, []);
+  const holdActiveRef = useRef(false);
+  const appliedRef = useRef(false);
+  const notifyLayoutHold = useCallback((held: boolean) => {
+    if (holdActiveRef.current === held) return;
+    holdActiveRef.current = held;
+    onLayoutHoldChangeRef.current?.(held);
+  }, []);
+  // Releasing on unmount without an apply restores the pre-preview canvas (cancel/close).
+  useEffect(
+    () => () => {
+      if (holdActiveRef.current && !appliedRef.current) {
+        holdActiveRef.current = false;
+        onLayoutHoldChangeRef.current?.(false);
+      }
+    },
+    [],
+  );
 
   const seed = useMemo(
     () => initStepEditView(graphId, nodeId, ''),
@@ -465,6 +501,14 @@ export function useStepEditTaskStream(
     setBusy(true);
     void (async () => {
       try {
+        // Issue #120 product revision 3: converge the pending layout debounce before the
+        // preview dry-run so a delayed PUT cannot race the preview/apply and cause a 409.
+        const converged = await onBeforePreviewRef.current?.();
+        if (cancelled) return;
+        if (typeof converged === 'number' && Number.isFinite(converged)) {
+          baseRevisionRef.current = converged;
+        }
+        notifyLayoutHold(true);
         const response = await mutateWorkbench({
           mutations,
           baseRevision: baseRevisionRef.current,
@@ -482,6 +526,7 @@ export function useStepEditTaskStream(
         });
       } catch (error) {
         if (cancelled) return;
+        notifyLayoutHold(false);
         // A 409 on the preview means the proposal was generated against a stale revision: the
         // canvas is now ahead. Surface it as the real conflict state (not just an action error)
         // so the recovery UI is reachable through the actual flow, never only a crafted prop.
@@ -495,11 +540,14 @@ export function useStepEditTaskStream(
     return () => {
       cancelled = true;
     };
-  }, [baseView.status, baseView.mutations, baseView.scriptsPatches, preview.loaded, graphId]);
+  }, [baseView.status, baseView.mutations, baseView.scriptsPatches, preview.loaded, graphId, notifyLayoutHold]);
 
   const resetPreview = useCallback(() => {
     setPreview({ fieldChanges: [], diagnostics: [], modelNotices: [], loaded: false });
   }, []);
+  const releaseLayoutHold = useCallback(() => {
+    notifyLayoutHold(false);
+  }, [notifyLayoutHold]);
 
   // Issue #95: clear the interaction-card lifecycle (new task / discard / fresh start).
   const resetInteraction = useCallback(() => {
@@ -549,6 +597,8 @@ export function useStepEditTaskStream(
       setBusy(true);
       setActionError(null);
       setConflict(false);
+      appliedRef.current = false;
+      releaseLayoutHold();
       resetPreview();
       resetInteraction();
       setInstructionText(instruction);
@@ -576,7 +626,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [graphId, nodeId, basePath, token, resetPreview, resetInteraction, notifyTaskStateChange],
+    [graphId, nodeId, basePath, token, resetPreview, resetInteraction, notifyTaskStateChange, releaseLayoutHold],
   );
 
   const stop = useCallback(async () => {
@@ -605,6 +655,8 @@ export function useStepEditTaskStream(
       setBusy(true);
       setActionError(null);
       setConflict(false);
+      appliedRef.current = false;
+      releaseLayoutHold();
       resetPreview();
       // An empty instruction means "resume the paused task without a new directive"; keep the
       // preserved instruction visible instead of blanking it while the resume runs.
@@ -624,7 +676,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, basePath, token, resetPreview, notifyTaskStateChange],
+    [taskId, basePath, token, resetPreview, notifyTaskStateChange, releaseLayoutHold],
   );
 
   const retry = useCallback(
@@ -633,6 +685,8 @@ export function useStepEditTaskStream(
       setBusy(true);
       setActionError(null);
       setConflict(false);
+      appliedRef.current = false;
+      releaseLayoutHold();
       resetPreview();
       if (instruction !== undefined) setInstructionText(instruction);
       try {
@@ -650,13 +704,15 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, basePath, token, resetPreview, notifyTaskStateChange],
+    [taskId, basePath, token, resetPreview, notifyTaskStateChange, releaseLayoutHold],
   );
 
   const discard = useCallback(async () => {
     if (taskId === null) {
       setTaskId(null);
       setEvents([]);
+      appliedRef.current = false;
+      releaseLayoutHold();
       resetInteraction();
       return;
     }
@@ -672,6 +728,8 @@ export function useStepEditTaskStream(
       );
       setTaskId(null);
       setEvents([]);
+      appliedRef.current = false;
+      releaseLayoutHold();
       resetInteraction();
       notifyTaskStateChange();
     } catch (error) {
@@ -679,7 +737,7 @@ export function useStepEditTaskStream(
     } finally {
       setBusy(false);
     }
-  }, [taskId, basePath, token, notifyTaskStateChange, resetInteraction]);
+  }, [taskId, basePath, token, notifyTaskStateChange, resetInteraction, releaseLayoutHold]);
 
   const apply = useCallback(
     async (): Promise<boolean> => {
@@ -709,22 +767,27 @@ export function useStepEditTaskStream(
         ).catch(() => undefined);
         setTaskId(null);
         setEvents([]);
+        appliedRef.current = true;
         notifyTaskStateChange();
         return true;
       } catch (error) {
-        if (isRevisionConflict(error)) setConflict(true);
-        else setActionError(errorMessage(error));
+        if (isRevisionConflict(error)) {
+          setConflict(true);
+          releaseLayoutHold();
+        } else setActionError(errorMessage(error));
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange],
+    [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange, releaseLayoutHold],
   );
 
   const resume = useCallback(async (): Promise<boolean> => {
     setBusy(true);
     setActionError(null);
+    appliedRef.current = false;
+    releaseLayoutHold();
     try {
       // Issue #95 WP6 D1: include recently applied tasks so a remounted drawer can rebuild the
       // applied panel from persisted GET data instead of relying on volatile local hook state.
@@ -832,7 +895,7 @@ export function useStepEditTaskStream(
     } finally {
       setBusy(false);
     }
-  }, [graphId, nodeId, basePath, token, resetPreview, resetInteraction]);
+  }, [graphId, nodeId, basePath, token, resetPreview, resetInteraction, releaseLayoutHold]);
 
   const clearConflict = useCallback(() => setConflict(false), []);
 

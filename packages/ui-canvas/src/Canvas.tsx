@@ -130,11 +130,27 @@ export interface CanvasProps extends CanvasActions {
    */
   focusRequest?: { nodeId?: string; edgeIds?: readonly string[]; nonce: number };
   /**
+   * A one-shot request to frame an explicit flow-space box (Issue #120: focus the changed
+   * area after applying an agent batch). Keyed by `nonce` so polling/re-renders never re-fit.
+   */
+  focusBounds?: {
+    bounds: { x: number; y: number; width: number; height: number };
+    padding?: number;
+    duration?: number;
+    nonce: number;
+  };
+  /**
    * Bumped by the shell when the graph should be re-framed (first load, Tidy Up, undo of a
    * layout change). React Flow's own `fitView` prop only runs on mount, so a re-layout
    * otherwise leaves cards outside the viewport.
    */
   fitViewKey?: number;
+  /**
+   * Suppress the one-shot overlap fix-up while a pending preview/hold owns the layout
+   * (Issue #120 §2): a preview-triggered relax must neither persist coordinates nor mark the
+   * formal graph as already relaxed.
+   */
+  suppressAutoRelax?: boolean;
   /**
    * The rendered size of every card, measured or estimated.
    *
@@ -253,6 +269,10 @@ export interface CanvasHandle {
   zoomIn(): void;
   /** Zoom out about the viewport centre, animated. */
   zoomOut(): void;
+  /** Current React Flow viewport, so the shell can snapshot it before a preview opens. */
+  getViewport(): { x: number; y: number; zoom: number };
+  /** Restore a saved viewport, used when discarding a preview (no network write). */
+  setViewport(viewport: { x: number; y: number; zoom: number }): void;
 }
 
 /**
@@ -325,6 +345,8 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onDisconnectEdge,
     onEdgeSelectionChange,
     renameRequest,
+    focusBounds,
+    suppressAutoRelax,
     onViewportChange,
     canvasHandleRef,
     nodeItems,
@@ -489,6 +511,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
    */
   const autoRelaxedForRef = useRef<GraphIR | null>(null);
   useEffect(() => {
+    if (suppressAutoRelax === true) return;
     if (autoRelaxedForRef.current === graph) return;
     if (nodes.length === 0 || measuredCount < nodes.length) return;
     if (dragging) return;
@@ -504,17 +527,18 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       onPositionsChange(relaxOverlaps(current, { nodeSizes: sizes }));
     });
     return () => cancelAnimationFrame(frame);
-  }, [graph, measuredSignature, measuredCount, dragging, onPositionsChange]);
+  }, [graph, measuredSignature, measuredCount, dragging, onPositionsChange, suppressAutoRelax]);
 
   // The full node list, not just the dragged ones: `onPositionsChange` replaces the
   // position map, so reporting a partial map would erase every other card's position.
   const handleDragStop = useCallback(() => {
     // The operator just placed these cards by hand, so the automatic fix-up has had its
     // chance for this graph: re-running it here would slide the cards out from under the
-    // pointer that moved them.
-    autoRelaxedForRef.current = graph;
+    // pointer that moved them. A drag inside a preview/hold must not mark the formal graph
+    // as relaxed, because discard restores its original layout.
+    if (suppressAutoRelax !== true) autoRelaxedForRef.current = graph;
     onPositionsChange(flowNodesToPositions(nodes));
-  }, [graph, nodes, onPositionsChange]);
+  }, [graph, nodes, onPositionsChange, suppressAutoRelax]);
 
   /**
    * The local pre-check.
@@ -557,8 +581,16 @@ function CanvasSurface(props: CanvasSurfaceProps) {
    * The start is captured here and the end decides — if `toNode` is null the operator let go
    * over the background, which is the signal to open the picker rather than give up.
    */
-  const { screenToFlowPosition, flowToScreenPosition, fitView, fitBounds, zoomIn, zoomOut } =
-    useReactFlow();
+  const {
+    screenToFlowPosition,
+    flowToScreenPosition,
+    fitView,
+    fitBounds,
+    zoomIn,
+    zoomOut,
+    getViewport: readViewport,
+    setViewport: applyViewport,
+  } = useReactFlow();
   // The shell's zoom cluster drives the real viewport through this handle — React Flow owns
   // the anchor (viewport centre) and the min/max clamp, so the buttons cannot drift out of
   // sync with wheel/pinch/fit zoom.
@@ -571,8 +603,12 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       zoomOut: () => {
         void zoomOut({ duration: ZOOM_STEP_DURATION });
       },
+      getViewport: () => readViewport(),
+      setViewport: (next) => {
+        void applyViewport(next);
+      },
     }),
-    [zoomIn, zoomOut],
+    [zoomIn, zoomOut, readViewport, applyViewport],
   );
   // The ReactFlow root, measured by a ResizeObserver so a fit can be re-run once the
   // docked agent panel finishes collapsing/expanding the canvas width.
@@ -716,6 +752,39 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       cancelAnimationFrame(frame);
     };
   }, [props.focusRequest, graph, fitView, fitBounds, currentViewportSize]);
+
+  /**
+   * One-shot explicit box focus (Issue #120): fit the changed area after an agent batch lands.
+   * Waits for a drawable viewport just like focusRequest, and ignores a replayed nonce.
+   */
+  const handledFocusBoundsNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (focusBounds === undefined) return;
+    const nonce = focusBounds.nonce;
+    if (handledFocusBoundsNonce.current === nonce) return;
+    let frame = 0;
+    let cancelled = false;
+    let attempts = 0;
+    const run = (): void => {
+      if (cancelled || handledFocusBoundsNonce.current === nonce) return;
+      if (currentViewportSize() === null) {
+        attempts += 1;
+        if (attempts < FIT_RETRY_FRAMES) frame = requestAnimationFrame(run);
+        else handledFocusBoundsNonce.current = nonce;
+        return;
+      }
+      handledFocusBoundsNonce.current = nonce;
+      void fitBounds(focusBounds.bounds, {
+        padding: focusBounds.padding ?? 0.35,
+        duration: focusBounds.duration ?? 250,
+      });
+    };
+    frame = requestAnimationFrame(run);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [focusBounds, fitBounds, currentViewportSize]);
 
   // While a fit is pending, refit whenever the canvas width changes (panel open/close), so
   // the frame is computed against the width the nodes are actually drawn into.

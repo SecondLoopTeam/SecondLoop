@@ -90,6 +90,13 @@ export interface StepEditDrawerProps {
    * transition), so the canvas badge and mini capsule refresh without waiting for the poll.
    */
   onTaskStateChange?(): void;
+  /**
+   * Issue #120 §2: before the preview dry-run leaves, flush the shell's pending layout
+   * debounce and snapshot the canvas. May return the converged revision to use.
+   */
+  onBeforePreview?(): Promise<number | undefined> | number | undefined;
+  /** Issue #120 §2: whether this drawer currently holds a pending preview layout. */
+  onLayoutHoldChange?(held: boolean): void;
 }
 
 export interface StepEditDrawerViewProps {
@@ -1944,6 +1951,12 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
     ...(props.onTaskStateChange === undefined
       ? {}
       : { onTaskStateChange: props.onTaskStateChange }),
+    ...(props.onBeforePreview === undefined
+      ? {}
+      : { onBeforePreview: props.onBeforePreview }),
+    ...(props.onLayoutHoldChange === undefined
+      ? {}
+      : { onLayoutHoldChange: props.onLayoutHoldChange }),
   });
   const [revision, setRevision] = useState<number | null>(props.baseRevision ?? null);
   const [syncDownstream, setSyncDownstream] = useState<boolean>(props.syncDownstream ?? true);
