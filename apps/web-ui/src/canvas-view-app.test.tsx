@@ -445,6 +445,40 @@ function runSummary(overrides: Record<string, unknown> = {}): Record<string, unk
   };
 }
 
+function failedStepGraph(): GraphIR {
+  return {
+    graphId: 'g1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 's1',
+        nodeType: 'step',
+        label: '抓取商品详情',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'xhs', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxTokens: 1 },
+      },
+    ],
+    edges: [],
+  } as unknown as GraphIR;
+}
+
+function failedRun(): unknown {
+  return makeRun({
+    runId: 'r1',
+    status: 'failed',
+    graphVersion: 1,
+    nodes: [
+      { nodeId: 's1', state: 'failed', attempt: 1, error: '技能脚本语法错误：unexpected indentation', failureClass: 'skill' },
+    ],
+  });
+}
+
 beforeEach(() => {
   h.resetState();
   FakeEventSource.instances = [];
@@ -540,25 +574,41 @@ describe('Scenario B — history replay returns to the draft with the preview re
   });
 });
 
-describe('Scenario E — a same-topology history run still shows the read-only banner', () => {
-  it('enters history purely from ?run=, regardless of topology', async () => {
-    h.graphs.set('g1', { ...starterGraph(), graphId: 'g1' });
-    h.getRunGraph.mockResolvedValue({
-      graph: { ...starterGraph(), graphId: 'g1' },
-      graphVersion: 1,
-      graphId: 'g1',
-      runId: 'r1',
-    });
-    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'succeeded', graphVersion: 1 }));
+describe('Scenario E — a same-topology history run is fully read-only (failed step)', () => {
+  it('hides/disables the #95 diagnose and every rerun/retry entry while a history run is shown', async () => {
+    const graph = failedStepGraph();
+    h.graphs.set('g1', graph);
+    h.getRunGraph.mockResolvedValue({ graph, graphVersion: 1, graphId: 'g1', runId: 'r1' });
+    h.getRun.mockResolvedValue(failedRun());
     window.history.replaceState(null, '', '/?graph=g1&run=r1');
     const container = await mountApp();
     await flushTasks();
 
+    // 场景 E: topology identical to the draft, but ?run= still enters the read-only replay.
     expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
-    expect(buttonContaining(container, '返回编辑草稿')).toBeTruthy();
-    // The App withholds the #95 diagnose entry while read-only (StepCard then hides it).
+    expect(container.textContent).toContain('正在查看历史运行快照（只读）');
+
+    // Open the failed step's detail drawer via the command palette (goto-node).
+    await act(async () => {
+      window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    });
+    await flushTasks();
+    const dialog = container.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const nodeButton = Array.from(dialog!.querySelectorAll('button')).find((candidate) =>
+      (candidate.textContent ?? '').includes('抓取商品详情'),
+    ) as HTMLButtonElement | undefined;
+    expect(nodeButton).toBeTruthy();
+    await click(nodeButton);
+    await flushTasks();
+
+    // The drawer is read-only: no #95 diagnose, no "带修改意见重试", retry scopes disabled.
+    expect(container.querySelector('[data-readonly-banner]')).not.toBeNull();
     expect(container.querySelector('[data-node-diagnose]')).toBeNull();
-    expect(container.querySelector('[data-step-diagnose]')).toBeNull();
+    expect(container.textContent).not.toContain('按本次报错 AI 诊断修复');
+    expect(container.querySelector('[data-rerun-instruction]')).toBeNull();
+    expect(buttonByText(container, '仅重试此步')?.disabled).toBe(true);
+    expect(buttonByText(container, '单步重跑')?.disabled).toBe(true);
   });
 });
 
@@ -616,6 +666,35 @@ describe('Scenario H — browser back/forward stays in sync', () => {
     await flushTasks();
     await flushTasks();
     expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+  });
+});
+
+describe('focusNextApproval — leaving history before selecting a live run (P1-2)', () => {
+  it('returns to the draft and clears ?run= before selecting the next pending run', async () => {
+    const graph = failedStepGraph();
+    h.graphs.set('g1', graph);
+    h.getRunGraph.mockResolvedValue({ graph, graphVersion: 1, graphId: 'g1', runId: 'r1' });
+    h.getRun.mockResolvedValue(makeRun({ runId: 'r1', status: 'running', graphVersion: 1 }));
+    h.listPendingApprovals.mockResolvedValue({
+      approvals: [
+        { runId: 'r2', nodeId: 's1', artifactNodeId: 's1', attempt: 1 },
+      ],
+    });
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+    const pendingButton = buttonContaining(container, '待拍板');
+    expect(pendingButton).toBeTruthy();
+    await click(pendingButton);
+    await flushTasks();
+
+    // Left history for the workbench; nothing stale remains in the URL.
+    expect(new URLSearchParams(window.location.search).get('run')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('graph')).toBe('g1');
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
   });
 });
 

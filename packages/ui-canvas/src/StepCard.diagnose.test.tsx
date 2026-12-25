@@ -168,6 +168,18 @@ describe('StepCard — Issue #95 diagnose entry', () => {
     expect(html).not.toContain('按本次报错 AI 诊断修复');
   });
 
+  it('hides the diagnose and rerun entries on a read-only snapshot (Issue #122 P0-1)', () => {
+    const onDiagnoseFailure = vi.fn();
+    const container = mount(
+      runtime({ onDiagnoseFailure, readOnly: true, runtimes: { s1: failedNode('skill') } }),
+    );
+    expect(container.querySelector('[data-step-diagnose="true"]')).toBeNull();
+    expect(container.textContent).not.toContain('按本次报错 AI 诊断修复');
+    // The floating/detailed rerun actions are withheld while read-only.
+    expect(container.textContent).not.toContain('仅重试此步');
+    expect(container.textContent).not.toContain('重跑下游');
+  });
+
   it('does not render the entry when the failure class is unknown but the kind is mcp', () => {
     const onDiagnoseFailure = vi.fn();
     const html = staticRender(

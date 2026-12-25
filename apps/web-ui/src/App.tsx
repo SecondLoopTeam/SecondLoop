@@ -2357,16 +2357,16 @@ export function App() {
    * something. The status passed here is aligned to `selectedRunId` so the previous run's
    * terminal state cannot suppress the refetch for a newly selected run.
    */
-  const selectedRunStatus = alignedRunStatus(fetchedRun, selectedRunId);
+  const selectedRunStatus = alignedRunStatus(fetchedRun, activeRunId);
   const selectedRunTerminal = isTerminalRunStatus(selectedRunStatus);
-  const deliverablesKey = deliverablesRefreshKey(selectedRunId, selectedRunStatus);
+  const deliverablesKey = deliverablesRefreshKey(activeRunId, selectedRunStatus);
   useEffect(() => {
-    if (selectedRunId === null) {
+    if (activeRunId === null) {
       setDeliverables([]);
       return;
     }
     let active = true;
-    listDeliverables(selectedRunId)
+    listDeliverables(activeRunId)
       .then((result) => {
         if (active) setDeliverables(result.deliverables);
       })
@@ -2379,7 +2379,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [deliverablesKey, selectedRunId]);
+  }, [deliverablesKey, activeRunId]);
 
   const graph = workbench.graph;
   const blackboard = workbench.blackboard;

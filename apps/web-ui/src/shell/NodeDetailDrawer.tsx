@@ -538,7 +538,8 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
         <button
           type="button"
           className={`${PRIMARY_BTN} flex-1`}
-          disabled={run === null}
+          disabled={run === null || props.readOnly === true}
+          title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
           onClick={() => props.onRerun(node.id, 'single')}
         >
           单步重跑
@@ -546,7 +547,8 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
         <button
           type="button"
           className={`${SECONDARY_BTN} flex-1`}
-          disabled={run === null}
+          disabled={run === null || props.readOnly === true}
+          title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
           onClick={() => props.onRerun(node.id, 'downstream')}
         >
           重跑下游
@@ -3389,6 +3391,8 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
               <button
                 type="button"
                 className={`${PRIMARY_BTN} flex-1`}
+                disabled={props.readOnly === true}
+                title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
                 onClick={() => props.onRerun(node.id, 'single')}
               >
                 仅重试此步
@@ -3396,6 +3400,8 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
               <button
                 type="button"
                 className={`${SECONDARY_BTN} flex-1`}
+                disabled={props.readOnly === true}
+                title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
                 onClick={() => props.onRerun(node.id, 'downstream')}
               >
                 重跑下游
