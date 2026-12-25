@@ -15,6 +15,12 @@ const singleNode: ArtifactNode = {
   label: 'note',
   dataType: { media: 'json', cardinality: 'single' },
 };
+const imageListNode: ArtifactNode = {
+  id: 'images',
+  nodeType: 'artifact',
+  label: 'images',
+  dataType: { media: 'image', cardinality: 'list' },
+};
 
 function depsWithBody(body: string | null): Pick<Dependencies, 'storage'> {
   return {
@@ -103,6 +109,30 @@ describe('hydrateListArtifactItems', () => {
       listNode,
       base,
     );
+    expect(hydrated).toBe(base);
+  });
+
+  it('does not read the body of a non-JSON list (media gate)', async () => {
+    let reads = 0;
+    const deps = {
+      storage: {
+        async readObject(): Promise<Uint8Array> {
+          reads += 1;
+          return new TextEncoder().encode('[1,2,3]');
+        },
+      },
+    } as unknown as Pick<Dependencies, 'storage'>;
+    const base = envelope({ type: 'image' });
+    const hydrated = await hydrateListArtifactItems(deps, imageListNode, base);
+    expect(hydrated).toBe(base);
+    expect(reads).toBe(0);
+  });
+
+  it('leaves a non-finite JSON body untouched instead of throwing', async () => {
+    const base = envelope();
+    // JSON.parse('1e400') yields Infinity, which canonicalJson refuses; the hydrate must
+    // swallow that and return the artifact unchanged rather than failing the step.
+    const hydrated = await hydrateListArtifactItems(depsWithBody('[1e400]'), listNode, base);
     expect(hydrated).toBe(base);
   });
 });

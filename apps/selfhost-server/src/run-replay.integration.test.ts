@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  createLocalStorage,
   createSelfhostDurableRunner,
   type SelfhostDurableRunner,
 } from '@secondloop/adapters-selfhost';
@@ -18,6 +22,7 @@ import type {
   SandboxPort,
   StepNode,
 } from '@secondloop/core';
+import { materializeListItems } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
 import { createRunFunction } from './run-function.js';
 import { withDb, type SqlClient } from '../test/run-lifecycle-support.js';
@@ -198,10 +203,16 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
       return () => {};
     },
   };
-  const dispatches: Array<{ nodeId: string; attempt: number }> = [];
+  const dispatches: Array<{ nodeId: string; attempt: number; itemKey?: string }> = [];
   const sandbox = {
-    async dispatchSkillJob(payload: { nodeId: string; attempt: number }) {
-      dispatches.push({ nodeId: payload.nodeId, attempt: payload.attempt });
+    async dispatchSkillJob(payload: { nodeId: string; attempt: number; itemKey?: string }) {
+      dispatches.push({
+        nodeId: payload.nodeId,
+        attempt: payload.attempt,
+        ...(payload.itemKey === undefined || payload.itemKey === ''
+          ? {}
+          : { itemKey: payload.itemKey }),
+      });
       return { jobId: `job-${payload.nodeId}-${payload.attempt}` };
     },
     async steerRunningJob() {},
@@ -246,6 +257,14 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
     db: db as never,
     inngest: inngest as never,
   });
+  // A real local object store: run-function's list hydration reads a genuine file from it
+  // (no stub hydrator), which is what these integration tests exercise.
+  const storage = createLocalStorage({
+    storageRoot: mkdtempSync(join(tmpdir(), 'sl-replay-storage-')),
+    publicBaseUrl: 'http://127.0.0.1:3099',
+    signingSecret: 'secret',
+    defaultTtlSec: 3600,
+  });
   const deps = {
     config: {
       workspaceId: 'ws-replay',
@@ -259,6 +278,7 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
     eventBus,
     repository,
     sandbox,
+    storage,
     llmGateway: {
       async issueSandboxProxyToken() {
         return 'proxy-token';
@@ -281,7 +301,7 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
   createRunFunction(deps);
   if (handlerRef === undefined) throw new Error('createRunFunction did not capture a handler');
   const handler = handlerRef;
-  return { deps, handler, events, dispatches, sentEvents, recordedArtifacts, durableRunner };
+  return { deps, handler, events, dispatches, sentEvents, recordedArtifacts, durableRunner, storage };
 }
 
 async function insertRun(
@@ -563,6 +583,132 @@ describe('mounted-MCP skill cache policy (Issue #93 1A)', () => {
           event.payload['fromCache'] === true,
       );
       expect(cacheReady).toBeDefined();
+    });
+  });
+});
+
+/* ------------------------------------------------ list artifact hydration wiring (real storage) */
+
+function listFanGraph(): GraphIR {
+  const list: DataTypeSpec = {
+    media: 'json',
+    cardinality: 'list',
+    elementType: { media: 'json', cardinality: 'single' },
+  };
+  const single: DataTypeSpec = { media: 'json', cardinality: 'single' };
+  const artifact = (id: string, dataType: DataTypeSpec = list): ArtifactNode => ({
+    id, nodeType: 'artifact', label: id, dataType,
+  });
+  const producer: StepNode = {
+    id: 's-collect', nodeType: 'step', label: 's-collect', kind: 'skill', executionTier: 'agentic',
+    skillRef: { skillId: 'skill-collect', skillVersion: '1.0.0' },
+    inputs: [{ slot: 'topic', label: 'topic', required: true, dataType: single }],
+    outputs: [{ slot: 'out', label: 'out', required: true, dataType: list }],
+    config: {}, budget: { maxTokens: 1024 },
+  };
+  const fan: StepNode = {
+    id: 's-fan', nodeType: 'step', label: 's-fan', kind: 'skill', executionTier: 'agentic',
+    skillRef: { skillId: 'skill-fan', skillVersion: '1.0.0' },
+    inputs: [{ slot: 'item', label: 'item', required: true, dataType: single }],
+    outputs: [{ slot: 'out', label: 'out', required: true, dataType: list }],
+    config: {}, budget: { maxTokens: 1024 },
+  };
+  return {
+    graphId: 'graph-list-fan', version: 1, blackboardSchemaVersion: 1,
+    nodes: [artifact('a-topic', single), producer, artifact('a-videos'), fan, artifact('a-out')],
+    edges: [
+      { id: 'e0', source: 'a-topic', target: 's-collect', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+      { id: 'e1', source: 's-collect', target: 'a-videos', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e2', source: 'a-videos', target: 's-fan', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e3', source: 's-fan', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
+function findSandboxResultEvent(
+  h: ReturnType<typeof makeHarness>,
+  runId: string,
+  nodeId: string,
+  itemKey?: string,
+): SentEvent {
+  const event = [...h.sentEvents]
+    .reverse()
+    .find(
+      (candidate) =>
+        candidate.name === 'secondloop/sandbox.result' &&
+        candidate.data['runId'] === runId &&
+        candidate.data['nodeId'] === nodeId &&
+        (itemKey === undefined || candidate.data['itemKey'] === itemKey),
+    );
+  if (event === undefined) throw new Error(`no sandbox.result event for ${nodeId}/${itemKey ?? ''}`);
+  return event;
+}
+
+describe('list artifact hydration wiring (real LocalStorage)', () => {
+  it('hydrates a sandbox list producer from the real file and fans out exactly one trial item', async () => {
+    await withDb(async (db, sqlClient) => {
+      const runId = `run-list-${randomUUID()}`;
+      const graph = listFanGraph();
+      const blackboard: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      await sqlClient`
+        INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, trial_scope, status)
+        VALUES (${runId}, 'ws-replay', ${graph.graphId}, ${graph.version},
+          ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb,
+          ${JSON.stringify({ mode: 'firstN', n: 1 })}::jsonb, 'queued')`;
+
+      const h = makeHarness(db, sqlClient);
+      const driver = new DurableStepDriver();
+      const trigger = { name: 'secondloop/run.requested', data: { runId, workspaceId: 'ws-replay' } };
+
+      expect(await driver.invoke(h.handler, trigger)).toBe('suspended');
+      expect(h.dispatches.filter((d) => d.nodeId === 's-collect')).toEqual([
+        { nodeId: 's-collect', attempt: 1 },
+      ]);
+
+      // The producer writes a real 20-row JSON array (no items) into local storage.
+      const rows = Array.from({ length: 20 }, (_, i) => ({ link: `https://example.com/${String(i)}`, likeCount: i }));
+      const bytes = Buffer.from(JSON.stringify(rows), 'utf8');
+      const uri = await h.storage.putObject(
+        `runs/${runId}/videos.json`,
+        bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+        'application/json',
+      );
+      await h.durableRunner.runner.sendSandboxResult({
+        runId, nodeId: 's-collect', attempt: 1,
+        idempotencyKey: `sandbox-result:${runId}:s-collect:1`,
+        status: 'succeeded',
+        artifacts: [{
+          artifactId: `artifact-${runId}-videos`, runId, nodeId: 'a-videos', attempt: 1,
+          inputHash: 'pending', type: 'json', summary: 'videos.json', storageUri: uri, sizeBytes: bytes.length,
+        }],
+        usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+      });
+      driver.delivered.push({ name: 'secondloop/sandbox.result', data: findSandboxResultEvent(h, runId, 's-collect').data });
+
+      // run-function hydrates the list from the real file before planning, then dispatches one item.
+      expect(await driver.invoke(h.handler, trigger)).toBe('suspended');
+      const videos = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-videos');
+      expect(videos?.items).toHaveLength(20);
+      const firstId = videos!.items![0]!.elementId;
+      expect(firstId).toBe(materializeListItems(rows)[0]!.elementId);
+      expect(h.dispatches.filter((d) => d.nodeId === 's-fan')).toEqual([
+        { nodeId: 's-fan', attempt: 1, itemKey: firstId },
+      ]);
+
+      await h.durableRunner.runner.sendSandboxResult({
+        runId, nodeId: 's-fan', attempt: 1, itemKey: firstId,
+        idempotencyKey: `sandbox-result:${runId}:s-fan:${firstId}:1`,
+        status: 'succeeded',
+        artifacts: [{
+          artifactId: `item-${firstId}`, runId, nodeId: 'a-out', attempt: 1, inputHash: 'pending-item',
+          type: 'json', summary: 'one', storageUri: `sl://local/runs/${runId}/${firstId}.json`, sizeBytes: 1, itemKey: firstId,
+        }],
+        usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+      });
+      driver.delivered.push({ name: 'secondloop/sandbox.result', data: findSandboxResultEvent(h, runId, 's-fan', firstId).data });
+
+      expect(await driver.invoke(h.handler, trigger)).toBe('completed');
+      expect(await runStatus(sqlClient, runId)).toBe('succeeded');
     });
   });
 });

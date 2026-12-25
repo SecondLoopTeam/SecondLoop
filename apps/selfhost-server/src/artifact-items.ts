@@ -24,6 +24,9 @@ export async function hydrateListArtifactItems(
   artifact: ArtifactEnvelope,
 ): Promise<ArtifactEnvelope> {
   if (node === undefined || node.dataType.cardinality !== 'list') return artifact;
+  // Only a JSON list has per-element rows we can derive; a binary/image list would otherwise
+  // read its whole (possibly large) body just to fail JSON.parse. Gate before the read.
+  if (artifact.type !== 'json' && node.dataType.media !== 'json') return artifact;
   // Items already known (a manifest-declared list, an aggregate, or a prior hydration) win.
   if (artifact.items !== undefined) return artifact;
   // A per-item artifact is already one element's slice, not a list to expand again.
@@ -47,5 +50,11 @@ export async function hydrateListArtifactItems(
     return artifact;
   }
   if (!Array.isArray(parsed)) return artifact;
-  return { ...artifact, items: materializeListItems(parsed) };
+  // `canonicalJson` refuses non-finite numbers (`JSON.parse('1e400')` → Infinity), so a
+  // malformed-but-parseable body must not turn into a step failure: leave it untouched.
+  try {
+    return { ...artifact, items: materializeListItems(parsed) };
+  } catch {
+    return artifact;
+  }
 }

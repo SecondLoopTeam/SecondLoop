@@ -907,6 +907,19 @@ export class GraphInterpreter {
       }
     }
 
+    // Seed artifacts also feed the planner directly (retry-failed-items, a from-node rerun, a
+    // frozen list, or an entry list used as an element source), not through the cache lookup,
+    // so a pre-wiring row with `items = NULL` must be backfilled here too or the fan-out
+    // plans zero items. The host hydrator is a no-op for non-list nodes, per-item rows and
+    // artifacts that already carry items.
+    if (this.deps.hydrateListArtifact !== undefined) {
+      for (const [key, artifact] of [...artifactsByNode.entries()]) {
+        const node = graph.nodes.find((candidate) => candidate.id === key);
+        if (node === undefined || node.nodeType !== 'artifact') continue;
+        artifactsByNode.set(key, await this.deps.hydrateListArtifact(node, artifact));
+      }
+    }
+
     const cacheHits: string[] = [];
     const executed: string[] = [];
     const errors: Array<{ nodeId: string; error: string }> = [];
