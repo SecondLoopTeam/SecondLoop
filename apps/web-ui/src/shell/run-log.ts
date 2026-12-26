@@ -99,6 +99,33 @@ interface OpenToolRow {
   callId?: string;
 }
 
+/** The bare scroll tool name the gateway emits (tolerate an MCP-qualified name too). */
+function isBrowserScrollTool(name: string): boolean {
+  return name === 'browser_scroll' || name.endsWith('__browser_scroll');
+}
+
+/**
+ * A successful scroll's `end` event already carries a truthful, desensitized Chinese result
+ * summary in `detail` (real displacement / already-at-boundary / not-moved reason). Surface
+ * exactly that for `browser_scroll`, and nothing else: any other tool, a failed call (handled
+ * by the failure path), or the legacy static action label (no result keywords) returns
+ * undefined so a legacy event never adds a duplicate line.
+ */
+export function scrollResultDetailZh(
+  toolName: string,
+  payload: Record<string, unknown>,
+  failed: boolean,
+): string | undefined {
+  if (failed || !isBrowserScrollTool(toolName)) return undefined;
+  const raw = readString(payload, ['detail']);
+  if (raw === undefined) return undefined;
+  const sanitized = sanitizeDetail(raw);
+  if (sanitized === undefined || !/(?:位移|未滚动|滚动边界|不可滚动)/u.test(sanitized)) {
+    return undefined;
+  }
+  return sanitized;
+}
+
 /**
  * Project one node's `canvas_events` into display-ready {@link LiveLogEntry} rows.
  *
@@ -178,7 +205,7 @@ export function buildRunLog(
         const row = openRows[i];
         if (row === undefined) continue;
         if (toolCallId !== undefined) {
-          if (row.callId === toolCallId) {
+          if (row.callId === toolCallId && (toolName === 'tool' || row.tool === toolName)) {
             openIndex = i;
             break;
           }
@@ -193,6 +220,9 @@ export function buildRunLog(
         ? readString(event.payload, ['error', 'detail', 'message'])
         : undefined;
       const reason = rawReason === undefined ? undefined : sanitizeDetail(rawReason);
+      // A successful scroll shows its real result (moved / at boundary / not moved); this is
+      // undefined for every other tool and for a legacy static label, so nothing else changes.
+      const scrollDetail = scrollResultDetailZh(toolName, event.payload, failed);
       if (openIndex >= 0) {
         const open = openRows[openIndex];
         openRows.splice(openIndex, 1);
@@ -203,12 +233,16 @@ export function buildRunLog(
               ...existing,
               status: failed ? 'fail' : 'ok',
               ...(failed && reason !== undefined ? { detailZh: reason } : {}),
+              ...(scrollDetail !== undefined && scrollDetail !== existing.summaryZh
+                ? { detailZh: scrollDetail }
+                : {}),
             };
           }
         }
         continue;
       }
-      // No matching start (e.g. the log began mid-call): never drop a real failure.
+      // No matching start (e.g. the log began mid-call): never drop a real failure, and still
+      // surface a successful scroll's result.
       if (failed) {
         entries.push({
           ts: event.ts,
@@ -217,6 +251,15 @@ export function buildRunLog(
           status: 'fail',
           summaryZh: toolActionSummary(toolName),
           ...(reason === undefined ? {} : { detailZh: reason }),
+        });
+      } else if (scrollDetail !== undefined) {
+        entries.push({
+          ts: event.ts,
+          phase,
+          tool: toolName,
+          status: 'ok',
+          summaryZh: toolActionSummary(toolName),
+          detailZh: scrollDetail,
         });
       }
     }

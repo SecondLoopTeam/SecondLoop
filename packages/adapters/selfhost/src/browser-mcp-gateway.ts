@@ -34,6 +34,7 @@ import {
 } from '@secondloop/core';
 import type { EgressPolicySnapshot } from './egress-protocol.js';
 import { equalText, deriveSecret, hmacSha256Base64Url } from './signing.js';
+import { scrollStatusMessage } from './browser-scroll-target.js';
 import { scrubRunText } from './secret-registry.js';
 import { workspaceObjectKey } from './storage.js';
 import type {
@@ -54,12 +55,8 @@ import type { LocalAccessDecision, LocalAccessRequest } from './browser-local-ac
 import {
   allowSafeDismiss,
   buildSelectorCorrectionMessage,
-  paceScroll,
-  readScrollStateInPage,
   SENSITIVE_SCREENSHOT_MASK_SELECTORS,
   SELECTOR_CORRECTION_NEXT_STEP,
-  type PacedLocator,
-  type PacedPage,
 } from './browser-provider.js';
 import { visionStateForProbeError } from './vision-probe.js';
 // Issue #57 M5 / R3 P1-7: the pacing primitives moved into the provider so `click`/`fill` can
@@ -1708,6 +1705,59 @@ function resultText(result: Record<string, unknown>): string {
 }
 
 /**
+ * A truthful, operator-facing one-line summary of a `browser_scroll` result for the `end`
+ * tool event: real displacement / unmoved / at-boundary, or the explicit Chinese reason for a
+ * resolution miss. Falls back to `undefined` when the payload cannot be read so the caller
+ * keeps the static action detail.
+ */
+function scrollEndDetailFromResultText(text: string, fallback: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== 'object') return undefined;
+  const r = parsed as Record<string, unknown>;
+  const clip = (value: string): string => (value.length > 120 ? `${value.slice(0, 120)}…` : value);
+  const status = typeof r.status === 'string' ? r.status : undefined;
+  if (r.reason === 'target_detached' || r.reason === 'no_displacement') {
+    return scrollStatusMessage('not_scrollable', {
+      reason: r.reason, moved: r.moved === true, delta: typeof r.delta === 'number' ? r.delta : undefined,
+    });
+  }
+  if (r.reason === 'detection_budget_exhausted' || r.reason === 'traversal_budget_exhausted') {
+    return '探测已达上限，无法确认滚动目标，本次未滚动';
+  }
+  if (status !== undefined && status !== 'ok') {
+    // Keep the operator-facing line free of the raw selector / candidate anchors / page text:
+    // those stay in the model-facing `message` inside the tool result, never in the log.
+    switch (status) {
+      case 'selector_not_found':
+        return '滚动选择器未命中，本次未滚动，请修正 selector';
+      case 'ambiguous_scroll_containers': {
+        const count = Array.isArray(r.candidates) ? r.candidates.length : 0;
+        return `检测到多个可滚动容器（候选 ${String(count)} 个），本次未滚动，请用 selector 指定`;
+      }
+      case 'already_at_boundary':
+        return '已到滚动边界，本次未滚动';
+      default:
+        return '目标不可滚动，本次未滚动';
+    }
+  }
+  const moved = r.moved === true;
+  if (moved) {
+    const delta = typeof r.delta === 'number' ? Math.abs(Math.round(r.delta)) : undefined;
+    const target = (r.target as { kind?: unknown } | undefined)?.kind;
+    const targetText = target === 'window' ? '主窗口' : target === 'element' ? '内部容器' : '目标';
+    return clip(`${fallback}（实际位移 ${delta === undefined ? '?' : String(delta)}px，目标${targetText}）`);
+  }
+  const atBottom = r.atBottom === true;
+  const atTop = r.atTop === true;
+  return clip(`实际未滚动${atBottom ? '（已到底部）' : atTop ? '（已在顶部）' : ''}`);
+}
+
+/**
  * The landed page URL carried by a navigation tool's result, or undefined.
  *
  * The semantic browser tools wrap a `BrowserActionResult` (`{ url, title, … }`) as the JSON
@@ -2100,35 +2150,6 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return resolveAuthWallFlow(session, claims, snapshot);
   }
 
-  /**
-   * Active page for leak-free pacing (Issue #57 M5). `pageFor` is a selfhost-provider helper
-   * not on the frozen port, so it is probed structurally; absent means pacing degrades to the
-   * provider's fast path.
-   */
-  async function pacedPageFor(sessionId: string): Promise<
-    | (PacedPage & {
-        locator(selector: string): PacedLocator;
-        title(): Promise<string>;
-      })
-    | null
-  > {
-    const candidate = provider as unknown as {
-      pageFor?: (id: string) => Promise<
-        | (PacedPage & {
-            locator(selector: string): PacedLocator;
-            title(): Promise<string>;
-          })
-        | null
-      >;
-    };
-    if (typeof candidate.pageFor !== 'function') return null;
-    try {
-      return await candidate.pageFor(sessionId);
-    } catch {
-      return null;
-    }
-  }
-
   /** Device-trust TTL default (Issue #57 M5): 7 days; deployments may configure another. */
   const DEFAULT_DEVICE_TRUST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
   const deviceTrustTtlMs = options.deviceTrustTtlMs ?? DEFAULT_DEVICE_TRUST_TTL_MS;
@@ -2235,6 +2256,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   }
 
   const sessions = new Map<string, GatewaySession>();
+  const liveToolIds = new Set<string>();
   const creating = new Map<string, Promise<GatewaySession>>();
   /** Cancels a create still queued for a concurrency slot when its job is released/aborted. */
   const creatingAborts = new Map<string, AbortController>();
@@ -3341,6 +3363,13 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         ok = false;
         endDetail = summariseToolError(text);
         if (isBrowserCrashError(text)) crashText = text;
+      }
+      // Live Watch backend action summary must show what really happened: a scroll that
+      // moved nothing, hit the boundary, or missed its selector says so instead of echoing
+      // the static "向下滚动页面".
+      if (tracked && name === 'browser_scroll' && result['isError'] !== true) {
+        const scrollDetail = scrollEndDetailFromResultText(resultText(result), actionDetail);
+        if (scrollDetail !== undefined) endDetail = scrollDetail;
       }
       if (tracked) {
         const tripped = await noteCrashOutcome(claims, crashText, ok);
@@ -5398,48 +5427,20 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           return toolResult('browser_scroll 需要 direction（down/up/top/bottom）', true);
         }
         if (extras.scroll === undefined) return toolResult('当前浏览器提供方不支持滚动页面', true);
+        // Standard and human-paced scrolling now share one provider path (same target, same
+        // measurement). Pacing only tells the provider to wheel at the resolved hit point.
         const scrollUrl = await extras.currentUrl?.(session.sessionId).catch(() => undefined);
-        const scrollPage =
-          (direction === 'down' || direction === 'up') && pacingEnabledFor(session, scrollUrl)
-            ? await pacedPageFor(session.sessionId)
-            : null;
-        let result: BrowserScrollResult;
-        if (scrollPage !== null) {
-          const selector = asString(args.selector) ?? null;
-          const evaluate = (
-            scrollPage as unknown as { evaluate: (fn: any, arg: any) => Promise<any> }
-          ).evaluate;
-          const before = await evaluate
-            .call(scrollPage, readScrollStateInPage, selector)
-            .catch(() => null);
-          const viewportHeight = before?.viewportHeight ?? 800;
-          const amount =
-            typeof args.amount === 'number' ? args.amount : Math.round(viewportHeight * 0.8);
-          await paceScroll(scrollPage, direction === 'down' ? amount : -amount, { humanize: true });
-          const after = await evaluate
-            .call(scrollPage, readScrollStateInPage, selector)
-            .catch(() => null);
-          result = {
-            url: (await extras.currentUrl?.(session.sessionId).catch(() => '')) ?? '',
-            title: await scrollPage.title().catch(() => ''),
-            scrollY: after?.scrollY ?? before?.scrollY ?? 0,
-            scrollHeight: after?.scrollHeight ?? before?.scrollHeight ?? 0,
-            viewportHeight: after?.viewportHeight ?? viewportHeight,
-            contentChanged:
-              before === null || after === null
-                ? false
-                : before.scrollHeight !== after.scrollHeight ||
-                  before.visibleSummary !== after.visibleSummary,
-            visibleSummary: after?.visibleSummary ?? before?.visibleSummary ?? '',
-          };
-        } else {
-          result = await extras.scroll.call(provider, session.sessionId, {
-            direction,
-            ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
-            ...(asString(args.selector) === undefined ? {} : { selector: asString(args.selector) }),
-            ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
-          });
-        }
+        const humanize =
+          (direction === 'down' || direction === 'up') && pacingEnabledFor(session, scrollUrl);
+        const result: BrowserScrollResult = await extras.scroll.call(provider, session.sessionId, {
+          direction,
+          ...(typeof args.amount === 'number' ? { amount: args.amount } : {}),
+          // Preserve an explicit selector even when blank/whitespace: a blank explicit selector
+          // must be reported as selector_not_found, never silently fall back to the window.
+          ...(typeof args.selector === 'string' ? { selector: args.selector } : {}),
+          ...(typeof args.maxScrolls === 'number' ? { maxScrolls: args.maxScrolls } : {}),
+          ...(humanize ? { humanize: true } : {}),
+        });
         bumpPageVersion(session);
         return toolResult(result);
       }
@@ -5691,7 +5692,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         typeof params.arguments === 'object' && params.arguments !== null
           ? (params.arguments as Record<string, unknown>)
           : {};
-      const toolCallId = typeof id === 'string' ? id : String(id);
+      // JSON-RPC ids are client-local. Concurrent clients may use the same number.
+      const toolCallId = liveToolIds.has(String(id)) ? randomUUID() : String(id);
+      liveToolIds.add(toolCallId);
       try {
         const result = await executeTool(toolName, toolArgs, claims, toolCallId);
         return { jsonrpc: '2.0', id, result };
@@ -5705,6 +5708,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             isError: true,
           },
         };
+      } finally {
+        liveToolIds.delete(toolCallId);
       }
     }
     return {

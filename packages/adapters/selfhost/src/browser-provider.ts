@@ -11,6 +11,7 @@ import {
   type ElementHandle,
   type Frame,
   type Locator,
+  type JSHandle,
   type Page,
 } from 'playwright-core';
 import type {
@@ -57,6 +58,17 @@ import {
   type LocalAccessDecision,
   type LocalAccessRequest,
 } from './browser-local-access.js';
+import {
+  type ScrollInPageResult,
+  readScrollDocTokenInPage,
+  scrollInPage,
+  scrollStatusMessage,
+  type ScrollCandidateSummary,
+  type ScrollDirection,
+  type ScrollInPageParams,
+  type ScrollStatus,
+  type ScrollTargetSummary,
+} from './browser-scroll-target.js';
 import {
   egressTierFor,
   guardEgressTarget,
@@ -375,6 +387,12 @@ export interface BrowserScrollOptions {
   selector?: string;
   /** For `bottom`: how many successive scrolls to try for infinite lists. */
   maxScrolls?: number;
+  /**
+   * Light human pacing (site-scoped, global default OFF): move the pointer to the target's
+   * visible hit point and scroll with a real wheel, then measure the same target. The
+   * programmatic (OFF) path is byte-for-byte the previous fast path.
+   */
+  humanize?: boolean;
 }
 
 export interface BrowserScrollResult {
@@ -395,6 +413,35 @@ export interface BrowserScrollResult {
    * its stability — is a second, content-level progress signal independent of scrollHeight.
    */
   visibleSummary: string;
+  /** Whether the target's real scroll offset changed during this call. */
+  moved: boolean;
+  /** Signed change in the target's scroll offset (px); 0 when nothing moved. */
+  delta: number;
+  /** Target scroll offset before the call (px). */
+  before: number;
+  /** Target scroll offset after the call (px). */
+  after: number;
+  atTop: boolean;
+  atBottom: boolean;
+  /**
+   * Resolution outcome. `ok` moved a real scroll target; `selector_not_found` means the
+   * explicit selector missed (and the window was NOT substituted); `ambiguous_scroll_containers`
+   * means several containers qualified and none was guessed; `already_at_boundary` /
+   * `not_scrollable` explain a no-op.
+   */
+  status: ScrollStatus;
+  /** Which element (or the window) the step targeted, when one was resolved. */
+  target?: ScrollTargetSummary;
+  /** Scrollable pixels left in the requested direction after the call. */
+  remaining?: number;
+  /** Operator/model-facing Chinese explanation for a non-`ok` — or a zero-displacement — result. */
+  message?: string;
+  /** Safe candidate selectors, only set when the outcome is `ambiguous_scroll_containers`. */
+  candidates?: ScrollCandidateSummary[];
+  /** Per-step measurements for a multi-step (`bottom` maxScrolls) scroll; never a bare summary. */
+  steps?: Array<{ index: number; before: number; after: number; delta: number; amount?: number; remaining?: number; atTop?: boolean; atBottom?: boolean; reason?: string }>;
+  /** Short internal reason code (e.g. `target_detached`), safe for logs. */
+  reason?: string;
 }
 
 export interface BrowserWaitOptions {
@@ -801,6 +848,13 @@ interface SessionRecord {
    * dedup-suppressed snapshot did not resend stay valid (Issue #32 P0-1).
    */
   snapshotFingerprint?: string;
+  /**
+   * Last pointer interaction (click / coordinate click) in top-document CSS px, tagged with
+   * the page URL it happened on. The no-selector scroll heuristic uses it to find the inner
+   * scroll container the operator just touched; the URL tag stops a stale point from a
+   * previous page steering a scroll after navigation (防跨页陈旧误用).
+   */
+  lastInteraction?: { x: number; y: number; url: string; atMs: number; timeOrigin: number; pageRef: Page; handle: JSHandle<ScrollInPageResult> };
 }
 
 /**
@@ -3620,7 +3674,7 @@ export async function paceClick(
 export async function paceScroll(
   page: PacedPage,
   deltaY: number,
-  options: { humanize: boolean; rng?: PacedRng; sleep?: PacedSleep },
+  options: { humanize: boolean; rng?: PacedRng; sleep?: PacedSleep; verify?: () => Promise<number> },
 ): Promise<void> {
   if (!options.humanize) {
     await page.mouse.wheel(0, deltaY);
@@ -3631,7 +3685,10 @@ export async function paceScroll(
   const steps = 2 + Math.floor(rng() * 4); // 2..5
   const per = deltaY / steps;
   for (let index = 0; index < steps; index += 1) {
-    await page.mouse.wheel(0, Math.round(per));
+    const room = await options.verify?.() ?? Infinity;
+    if (room <= 0) break;
+    const segment = Math.round(per * (index + 1)) - Math.round(per * index);
+    if (segment) await page.mouse.wheel(0, Math.sign(segment) * Math.min(Math.abs(segment), room));
     await sleep(80 + Math.round(rng() * 120)); // 80..200ms
   }
 }
@@ -3641,6 +3698,9 @@ function iso(ms: number): string {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A click point older than this is not reused to steer a scroll (stale layout). */
+const CLICK_POINT_TTL_MS = 5 * 60 * 1000;
 
 /** Snapshot payload budget kept below the 20 KiB MCP output window (Issue #30). */
 const SNAPSHOT_PAYLOAD_BUDGET_BYTES = 18 * 1024;
@@ -4652,6 +4712,31 @@ export function createSelfhostBrowserProvider(
     return record;
   }
 
+  function clearClick(record: SessionRecord): void {
+    void record.lastInteraction?.handle.dispose().catch(() => undefined);
+    record.lastInteraction = undefined;
+  }
+
+  async function captureClick(record: SessionRecord, point: { x: number; y: number } | null) {
+    const page = record.page;
+    if (!point) return;
+    const url = page.url();
+    const handle = await page.evaluateHandle(scrollInPage, {
+      phase: 'click', direction: 'down', interactionPoint: point, capture: true,
+    } satisfies ScrollInPageParams).catch(() => null);
+    if (!handle) return;
+    return async (success: boolean) => {
+      const valid = success && record.page === page && url === page.url() &&
+        await page.evaluate(scrollInPage, {
+          phase: 'click' as const, direction: 'down' as const, interactionPoint: point, binding: handle,
+        }).then((result) => result.status === 'ok').catch(() => false);
+      const token = valid && await page.evaluate(readScrollDocTokenInPage).catch(() => null);
+      if (token && token.href === url && record.page === page) {
+        record.lastInteraction = { ...point, handle, pageRef: page, url, timeOrigin: token.timeOrigin, atMs: Date.now() };
+      } else await handle.dispose().catch(() => undefined);
+    };
+  }
+
   function touch(record: SessionRecord): void {
     record.lastActivityMs = Date.now();
   }
@@ -4944,6 +5029,7 @@ export function createSelfhostBrowserProvider(
       return;
     }
     record.closing = true;
+    clearClick(record);
     sessions.delete(sessionId);
     // Free the running slot immediately (before container teardown) so queued work proceeds.
     releaseSessionLease(sessionId);
@@ -6400,7 +6486,11 @@ export function createSelfhostBrowserProvider(
       timeoutMs?: number,
       waitUntil?: BrowserWaitUntil,
     ): Promise<BrowserActionResult> {
-      return navigate(require(sessionId), url, timeoutMs, normalizeWaitUntil(waitUntil));
+      const record = require(sessionId);
+      const result = await navigate(record, url, timeoutMs, normalizeWaitUntil(waitUntil));
+      // A navigation invalidates any click point taken on the previous document.
+      clearClick(record);
+      return result;
     },
 
     async snapshot(
@@ -6505,6 +6595,7 @@ export function createSelfhostBrowserProvider(
         );
         await emitPointerEvent(record, 'browser_click', normalized.nx, normalized.ny, viewport);
       }
+      const finishClick = await captureClick(record, box && { x: box.x + box.width / 2, y: box.y + box.height / 2 });
       try {
         // R3 P1-7: pacing lives here so `ref` and `selector` targets both get it. OFF (the
         // global default) runs exactly the previous `locator.click({timeout:2000})`.
@@ -6517,8 +6608,11 @@ export function createSelfhostBrowserProvider(
           },
         );
       } catch (error) {
+        await finishClick?.(false);
         throw actionError(error, '点击');
       }
+      clearClick(record);
+      await finishClick?.(true);
       // A click can open a new tab / popup (`target="_blank"`, OAuth window). Wait for it
       // event-driven (150ms fallback) so the result can tell the agent about it immediately,
       // without the old fixed ~700ms spin when the click opens nothing.
@@ -6562,11 +6656,15 @@ export function createSelfhostBrowserProvider(
       const point = normalizedToCssPoint({ nx: x, ny: y }, viewport);
       await emitPointerEvent(record, 'browser_click_at', x, y, viewport);
       const knownTabs = new Set(record.pages.keys());
+      const finishClick = await captureClick(record, point);
       try {
         await record.page.mouse.click(point.x, point.y);
       } catch (error) {
+        await finishClick?.(false);
         throw actionError(error, '点击');
       }
+      clearClick(record);
+      await finishClick?.(true);
       let newTab: BrowserNewTabInfo | undefined;
       const opened = await awaitNewTab(record, knownTabs, NEW_TAB_FALLBACK_MS);
       if (opened !== undefined) {
@@ -6797,73 +6895,151 @@ export function createSelfhostBrowserProvider(
           ? scrollOptions.amount
           : undefined;
       const selector = scrollOptions.selector ?? null;
-      // Snapshot the pre-scroll content so `contentChanged` reflects this scroll, not the
-      // page's baseline. A scroll pinned at the bottom of a dead page leaves both unchanged.
-      const before = await page.evaluate(readScrollStateInPage, selector);
-      for (let index = 0; index < maxScrolls; index += 1) {
-        const step = await page.evaluate(
-          (params: {
-            direction: string;
-            amount: number | null;
-            selector: string | null;
-          }) => {
-            const g = globalThis as unknown as {
-              document: any;
-              innerHeight: number;
-              scrollY: number;
-              scrollTo(x: number, y: number): void;
-              scrollBy(x: number, y: number): void;
-            };
-            const stepPx = params.amount ?? Math.floor(g.innerHeight * 0.9);
-            if (params.selector !== null) {
-              const element = g.document.querySelector(params.selector);
-              if (element !== null) {
-                if (params.direction === 'top') element.scrollTop = 0;
-                else if (params.direction === 'bottom') element.scrollTop = element.scrollHeight;
-                else if (params.direction === 'up') element.scrollTop -= stepPx;
-                else element.scrollTop += stepPx;
-                return {
-                  scrollY: Number(element.scrollTop ?? 0),
-                  scrollHeight: Number(element.scrollHeight ?? 0),
-                  viewportHeight: Number(element.clientHeight ?? 0),
-                };
-              }
-            }
-            if (params.direction === 'top') g.scrollTo(0, 0);
-            else if (params.direction === 'bottom') {
-              g.scrollTo(0, Number(g.document.documentElement.scrollHeight ?? 0));
-            } else if (params.direction === 'up') g.scrollBy(0, -stepPx);
-            else g.scrollBy(0, stepPx);
-            return {
-              scrollY: Number(g.scrollY ?? 0),
-              scrollHeight: Number(g.document.documentElement.scrollHeight ?? 0),
-              viewportHeight: Number(g.innerHeight ?? 0),
-            };
-          },
-          { direction, amount: amount ?? null, selector },
-        );
-        if (direction === 'bottom' && index < maxScrolls - 1) {
-          await sleep(350);
-          const after = await page.evaluate(scrollAtBottomInPage, selector);
-          if (after.atBottom && after.scrollHeight <= step.scrollHeight) break;
+      const humanize = scrollOptions.humanize === true;
+      // Only reuse the last click point on the same document (a reload changes timeOrigin), when
+      // it is recent and the page is visible, so a stale/reloaded-layout point cannot steer
+      // this scroll into the wrong container.
+      const interaction = record.lastInteraction;
+      let interactionPoint: { x: number; y: number } | null = null;
+      if (
+        selector === null && interaction !== undefined &&
+        Date.now() - interaction.atMs <= CLICK_POINT_TTL_MS &&
+        interaction.url === page.url() &&
+        interaction.pageRef === page
+      ) {
+        const token = await page.evaluate(readScrollDocTokenInPage).catch(() => null);
+        if (
+          token !== null &&
+          token.visibility === 'visible' &&
+          token.timeOrigin === interaction.timeOrigin &&
+          token.href === interaction.url
+        ) {
+          interactionPoint = { x: interaction.x, y: interaction.y };
         }
       }
-      touch(record);
-      // `final` reads the target element's own scroll position/height when a selector was
-      // given (not the window's always-zero scrollY), so local scroll containers and virtual
-      // lists fingerprint on real movement (Issue #23 P1-4).
-      const final = await page.evaluate(readScrollStateInPage, selector);
-      return {
-        url: page.url(),
-        title: await page.title().catch(() => ''),
-        scrollY: final.scrollY,
-        scrollHeight: final.scrollHeight,
-        viewportHeight: final.viewportHeight,
-        contentChanged:
-          final.scrollHeight !== before.scrollHeight ||
-          final.visibleSummary !== before.visibleSummary,
-        visibleSummary: final.visibleSummary,
+
+      const baseParams: ScrollInPageParams = {
+        phase: 'resolve',
+        direction: direction as ScrollDirection,
+        amount: amount ?? null,
+        selector,
+        interactionPoint,
       };
+      const binding = await page.evaluateHandle(scrollInPage, {
+        ...baseParams, capture: true,
+        ...(interactionPoint ? { interaction: interaction?.handle } : {}),
+      });
+      try {
+        const resolved = await binding.evaluate(({ held: _held, ...result }) => result);
+        const resolveMessage = scrollStatusMessage(resolved.status, {
+          direction: direction as ScrollDirection,
+          ...(selector === null ? {} : { selector }),
+          ...(resolved.reason === undefined ? {} : { reason: resolved.reason }),
+          ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
+        });
+
+        const title = await page.title().catch(() => '');
+        const beforeState = resolved.before ?? {
+          scrollTop: 0,
+          scrollHeight: 0,
+          viewportHeight: 0,
+          visibleSummary: '',
+          atTop: true,
+          atBottom: true,
+          remaining: 0,
+        };
+
+        // A resolution miss or ambiguity never scrolls and never substitutes the window.
+        if (resolved.status !== 'ok' || resolved.descriptor === undefined) {
+          touch(record);
+          return {
+            url: page.url(),
+            title,
+            scrollY: beforeState.scrollTop,
+            scrollHeight: beforeState.scrollHeight,
+            viewportHeight: beforeState.viewportHeight,
+            contentChanged: false,
+            visibleSummary: beforeState.visibleSummary,
+            moved: false,
+            delta: 0,
+            before: beforeState.scrollTop,
+            after: beforeState.scrollTop,
+            atTop: beforeState.atTop,
+            atBottom: beforeState.atBottom,
+            status: resolved.status,
+            ...(resolved.reason === undefined ? {} : { reason: resolved.reason }),
+            ...(resolved.target === undefined ? {} : { target: resolved.target }),
+            ...(resolved.candidates === undefined ? {} : { candidates: resolved.candidates }),
+            remaining: beforeState.remaining,
+            ...(resolveMessage === undefined ? {} : { message: resolveMessage }),
+          };
+        }
+
+        const steps: NonNullable<BrowserScrollResult['steps']> = [];
+        let last = beforeState;
+        let detached = false;
+        const op = async (phase: 'scroll' | 'measure' | 'hit', wheelPoint?: { x: number; y: number }) => {
+          const result = await page.evaluate(scrollInPage, {
+            phase, binding, direction, amount, wheelPoint,
+          }).catch(() => null);
+          if (!result || result.reason === 'target_detached') detached = true;
+          if (result?.after) last = result.after;
+          else if (result?.before) last = result.before;
+          return result;
+        };
+        const settle = async () => {
+          // A 200ms append must be observable even when the first two frames are identical.
+          for (let i = 0; !detached && i < 8; i += 1) {
+            const prev = last;
+            await sleep(120);
+            await op('measure');
+            if (i >= 2 && last.scrollTop === prev.scrollTop && last.scrollHeight === prev.scrollHeight) break;
+          }
+        };
+        const paced = humanize && (direction === 'down' || direction === 'up');
+        for (let index = 0; index < (paced ? 1 : maxScrolls); index += 1) {
+          const start = last;
+          const distance = direction === 'top' || direction === 'bottom' ? start.remaining :
+            amount ?? Math.floor(start.viewportHeight * 0.9);
+          if (paced && resolved.hitPoint) {
+            const point = resolved.hitPoint;
+            await page.mouse.move(point.x, point.y);
+            await paceScroll(page as unknown as PacedPage, direction === 'up' ? -distance : distance, {
+              humanize: true,
+              verify: async () => {
+                const hit = await op('hit', point);
+                return hit?.hitPoint && !detached ? last.remaining : 0;
+              },
+            });
+            if (!detached) await op('measure');
+          }
+          if (!detached && last.scrollTop === start.scrollTop && last.remaining > 0) await op('scroll');
+          await settle();
+          const delta = last.scrollTop - start.scrollTop;
+          const reason = detached ? 'target_detached' : delta ? 'moved' :
+            last.remaining <= 0 ? 'already_at_boundary' : 'no_displacement';
+          steps.push({ index, amount: distance, before: start.scrollTop, after: last.scrollTop, delta,
+            remaining: last.remaining, atTop: last.atTop, atBottom: last.atBottom, reason });
+          if (detached || last.remaining <= 0 || (!delta && last.scrollHeight === start.scrollHeight)) break;
+        }
+        touch(record);
+        const delta = last.scrollTop - beforeState.scrollTop;
+        const moved = delta !== 0;
+        const status: ScrollStatus = detached ? 'not_scrollable' : !moved && last.remaining <= 0 ? 'already_at_boundary' : 'ok';
+        const reason = detached ? 'target_detached' : moved ? 'moved' : status === 'ok' ? 'no_displacement' : status;
+        const message = scrollStatusMessage(status, { direction, moved, delta, reason });
+        return {
+          url: page.url(), title, scrollY: last.scrollTop, scrollHeight: last.scrollHeight,
+          viewportHeight: last.viewportHeight, visibleSummary: last.visibleSummary,
+          contentChanged: last.scrollHeight !== beforeState.scrollHeight || last.visibleSummary !== beforeState.visibleSummary,
+          moved, delta, before: beforeState.scrollTop, after: last.scrollTop,
+          atTop: last.atTop, atBottom: last.atBottom, status, reason, target: resolved.target,
+          remaining: last.remaining, steps, message,
+        };
+      } finally {
+        if (humanize) await binding.evaluate((result) => result.held?.removeGuard?.()).catch(() => undefined);
+        await binding.dispose().catch(() => undefined);
+      }
     },
 
     async pressKey(sessionId: string, key: string, modifiers?: string[]): Promise<BrowserActionResult> {
@@ -6937,6 +7113,7 @@ export function createSelfhostBrowserProvider(
       await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
       await assertStillAllowed(record, 'back');
       touch(record);
+      clearClick(record);
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),
@@ -6957,6 +7134,7 @@ export function createSelfhostBrowserProvider(
       await page.waitForLoadState('domcontentloaded', { timeout: 3_000 }).catch(() => undefined);
       await assertStillAllowed(record, 'forward');
       touch(record);
+      clearClick(record);
       return {
         url: page.url(),
         title: await page.title().catch(() => ''),

@@ -191,3 +191,104 @@ describe('buildRunLog — vision downgrade (Issue #25 Cap1)', () => {
     expect(log[1]).toMatchObject({ phase: '降级', status: 'ok' });
   });
 });
+
+describe('buildRunLog — browser_scroll result summary (Live Watch)', () => {
+  it('keeps an interrupted scroll on its own row when another tool reuses the id', () => {
+    const log = buildRunLog([
+      event(1, 'tool_start', { toolCallId: '1', toolName: 'browser_scroll' }),
+      event(2, 'tool_start', { toolCallId: '1', toolName: 'browser_click' }),
+      event(3, 'tool_end', { toolCallId: '1', toolName: 'browser_scroll', detail: '实际位移 200px，目标已脱离' }),
+    ], 'n1');
+    expect(log[0]?.detailZh).toContain('200px');
+    expect(log[1]?.detailZh).toBeUndefined();
+  });
+
+  it('shows the real displacement of a successful scroll on the ok row', () => {
+    const log = buildRunLog(
+      [
+        event(1, 'tool_start', { toolCallId: 's1', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+        event(2, 'tool_end', {
+          toolCallId: 's1',
+          toolName: 'browser_scroll',
+          detail: '向下滚动页面（实际位移 720px，目标内部容器）',
+        }),
+      ],
+      'n1',
+    );
+    expect(log).toHaveLength(1);
+    expect(log[0]?.status).toBe('ok');
+    expect(log[0]?.summaryZh).toBe('向下滚动页面');
+    expect(log[0]?.detailZh).toContain('位移');
+    expect(log[0]?.detailZh).toContain('720');
+  });
+
+  it('states a not-moved / boundary outcome instead of a silent success', () => {
+    const log = buildRunLog(
+      [
+        event(1, 'tool_start', { toolCallId: 's2', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+        event(2, 'tool_end', {
+          toolCallId: 's2',
+          toolName: 'browser_scroll',
+          detail: '已到滚动边界，本次未滚动',
+        }),
+      ],
+      'n1',
+    );
+    expect(log[0]?.status).toBe('ok');
+    expect(log[0]?.detailZh).toContain('未滚动');
+  });
+
+  it('does not repeat the static action label for a legacy scroll event', () => {
+    const log = buildRunLog(
+      [
+        event(1, 'tool_start', { toolCallId: 's3', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+        event(2, 'tool_end', { toolCallId: 's3', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+      ],
+      'n1',
+    );
+    expect(log).toHaveLength(1);
+    expect(log[0]?.detailZh).toBeUndefined();
+  });
+
+  it('keeps the failure reason path for a failed scroll', () => {
+    const log = buildRunLog(
+      [
+        event(1, 'tool_start', { toolCallId: 's4', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+        event(2, 'tool_end', {
+          toolCallId: 's4',
+          toolName: 'browser_scroll',
+          status: 'failed',
+          detail: '页面需要登录后才能访问',
+        }),
+      ],
+      'n1',
+    );
+    expect(log[0]?.status).toBe('fail');
+    expect(log[0]?.detailZh).toBe('页面需要登录后才能访问');
+  });
+
+  it('never surfaces a scroll result on a different tool and strips selectors', () => {
+    const log = buildRunLog(
+      [
+        event(1, 'tool_start', { toolCallId: 'w1', toolName: 'browser_wait' }),
+        event(2, 'tool_end', {
+          toolCallId: 'w1',
+          toolName: 'browser_wait',
+          detail: '向下滚动页面（实际位移 1px）',
+        }),
+        event(3, 'tool_start', { toolCallId: 's5', toolName: 'browser_scroll', detail: '向下滚动页面' }),
+        event(4, 'tool_end', {
+          toolCallId: 's5',
+          toolName: 'browser_scroll',
+          detail: '向下滚动页面（实际位移 720px，目标 div#comments.col）',
+        }),
+      ],
+      'n1',
+    );
+    const wait = log.find((entry) => entry.tool === 'browser_wait');
+    const scroll = log.find((entry) => entry.tool === 'browser_scroll');
+    expect(wait?.detailZh).toBeUndefined();
+    expect(scroll?.detailZh).toContain('位移');
+    expect(scroll?.detailZh).not.toContain('div#comments');
+  });
+});

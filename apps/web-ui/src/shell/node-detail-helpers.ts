@@ -10,6 +10,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import { describeRunError, errorLooksLikeModelConfig } from '@secondloop/ui-canvas';
+import { scrollResultDetailZh } from './run-log.js';
 
 /** The subset of a usage report the drawer prints; both the run view and a stream carry it. */
 export interface UsageLike {
@@ -463,10 +464,15 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         // A redacted, truncated summary of what the tool returned (Issue #52) rides on the
         // payload; it is shown folded under the action so a long result never floods the log.
         const resultSummary = readString(payload, ['toolResultSummary']);
+        // A successful scroll carries its real result (moved / at boundary / not moved) on
+        // `detail`; surface it for `browser_scroll` only, never the raw payload, and never a
+        // duplicate of the static action label.
+        const scrollDetail = scrollResultDetailZh(name ?? '', payload, failed);
         entries.push({
           seq: event.seq,
           title,
           ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
+          ...(scrollDetail === undefined ? {} : { detail: scrollDetail }),
           ...(resultSummary === undefined ? {} : { toolResultSummary: resultSummary }),
           tone: failed ? 'error' : 'info',
         });

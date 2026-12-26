@@ -72,6 +72,16 @@ beforeAll(async () => {
       );
       return;
     }
+    if (url.pathname === '/inner') {
+      // Window is locked (html/body overflow hidden); the only scroll surface is an inner panel.
+      const rows = Array.from({ length: 60 }, (_, index) => `<div style="height:40px">评论 ${index + 1}</div>`).join('');
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;overflow:hidden}</style></head><body>
+         <div id="panel" class="comments" style="height:400px;overflow-y:auto;border:1px solid #ccc">${rows}</div>
+         </body></html>`,
+      );
+      return;
+    }
     if (url.pathname === '/form') {
       res.end(
         `<!doctype html><html><head><meta charset="utf-8"><title>Form Page</title></head><body>
@@ -1580,4 +1590,37 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
       }
     }, 60_000);
   });
+});
+
+
+describe.skipIf(!available)('browser_scroll real browser — inner container with the window locked', () => {
+  it('picks the inner panel by geometry (anonymous) with and without a click point', async () => {
+    const { gateway } = makeGateway();
+    const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-scroll-inner' }));
+    try {
+      const goto = await client.callTool('browser_goto', { url: `${base}/inner` });
+      expect(goto.isError ?? false).toBe(false);
+      const first = JSON.parse(textOf(await client.callTool('browser_scroll', { direction: 'down', amount: 200 }))) as {
+        status?: string;
+        delta?: number;
+        target?: { kind?: string; label?: string };
+      };
+      expect(first.status).toBe('ok');
+      expect(first.target?.kind).toBe('element');
+      expect(first.delta ?? 0).toBeGreaterThan(0);
+      expect(first.target?.label ?? '').not.toContain('panel');
+
+      // A click inside the panel makes the no-selector scroll reuse the click point.
+      await client.callTool('browser_click', { selector: '#panel' });
+      const second = JSON.parse(textOf(await client.callTool('browser_scroll', { direction: 'down', amount: 200 }))) as {
+        delta?: number;
+        target?: { kind?: string };
+      };
+      expect(second.target?.kind).toBe('element');
+      expect(second.delta ?? 0).toBeGreaterThan(0);
+    } finally {
+      await client.close().catch(() => undefined);
+      await gateway.cleanup();
+    }
+  }, 90_000);
 });

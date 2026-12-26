@@ -485,6 +485,89 @@ async function countOutputArtifacts(outputDir: string): Promise<number | undefin
 }
 
 /**
+ * Persistent, desensitised per-scroll trace (stderr → the run's container.log).
+ *
+ * Keeps the anonymous target label, the requested step, per-`maxScrolls` measured step and
+ * offset, and the outcome/reason for every scroll so a "reported success but the page never
+ * moved" case can be read back. Never logs a raw page id/class, email, newline or credential —
+ * only an anonymous tag label and numeric geometry.
+ */
+function scrollLogToken(value: unknown, fallback = '?'): string {
+  if (typeof value !== 'string' || value === '') return fallback;
+  const clean = value
+    .replace(/[\r\n\t]+/gu, ' ')
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/gu, '<email>')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  return clean === '' ? fallback : clean.slice(0, 80);
+}
+
+/** Anonymous target token only; a leaked raw id/class/email/newline collapses to `unknown`. */
+function scrollLogTarget(value: unknown): string {
+  if (typeof value !== 'string') return 'unknown';
+  return /^(?:window|[a-z][a-z0-9]*)(?:（嵌套）)?$/u.test(value) ? value : 'unknown';
+}
+
+export function formatScrollLog(args: unknown, record: Record<string, unknown>): string {
+  const direction = (args as { direction?: unknown } | null)?.direction;
+  const amount = (args as { amount?: unknown } | null)?.amount;
+  const maxScrolls = (args as { maxScrolls?: unknown } | null)?.maxScrolls;
+  const selectorArg = (args as { selector?: unknown } | null)?.selector;
+  const target = (record.target as { label?: unknown } | undefined)?.label;
+  const num = (value: unknown): string | undefined =>
+    typeof value === 'number' && Number.isFinite(value) ? String(Math.round(value)) : undefined;
+  const parts: string[] = [
+    `dir=${scrollLogToken(direction)}`,
+    `amount=${num((record.steps as { amount?: number }[] | undefined)?.[0]?.amount) ?? num(amount) ?? '0'}`,
+    ...(num(maxScrolls) === undefined ? [] : [`maxScrolls=${num(maxScrolls) ?? ''}`]),
+    `selector=${typeof selectorArg === 'string' && selectorArg.trim() !== '' ? 'yes' : 'no'}`,
+    `target=${scrollLogTarget(target)}`,
+    `ordinal=${num((record.target as { ordinal?: number } | undefined)?.ordinal) ?? '0'}`,
+    `status=${scrollLogToken(record.status)}`,
+  ];
+  const before = num(record.before);
+  const after = num(record.after);
+  const delta = num(record.delta);
+  const remaining = num(record.remaining);
+  if (before !== undefined) parts.push(`before=${before}`);
+  if (after !== undefined) parts.push(`after=${after}`);
+  if (delta !== undefined) parts.push(`delta=${delta}`);
+  if (remaining !== undefined) parts.push(`remaining=${remaining}`);
+  if (record.reason !== undefined) parts.push(`reason=${scrollLogToken(record.reason)}`);
+  parts.push(`moved=${record.moved === true ? 'true' : 'false'}`);
+  parts.push(`atTop=${record.atTop === true ? 'true' : 'false'}`);
+  parts.push(`atBottom=${record.atBottom === true ? 'true' : 'false'}`);
+  // Per-step real movement for a multi-step (bottom) scroll: never only a bare summary/auto.
+  const steps = record.steps;
+  if (Array.isArray(steps) && steps.length > 0) {
+    const encoded = steps
+      .map((raw) => {
+        const step = raw as { index?: unknown; before?: unknown; after?: unknown; delta?: unknown };
+        const idx = num(step.index) ?? '?';
+        const b = num(step.before) ?? '?';
+        const a = num(step.after) ?? '?';
+        const d = num(step.delta) ?? '?';
+        return `${idx}:${b}->${a}(${d >= '0' ? '+' : ''}${d})`;
+      })
+      .join(';');
+    parts.push(`steps=${encoded}`);
+    for (const step of steps) {
+      if (num(step.amount) === undefined) continue;
+      parts.push(`step[${num(step.index)}] amount=${num(step.amount)} remaining=${num(step.remaining)} atTop=${step.atTop === true} atBottom=${step.atBottom === true} reason=${scrollLogToken(step.reason)}`);
+    }
+  }
+  return parts.join(' ');
+}
+
+function logScrollOutcome(args: unknown, record: Record<string, unknown>): void {
+  try {
+    console.error(`[scroll] ${formatScrollLog(args, record)}`);
+  } catch {
+    // Logging must never break the tool call it observes.
+  }
+}
+
+/**
  * Extract the result-state signal the sliding-window stall detector judges (Issue #25 Cap3).
  *
  * This reads the *result*, not the call: the page URL it reports (or the last one carried
@@ -573,7 +656,16 @@ function summarizeAction(name: string, args: unknown, result: unknown): {
       const argUrl = (args as { url?: unknown }).url;
       if (typeof argUrl === 'string') url = argUrl;
     }
-    return { summary: url === undefined ? bare : `${bare} ${url}`, ...(url === undefined ? {} : { currentUrl: url }) };
+    // The one-line stall summary may be persisted; strip credentials / query / hash so a token
+    // or email in the URL never reaches a log. `currentUrl` keeps the real URL for routing.
+    const summaryUrl =
+      url === undefined
+        ? undefined
+        : url.replace(/^(\w+:\/\/)[^/@]*@/u, '$1').split(/[?#]/u)[0];
+    return {
+      summary: summaryUrl === undefined ? bare : `${bare} ${summaryUrl}`,
+      ...(url === undefined ? {} : { currentUrl: url }),
+    };
   }
   const record = args !== null && typeof args === 'object' ? (args as Record<string, unknown>) : undefined;
   const path = record?.['path'] ?? record?.['script'];
@@ -1066,6 +1158,13 @@ export class SkillHarness {
       // result-state guard must live. It records the result fingerprint (or error) and, when
       // the streak trips, either soft-pauses for a decision or falls back to a hard stop.
       afterToolCall: async (context) => {
+        if (bareToolName(context.toolCall.name) === 'browser_scroll' && !context.isError) {
+          try {
+            logScrollOutcome(context.args, JSON.parse(resultTextOf(context.result)));
+          } catch {
+            // An unstructured legacy response has no measurements to persist.
+          }
+        }
         if (guard.stalled) return { terminate: true };
         const stepKey = batchKeyFor(context.assistantMessage);
         const name = context.toolCall.name;

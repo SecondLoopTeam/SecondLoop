@@ -429,6 +429,150 @@ describe.skipIf(!available)(
       }
     });
 
+    it('measures the original container across boundaries, replacement and deferred growth', async () => {
+      if (!provider) throw new Error('provider missing');
+      const { sessionId } = await provider.createSession({
+        workspaceId: 'ws-scroll', ownerActorId: 'actor-scroll', mode: 'automation',
+        allowedDomains: [testHost], initialUrl: loginUrl, maxDurationSec: 120, idleTimeoutSec: 120,
+      });
+      try {
+        const page = await provider.pageFor(sessionId);
+        if (!page) throw new Error('no live page');
+        const pane = '<div id="main" tabindex="0" style="height:300px;width:320px;overflow:auto">' +
+          '<div style="height:1600px"><span style="opacity:0">private</span>start</div></div>';
+        await page.setContent(pane + pane.replace('main', 'side'));
+        await page.evaluate('main.scrollTop=1300');
+        const ambiguous = await provider.scroll(sessionId, { direction: 'down' });
+        expect(ambiguous.status).toBe('ambiguous_scroll_containers');
+        expect(ambiguous.candidates).toHaveLength(2);
+        await provider.click(sessionId, { selector: '#main' });
+        expect(await provider.scroll(sessionId, { direction: 'down' })).toMatchObject({
+          status: 'already_at_boundary', before: 1300, delta: 0,
+        });
+        expect(await page.evaluate('side.scrollTop')).toBe(0);
+        await page.setContent(`<iframe srcdoc='${pane}' style="height:340px;width:350px"></iframe>`);
+        await page.evaluate(`window.pane = document.querySelector('iframe').contentDocument.querySelector('#main');
+          pane.onscroll = () => pane.replaceWith(pane.cloneNode(true))`);
+        const interrupted = await provider.scroll(sessionId, {
+          selector: '#main', direction: 'down', amount: 200, maxScrolls: 2,
+        });
+        expect(interrupted).toMatchObject({ reason: 'target_detached', moved: true, delta: 200 });
+        expect(interrupted.steps).toHaveLength(1);
+        expect(await page.evaluate("document.querySelector('iframe').contentDocument.querySelector('#main').scrollTop")).toBe(0);
+        await page.evaluate(`window.pane = document.querySelector('iframe').contentDocument.querySelector('#main');
+          pane.onscroll = () => setTimeout(() => pane.firstChild.style.height = '2000px', 200)`);
+        expect(await provider.scroll(sessionId, {
+          selector: '#main', direction: 'bottom', maxScrolls: 3,
+        })).toMatchObject({ after: 1700, remaining: 0 });
+        await page.setContent(pane + pane.replace('main', 'overlay'));
+        await page.evaluate(`overlay.style.cssText += ';position:fixed;inset:0;display:none';
+          main.onwheel = () => overlay.style.display = 'block'`);
+        const paced = await provider.scroll(sessionId, {
+          direction: 'down', amount: 1, humanize: true, selector: '#main',
+        });
+        expect(paced.visibleSummary).toBe('start');
+        expect(await page.evaluate('overlay.scrollTop')).toBe(0);
+      } finally {
+        await provider.releaseSession(sessionId, 'scroll-target');
+      }
+    });
+
+    it('counts a partially clipped pane at its boundary and honors a click on its exposed strip', async () => {
+      if (!provider) throw new Error('provider missing');
+      const { sessionId } = await provider.createSession({
+        workspaceId: 'ws-scroll', ownerActorId: 'actor-scroll', mode: 'automation',
+        allowedDomains: [testHost], initialUrl: loginUrl, viewport: { width: 1000, height: 800 },
+        maxDurationSec: 120, idleTimeoutSec: 120,
+      });
+      try {
+        const page = await provider.pageFor(sessionId);
+        if (!page) throw new Error('no live page');
+        await page.setContent(`
+          <style>
+            body { margin:0; overflow:hidden; display:flex }
+            section { width:500px; height:400px; overflow:auto }
+            section > div { height:1600px }
+            #main { clip-path:inset(0 60% 0 0) }
+          </style>
+          <section id="main" tabindex="0"><div></div></section>
+          <section id="side"><div></div></section>`);
+        await page.evaluate('main.scrollTop = 1200');
+        const positions = () => page.evaluate('[window.scrollY, main.scrollTop, side.scrollTop]');
+        const down = { direction: 'down' as const, amount: 200 };
+        const first = await provider.scroll(sessionId, down);
+        const beforeClick = await positions();
+        await provider.clickAt(sessionId, 0.1, 0.125);
+        await page.evaluate('main.blur()');
+        const clicked = await provider.scroll(sessionId, down);
+        expect({
+          status: first.status, progress: first.candidates?.map((c) => c.progress).sort(),
+          beforeClick, clicked: clicked.status, offset: clicked.before, afterClick: await positions(),
+        }).toEqual({
+          status: 'ambiguous_scroll_containers', progress: [0, 1],
+          beforeClick: [0, 1200, 0], clicked: 'already_at_boundary', offset: 1200, afterClick: [0, 1200, 0],
+        });
+      } finally {
+        await provider.releaseSession(sessionId, 'scroll-target');
+      }
+    });
+
+    it('keeps exposed rows, rendered slot text and the last wheel offset before removal', async () => {
+      if (!provider) throw new Error('provider missing');
+      const { sessionId } = await provider.createSession({
+        workspaceId: 'ws-scroll', ownerActorId: 'actor-scroll', mode: 'automation',
+        allowedDomains: [testHost], initialUrl: loginUrl, viewport: { width: 1000, height: 800 },
+        maxDurationSec: 120, idleTimeoutSec: 120,
+      });
+      try {
+        const page = await provider.pageFor(sessionId);
+        if (!page) throw new Error('no live page');
+        const pane = (id: string, text: string) =>
+          `<div id="${id}" tabindex="0" style="height:400px;width:400px;overflow:auto">
+            <div style="height:1600px">${text}</div></div>`;
+        const side = `<aside style="position:absolute;right:0;top:0">${pane('side', 'side')}</aside>`;
+        const masks = [0, 160, 340].map((y) =>
+          `<div style="position:absolute;top:${y}px;width:400px;height:${y === 160 ? 80 : 60}px;background:black"></div>`,
+        ).join('');
+        await page.setContent('<body style="margin:0;overflow:hidden">' + pane('main', 'main') + side + masks);
+        await page.evaluate('main.scrollTop = 1200');
+        const result = await provider.scroll(sessionId, { direction: 'down' });
+        expect(result.status).toBe('ambiguous_scroll_containers');
+        expect(result.candidates?.map((c) => c.progress).sort()).toEqual([0, 1]);
+        await page.evaluate('main.focus()');
+        expect((await provider.scroll(sessionId, { direction: 'down' })).status).toBe('already_at_boundary');
+        await provider.clickAt(sessionId, 0.1, 0.125);
+        await page.evaluate('main.blur()');
+        expect((await provider.scroll(sessionId, { direction: 'down' })).status).toBe('already_at_boundary');
+        expect(await page.evaluate('side.scrollTop')).toBe(0);
+
+        await page.setContent('<div id="host"></div>' + pane('main', `
+          <span style="clip-path:inset(100%)"><b>clipped</b></span>
+          <span style="color:transparent">clear</span>
+          <span style="-webkit-text-fill-color:transparent">transparent</span>
+          <div id="slots"><span slot="show">visible</span><span slot="hide">hidden</span>unused</div>`) + side);
+        await page.evaluate(`host.attachShadow({mode:'open'}).textContent='direct';
+          slots.attachShadow({mode:'open'}).innerHTML='<slot name="show">fallback</slot><section style="opacity:0"><slot name="hide"></slot></section>'`);
+        const candidates = await provider.scroll(sessionId, { direction: 'down' });
+        expect(candidates.candidates?.map((c) => c.anchor).sort()).toEqual(['side', 'visible']);
+        const scroll = { direction: 'down' as const, selector: '#main' };
+        expect((await provider.scroll(sessionId, { ...scroll, amount: 1 })).visibleSummary).toBe('visible');
+
+        await page.setContent(pane('main', 'start'));
+        await page.evaluate(`window.wheels = 0; main.onwheel = () => wheels++;
+          main.onscroll = () => { window.actual = main.scrollTop; main.remove(); }`);
+        const interrupted = await provider.scroll(sessionId, { ...scroll, amount: 200, humanize: true });
+        const actual = await page.evaluate('window.actual');
+        expect(await page.evaluate('window.wheels')).toBe(1);
+        expect(actual).toBeGreaterThan(0);
+        expect(interrupted).toMatchObject({
+          reason: 'target_detached', moved: true, after: actual, delta: actual,
+          steps: [{ before: 0, after: actual, delta: actual, reason: 'target_detached' }],
+        });
+      } finally {
+        await provider.releaseSession(sessionId, 'scroll-target');
+      }
+    });
+
     it('P0-1: describePoint pierces an open shadow root and returns the inner button text', async () => {
       if (provider === undefined) throw new Error('provider missing');
       const params = {
