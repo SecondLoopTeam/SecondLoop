@@ -14,7 +14,7 @@ import {
   secretParamKeys,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { checkpointResolvedByEvents, deriveStatusFromEvents } from './run-status.js';
+import { deriveStatusFromEvents, effectiveCheckpointWaits } from './run-status.js';
 
 /**
  * Run history: one workflow's runs, newest first, as a page.
@@ -153,35 +153,20 @@ export async function listRunHistory(
       const events = await deps.eventBus.replayAfterSeq(row.id, 0);
       const decided = await deps.db.select().from(approvals).where(eq(approvals.runId, row.id));
 
-      // A checkpoint is pending when it was announced and never answered, keyed by attempt
-      // so a rejection's re-open is counted separately from the one it replaced. Keep the
-      // latest wait's seq/identity so a `checkpoint_resolved` event can clear the wait it
-      // actually answered (and a later new wait stays pending).
-      const waiting = new Map<
-        string,
-        { nodeId: string; attempt: number; seq: number; checkpointId?: string; checkpointKind?: string }
-      >();
-      for (const event of events) {
-        if (event.kind !== 'checkpoint_waiting') continue;
-        const payload = event.payload ?? {};
-        const checkpointId =
-          typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined;
-        const checkpointKind =
-          typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined;
-        waiting.set(`${event.nodeId}#${event.attempt}`, {
-          nodeId: event.nodeId,
-          attempt: event.attempt,
-          seq: event.seq,
-          ...(checkpointId === undefined ? {} : { checkpointId }),
-          ...(checkpointKind === undefined ? {} : { checkpointKind }),
-        });
-      }
-      for (const entry of decided) waiting.delete(`${entry.nodeId}#${entry.attempt}`);
-      // An in-place answer is a `checkpoint_resolved` event, not an approval row: drop those
-      // waits too, or a finished run keeps a stale history badge.
-      for (const [key, mark] of [...waiting]) {
-        if (checkpointResolvedByEvents(events, mark)) waiting.delete(key);
-      }
+      const status = deriveStatusFromEvents(
+        row.graphSnapshot as GraphIR,
+        events,
+        decided,
+        row.status,
+      );
+      const terminalRun =
+        row.status === 'succeeded' ||
+        row.status === 'failed' ||
+        row.status === 'aborted' ||
+        status === 'succeeded' ||
+        status === 'failed' ||
+        status === 'aborted';
+      const pendingWaits = effectiveCheckpointWaits(events, decided, { terminalRun });
 
       // The ordinal is the run's real position in the whole workflow, computed against the
       // stored microseconds in SQL. It deliberately ignores the status filter: the filter
@@ -190,19 +175,14 @@ export async function listRunHistory(
         runId: row.id,
         graphId: row.graphId,
         runNumber: await runNumberFor(deps, row.id),
-        status: deriveStatusFromEvents(
-          row.graphSnapshot as GraphIR,
-          events,
-          decided,
-          row.status,
-        ),
+        status,
         createdAt: row.createdAt.toISOString(),
         updatedAt: row.updatedAt.toISOString(),
         entrySummary: describeEntry(
           row.graphSnapshot as GraphIR,
           row.blackboardSnapshot as BlackboardSnapshot,
         ),
-        pendingApprovals: waiting.size,
+        pendingApprovals: pendingWaits.length,
         // Issue #52: bookmark/lock survive a reload in the history dropdown.
         favorite: row.favorite ?? false,
         lockedAt: row.lockedAt == null ? null : row.lockedAt.toISOString(),

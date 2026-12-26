@@ -358,6 +358,38 @@ describe('deriveNodeStreams cache source run id (P2-1)', () => {
     expect(streams['art-2']?.fromCache).toBe(false);
     expect(streams['art-2']?.cacheSourceRunId).toBeUndefined();
   });
+
+  it('does not mark a same-run replay as cross-run cache reuse (P0-4)', () => {
+    const streams = deriveNodeStreams([
+      {
+        runId: 'run-2',
+        nodeId: 'art-1',
+        attempt: 1,
+        seq: 1,
+        ts: 1000,
+        kind: 'artifact_ready',
+        payload: { fromCache: true, sourceRunId: 'run-2', artifactId: 'own-row' },
+      },
+    ]);
+    expect(streams['art-1']?.fromCache).toBe(false);
+    expect(streams['art-1']?.cacheSourceRunId).toBeUndefined();
+  });
+
+  it('still marks a different source run as cross-run cache reuse', () => {
+    const streams = deriveNodeStreams([
+      {
+        runId: 'run-2',
+        nodeId: 'art-1',
+        attempt: 1,
+        seq: 1,
+        ts: 1000,
+        kind: 'artifact_ready',
+        payload: { fromCache: true, sourceRunId: 'run-1', artifactId: 'old-row' },
+      },
+    ]);
+    expect(streams['art-1']?.fromCache).toBe(true);
+    expect(streams['art-1']?.cacheSourceRunId).toBe('run-1');
+  });
 });
 
 describe('toolActionSummary', () => {
@@ -438,5 +470,143 @@ describe('deriveNodeStreams — concurrent duplicate call id', () => {
     expect(click?.detail).toBe('点击按钮');
     expect(click?.status).toBe('running');
     expect(scroll?.status).toBe('succeeded');
+  });
+});
+
+/**
+ * Issue #133: item-scoped events belong to the per-item progress matrix, never the parent
+ * node stream. A cached child's `artifact_ready` used to paint the whole artifact card as
+ * reused and clear a waiting checkpoint on its producer.
+ */
+describe('deriveNodeStreams item-scoped event isolation (Issue #133)', () => {
+  const graph = {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'step-1',
+        nodeType: 'step',
+        label: '并发步骤',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'x', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxTokens: 1 },
+      },
+      {
+        id: 'art-1',
+        nodeType: 'artifact',
+        label: '结果',
+        dataType: { media: 'json', cardinality: 'list' },
+      },
+    ],
+    edges: [
+      {
+        id: 'e1',
+        source: 'step-1',
+        target: 'art-1',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  } as never;
+
+  it('does not let an item cache hit set the whole artifact cache flag', () => {
+    const itemOnly = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          attempt: 1,
+          itemKey: 'e1',
+          seq: 1,
+          ts: 1,
+          kind: 'artifact_ready',
+          payload: { fromCache: true, sourceRunId: 'run-old', artifactId: 'old', itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(itemOnly['art-1']?.fromCache ?? false).toBe(false);
+
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          attempt: 1,
+          itemKey: 'e1',
+          seq: 1,
+          ts: 1,
+          kind: 'artifact_ready',
+          payload: { fromCache: true, sourceRunId: 'run-old', artifactId: 'old', itemKey: 'e1' },
+        },
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'artifact_ready',
+          payload: { fromCache: false, artifactId: 'agg' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['art-1']?.fromCache).toBe(false);
+    expect(streams['art-1']?.cacheSourceRunId).toBeUndefined();
+  });
+
+  it('does not let an item artifact_ready clear the parent waiting checkpoint', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'checkpoint_waiting',
+          payload: { checkpointKind: 'browser_login' },
+        },
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          attempt: 1,
+          itemKey: 'e1',
+          seq: 2,
+          ts: 2,
+          kind: 'artifact_ready',
+          payload: { fromCache: true, itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['step-1']?.waiting).toBe(true);
+    expect(streams['step-1']?.checkpoint?.checkpointKind).toBe('browser_login');
+  });
+
+  it('does not let an item checkpoint_waiting paint the parent artifact waiting', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          attempt: 1,
+          itemKey: 'e1',
+          seq: 1,
+          ts: 1,
+          kind: 'checkpoint_waiting',
+          payload: { checkpointKind: 'stalled', itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['art-1']?.waiting ?? false).toBe(false);
+    expect(streams['art-1']?.checkpoint).toBeUndefined();
   });
 });

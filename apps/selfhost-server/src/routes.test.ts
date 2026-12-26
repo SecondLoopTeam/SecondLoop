@@ -986,11 +986,94 @@ describe('GET /runs/:runId run-data derivations', () => {
     return new Map(body.nodes.map((node) => [node['nodeId'] as string, node]));
   }
 
-  async function fetchView(events?: CanvasStreamEvent[]) {
-    const app = harness(events);
+  async function fetchView(
+    events?: CanvasStreamEvent[],
+    over?: Parameters<typeof harness>[1],
+  ) {
+    const app = harness(events, over);
     const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
     expect(response.status).toBe(200);
     return (await response.json()) as Record<string, unknown>;
+  }
+
+  function elementGraph() {
+    return {
+      graphId: 'g-element',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'list-src',
+          nodeType: 'artifact' as const,
+          label: '源列表',
+          dataType: {
+            media: 'json' as const,
+            cardinality: 'list' as const,
+            elementType: { media: 'json' as const, cardinality: 'single' as const },
+          },
+        },
+        {
+          id: 's-elem',
+          nodeType: 'step' as const,
+          label: '并发处理',
+          kind: 'skill' as const,
+          executionTier: 'fast' as const,
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+        {
+          id: 'a-mid',
+          nodeType: 'artifact' as const,
+          label: '结果列表',
+          dataType: {
+            media: 'json' as const,
+            cardinality: 'list' as const,
+            elementType: { media: 'json' as const, cardinality: 'single' as const },
+          },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-src',
+          source: 'list-src',
+          target: 's-elem',
+          direction: 'artifact_to_step' as const,
+          slot: 'item',
+          kind: 'data' as const,
+          fanout: 'element' as const,
+        },
+        {
+          id: 'e-mid',
+          source: 's-elem',
+          target: 'a-mid',
+          direction: 'step_to_artifact' as const,
+          slot: 'out',
+          kind: 'data' as const,
+        },
+      ],
+    };
+  }
+
+  function itemEvent(
+    seq: number,
+    nodeId: string,
+    kind: CanvasStreamEvent['kind'],
+    itemKey: string,
+    payload: Record<string, unknown> = {},
+  ): CanvasStreamEvent {
+    return {
+      runId: 'run-1',
+      nodeId,
+      attempt: 1,
+      itemKey,
+      seq,
+      ts: seq,
+      kind,
+      payload: { ...payload, itemKey },
+    } as CanvasStreamEvent;
   }
 
   it('names the run by the workflow ordinal `runNumberFor` returns', async () => {
@@ -1318,6 +1401,124 @@ describe('GET /runs/:runId run-data derivations', () => {
     expect(nodes.get('step-1')?.['downloadUrl']).toBeUndefined();
     expect(nodes.get('art-1')?.['downloadUrl']).toBeUndefined();
   });
+
+  it('keeps a concurrent step/artifact running on an item cache hit and marks no parent cache', async () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', {
+        fromCache: true,
+        artifactId: 'old-item-a',
+      }),
+      ...Array.from({ length: 6 }, (_, index) =>
+        itemEvent(index + 2, 's-elem', 'node_started', `e${String(index + 2)}`),
+      ),
+    ];
+    const itemRow = {
+      id: 'old-item-a',
+      workspaceId: 'ws-test',
+      runId: 'run-1',
+      nodeId: 'a-mid',
+      attempt: 1,
+      inputHash: 'hash-item-e1',
+      type: 'json',
+      summary: 'item e1',
+      storageUri: 'sl://local/ws/ws-test/runs/run-1/a-mid/e1.json',
+      sizeBytes: 10,
+      manifestUri: null,
+      previewMeta: null,
+      origin: 'run',
+      itemKey: 'e1',
+      items: null,
+      partial: false,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    const view = await fetchView(events, {
+      status: 'queued',
+      graph: elementGraph(),
+      artifacts: [itemRow],
+    });
+    expect(view['status']).toBe('running');
+    const nodes = new Map(
+      (view['nodes'] as Array<Record<string, unknown>>).map((node) => [node['nodeId'], node]),
+    );
+    expect(nodes.get('s-elem')?.['state']).toBe('running');
+    expect(nodes.get('a-mid')?.['state']).toBe('running');
+    expect(nodes.get('a-mid')?.['fromCache']).toBeUndefined();
+    expect(nodes.get('s-elem')?.['fromCache']).toBeUndefined();
+  });
+
+  it('reads the aggregate artifact event, not item hits, for the parent cache flag', async () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: true, artifactId: 'old-item-a' }),
+      { ...event(2, 'a-mid', 'artifact_ready', 2000, { fromCache: false, artifactId: 'agg-a' }) },
+    ];
+    const fresh = await fetchView(events, {
+      status: 'queued',
+      graph: elementGraph(),
+      artifacts: [
+        {
+          id: 'agg-a',
+          workspaceId: 'ws-test',
+          runId: 'run-1',
+          nodeId: 'a-mid',
+          attempt: 1,
+          inputHash: 'hash-agg',
+          type: 'json',
+          summary: 'aggregate',
+          storageUri: 'sl://local/ws/ws-test/runs/run-1/a-mid/agg.json',
+          sizeBytes: 10,
+          manifestUri: null,
+          previewMeta: null,
+          origin: 'run',
+          itemKey: '',
+          items: null,
+          partial: false,
+          createdAt: new Date('2026-01-01T00:00:00Z'),
+        },
+      ],
+    });
+    const freshNodes = new Map(
+      (fresh['nodes'] as Array<Record<string, unknown>>).map((node) => [node['nodeId'], node]),
+    );
+    expect(fresh['status']).toBe('succeeded');
+    expect(freshNodes.get('a-mid')?.['fromCache']).toBeUndefined();
+
+    const cached = await fetchView(
+      [
+        itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: true, artifactId: 'old-item-a' }),
+        event(2, 'a-mid', 'artifact_ready', 2000, {
+          fromCache: true,
+          artifactId: 'agg-cached',
+          sourceRunId: 'run-origin',
+        }),
+      ],
+      { status: 'queued', graph: elementGraph() },
+    );
+    const cachedNodes = new Map(
+      (cached['nodes'] as Array<Record<string, unknown>>).map((node) => [node['nodeId'], node]),
+    );
+    expect(cached['status']).toBe('succeeded');
+    expect(cachedNodes.get('a-mid')?.['fromCache']).toBe(true);
+    expect(cachedNodes.get('a-mid')?.['cacheSourceRunId']).toBe('run-origin');
+  });
+
+  it('drops a same-run aggregate replay cache hit even after an item cache hit', async () => {
+    const view = await fetchView(
+      [
+        itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: true, artifactId: 'old-item-a' }),
+        event(2, 'a-mid', 'artifact_ready', 2000, {
+          fromCache: true,
+          artifactId: 'own-agg',
+          sourceRunId: 'run-1',
+        }),
+      ],
+      { status: 'queued', graph: elementGraph() },
+    );
+    const nodes = new Map(
+      (view['nodes'] as Array<Record<string, unknown>>).map((node) => [node['nodeId'], node]),
+    );
+    expect(nodes.get('a-mid')?.['fromCache']).toBeUndefined();
+    expect(nodes.get('a-mid')?.['cacheSourceRunId']).toBeUndefined();
+  });
 });
 
 /**
@@ -1338,6 +1539,7 @@ describe('run status across the history list and the detail view', () => {
     runId: string;
     nodeId: string;
     attempt: number;
+    itemKey?: string;
     seq: number;
     ts: number;
     kind: CanvasStreamEvent['kind'];
@@ -1385,6 +1587,23 @@ describe('run status across the history list and the detail view', () => {
     };
   }
 
+  function elementGraph() {
+    return {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'list-src', nodeType: 'artifact' as const, label: '源列表', dataType: { media: 'json' as const, cardinality: 'list' as const, elementType: { media: 'json' as const, cardinality: 'single' as const } } },
+        { id: 's-elem', nodeType: 'step' as const, label: '并发', kind: 'skill' as const, executionTier: 'fast' as const, skillRef: { skillId: 'x', skillVersion: '1' }, inputs: [], outputs: [], config: {}, budget: { maxTokens: 1 } },
+        { id: 'a-mid', nodeType: 'artifact' as const, label: '结果', dataType: { media: 'json' as const, cardinality: 'list' as const, elementType: { media: 'json' as const, cardinality: 'single' as const } } },
+      ],
+      edges: [
+        { id: 'e-src', source: 'list-src', target: 's-elem', direction: 'artifact_to_step' as const, slot: 'item', kind: 'data' as const, fanout: 'element' as const },
+        { id: 'e-mid', source: 's-elem', target: 'a-mid', direction: 'step_to_artifact' as const, slot: 'out', kind: 'data' as const },
+      ],
+    };
+  }
+
   function chainFor(rows: unknown[]) {
     const chain = {
       from: () => chain,
@@ -1403,7 +1622,9 @@ describe('run status across the history list and the detail view', () => {
   function appFor(options: {
     storedStatus: string;
     events: StreamEvent[];
-    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string }>;
+    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string; itemKey?: string }>;
+    graphSnapshot?: unknown;
+    artifactRows?: unknown[];
   }) {
     const runRow = {
       id: 'run-1',
@@ -1413,7 +1634,7 @@ describe('run status across the history list and the detail view', () => {
       status: options.storedStatus,
       createdAt: new Date('2026-01-01T00:00:00Z'),
       updatedAt: new Date('2026-01-01T00:00:00Z'),
-      graphSnapshot: stepGraph(),
+      graphSnapshot: options.graphSnapshot ?? stepGraph(),
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
     };
     const approvalRows = options.approvalRows ?? [];
@@ -1433,7 +1654,15 @@ describe('run status across the history list and the detail view', () => {
         if (fields !== undefined) return chainFor([]);
         return {
           from: (table: unknown) =>
-            chainFor(table === runs ? [runRow] : table === approvals ? approvalRows : []),
+            chainFor(
+              table === runs
+                ? [runRow]
+                : table === approvals
+                  ? approvalRows
+                  : table === artifactsTable
+                    ? (options.artifactRows ?? [])
+                    : [],
+            ),
         };
       },
       update: () => ({ set: () => ({ where: async () => undefined }) }),
@@ -1456,7 +1685,9 @@ describe('run status across the history list and the detail view', () => {
   async function statuses(options: {
     storedStatus: string;
     events: StreamEvent[];
-    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string }>;
+    approvalRows?: Array<{ nodeId: string; attempt: number; decision: string; itemKey?: string }>;
+    graphSnapshot?: unknown;
+    artifactRows?: unknown[];
   }) {
     const app = appFor(options);
     const detailResponse = await app.request(new Request('http://127.0.0.1/runs/run-1'));
@@ -1489,6 +1720,211 @@ describe('run status across the history list and the detail view', () => {
     expect(history.status).toBe('succeeded');
     expect(detail).toBe(history.status);
     expect(history.pendingApprovals).toBe(0);
+  });
+
+  it('agrees a cached concurrent item does not finish the step or run, with no parent cache flag', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'artifact_ready', payload: { fromCache: true, artifactId: 'old-item-a', itemKey: 'e1' } },
+      ...Array.from({ length: 6 }, (_, index) => ({
+        runId: 'run-1',
+        nodeId: 's-elem',
+        attempt: 1,
+        itemKey: `e${String(index + 2)}`,
+        seq: index + 2,
+        ts: index + 2,
+        kind: 'node_started' as const,
+        payload: { itemKey: `e${String(index + 2)}` },
+      })),
+    ];
+    const itemRow = {
+      id: 'old-item-a', workspaceId: 'ws-test', runId: 'run-1', nodeId: 'a-mid',
+      attempt: 1, inputHash: 'h-item', type: 'json', summary: 'item',
+      storageUri: 'sl://local/x.json', sizeBytes: 1, manifestUri: null, previewMeta: null,
+      origin: 'run', itemKey: 'e1', items: null, partial: false,
+      createdAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    const app = appFor({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      artifactRows: [itemRow],
+    });
+    const detailResponse = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(detailResponse.status).toBe(200);
+    const detail = (await detailResponse.json()) as {
+      status: string;
+      nodes: Array<Record<string, unknown>>;
+    };
+    const byId = new Map(detail.nodes.map((node) => [node['nodeId'], node]));
+    expect(detail.status).toBe('running');
+    expect(byId.get('s-elem')?.['state']).toBe('running');
+    expect(byId.get('a-mid')?.['state']).toBe('running');
+    expect(byId.get('a-mid')?.['fromCache']).toBeUndefined();
+
+    const historyResponse = await app.request(
+      new Request('http://127.0.0.1/runs?graphId=g-1&limit=10'),
+    );
+    expect(historyResponse.status).toBe(200);
+    const history = (await historyResponse.json()) as {
+      runs: Array<{ status: string; pendingApprovals: number }>;
+    };
+    expect(history.runs[0]?.status).toBe('running');
+    expect(history.runs[0]?.pendingApprovals).toBe(0);
+  });
+
+  it('agrees a concurrent item awaiting approval keeps both views waiting and counts every item', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'fresh-e1', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e2', seq: 2, ts: 2, kind: 'checkpoint_waiting', payload: { checkpointKind: 'stalled', itemKey: 'e2' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e3', seq: 3, ts: 3, kind: 'checkpoint_waiting', payload: { checkpointKind: 'stalled', itemKey: 'e3' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e4', seq: 4, ts: 4, kind: 'node_started', payload: { itemKey: 'e4' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+    });
+    expect(detail).toBe('waiting_approval');
+    expect(history.status).toBe('waiting_approval');
+    expect(history.pendingApprovals).toBe(2);
+
+    const answered = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      approvalRows: [
+        { nodeId: 'a-mid', itemKey: 'e2', attempt: 1, decision: 'approve' },
+        { nodeId: 'a-mid', itemKey: 'e3', attempt: 1, decision: 'approve' },
+      ],
+    });
+    expect(answered.detail).toBe('running');
+    expect(answered.history.status).toBe('running');
+    expect(answered.history.pendingApprovals).toBe(0);
+  });
+
+  it('agrees a pending wait with a whole aggregate artifact_ready stays waiting in both views', async () => {
+    const aggregateRow = {
+      id: 'agg-1', workspaceId: 'ws-test', runId: 'run-1', nodeId: 'art-1',
+      attempt: 1, inputHash: 'h-agg', type: 'markdown', summary: 'aggregate',
+      storageUri: 'sl://local/ws/ws-test/runs/run-1/art-1/agg.md', sizeBytes: 10,
+      manifestUri: null, previewMeta: null, origin: 'run', itemKey: '',
+      items: null, partial: false, createdAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    const { detail, history } = await statuses({
+      storedStatus: 'running',
+      events: [
+        event(1, 'art-1', 'checkpoint_waiting', 1, { checkpointKind: 'stalled' }),
+        event(2, 'art-1', 'artifact_ready', 1, { fromCache: false, artifactId: 'agg-1' }),
+      ],
+      graphSnapshot: stepGraph(),
+      artifactRows: [aggregateRow],
+    });
+    expect(detail).toBe('waiting_approval');
+    expect(history.status).toBe('waiting_approval');
+    expect(history.pendingApprovals).toBe(1);
+  });
+
+  it('drops a dead wait after the run is aborted in both detail and history', async () => {
+    const { detail, history } = await statuses({
+      storedStatus: 'aborted',
+      events: [
+        event(1, 'step-1', 'node_started', 1),
+        event(2, 'art-1', 'checkpoint_waiting', 1, { checkpointKind: 'stalled' }),
+      ],
+      graphSnapshot: stepGraph(),
+    });
+    expect(detail).toBe('aborted');
+    expect(history.status).toBe('aborted');
+    expect(history.pendingApprovals).toBe(0);
+  });
+
+  it('agrees a retry after a higher-attempt aggregate keeps detail and history running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 3, itemKey: 'e1', seq: 1, ts: 1, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      event(2, 'a-mid', 'artifact_ready', 3, { fromCache: false, artifactId: 'agg' }),
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e2', seq: 3, ts: 3, kind: 'node_started', payload: { itemKey: 'e2' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
+  });
+
+  it('agrees an attempt-1 aggregate closes detail and history after an attempt-2 item failure', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 3, ts: 3, kind: 'checkpoint_waiting', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 4, ts: 4, kind: 'node_failed', payload: { reason: 'rejected', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 5, ts: 5, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 6, ts: 6, kind: 'node_failed', payload: { error: 'boom', itemKey: 'e1' } },
+      event(7, 'a-mid', 'artifact_ready', 1, { fromCache: false, artifactId: 'agg', partial: true }),
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      approvalRows: [{ nodeId: 'a-mid', itemKey: 'e1', attempt: 1, decision: 'reject' }],
+    });
+    expect(detail).toBe('succeeded');
+    expect(history.status).toBe('succeeded');
+  });
+
+  it('keeps a human-relayed artifact succeeded when its producer is skipped as relayed', async () => {
+    const app = appFor({
+      storedStatus: 'queued',
+      events: [
+        event(1, 'art-1', 'artifact_ready', 1, { fromCache: false, artifactId: 'relay-a' }),
+        event(2, 'step-1', 'node_skipped', 1, { reason: 'relayed' }),
+      ],
+      graphSnapshot: stepGraph(),
+    });
+    const detailResponse = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(detailResponse.status).toBe(200);
+    const detail = (await detailResponse.json()) as {
+      status: string;
+      nodes: Array<Record<string, unknown>>;
+    };
+    const byId = new Map(detail.nodes.map((node) => [node['nodeId'], node]));
+    expect(byId.get('art-1')?.['state']).toBe('succeeded');
+    expect(byId.get('step-1')?.['state']).toBe('skipped');
+    expect(detail.status).toBe('succeeded');
+  });
+
+  it('agrees a concurrent rejected item retry keeps detail and history running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 3, ts: 3, kind: 'checkpoint_waiting', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 4, ts: 4, kind: 'node_failed', payload: { reason: 'rejected', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 5, ts: 5, kind: 'node_started', payload: { itemKey: 'e1' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      approvalRows: [{ nodeId: 'a-mid', itemKey: 'e1', attempt: 1, decision: 'reject' }],
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
+  });
+
+  it('agrees a concurrent partial failure with a running sibling stays running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'node_failed', payload: { error: 'boom', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e2', seq: 3, ts: 3, kind: 'node_started', payload: { itemKey: 'e2' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
   });
 
   it('agrees that a rejected-then-reopened checkpoint still waits, against one pending approval', async () => {
