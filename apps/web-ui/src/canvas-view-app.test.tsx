@@ -1238,65 +1238,127 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
 
   it('self-heals an item success event that read the pre-write row via one short delayed refresh', async () => {
     prepareRunningLane(() => [
-      { itemKey: 'e1', state: 'running', attempt: 1 },
+      { itemKey: 'e1', state: 'succeeded', attempt: 1 },
       { itemKey: 'e2', state: 'running', attempt: 1 },
+      { itemKey: 'e3', state: 'running', attempt: 1 },
     ]);
     let fresh = false;
-    h.getNodeItems.mockImplementation(async (_runId: string, nodeId: string) => {
-      if (!fresh) {
-        return {
-          nodeId,
-          autoRelease: false,
-          items: [
-            { itemKey: 'e1', state: 'running', attempt: 1 },
-            { itemKey: 'e2', state: 'running', attempt: 1 },
-          ],
-        };
-      }
-      return {
-        nodeId,
-        autoRelease: false,
-        items: [
-          { itemKey: 'e1', state: 'succeeded', attempt: 1 },
-          { itemKey: 'e2', state: 'running', attempt: 1 },
-          { itemKey: 'e3', state: 'running', attempt: 1 },
-        ],
-      };
-    });
+    h.getNodeItems.mockImplementation(async (_runId: string, nodeId: string) => ({
+      nodeId,
+      autoRelease: false,
+      items: [
+        { itemKey: 'e1', state: 'succeeded', attempt: 1 },
+        { itemKey: 'e2', state: fresh ? 'succeeded' : 'running', attempt: 1 },
+        { itemKey: 'e3', state: 'running', attempt: 1 },
+      ],
+    }));
     const container = await mountApp();
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('共2');
-
-    const source = FakeEventSource.instances.at(-1)!;
-    await act(async () => {
-      source.emit({
-        runId: 'r1',
-        nodeId: 's-elem',
-        attempt: 1,
-        itemKey: 'e1',
-        seq: 1,
-        ts: 1,
-        kind: 'artifact_ready',
-        payload: { itemKey: 'e1', fromCache: false, artifactId: 'a1' },
-      });
-    });
-    await flushTasks();
-    await flushTasks();
-    const callsAfterEvent = h.getNodeItems.mock.calls.length;
-    expect(callsAfterEvent).toBeGreaterThan(1);
-    expect(container.textContent).toContain('共2');
-
-    fresh = true;
-    await new Promise((resolve) => setTimeout(resolve, 140));
-    await flushTasks();
-    await flushTasks();
-    expect(h.getNodeItems.mock.calls.length).toBeGreaterThan(callsAfterEvent);
     expect(container.textContent).toContain('共3');
-    const callsAfterHeal = h.getNodeItems.mock.calls.length;
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    await flushTasks();
-    expect(h.getNodeItems.mock.calls.length).toBe(callsAfterHeal);
+    expect(container.textContent).toContain('成功1');
+
+    const callsBeforeEvent = h.getNodeItems.mock.calls.length;
+    const source = FakeEventSource.instances.at(-1)!;
+    vi.useFakeTimers();
+    try {
+      const flushFake = async (): Promise<void> => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+      };
+
+      await act(async () => {
+        source.emit({
+          runId: 'r1',
+          nodeId: 's-elem',
+          attempt: 1,
+          itemKey: 'e2',
+          seq: 1,
+          ts: 1,
+          kind: 'artifact_ready',
+          payload: { itemKey: 'e2', fromCache: false, artifactId: 'a2' },
+        });
+      });
+      await flushFake();
+      const callsAfterEvent = h.getNodeItems.mock.calls.length;
+      expect(callsAfterEvent).toBeGreaterThan(callsBeforeEvent);
+      // The first read still sees the pre-write row: total is unchanged and e2 is running.
+      expect(container.textContent).toContain('共3');
+      expect(container.textContent).toContain('成功1');
+
+      fresh = true;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(99);
+      });
+      await flushFake();
+      expect(h.getNodeItems.mock.calls.length).toBe(callsAfterEvent);
+      expect(container.textContent).toContain('成功1');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await flushFake();
+      expect(h.getNodeItems.mock.calls.length).toBe(callsAfterEvent + 1);
+      expect(container.textContent).toContain('共3');
+      expect(container.textContent).toContain('成功2');
+
+      // Consecutive completion events share one debounced tail refresh.
+      await act(async () => {
+        source.emit({
+          runId: 'r1',
+          nodeId: 'a-mid',
+          attempt: 1,
+          itemKey: 'e3',
+          seq: 2,
+          ts: 2,
+          kind: 'artifact_ready',
+          payload: { itemKey: 'e3', fromCache: false, artifactId: 'a3' },
+        });
+      });
+      await act(async () => {
+        source.emit({
+          runId: 'r1',
+          nodeId: 'a-mid',
+          attempt: 1,
+          itemKey: 'e3',
+          seq: 3,
+          ts: 3,
+          kind: 'checkpoint_resolved',
+          payload: { itemKey: 'e3', checkpointKind: 'stalled', decision: 'allow_once' },
+        });
+      });
+      await flushFake();
+      const callsAfterBurst = h.getNodeItems.mock.calls.length;
+      expect(callsAfterBurst).toBeGreaterThan(callsAfterEvent + 1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(99);
+      });
+      await flushFake();
+      expect(h.getNodeItems.mock.calls.length).toBe(callsAfterBurst);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await flushFake();
+      expect(h.getNodeItems.mock.calls.length).toBe(callsAfterBurst + 1);
+
+      const callsAfterHeal = h.getNodeItems.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      await flushFake();
+      expect(h.getNodeItems.mock.calls.length).toBe(callsAfterHeal);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('ignores an older single-node items response that resolves after a newer one', async () => {
