@@ -1,0 +1,124 @@
+{
+  "targetType": "web",
+  "name": "sl147-b2-apply-linkage",
+  "description": "Issue #147 核心验收（step-b2『导出报告文件』单步失败诊断链路）：①画布步骤卡显示『✨ 修改待确认』徽章（data-ai-edit-badge=ready）；②点徽章打开 StepEditDrawer 预览态，顶栏两行紧凑布局——第一行标题『✨ AI 诊断修复步骤』+『查看步骤详情』+关闭，第二行『导出报告文件』全名（data-step-edit-name，不截断成『导…』）+『按报错修复』来源徽标（data-step-edit-diff-source=failure_diagnosis）；③技能 Diff 卡渲染『差异摘要预览（单文件最多展示 4000 字符）』提示与『应用修复并单步重跑 / 仅应用修复 / 继续讨论 / 跳过』四按钮；④点『仅应用修复』真实写库成功——抽屉切换到『✅ 已应用修改 / 改动已写入草稿，未触发重跑』（data-step-fix-applied）。人眼复核（DSL 无否定/瞬时断言）：应用后顶部出现中性联动 toast『本次修改已生效：已自动归档过期 1 条旧的自动优化建议』；步骤卡徽章消失为『就绪』（不再『⚠ 待确认优化』、也绝不误显『✨ 已自动优化』）；版本时间线『导出报告文件』当前生效切换为『按报错修复』，原 pending 自动优化建议归档为『已过期 · 因人工修改取代』且不可采纳（skill_evolution_proposals.status=superseded，skv-b2-1 退役）。前置夹具关键坑：本 seed 将 step_edit_tasks.task-147-b2.base_revision 写为 5，而应用首次加载会把草稿 revision 规整到 6（一次性归一，非每次加载都加），导致 apply 因『画布状态已变化』409 冲突——这是 seed≠真实 runner 的差异，非产品缺陷；跑本剧本前须先加载一次页面再 `UPDATE step_edit_tasks SET base_revision=6 WHERE id='task-147-b2'`（真实 runner 会在诊断时记录当时草稿 revision）。重跑前 `node seed-sl147.mjs`。写库（卡转 applied、草稿 revision 前进、提案 superseded）。",
+  "url": "{{baseUrl}}/?graph=wf-147-demo",
+  "colorScheme": "light",
+  "liveVerifiedAt": "2026-12-26",
+  "steps": [
+    {
+      "name": "desktop",
+      "action": "viewport",
+      "viewport": { "width": 1440, "height": 900 }
+    },
+    {
+      "name": "goto",
+      "action": "goto",
+      "url": "{{baseUrl}}/?graph=wf-147-demo"
+    },
+    {
+      "name": "settle",
+      "action": "wait",
+      "ms": 2600
+    },
+    {
+      "name": "b2-ready-badge-visible",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-node-id=\"step-b2\"] [data-ai-edit-badge=\"ready\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "b2-ready-badge-copy",
+      "action": "assert",
+      "expect": { "text": "✨ 修改待确认" }
+    },
+    {
+      "name": "open-from-badge",
+      "action": "click",
+      "target": "[data-node-id=\"step-b2\"] [data-ai-edit-badge=\"ready\"]"
+    },
+    {
+      "name": "drawer-settle",
+      "action": "wait",
+      "ms": 1400
+    },
+    {
+      "name": "drawer-preview",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-step-edit-drawer=\"true\"][data-step-edit-state=\"preview\"]"
+      },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "drawer-step-name-full",
+      "action": "assert",
+      "expect": { "visible": "[data-step-edit-name=\"true\"]", "text": "导出报告文件" }
+    },
+    {
+      "name": "drawer-source-badge",
+      "action": "assert",
+      "expect": { "visible": "[data-step-edit-diff-source=\"failure_diagnosis\"]", "text": "按报错修复" }
+    },
+    {
+      "name": "drawer-excerpt-note",
+      "action": "assert",
+      "expect": { "visible": "[data-step-edit-excerpt-note=\"true\"]", "text": "差异摘要预览" }
+    },
+    {
+      "name": "diff-confirm-card",
+      "action": "assert",
+      "expect": {
+        "visible": "[data-step-diff-confirm=\"true\"] [data-interaction-card-kind=\"skill_diff_confirm\"][data-interaction-status=\"pending\"]"
+      }
+    },
+    {
+      "name": "btn-apply-rerun",
+      "action": "assert",
+      "expect": { "visible": "[data-step-diff-confirm=\"true\"] button:has-text(\"应用修复并单步重跑\")" }
+    },
+    {
+      "name": "btn-apply-only",
+      "action": "assert",
+      "expect": { "visible": "[data-step-diff-confirm=\"true\"] button:has-text(\"仅应用修复\")" }
+    },
+    {
+      "name": "btn-continue",
+      "action": "assert",
+      "expect": { "visible": "[data-step-diff-confirm=\"true\"] button:has-text(\"继续讨论\")" }
+    },
+    {
+      "name": "btn-skip",
+      "action": "assert",
+      "expect": { "visible": "[data-step-diff-confirm=\"true\"] button:has-text(\"跳过\")" }
+    },
+    {
+      "name": "click-apply-only",
+      "action": "click",
+      "target": "[data-step-diff-confirm=\"true\"] button:has-text(\"仅应用修复\")"
+    },
+    {
+      "name": "apply-wait",
+      "action": "wait",
+      "ms": 6000
+    },
+    {
+      "name": "applied-panel",
+      "action": "assert",
+      "expect": { "visible": "[data-step-fix-applied=\"true\"]" },
+      "screenshot": "viewport"
+    },
+    {
+      "name": "applied-copy",
+      "action": "assert",
+      "expect": { "text": "已应用修改" }
+    },
+    {
+      "name": "probe-overlap",
+      "action": "assert",
+      "probe": ["overlap"]
+    }
+  ]
+}

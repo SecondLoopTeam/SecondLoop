@@ -112,6 +112,7 @@ const appliedState: SkillEvolutionNodeState = {
     summary: '补充了输出校验',
     previousVariant: { skillMarkdown: '# old', scripts: {} },
     createdAt: '2026-01-01T00:00:00.000Z',
+    origin: 'auto_evolution' as const,
   },
 };
 
@@ -443,5 +444,80 @@ describe('StepCard field-gap warning entry (Issue #68 D5)', () => {
   it('omits the warning strip when the node type state is valid', () => {
     const html = render();
     expect(html).not.toContain('data-field-gap-warning');
+  });
+});
+
+describe('StepCard — Issue #147 applied/pending source isolation', () => {
+  const humanOrigins = ['step_fix', 'step_edit', 'manual_edit', 'observed_unattributed'] as const;
+
+  for (const origin of humanOrigins) {
+    it(`never shows ⚠ 待确认优化 for a ${origin} pending proposal`, () => {
+      const html = render({
+        evolution: {
+          n1: { pending: { ...proposal, origin } } as unknown as SkillEvolutionNodeState,
+        },
+      });
+      expect(html).not.toContain('data-evolution-badge="pending"');
+      expect(html).not.toContain('⚠ 待确认优化');
+    });
+
+    it(`never shows ✨ 已自动优化 for an applied state whose active version is ${origin}`, () => {
+      const html = render({
+        evolution: {
+          n1: {
+            applied: appliedState.applied,
+            activeVersion: { id: 'v-active', origin, status: 'active' },
+          } as unknown as SkillEvolutionNodeState,
+        },
+      });
+      expect(html).not.toContain('data-evolution-badge="applied"');
+      expect(html).not.toContain('✨ 已自动优化');
+    });
+  }
+
+  it('fails closed (no ✨ 已自动优化) when the applied state carries no origin', () => {
+    const html = render({
+      evolution: {
+        n1: { applied: { ...appliedState.applied!, origin: undefined } } as unknown as SkillEvolutionNodeState,
+      },
+    });
+    expect(html).not.toContain('data-evolution-badge="applied"');
+    expect(html).not.toContain('✨ 已自动优化');
+  });
+
+  for (const origin of ['step_fix', 'step_edit', 'manual_edit', 'observed_unattributed'] as const) {
+    it(`fails closed (no ✨ 已自动优化) when applied.origin is ${origin}`, () => {
+      const html = render({
+        evolution: {
+          n1: { applied: { ...appliedState.applied!, origin } } as unknown as SkillEvolutionNodeState,
+        },
+      });
+      expect(html).not.toContain('data-evolution-badge="applied"');
+      expect(html).not.toContain('✨ 已自动优化');
+    });
+  }
+
+  it('shows ✨ 已自动优化 only when applied.origin is auto_evolution', () => {
+    const html = render({ evolution: { n1: { ...appliedState, unreadCount: 1 } } });
+    expect(html).toContain('data-evolution-badge="applied"');
+    expect(html).toContain('✨ 已自动优化');
+  });
+
+  it('fails closed when activeVersion is auto but applied.origin is a human origin', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          applied: { ...appliedState.applied!, origin: 'step_edit' },
+          activeVersion: { id: 'v-auto', origin: 'auto_evolution', status: 'active' },
+        } as unknown as SkillEvolutionNodeState,
+      },
+    });
+    expect(html).not.toContain('data-evolution-badge="applied"');
+    expect(html).not.toContain('✨ 已自动优化');
+  });
+
+  it('still shows the auto pending badge', () => {
+    const html = render({ evolution: { n1: { pending: proposal } } });
+    expect(html).toContain('data-evolution-badge="pending"');
   });
 });

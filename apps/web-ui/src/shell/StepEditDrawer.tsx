@@ -3,12 +3,13 @@ import type {
   FieldChange,
   InteractionAnswerV1,
   PortSpec,
+  SkillVariantApplySummary,
   SkillVariantSnapshot,
   StepEditAppliedPayload,
 } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { getWorkbench } from '../api.js';
-import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
+import { StepEditSkillDiff, StepEditSourceBadge } from './StepEditSkillDiff.js';
 import { useStepEditTaskStream } from './useStepEditTaskStream.js';
 import { formatClock, formatStageDuration, initStepEditView, isEmptyChange } from './step-edit-types.js';
 import type { StepEditAppliedFixResult, StepEditStage, StepEditView } from './step-edit-types.js';
@@ -72,7 +73,7 @@ export interface StepEditDrawerProps {
   onClose(): void;
   onOpenNodeDetail(): void;
   /** Called after a manual preview apply (so WP2B can highlight the node and support ⌘Z). */
-  onApplied?(): void;
+  onApplied?(applySummary?: SkillVariantApplySummary): void;
   /** Called when an auto-apply batch lands (`applied` event) so the shell reloads + toasts. */
   onAutoApplied?(payload: StepEditAppliedPayload): void;
   /** Issue #95: a diagnosis skill_diff_confirm apply landed; the shell reloads the draft + run. */
@@ -137,6 +138,8 @@ export interface StepEditDrawerViewProps {
   onRegenerate(instruction: string): void;
   onDiscard(): void;
   onApply(): void;
+  /** Issue #147 A4: retry settling a task whose draft is already applied. */
+  onRetryFinalize?(): void;
   onClose(): void;
   onOpenNodeDetail(): void;
   /** Issue #95: submit an interaction card answer (direction card / skill diff card). */
@@ -790,6 +793,13 @@ function PreviewBody(props: { view: StepEditView }) {
         ) : null}
       </div>
 
+      <div className="flex items-center gap-1.5" data-step-preview-source="true">
+        <StepEditSourceBadge
+          source={props.view.triggerKind === 'failure_diagnosis' ? 'failure_diagnosis' : 'manual'}
+        />
+        <span className="font-label-sm text-label-sm text-text-secondary">技能改动来源</span>
+      </div>
+
       {name.length > 0 ? <SimpleDiffSection title="步骤名称" scope="name" changes={name} /> : null}
 
       {instruction.length > 0 ? (
@@ -801,7 +811,11 @@ function PreviewBody(props: { view: StepEditView }) {
             技能正文 / 脚本
           </div>
           <div className="max-h-[320px] overflow-y-auto p-2">
-            <SkillPackageDiffView before={snapshots.before} after={snapshots.after} />
+            <StepEditSkillDiff
+              source={props.view.triggerKind === 'failure_diagnosis' ? 'failure_diagnosis' : 'manual'}
+              before={snapshots.before}
+              after={snapshots.after}
+            />
           </div>
         </section>
       ) : null}
@@ -1251,7 +1265,7 @@ function AppliedFixBody(props: {
           ) : null}
         </div>
         <p className="font-body-sm text-body-sm leading-relaxed text-text-muted">
-          「恢复上一版」将恢复到本次修复前的版本，并覆盖之后对该步骤的手工修改（仅影响本步骤，不影响其他节点）。
+          「回退到修改前」将恢复到本次修复前的版本，并覆盖之后对该步骤的手工修改（仅影响本步骤，不影响其他节点）。
         </p>
       </div>
       <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border bg-surface px-4 py-3">
@@ -1275,7 +1289,7 @@ function AppliedFixBody(props: {
           }}
           className="h-8 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-50"
         >
-          {props.restoring === true ? '恢复中…' : restoreDone ? '已恢复' : '恢复上一版'}
+          {props.restoring === true ? '恢复中…' : restoreDone ? '已回退' : '回退到修改前'}
         </button>
       </div>
     </>
@@ -1404,9 +1418,9 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
       data-step-edit-state={state}
       aria-label="AI 修改步骤"
     >
-      {/* Fixed drawer header: locked step capsule, open-detail, close. */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Fixed drawer header: title + open-detail/close on row 1; full step name + source on row 2. */}
+      <div className="flex shrink-0 flex-col gap-1.5 border-b border-border px-4 py-2.5">
+        <div className="flex items-center justify-between gap-2">
           <span className="whitespace-nowrap font-title-md text-title-md text-text-primary">
             {isAlignment
               ? '上下游联动对齐'
@@ -1414,27 +1428,39 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                 ? '✨ AI 诊断修复步骤'
                 : '✨ AI 修改步骤'}
           </span>
-          <span className="truncate rounded bg-surface-sunken px-2 py-0.5 font-label-sm text-label-sm text-text-secondary">
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={props.onOpenNodeDetail}
+              className="h-7 rounded-lg px-2 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+            >
+              查看步骤详情
+            </button>
+            <button
+              type="button"
+              onClick={props.onClose}
+              title="收起不中断"
+              aria-label="收起不中断"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+            >
+              <Icon name="close" size={18} />
+            </button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            data-step-edit-name="true"
+            className="max-w-full break-words rounded bg-surface-sunken px-2 py-0.5 font-label-sm text-label-sm text-text-secondary"
+          >
             {props.nodeLabel}
           </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={props.onOpenNodeDetail}
-            className="h-7 rounded-lg px-2 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
-          >
-            查看步骤详情
-          </button>
-          <button
-            type="button"
-            onClick={props.onClose}
-            title="收起不中断"
-            aria-label="收起不中断"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
-          >
-            <Icon name="close" size={18} />
-          </button>
+          {isAlignment ? null : (
+            <StepEditSourceBadge
+              source={
+                view.triggerKind === 'failure_diagnosis' ? 'failure_diagnosis' : 'manual'
+              }
+            />
+          )}
         </div>
       </div>
 
@@ -1725,6 +1751,37 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                 </div>
               </div>
             ) : null}
+            {view.finalizeError !== null ? (
+              <div className="shrink-0 space-y-2 border-t border-border bg-surface px-4 py-3">
+                <p
+                  role="alert"
+                  data-step-finalize-error="true"
+                  className="flex items-start gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink"
+                >
+                  <Icon name="error" size={15} className="mt-0.5 shrink-0" />
+                  <span className="min-w-0 break-words">{view.finalizeError}</span>
+                </p>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={props.onClose}
+                    disabled={busy}
+                    className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    data-step-finalize-retry="true"
+                    onClick={() => props.onRetryFinalize?.()}
+                    disabled={busy || props.onRetryFinalize === undefined}
+                    className="h-8 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
+                  >
+                    重试结算
+                  </button>
+                </div>
+              </div>
+            ) : (
             <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-4 py-3">
               <button
                 type="button"
@@ -1732,7 +1789,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                 disabled={busy}
                 className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
               >
-                放弃
+                放弃本次修改
               </button>
               <div className="flex items-center gap-2">
                 <button
@@ -1748,10 +1805,11 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                   disabled={busy}
                   className="h-8 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-50"
                 >
-                  应用到画布
+                  应用本次修改
                 </button>
               </div>
             </div>
+            )}
           </>
         ) : null}
 
@@ -1886,7 +1944,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
                 disabled={busy}
                 className="h-8 rounded-lg px-2.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken disabled:opacity-50"
               >
-                放弃
+                放弃本次修改
               </button>
               <button
                 type="button"
@@ -2206,13 +2264,17 @@ export function StepEditDrawer(props: StepEditDrawerProps) {
       onDiscard={() => void stream.discard()}
       onApply={() => {
         void (async () => {
-          const applied = await stream.apply();
-          if (applied) {
-            props.onApplied?.();
-            props.onClose();
-          }
+          const result = await stream.apply();
+          if (!result.ok) return;
+          // The draft is saved either way; hand the linkage summary to the shell so it can
+          // refresh the state and show the auto-expiry/defrost notice.
+          props.onApplied?.(result.applySummary);
+          // If the settlement (finalize) failed, keep the drawer open on its retry banner.
+          if (result.needsFinalizeRetry === true) return;
+          props.onClose();
         })();
       }}
+      onRetryFinalize={stream.retryFinalize}
       onClose={props.onClose}
       onOpenNodeDetail={props.onOpenNodeDetail}
     />

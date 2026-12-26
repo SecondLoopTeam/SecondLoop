@@ -2,6 +2,7 @@ import type {
   SkillEvolutionNodeState,
   SkillEvolutionRecordView,
   SkillVersionEventKind,
+  SkillVersionOrigin,
   SkillVersionStatus,
 } from '@secondloop/core';
 
@@ -65,6 +66,23 @@ export const EVOLUTION_TOAST_TEXT = {
 } as const;
 
 /**
+ * Issue #147 P2-2: why an expired proposal was retired, in operator-facing wording. Keyed by the
+ * server's `expiredReason` enum; unknown codes still surface the raw code with a 已过期 prefix.
+ */
+export const EVOLUTION_EXPIRED_REASON_LABEL: Record<string, string> = {
+  superseded_by_user_edit: '已过期 · 因人工修改取代',
+  superseded_by_accept: '已过期 · 因采纳其他版本取代',
+};
+
+/** The human-readable expired reason for a proposal, or null when it is not expired. */
+export function evolutionExpiredReason(record: SkillEvolutionRecordView): string | null {
+  if (record.kind !== 'proposal') return null;
+  const reason = record.expiredReason;
+  if (reason === undefined || reason === '') return null;
+  return EVOLUTION_EXPIRED_REASON_LABEL[reason] ?? `已过期 · ${reason}`;
+}
+
+/**
  * Issue #110: the six immutable version lifecycle badges, drawn from existing semantic tokens.
  * Both surfaces (the step drawer's version block and the records drawer's version timeline)
  * read this one table so a lifecycle state cannot drift between them.
@@ -86,6 +104,55 @@ export const SKILL_VERSION_STATUS_TONE: Record<SkillVersionStatus, string> = {
   retired: 'bg-surface-sunken text-text-secondary',
   rolled_back: 'bg-danger-soft text-danger-ink',
 };
+
+/**
+ * Issue #147: the five source origins, in the operator-facing wording the version timeline
+ * shows. Both the step drawer's version block and the records drawer read this one table so
+ * the label cannot drift between surfaces.
+ */
+export const SKILL_VERSION_ORIGIN_LABEL: Record<SkillVersionOrigin, string> = {
+  auto_evolution: '系统自动优化',
+  step_edit: 'AI 指令修改',
+  step_fix: '按报错修复',
+  manual_edit: '手动编辑',
+  observed_unattributed: '未归因历史',
+};
+
+/**
+ * Source badge tones, all drawn from existing semantic tokens (Issue #147 D): AI-driven edits
+ * reuse `accent-soft/accent-ink`; manual / unattributed history recede to
+ * `surface-sunken/text-text-secondary`. No new token, no hardcoded hex.
+ */
+export const SKILL_VERSION_ORIGIN_TONE: Record<SkillVersionOrigin, string> = {
+  auto_evolution: 'bg-accent-soft text-accent-ink',
+  step_edit: 'bg-accent-soft text-accent-ink',
+  step_fix: 'bg-accent-soft text-accent-ink',
+  manual_edit: 'bg-surface-sunken text-text-secondary',
+  observed_unattributed: 'bg-surface-sunken text-text-secondary',
+};
+
+/** A version belongs to the human-edit group unless it is the system's own optimisation. */
+export function skillVersionOriginGroup(origin: SkillVersionOrigin): 'human' | 'auto' {
+  return origin === 'auto_evolution' ? 'auto' : 'human';
+}
+
+/** The records/version source filter. `human` covers every non-auto origin. */
+export type SkillVersionOriginFilter = 'all' | 'human' | 'auto';
+
+export const SKILL_VERSION_ORIGIN_FILTER_LABEL: Record<SkillVersionOriginFilter, string> = {
+  all: '全部',
+  human: 'AI 与人工修改',
+  auto: '系统自动优化',
+};
+
+/** Whether a version passes the chosen source filter. */
+export function skillVersionMatchesOriginFilter(
+  origin: SkillVersionOrigin,
+  filter: SkillVersionOriginFilter,
+): boolean {
+  if (filter === 'all') return true;
+  return skillVersionOriginGroup(origin) === filter;
+}
 
 /** Timeline wording for the append-only version audit events. */
 export const SKILL_VERSION_EVENT_LABEL: Record<SkillVersionEventKind, string> = {
@@ -187,6 +254,8 @@ export function evolutionRecordStatus(
     if (record.status === 'skipped') return 'superseded';
     return record.status;
   }
+  // Issue #147 P2-2: an expired proposal is history even if a stale row still says `pending`.
+  if (record.expiredReason !== undefined && record.expiredReason !== '') return 'superseded';
   if (KNOWN_PROPOSAL_STATUSES.includes(record.status)) {
     return record.status as EvolutionDisplayStatus;
   }
@@ -202,6 +271,7 @@ export function evolutionRecordStatus(
 export function evolutionRecordUnread(record: SkillEvolutionRecordView): boolean {
   if (record.acknowledgedAt !== undefined) return false;
   if (record.kind === 'attempt') return record.status === 'failed';
+  if (record.expiredReason !== undefined && record.expiredReason !== '') return false;
   return record.status === 'applied' || record.status === 'pending';
 }
 
@@ -212,6 +282,8 @@ export function evolutionRecordSummary(record: SkillEvolutionRecordView): string
     if (reason !== '') return reason;
     return record.status === 'running' ? EVOLUTION_CARD_LABEL.evolving : '自动优化未能完成';
   }
+  const expired = evolutionExpiredReason(record);
+  if (expired !== null) return expired;
   if (record.summary.trim() !== '') return record.summary;
   return evolutionRecordStatus(record) === 'running' ? EVOLUTION_CARD_LABEL.evolving : '（无摘要）';
 }

@@ -29,6 +29,7 @@ import type {
   SharedParamMeta,
   SkillEvolutionNodeState,
   SkillEvolutionRecordView,
+  SkillVariantApplySummary,
   SkillVersionEvent,
   SkillVersionView,
   SkillSummary,
@@ -851,6 +852,40 @@ function retireDialogDataFor(
 /** Neutral canvas notices self-dismiss after this long unless the run-history menu pauses them. */
 const TOAST_AUTO_DISMISS_MS = 2600;
 
+/**
+ * Issue #147 A3: one clear line when a user edit's apply expires stale auto-optimisation, or
+ * lifts a freeze. Returns null when the apply had no automatic-evolution side effects, so the
+ * caller can fall back to its normal toast.
+ */
+function applyLinkageToast(summary: SkillVariantApplySummary | undefined): string | null {
+  if (summary === undefined) return null;
+  const parts: string[] = [];
+  if (summary.expiredProposalIds.length > 0) {
+    parts.push(`已自动归档过期 ${String(summary.expiredProposalIds.length)} 条旧的自动优化建议`);
+  }
+  if (summary.cancelledTrialIds.length > 0) {
+    parts.push(`已取消 ${String(summary.cancelledTrialIds.length)} 个在途试跑`);
+  }
+  if (summary.unfrozen) parts.push('已解除自动优化冻结');
+  return parts.length === 0 ? null : `本次修改已生效：${parts.join('，')}`;
+}
+
+/**
+ * Issue #147 P1-4: refresh evolution/version state after an apply, but never let a refresh
+ * failure surface as an unhandled promise rejection — the applied draft is already durable, so
+ * a refresh error is reported (not thrown) and the drawer stays usable.
+ */
+export async function refreshVersionStateGuarded(
+  refresh: () => Promise<void>,
+  onError: (cause: unknown) => void,
+): Promise<void> {
+  try {
+    await refresh();
+  } catch (cause) {
+    onError(cause);
+  }
+}
+
 export function App() {
   /**
    * The canvas view-mode router (Issue #122). The URL — specifically whether `?run=` names a
@@ -1364,6 +1399,15 @@ export function App() {
     error?: string | null;
     submitting?: boolean;
   } | null>(null);
+  /** Issue #147 C3: 「恢复到此版本」 centred confirmation; the confirm click owns the request. */
+  const [versionRollbackDialog, setVersionRollbackDialog] = useState<{
+    nodeId: string;
+    versionId: string;
+    submitting?: boolean;
+    error?: string | null;
+  } | null>(null);
+  /** Issue #147 C3: guards against a double confirm click before the busy state re-renders. */
+  const versionRollbackBusyRef = useRef(false);
   /** Issue 110: last fail-closed safety verdict per node, so the panel disables 发起试跑. */
   const [versionTrialSafety, setVersionTrialSafety] = useState<
     Record<string, SkillVersionTrialSafety>
@@ -4774,7 +4818,7 @@ export function App() {
     [captureDraftScope, isDraftScopeCurrent, refreshVersionState, reloadDraftAfterVersionWrite],
   );
 
-  const handleRollbackVersion = useCallback(
+  const performRollbackVersion = useCallback(
     async (nodeId: string, versionId: string): Promise<void> => {
       if (viewingSnapshotRef.current) return;
       const scope = captureDraftScope();
@@ -4798,6 +4842,39 @@ export function App() {
     },
     [captureDraftScope, isDraftScopeCurrent, refreshVersionState, reloadDraftAfterVersionWrite],
   );
+
+  /**
+   * Issue #147 C3: 「恢复到此版本」 must not execute on a single click. This only opens the
+   * centred {@link ConfirmDialog}; it returns immediately so the calling panel/drawer never
+   * enters its submitting state while the operator is still deciding. The real request runs
+   * only when the dialog's confirm button is clicked (see {@link confirmVersionRollback}).
+   */
+  const handleRollbackVersion = useCallback(
+    (nodeId: string, versionId: string): void => {
+      setVersionRollbackDialog({ nodeId, versionId, submitting: false, error: null });
+    },
+    [],
+  );
+
+  const confirmVersionRollback = useCallback(async (): Promise<void> => {
+    if (versionRollbackBusyRef.current) return;
+    const dialog = versionRollbackDialog;
+    if (dialog === null) return;
+    versionRollbackBusyRef.current = true;
+    setVersionRollbackDialog({ ...dialog, submitting: true, error: null });
+    try {
+      await performRollbackVersion(dialog.nodeId, dialog.versionId);
+      setVersionRollbackDialog(null);
+    } catch (cause) {
+      setVersionRollbackDialog({
+        ...dialog,
+        submitting: false,
+        error: cause instanceof Error ? cause.message : String(cause),
+      });
+    } finally {
+      versionRollbackBusyRef.current = false;
+    }
+  }, [versionRollbackDialog, performRollbackVersion]);
 
   const handleRetireVersion = useCallback(
     async (
@@ -8859,7 +8936,7 @@ export function App() {
    * `pushUndo:false` save against the reloaded revision so they merge into that same undo row.
    */
   const handleStepEditApplied = useCallback(
-    async (nodeId: string) => {
+    async (nodeId: string, applySummary?: SkillVariantApplySummary) => {
       const scope = captureDraftScope();
       const hold = layoutHoldRef.current;
       let layoutSaveFailed = false;
@@ -8923,8 +9000,17 @@ export function App() {
       }
       setStepEditAppliedNode(nodeId);
       // P2-6: a failed layout save already showed its retry hint; do not clobber it with the
-      // success toast.
-      if (!layoutSaveFailed) setToast('已应用到画布，可用 ⌘Z 撤销');
+      // success toast. Issue #147 A3: when the apply expired stale auto-optimisation
+      // suggestions / cancelled a trial / lifted a freeze, say so in one clear line.
+      if (!layoutSaveFailed) setToast(applyLinkageToast(applySummary) ?? '已应用到画布，可用 ⌘Z 撤销');
+      // Issue #147 P1-4: refresh evolution state / records / versions on *every* apply (B1 and
+      // B2) so expired suggestions leave the todo and badges update even when the backend sent
+      // no applySummary. `refreshVersionState` = reloadEvolution + reloadSkillVersionDetails.
+      const evolutionGraphId = scope?.graphId ?? evolutionGraphIdRef.current;
+      if (evolutionGraphId !== null && evolutionGraphId !== '') {
+        // Never let a refresh failure surface as an unhandled promise rejection; report it.
+        await refreshVersionStateGuarded(() => refreshVersionState(evolutionGraphId), reportError);
+      }
       void stepEditTaskList.refresh();
     },
     [
@@ -8933,6 +9019,7 @@ export function App() {
       isDraftScopeCurrent,
       workbench,
       reportError,
+      refreshVersionState,
       stepEditTaskList,
       updateLayoutHold,
     ],
@@ -10592,7 +10679,7 @@ export function App() {
             }}
             onBeforePreview={handleStepEditPreviewBegin}
             onLayoutHoldChange={handleStepEditLayoutHoldChange}
-            onApplied={() => void handleStepEditApplied(stepEditNode.id)}
+            onApplied={(applySummary) => void handleStepEditApplied(stepEditNode.id, applySummary)}
             onAutoApplied={(payload) => {
               setAppliedSnapshot(null);
               void handleLinkedApplied(stepEditNode.id, payload);
@@ -10607,7 +10694,7 @@ export function App() {
               // briefly true, unmount the drawer, and lose the applied panel / restore button.
               setStepEditAppliedNode(stepEditNode.id);
               void (async () => {
-                await handleStepEditApplied(stepEditNode.id);
+                await handleStepEditApplied(stepEditNode.id, result.applySummary);
                 if (result.runId !== undefined && result.runId !== '') {
                   const newRunId = result.runId;
                   const graphId = graph?.graphId ?? '';
@@ -11001,6 +11088,22 @@ export function App() {
           tone="danger"
           onConfirm={() => handleUnlockAndDelete(deleteBlockedRunId)}
           onCancel={() => setDeleteBlockedRunId(null)}
+        />
+      )}
+
+      {versionRollbackDialog === null ? null : (
+        <ConfirmDialog
+          title="恢复到此版本？"
+          message="将把该步骤的技能版本恢复到所选历史版本，并覆盖当前生效版本。此操作仅影响本步骤，不影响其他节点。"
+          confirmLabel="恢复到此版本"
+          cancelLabel="取消"
+          busy={versionRollbackDialog.submitting === true}
+          error={versionRollbackDialog.error ?? null}
+          onConfirm={() => void confirmVersionRollback()}
+          onCancel={() => {
+            versionRollbackBusyRef.current = false;
+            setVersionRollbackDialog(null);
+          }}
         />
       )}
 

@@ -299,7 +299,7 @@ describe('SkillEvolutionRecordsDrawer (Issue #68 E2)', () => {
     const restore = container.querySelector<HTMLButtonElement>(
       '[data-evolution-action="restore"]',
     );
-    expect(restore?.textContent).toContain('一键恢复上一版');
+    expect(restore?.textContent).toContain('撤回本次自动优化');
     await act(async () => {
       restore?.click();
     });
@@ -668,6 +668,9 @@ function makeVersion(
     contentHash: 'hash-1',
     baseSkillVersion: '1.4',
     status: 'active',
+    // Issue #147: default fixtures are auto-originated so legacy lifecycle tests keep their
+    // trial/promote affordances; human-origin cases override this explicitly.
+    origin: 'auto_evolution',
     summary: '稳定基线版',
     createdAt: '2026-12-25T03:42:00.000Z',
     ...over,
@@ -814,14 +817,38 @@ describe('SkillEvolutionRecordsDrawer version timeline (Issue 110)', () => {
         onRollbackVersion,
       }),
     );
-    expect(retired.container.textContent).toContain('历史回滚版本可重新试跑或手动回退');
-    expect(retired.container.textContent).toContain('回退到此版本');
+    expect(retired.container.textContent).toContain('历史回滚版本可重新试跑或恢复到此版本');
+    expect(retired.container.textContent).toContain('恢复到此版本');
     await act(async () => {
       retired.container
         .querySelector<HTMLButtonElement>('[data-version-action="rollback-to"]')
         ?.click();
     });
     expect(onRollbackVersion).toHaveBeenCalledWith('n1', 'skv-retired');
+    await retired.unmount();
+  });
+
+  it('keeps the rollback button idle while the confirm dialog is open', async () => {
+    const onRollbackVersion = vi.fn(() => new Promise<void>(() => undefined));
+    const retired = await mount(
+      baseProps({
+        versions: [
+          makeVersion({ id: 'skv-retired', status: 'retired', origin: 'auto_evolution' }),
+        ],
+        initialFilter: 'versions',
+        onRollbackVersion,
+      }),
+    );
+    const button = retired.container.querySelector<HTMLButtonElement>(
+      '[data-version-action="rollback-to"]',
+    );
+    await act(async () => {
+      button?.click();
+      await Promise.resolve();
+    });
+    expect(onRollbackVersion).toHaveBeenCalledWith('n1', 'skv-retired');
+    expect(button?.textContent).toContain('恢复到此版本');
+    expect(button?.textContent).not.toContain('恢复中');
     await retired.unmount();
   });
 });
@@ -913,6 +940,162 @@ describe('SkillEvolutionRecordsDrawer version rollback actor and conflicts (Issu
       await Promise.resolve();
     });
     expect(onRefreshVersions).toHaveBeenCalledWith('n1');
+    await unmount();
+  });
+});
+
+describe('SkillEvolutionRecordsDrawer version origin filter (Issue #147 C)', () => {
+  it('renders origin badges and filters history by source', async () => {
+    const versions = [
+      makeVersion({
+        id: 'auto-1',
+        status: 'retired',
+        origin: 'auto_evolution',
+        createdAt: '2026-12-25T04:00:00.000Z',
+      }),
+      makeVersion({
+        id: 'human-1',
+        status: 'retired',
+        origin: 'step_edit',
+        createdAt: '2026-12-24T04:00:00.000Z',
+      }),
+    ];
+    const { container, unmount } = await mount(
+      baseProps({ versions, initialFilter: 'versions' }),
+    );
+    expect(container.querySelector('[data-version-origin-filter="all"]')).not.toBeNull();
+    expect(container.querySelector('[data-version-origin-filter="human"]')).not.toBeNull();
+    expect(container.querySelector('[data-version-origin-filter="auto"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-version-row="auto-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-version-row="human-1"]')).not.toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-version-origin-filter="auto"]')?.click();
+    });
+    expect(container.querySelector('[data-evolution-version-row="auto-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-version-row="human-1"]')).toBeNull();
+    await unmount();
+  });
+});
+
+describe('SkillEvolutionRecordsDrawer — Issue #147 source & lifecycle guards', () => {
+  it('never offers trial/promote on a human-origin candidate/trial/canary', () => {
+    for (const status of ['candidate', 'trial', 'canary'] as const) {
+      const html = renderToStaticMarkup(
+        <SkillEvolutionRecordsDrawer
+          {...baseProps({
+            initialFilter: 'versions',
+            versions: [makeVersion({ id: 'v-human', status, origin: 'manual_edit' })],
+            onStartTrial: () => undefined,
+            onPromoteVersion: () => undefined,
+            onRollbackVersion: () => undefined,
+          })}
+        />,
+      );
+      expect(html).not.toContain('data-version-action="start-trial"');
+      expect(html).not.toContain('data-version-action="promote"');
+      expect(html).toContain('data-version-action="rollback-to"');
+    }
+  });
+
+  it('shows a dedicated expired reason and no accept button for superseded_by_user_edit', async () => {
+    const { container, unmount } = await mount(
+      baseProps({
+        initialFilter: 'history',
+        records: [
+          makeRecord({
+            id: 'exp-1',
+            status: 'pending',
+            expiredReason: 'superseded_by_user_edit',
+          }),
+        ],
+        onAccept: vi.fn(),
+      }),
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-evolution-record="exp-1"]')?.click();
+      await Promise.resolve();
+    });
+    expect(container.textContent).toContain('已过期 · 因人工修改取代');
+    expect(container.querySelector('[data-evolution-expired-reason="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-action="accept"]')).toBeNull();
+    await unmount();
+  });
+
+  it('does not render the self-comparison diff block for the active version', () => {
+    const active = makeVersion({
+      id: 'v-active',
+      status: 'active',
+      origin: 'auto_evolution',
+      variant: { skillMarkdown: '# active skill', scripts: {} },
+    });
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({ initialFilter: 'versions', versions: [active] })}
+      />,
+    );
+    expect(html).not.toContain('data-version-diff="true"');
+    // the full SKILL.md snapshot remains available for the active version
+    expect(html).toContain('SKILL.md');
+    expect(html).toContain('# active skill');
+  });
+
+  it('flags 当前暂无正式生效版本 when there is no active version', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({
+          initialFilter: 'versions',
+          versions: [makeVersion({ id: 'v-only', status: 'retired', origin: 'auto_evolution' })],
+        })}
+      />,
+    );
+    expect(html).toContain('当前暂无正式生效版本');
+    expect(html).toContain('data-version-diff-no-active="true"');
+  });
+
+  it('shows the 50-version limit hint when the version list is capped', () => {
+    const versions = Array.from({ length: 50 }, (_, index) =>
+      makeVersion({ id: `v-${index}`, status: index === 0 ? 'active' : 'retired' }),
+    );
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({ initialFilter: 'versions', versions })}
+      />,
+    );
+    expect(html).toContain('data-version-limit-hint="true"');
+    expect(html).toContain('当前最多显示最近 50 条版本记录');
+  });
+
+  it('omits the 50-version limit hint below the cap', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionRecordsDrawer
+        {...baseProps({
+          initialFilter: 'versions',
+          versions: [makeVersion({ id: 'v-only', status: 'active', origin: 'auto_evolution' })],
+        })}
+      />,
+    );
+    expect(html).not.toContain('data-version-limit-hint');
+  });
+
+  it('resets the source filter when the drawer open target changes', async () => {
+    const versions = [
+      makeVersion({ id: 'v-auto', status: 'retired', origin: 'auto_evolution' }),
+      makeVersion({ id: 'v-human', status: 'retired', origin: 'manual_edit' }),
+    ];
+    const { container, rerender, unmount } = await mount(
+      baseProps({ initialFilter: 'versions', versions, focusRecordId: null }),
+    );
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-version-origin-filter="auto"]')?.click();
+      await Promise.resolve();
+    });
+    expect(
+      container.querySelector('[data-version-origin-filter="auto"]')?.getAttribute('aria-selected'),
+    ).toBe('true');
+    await rerender(baseProps({ initialFilter: 'versions', versions, focusRecordId: 'focus-x' }));
+    expect(
+      container.querySelector('[data-version-origin-filter="all"]')?.getAttribute('aria-selected'),
+    ).toBe('true');
     await unmount();
   });
 });

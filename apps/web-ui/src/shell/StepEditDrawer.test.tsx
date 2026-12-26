@@ -159,9 +159,9 @@ describe('StepEditDrawerView — four states', () => {
     expect(html).toContain('data-step-edit-state="preview"');
     expect(html).toContain('data-step-preview="true"');
     expect(html).toContain('已补充规格参数与库存提取逻辑');
-    expect(html).toContain('应用到画布');
+    expect(html).toContain('应用本次修改');
     expect(html).toContain('继续微调');
-    expect(html).toContain('放弃');
+    expect(html).toContain('放弃本次修改');
   });
 
   it('renders the stopped recovery state with the stop banner and preserved editable input', () => {
@@ -221,7 +221,10 @@ describe('StepEditDrawerView — timeline layout & halted recovery (UX-R1-FIX)',
       const html = render({ view });
       expect(html).toContain('data-stage-dot-halted="true"');
       expect(html).not.toContain('animate-pulse-dot');
-      expect(html).not.toContain('bg-accent-soft');
+      // The halted dot itself must not use the pulsing accent tint (the drawer now also renders
+      // an unrelated source badge that legitimately uses bg-accent-soft).
+      const haltedDot = html.match(/<[^>]*data-stage-dot-halted="true"[^>]*>/)?.[0] ?? '';
+      expect(haltedDot).not.toContain('bg-accent-soft');
     }
   });
 
@@ -248,7 +251,8 @@ describe('StepEditDrawerView — timeline layout & halted recovery (UX-R1-FIX)',
     const conflictHtml = render({ view: conflictView, conflict: true });
     expect(conflictHtml).toContain('data-stage-dot-halted="true"');
     expect(conflictHtml).not.toContain('animate-pulse-dot');
-    expect(conflictHtml).not.toContain('bg-accent-soft');
+    const conflictDot = conflictHtml.match(/<[^>]*data-stage-dot-halted="true"[^>]*>/)?.[0] ?? '';
+    expect(conflictDot).not.toContain('bg-accent-soft');
   });
 
   it('does not render 展开/收起 for a short instruction that fits without overflow', () => {
@@ -818,5 +822,65 @@ describe('StepEditDrawerView — initial instruction prefill (Issue #89)', () =>
     });
     expect(html).toContain('外部 MCP 工具结构已变化，请重新适配参数映射');
     expect(html).toMatch(/<textarea[^>]*>外部 MCP 工具结构已变化，请重新适配参数映射<\/textarea>/u);
+  });
+});
+
+describe('StepEditDrawerView — Issue #147 source badge (P1-5)', () => {
+  it('renders the manual source badge in the top bar and preview', () => {
+    const html = render({
+      view: makeView({
+        status: 'ready',
+        summary: '小结',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: previewChanges,
+      }),
+    });
+    expect(html).toContain('data-step-edit-diff-source="manual"');
+    expect(html).toContain('AI 指令修改');
+    expect(html).toContain('data-step-preview-source="true"');
+  });
+
+  it('renders the failure-diagnosis source badge', () => {
+    const html = render({
+      view: makeView({
+        status: 'ready',
+        summary: '小结',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: previewChanges,
+        triggerKind: 'failure_diagnosis',
+      }),
+    });
+    expect(html).toContain('data-step-edit-diff-source="failure_diagnosis"');
+    expect(html).toContain('按报错修复');
+  });
+
+  it('still shows the source badge for a config-only change with no SKILL.md diff', () => {
+    const html = render({
+      view: makeView({
+        status: 'ready',
+        summary: '仅调参',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: [configChange, modelChange, portChange],
+      }),
+    });
+    expect(html).toContain('data-step-preview-source="true"');
+    expect(html).toContain('data-step-edit-diff-source="manual"');
+    // No instruction change → the unified diff section is absent, but the source is still clear.
+    expect(html).not.toContain('data-step-diff-section="instruction"');
+  });
+
+  it('lays the header out on two rows with the full step name and source badge', () => {
+    const html = render({
+      view: makeView({
+        status: 'ready',
+        summary: '小结',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: previewChanges,
+      }),
+    });
+    const nameMatch = /<span[^>]*data-step-edit-name="true"[^>]*>([\s\S]*?)<\/span>/u.exec(html);
+    expect(nameMatch?.[1]?.trim()).toBe('抓取商品详情');
+    expect(html).toContain('查看步骤详情');
+    expect(html).toContain('AI 指令修改');
   });
 });

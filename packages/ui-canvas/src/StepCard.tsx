@@ -126,8 +126,21 @@ function resolveEvolutionCardDisplay(
   }
 
   const failedAttempt = latestAttempt?.status === 'failed' ? latestAttempt : undefined;
-  const applied = state.applied;
-  const pending = state.pending;
+  // Issue #147 B: only the system's own optimisation is a candidate for 「✨ 已自动优化」.
+  // A `step_fix` pending proposal (never produced today, but defensively) must not masquerade
+  // as an automatic optimisation, nor may a pending proposal already marked expired.
+  const pending =
+    state.pending?.origin === 'auto_evolution' && state.pending.expiredReason === undefined
+      ? state.pending
+      : undefined;
+  // Issue #147 P1-1: `applied` must carry an explicit `origin` and only `auto_evolution` may be
+  // presented as 「✨ 已自动优化」. Fail closed: a missing origin (legacy/unknown) or any non-auto
+  // origin, or a non-auto active version, suppresses the automatic-optimisation badge entirely.
+  const appliedIsNonAuto =
+    state.applied !== undefined &&
+    (state.applied.origin !== 'auto_evolution' ||
+      (state.activeVersion !== undefined && state.activeVersion.origin !== 'auto_evolution'));
+  const applied = appliedIsNonAuto ? undefined : state.applied;
   type Candidate = { mode: Exclude<EvolutionCardMode, 'evolving'>; ts: number };
   const NEG = Number.NEGATIVE_INFINITY;
   const candidates: Candidate[] = [];

@@ -177,11 +177,15 @@ describe('StepEditDrawerView — instruction summary overflow (P2)', () => {
 });
 
 describe('StepEditDrawer — immediate badge/capsule sync (P1)', () => {
-  function installFetch(initial: Array<Record<string, unknown>>): {
+  function installFetch(
+    initial: Array<Record<string, unknown>>,
+    failFinalizeTimes = 0,
+  ): {
     tasks: Array<Record<string, unknown>>;
     calls: string[];
   } {
     const state = { tasks: [...initial], calls: [] as string[] };
+    let finalizeFailuresLeft = failFinalizeTimes;
     (globalThis as { fetch?: unknown }).fetch = vi.fn(
       async (input: unknown, init?: { method?: string; body?: string }) => {
         const url = typeof input === 'string' ? input : String((input as { url?: string }).url ?? input);
@@ -200,6 +204,10 @@ describe('StepEditDrawer — immediate badge/capsule sync (P1)', () => {
           return jsonResponse({ ok: true });
         }
         if (method === 'POST' && /\/step-edit-tasks\/[^/]+\/finalize$/.test(url)) {
+          if (finalizeFailuresLeft > 0) {
+            finalizeFailuresLeft -= 1;
+            return jsonResponse({ error: '结算服务暂时不可用' }, 500);
+          }
           const body = JSON.parse(init?.body ?? '{}') as { outcome?: string };
           state.tasks = body.outcome === 'applied' ? [] : [];
           return jsonResponse({ ok: true, status: body.outcome === 'applied' ? 'applied' : 'abandoned' });
@@ -342,7 +350,7 @@ describe('StepEditDrawer — immediate badge/capsule sync (P1)', () => {
     await settle();
     const before = onTaskStateChange.mock.calls.length;
     await act(async () => {
-      buttonByText(container, '放弃')?.click();
+      buttonByText(container, '放弃本次修改')?.click();
     });
     await settle();
     expect(fetchState.calls.some((call) => call.includes('/finalize'))).toBe(true);
@@ -382,11 +390,75 @@ describe('StepEditDrawer — immediate badge/capsule sync (P1)', () => {
     await settle();
     const before = onTaskStateChange.mock.calls.length;
     await act(async () => {
-      buttonByText(container, '应用到画布')?.click();
+      buttonByText(container, '应用本次修改')?.click();
     });
     await settle();
     expect(fetchState.calls.some((call) => call.includes('/finalize'))).toBe(true);
     expect(onTaskStateChange.mock.calls.length).toBeGreaterThan(before);
     expect(onApplied).toHaveBeenCalled();
+  });
+
+  // Issue #147 P1-4/finalize: retry settles without re-applying.
+  function appliedPreview() {
+    return {
+      graph: {},
+      blackboard: {},
+      diff: {},
+      diagnostics: [],
+      issues: [],
+      fieldChanges: [
+        { scope: 'config', kind: 'modify', before: 1, after: 2, label: '参数 timeoutMs' },
+      ],
+      modelNotices: [],
+      canUndo: true,
+      canRedo: false,
+    };
+  }
+
+  it('retries finalize without re-applying and stays re-enterable on repeated failure', async () => {
+    const fetchState = installFetch([summary({ id: 't1', status: 'ready' })], 2);
+    mocks.mutateWorkbench.mockResolvedValue(appliedPreview());
+    const onApplied = vi.fn();
+    const container = await mount(() => undefined, onApplied);
+    const source = FakeEventSource.instances.at(-1);
+    await act(async () => {
+      source?.emit({
+        seq: 5,
+        ts: 1500,
+        taskId: 't1',
+        kind: 'draft_ready',
+        phase: 'ready',
+        payload: {
+          mutations: [{ kind: 'renameStep', nodeId: 'n', label: '新名称' }],
+          summary: '改名',
+        },
+      });
+    });
+    await settle();
+    await act(async () => {
+      buttonByText(container, '应用本次修改')?.click();
+    });
+    await settle();
+    expect(container.querySelector('[data-step-finalize-error="true"]')).not.toBeNull();
+    expect(onApplied).toHaveBeenCalledTimes(1);
+    const applyCallsAfterFirst = mocks.mutateWorkbench.mock.calls.length;
+
+    // First retry also fails: the banner stays and the button remains re-enterable.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-step-finalize-retry="true"]')?.click();
+    });
+    await settle();
+    expect(container.querySelector('[data-step-finalize-error="true"]')).not.toBeNull();
+    expect(mocks.mutateWorkbench.mock.calls.length).toBe(applyCallsAfterFirst);
+
+    // Second retry succeeds; workbench apply is never re-invoked.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-step-finalize-retry="true"]')?.click();
+    });
+    await settle();
+    expect(container.querySelector('[data-step-finalize-error="true"]')).toBeNull();
+    expect(mocks.mutateWorkbench.mock.calls.length).toBe(applyCallsAfterFirst);
+    expect(fetchState.calls.filter((call) => call.includes('/finalize')).length).toBe(3);
+    expect(onApplied).toHaveBeenCalledTimes(1);
   });
 });

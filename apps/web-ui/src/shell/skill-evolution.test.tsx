@@ -112,6 +112,7 @@ const appliedState: SkillEvolutionNodeState = {
     summary: '补充了输出校验',
     previousVariant: { skillMarkdown: '# 旧规范', scripts: { 'collect.py': 'v1' } },
     createdAt: '2026-01-01T00:00:00.000Z',
+    origin: 'auto_evolution',
   },
 };
 
@@ -215,7 +216,7 @@ describe('SkillEvolutionPanel', () => {
     expect(html).toContain('已自动优化');
     expect(html).toContain('补充了输出校验');
     expect(html).toContain('data-evolution-action="restore"');
-    expect(html).toContain('一键恢复上一版');
+    expect(html).toContain('撤回本次自动优化');
     expect(html).toContain('data-skill-package-diff="true"');
     expect(html).toContain('data-script-name="collect.py"');
     // P2-3: applied uses the same success semantics as the card and drawer badges.
@@ -264,9 +265,9 @@ describe('SkillEvolutionPanel', () => {
         onReject={onReject}
       />,
     );
-    await click(buttonByText(container, '采纳'));
+    await click(buttonByText(container, '采纳自动优化'));
     expect(onAccept).toHaveBeenCalledWith('prop-1');
-    await click(buttonByText(container, '忽略'));
+    await click(buttonByText(container, '忽略建议'));
     expect(onReject).toHaveBeenCalledWith('prop-1');
 
     const onRestore = vi.fn(async () => undefined);
@@ -278,7 +279,7 @@ describe('SkillEvolutionPanel', () => {
         onRestore={onRestore}
       />,
     );
-    await click(buttonByText(appliedContainer, '一键恢复上一版'));
+    await click(buttonByText(appliedContainer, '撤回本次自动优化'));
     expect(onRestore).toHaveBeenCalledWith('step-1');
   });
 });
@@ -444,7 +445,7 @@ describe('SkillSettings script list and save', () => {
       />,
     );
     expect(container.textContent).toContain('待查看优化建议');
-    await click(buttonByText(container, '采纳'));
+    await click(buttonByText(container, '采纳自动优化'));
     expect(onAcceptEvolution).toHaveBeenCalledWith('prop-1');
   });
 });
@@ -498,7 +499,7 @@ describe('SkillEvolutionPanel version section (Issue 110)', () => {
     expect(html).toContain('发起试跑');
     expect(html).toContain('晋升生效');
     expect(html).toContain('停用');
-    expect(html).toContain('回退到此版本');
+    expect(html).toContain('恢复到此版本');
   });
 
   it('invokes version actions and shows the submitting promote label', async () => {
@@ -651,5 +652,259 @@ describe('SkillEvolutionPanel version section (Issue 110)', () => {
       await Promise.resolve();
     });
     expect(container.querySelector('[data-version-conflict="true"]')).toBeNull();
+  });
+});
+
+describe('SkillEvolutionPanel — Issue #147 source isolation', () => {
+  it('does not render the auto-applied panel when the active version is human', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{
+          ...appliedState,
+          activeVersion: makeVersion({ id: 'skv-active', status: 'active', origin: 'manual_edit' }),
+        }}
+      />,
+    );
+    expect(html).not.toContain('data-evolution-panel="applied"');
+    expect(html).toContain('data-evolution-applied-hidden="human_active"');
+  });
+
+  it('fails closed when the applied state has no origin', () => {
+    const { origin: _origin, ...appliedNoOrigin } = appliedState.applied!;
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel nodeId="step-1" state={{ applied: appliedNoOrigin }} />,
+    );
+    expect(html).not.toContain('data-evolution-panel="applied"');
+    expect(html).toContain('data-evolution-applied-hidden="unknown_origin"');
+    expect(html).toContain('当前版本来源未确认');
+  });
+
+  it('fails closed when the applied origin is a non-auto origin', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ applied: { ...appliedState.applied!, origin: 'step_fix' } }}
+      />,
+    );
+    expect(html).not.toContain('data-evolution-panel="applied"');
+    expect(html).toContain('data-evolution-applied-hidden="non_auto_applied"');
+  });
+
+  it('renders the auto-applied panel when both applied and active are auto', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{
+          ...appliedState,
+          activeVersion: makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' }),
+        }}
+      />,
+    );
+    expect(html).toContain('data-evolution-panel="applied"');
+  });
+
+  it('shows the 50-version limit hint when the list is capped', () => {
+    const versions = Array.from({ length: 50 }, (_, index) =>
+      makeVersion({ id: `skv-${index}`, status: index === 0 ? 'active' : 'retired' }),
+    );
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel nodeId="step-1" state={{ versions }} />,
+    );
+    expect(html).toContain('data-version-limit-hint="true"');
+    expect(html).toContain('当前最多显示最近 50 条版本记录');
+  });
+
+  it('omits the 50-version limit hint below the cap', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel nodeId="step-1" state={{ versions: [makeVersion()] }} />,
+    );
+    expect(html).not.toContain('data-version-limit-hint');
+  });
+
+  it('does not render the score table when the active baseline is human', () => {
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'manual_edit' });
+    const candidate = makeVersion({
+      id: 'skv-cand',
+      status: 'candidate',
+      origin: 'auto_evolution',
+      baseSkillVersion: '1.6',
+    });
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [candidate, active] }}
+      />,
+    );
+    expect(html).not.toContain('data-skill-version-score-table="true"');
+  });
+
+  it('does not render the score table when an explicit trial baseline is human', () => {
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' });
+    const candidate = makeVersion({
+      id: 'skv-cand',
+      status: 'trial',
+      origin: 'auto_evolution',
+      baseSkillVersion: '1.6',
+    });
+    const humanBaseline = makeVersion({
+      id: 'skv-hb',
+      status: 'retired',
+      origin: 'manual_edit',
+      baseSkillVersion: '1.2',
+    });
+    const html = renderToStaticMarkup(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{
+          activeVersion: active,
+          versions: [candidate, active, humanBaseline],
+          trial: {
+            id: 't1',
+            workspaceId: 'ws',
+            graphId: 'g1',
+            nodeId: 'step-1',
+            candidateVersionId: 'skv-cand',
+            baselineVersionId: 'skv-hb',
+            mode: 'shadow',
+            status: 'running',
+            targetSamples: 5,
+            completedSamples: 2,
+            runIds: [],
+            createdAt: '2026-12-25T04:00:00.000Z',
+          },
+        }}
+      />,
+    );
+    expect(html).not.toContain('data-skill-version-score-table="true"');
+  });
+
+  it('hides trial/promote/retire for a non-auto history version, keeping only compare + restore', async () => {
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' });
+    const human = makeVersion({ id: 'skv-human', status: 'retired', origin: 'manual_edit' });
+    const container = await mount(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [human, active] }}
+        onStartTrial={() => undefined}
+        onPromoteVersion={() => undefined}
+        onRetireVersion={() => undefined}
+        onRollbackVersion={() => undefined}
+      />,
+    );
+    const pick = (action: string) =>
+      container.querySelector(`[data-version-id="skv-human"][data-version-action="${action}"]`);
+    expect(pick('start-trial')).toBeNull();
+    expect(pick('promote')).toBeNull();
+    expect(pick('retire')).toBeNull();
+    expect(pick('toggle-diff')).not.toBeNull();
+    expect(pick('rollback-to')).not.toBeNull();
+    expect(pick('rollback-to')?.textContent).toContain('恢复到此版本');
+  });
+
+  it('does not render the compare-to-active toggle or self diff on the active version', async () => {
+    const active = makeVersion({
+      id: 'skv-active',
+      status: 'active',
+      origin: 'auto_evolution',
+      variant: { skillMarkdown: '# active', scripts: {} },
+    });
+    const container = await mount(
+      <SkillEvolutionPanel nodeId="step-1" state={{ activeVersion: active, versions: [active] }} />,
+    );
+    expect(
+      container.querySelector('[data-version-id="skv-active"][data-version-action="toggle-diff"]'),
+    ).toBeNull();
+    expect(container.querySelector('[data-version-diff="true"]')).toBeNull();
+    expect(container.textContent).toContain('当前生效版本');
+  });
+
+  it('keeps auto lifecycle actions for auto-origin versions', async () => {
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' });
+    const cand = makeVersion({ id: 'skv-cand', status: 'candidate', origin: 'auto_evolution' });
+    const retired = makeVersion({ id: 'skv-retired', status: 'retired', origin: 'auto_evolution' });
+    const container = await mount(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [cand, retired, active] }}
+        onStartTrial={() => undefined}
+        onPromoteVersion={() => undefined}
+        onRetireVersion={() => undefined}
+        onRollbackVersion={() => undefined}
+      />,
+    );
+    const pick = (id: string, action: string) =>
+      container.querySelector(`[data-version-id="${id}"][data-version-action="${action}"]`);
+    expect(pick('skv-cand', 'start-trial')).not.toBeNull();
+    expect(pick('skv-cand', 'promote')).not.toBeNull();
+    expect(pick('skv-cand', 'retire')).not.toBeNull();
+    expect(pick('skv-retired', 'retire')).not.toBeNull();
+    expect(pick('skv-retired', 'rollback-to')).not.toBeNull();
+    expect(pick('skv-retired', 'promote')).toBeNull();
+  });
+
+  it('does not enter a submit state on the background card while the rollback dialog is open', async () => {
+    // The App opens the confirm dialog and returns immediately; even a never-resolving rollback
+    // callback must leave the card button idle (the dialog owns the submit state).
+    const onRollbackVersion = vi.fn(() => new Promise<void>(() => undefined));
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' });
+    const human = makeVersion({ id: 'skv-human', status: 'retired', origin: 'manual_edit' });
+    const container = await mount(
+      <SkillEvolutionPanel
+        nodeId="step-1"
+        state={{ activeVersion: active, versions: [human, active] }}
+        onRollbackVersion={onRollbackVersion}
+      />,
+    );
+    const button = container.querySelector<HTMLButtonElement>(
+      '[data-version-id="skv-human"][data-version-action="rollback-to"]',
+    );
+    await act(async () => {
+      button?.click();
+      await Promise.resolve();
+    });
+    expect(onRollbackVersion).toHaveBeenCalledWith('step-1', 'skv-human');
+    expect(button?.textContent).toContain('恢复到此版本');
+    expect(button?.textContent).not.toContain('恢复中');
+    expect(button?.disabled).toBe(false);
+  });
+
+  it('resets the source filter to 全部 when the node changes', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const active = makeVersion({ id: 'skv-active', status: 'active', origin: 'auto_evolution' });
+    const human = makeVersion({ id: 'skv-human', status: 'retired', origin: 'manual_edit' });
+    await act(async () => {
+      root.render(
+        <SkillEvolutionPanel
+          nodeId="node-a"
+          state={{ activeVersion: active, versions: [human, active] }}
+        />,
+      );
+    });
+    await click(
+      container.querySelector<HTMLButtonElement>('[data-version-origin-filter="auto"]') ?? undefined,
+    );
+    expect(
+      container
+        .querySelector('[data-version-origin-filter="auto"]')
+        ?.getAttribute('aria-selected'),
+    ).toBe('true');
+    await act(async () => {
+      root.render(
+        <SkillEvolutionPanel
+          nodeId="node-b"
+          state={{ activeVersion: active, versions: [human, active] }}
+        />,
+      );
+    });
+    expect(
+      container
+        .querySelector('[data-version-origin-filter="all"]')
+        ?.getAttribute('aria-selected'),
+    ).toBe('true');
+    act(() => root.unmount());
+    container.remove();
   });
 });

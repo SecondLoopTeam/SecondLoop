@@ -174,7 +174,7 @@ describe('useStepEditTaskStream — scriptsPatches pass-through (R2a P1-2)', () 
 
     // Apply: the real write also carries the script patches.
     const applyButton = Array.from(container.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === '应用到画布',
+      (button) => button.textContent?.trim() === '应用本次修改',
     ) as HTMLButtonElement | undefined;
     expect(applyButton).toBeDefined();
     await act(async () => {

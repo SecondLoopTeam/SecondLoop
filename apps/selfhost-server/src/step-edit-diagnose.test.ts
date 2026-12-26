@@ -38,7 +38,7 @@ import { runStepEditJob } from './step-edit-runner.js';
 import { FAILURE_DIAGNOSIS_INSTRUCTION } from './step-diagnosis.js';
 import { applySkillFix, respondStepEditInteraction } from './step-fix-apply.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
-import { latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
+import { insertSkillEvolutionProposal, latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
 import { restoreSkillEvolution } from './workbench-routes.js';
 
 /**
@@ -500,6 +500,10 @@ describe('applySkillFix', () => {
       expect(result.revision).toBe(2);
       expect(result.proposalId).toBeTruthy();
       expect(workbench.saves).toHaveLength(1);
+      // Issue #147 P1-4: the #146 apply-linkage summary must be passed through verbatim.
+      expect(result.applySummary?.newActiveVersionId).toBeTruthy();
+      expect(result.applySummary?.expiredProposalIds).toEqual([]);
+      expect(result.applySummary?.cancelledTrialIds).toEqual([]);
 
       const proposal = await latestAppliedSkillEvolutionProposal(deps, 'ws-1', 'g-1', NODE_ID);
       expect(proposal?.status).toBe('applied');
@@ -510,6 +514,41 @@ describe('applySkillFix', () => {
       expect(restored.revision).toBe(3);
       const node = workbench.graph.nodes.find((candidate) => candidate.id === NODE_ID) as StepNode;
       expect(node.skillRef?.variant?.skillMarkdown).toBe(SKILL_V1);
+    });
+  });
+
+  it('passes through applySummary.expiredProposalIds when the fix expires a stale auto suggestion', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const task = await createReadyTask(store, 1, [FORK_V2]);
+      // Stage a live auto_evolution pending suggestion that the step_fix apply must supersede.
+      const stale = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: { skillMarkdown: SKILL_V1, scripts: {} },
+        proposedVariant: { skillMarkdown: SKILL_V2, scripts: {} },
+        summary: '自动优化建议',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+
+      const result = await applySkillFix(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        taskId: task.id,
+        cardId: 'card-x',
+        action: 'apply_only',
+        sourceRunId: RUN_ID,
+        selfTestRunner: okRunner,
+      });
+      expect(result.applySummary?.newActiveVersionId).toBeTruthy();
+      expect(result.applySummary?.expiredProposalIds).toContain(stale.id);
     });
   });
 
@@ -689,6 +728,8 @@ describe('respondStepEditInteraction (step_edit seam)', () => {
       });
       expect(outcome.status).toBe('applied');
       expect(outcome.result?.revision).toBe(2);
+      // Issue #147 P1-4: the respond seam must carry the applySummary through to the route.
+      expect(outcome.result?.applySummary?.newActiveVersionId).toBeTruthy();
       expect((await getInteractionCard(db, 'ws-1', card.id))?.status).toBe('applied');
       expect((await store.load(task.id))?.status).toBe('applied');
     });

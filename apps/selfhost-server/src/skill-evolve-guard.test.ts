@@ -769,6 +769,8 @@ describe('applyOrStageSkillEvolution', () => {
       expect(accepted.node.applied).toMatchObject({
         proposalId: result.proposalId,
         previousVariant: manualPackage,
+        // Issue #147 P1-1: the applied state now carries the proposal's source origin.
+        origin: 'auto_evolution',
       });
       const acceptedNode = accepted.graph.nodes.find((n) => n.id === 's-1') as StepNode;
       expect(acceptedNode.label).toBe('Manual Edit');

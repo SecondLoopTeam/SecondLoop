@@ -1861,6 +1861,7 @@ export function nodeStateFromProposalRows(
       summary: appliedRow.summary,
       previousVariant: normalizePackage(appliedRow.previousVariant),
       createdAt: isoString(appliedRow.createdAt),
+      origin: appliedRow.origin,
     };
     state.applied = applied;
   }

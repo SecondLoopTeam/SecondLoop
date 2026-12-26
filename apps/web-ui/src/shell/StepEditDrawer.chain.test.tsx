@@ -232,7 +232,7 @@ describe('StepEditDrawer — 409 keep-canvas chain (P1-1)', () => {
     expect(container.textContent).toContain('已保护你的手动指定模型');
 
     await act(async () => {
-      buttonByText(container, '应用到画布').click();
+      buttonByText(container, '应用本次修改').click();
     });
     await settle();
 

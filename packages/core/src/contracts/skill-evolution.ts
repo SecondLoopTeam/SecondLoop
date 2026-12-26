@@ -415,6 +415,12 @@ export interface SkillEvolutionAppliedState {
   previousVariant: SkillVariantPackage;
   /** ISO timestamp the applied proposal was created (the proposal row's `createdAt`). */
   createdAt: string;
+  /**
+   * The applied proposal's source origin (Issue #147 P1-1). Optional to stay compatible with
+   * older fixtures/serialization; consumers must fail closed (only `auto_evolution` may be
+   * presented as an automatic optimisation) when it is absent.
+   */
+  origin?: SkillProposalOrigin;
 }
 
 /**
