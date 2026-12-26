@@ -348,6 +348,292 @@ describe('StepEditDrawerView — field-level preview blocks', () => {
   });
 });
 
+describe('StepEditDrawerView — config/model long-value overflow ($S)', () => {
+  const LONG_URL_A =
+    'https://internal.example.com/v1/models/anthropic-claude-3-5-sonnet-20241022:stream';
+  const LONG_URL_B =
+    'https://internal.example.com/v2/models/openai-gpt-4o-2024-11-20:batch?region=ap-southeast-1';
+  const MULTILINE_PROMPT_A = '第一行：请把商品价格统一换算为人民币\n第二行：保留两位小数并四舍五入\n第三行：缺失价格输出 null';
+  const MULTILINE_PROMPT_B = '第一行：请把商品价格统一换算为人民币\n第二行：保留一位小数\n第三行：缺失价格回退到上一快照';
+
+  const longConfig: FieldChange = {
+    scope: 'config',
+    kind: 'modify',
+    before: LONG_URL_A,
+    after: LONG_URL_B,
+    label: '参数 baseURL',
+  };
+  const multilineConfig: FieldChange = {
+    scope: 'config',
+    kind: 'modify',
+    before: MULTILINE_PROMPT_A,
+    after: MULTILINE_PROMPT_B,
+    label: '参数 systemPrompt',
+  };
+  const addedConfig: FieldChange = {
+    scope: 'config',
+    kind: 'add',
+    before: null,
+    after: LONG_URL_B,
+    label: '参数 callbackUrl',
+  };
+  const removedConfig: FieldChange = {
+    scope: 'config',
+    kind: 'remove',
+    before: LONG_URL_A,
+    after: null,
+    label: '参数 legacyEndpoint',
+  };
+  const longSwapModel: FieldChange = {
+    scope: 'models',
+    kind: 'modify',
+    before: { modelId: 'anthropic/claude-3-5-sonnet-20241022', protected: false },
+    after: { modelId: 'openai/gpt-4o-2024-11-20-extended-context-preview', protected: false },
+    label: '模型槽位 llm',
+  };
+  const addedModel: FieldChange = {
+    scope: 'models',
+    kind: 'add',
+    before: null,
+    after: { modelId: 'google/gemini-2.5-pro-preview-long-model-path', protected: false },
+    label: '模型槽位 image',
+  };
+  const removedModel: FieldChange = {
+    scope: 'models',
+    kind: 'remove',
+    before: { modelId: 'legacy/very-long-deprecated-model-identifier-2023', protected: false },
+    after: null,
+    label: '模型槽位 video',
+  };
+
+  function renderConfigModels(changes: FieldChange[]): string {
+    return render({
+      view: makeView({
+        status: 'ready',
+        summary: '总结',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: changes,
+      }),
+    });
+  }
+
+  /** The rendered `<section data-step-diff-section="config-models">…</section>` subtree. */
+  function configModelsSection(html: string): string {
+    const start = html.indexOf('data-step-diff-section="config-models"');
+    expect(start).toBeGreaterThan(-1);
+    return html.slice(start, html.indexOf('</section>', start));
+  }
+
+  it('switches a long single-token config value (URL/token) to the stacked 旧值/新值 block', () => {
+    const html = renderConfigModels([longConfig]);
+    expect(html).toContain('data-step-config-long="true"');
+    expect(html).toContain('旧值');
+    expect(html).toContain('新值');
+    expect(html).toContain(LONG_URL_A);
+    expect(html).toContain(LONG_URL_B);
+    // The value cells break anywhere, and the block scrolls instead of growing unbounded.
+    const section = configModelsSection(html);
+    expect(section).toContain('break-all');
+    expect(section).toContain('min-w-0');
+    expect(section).toContain('max-h-[240px]');
+    expect(section).toContain('overflow-y-auto');
+    // No nowrap/truncate that would silently clip the value.
+    expect(section).not.toContain('whitespace-nowrap');
+    expect(section).not.toContain('truncate');
+  });
+
+  it('switches a multi-line prompt config value to the stacked block, preserving line breaks', () => {
+    const html = renderConfigModels([multilineConfig]);
+    expect(html).toContain('data-step-config-long="true"');
+    expect(html).toContain('旧值');
+    expect(html).toContain('新值');
+    expect(html).toContain('第一行：请把商品价格统一换算为人民币');
+    // Multi-line prompts keep their line structure instead of collapsing to one paragraph.
+    expect(html).toContain('whitespace-pre-wrap');
+  });
+
+  it('covers add / remove config changes with long values without overflowing', () => {
+    const added = renderConfigModels([addedConfig]);
+    expect(added).toContain('data-step-config-change="add"');
+    expect(added).toContain('data-step-config-long="true"');
+    expect(added).toContain(LONG_URL_B);
+
+    const removed = renderConfigModels([removedConfig]);
+    expect(removed).toContain('data-step-config-change="remove"');
+    expect(removed).toContain('data-step-config-long="true"');
+    expect(removed).toContain(LONG_URL_A);
+  });
+
+  it('keeps a short config value compact and inline (no regression) while still wrap-safe', () => {
+    const html = renderConfigModels([configChange]);
+    expect(html).toContain('data-step-config-long="false"');
+    expect(html).not.toContain('data-step-config-long="true"');
+    expect(html).toContain('参数 timeoutMs');
+    expect(html).toContain('15000');
+    expect(html).toContain('30000');
+    // Inline rows still carry wrap safety so a borderline value cannot overflow.
+    expect(configModelsSection(html)).toContain('break-all');
+  });
+
+  it('renders a long model swap as a 旧模型 → 新模型 comparison with wrapping', () => {
+    const html = renderConfigModels([longSwapModel]);
+    expect(html).toContain('data-step-model-swap="true"');
+    expect(html).toContain('anthropic/claude-3-5-sonnet-20241022');
+    expect(html).toContain('openai/gpt-4o-2024-11-20-extended-context-preview');
+    const section = configModelsSection(html);
+    expect(section).toContain('break-all');
+    expect(section).toContain('min-w-0');
+    expect(section).not.toContain('truncate');
+  });
+
+  it('covers add / remove model changes with long model ids without overflowing', () => {
+    const added = renderConfigModels([addedModel]);
+    expect(added).toContain('data-step-model-swap="false"');
+    expect(added).toContain('google/gemini-2.5-pro-preview-long-model-path');
+    expect(added).toContain('模型槽位 image');
+
+    const removed = renderConfigModels([removedModel]);
+    expect(removed).toContain('data-step-model-swap="false"');
+    expect(removed).toContain('legacy/very-long-deprecated-model-identifier-2023');
+    expect(removed).toContain('line-through');
+  });
+
+  it('keeps a protected, unchanged model on one compact line (no regression)', () => {
+    const html = renderConfigModels([modelChange]);
+    expect(html).toContain('data-step-model-change="protected"');
+    expect(html).toContain('data-step-model-swap="false"');
+    expect(html).toContain('claude · 模型槽位 llm（保留你的手动指定模型）');
+  });
+});
+
+describe('StepEditDrawerView — long notices / edges / summary / null-safety (review fixes)', () => {
+  const LONG_NODE_ID = `node_${'a'.repeat(64)}`;
+  const LONG_MODEL_ID = `openrouter/${'b'.repeat(64)}:free`;
+  const LONG_MODEL_KEY = `provider-${'c'.repeat(48)}/model-${'d'.repeat(40)}`;
+  const NOTICE_MISSING = `步骤「${LONG_NODE_ID}」引用的模型槽位模型（${LONG_MODEL_ID}）不存在，本次未绑定该模型`;
+  const NOTICE_WRONG_KIND = `步骤「${LONG_NODE_ID}」的模型槽位槽位不能绑定「${LONG_MODEL_KEY}」，本次未绑定该模型`;
+  const LONG_SUMMARY = `已完成修改，回调地址为 https://hooks.internal.example.com/${'e'.repeat(80)}/done 请核实`;
+  const LONG_EDGE_SLOT = `out_${'f'.repeat(80)}`;
+
+  function renderPreview(changes: FieldChange[], overrides: Partial<StepEditView> = {}): string {
+    return render({
+      view: makeView({
+        status: 'ready',
+        summary: '总结',
+        mutations: [{ kind: 'addStep' } as unknown as GraphMutation],
+        fieldChanges: changes,
+        ...overrides,
+      }),
+    });
+  }
+
+  function sliceFrom(html: string, startMarker: string, endMarker: string): string {
+    const start = html.indexOf(startMarker);
+    expect(start).toBeGreaterThan(-1);
+    const end = html.indexOf(endMarker, start);
+    expect(end).toBeGreaterThan(start);
+    return html.slice(start, end);
+  }
+
+  it('wraps a long model notice (超长 nodeId/modelId/modelKey) instead of widening the preview', () => {
+    const html = renderPreview([configChange], {
+      summary: '总结',
+      modelNotices: [NOTICE_MISSING, NOTICE_WRONG_KIND],
+    });
+    expect(html).toContain('data-step-model-notices="true"');
+    expect(html).toContain(LONG_NODE_ID);
+    expect(html).toContain(LONG_MODEL_ID);
+    expect(html).toContain(LONG_MODEL_KEY);
+    const notices = sliceFrom(html, 'data-step-model-notices="true"', '</ul>');
+    expect(notices).toContain('min-w-0');
+    expect(notices).toContain('break-words');
+    expect(notices).toContain('[overflow-wrap:anywhere]');
+    expect(notices).not.toContain('truncate');
+  });
+
+  it('wraps a long downstream-edge slot name in the edges block', () => {
+    const edgeChange: FieldChange = {
+      scope: 'edges',
+      kind: 'add',
+      before: null,
+      after: { id: 'e1' },
+      label: `新增连线（${LONG_EDGE_SLOT}）· 从「上游」到「下游」`,
+    };
+    const html = renderPreview([edgeChange]);
+    expect(html).toContain('data-step-diff-section="edges"');
+    expect(html).toContain(LONG_EDGE_SLOT);
+    const edges = sliceFrom(html, 'data-step-diff-section="edges"', '</section>');
+    expect(edges).toContain('break-words');
+    expect(edges).toContain('[overflow-wrap:anywhere]');
+  });
+
+  it('wraps a long summary (continuous URL) so it cannot overflow the preview', () => {
+    const html = renderPreview([configChange], { summary: LONG_SUMMARY });
+    expect(html).toContain(LONG_SUMMARY);
+    // The summary paragraph itself must break long unbroken strings.
+    expect(html).toMatch(/<p class="break-words[^"]*\[overflow-wrap:anywhere\][^"]*"[^>]*>/u);
+  });
+
+  it('wraps a long config key even when its value is short (inline path)', () => {
+    const longKeyConfig: FieldChange = {
+      scope: 'config',
+      kind: 'modify',
+      before: 1,
+      after: 2,
+      label: `参数 ${'k'.repeat(72)}Key`,
+    };
+    const html = renderPreview([longKeyConfig]);
+    expect(html).toContain('data-step-config-long="false"');
+    expect(html).toContain('k'.repeat(72));
+    const section = sliceFrom(html, 'data-step-diff-section="config-models"', '</section>');
+    expect(section).toContain('min-w-0');
+    expect(section).toContain('[overflow-wrap:anywhere]');
+  });
+
+  it('switches a long JSON config snippet to the stacked block', () => {
+    const jsonConfig: FieldChange = {
+      scope: 'config',
+      kind: 'modify',
+      before: { region: 'us-east-1' },
+      after: { region: 'ap-southeast-1', endpoint: `https://api.example.com/${'z'.repeat(60)}` },
+      label: '参数 requestOptions',
+    };
+    const html = renderPreview([jsonConfig]);
+    expect(html).toContain('data-step-config-long="true"');
+    expect(html).toContain('endpoint');
+    expect(sliceFrom(html, 'data-step-diff-section="config-models"', '</section>')).toContain(
+      'whitespace-pre-wrap',
+    );
+  });
+
+  it('does not crash when a model change side is undefined (not null)', () => {
+    const undefinedBefore: FieldChange = {
+      scope: 'models',
+      kind: 'add',
+      before: undefined,
+      after: { modelId: 'claude-sonnet-new', protected: false },
+      label: '模型槽位 llm',
+    };
+    const undefinedAfter: FieldChange = {
+      scope: 'models',
+      kind: 'remove',
+      before: { modelId: 'claude-legacy', protected: false },
+      after: undefined,
+      label: '模型槽位 video',
+    };
+    const html = renderPreview([undefinedBefore, undefinedAfter]);
+    expect(html).toContain('claude-sonnet-new');
+    expect(html).toContain('claude-legacy');
+    expect(html).toContain('line-through');
+  });
+
+  it('keeps the drawer 400px on desktop but shrinkable (not fixed shrink-0)', () => {
+    const html = render();
+    expect(html).toContain('w-[400px] max-w-full min-w-0');
+    expect(html).not.toContain('w-[400px] shrink-0');
+  });
+});
+
 describe('StepEditDrawerView — empty change card', () => {
   it('shows a gentle info card and keeps the input editable (no empty preview, no error)', () => {
     const view = makeView({

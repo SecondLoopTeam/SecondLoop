@@ -1,0 +1,28 @@
+{
+  "targetType": "web",
+  "name": "sl-step-edit-overflow",
+  "description": "AI 修改步骤右栏长改动防出界（StepEditDrawerView 独立验收舞台）。四宽度（400/360/320/100%）×明暗主题下：配置参数、模型槽位、下游连线槽名零横向出界/零异常裁切；systemPrompt 块限高约 240px 且内部纵向可滚动。前置：本地已启动 5199 验收舞台（apps/web-ui 静态服务），baseUrl 传舞台完整地址（如 http://127.0.0.1:5199/index.html）。",
+  "url": "{{baseUrl}}",
+  "viewport": { "width": 1440, "height": 900 },
+  "colorScheme": "light",
+  "liveVerifiedAt": "2026-12-27",
+  "steps": [
+    { "name": "goto", "action": "goto", "url": "{{baseUrl}}" },
+    { "name": "settle", "action": "wait", "ms": 400 },
+    { "name": "w400", "action": "click", "target": "button[data-w=\"400\"]" },
+    { "name": "probe-400-light", "action": "assert", "probe": ["overflow", "truncation", "overlap", "contrast"] },
+    { "name": "scroll-lower-400-light", "action": "scroll", "target": "[data-step-diff-section=\"edges\"]", "screenshot": "viewport" },
+    { "name": "w360", "action": "click", "target": "button[data-w=\"360\"]" },
+    { "name": "probe-360-light", "action": "assert", "probe": ["overflow", "truncation", "overlap", "contrast"] },
+    { "name": "scroll-lower-360-light", "action": "scroll", "target": "[data-step-diff-section=\"edges\"]", "screenshot": "viewport" },
+    { "name": "w320", "action": "click", "target": "button[data-w=\"320\"]" },
+    { "name": "probe-320-light", "action": "assert", "probe": ["overflow", "truncation", "overlap", "contrast"] },
+    { "name": "scroll-lower-320-light", "action": "scroll", "target": "[data-step-diff-section=\"edges\"]", "screenshot": "viewport" },
+    { "name": "dark-320", "action": "colorScheme", "colorScheme": "dark" },
+    { "name": "probe-320-dark", "action": "assert", "probe": ["overflow", "truncation", "overlap", "contrast"] },
+    { "name": "scroll-lower-320-dark", "action": "scroll", "target": "[data-step-diff-section=\"edges\"]", "screenshot": "viewport" },
+    { "name": "w400-dark", "action": "click", "target": "button[data-w=\"400\"]" },
+    { "name": "probe-400-dark", "action": "assert", "probe": ["overflow", "truncation", "overlap", "contrast"] },
+    { "name": "scroll-lower-400-dark", "action": "scroll", "target": "[data-step-diff-section=\"edges\"]", "screenshot": "viewport" }
+  ]
+}
