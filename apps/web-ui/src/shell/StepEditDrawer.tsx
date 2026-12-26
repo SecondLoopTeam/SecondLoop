@@ -538,14 +538,14 @@ function PortsBlock(props: { changes: FieldChange[] }) {
           return (
             <div
               key={`${change.label}-${String(index)}`}
-              className="flex items-center justify-between px-2.5 py-1.5"
+              className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-2.5 py-1.5"
             >
-              <span className={tone}>
+              <span className={`min-w-0 break-words [overflow-wrap:anywhere] ${tone}`}>
                 {prefix} {change.label}
                 {slot === '' ? '' : ` · ${slot}`}
                 {dataType === '' ? '' : ` (${dataType})`}
               </span>
-              <span className={`rounded px-1.5 py-0.5 font-label-sm text-label-sm ${WARNING_TAG}`}>
+              <span className={`shrink-0 rounded px-1.5 py-0.5 font-label-sm text-label-sm ${WARNING_TAG}`}>
                 {change.kind === 'add' ? '新增' : change.kind === 'remove' ? '移除' : '调整'}
               </span>
             </div>
@@ -553,6 +553,22 @@ function PortsBlock(props: { changes: FieldChange[] }) {
         })}
       </div>
     </section>
+  );
+}
+
+/**
+ * Long or multi-line config values would squeeze a side-by-side `旧值 → 新值` row into an
+ * unreadable strip — or push it straight past the 400px drawer edge. Past this many characters,
+ * or as soon as a value spans lines, the row switches to the stacked 旧值/新值 block below
+ * (mirrors HistoryDrawer) so long Prompts, JSON blobs and long URLs/tokens stay fully readable.
+ */
+const CONFIG_INLINE_MAX_CHARS = 24;
+
+function configChangeNeedsBlock(beforeText: string, afterText: string): boolean {
+  return (
+    Math.max(beforeText.length, afterText.length) > CONFIG_INLINE_MAX_CHARS ||
+    beforeText.includes('\n') ||
+    afterText.includes('\n')
   );
 }
 
@@ -567,36 +583,102 @@ function ConfigModelsBlock(props: { changes: FieldChange[] }) {
       <div className="font-label-sm text-label-sm font-semibold text-text-primary">
         配置参数与模型槽位
       </div>
-      {config.map((change, index) => (
-        <div
-          key={`${change.label}-${String(index)}`}
-          className="flex items-center justify-between font-mono-sm text-mono-sm tabular-nums"
-        >
-          <span className="text-text-secondary">{change.label}</span>
-          <div className="flex items-center gap-1.5">
-            <span className="text-text-muted line-through">{summarizeValue(change.before)}</span>
-            <span className="text-text-muted">→</span>
-            <span className="font-semibold text-text-primary">{summarizeValue(change.after)}</span>
+      {config.map((change, index) => {
+        const beforeText = summarizeValue(change.before);
+        const afterText = summarizeValue(change.after);
+        if (configChangeNeedsBlock(beforeText, afterText)) {
+          // Long / multi-line value: stack 旧值 over 新值 so neither is crushed into a strip.
+          return (
+            <div
+              key={`${change.label}-${String(index)}`}
+              className="flex flex-col gap-1"
+              data-step-config-change={change.kind}
+              data-step-config-long="true"
+            >
+              <span className="min-w-0 break-words font-mono-sm text-mono-sm text-text-secondary [overflow-wrap:anywhere]">
+                {change.label}
+              </span>
+              <div className="flex max-h-[240px] flex-col gap-1 overflow-y-auto rounded-lg border border-border/40 bg-surface-sunken/60 p-2 font-mono-sm text-mono-sm">
+                <div className="flex items-start gap-1.5 text-text-secondary">
+                  <span className="w-6 shrink-0 font-sans font-label-sm text-label-sm text-text-secondary">
+                    旧值
+                  </span>
+                  <span className="min-w-0 whitespace-pre-wrap break-all">{beforeText}</span>
+                </div>
+                <div className="flex items-start gap-1.5 text-text-primary">
+                  <span className="w-6 shrink-0 font-sans font-label-sm text-label-sm font-medium text-accent">
+                    新值
+                  </span>
+                  <span className="min-w-0 whitespace-pre-wrap break-all font-semibold">{afterText}</span>
+                </div>
+              </div>
+            </div>
+          );
+        }
+        return (
+          <div
+            key={`${change.label}-${String(index)}`}
+            className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-mono-sm text-mono-sm tabular-nums"
+            data-step-config-change={change.kind}
+            data-step-config-long="false"
+          >
+            <span className="min-w-0 break-words text-text-secondary [overflow-wrap:anywhere]">
+              {change.label}
+            </span>
+            <span className="flex min-w-0 flex-wrap items-baseline justify-end gap-1.5">
+              <span className="min-w-0 break-all text-text-muted line-through">{beforeText}</span>
+              <span className="text-text-muted">→</span>
+              <span className="min-w-0 break-all font-semibold text-text-primary">{afterText}</span>
+            </span>
           </div>
-        </div>
-      ))}
+        );
+      })}
       {models.length > 0 ? (
         <div className="space-y-1.5 border-t border-border/50 pt-1.5">
           {models.map((change, index) => {
-            const after = change.after as { modelId?: string; protected?: boolean } | null;
+            const before = change.before as { modelId?: string; protected?: boolean } | null | undefined;
+            const after = change.after as { modelId?: string; protected?: boolean } | null | undefined;
             const protectedModel = after?.protected === true || change.label.includes('保留你的手动指定模型');
+            // `null`/`undefined` on one side means the slot had no binding at all; an absent
+            // `modelId` means the slot exists but leans on the step's default model.
+            const beforeModel = before == null ? null : (before.modelId ?? '默认模型');
+            const afterModel = after == null ? null : (after.modelId ?? '默认模型');
+            const swapped =
+              beforeModel !== null && afterModel !== null && beforeModel !== afterModel;
             return (
               <div
                 key={`${change.label}-${String(index)}`}
-                className={`flex items-center gap-1.5 font-body-sm text-body-sm ${
+                className={`flex items-start gap-1.5 font-body-sm text-body-sm ${
                   protectedModel ? 'text-success-ink' : 'text-text-secondary'
                 }`}
                 data-step-model-change={protectedModel ? 'protected' : 'changed'}
+                data-step-model-swap={swapped ? 'true' : 'false'}
               >
-                <Icon name={protectedModel ? 'verified_user' : 'tune'} size={14} />
-                <span>
-                  {after?.modelId ?? '默认模型'} · {change.label}
-                </span>
+                <Icon
+                  name={protectedModel ? 'verified_user' : 'tune'}
+                  size={14}
+                  className="mt-0.5 shrink-0"
+                />
+                <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                  {swapped ? (
+                    <div className="flex flex-col gap-0.5">
+                      <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                        <span className="min-w-0 break-all text-text-muted line-through">
+                          {beforeModel}
+                        </span>
+                        <span className="text-text-muted">→</span>
+                        <span className="min-w-0 break-all font-semibold text-text-primary">
+                          {afterModel}
+                        </span>
+                      </span>
+                      <span className="break-words text-text-secondary">{change.label}</span>
+                    </div>
+                  ) : (
+                    <span className={after == null ? 'line-through' : undefined}>
+                      {afterModel ?? beforeModel ?? '默认模型'} · {change.label}
+                    </span>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -622,12 +704,18 @@ function SimpleDiffSection(props: {
           key={`${change.label}-${String(index)}`}
           className="flex flex-wrap items-center gap-2 font-body-sm text-body-sm"
         >
-          <span className="text-text-secondary">{change.label}</span>
+          <span className="min-w-0 break-words text-text-secondary [overflow-wrap:anywhere]">
+            {change.label}
+          </span>
           {change.before === null || change.before === undefined ? null : (
-            <span className="text-text-muted line-through">{summarizeValue(change.before)}</span>
+            <span className="min-w-0 break-words text-text-muted line-through [overflow-wrap:anywhere]">
+              {summarizeValue(change.before)}
+            </span>
           )}
           <span className="text-text-muted">→</span>
-          <span className="font-semibold text-text-primary">{summarizeValue(change.after)}</span>
+          <span className="min-w-0 break-words font-semibold text-text-primary [overflow-wrap:anywhere]">
+            {summarizeValue(change.after)}
+          </span>
         </div>
       ))}
     </section>
@@ -646,7 +734,12 @@ function EdgesBlock(props: { changes: FieldChange[] }) {
       </div>
       <ul className="space-y-1 font-body-sm text-body-sm text-warning-ink">
         {props.changes.map((change, index) => (
-          <li key={`${change.label}-${String(index)}`}>{change.label}</li>
+          <li
+            key={`${change.label}-${String(index)}`}
+            className="break-words [overflow-wrap:anywhere]"
+          >
+            {change.label}
+          </li>
         ))}
       </ul>
     </section>
@@ -667,7 +760,7 @@ function PreviewBody(props: { view: StepEditView }) {
   return (
     <div className="flex flex-col gap-3.5" data-step-preview="true">
       <div className="space-y-2.5 rounded-xl border border-border bg-surface-sunken/60 p-3">
-        <p className="font-body-sm text-body-sm leading-relaxed text-text-primary">
+        <p className="break-words font-body-sm text-body-sm leading-relaxed text-text-primary [overflow-wrap:anywhere]">
           {props.view.summary === '' ? 'AI 已生成修改方案。' : props.view.summary}
         </p>
         {tags.length > 0 ? (
@@ -687,10 +780,10 @@ function PreviewBody(props: { view: StepEditView }) {
             {props.view.modelNotices.map((notice) => (
               <li
                 key={notice}
-                className="flex items-start gap-1 font-body-sm text-body-sm text-success-ink"
+                className="flex min-w-0 items-start gap-1 font-body-sm text-body-sm text-success-ink"
               >
                 <Icon name="verified_user" size={14} className="mt-0.5 shrink-0" />
-                <span>{notice}</span>
+                <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{notice}</span>
               </li>
             ))}
           </ul>
@@ -1306,7 +1399,7 @@ export function StepEditDrawerView(props: StepEditDrawerViewProps) {
 
   return (
     <aside
-      className="flex h-full w-[400px] shrink-0 flex-col overflow-hidden border-l border-border bg-surface"
+      className="flex h-full w-[400px] max-w-full min-w-0 flex-col overflow-hidden border-l border-border bg-surface"
       data-step-edit-drawer="true"
       data-step-edit-state={state}
       aria-label="AI 修改步骤"
