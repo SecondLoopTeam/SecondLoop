@@ -241,8 +241,12 @@ describe('artifact card warning entries → onOpenAlignment', () => {
     const bar = container.querySelector('[data-field-gap-warning="true"]') as HTMLButtonElement;
     expect(bar).not.toBeNull();
     const text = bar.textContent ?? '';
-    expect(text).toContain('上游「抓取主页视频点赞数」新增了 videos[].link、videos[].likes、videos[].title 共 3 个字段');
+    expect(text).toContain('上游「抓取主页视频点赞数」新增了 videos[].link、videos[].likes 等 3 个字段');
     expect(text).toContain('产物「点赞数报告」尚未同步');
+    // The card summary is clamped to two lines; the full list lives in the drawer.
+    const summary = bar.querySelector('span.line-clamp-2');
+    expect(summary).not.toBeNull();
+    expect(summary?.className).toContain('break-words');
     act(() => bar.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(onOpenAlignment).toHaveBeenCalledWith('n1');
   });

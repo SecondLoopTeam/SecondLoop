@@ -147,6 +147,92 @@ describe('StepCard unified browser checkpoints', () => {
   });
 });
 
+describe('StepCard long checkpoint payloads stay one plain summary', () => {
+  const longRaw =
+    'https://example.com/very/long/raw/detail?token=secret at Object.<anonymous> (/tmp/stack.ts:42:13) ' +
+    '这是一段很长的原始检查点说明，不应该整段回显在卡片正文里，应该只在右侧抽屉或弹窗里展示完整明细。';
+
+  function expectSummaryShell(html: string): void {
+    const summaryTag = /<p[^>]*data-checkpoint-summary="true"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(summaryTag).toContain('break-words');
+    expect(summaryTag).toContain('line-clamp-3');
+    expect(summaryTag).toContain('whitespace-normal');
+  }
+
+  it('summarises a long browser_login reason without echoing the raw text', () => {
+    const html = render({
+      checkpointKind: 'browser_login',
+      siteDomain: 'douyin.com',
+      reason: longRaw,
+    });
+    expect(html).not.toContain(longRaw);
+    expect(html).not.toContain('token=secret');
+    expect(html).toContain('站点：douyin.com 需要登录，请打开登录窗口完成登录');
+    expect(html).toContain('打开登录窗口');
+    expectSummaryShell(html);
+  });
+
+  it('summarises a long local_network_access reason without echoing the raw text', () => {
+    const html = render({
+      checkpointKind: 'local_network_access',
+      origin: 'http://localhost:3000',
+      reason: longRaw,
+    });
+    expect(html).not.toContain(longRaw);
+    expect(html).not.toContain('token=secret');
+    expect(html).toContain('地址：http://localhost:3000');
+    expect(html).toContain('该步骤需要访问本地地址，授权后才能继续');
+    expect(html).toContain('处理授权');
+    expectSummaryShell(html);
+  });
+
+  it('summarises a long sensitive_action payload without echoing raw action/intent text', () => {
+    const html = render({
+      checkpointKind: 'sensitive_action',
+      action: longRaw,
+      intent: longRaw,
+      reason: longRaw,
+    });
+    expect(html).not.toContain(longRaw);
+    expect(html).not.toContain('token=secret');
+    expect(html).toContain('即将执行高危操作：该步骤即将执行不可撤销的操作');
+    expect(html).toContain('确认操作');
+    expectSummaryShell(html);
+  });
+
+  it('bounds a long host/origin fallback so the authorization summary stays readable', () => {
+    const longHost = `${'very-long-internal-host-'.repeat(4)}example.internal`;
+    const html = render({
+      checkpointKind: 'local_network_access',
+      origin: `http://${longHost}:3000/${'path/'.repeat(20)}`,
+      host: longHost,
+      reason: longRaw,
+    });
+    expect(html).not.toContain(longHost);
+    expect(html).toContain('该步骤需要访问本地地址，授权后才能继续');
+    expect(html).toContain('…');
+    expect(html).toContain('处理授权');
+    expectSummaryShell(html);
+    const summary =
+      /<p[^>]*data-checkpoint-summary="true"[^>]*>([^<]*)<\/p>/u.exec(html)?.[1] ?? '';
+    expect(summary.length).toBeLessThan(80);
+  });
+
+  it('summarises a long stalled reason without echoing the raw text', () => {
+    const html = render({
+      checkpointKind: 'stalled',
+      stallReason: longRaw,
+      recentActions: ['向下滚动页面'],
+    });
+    expect(html).not.toContain(longRaw);
+    expect(html).not.toContain('token=secret');
+    expect(html).toContain('需要人工介入');
+    expect(html).toContain('这一步可能卡住了，需要你来决定怎么继续。');
+    expect(html).toContain('处理');
+    expectSummaryShell(html);
+  });
+});
+
 describe('StepCard running tool label', () => {
   it('maps a raw tool name to a Chinese action label when no detail is present', () => {
     const html = renderRuntime(
@@ -211,9 +297,9 @@ describe('StepCard live watch + 2A stall (Issue #23)', () => {
 });
 
 describe('StepCard aborted terminal state (Issue #25 UX R1)', () => {
-  it('shows 公共 · 已中止 and gentle copy instead of the red failure state', () => {
+  it('shows 已中止 and gentle copy instead of the red failure state', () => {
     const html = renderRuntime(runtime(undefined, { state: 'aborted' }));
-    expect(html).toContain('公共 · 已中止');
+    expect(html).toContain('已中止');
     expect(html).toContain('已中止，可按需重试');
     // An operator stop must never look like a crash.
     expect(html).not.toContain('执行失败');

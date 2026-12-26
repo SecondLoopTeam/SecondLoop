@@ -1,13 +1,20 @@
-import React from 'react';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReactFlowProvider } from '@xyflow/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArtifactCard } from './ArtifactCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
 import type { ArtifactEnvelope, GraphIR } from '@secondloop/core';
 import type { ArtifactFlowData } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
+import {
+  ConcurrencyBadgeContext,
+  deriveNodeConcurrencyBadges,
+} from './ConcurrencyOverlay.js';
+import type { ConcurrencyBadgeContextValue } from './ConcurrencyOverlay.js';
 
 /**
  * The card's micro-ops are "what buttons does this artifact show, and when", which is a
@@ -129,6 +136,70 @@ function render(node: React.ReactElement, rt: CanvasRuntimeValue): string {
   );
 }
 
+const mountedRoots: Array<ReturnType<typeof createRoot>> = [];
+afterEach(async () => {
+  for (const root of mountedRoots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+});
+
+async function mount(
+  node: React.ReactElement,
+  rt: CanvasRuntimeValue,
+  badgeContext?: ConcurrencyBadgeContextValue,
+): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  mountedRoots.push(root);
+  const content =
+    badgeContext === undefined ? (
+      node
+    ) : (
+      <ConcurrencyBadgeContext.Provider value={badgeContext}>{node}</ConcurrencyBadgeContext.Provider>
+    );
+  await act(async () => {
+    root.render(
+      React.createElement(
+        ReactFlowProvider,
+        null,
+        React.createElement(CanvasRuntimeContext.Provider, { value: rt }, content),
+      ),
+    );
+  });
+  return container;
+}
+
+async function openMore(container: HTMLElement): Promise<void> {
+  // Menus are portalled to body and stay open until dismissed; close any previous test menu
+  // before opening this card's menu so the query below is unambiguous.
+  if (document.body.querySelector('[data-card-more-menu="true"]') !== null) {
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+  }
+  const trigger = container.querySelector<HTMLButtonElement>('[data-card-more-trigger]');
+  if (trigger === null) throw new Error('missing more trigger');
+  await act(async () => {
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+function menuLabels(): string[] {
+  const menu = document.body.querySelector('[data-card-more-menu="true"]');
+  if (menu === null) return [];
+  return Array.from(menu.querySelectorAll('button')).map((button) =>
+    (button.textContent ?? '').trim(),
+  );
+}
+
+function hasLabel(labels: string[], text: string): boolean {
+  return labels.some((label) => label === text);
+}
+
 /** How many times a button's visible label appears in the markup. */
 function labels(html: string, text: string): number {
   return html.split(`>${text}<`).length - 1;
@@ -175,62 +246,214 @@ describe('floating bar micro-ops', () => {
       runtime('detail'),
     );
     expect(labels(image, '复制文案')).toBe(0);
+    // Media cards expose 下载 directly instead.
+    expect(labels(image, '下载')).toBe(1);
   });
 
-  it('shows 对比 AI 原稿 / 恢复 AI 原稿 only for a manual artifact with an AI original', () => {
-    const manual = render(
+  it('shows 对比 AI 原稿 / 恢复 AI 原稿 only for a manual artifact with an AI original', async () => {
+    const manual = await mount(
       React.createElement(ArtifactCard, props(artifactData())),
       runtimeWithArtifact('manual', 'ai-orig-1'),
     );
-    expect(labels(manual, '对比 AI 原稿')).toBe(1);
-    expect(labels(manual, '恢复 AI 原稿')).toBe(1);
+    await openMore(manual);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(true);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(true);
 
     // A manual row without an AI original to fall back to has nothing to compare or restore.
-    const manualNoOriginal = render(
+    const manualNoOriginal = await mount(
       React.createElement(ArtifactCard, props(artifactData())),
       runtimeWithArtifact('manual'),
     );
-    expect(labels(manualNoOriginal, '对比 AI 原稿')).toBe(0);
-    expect(labels(manualNoOriginal, '恢复 AI 原稿')).toBe(0);
+    await openMore(manualNoOriginal);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(false);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(false);
 
     // A plain run output is the AI original — there is nothing to compare or restore.
-    const run = render(React.createElement(ArtifactCard, props(artifactData())), runtimeWithArtifact('run'));
-    expect(labels(run, '对比 AI 原稿')).toBe(0);
-    expect(labels(run, '恢复 AI 原稿')).toBe(0);
+    const run = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtimeWithArtifact('run'),
+    );
+    await openMore(run);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(false);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(false);
 
     // A human relay is a replacement, not an edit of the AI draft: it keeps its own badge and
     // must not borrow the manual-edit vocabulary.
-    const relay = render(React.createElement(ArtifactCard, props(artifactData())), runtimeWithArtifact('human_relay'));
-    expect(labels(relay, '对比 AI 原稿')).toBe(0);
-    expect(labels(relay, '恢复 AI 原稿')).toBe(0);
+    const relay = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtimeWithArtifact('human_relay'),
+    );
+    await openMore(relay);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(false);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(false);
   });
 
-  it('hides 对比 AI 原稿 on cards with no comparison surface, but keeps 恢复 AI 原稿', () => {
+  it('hides 对比 AI 原稿 on cards with no comparison surface, but keeps 恢复 AI 原稿', async () => {
     // Image/audio/video/bundle cards have no compare tab, so only restore is meaningful.
-    const image = render(
+    const image = await mount(
       React.createElement(ArtifactCard, props(artifactData({ media: 'image' }))),
       runtimeWithArtifact('manual', 'ai-orig-1'),
     );
-    expect(labels(image, '对比 AI 原稿')).toBe(0);
-    expect(labels(image, '恢复 AI 原稿')).toBe(1);
+    await openMore(image);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(false);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(true);
 
-    const json = render(
+    const json = await mount(
       React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
       runtimeWithArtifact('manual', 'ai-orig-1'),
     );
-    expect(labels(json, '对比 AI 原稿')).toBe(1);
-    expect(labels(json, '恢复 AI 原稿')).toBe(1);
+    await openMore(json);
+    expect(hasLabel(menuLabels(), '对比 AI 原稿')).toBe(true);
+    expect(hasLabel(menuLabels(), '恢复 AI 原稿')).toBe(true);
   });
 
-  it('offers 替换本地图 on an image card only', () => {
-    const image = render(
+  it('offers 替换本地图 on an image card only', async () => {
+    const image = await mount(
       React.createElement(ArtifactCard, props(artifactData({ media: 'image' }))),
       runtime('detail'),
     );
-    expect(labels(image, '替换本地图')).toBeGreaterThanOrEqual(1);
+    await openMore(image);
+    expect(hasLabel(menuLabels(), '替换本地图')).toBe(true);
 
-    const prose = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
-    expect(labels(prose, '替换本地图')).toBe(0);
+    const prose = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail'),
+    );
+    await openMore(prose);
+    expect(hasLabel(menuLabels(), '替换本地图')).toBe(false);
+  });
+});
+
+describe('artifact footer single-line contract', () => {
+  it('keeps the format label on one line and pairs the short cache chip with ×N', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'json', cardinality: 'list' }))),
+      runtime('detail', {
+        streams: {
+          n1: {
+            attempt: 0,
+            text: '',
+            tools: [],
+            waiting: false,
+            lastSeq: 0,
+            fromCache: true,
+            edited: false,
+          },
+        },
+      }),
+    );
+    expect(html).toContain('whitespace-nowrap shrink-0 font-mono-sm');
+    expect(html).toContain('JSON · 多份');
+    expect(html).toContain('data-cache-badge="true"');
+    expect(html).toContain('title="已复用上次缓存结果，未重新计费"');
+    expect(html).toContain('>缓存<');
+    expect(html).not.toContain('已复用缓存结果（未重跑）');
+    const footer = /<footer[^>]*>([\s\S]*?)<\/footer>/u.exec(html)?.[0] ?? '';
+    expect(footer).toContain('whitespace-nowrap');
+    expect(footer).toContain('shrink-0');
+  });
+
+  it('keeps JSON · 多份, the short cache chip and a real ×7 badge on one non-wrapping footer line', async () => {
+    const graph = {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        { id: 'src-list', nodeType: 'artifact', label: '20个视频', dataType: { media: 'video', cardinality: 'list' } },
+        {
+          id: 's1',
+          nodeType: 'step',
+          label: '抓评论',
+          kind: 'light',
+          executionTier: 'fast',
+          lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+          inputs: [],
+          outputs: [],
+          config: {},
+        },
+        { id: 'n1', nodeType: 'artifact', label: '20份评论', dataType: { media: 'json', cardinality: 'list' } },
+      ],
+      edges: [
+        { id: 'e-fan', source: 'src-list', target: 's1', direction: 'artifact_to_step', slot: 'in', kind: 'data', fanout: 'element' },
+        { id: 'e-out', source: 's1', target: 'n1', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      ],
+    } as GraphIR;
+    const rt = runtime('detail', {
+      graph,
+      nodeItems: { s1: Array.from({ length: 7 }, () => ({ state: 'approved' })) },
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          artifact: envelope({ type: 'json' }),
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+      streams: {
+        n1: {
+          attempt: 1,
+          text: '',
+          tools: [],
+          waiting: false,
+          lastSeq: 1,
+          fromCache: true,
+          edited: false,
+        },
+      },
+      previews: {
+        n1: {
+          artifactId: 'art-1',
+          media: 'json',
+          url: 'https://files.example/art-1',
+          sizeBytes: 128,
+          json: { a: 1 },
+        } as never,
+      },
+    });
+    const badgeContext: ConcurrencyBadgeContextValue = {
+      badgesByNode: deriveNodeConcurrencyBadges(graph, rt.nodeItems),
+      readOnly: false,
+    };
+    const container = await mount(
+      React.createElement(
+        ArtifactCard,
+        props(artifactData({ media: 'json', cardinality: 'list' })),
+      ),
+      rt,
+      badgeContext,
+    );
+    const footer = container.querySelector('footer');
+    expect(footer).not.toBeNull();
+    if (footer === null) return;
+    expect(footer.className).toContain('min-w-0');
+    expect(footer.className).not.toContain('flex-wrap');
+    expect(footer.textContent).toContain('JSON · 多份');
+    const formatButton = footer.querySelector<HTMLButtonElement>('[data-type-switcher-trigger]');
+    expect(formatButton?.textContent).toBe('JSON · 多份');
+    expect(formatButton?.className).toContain('whitespace-nowrap shrink-0');
+    const cache = footer.querySelector<HTMLElement>('[data-cache-badge="true"]');
+    expect(cache).not.toBeNull();
+    expect(cache?.getAttribute('title')).toBe('已复用上次缓存结果，未重新计费');
+    expect(cache?.textContent).toContain('缓存');
+    expect(cache?.className).toContain('whitespace-nowrap');
+    expect(cache?.className).toContain('shrink-0');
+    const badge = footer.querySelector<HTMLButtonElement>('[data-fanout-badge]');
+    expect(badge).not.toBeNull();
+    expect(badge?.getAttribute('data-fanout-badge')).toBe('×7');
+    const right = footer.lastElementChild;
+    expect(right?.className).toContain('shrink-0');
+    expect(right?.className).toContain('whitespace-nowrap');
+    expect(right?.className).not.toContain('flex-wrap');
+  });
+
+  it('never paints the old orange 试跑预览 badge even when runtime.trialRun is true', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', { trialRun: true }),
+    );
+    expect(html).not.toContain('试跑预览');
+    expect(html).not.toContain('data-trial-preview-badge');
   });
 });
 

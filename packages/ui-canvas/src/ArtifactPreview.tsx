@@ -47,11 +47,11 @@ const LOADING_ROOT: Record<PreviewDensity, string> = {
 };
 
 const ERROR_ROOT: Record<PreviewDensity, string> = {
-  card: 'rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink',
+  card: 'line-clamp-3 break-words rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink',
   drawer:
-    'rounded-xl border border-danger/40 bg-danger-soft px-3 py-2 font-body-sm text-body-sm text-danger-ink',
+    'break-words rounded-xl border border-danger/40 bg-danger-soft px-3 py-2 font-body-sm text-body-sm text-danger-ink',
   reference:
-    'rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1 font-body-sm text-body-sm leading-snug text-danger-ink',
+    'line-clamp-3 break-words rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1 font-body-sm text-body-sm leading-snug text-danger-ink',
 };
 
 function PlainText({ text, density }: { text: string; density: PreviewDensity }) {

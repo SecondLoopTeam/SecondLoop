@@ -135,8 +135,11 @@ describe('ArtifactPreview', () => {
         density="card"
       />,
     );
-    expect(container.querySelector('[data-artifact-preview-error="true"]')).not.toBeNull();
+    const root = container.querySelector<HTMLElement>('[data-artifact-preview-error="true"]');
+    expect(root).not.toBeNull();
     expect(container.textContent).toContain('HTTP 500');
+    expect(root?.className).toContain('break-words');
+    expect(root?.className).toContain('line-clamp-3');
   });
 
   it('shows a loading body while the preview is still arriving', async () => {

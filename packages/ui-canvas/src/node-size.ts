@@ -95,20 +95,23 @@ export const ARTIFACT_NODE_SIZE: NodeSize = { width: 276, height: 168 };
 export const FOLDED_ARTIFACT_SIZE: NodeSize = { width: 276, height: 44 };
 
 const STEP_IDLE_HEIGHT = 68;
-const STEP_RUNNING_HEIGHT = 196;
-const STEP_FAILED_HEIGHT = 196;
-const STEP_BRANCH_HEIGHT = 168;
-/** The in-card item progress line: bar, its gap and the summary row. */
-const ITEM_PROGRESS_HEIGHT = 42;
+/** Slimmed running card: header + tool capsule + 3 stream lines + abort button. */
+const STEP_RUNNING_HEIGHT = 188;
+/** Slimmed failure card: clamped error summary + diagnosis + single-line recovery row. */
+const STEP_FAILED_HEIGHT = 188;
+/** Forked card: header plus the in-flow branch rail (two 26px pills + 4px gap). */
+const STEP_BRANCH_HEIGHT = 142;
+/** The in-card progress block: bar, summary row and optional exception chip row. */
+const ITEM_PROGRESS_HEIGHT = 64;
 
-const ARTIFACT_TEXT_HEIGHT = 188;
-const ARTIFACT_MEDIA_HEIGHT = 252;
+const ARTIFACT_TEXT_HEIGHT = 180;
+const ARTIFACT_MEDIA_HEIGHT = 244;
 /** A media artifact awaiting a decision also carries the decision bar. */
-const ARTIFACT_APPROVAL_MEDIA_HEIGHT = 300;
+const ARTIFACT_APPROVAL_MEDIA_HEIGHT = 292;
 /** The busy banner (spinner + 生成中…) drawn inside a running/queued artifact card. */
-const ARTIFACT_BUSY_EXTRA = 40;
-/** The error block plus the two compact recovery buttons and optional settings button. */
-const ARTIFACT_FAILED_EXTRA = 72;
+const ARTIFACT_BUSY_EXTRA = 36;
+/** The clamped error block plus the two compact recovery buttons and optional settings button. */
+const ARTIFACT_FAILED_EXTRA = 64;
 
 const MEDIA_BODY: ReadonlySet<MediaKind> = new Set<MediaKind>(['image', 'video']);
 
@@ -130,10 +133,11 @@ export interface NodeSizeRuntime {
    */
   branchCount?: number;
   /**
-   * The step carries its per-item concurrency progress line inside the card (Issue #52
-   * stage B). The line is ~32px tall plus the card's gap, so the layout has to reserve it —
-   * otherwise the grown card overlaps the artifact card beside it, which is exactly the
-   * piercing the audit found when the bar was a separate floating box.
+   * The step carries its per-item concurrency progress block inside the card (Issue #52
+   * stage B, slimmed in Issue #134). The block is ~64px tall including the optional alert
+   * micro-row, so the layout has to reserve it — otherwise the grown card overlaps the
+   * artifact card beside it, which is exactly the piercing the audit found when the bar was
+   * a separate floating box.
    */
   itemProgress?: boolean;
 }
@@ -192,10 +196,14 @@ export function estimateNodeSize(node: GraphNode, runtime?: NodeSizeRuntime): No
         : STEP_IDLE_HEIGHT;
   const branches = runtime?.branchCount ?? 0;
   const progress = runtime?.itemProgress === true ? ITEM_PROGRESS_HEIGHT : 0;
-  const height =
+  // A forked card adds the in-flow branch rail on top of its own state height. Using
+  // `Math.max(base, STEP_BRANCH_HEIGHT)` dropped the rail whenever a running/failed card
+  // was already taller than the idle fork estimate.
+  const branchExtra =
     branches < 2
-      ? base + progress
-      : Math.max(base, STEP_BRANCH_HEIGHT) + (branches - 2) * BRANCH_ROW_HEIGHT + progress;
+      ? 0
+      : STEP_BRANCH_HEIGHT - STEP_IDLE_HEIGHT + (branches - 2) * BRANCH_ROW_HEIGHT;
+  const height = base + branchExtra + progress;
   return { width: STEP_NODE_SIZE.width, height };
 }
 

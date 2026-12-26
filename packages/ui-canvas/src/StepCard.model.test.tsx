@@ -126,8 +126,8 @@ describe('step card model badge', () => {
     const html = render({ modelBadge: { label: 'Claude Sonnet 4.5', source: 'user_selected' } });
     const statusLine = /<div[^>]*data-step-status-line="true"[\s\S]*?<\/div>/u.exec(html)?.[0];
     expect(statusLine).toBeDefined();
-    // One row: the subtitle and the badge share it instead of stacking.
-    expect(statusLine).toContain('公共 · 就绪');
+    // The status and the badge share the flex-wrap status line instead of stacking rows.
+    expect(statusLine).toContain('就绪');
     expect(statusLine).toContain('data-model-badge="user_selected"');
 
     const badge = badgeMarkup(html);

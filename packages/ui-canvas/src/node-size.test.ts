@@ -86,6 +86,20 @@ describe('estimateNodeSize', () => {
       estimateNodeSize(step(), { branchCount: 2 }).height,
     );
   });
+
+  it('adds the branch rail on top of running and failed state heights', () => {
+    const idle = estimateNodeSize(step()).height;
+    const idleFork = estimateNodeSize(step(), { branchCount: 2 }).height;
+    const running = estimateNodeSize(step(), { state: 'running' }).height;
+    const runningFork = estimateNodeSize(step(), { state: 'running', branchCount: 2 }).height;
+    const failed = estimateNodeSize(step(), { state: 'failed' }).height;
+    const failedFork = estimateNodeSize(step(), { state: 'failed', branchCount: 2 }).height;
+
+    expect(runningFork - running).toBe(idleFork - idle);
+    expect(failedFork - failed).toBe(idleFork - idle);
+    expect(runningFork).toBeGreaterThan(running);
+    expect(failedFork).toBeGreaterThan(failed);
+  });
 });
 
 describe('resolveNodeSize', () => {

@@ -204,7 +204,16 @@ describe('StepCard in-card concurrency progress', () => {
     );
     expect(html).toContain('data-concurrency-progress="n1"');
     expect(html).toContain('data-concurrency-progress-total="20"');
-    expect(html).toContain('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
+    // The visible row is a compact single-line summary; the full five-count breakdown lives
+    // in its hover title.
+    expect(html).toContain('data-concurrency-summary="true"');
+    expect(html).toContain('>进行中 4/20<');
+    expect(html).toContain('title="共20 · 进行中4 · 成功13 · 失败2 · 待接管1"');
+    // Exception chips appear only when there is something to act on.
+    expect(html).toContain('data-concurrency-alert="failed"');
+    expect(html).toContain('>失败 2<');
+    expect(html).toContain('data-concurrency-alert="takeover"');
+    expect(html).toContain('>待接管 1<');
     // Segments are percentages of the total, drawn inside the card.
     expect(html).toContain('width:65%');
     // The ×<count> badge now rides the progress summary row, with failure/takeover dots.
@@ -212,6 +221,55 @@ describe('StepCard in-card concurrency progress', () => {
     expect(html).toContain('data-fanout-badge-mode="runtime"');
     expect(html).toContain('data-fanout-badge-alert="failed"');
     expect(html).toContain('data-fanout-badge-dot="failed"');
+  });
+
+  it('keeps the main summary shrink-0 and moves double alerts to their own micro-row beside ×20', () => {
+    const html = render(
+      runtime({
+        graph: concurrencyGraph(),
+        nodeItems: {
+          n1: [
+            ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
+            ...Array.from({ length: 4 }, () => ({ state: 'running' })),
+            ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
+            { state: 'takeover' },
+          ],
+        },
+      }),
+    );
+    const summaryTag = /<p[^>]*data-concurrency-summary="true"[^>]*>/u.exec(html)?.[0] ?? '';
+    expect(summaryTag).toContain('shrink-0');
+    expect(summaryTag).toContain('whitespace-nowrap');
+    expect(summaryTag).not.toContain('truncate');
+    expect(html).toContain('>进行中 4/20<');
+
+    // Summary + ×20 stay together in the primary row; the two exception chips occupy their
+    // own row so they can never squeeze the summary below readability.
+    const summaryRow =
+      /data-concurrency-summary-row="true"[\s\S]*?data-concurrency-alerts="true"/u.exec(html)?.[0] ??
+      '';
+    expect(summaryRow).toContain('data-concurrency-summary="true"');
+    expect(summaryRow).toContain('data-fanout-badge="×20"');
+    expect(summaryRow).not.toContain('data-concurrency-alert=');
+
+    const alertsRow =
+      /data-concurrency-alerts="true"[\s\S]*?<\/div>/u.exec(html)?.[0] ?? '';
+    expect(alertsRow).toContain('>失败 2<');
+    expect(alertsRow).toContain('>待接管 1<');
+  });
+
+  it('shows a completed compact summary and zero failure/takeover noise when all items passed', () => {
+    const html = render(
+      runtime({
+        graph: concurrencyGraph(),
+        nodeItems: { n1: [{ state: 'approved' }] },
+      }),
+    );
+    expect(html).toContain('>已完成 1/1<');
+    expect(html).toContain('title="共1 · 进行中0 · 成功1 · 失败0 · 待接管0"');
+    expect(html).not.toContain('data-concurrency-alert');
+    expect(html).not.toContain('>失败 0<');
+    expect(html).not.toContain('>待接管 0<');
   });
 
   it('renders no progress line for a step without items', () => {

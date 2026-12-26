@@ -8,15 +8,7 @@ import { CanvasRuntimeContext } from './canvas-context.js';
 import type { CanvasRuntimeValue } from './canvas-context.js';
 import type { ArtifactFlowData, StepFlowData } from './graph-to-flow.js';
 import type { LodTier } from './lod.js';
-import {
-  BRANCH_ANCHOR_START_Y,
-  BRANCH_PILL_HALF_HEIGHT,
-  BRANCH_ROW_HEIGHT,
-  NODE_ANCHOR_Y,
-  STEP_HEADER_MIN_HEIGHT,
-  STEP_STACKED_PADDING,
-  forkBandSpacerHeight,
-} from './node-size.js';
+import { NODE_ANCHOR_Y } from './node-size.js';
 import type { NodeRuntime } from './run-state.js';
 
 /**
@@ -292,12 +284,17 @@ describe('fixed card anchors', () => {
         expect(handle.top).toBe('top:auto');
         expect(handle.tag).not.toContain('top:50%');
       }
-      expect(markup).toContain(`style="top:${String(BRANCH_ANCHOR_START_Y)}px"`);
-      expect(markup).toContain(
-        `style="top:${String(BRANCH_ANCHOR_START_Y + BRANCH_ROW_HEIGHT)}px"`,
-      );
-      // The pill itself must keep pointer events so its nodrag/nopan classes work.
-      expect(markup).toContain('pointer-events-auto');
+      // Issue #134: branch pills are in-flow rows below the header instead of absolutely
+      // positioned overlays pinned to fixed top offsets.
+      expect(markup).not.toContain('data-fork-handles');
+      expect(markup).not.toContain('style="top:115px"');
+      expect(markup).toContain('data-branch-rail="true"');
+      const railStart = markup.indexOf('data-branch-rail="true"');
+      const railEnd = markup.indexOf('</article>', railStart);
+      const rail = markup.slice(railStart, railEnd);
+      expect(rail).not.toContain('absolute');
+      expect(rail).not.toMatch(/style="top:\d+px"/u);
+      expect(rail.match(/h-\[26px\]/gu)?.length).toBe(2);
       // Both LOD tiers reserve the same right padding for the handle, so its x anchor
       // cannot drift when the zoom crosses the overview threshold.
       expect(markup).toContain('pr-2.5');
@@ -332,28 +329,27 @@ describe('fixed card anchors', () => {
       runtime('standard', {}, { highlight: { ...runtime('standard').highlight, modifiedNodeIds: ['s1'] } }),
     );
 
-    // The header reserves the fixed minimum height that covers a two-line title, subtitle
-    // and the diff badge, so the absolutely positioned pill rows always start below it.
-    expect(markup).toContain(`min-height:${String(STEP_HEADER_MIN_HEIGHT)}px`);
+    // Issue #134: the branch rail is a normal flow child after the header, so a two-line
+    // title + status + diff badge can never be covered by branch pills.
+    expect(markup).not.toContain('data-fork-band-spacer');
+    expect(markup).not.toContain('min-height:80px');
     expect(markup).toContain('已修改');
-    // Long branch labels stay one line inside the card, so the pill cannot grow taller than
-    // the fixed 26px row and overlap the next branch handle.
-    expect(markup).toContain('max-w-full');
-    expect(markup).toContain('whitespace-nowrap');
-    expect(markup).toContain('truncate');
-    for (let index = 0; index < branches.length; index += 1) {
-      expect(markup).toContain(
-        `style="top:${String(BRANCH_ANCHOR_START_Y + index * BRANCH_ROW_HEIGHT)}px"`,
-      );
-    }
-    expect(markup).toContain(
-      `style="height:${String(forkBandSpacerHeight(branches.length))}px"`,
-    );
-    // Even with the widest card border (2px selected), the first pill's top edge clears the
-    // reserved header bottom.
-    const pillTop = BRANCH_ANCHOR_START_Y - BRANCH_PILL_HALF_HEIGHT;
-    const headerBottom = STEP_STACKED_PADDING + STEP_HEADER_MIN_HEIGHT + 2;
-    expect(pillTop).toBeGreaterThanOrEqual(headerBottom + 4);
+    const statusIndex = markup.indexOf('data-step-status-line="true"');
+    const diffIndex = markup.indexOf('已修改');
+    const railIndex = markup.indexOf('data-branch-rail="true"');
+    expect(statusIndex).toBeGreaterThan(-1);
+    expect(diffIndex).toBeGreaterThan(statusIndex);
+    expect(railIndex).toBeGreaterThan(diffIndex);
+    const rail = markup.slice(railIndex, markup.indexOf('</article>', railIndex));
+    expect(rail).not.toContain('absolute');
+    expect(rail).not.toMatch(/style="top:\d+px"/u);
+    // Long branch labels stay one line inside the 26px row and truncate instead of widening
+    // the card or pushing the handle outside the rail.
+    expect(rail.match(/h-\[26px\]/gu)?.length).toBe(branches.length);
+    expect(rail).toContain('max-w-full');
+    expect(rail).toContain('whitespace-nowrap');
+    expect(rail).toContain('truncate');
+    expect(rail).toContain('min-w-0');
   });
 
   it('keeps main handles in a borderless wrapper outside the bordered article', () => {

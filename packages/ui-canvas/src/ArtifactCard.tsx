@@ -22,6 +22,9 @@ import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { fieldGapMessage } from './field-focus-copy.js';
 import { stopControlClick } from './card-events.js';
 import { ArtifactPreview } from './ArtifactPreview.js';
+import { CardToolbar } from './card-toolbar.js';
+import type { CardToolbarAction } from './card-toolbar.js';
+import type { CardMoreMenuItem } from './card-more-menu.js';
 import { CardIcon } from './icons.js';
 import { NODE_ANCHOR_Y } from './node-size.js';
 import type { CardIconName } from './icons.js';
@@ -200,6 +203,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const stream = streams[id];
   const preview = previews[id];
   const [switchingType, setSwitchingType] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const replaceInput = useRef<HTMLInputElement>(null);
   const replaceArtifact = (runtime as ArtifactRuntime).onReplaceArtifact;
   // A frozen history snapshot is inspect-only: every inline control that would write the
@@ -229,18 +233,17 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     (edge) => edge.direction === 'step_to_artifact' && edge.target === id,
   );
   const producerId = producerEdge?.source;
-  const producerError = producerId === undefined ? undefined : runtimes[producerId]?.error;
-  const producerLabel =
-    producerId === undefined
-      ? undefined
-      : graph?.nodes.find((candidate) => candidate.id === producerId)?.label;
+  const producerRuntime = producerId === undefined ? undefined : runtimes[producerId];
+  const producerError = producerRuntime?.error;
   const rawError = node?.error ?? producerError;
+  // A producer can fail without carrying an error string. The short entry still has to lead
+  // to the producer so the operator can inspect why it failed.
+  const upstreamFailure =
+    node?.error === undefined &&
+    producerId !== undefined &&
+    (producerRuntime?.state === 'failed' || producerError !== undefined);
   const failureMessage =
-    node?.error !== undefined
-      ? describeRunError(node.error)
-      : producerError !== undefined && producerLabel !== undefined
-        ? `上游「${producerLabel}」执行失败：${describeRunError(producerError)}`
-        : '这个产物没有生成成功';
+    node?.error !== undefined ? describeRunError(node.error) : '这个产物没有生成成功';
   /*
    * A *branch loser* is folded away, as the design draws it: a muted capsule whose title
    * still names it ("备选视觉方案 B") and whose one action is "展开".
@@ -302,7 +305,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
         // A generous head, not the LOD's line count: the card clamps with CSS so it can
         // tell whether the text actually overflows (and only then fade its last line).
         textLines: lod === 'overview' ? OVERVIEW_TEXT_LINES : PREVIEW_TEXT_LINES,
-        fromCache: stream?.fromCache === true,
+        fromCache: stream?.fromCache === true || node?.fromCache === true,
       }),
     [
       data.media,
@@ -315,6 +318,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       wantsPreview,
       lod,
       stream?.fromCache,
+      node?.fromCache,
     ],
   );
 
@@ -365,7 +369,10 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   // Overview zoom unmounts the footer and the floating bar, so a popover left open there
   // would be an orphan with nothing to anchor it. Reset the switch on crossing into it.
   useEffect(() => {
-    if (lod === 'overview') setSwitchingType(false);
+    if (lod === 'overview') {
+      setSwitchingType(false);
+      setMoreOpen(false);
+    }
   }, [lod]);
 
   const applyType = useCallback(
@@ -525,10 +532,101 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const canDownload = view.downloadUrl !== undefined;
   // 复制文案 is a prose action: a document, text or JSON card is what an operator copies out.
   const copyable = data.media === 'text' || data.media === 'markdown' || data.media === 'json';
-  const floatingBarVisible = selected
-    ? 'opacity-100'
-    : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
+  const floatingBarVisible =
+    selected || moreOpen
+      ? 'opacity-100'
+      : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
   const mediaBadge = mediaCornerBadge(data);
+
+  const toolbarActions: CardToolbarAction[] = [];
+  if (!data.entry) {
+    toolbarActions.push({
+      key: 'review',
+      icon: 'open_in_full',
+      label: '全屏审校',
+      onClick: () => runtime.onOpenReview(id),
+    });
+  }
+  if (copyable) {
+    toolbarActions.push({
+      key: 'copy',
+      icon: 'description',
+      label: '复制文案',
+      onClick: () => runtime.onCopyArtifactText?.(id),
+    });
+  } else {
+    toolbarActions.push({
+      key: 'download',
+      icon: 'download',
+      label: '下载',
+      disabled: !canDownload,
+      onClick: () => openArtifactDownload(view.downloadUrl),
+    });
+  }
+  const toolbarMoreItems: CardMoreMenuItem[] = [];
+  if (copyable) {
+    toolbarMoreItems.push({
+      key: 'download',
+      icon: 'download',
+      label: '下载',
+      disabled: !canDownload,
+      onClick: () => openArtifactDownload(view.downloadUrl),
+    });
+  }
+  if (data.media === 'image' && !readOnly) {
+    toolbarMoreItems.push({
+      key: 'replace-image',
+      icon: 'upload_file',
+      label: '替换本地图',
+      onClick: () => replaceInput.current?.click(),
+    });
+  }
+  if (showCompareOriginal) {
+    toolbarMoreItems.push({
+      key: 'compare-original',
+      icon: 'swap_horiz',
+      label: '对比 AI 原稿',
+      onClick: () => runtime.onOpenCompareOriginal?.(id),
+    });
+  }
+  if (showRestoreOriginal && !readOnly) {
+    toolbarMoreItems.push({
+      key: 'restore-original',
+      icon: 'refresh',
+      label: '恢复 AI 原稿',
+      onClick: () => runtime.onRestoreOriginal?.(id),
+    });
+  }
+  if (!readOnly) {
+    if (data.cardinality === 'list' && runtime.onFreezeList !== undefined) {
+      toolbarMoreItems.push({
+        key: 'freeze-list',
+        icon: 'data_object',
+        label: frozenListId === undefined ? '冻结为测试数据' : '重新冻结为测试数据',
+        disabled: runtime.runId === null,
+        onClick: () => runtime.onFreezeList?.(id),
+      });
+    }
+    if (status === 'bad' && errorLooksLikeModelConfig(rawError ?? '')) {
+      toolbarMoreItems.push({
+        key: 'open-settings',
+        icon: 'tune',
+        label: '去检查模型设置',
+        disabled: runtime.onOpenSettings === undefined,
+        onClick: () => runtime.onOpenSettings?.(),
+      });
+    }
+    toolbarMoreItems.push({
+      key: 'switch-type',
+      icon: 'swap_horiz',
+      label: '切换类型',
+      triggerId: id,
+      onClick: () => {
+        setMoreOpen(false);
+        setSwitchingType(true);
+      },
+    });
+  }
 
   return (
     <div className="relative">
@@ -551,110 +649,35 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
       onClick={handleCardClick}
     >
       {/*
-       * The floating action bar, hidden until the card is hovered or selected.
-       *
-       * `bottom-full` + `pb-2` keeps the bar and the card inside one element subtree, so the
-       * pointer crossing the gap never leaves `group-hover` and the bar cannot vanish from
-       * under the cursor on the way to a button.
+       * The controlled floating action bar, hidden until the card is hovered or selected.
+       * Only ≤3 high-frequency actions are exposed; every remaining action lives in 「更多 ⋯」.
        */}
       {lod === 'overview' ? null : (
-        <div
-          className={`nodrag nopan absolute bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2 transition-opacity ${floatingBarVisible}`}
-        >
-          <div className="floating-shadow flex flex-nowrap items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
-            <input
-              ref={replaceInput}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (file !== undefined && !readOnly) replaceArtifact?.(id, file);
-                event.target.value = '';
-              }}
-            />
-            {data.entry ? null : (
-              <>
-                <FloatingAction
-                  icon="open_in_full"
-                  label="全屏审校"
-                  onClick={() => runtime.onOpenReview(id)}
-                />
-                <FloatingDivider />
-              </>
-            )}
-            {copyable ? (
-              <>
-                <FloatingAction
-                  icon="description"
-                  label="复制文案"
-                  onClick={() => runtime.onCopyArtifactText?.(id)}
-                />
-                <FloatingDivider />
-              </>
-            ) : null}
-            {data.media === 'image' && !readOnly ? (
-              <>
-                <FloatingAction
-                  icon="upload_file"
-                  label="替换本地图"
-                  onClick={() => replaceInput.current?.click()}
-                />
-                <FloatingDivider />
-              </>
-            ) : null}
-            <FloatingAction
-              icon="download"
-              label="下载"
-              disabled={!canDownload}
-              onClick={() => openArtifactDownload(view.downloadUrl)}
-            />
-            <FloatingDivider />
-            {showCompareOriginal || (showRestoreOriginal && !readOnly) ? (
-              <>
-                {showCompareOriginal ? (
-                  <FloatingAction
-                    icon="swap_horiz"
-                    label="对比 AI 原稿"
-                    onClick={() => runtime.onOpenCompareOriginal?.(id)}
-                  />
-                ) : null}
-                {showRestoreOriginal && !readOnly ? (
-                  <FloatingAction
-                    icon="refresh"
-                    label="恢复 AI 原稿"
-                    onClick={() => runtime.onRestoreOriginal?.(id)}
-                  />
-                ) : null}
-                <FloatingDivider />
-              </>
-            ) : null}
-            {readOnly ? null : (
-              <>
-                {data.cardinality === 'list' && runtime.onFreezeList !== undefined ? (
-                  <span data-freeze-list="true">
-                    <FloatingAction
-                      icon="data_object"
-                      label={frozenListId === undefined ? '冻结为测试数据' : '重新冻结为测试数据'}
-                      disabled={runtime.runId === null}
-                      onClick={() => runtime.onFreezeList?.(id)}
-                    />
-                  </span>
-                ) : null}
-                {data.cardinality === 'list' && runtime.onFreezeList !== undefined ? (
-                  <FloatingDivider />
-                ) : null}
-                <FloatingAction
-                  icon="swap_horiz"
-                  label="切换类型"
-                  triggerId={id}
-                  onClick={() => setSwitchingType((open) => !open)}
-                />
-              </>
-            )}
-          </div>
-        </div>
+        <CardToolbar
+          actions={toolbarActions}
+          moreItems={toolbarMoreItems}
+          moreOpen={moreOpen}
+          onMoreOpenChange={(open) => {
+            setMoreOpen(open);
+            if (open) setSwitchingType(false);
+          }}
+          moreTriggerId={id}
+          visibleClass={floatingBarVisible}
+          maxWidthClass="max-w-[276px]"
+          ariaLabel="产物操作"
+        />
       )}
+      <input
+        ref={replaceInput}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          if (file !== undefined && !readOnly) replaceArtifact?.(id, file);
+          event.target.value = '';
+        }}
+      />
 
       <div className="px-3 pb-3 pt-2.5">
         {showHeader ? (
@@ -678,14 +701,6 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 {diffBadgeLabel(diffBadge)}
               </span>
             )}
-            {runtime.trialRun === true ? (
-              <span
-                data-trial-preview-badge="true"
-                className="inline-flex items-center gap-1 rounded-[4px] border border-trial-preview-ink/30 bg-trial-preview-bg px-1.5 py-0.5 font-label-sm text-label-sm text-trial-preview-ink"
-              >
-                试跑预览
-              </span>
-            ) : null}
             {frozenListId === undefined ? null : (
               <span
                 data-frozen-list-badge={id}
@@ -780,11 +795,11 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
             >
               →
             </span>
-            <span className="min-w-0 flex-1 break-words">{fieldGapMessage(data.fieldFocus)}</span>
+            <span className="line-clamp-2 min-w-0 flex-1 break-words">{fieldGapMessage(data.fieldFocus)}</span>
           </button>
         ) : (
           <p
-            className={`mt-1.5 font-body-sm text-body-sm leading-snug ${
+            className={`mt-1.5 break-words font-body-sm text-body-sm leading-snug ${
               data.typeState === 'incompatible' ? 'text-danger-ink' : 'text-warning-ink'
             }`}
           >
@@ -907,14 +922,25 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
 
         {status === 'bad' ? (
           <div className="mt-2 space-y-1.5">
-            <p className="rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
-              {failureMessage}
-            </p>
+            {upstreamFailure && producerId !== undefined ? (
+              <button
+                type="button"
+                data-artifact-upstream-failure="true"
+                className="nodrag nopan flex w-full items-center justify-between gap-2 rounded-[4px] bg-danger-soft px-2 py-1.5 text-left font-body-sm text-body-sm leading-snug text-danger-ink hover:brightness-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                onClick={() => runtime.onSelectNode(producerId)}
+              >
+                <span className="min-w-0 truncate">上游未成功 · 查看原因</span>
+              </button>
+            ) : (
+              <p className="line-clamp-3 break-words rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
+                {failureMessage}
+              </p>
+            )}
             {lod === 'overview' || readOnly ? null : (
               <div className="nodrag nopan flex flex-wrap gap-1">
                 <button
                   type="button"
-                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-danger-solid px-2 font-label-sm text-label-sm text-white hover:opacity-90"
+                  className="flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[4px] bg-danger-solid px-2 font-label-sm text-label-sm text-white hover:opacity-90"
                   onClick={() => runtime.onRerun(id, 'single')}
                 >
                   <CardIcon name="refresh" size={12} />
@@ -922,22 +948,12 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 </button>
                 <button
                   type="button"
-                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
+                  className="flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
                   onClick={() => runtime.onRerun(id, 'downstream')}
                 >
                   <CardIcon name="fast_forward" size={12} />
                   重跑下游
                 </button>
-                {errorLooksLikeModelConfig(rawError ?? '') ? (
-                  <button
-                    type="button"
-                    className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover"
-                    onClick={() => runtime.onOpenSettings?.()}
-                  >
-                    <CardIcon name="tune" size={12} />
-                    去检查模型设置
-                  </button>
-                ) : null}
               </div>
             )}
           </div>
@@ -957,7 +973,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               <div className="nodrag nopan flex flex-wrap gap-1">
                 <button
                   type="button"
-                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] bg-warning-soft px-2 font-label-sm text-label-sm text-warning-ink hover:opacity-90"
+                  className="flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[4px] bg-warning-soft px-2 font-label-sm text-label-sm text-warning-ink hover:opacity-90"
                   onClick={() => runtime.onRerun(id, 'single')}
                 >
                   <CardIcon name="refresh" size={12} />
@@ -965,7 +981,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
                 </button>
                 <button
                   type="button"
-                  className="flex h-6 items-center justify-center gap-1 rounded-[4px] border border-warning/50 bg-card-artifact px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
+                  className="flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[4px] border border-warning/50 bg-card-artifact px-2 font-label-sm text-label-sm text-warning-ink hover:bg-warning-soft"
                   onClick={() => runtime.onRerun(id, 'downstream')}
                 >
                   <CardIcon name="fast_forward" size={12} />
@@ -1010,17 +1026,20 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
        * keep the bird's-eye map clean.
        */}
       {lod === 'overview' ? null : (
-        <footer className="flex items-center justify-between gap-2 rounded-b-[5px] border-t border-border-footer bg-card-footer px-3 py-1.5">
-          <div className="relative" ref={switcherRef}>
+        <footer className="flex min-w-0 items-center justify-between gap-1.5 rounded-b-[5px] border-t border-border-footer bg-card-footer px-3 py-1.5">
+          <div className="relative min-w-0 shrink-0" ref={switcherRef}>
             <button
               type="button"
               data-type-switcher-trigger={id}
               aria-expanded={switchingType}
               disabled={readOnly}
-              className="nodrag nopan font-mono-sm text-mono-sm text-text-secondary hover:text-accent disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:text-text-secondary"
+              className="nodrag nopan whitespace-nowrap shrink-0 font-mono-sm text-mono-sm text-text-secondary hover:text-accent disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:text-text-secondary"
               title={readOnly ? '历史回看为只读' : '切换产物类型'}
               onClick={() => {
-                if (!readOnly) setSwitchingType((open) => !open);
+                if (!readOnly) {
+                  setMoreOpen(false);
+                  setSwitchingType((open) => !open);
+                }
               }}
             >
               {FORMAT_LABEL[data.media]}
@@ -1030,18 +1049,23 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               <TypeSwitcher media={data.media} cardinality={data.cardinality} onApply={applyType} />
             ) : null}
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
             {manual ? (
-              <span className="inline-flex items-center rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
+              <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-[4px] bg-accent-soft px-1.5 py-0.5 font-label-sm text-label-sm text-accent-ink">
                 已手动改稿
               </span>
             ) : node?.artifact?.origin === 'human_relay' ? (
-              <span className="inline-flex items-center rounded-[4px] bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
+              <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-[4px] bg-surface-sunken px-1.5 py-0.5 font-label-sm text-label-sm text-text-secondary">
                 已人工接力
               </span>
             ) : view.fromCache ? (
-              <span className="inline-flex items-center gap-0.5 font-mono-sm text-mono-sm font-medium text-success-ink">
-                <CardIcon name="bolt" size={12} />已复用缓存结果（未重跑）
+              <span
+                data-cache-badge="true"
+                title="已复用上次缓存结果，未重新计费"
+                className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap font-mono-sm text-mono-sm font-medium text-success-ink"
+              >
+                <CardIcon name="bolt" size={12} className="shrink-0" />
+                <span>缓存</span>
               </span>
             ) : null}
             {concurrencyBadge === null ? null : (
@@ -1149,39 +1173,18 @@ function openArtifactDownload(url: string | undefined): void {
   globalThis.open(url, '_blank', 'noopener,noreferrer');
 }
 
-function FloatingAction(props: {
-  icon: CardIconName;
-  label: string;
-  disabled?: boolean;
-  /** Marks the trigger (carrying this card's id) so a press on it does not close the switch. */
-  triggerId?: string;
-  onClick(): void;
-}) {
-  const { icon, label, disabled = false, triggerId, onClick } = props;
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      {...(triggerId === undefined ? {} : { 'data-type-switcher-trigger': triggerId })}
-      className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-[4px] px-2 py-0.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
-      onClick={onClick}
-    >
-      <CardIcon name={icon} size={13} />
-      {label}
-    </button>
-  );
-}
-
-function FloatingDivider() {
-  return <span className="h-3 w-px bg-border-step" aria-hidden="true" />;
-}
-
 /**
  * The media/cardinality switcher, as a popover rather than a permanently open `<select>`.
  *
  * A select inside every card put a form control on the canvas and let one click rewrite an
  * artifact's type from a control that looked like a label. The switcher keeps the same edit
  * and the same mutation, but it is behind a deliberate click and it closes again.
+ */
+/**
+ * The type switcher stays an `absolute` popover anchored to the footer trigger rather than a
+ * `fixed` body portal: unlike the 「更多 ⋯」 menu it is positioned relative to the card
+ * subtree, so React Flow's node transform moves it with the footer and cannot offset it.
+ * Opening one of the two popovers always closes the other.
  */
 function TypeSwitcher(props: {
   media: MediaKind;
@@ -1293,7 +1296,7 @@ function ArtifactBody(props: {
   if (view.error !== undefined) {
     return (
       <div className="rounded-[4px] border border-danger/40 bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
-        <p>{describeRunError(view.error)}</p>
+        <p className="line-clamp-3 break-words">{describeRunError(view.error)}</p>
         <button
           type="button"
           className="nodrag nopan mt-1 h-6 rounded-[4px] border border-danger/40 bg-card-artifact px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
@@ -1437,7 +1440,7 @@ function ImageArtifactBody(props: {
   if (imageFailed) {
     return (
       <div className="flex aspect-[16/10] max-h-[156px] w-full flex-col items-center justify-center gap-1.5 overflow-hidden rounded-[4px] border border-danger/40 bg-danger-soft px-2 text-center">
-        <p className="font-body-sm text-body-sm leading-snug text-danger-ink">
+        <p className="break-words font-body-sm text-body-sm leading-snug text-danger-ink">
           图片加载失败，请重试
         </p>
         <button
