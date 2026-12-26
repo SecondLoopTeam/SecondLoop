@@ -477,6 +477,45 @@ describe.skipIf(!available)(
       }
     });
 
+    it('counts a partially clipped pane at its boundary and honors a click on its exposed strip', async () => {
+      if (!provider) throw new Error('provider missing');
+      const { sessionId } = await provider.createSession({
+        workspaceId: 'ws-scroll', ownerActorId: 'actor-scroll', mode: 'automation',
+        allowedDomains: [testHost], initialUrl: loginUrl, viewport: { width: 1000, height: 800 },
+        maxDurationSec: 120, idleTimeoutSec: 120,
+      });
+      try {
+        const page = await provider.pageFor(sessionId);
+        if (!page) throw new Error('no live page');
+        await page.setContent(`
+          <style>
+            body { margin:0; overflow:hidden; display:flex }
+            section { width:500px; height:400px; overflow:auto }
+            section > div { height:1600px }
+            #main { clip-path:inset(0 60% 0 0) }
+          </style>
+          <section id="main" tabindex="0"><div></div></section>
+          <section id="side"><div></div></section>`);
+        await page.evaluate('main.scrollTop = 1200');
+        const positions = () => page.evaluate('[window.scrollY, main.scrollTop, side.scrollTop]');
+        const down = { direction: 'down' as const, amount: 200 };
+        const first = await provider.scroll(sessionId, down);
+        const beforeClick = await positions();
+        await provider.clickAt(sessionId, 0.1, 0.125);
+        await page.evaluate('main.blur()');
+        const clicked = await provider.scroll(sessionId, down);
+        expect({
+          status: first.status, progress: first.candidates?.map((c) => c.progress).sort(),
+          beforeClick, clicked: clicked.status, offset: clicked.before, afterClick: await positions(),
+        }).toEqual({
+          status: 'ambiguous_scroll_containers', progress: [0, 1],
+          beforeClick: [0, 1200, 0], clicked: 'already_at_boundary', offset: 1200, afterClick: [0, 1200, 0],
+        });
+      } finally {
+        await provider.releaseSession(sessionId, 'scroll-target');
+      }
+    });
+
     it('keeps exposed rows, rendered slot text and the last wheel offset before removal', async () => {
       if (!provider) throw new Error('provider missing');
       const { sessionId } = await provider.createSession({

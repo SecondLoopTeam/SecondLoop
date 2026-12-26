@@ -431,10 +431,19 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
         const fill = style?.webkitTextFillColor || style?.color || '';
         if (/^(?:transparent|rgba\(.*?,\s*0\)|.*\/\s*0\))$/u.test(fill)) return null;
       }
-      // Bounding boxes ignore clip-path. Require a painted hit within the clipped subtree.
-      if (style?.clipPath && style.clipPath !== 'none') {
+      // A missed center is evidence against including text, not against an exposed edge.
+      if (text && style?.clipPath && style.clipPath !== 'none') {
         const hit = node.getRootNode().elementFromPoint((left + right) / 2, (top + bottom) / 2);
         if (!containsNode(node, hit)) return null;
+      }
+      // Only discard a clipped container when the insets prove the area is zero.
+      const inset = !text && style?.clipPath?.match(/^inset\(([^)]+)\)$/u);
+      if (inset) {
+        const sides = inset[1].split(' ');
+        if (sides.every((v: string) => /^\d+(?:\.\d+)?%$/u.test(v) || v === '0px')) {
+          const [t, r = t, b = t, l = r] = sides.map(parseFloat);
+          if (t + b >= 100 || l + r >= 100) return null;
+        }
       }
       if (style?.display === 'none' || style?.visibility === 'hidden' ||
           style?.opacity === '0' || node.getAttribute?.('aria-hidden') === 'true' ||
@@ -746,9 +755,8 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
 
   /**
    * Dense sampling plus a bounded geometry traversal that supplements the gaps between sample
-   * points (e.g. a right column at 665–785 of a 1000px viewport). Occluded/off-screen nodes are
-   * excluded. `truncated` marks that the node budget/root depth was hit, so the caller must not
-   * claim a unique container.
+   * points (e.g. a right column at 665–785 of a 1000px viewport). Missed samples cannot rule out
+   * a second partially exposed container. A truncated search cannot prove uniqueness.
    */
   function detectContainers(): { list: any[]; truncated: boolean } {
     const xs = [0.04, 0.12, 0.2, 0.35, 0.5, 0.65, 0.8, 0.88, 0.95];
@@ -756,12 +764,10 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     const width = Number(g.innerWidth ?? 0);
     const height = Number(g.innerHeight ?? 0);
     const seen: any[] = [];
-    const push = (el: any, hit = false): void => {
+    const push = (el: any): void => {
       if (el === null || el === undefined) return;
       if (seen.includes(el)) return;
-      // A deep grid hit already proved this ancestor is exposed, even if every
-      // local probe point lies behind an overlay.
-      if (hit ? visibleRect(el, el.getBoundingClientRect()) : visiblePoint(el)) seen.push(el);
+      if (visibleRect(el, el.getBoundingClientRect())) seen.push(el);
     };
     for (const yRatio of ys) {
       for (const xRatio of xs) {
@@ -774,12 +780,13 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
           if (visited.indexOf(node) >= 0) break;
           visited.push(node);
           const verdict = elementCanScroll(node);
-          if (verdict.scrollable && !isRootNode(node)) push(node, true);
+          if (verdict.scrollable && !isRootNode(node)) push(node);
           node = composedParent(node);
           hops += 1;
         }
       }
     }
+    const gridHit = seen.length > 0;
     // Bounded traversal supplement: catches containers the grid sampled over (gaps, right band).
     const budget = { used: 0 };
     let truncated = false;
@@ -814,6 +821,8 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
         break;
       }
     }
+    // Geometry alone can disprove uniqueness. Automatic scrolling still needs a hit.
+    if (seen.length === 1 && !gridHit && !visiblePoint(seen[0])) return { list: [], truncated };
     return { list: seen, truncated };
   }
 
