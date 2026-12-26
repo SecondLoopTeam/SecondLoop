@@ -105,14 +105,33 @@ function itemDerivedParentState(
   return 'running';
 }
 
-function isEventNewerThan(
-  candidate: Pick<CanvasStreamEvent, 'attempt' | 'seq'>,
-  reference: Pick<CanvasStreamEvent, 'attempt' | 'seq'>,
-): boolean {
-  const candidateAttempt = candidate.attempt ?? 1;
-  const referenceAttempt = reference.attempt ?? 1;
-  if (candidateAttempt !== referenceAttempt) return candidateAttempt > referenceAttempt;
-  return candidate.seq > reference.seq;
+/**
+ * Events that mean a node/item is genuinely starting or doing work again.
+ *
+ * Reopening a settled artifact must only follow real activity: a human relay emits
+ * `artifact_ready` and then `node_skipped(reason=relayed)` for the producer step, and a
+ * non-start event like that skip must never turn the relayed artifact back into `skipped`.
+ */
+function isReopenActivityEvent(event: Pick<CanvasStreamEvent, 'kind'>): boolean {
+  return (
+    event.kind === 'node_queued' ||
+    event.kind === 'node_started' ||
+    event.kind === 'assistant_delta' ||
+    event.kind === 'tool_start' ||
+    event.kind === 'tool_update' ||
+    event.kind === 'tool_end' ||
+    event.kind === 'steering_applied' ||
+    event.kind === 'checkpoint_waiting' ||
+    event.kind === 'checkpoint_resolved' ||
+    event.kind === 'browser_session_started' ||
+    event.kind === 'vision_downgraded' ||
+    event.kind === 'challenge_detected' ||
+    event.kind === 'challenge_resolution' ||
+    event.kind === 'proxy_identity_changed' ||
+    event.kind === 'mcp_tool_started' ||
+    event.kind === 'mcp_tool_finished' ||
+    event.kind === 'artifact_edited'
+  );
 }
 
 function latestWholeEvent(
@@ -331,23 +350,32 @@ export function deriveArtifactNodeState(input: {
       (event) => relatedIds.has(event.nodeId) && !isWholeStepEvent(event),
     );
     const artifactWholeLast = latestWholeEvent(input.events, input.nodeId);
-    const itemNewerThanWhole =
+    // Attempt numbers are only monotonic inside one itemKey; across items/aggregate they can
+    // move backwards (aggregate attempt 3, then another item retries at attempt 2). Stage
+    // boundaries therefore follow event order, and only real activity can reopen a closed
+    // artifact — never a relayed node_skipped.
+    const itemActivityAfterWhole =
       artifactWholeLast !== undefined
-        ? relatedItemEvents.some((event) => isEventNewerThan(event, artifactWholeLast))
+        ? relatedItemEvents.some(
+            (event) =>
+              event.seq > artifactWholeLast.seq && isReopenActivityEvent(event),
+          )
         : !input.hasRecordedArtifact;
     let nextDerived = derived;
-    if (relatedItemEvents.length > 0 && itemNewerThanWhole) {
+    if (relatedItemEvents.length > 0 && itemActivityAfterWhole) {
       nextDerived = itemDerivedParentState(relatedItemEvents, input.awaiting, input.answered);
     } else {
       // A whole-step retry can start on the producer id after the artifact's old
-      // artifact_ready. A newer producer event reopens the product instead of leaving it
-      // stuck on the previous attempt's terminal state.
+      // artifact_ready. Only a real start/execution event after the aggregate reopens the
+      // product; a relayed skip or other non-start event leaves the success untouched.
       const newerProducer = producerIds.find((id) => {
-        const last = latestWholeEvent(input.events, id);
-        return (
-          last !== undefined &&
-          artifactWholeLast !== undefined &&
-          isEventNewerThan(last, artifactWholeLast)
+        if (artifactWholeLast === undefined) return false;
+        return input.events.some(
+          (event) =>
+            event.nodeId === id &&
+            isWholeStepEvent(event) &&
+            event.seq > artifactWholeLast.seq &&
+            isReopenActivityEvent(event),
         );
       });
       if (newerProducer !== undefined) {

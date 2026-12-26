@@ -3098,9 +3098,11 @@ export function App() {
   const laneStepKey = laneStepIds.join('|');
 
   const itemsRequestSeqRef = useRef(0);
+  const itemsSelectionGenRef = useRef(0);
   const itemsLatestRequestRef = useRef<Record<string, number>>({});
-  const itemsBulkInFlightRef = useRef(false);
-  const itemsBulkPendingRef = useRef<{ targetRunId: string; ids: string[] } | null>(null);
+  const itemsBulkInFlightRef = useRef<Set<number>>(new Set());
+  const itemsBulkPendingRef = useRef<Map<number, { targetRunId: string; ids: string[] }>>(new Map());
+  const itemsDelayedRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const reloadNodeItems = useCallback(
     async (nodeId?: string): Promise<void> => {
@@ -3108,11 +3110,19 @@ export function App() {
       if (targetRunId === null) return;
       const ids = nodeId === undefined ? laneStepIds : [nodeId];
       if (ids.length === 0) return;
+      const generation = itemsSelectionGenRef.current;
 
       const loadIds = async (
         runIdForRequest: string,
         idsToLoad: readonly string[],
+        requestGeneration: number,
       ): Promise<void> => {
+        if (
+          itemsSelectionGenRef.current !== requestGeneration ||
+          selectedRunIdRef.current !== runIdForRequest
+        ) {
+          return;
+        }
         setItemsLoading((current) => {
           const next = { ...current };
           for (const id of idsToLoad) next[id] = true;
@@ -3125,11 +3135,13 @@ export function App() {
             itemsLatestRequestRef.current[key] = seq;
             try {
               const result = await getNodeItems(runIdForRequest, id);
+              if (itemsSelectionGenRef.current !== requestGeneration) return;
               if (selectedRunIdRef.current !== runIdForRequest) return;
               if (itemsLatestRequestRef.current[key] !== seq) return;
               setItemsByNode((current) => ({ ...current, [id]: result }));
               setItemsError((current) => ({ ...current, [id]: null }));
             } catch (cause) {
+              if (itemsSelectionGenRef.current !== requestGeneration) return;
               if (selectedRunIdRef.current !== runIdForRequest) return;
               if (itemsLatestRequestRef.current[key] !== seq) return;
               setItemsError((current) => ({
@@ -3138,6 +3150,7 @@ export function App() {
               }));
             } finally {
               if (
+                itemsSelectionGenRef.current === requestGeneration &&
                 selectedRunIdRef.current === runIdForRequest &&
                 itemsLatestRequestRef.current[key] === seq
               ) {
@@ -3149,25 +3162,27 @@ export function App() {
       };
 
       if (nodeId !== undefined) {
-        await loadIds(targetRunId, ids);
+        await loadIds(targetRunId, ids, generation);
         return;
       }
-      if (itemsBulkInFlightRef.current) {
+      if (itemsBulkInFlightRef.current.has(generation)) {
         // Coalesce the many item events of a concurrent step into one trailing refresh.
-        itemsBulkPendingRef.current = { targetRunId, ids };
+        itemsBulkPendingRef.current.set(generation, { targetRunId, ids });
         return;
       }
-      itemsBulkInFlightRef.current = true;
+      itemsBulkInFlightRef.current.add(generation);
       try {
-        await loadIds(targetRunId, ids);
-        while (itemsBulkPendingRef.current !== null) {
-          const next = itemsBulkPendingRef.current;
-          itemsBulkPendingRef.current = null;
+        await loadIds(targetRunId, ids, generation);
+        while (itemsBulkPendingRef.current.has(generation)) {
+          const next = itemsBulkPendingRef.current.get(generation)!;
+          itemsBulkPendingRef.current.delete(generation);
+          if (itemsSelectionGenRef.current !== generation) continue;
           if (selectedRunIdRef.current !== next.targetRunId) continue;
-          await loadIds(next.targetRunId, next.ids);
+          await loadIds(next.targetRunId, next.ids, generation);
         }
       } finally {
-        itemsBulkInFlightRef.current = false;
+        itemsBulkInFlightRef.current.delete(generation);
+        itemsBulkPendingRef.current.delete(generation);
       }
     },
     // `laneStepKey` is the stable string form of `laneStepIds`; depending on the string keeps
@@ -3179,47 +3194,111 @@ export function App() {
   // Item-scoped structural events keep the concurrent progress counts live even when
   // `run.status` stays `running`. A selection/status change still clears the rows; an item
   // event only refreshes them so the counts never flicker back to empty.
-  const itemsResetKey = `${selectedRunId ?? ''}|${laneStepKey}|${run?.status ?? ''}`;
+  const itemsSelectionKey = `${selectedRunId ?? ''}|${laneStepKey}`;
+  const itemsResetKey = `${itemsSelectionKey}|${run?.status ?? ''}`;
+  const itemEventCounts = stream.events.reduce(
+    (counts, event) => {
+      const fromEvent = event.itemKey;
+      const fromPayload = event.payload?.['itemKey'];
+      const itemKey =
+        typeof fromEvent === 'string' && fromEvent !== ''
+          ? fromEvent
+          : typeof fromPayload === 'string' && fromPayload !== ''
+            ? fromPayload
+            : undefined;
+      if (itemKey === undefined) return counts;
+      if (
+        event.kind === 'node_queued' ||
+        event.kind === 'node_started' ||
+        event.kind === 'artifact_ready' ||
+        event.kind === 'checkpoint_waiting' ||
+        event.kind === 'checkpoint_resolved' ||
+        event.kind === 'node_failed' ||
+        event.kind === 'node_aborted' ||
+        event.kind === 'node_skipped'
+      ) {
+        counts.structural += 1;
+      }
+      if (
+        event.kind === 'artifact_ready' ||
+        event.kind === 'checkpoint_resolved' ||
+        event.kind === 'node_failed' ||
+        event.kind === 'node_aborted' ||
+        event.kind === 'node_skipped'
+      ) {
+        counts.completion += 1;
+      }
+      return counts;
+    },
+    { structural: 0, completion: 0 },
+  );
   const lastItemsResetKey = useRef(itemsResetKey);
+  const lastItemsSelectionKeyRef = useRef(itemsSelectionKey);
+  const lastItemsCompletionCountRef = useRef(itemEventCounts.completion);
   useEffect(() => {
-    if (lastItemsResetKey.current !== itemsResetKey) {
+    const reset = lastItemsResetKey.current !== itemsResetKey;
+    if (reset) {
       lastItemsResetKey.current = itemsResetKey;
       itemsLatestRequestRef.current = {};
+      if (itemsDelayedRefreshTimerRef.current !== null) {
+        clearTimeout(itemsDelayedRefreshTimerRef.current);
+        itemsDelayedRefreshTimerRef.current = null;
+      }
       setItemsByNode({});
       setItemsError({});
     }
-    if (selectedRunId === null || laneStepKey === '') return;
+    if (lastItemsSelectionKeyRef.current !== itemsSelectionKey) {
+      lastItemsSelectionKeyRef.current = itemsSelectionKey;
+      itemsSelectionGenRef.current += 1;
+      itemsBulkInFlightRef.current.clear();
+      itemsBulkPendingRef.current.clear();
+    }
+    const previousCompletionCount = lastItemsCompletionCountRef.current;
+    lastItemsCompletionCountRef.current = itemEventCounts.completion;
+    if (selectedRunId === null || laneStepKey === '') {
+      if (itemsDelayedRefreshTimerRef.current !== null) {
+        clearTimeout(itemsDelayedRefreshTimerRef.current);
+        itemsDelayedRefreshTimerRef.current = null;
+      }
+      return;
+    }
     void reloadNodeItems();
+    if (!reset && itemEventCounts.completion > previousCompletionCount) {
+      // The interpreter emits item `artifact_ready` just before `recordItem` writes the
+      // succeeded row. One short, cancellable tail refresh re-reads after that write; the
+      // debounce keeps bursts of completions to a single bounded follow-up.
+      if (itemsDelayedRefreshTimerRef.current !== null) {
+        clearTimeout(itemsDelayedRefreshTimerRef.current);
+      }
+      const runIdForTimer = selectedRunId;
+      itemsDelayedRefreshTimerRef.current = setTimeout(() => {
+        itemsDelayedRefreshTimerRef.current = null;
+        if (selectedRunIdRef.current !== runIdForTimer) return;
+        void reloadNodeItems();
+      }, 100);
+    }
   }, [
     itemsResetKey,
+    itemsSelectionKey,
     selectedRunId,
     laneStepKey,
     reloadNodeItems,
-    stream.events.reduce(
-      (count, event) => {
-        const fromEvent = event.itemKey;
-        const fromPayload = event.payload?.['itemKey'];
-        const itemKey =
-          typeof fromEvent === 'string' && fromEvent !== ''
-            ? fromEvent
-            : typeof fromPayload === 'string' && fromPayload !== ''
-              ? fromPayload
-              : undefined;
-        if (itemKey === undefined) return count;
-        return event.kind === 'node_queued' ||
-          event.kind === 'node_started' ||
-          event.kind === 'artifact_ready' ||
-          event.kind === 'checkpoint_waiting' ||
-          event.kind === 'checkpoint_resolved' ||
-          event.kind === 'node_failed' ||
-          event.kind === 'node_aborted' ||
-          event.kind === 'node_skipped'
-          ? count + 1
-          : count;
-      },
-      0,
-    ),
+    itemEventCounts.structural,
+    itemEventCounts.completion,
   ]);
+
+  useEffect(
+    () => () => {
+      itemsSelectionGenRef.current += 1;
+      itemsBulkInFlightRef.current.clear();
+      itemsBulkPendingRef.current.clear();
+      if (itemsDelayedRefreshTimerRef.current !== null) {
+        clearTimeout(itemsDelayedRefreshTimerRef.current);
+        itemsDelayedRefreshTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const reloadEvolutionStatus = useCallback(async (): Promise<void> => {
     const targetRunId = selectedRunIdRef.current;

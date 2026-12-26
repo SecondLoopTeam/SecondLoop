@@ -713,6 +713,86 @@ describe('concurrent item attempt and sibling overrides (Issue #133 review round
     ).toBe('running');
   });
 
+  it('uses event order, not cross-item attempt numbers, when a retry starts after a higher-attempt aggregate', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'a1' }, 3),
+      { ...event(2, 'artifact_ready', { fromCache: false, artifactId: 'agg' }, 3), nodeId: 'a-mid' },
+      itemEvent(3, 's-elem', 'node_started', 'e2', {}, 2),
+    ];
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'queued')).toBe('running');
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+      }),
+    ).toBe('running');
+  });
+
+  it('closes on an attempt-1 aggregate after a retried item failed on attempt 2', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 's-elem', 'node_started', 'e1', {}, 1),
+      itemEvent(2, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'a1' }, 1),
+      itemEvent(3, 'a-mid', 'checkpoint_waiting', 'e1', {}, 1),
+      itemEvent(4, 'a-mid', 'node_failed', 'e1', { reason: 'rejected' }, 1),
+      itemEvent(5, 's-elem', 'node_started', 'e1', {}, 2),
+      itemEvent(6, 's-elem', 'node_failed', 'e1', { error: 'boom' }, 2),
+      {
+        ...event(
+          7,
+          'artifact_ready',
+          { fromCache: false, artifactId: 'agg', partial: true },
+          1,
+        ),
+        nodeId: 'a-mid',
+      },
+    ];
+    const approvals = [{ nodeId: 'a-mid', attempt: 1, itemKey: 'e1', decision: 'reject' }];
+    expect(deriveStatusFromEvents(elementGraph(), events, approvals, 'queued')).toBe('succeeded');
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+        approvals,
+      }),
+    ).toBe('succeeded');
+  });
+
+  it('keeps a human-relayed artifact succeeded after its producer is skipped as relayed', () => {
+    const events: CanvasStreamEvent[] = [
+      {
+        ...event(1, 'artifact_ready', { fromCache: false, artifactId: 'relay-a' }, 1),
+        nodeId: 'a-mid',
+      },
+      {
+        ...event(2, 'node_skipped', { reason: 'relayed' }, 1),
+        nodeId: 's-elem',
+      },
+    ];
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+      }),
+    ).toBe('succeeded');
+    expect(stateFromEvents(events, 's-elem', false, false, false)).toBe('skipped');
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'queued')).toBe('succeeded');
+  });
+
   it('drops dead/expired checkpoint waits in the shared effective set', () => {
     const events = [
       { ...event(1, 'checkpoint_waiting', {}, 1), nodeId: 'a-mid', itemKey: 'e1' },

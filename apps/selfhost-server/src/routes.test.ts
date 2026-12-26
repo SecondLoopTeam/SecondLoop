@@ -1838,6 +1838,62 @@ describe('run status across the history list and the detail view', () => {
     expect(history.pendingApprovals).toBe(0);
   });
 
+  it('agrees a retry after a higher-attempt aggregate keeps detail and history running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 3, itemKey: 'e1', seq: 1, ts: 1, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      event(2, 'a-mid', 'artifact_ready', 3, { fromCache: false, artifactId: 'agg' }),
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e2', seq: 3, ts: 3, kind: 'node_started', payload: { itemKey: 'e2' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
+  });
+
+  it('agrees an attempt-1 aggregate closes detail and history after an attempt-2 item failure', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 3, ts: 3, kind: 'checkpoint_waiting', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 4, ts: 4, kind: 'node_failed', payload: { reason: 'rejected', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 5, ts: 5, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 6, ts: 6, kind: 'node_failed', payload: { error: 'boom', itemKey: 'e1' } },
+      event(7, 'a-mid', 'artifact_ready', 1, { fromCache: false, artifactId: 'agg', partial: true }),
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      approvalRows: [{ nodeId: 'a-mid', itemKey: 'e1', attempt: 1, decision: 'reject' }],
+    });
+    expect(detail).toBe('succeeded');
+    expect(history.status).toBe('succeeded');
+  });
+
+  it('keeps a human-relayed artifact succeeded when its producer is skipped as relayed', async () => {
+    const app = appFor({
+      storedStatus: 'queued',
+      events: [
+        event(1, 'art-1', 'artifact_ready', 1, { fromCache: false, artifactId: 'relay-a' }),
+        event(2, 'step-1', 'node_skipped', 1, { reason: 'relayed' }),
+      ],
+      graphSnapshot: stepGraph(),
+    });
+    const detailResponse = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+    expect(detailResponse.status).toBe(200);
+    const detail = (await detailResponse.json()) as {
+      status: string;
+      nodes: Array<Record<string, unknown>>;
+    };
+    const byId = new Map(detail.nodes.map((node) => [node['nodeId'], node]));
+    expect(byId.get('art-1')?.['state']).toBe('succeeded');
+    expect(byId.get('step-1')?.['state']).toBe('skipped');
+    expect(detail.status).toBe('succeeded');
+  });
+
   it('agrees a concurrent rejected item retry keeps detail and history running', async () => {
     const events: StreamEvent[] = [
       { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
