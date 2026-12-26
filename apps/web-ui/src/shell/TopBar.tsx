@@ -192,7 +192,7 @@ function PendingButton(props: {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:overflow-hidden lg:py-0">
+    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:py-0">
       <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:min-w-0 md:flex-1">
         <div className="flex shrink-0 items-center gap-1.5">
           <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white">
@@ -229,7 +229,7 @@ export function TopBar(props: TopBarProps) {
         </button>
       </div>
 
-      <div className="flex w-full flex-wrap items-center justify-end gap-1.5 md:ml-auto md:w-auto md:flex-nowrap md:shrink-0">
+      <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-1.5 overflow-x-auto md:ml-auto md:w-auto md:flex-nowrap md:shrink">
         <button
           type="button"
           data-topbar-alignment="true"
@@ -243,7 +243,7 @@ export function TopBar(props: TopBarProps) {
             <span>{props.warnings} 告警</span>
           </span>
           <span className="text-border">·</span>
-          <span className="flex items-center gap-1 whitespace-nowrap text-danger">
+          <span className="flex items-center gap-1 whitespace-nowrap text-danger-ink">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
             <span>{props.errors} 错误</span>
           </span>
@@ -306,7 +306,7 @@ export function TopBar(props: TopBarProps) {
               className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-solid"
             />
           ) : null}
-          <span>技能优化动态</span>
+          <span className="hidden min-[1440px]:inline">技能优化动态</span>
           {(props.evolutionUnreadCount ?? 0) > 0 ? (
             <span
               data-evolution-unread-badge="true"
@@ -335,7 +335,7 @@ export function TopBar(props: TopBarProps) {
           ) : (
             <Icon name="auto_fix_high" size={14} className="text-text-secondary" />
           )}
-          <span className="hidden lg:inline">{props.tidyLabel ?? '整理画布'}</span>
+          <span className="hidden min-[1440px]:inline">{props.tidyLabel ?? '整理画布'}</span>
         </BarButton>
         <BarButton onClick={props.onUndo} disabled={!props.canUndo} title="撤销上一次修改工作流">
           <Icon name="undo" size={14} className="text-text-secondary" />
@@ -345,7 +345,11 @@ export function TopBar(props: TopBarProps) {
           <Icon name="redo" size={14} className="text-text-secondary" />
           <span className="hidden min-[1600px]:inline">重做</span>
         </BarButton>
-        <BarButton onClick={props.onOpenDeliverables} title="交付物清单与一键下载">
+        <BarButton
+          onClick={props.onOpenDeliverables}
+          title="交付物清单与一键下载"
+          ariaLabel={`交付物清单，共 ${String(props.deliverableCount)} 个`}
+        >
           {/* The design gives this button `inventory_2`; `download` was a stand-in before that
               glyph existed in the closed set, and read as "save file" rather than "the box of
               deliverables". */}
@@ -355,10 +359,10 @@ export function TopBar(props: TopBarProps) {
               `交付物 (0)0` at the breakpoint; hiding only the surrounding labels keeps the
               compact number on small screens without ever printing the same number twice. */}
           <span className="whitespace-nowrap">
-            <span className="hidden lg:inline">交付物 (
+            <span className="hidden min-[1440px]:inline">交付物 (
             </span>
             {props.deliverableCount}
-            <span className="hidden lg:inline">)</span>
+            <span className="hidden min-[1440px]:inline">)</span>
           </span>
         </BarButton>
 

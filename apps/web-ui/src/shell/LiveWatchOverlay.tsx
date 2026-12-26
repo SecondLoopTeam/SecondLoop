@@ -2,6 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { LiveLogEntry } from '@secondloop/core';
 import { describeRunError } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
+import {
+  LIVE_WATCH_COLLAPSED_HEIGHT_PX,
+  LIVE_WATCH_COLLAPSED_WIDTH_PX,
+  LIVE_WATCH_INSET_PX,
+  LIVE_WATCH_MAX_VIEWPORT_INSET_PX,
+} from './canvas-floor-layout.js';
 import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import {
   issueBrowserLiveViewTicket,
@@ -129,6 +135,18 @@ export interface LiveWatchOverlayProps {
    */
   onOpenLogin?: () => void;
   client?: LiveWatchClient;
+  /**
+   * Reports whether this overlay is currently occupying the collapsed bottom-right corner
+   * and its measured height, so the diff preview can reserve exactly that much floor space
+   * (including the extra height when the 200px log panel is open). Expanded full-screen
+   * reports `collapsed: false` and releases the reservation.
+   */
+  onCollapsedMetricsChange?(metrics: {
+    collapsed: boolean;
+    left: number;
+    width: number;
+    height: number;
+  }): void;
   onClose(): void;
 }
 
@@ -186,6 +204,9 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   // The embed page validates `event.origin === location.origin` on its side too; here we only
   // post to the exact iframe we own (`contentWindow`), targeted at our own origin.
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const collapsedMetricsRef = useRef(props.onCollapsedMetricsChange);
+  collapsedMetricsRef.current = props.onCollapsedMetricsChange;
   const highlightRef = useRef<LiveWatchOverlayProps['pointerHighlight']>(undefined);
   const postHighlight = useCallback((pointer: { nx: number; ny: number; ts: number }): void => {
     const target = iframeRef.current?.contentWindow;
@@ -362,15 +383,96 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   // scrollbar to the operator is permanent until they come back to the bottom. A new live
   // session re-arms it (the overlay is remounted per session, and the key changes too).
   const logFollow = useAutoFollowScroll({ resetKey: props.sessionId, enabled: logVisible });
+  // The collapsed panel owns the bottom-right corner (MiniMap is hidden there by styles.css);
+  // expanding to full screen releases that claim so closing restores the minimap.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const body = document.body;
+    if (expanded) {
+      body.removeAttribute('data-live-watch-open');
+      return;
+    }
+    body.setAttribute('data-live-watch-open', 'true');
+    return () => {
+      body.removeAttribute('data-live-watch-open');
+    };
+  }, [expanded]);
+
+  // Report the collapsed panel's real height (including the log panel toggle) to the parent.
+  // ResizeObserver covers content/font/layout changes in the browser; re-running on `showLog`
+  // also gives happy-dom tests a deterministic measurement point.
+  useEffect(() => {
+    if (expanded) {
+      collapsedMetricsRef.current?.({ collapsed: false, left: 0, width: 0, height: 0 });
+      return;
+    }
+    const report = (): void => {
+      const element = shellRef.current;
+      const rect = element === null ? null : element.getBoundingClientRect();
+      const measuredHeight = rect === null ? 0 : rect.height;
+      const measuredWidth =
+        rect !== null && Number.isFinite(rect.width) && rect.width > 0
+          ? rect.width
+          : LIVE_WATCH_COLLAPSED_WIDTH_PX;
+      const measuredLeft =
+        rect !== null && Number.isFinite(rect.left) && rect.width > 0
+          ? rect.left
+          : typeof window === 'undefined'
+            ? 0
+            : window.innerWidth - LIVE_WATCH_INSET_PX - LIVE_WATCH_COLLAPSED_WIDTH_PX;
+      const height = measuredHeight > 0 ? measuredHeight : LIVE_WATCH_COLLAPSED_HEIGHT_PX;
+      collapsedMetricsRef.current?.({
+        collapsed: true,
+        left: measuredLeft,
+        width: measuredWidth,
+        height,
+      });
+    };
+    report();
+    const element = shellRef.current;
+    let observer: ResizeObserver | null = null;
+    if (element !== null && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => report());
+      observer.observe(element);
+    }
+    // The collapsed panel is fixed-right, so a horizontal window resize leaves its own box
+    // size unchanged and ResizeObserver never fires; subscribe to window resize for `left`.
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', report);
+    }
+    return () => {
+      observer?.disconnect();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', report);
+      }
+    };
+  }, [expanded, showLog, props.log?.length]);
   const shell = expanded
     ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
-    : 'fixed bottom-4 right-4 z-[70] w-[460px] max-w-[calc(100vw-2rem)]';
+    : 'fixed z-[70] max-w-[calc(100vw-2rem)]';
+  const collapsedMaxHeight = `calc(100vh - ${String(LIVE_WATCH_MAX_VIEWPORT_INSET_PX)}px)`;
+  const collapsedShellStyle = expanded
+    ? undefined
+    : {
+        right: LIVE_WATCH_INSET_PX,
+        bottom: LIVE_WATCH_INSET_PX,
+        width: LIVE_WATCH_COLLAPSED_WIDTH_PX,
+        maxHeight: collapsedMaxHeight,
+      };
   const panel = expanded
     ? 'flex h-[calc(100vh-2rem)] max-h-[880px] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow'
-    : 'flex flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow';
+    : 'flex max-h-[calc(100vh-280px)] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow';
 
   return (
-    <div className={shell} data-live-watch="true" data-live-watch-phase={phase} data-live-watch-ended={finished ? 'true' : undefined}>
+    <div
+      ref={shellRef}
+      className={shell}
+      style={collapsedShellStyle}
+      data-live-watch="true"
+      data-live-watch-phase={phase}
+      data-live-watch-ended={finished ? 'true' : undefined}
+      data-live-watch-expanded={expanded ? 'true' : 'false'}
+    >
       <div className={panel} role="dialog" aria-label={`实时观看：${props.stepLabel}`}>
         {/* Top bar: step name · state capsule · current URL (truncated) · live action · actions */}
         <header className="flex shrink-0 items-center gap-2 border-b border-border bg-surface-sunken/70 px-3 py-2">
@@ -467,7 +569,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-warning/40 bg-warning-soft">
                   <Icon name="warning" size={18} className="shrink-0" />
                 </span>
-                <span className="min-w-0" data-live-watch-challenge-guidance="true">
+                <span className="min-w-0 break-words" data-live-watch-challenge-guidance="true">
                   {expanded ? CHALLENGE_GUIDANCE.inline : CHALLENGE_GUIDANCE.stacked}
                 </span>
               </span>
@@ -500,7 +602,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             >
               <span className="flex min-w-0 items-center gap-1.5 font-body-sm text-body-sm text-warning-ink">
                 <Icon name="warning" size={14} className="shrink-0" />
-                <span className="min-w-0 truncate">{takeover.text}</span>
+                <span className="min-w-0 break-words">{takeover.text}</span>
               </span>
               <button
                 type="button"
@@ -516,7 +618,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
           ) : null}
           {interactive && !challenge ? (
             <p
-              className="mb-1.5 shrink-0 rounded-lg border border-success/40 bg-success-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-success-ink"
+              className="mb-1.5 shrink-0 break-words rounded-lg border border-success/40 bg-success-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm leading-snug text-success-ink"
               data-live-watch-guidance="true"
             >
               你现在可以直接点击、滚动或输入操作此网页，完成后点击下方按钮交回 AI 继续。
@@ -526,7 +628,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             className={
               expanded
                 ? 'flex min-h-0 flex-1 flex-col gap-2 md:flex-row'
-                : 'flex flex-col gap-2'
+                : 'flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto'
             }
           >
             <div
@@ -540,7 +642,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                   className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center"
                 >
                   <Icon name="check_circle" size={28} className="text-white/70" />
-                  <p className="font-body-md text-body-md leading-snug text-white/90">
+                  <p className="break-words font-body-md text-body-md leading-snug text-white/90">
                     步骤已结束，实时画面已关闭
                   </p>
                   <button
@@ -554,7 +656,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 </div>
               ) : embedUrl === null ? (
                 <div className="absolute inset-0 flex items-center justify-center px-4 text-center font-body-sm text-body-sm text-white/80">
-                  {error ?? '正在连接实时画面…'}
+                  <span className="min-w-0 break-words">{error ?? '正在连接实时画面…'}</span>
                 </div>
               ) : (
                 <>
@@ -563,7 +665,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                       className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-live-view-bg/90 px-6 text-center"
                       data-live-watch-disconnected="true"
                     >
-                      <p className="font-body-md text-body-md text-white/80">
+                      <p className="break-words font-body-md text-body-md text-white/80">
                         实时画面连接已断开（一次性票据已失效）。
                       </p>
                       <div className="flex items-center gap-2">
@@ -661,7 +763,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                               </span>
                               <span
                                 className={`shrink-0 font-label-sm text-label-sm ${
-                                  failed ? 'text-danger' : 'text-success'
+                                  failed ? 'text-danger-ink' : 'text-success'
                                 }`}
                               >
                                 {failed ? '失败' : '成功'}
@@ -673,7 +775,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                             {detail === undefined || detail === '' ? null : (
                               <p
                                 className={`mt-0.5 break-words font-body-sm text-body-sm ${
-                                  failed ? 'text-danger' : 'text-text-secondary'
+                                  failed ? 'text-danger-ink' : 'text-text-secondary'
                                 }`}
                                 data-live-watch-log-detail="true"
                               >
@@ -692,7 +794,10 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
         </div>
 
         {error !== null && embedUrl !== null && !finished ? (
-          <p className="mx-2 mb-1 rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+          <p
+            data-live-watch-error="true"
+            className="mx-2 mb-1 break-words rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+          >
             {error}
           </p>
         ) : null}
@@ -703,7 +808,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             <>
               <span className="flex min-w-0 items-center gap-1 font-label-sm text-label-sm text-text-muted">
                 <Icon name="check_circle" size={13} className="shrink-0" />
-                <span className="truncate">步骤已结束</span>
+                <span className="min-w-0 break-words">步骤已结束</span>
               </span>
               <button
                 type="button"
@@ -766,7 +871,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
             <>
               <span className="flex min-w-0 items-center gap-1 font-label-sm text-label-sm text-text-muted">
                 <Icon name="verified_user" size={13} className="shrink-0" />
-                <span className="truncate">只读观看，不会干扰 AI 操作；关闭窗口不影响后台运行</span>
+                <span className="min-w-0 break-words">只读观看，不会干扰 AI 操作；关闭窗口不影响后台运行</span>
               </span>
               <button
                 type="button"

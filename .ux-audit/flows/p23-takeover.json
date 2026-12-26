@@ -30,10 +30,10 @@
       }
     },
     {
-      "name": "card-takeover-title",
+      "name": "card-takeover-open",
       "action": "assert",
       "expect": {
-        "text": "人工接管中"
+        "text": "打开接管画面"
       }
     },
     {

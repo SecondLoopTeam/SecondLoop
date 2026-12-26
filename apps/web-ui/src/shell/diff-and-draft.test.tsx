@@ -24,6 +24,8 @@ import {
   DIFF_PREVIEW_MAX_WIDTH_PX,
   DIFF_PREVIEW_NARROW_MARGIN_PX,
   DIFF_PREVIEW_RIGHT_CLEARANCE_PX,
+  LIVE_WATCH_FLOOR_LIFT_PX,
+  LIVE_WATCH_RIGHT_CLEARANCE_PX,
 } from './canvas-floor-layout.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -387,5 +389,100 @@ describe('PreviewPendingBanner', () => {
       button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onReturnToActiveRun).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('DiffPreviewPanel Live Watch avoidance and wrapping (Issue #136)', () => {
+  it('uses right clearance on wide canvases and measured height on narrow ones', () => {
+    const markup = renderToStaticMarkup(<DiffPreviewPanel {...props()} liveWatchOpen />);
+    expect(markup).toContain('data-diff-live-watch-open="true"');
+    expect(markup).toContain(
+      'absolute inset-x-[var(--sl-diff-preview-narrow-margin)] bottom-[var(--sl-diff-preview-floor-lift)]',
+    );
+    // Wide canvases move the sheet to the bottom between the clusters and Live Watch.
+    expect(markup).toContain('@min-[68rem]:left-[var(--sl-diff-preview-left-clearance)]');
+    expect(markup).toContain('@min-[68rem]:right-[var(--sl-diff-preview-live-watch-right-clearance)]');
+    expect(markup).toContain('@min-[68rem]:bottom-0');
+    expect(markup).toContain('@min-[68rem]:max-h-[calc(100%-12px)]');
+    expect(markup).toContain('max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)]');
+    expect(markup).toContain(
+      `--sl-diff-preview-floor-lift:${Math.max(DIFF_PREVIEW_FLOOR_LIFT_PX, LIVE_WATCH_FLOOR_LIFT_PX)}px`,
+    );
+    expect(markup).toContain(
+      `--sl-diff-preview-right-clearance:${Math.max(DIFF_PREVIEW_RIGHT_CLEARANCE_PX, LIVE_WATCH_RIGHT_CLEARANCE_PX)}px`,
+    );
+    expect(markup).toContain(`--sl-diff-preview-live-watch-right-clearance:${LIVE_WATCH_RIGHT_CLEARANCE_PX}px`);
+
+    // A measured 620px collapsed overlay (log panel open) lifts by 656px, not hard-coded 456.
+    const measured = renderToStaticMarkup(
+      <DiffPreviewPanel {...props()} liveWatchOpen liveWatchHeight={620} />,
+    );
+    expect(measured).toContain('data-diff-live-watch-height="620"');
+    expect(measured).toContain('--sl-diff-preview-floor-lift:656px');
+    expect(measured).not.toContain('--sl-diff-preview-floor-lift:456px');
+  });
+
+  it('caps the sheet height by available canvas height and scrolls the body internally', () => {
+    const markup = renderToStaticMarkup(<DiffPreviewPanel {...props()} />);
+    expect(markup).toContain('flex min-w-0 max-w-[var(--sl-diff-preview-max-width)] flex-col overflow-hidden');
+    expect(markup).toContain('max-h-[calc(100%-12px)]');
+    expect(markup).toContain('@min-[36rem]:max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)]');
+    expect(markup).toContain('@min-[52rem]:max-h-[calc(100%-12px)]');
+    expect(markup).toContain('min-h-0 max-h-[300px] flex-1 space-y-space-sm overflow-y-auto');
+  });
+
+  it('places side-by-side with the real right clearance when a right drawer hides Live Watch', () => {
+    const markup = renderToStaticMarkup(
+      <DiffPreviewPanel
+        {...props()}
+        liveWatchOpen
+        canvasWidth={860}
+        canvasHeight={752}
+        liveWatchHeight={420}
+        liveWatchRightClearance={76}
+      />,
+    );
+    expect(markup).toContain('data-diff-live-watch-placement="between"');
+    expect(markup).toContain('data-diff-live-watch-right-clearance="76"');
+    expect(markup).toContain('--sl-diff-preview-live-watch-right-clearance:76px');
+    expect(markup).toContain('--sl-diff-preview-right-clearance:76px');
+    expect(markup).toContain(
+      'absolute bottom-0 left-[var(--sl-diff-preview-left-clearance)] right-[var(--sl-diff-preview-live-watch-right-clearance)]',
+    );
+    expect(markup).not.toContain('bottom-[var(--sl-diff-preview-floor-lift)]');
+    expect(markup).toContain('max-h-[calc(100%-12px)]');
+  });
+
+  it('clamps the lifted sheet so an 800px viewport with a tall log keeps a visible body', () => {
+    const markup = renderToStaticMarkup(
+      <DiffPreviewPanel
+        {...props()}
+        liveWatchOpen
+        canvasWidth={1020}
+        canvasHeight={752}
+        liveWatchHeight={620}
+        liveWatchRightClearance={496}
+      />,
+    );
+    expect(markup).toContain('data-diff-live-watch-placement="lifted"');
+    expect(markup).toContain('max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)]');
+    // 752 - min sheet height 195 - 12px top margin = 545px, not the unclamped 656px lift.
+    expect(markup).toContain('--sl-diff-preview-floor-lift:545px');
+  });
+
+  it('wraps long summary and notice copy instead of overflowing', () => {
+    const longSummary = '把封面图改成纯文本并新增一个产物'.repeat(12);
+    const markup = renderToStaticMarkup(
+      <DiffPreviewPanel {...props({ summary: longSummary })} />,
+    );
+    expect(markup).toContain('break-words rounded-lg bg-surface-sunken');
+    const notice = renderToStaticMarkup(
+      <PreviewingNotice className="pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2" />,
+    );
+    expect(notice).toContain('break-words font-body-sm');
+    const pending = renderToStaticMarkup(
+      <PreviewPendingBanner activeRunLabel={'第 2 次 · 10:28 · 运行中'} />,
+    );
+    expect(pending).toContain('break-words font-body-sm');
   });
 });

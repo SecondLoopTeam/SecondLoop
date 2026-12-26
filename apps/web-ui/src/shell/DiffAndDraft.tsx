@@ -2,38 +2,19 @@ import type { GraphDiff, GraphIR, GraphIssue, TypeDiagnostic } from '@secondloop
 import { describeDiffDetail } from '@secondloop/ui-canvas';
 import type { DiffDetailItem, DiffDetailTone } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
-import { diffPreviewFloorStyle } from './canvas-floor-layout.js';
+import {
+  diffPreviewFloorStyle,
+  diffPreviewPlacementForCanvasWidth,
+  type DiffPreviewPlacementOptions,
+} from './canvas-floor-layout.js';
 
 /**
- * The diff preview, and the draft-isolation banner above it.
+ * The diff preview and the preview-status surfaces.
  *
- * Both exist for the same reason: the workbench saves the draft automatically, but a run
- * freezes its graph at trigger time. So there are two distinct truths on screen at once —
- * what the canvas now says, and what the running job is still using — and the interface has
- * to say which is which rather than let an operator assume.
- *
- * The banner is worded as a statement of fact ("本次运行仍在使用第 N 版快照"), not as a
- * warning: nothing is wrong, and a warning colour would train people to dismiss it.
+ * The workbench saves the draft automatically, but a run freezes its graph at trigger time.
+ * The top rail now carries the mode/snapshot truth in one stacked column, so these pieces
+ * only render their own card; they no longer anchor themselves at fixed `top-*` offsets.
  */
-
-export interface DraftIsolationBannerProps {
-  /** The revision the in-flight run froze. */
-  frozenRevision: number;
-  /** Whether the draft has moved past it. */
-  drifted: boolean;
-}
-
-export function DraftIsolationBanner(props: DraftIsolationBannerProps) {
-  if (!props.drifted) return null;
-  return (
-    <div className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning-soft/40 px-space-lg py-1.5">
-      <Icon name="info" size={15} className="shrink-0 text-warning" />
-      <span className="font-body-sm text-body-sm text-warning">
-        画布已改动，但本次运行仍在使用第 {props.frozenRevision} 版快照；要让改动生效，请在本轮结束后重新运行。
-      </span>
-    </div>
-  );
-}
 
 export interface PreviewingNoticeProps {
   className?: string;
@@ -51,10 +32,10 @@ export function PreviewingNotice(props: PreviewingNoticeProps) {
       role="status"
       aria-live="polite"
       data-previewing-notice="true"
-      className={`flex items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/40 px-space-md py-1.5 ${props.className ?? ''}`}
+      className={`flex max-w-full items-center gap-2 rounded-lg border border-accent/30 bg-accent-soft/40 px-space-md py-1.5 shadow-lg ${props.className ?? ''}`}
     >
       <Icon name="progress_activity" size={15} className="shrink-0 animate-spin text-accent motion-reduce:animate-none" />
-      <span className="font-body-sm text-body-sm text-accent-ink">正在模拟检查改动…</span>
+      <span className="min-w-0 break-words font-body-sm text-body-sm text-accent-ink">正在模拟检查改动…</span>
     </div>
   );
 }
@@ -82,11 +63,11 @@ export function PreviewPendingBanner(props: PreviewPendingBannerProps) {
   return (
     <div
       data-preview-pending-banner="true"
-      className="flex shrink-0 items-center justify-between gap-2 border-b border-accent/30 bg-accent-soft/40 px-space-lg py-1.5"
+      className="flex max-w-full items-center justify-between gap-2 rounded-lg border border-accent/30 bg-accent-soft/40 px-3 py-1.5 shadow-lg"
     >
       <div className="flex min-w-0 items-center gap-2">
         <Icon name="info" size={15} className="shrink-0 text-accent" />
-        <span className="font-body-sm text-body-sm text-accent-ink">{message}</span>
+        <span className="min-w-0 break-words font-body-sm text-body-sm text-accent-ink">{message}</span>
       </div>
       {props.onReturnToActiveRun === undefined ? null : (
         <button
@@ -122,6 +103,15 @@ export interface DiffPreviewPanelProps {
   onOpenConversation?(): void;
   busy: boolean;
   error: string | null;
+  /** Collapsed Live Watch overlay owns the bottom-right corner; reserve its clearance. */
+  liveWatchOpen?: boolean;
+  /** Measured collapsed Live Watch height in CSS px, used for narrow-canvas floor lift. */
+  liveWatchHeight?: number;
+  /** Actual horizontal clearance where the fixed Live Watch overlay intersects the canvas. */
+  liveWatchRightClearance?: number;
+  /** Measured canvas width/height in CSS px; determines side-by-side vs lifted placement. */
+  canvasWidth?: number;
+  canvasHeight?: number;
 }
 
 const EMPTY_GRAPH: GraphIR = {
@@ -193,25 +183,67 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
     (blackboardChanged ? 1 : 0);
   const nothing = total === 0;
   const summary = props.summary?.trim() ?? '';
+  const liveWatchOpen = props.liveWatchOpen === true;
+  const placementOptions: DiffPreviewPlacementOptions = {
+    liveWatchOpen,
+    ...(props.liveWatchHeight === undefined ? {} : { liveWatchHeight: props.liveWatchHeight }),
+    ...(props.liveWatchRightClearance === undefined
+      ? {}
+      : { liveWatchRightClearance: props.liveWatchRightClearance }),
+    ...(props.canvasHeight === undefined ? {} : { canvasHeight: props.canvasHeight }),
+  };
+  const liveWatchPlacement =
+    liveWatchOpen && props.canvasWidth !== undefined && props.canvasWidth > 0
+      ? diffPreviewPlacementForCanvasWidth(props.canvasWidth, placementOptions)
+      : null;
+  const placementClass = !liveWatchOpen
+    ? 'absolute inset-x-0 bottom-0 @min-[36rem]:inset-x-[var(--sl-diff-preview-narrow-margin)] @min-[36rem]:bottom-[var(--sl-diff-preview-floor-lift)] @min-[52rem]:left-[var(--sl-diff-preview-left-clearance)] @min-[52rem]:right-[var(--sl-diff-preview-right-clearance)] @min-[52rem]:bottom-0'
+    : liveWatchPlacement === 'between'
+      ? 'absolute bottom-0 left-[var(--sl-diff-preview-left-clearance)] right-[var(--sl-diff-preview-live-watch-right-clearance)]'
+      : liveWatchPlacement === 'lifted'
+        ? 'absolute inset-x-[var(--sl-diff-preview-narrow-margin)] bottom-[var(--sl-diff-preview-floor-lift)]'
+        : 'absolute inset-x-[var(--sl-diff-preview-narrow-margin)] bottom-[var(--sl-diff-preview-floor-lift)] @min-[68rem]:left-[var(--sl-diff-preview-left-clearance)] @min-[68rem]:right-[var(--sl-diff-preview-live-watch-right-clearance)] @min-[68rem]:bottom-0';
+  // Bound the sheet by the actual canvas height left above its bottom offset, and let the
+  // middle body scroll instead of letting a long diff get clipped at the top.
+  const heightClass = !liveWatchOpen
+    ? 'max-h-[calc(100%-12px)] @min-[36rem]:max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)] @min-[52rem]:max-h-[calc(100%-12px)]'
+    : liveWatchPlacement === 'between'
+      ? 'max-h-[calc(100%-12px)]'
+      : liveWatchPlacement === 'lifted'
+        ? 'max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)]'
+        : 'max-h-[calc(100%-var(--sl-diff-preview-floor-lift)-12px)] @min-[68rem]:max-h-[calc(100%-12px)]';
 
   return (
     // A centred 620px sheet overlaps both bottom clusters on a narrow desktop canvas (e.g.
     // 1280 with the agent panel open). It therefore has three placements by container width
     // (see canvas-floor-layout.ts): full-width phone sheet, lifted above the clusters on a
-    // narrow canvas, or inset between them once there is room. The pointer-events-none
-    // wrapper in App owns the container query so the Canvas section itself stays free of
-    // layout containment (fixed node menus must remain viewport-anchored).
+    // narrow canvas, or inset between them once there is room. While the collapsed Live
+    // Watch overlay is open it also lifts above that panel's floor reservation. The
+    // pointer-events-none wrapper in App owns the container query so the Canvas section
+    // itself stays free of layout containment (fixed node menus must remain viewport-anchored).
     <div
       data-diff-preview="true"
-      style={diffPreviewFloorStyle()}
-      className="pointer-events-auto absolute inset-x-0 bottom-0 z-40 mx-auto max-w-[var(--sl-diff-preview-max-width)] rounded-t-xl border border-b-0 border-border bg-surface floating-shadow @min-[36rem]:inset-x-[var(--sl-diff-preview-narrow-margin)] @min-[36rem]:bottom-[var(--sl-diff-preview-floor-lift)] @min-[52rem]:left-[var(--sl-diff-preview-left-clearance)] @min-[52rem]:right-[var(--sl-diff-preview-right-clearance)] @min-[52rem]:bottom-0"
+      data-diff-live-watch-open={liveWatchOpen ? 'true' : undefined}
+      data-diff-live-watch-placement={liveWatchPlacement ?? undefined}
+      data-diff-live-watch-height={
+        liveWatchOpen && props.liveWatchHeight !== undefined
+          ? String(Math.round(props.liveWatchHeight))
+          : undefined
+      }
+      data-diff-live-watch-right-clearance={
+        liveWatchOpen && props.liveWatchRightClearance !== undefined
+          ? String(Math.round(props.liveWatchRightClearance))
+          : undefined
+      }
+      style={diffPreviewFloorStyle(placementOptions)}
+      className={`pointer-events-auto ${placementClass} z-40 mx-auto flex min-w-0 max-w-[var(--sl-diff-preview-max-width)] flex-col overflow-hidden rounded-t-xl border border-b-0 border-border bg-surface floating-shadow ${heightClass}`}
     >
-      <header className="flex items-center justify-between gap-2 border-b border-border/60 px-space-lg py-space-sm">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 px-space-lg py-space-sm">
         <div className="flex min-w-0 items-center gap-1.5">
           <Icon name="compare" size={15} className="shrink-0 text-accent" />
           <span className="font-title-md text-title-md text-text-primary">AI 改动方案预览</span>
           {props.scopeLabel === undefined || props.scopeLabel.trim() === '' ? null : (
-            <span className="rounded-full bg-accent-soft px-2 py-0.5 font-label-sm text-label-sm text-accent-ink">
+            <span className="min-w-0 break-words rounded-full bg-accent-soft px-2 py-0.5 font-label-sm text-label-sm text-accent-ink">
               {props.scopeLabel}
             </span>
           )}
@@ -221,11 +253,11 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
         </span>
       </header>
 
-      <div className="max-h-[300px] space-y-space-sm overflow-y-auto px-space-lg py-space-sm">
+      <div className="min-h-0 max-h-[300px] flex-1 space-y-space-sm overflow-y-auto px-space-lg py-space-sm">
         {summary === '' ? null : (
           <p
             data-diff-summary="true"
-            className="rounded-lg bg-surface-sunken px-2.5 py-2 font-body-sm leading-relaxed text-body-sm text-text-primary"
+            className="break-words rounded-lg bg-surface-sunken px-2.5 py-2 font-body-sm leading-relaxed text-body-sm text-text-primary"
           >
             {summary}
           </p>
@@ -281,7 +313,7 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
             {issues.map((issue, index) => (
               <p
                 key={`${String(index)}-${issue}`}
-                className="font-body-sm leading-snug text-body-sm text-warning-ink"
+                className="break-words font-body-sm leading-snug text-body-sm text-warning-ink"
               >
                 · {issue}
               </p>
@@ -298,7 +330,7 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
             {conflicts.map((conflict, index) => (
               <p
                 key={`${String(index)}-${conflict}`}
-                className="font-body-sm leading-snug text-body-sm text-danger-ink"
+                className="break-words font-body-sm leading-snug text-body-sm text-danger-ink"
               >
                 · {conflict}
               </p>
@@ -316,7 +348,7 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
               <p
                 key={`${String(index)}-${diagnostic.message}`}
                 data-diagnostic-state={diagnostic.state}
-                className={`font-body-sm leading-snug text-body-sm ${
+                className={`break-words font-body-sm leading-snug text-body-sm ${
                   diagnostic.state === 'valid'
                     ? 'text-success-ink'
                     : diagnostic.state === 'warning'
@@ -331,13 +363,13 @@ export function DiffPreviewPanel(props: DiffPreviewPanelProps) {
         )}
 
         {props.error === null ? null : (
-          <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+          <p className="break-words rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
             {props.error}
           </p>
         )}
       </div>
 
-      <footer className="flex items-center justify-between gap-2 border-t border-border/60 px-space-lg py-space-sm">
+      <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 px-space-lg py-space-sm">
         <div className="flex flex-wrap items-center gap-2">
           {props.onOpenConversation === undefined ? null : (
             <button
@@ -397,11 +429,14 @@ export interface LinkingRepairOverlayProps {
  */
 export function LinkingRepairOverlay(props: LinkingRepairOverlayProps) {
   return (
-    <div className="absolute left-1/2 top-16 z-40 w-[360px] -translate-x-1/2 rounded-xl border border-danger/40 bg-surface p-space-md floating-shadow">
+    <div
+      data-linking-repair-overlay="true"
+      className="w-[360px] max-w-full rounded-xl border border-danger/40 bg-surface p-space-md floating-shadow"
+    >
       <div className="mb-1.5 flex items-start justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Icon name="network_check" size={16} className="text-danger" />
-          <span className="font-title-md text-title-md text-text-primary">这条连线接不上</span>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Icon name="network_check" size={16} className="shrink-0 text-danger-ink" />
+          <span className="min-w-0 break-words font-title-md text-title-md text-text-primary">这条连线接不上</span>
         </div>
         <button
           type="button"
@@ -412,10 +447,10 @@ export function LinkingRepairOverlay(props: LinkingRepairOverlayProps) {
           <Icon name="close" size={14} />
         </button>
       </div>
-      <p className="rounded-lg bg-danger-soft/40 px-2 py-1.5 font-body-sm leading-snug text-body-sm text-danger">
+      <p className="break-words rounded-lg bg-danger-soft/40 px-2 py-1.5 font-body-sm leading-snug text-body-sm text-danger-ink">
         {props.message}
       </p>
-      <p className="mt-1.5 font-body-sm leading-snug text-body-sm text-text-secondary">
+      <p className="mt-1.5 break-words font-body-sm leading-snug text-body-sm text-text-secondary">
         可以改上游产物的格式、给步骤补一个输入槽，或换一条能对上的连线。
       </p>
     </div>

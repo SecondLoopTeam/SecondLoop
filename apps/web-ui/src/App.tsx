@@ -218,6 +218,8 @@ import { BatchReviewConsole } from './shell/BatchReviewConsole.js';
 import type { HotInheritView } from './shell/NodeConcurrencyPanel.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
+import { CanvasTopRail } from './shell/CanvasTopRail.js';
+import { NotificationQueue, usePausableDismissTimer } from './shell/NotificationQueue.js';
 import {
   DiffPreviewPanel,
   LinkingRepairOverlay,
@@ -267,6 +269,10 @@ import { SettingsCenter } from './shell/SettingsCenter.js';
 import type { SettingsSection } from './shell/SettingsCenter.js';
 import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
+import {
+  liveWatchCollapsedHeightForFloor,
+  liveWatchRightClearanceForCanvas,
+} from './shell/canvas-floor-layout.js';
 import { latestPointerHighlight, liveWatchStepEnded, liveWatchSuppressed } from './shell/live-watch-helpers.js';
 import { buildRunLog } from './shell/run-log.js';
 import { StalledDecisionDialog } from './shell/StalledDecisionDialog.js';
@@ -841,6 +847,9 @@ function retireDialogDataFor(
     targets,
   };
 }
+
+/** Neutral canvas notices self-dismiss after this long unless the run-history menu pauses them. */
+const TOAST_AUTO_DISMISS_MS = 2600;
 
 export function App() {
   /**
@@ -1841,6 +1850,57 @@ export function App() {
   const [sensitiveActionDialog, setSensitiveActionDialog] = useState<PendingApproval | null>(null);
   /** The read-only Live Watch panel's target, once `browser_session_started` gives a step a session. */
   const [liveWatch, setLiveWatch] = useState<{ nodeId: string; sessionId: string } | null>(null);
+  /** Measured collapsed Live Watch height for the current session; null while expanded/closed. */
+  const [liveWatchCollapsed, setLiveWatchCollapsed] = useState<{
+    sessionId: string;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  /** Measured canvas section box, used for real Live Watch overlap and sheet height caps. */
+  const [canvasViewport, setCanvasViewport] = useState({
+    width: 0,
+    height: 0,
+    right: 0,
+  });
+  const canvasMeasureCleanupRef = useRef<(() => void) | null>(null);
+  const setCanvasSectionRef = useCallback((element: HTMLElement | null) => {
+    canvasMeasureCleanupRef.current?.();
+    canvasMeasureCleanupRef.current = null;
+    if (element === null || typeof window === 'undefined') return;
+    const measure = (): void => {
+      const rect = element.getBoundingClientRect();
+      const next = {
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        right: Math.round(rect.right),
+      };
+      setCanvasViewport((current) =>
+        current.width === next.width &&
+        current.height === next.height &&
+        current.right === next.right
+          ? current
+          : next,
+      );
+    };
+    measure();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measure);
+      observer.observe(element);
+    }
+    window.addEventListener('resize', measure);
+    canvasMeasureCleanupRef.current = () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+  useEffect(
+    () => () => {
+      canvasMeasureCleanupRef.current?.();
+    },
+    [],
+  );
   /** The 2A decision window's target, for a `stalled` step checkpoint. */
   const [stalledDialog, setStalledDialog] = useState<{
     nodeId: string;
@@ -2018,7 +2078,11 @@ export function App() {
     payload: StepEditAppliedPayload;
   } | null>(null);
   /** Issue #83 §2: the deterministic manual field-sync toast (artifact labels + undo). */
-  const [fieldSyncToast, setFieldSyncToast] = useState<{ artifactLabels: string[] } | null>(null);
+  const [fieldSyncToast, setFieldSyncToast] = useState<{
+    eventId: number;
+    artifactLabels: string[];
+  } | null>(null);
+  const fieldSyncToastSeqRef = useRef(0);
   /** Issue #83 3A: a plain-language rerun degradation with the 「从头完整运行」 offer. */
   const [rerunFallback, setRerunFallback] = useState<{
     message: string;
@@ -2125,12 +2189,15 @@ export function App() {
   const pendingWrites = useRef<Record<string, Promise<void>>>({});
 
   // A neutral notice is transient: dismiss it on its own a beat after it appears so it never
-  // lingers over the canvas once the operator has seen it.
-  useEffect(() => {
-    if (toast === null) return;
-    const timer = setTimeout(() => setToast(null), 2600);
-    return () => clearTimeout(timer);
-  }, [toast]);
+  // lingers over the canvas once the operator has seen it. While the run-history menu hides
+  // the rail, freeze the remaining time instead of letting the toast expire unseen.
+  usePausableDismissTimer({
+    durationMs: TOAST_AUTO_DISMISS_MS,
+    restartKey: toast ?? '',
+    enabled: toast !== null,
+    paused: runMenuOpen,
+    onExpire: () => setToast(null),
+  });
 
   // A debounced write that fires after unmount would post a mutation for a screen the
   // operator has already left, and set state on a dead component doing it.
@@ -4104,7 +4171,11 @@ export function App() {
           (entry) =>
             result.graph.nodes.find((node) => node.id === entry.artifactId)?.label ?? entry.artifactId,
         );
-        setFieldSyncToast({ artifactLabels: labels });
+        fieldSyncToastSeqRef.current += 1;
+        setFieldSyncToast({
+          eventId: fieldSyncToastSeqRef.current,
+          artifactLabels: labels,
+        });
       }
       // Publishing a variant/light step creates a public skill on the server; refresh the
       // list so the new skill stops reading as 技能不可用. Both `applyPreview` and
@@ -8925,7 +8996,11 @@ export function App() {
         // R2b P1-1: re-pull the run view so the 3A stale mark reflects the just-synced fields.
         void refreshRun();
         const labels = syncedArtifactIds.map((id) => nodeLabelMap[id] ?? id);
-        setFieldSyncToast({ artifactLabels: labels });
+        fieldSyncToastSeqRef.current += 1;
+        setFieldSyncToast({
+          eventId: fieldSyncToastSeqRef.current,
+          artifactLabels: labels,
+        });
       })();
     },
     [graph, applyMutationsDirect, nodeLabelMap, refreshRun],
@@ -9351,7 +9426,7 @@ export function App() {
             </button>
           </div>
           {shellError === null ? null : (
-            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
               {shellError}
             </p>
           )}
@@ -9378,7 +9453,7 @@ export function App() {
             <span>{bootstrapping ? '创建中…' : '创建示例工作流'}</span>
           </button>
           {shellError === null ? null : (
-            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger">
+            <p className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
               {shellError}
             </p>
           )}
@@ -9392,7 +9467,7 @@ export function App() {
       <main className="flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
         <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
           <div className="flex items-center gap-1.5">
-            <Icon name="error" size={18} className="text-danger" />
+            <Icon name="error" size={18} className="text-danger-ink" />
             <h1 className="font-title-md text-title-md text-text-primary">画布打不开</h1>
           </div>
           <p className="mt-1.5 font-body-sm text-body-sm leading-relaxed text-text-secondary">
@@ -9470,6 +9545,29 @@ export function App() {
       replayBusy={starting}
     />
   );
+
+  const liveWatchVisible =
+    liveWatch !== null &&
+    !liveWatchSuppressed(liveWatch, {
+      loginSessionId: loginDrawer?.browserSessionId,
+      stalledSessionId:
+        stalledDialog === null
+          ? undefined
+          : (stalledDialog.checkpoint.browserSessionId ??
+            streams[stalledDialog.nodeId]?.browserSessionId),
+    });
+  // Only a mounted, visible, collapsed overlay owns floor space; expanded full-screen or a
+  // closed overlay reports no occupancy and must not push the diff preview upward.
+  const liveWatchCollapsedHeight = liveWatchCollapsedHeightForFloor(
+    liveWatch,
+    liveWatchVisible,
+    liveWatchCollapsed,
+  );
+  const liveWatchCollapsedOpen = liveWatchCollapsedHeight !== null;
+  const liveWatchRightClearance =
+    liveWatchCollapsedOpen && liveWatchCollapsed !== null && canvasViewport.width > 0
+      ? liveWatchRightClearanceForCanvas(canvasViewport.right, liveWatchCollapsed.left)
+      : null;
 
   const busy = preview.status !== 'idle';
   /*
@@ -9617,6 +9715,7 @@ export function App() {
         }}
         onOpenRunMenu={() => {
           setAgentPanelOpen(false);
+          setEdgeWarningNodeId(null);
           const trigger = document.querySelector<HTMLElement>('[data-run-menu-trigger="true"]');
           if (trigger !== null) {
             const rect = trigger.getBoundingClientRect();
@@ -9647,39 +9746,6 @@ export function App() {
         }}
       />
 
-      {preview.preview === null ? null : (
-        <PreviewPendingBanner
-          {...(activeRun !== null && activeRun.runId === selectedRunId && run !== null
-            ? { activeRunLabel: runLabel(run) }
-            : {})}
-          {...(activeRun === null
-            ? {}
-            : {
-                onReturnToActiveRun: () => {
-                  setSelectedRunId(activeRun.runId);
-                  setSelectedNodeId(null);
-                  setDrawerTab(null);
-                  setAgentPanelOpen(false);
-                },
-              })}
-        />
-      )}
-
-      {/* While a run is in flight and the draft has moved past it, say so plainly: the run keeps
-          its own frozen version, the edits land on the next run, and nothing locks the canvas.
-          This is the single top-of-canvas notice; there is no separate drift banner. */}
-      {overlay.showRunningNotice ? (
-        <div
-          data-running-notice="true"
-          className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning-soft/40 px-space-lg py-1.5"
-        >
-          <Icon name="info" size={15} className="shrink-0 text-warning" />
-          <span className="font-body-sm text-body-sm text-warning">
-            当前运行使用的是修改前版本，新修改将在下次运行生效。
-          </span>
-        </div>
-      ) : null}
-
       <div className="relative flex min-h-0 flex-1">
         {newDraft ? null : (
           <SharedSettingsRail
@@ -9701,7 +9767,11 @@ export function App() {
           />
         )}
 
-        <section className="relative min-w-0 flex-1 bg-canvas-bg" aria-label="工作流画布">
+        <section
+          ref={setCanvasSectionRef}
+          className="relative min-w-0 flex-1 bg-canvas-bg"
+          aria-label="工作流画布"
+        >
           {/* The live build surface (Issue #35). It fills the canvas as an overlay so the top
               bar, menus and toasts keep working and the blank/template content underneath is
               untouched; it unmounts itself the moment the job settles. */}
@@ -9721,18 +9791,175 @@ export function App() {
             </div>
           ) : null}
 
-          {/* The completion summary toast (micro-state ①), shown over the freshly settled
-              canvas for six seconds. */}
+          <div
+            data-canvas-top-chrome="true"
+            className="pointer-events-none absolute inset-x-0 top-0 z-50 @container"
+          >
+            <div
+              data-canvas-top-chrome-layout="true"
+              className="pointer-events-none flex max-h-[calc(100vh-3rem)] flex-col gap-2 overflow-y-auto overscroll-contain px-4 pt-3 @min-[79rem]:grid @min-[79rem]:grid-cols-[minmax(0,1fr)_minmax(0,560px)_minmax(0,1fr)] @min-[79rem]:items-start @min-[79rem]:gap-4"
+            >
+              <div className="hidden @min-[79rem]:block" aria-hidden="true" />
+          <CanvasTopRail
+            viewingSnapshot={viewingSnapshot}
+            trialRun={trialRun}
+            snapshotVersion={effectiveSnapshotVersion}
+            runMeta={run === null ? null : runLabel(run)}
+            hidden={runMenuOpen}
+            onReturnToDraft={() => handleReturnToDraft()}
+          >
+            {rerunFallback === null ? null : (
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/95 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
+                <Icon name="info" size={15} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">{rerunFallback.message}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {rerunFallback.offerFullRun ? (
+                    <button
+                      type="button"
+                      data-rerun-fallback-action="full-run"
+                      onClick={() => {
+                        setRerunFallback(null);
+                        void handleStartRun(false);
+                      }}
+                      className="h-7 whitespace-nowrap rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover"
+                    >
+                      从头完整运行
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => setRerunFallback(null)}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-warning transition-colors hover:bg-warning-soft"
+                    aria-label="关闭"
+                  >
+                    <Icon name="close" size={14} />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* While a run is in flight and the draft has moved past it, say so plainly: the run
+                keeps its own frozen version, the edits land on the next run, and nothing locks
+                the canvas. */}
+            {overlay.showRunningNotice ? (
+              <div
+                data-running-notice="true"
+                className="flex max-w-full items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft/90 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
+              >
+                <Icon name="info" size={15} className="shrink-0 text-warning" />
+                <span className="min-w-0 break-words">
+                  当前运行使用的是修改前版本，新修改将在下次运行生效。
+                </span>
+              </div>
+            ) : null}
+
+            {preview.preview === null ? null : (
+              <PreviewPendingBanner
+                {...(activeRun !== null && activeRun.runId === selectedRunId && run !== null
+                  ? { activeRunLabel: runLabel(run) }
+                  : {})}
+                {...(activeRun === null
+                  ? {}
+                  : {
+                      onReturnToActiveRun: () => {
+                        setSelectedRunId(activeRun.runId);
+                        setSelectedNodeId(null);
+                        setDrawerTab(null);
+                        setAgentPanelOpen(false);
+                      },
+                    })}
+              />
+            )}
+
+            {/* The check is a real server round trip; an idle canvas would read as "nothing
+                happened", so the notice shows the moment the request leaves — from the bottom
+                agent panel or from the node drawer alike. */}
+            {preview.status === 'previewing' ? <PreviewingNotice /> : null}
+
+            {/* On the blank workspace the inline `EmptyWorkbench` error already carries the
+                message, so this canvas-level banner stands down for that state — one error,
+                not two stacked at the same perch. */}
+            {shellError === null || isBlankGraph ? null : (
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger-ink shadow-lg">
+                <span className="min-w-0 break-words">{shellError}</span>
+                <button
+                  type="button"
+                  className="shrink-0 underline"
+                  onClick={() => setShellError(null)}
+                >
+                  关闭
+                </button>
+              </div>
+            )}
+
+            {/* A neutral, transient notice (a refused connection, a replay with no reusable
+                inputs). Calm colours: these are hints, not failures, and they dismiss themselves. */}
+            {toast === null ? null : (
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 font-body-sm text-body-sm text-text-primary shadow-lg">
+                <Icon name="info" size={15} className="mt-0.5 shrink-0 text-text-secondary" />
+                <span className="min-w-0 break-words">{toast}</span>
+              </div>
+            )}
+
+            {/* A version conflict is not a failure: the shell already reloaded the newer
+                draft, so it is reported as "someone else moved first, try again" rather than
+                as an error the operator has to diagnose. */}
+            {preview.conflict === null ? null : (
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning shadow-lg">
+                <Icon name="info" size={15} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  工作流已被更新（版本冲突），已自动刷新到最新草稿，请直接重试。
+                </span>
+                <button
+                  type="button"
+                  className="shrink-0 underline"
+                  onClick={() => dispatch({ type: 'clearConflict' })}
+                >
+                  关闭
+                </button>
+              </div>
+            )}
+
+            {/* `previewFailed` clears the preview, so the error cannot live inside the
+                (now unmounted) diff panel — it would never be seen. Surface it here. */}
+            {preview.error !== null && preview.preview === null ? (
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger-ink shadow-lg">
+                <Icon name="error" size={15} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">本次改动没有成功：{preview.error}</span>
+                <button
+                  type="button"
+                  className="shrink-0 underline"
+                  onClick={() => dispatch({ type: 'cancelled' })}
+                >
+                  关闭
+                </button>
+              </div>
+            ) : null}
+
+            {linkingIssue === null ? null : (
+              <LinkingRepairOverlay message={linkingIssue} onClose={() => setLinkingIssue(null)} />
+            )}
+
+            {/* The completion summary toast (micro-state ①), shown over the freshly settled
+                canvas for six seconds. */}
           {completionToast !== null ? (
             <BuildCompletionToast
               summary={completionToast}
               workflowName={
                 workflows.find((workflow) => workflow.graphId === completionToast.graphId)?.name
               }
+              paused={runMenuOpen}
               onClose={() => setCompletionToast(null)}
             />
           ) : null}
 
+          </CanvasTopRail>
+
+          <div
+            data-canvas-top-right-slot="true"
+            className="pointer-events-none flex w-full min-w-0 flex-col items-end gap-2"
+          >
+          <NotificationQueue paused={runMenuOpen || openEdgeWarning !== null}>
           {evolutionToast === null ? null : (
             <SkillEvolutionToast
               key={`${evolutionToast.kind}:${evolutionToast.nodeId}:${evolutionToast.recordId ?? ''}`}
@@ -9799,42 +10026,43 @@ export function App() {
 
           {fieldSyncToast === null ? null : (
             <FieldSyncToast
-              key={`field-sync:${fieldSyncToast.artifactLabels.join(',')}`}
+              key={`field-sync:${String(fieldSyncToast.eventId)}`}
+              eventId={fieldSyncToast.eventId}
               artifactLabels={fieldSyncToast.artifactLabels}
               onUndo={handleUndoLinked}
               onClose={() => setFieldSyncToast(null)}
             />
           )}
 
-          {rerunFallback === null ? null : (
-            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/95 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
-              <Icon name="info" size={15} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">{rerunFallback.message}</span>
-              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
-                {rerunFallback.offerFullRun ? (
-                  <button
-                    type="button"
-                    data-rerun-fallback-action="full-run"
-                    onClick={() => {
-                      setRerunFallback(null);
-                      void handleStartRun(false);
-                    }}
-                    className="h-7 whitespace-nowrap rounded-lg bg-accent-solid px-2.5 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover"
-                  >
-                    从头完整运行
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => setRerunFallback(null)}
-                  className="flex h-7 w-7 items-center justify-center rounded-lg text-warning transition-colors hover:bg-warning-soft"
-                  aria-label="关闭"
-                >
-                  <Icon name="close" size={14} />
-                </button>
-              </div>
+          </NotificationQueue>
+          {openEdgeWarning === null ? null : (
+            <div className="pointer-events-auto w-full max-w-[300px]">
+              <EdgeWarningPanel
+                link={openEdgeWarning}
+                busy={preview.status !== 'idle'}
+                onAction={(action) => {
+                  handleLinkingAction(action);
+                  // The panel closes on any choice: a hand-built mutation reloads the
+                  // graph (so the warning is gone) and an agent handoff opens the
+                  // node panel, which the overlay would otherwise cover.
+                  setEdgeWarningNodeId(null);
+                }}
+                onAskAgent={(instruction) => {
+                  handleAskAgent(instruction);
+                  setEdgeWarningNodeId(null);
+                }}
+                onOpenAlignment={() => {
+                  const target = edgeWarningNodeId ?? undefined;
+                  setEdgeWarningNodeId(null);
+                  handleOpenAlignment(target);
+                }}
+                onClose={() => setEdgeWarningNodeId(null)}
+              />
             </div>
           )}
+          </div>
+            </div>
+          </div>
 
           {workflowMenuOpen ? (
             <div className="absolute left-3 top-14 z-[60]">
@@ -9884,99 +10112,6 @@ export function App() {
                 onClose={() => setRunMenuOpen(false)}
               />
             </div>
-          ) : null}
-
-          {viewingSnapshot ? (
-            <div
-              data-snapshot-banner="true"
-              title={
-                effectiveSnapshotVersion === null
-                  ? undefined
-                  : `历史运行图谱 v${effectiveSnapshotVersion}`
-              }
-              className="absolute left-1/2 top-3 z-40 flex max-w-[92%] -translate-x-1/2 items-center gap-2 rounded-lg border border-warning/40 bg-warning-soft/80 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
-            >
-              <Icon name="history" size={15} className="shrink-0" />
-              <span className="min-w-0 truncate">正在查看历史运行快照（只读）</span>
-              {run === null ? null : (
-                <span className="shrink-0 opacity-80">· {runLabel(run)}</span>
-              )}
-              <button
-                type="button"
-                className="shrink-0 rounded-md bg-accent-solid px-2.5 py-1 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
-                onClick={() => handleReturnToDraft()}
-              >
-                返回编辑草稿
-              </button>
-            </div>
-          ) : null}
-
-          {/* On the blank workspace the inline `EmptyWorkbench` error already carries the
-              message, so this canvas-level banner stands down for that state — one error, not
-              two stacked at the same perch. */}
-          {shellError === null || isBlankGraph ? null : (
-            <div className="absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger shadow-lg">
-              <span className="min-w-0 break-words">{shellError}</span>
-              <button
-                type="button"
-                className="shrink-0 underline"
-                onClick={() => setShellError(null)}
-              >
-                关闭
-              </button>
-            </div>
-          )}
-
-          {/* A neutral, transient notice (a refused connection, a replay with no reusable
-              inputs). Same perch as the error banner but calm colours: these are hints, not
-              failures, and they dismiss themselves. */}
-          {toast === null ? null : (
-            <div className="pointer-events-none absolute left-1/2 top-14 z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 font-body-sm text-body-sm text-text-primary shadow-lg">
-              <Icon name="info" size={15} className="mt-0.5 shrink-0 text-text-secondary" />
-              <span className="min-w-0 break-words">{toast}</span>
-            </div>
-          )}
-
-          {/* A version conflict is not a failure: the shell already reloaded the newer
-              draft, so it is reported as "someone else moved first, try again" rather than
-              as an error the operator has to diagnose. */}
-          {preview.conflict === null ? null : (
-            <div className="absolute left-1/2 top-[104px] z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning shadow-lg">
-              <Icon name="info" size={15} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">
-                工作流已被更新（版本冲突），已自动刷新到最新草稿，请直接重试。
-              </span>
-              <button
-                type="button"
-                className="shrink-0 underline"
-                onClick={() => dispatch({ type: 'clearConflict' })}
-              >
-                关闭
-              </button>
-            </div>
-          )}
-
-          {/* `previewFailed` clears the preview, so the error cannot live inside the
-              (now unmounted) diff panel — it would never be seen. Surface it here. */}
-          {preview.error !== null && preview.preview === null ? (
-            <div className="absolute left-1/2 top-[104px] z-30 flex max-w-[560px] -translate-x-1/2 items-start gap-2 rounded-lg border border-danger/30 bg-danger-soft/70 px-3 py-2 font-body-sm text-body-sm text-danger shadow-lg">
-              <Icon name="error" size={15} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">本次改动没有成功：{preview.error}</span>
-              <button
-                type="button"
-                className="shrink-0 underline"
-                onClick={() => dispatch({ type: 'cancelled' })}
-              >
-                关闭
-              </button>
-            </div>
-          ) : null}
-
-          {/* The check is a real server round trip; an idle canvas would read as "nothing
-              happened", so the notice shows the moment the request leaves — from the bottom
-              agent panel or from the node drawer alike. */}
-          {preview.status === 'previewing' ? (
-            <PreviewingNotice className="pointer-events-none absolute left-1/2 top-16 z-30 -translate-x-1/2" />
           ) : null}
 
           {isBlankGraph ? (
@@ -10086,7 +10221,10 @@ export function App() {
                 onOpenBranchCompare={handleOpenBranchCompare}
                 onReplaceArtifact={(nodeId, file) => void handleReplaceArtifact(nodeId, file)}
                 onNodeSizesChange={handleNodeSizesChange}
-                onOpenEdgeWarning={setEdgeWarningNodeId}
+                onOpenEdgeWarning={(nodeId) => {
+                  setEdgeWarningNodeId(nodeId);
+                  if (nodeId !== null) setRunMenuOpen(false);
+                }}
                 onOpenAlignment={(nodeId) => handleOpenAlignment(nodeId)}
                 onOpenSettings={() => openSettings('models')}
                 evolution={evolutionNodes}
@@ -10128,32 +10266,6 @@ export function App() {
                   setShellError(error.message);
                 }}
               />
-
-              {openEdgeWarning === null ? null : (
-                <div className="pointer-events-auto absolute right-4 top-4 z-20">
-                  <EdgeWarningPanel
-                    link={openEdgeWarning}
-                    busy={preview.status !== 'idle'}
-                    onAction={(action) => {
-                      handleLinkingAction(action);
-                      // The panel closes on any choice: a hand-built mutation reloads the
-                      // graph (so the warning is gone) and an agent handoff opens the
-                      // node panel, which the overlay would otherwise cover.
-                      setEdgeWarningNodeId(null);
-                    }}
-                    onAskAgent={(instruction) => {
-                      handleAskAgent(instruction);
-                      setEdgeWarningNodeId(null);
-                    }}
-                    onOpenAlignment={() => {
-                      const target = edgeWarningNodeId ?? undefined;
-                      setEdgeWarningNodeId(null);
-                      handleOpenAlignment(target);
-                    }}
-                    onClose={() => setEdgeWarningNodeId(null)}
-                  />
-                </div>
-              )}
 
               {/* The build overlay owns the canvas: zoom controls and the run-data capsule
                   belong to the settled canvas, not to a draft in progress. */}
@@ -10242,6 +10354,15 @@ export function App() {
                 diagnostics={preview.preview.diagnostics}
                 busy={busy}
                 error={preview.error}
+                liveWatchOpen={liveWatchCollapsedOpen}
+                {...(liveWatchCollapsedHeight === null
+                  ? {}
+                  : { liveWatchHeight: liveWatchCollapsedHeight })}
+                {...(liveWatchRightClearance === null
+                  ? {}
+                  : { liveWatchRightClearance })}
+                {...(canvasViewport.width > 0 ? { canvasWidth: canvasViewport.width } : {})}
+                {...(canvasViewport.height > 0 ? { canvasHeight: canvasViewport.height } : {})}
                 onApply={() => void applyPreview()}
                 onDiscard={handleDiscardPreview}
                 onOpenConversation={() => {
@@ -10255,9 +10376,6 @@ export function App() {
             </div>
           )}
 
-          {linkingIssue === null ? null : (
-            <LinkingRepairOverlay message={linkingIssue} onClose={() => setLinkingIssue(null)} />
-          )}
         </section>
 
         {/* The "修改工作流" capsule hides while a build foreground owns the canvas, so the
@@ -10418,6 +10536,8 @@ export function App() {
             onOpenLogin={openLoginForNode}
             onOpenLiveWatch={openLiveWatchForNode}
             onOpenStalled={openStalledForNode}
+            onOpenAlignment={(nodeId) => handleOpenAlignment(nodeId)}
+            onOpenInterruption={openInterruptionForNode}
             onCreateProfile={() => {
               // 「+ 新建连接」 is about browser accounts, so open the dialog on that tab.
               openSettings('accounts');
@@ -10697,7 +10817,31 @@ export function App() {
                   ? {}
                   : { checkpointId: stream.checkpoint.checkpointId })}
                 onOpenLogin={() => openLoginForNode(target.nodeId)}
-                onClose={() => setLiveWatch(null)}
+                onCollapsedMetricsChange={(metrics) => {
+                  setLiveWatchCollapsed((current) => {
+                    if (!metrics.collapsed) return null;
+                    const next = {
+                      sessionId: target.sessionId,
+                      left: metrics.left,
+                      width: metrics.width,
+                      height: metrics.height,
+                    };
+                    if (
+                      current !== null &&
+                      current.sessionId === next.sessionId &&
+                      current.left === next.left &&
+                      current.width === next.width &&
+                      current.height === next.height
+                    ) {
+                      return current;
+                    }
+                    return next;
+                  });
+                }}
+                onClose={() => {
+                  setLiveWatch(null);
+                  setLiveWatchCollapsed(null);
+                }}
               />
             );
           })()}

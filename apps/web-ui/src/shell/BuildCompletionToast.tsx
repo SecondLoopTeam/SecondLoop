@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react';
 import type { BuildSettledSummary } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
 import { formatElapsed } from './BuildProgressCard.js';
+import { usePausableDismissTimer } from './NotificationQueue.js';
 
 /**
  * The completion summary toast (micro-state ①).
@@ -24,31 +24,17 @@ export function BuildCompletionToast(props: {
   summary: BuildSettledSummary;
   /** The settled workflow's formal name, when the refreshed list already has one (Issue #41). */
   workflowName?: string;
+  /** True while the run-history menu hides the rail; freeze and resume the countdown. */
+  paused?: boolean;
   onClose(): void;
 }) {
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const remainingRef = useRef(AUTO_DISMISS_MS);
-  const startedAtRef = useRef(0);
-
-  const clear = (): void => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
-  const start = (): void => {
-    clear();
-    startedAtRef.current = Date.now();
-    timerRef.current = setTimeout(props.onClose, remainingRef.current);
-  };
-
-  useEffect(() => {
-    start();
-    return clear;
-    // The toast is mounted once per completion; the timer is set on mount only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const dismiss = usePausableDismissTimer({
+    durationMs: AUTO_DISMISS_MS,
+    restartKey: 'build-completion',
+    enabled: true,
+    paused: props.paused === true,
+    onExpire: props.onClose,
+  });
 
   const title =
     props.workflowName === undefined || props.workflowName === ''
@@ -63,13 +49,8 @@ export function BuildCompletionToast(props: {
       <div
         className="pointer-events-auto flex h-9 items-center gap-2 rounded-lg border bg-surface px-3 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
         style={{ borderColor: 'color-mix(in srgb, var(--sl-success) 30%, transparent)' }}
-        onMouseEnter={() => {
-          remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
-          clear();
-        }}
-        onMouseLeave={() => {
-          start();
-        }}
+        onMouseEnter={dismiss.onMouseEnter}
+        onMouseLeave={dismiss.onMouseLeave}
       >
         <Icon name="check_circle" size={16} className="shrink-0 text-success" />
         <span

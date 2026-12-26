@@ -29,6 +29,7 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 async function mount(workflowName?: string) {
@@ -47,6 +48,42 @@ async function mount(workflowName?: string) {
   });
   return container;
 }
+
+describe('BuildCompletionToast menu pause (Issue #136 acceptance round 1)', () => {
+  it('pauses while the run-history menu hides the rail and resumes from the remaining time', async () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mountedRoots.push(root);
+    const renderToast = async (paused: boolean): Promise<void> => {
+      await act(async () => {
+        root.render(
+          <BuildCompletionToast summary={summary} paused={paused} onClose={onClose} />,
+        );
+      });
+    };
+    await renderToast(false);
+    await act(async () => {
+      vi.advanceTimersByTime(2000);
+    });
+    await renderToast(true);
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    await renderToast(false);
+    await act(async () => {
+      vi.advanceTimersByTime(3999);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('BuildCompletionToast workflow name (Issue #41 timing A)', () => {
   it('shows the formal workflow name without changing the counts', async () => {

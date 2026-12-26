@@ -462,3 +462,46 @@
   border-color: var(--sl-danger);
   opacity: 0.45;
 }
+
+/*
+ * Collapsed Live Watch owns the bottom-right corner (Issue #136).
+ *
+ * React Flow's minimap is drawn by the library inside the canvas and cannot be hidden from
+ * App without touching the canvas package; the overlay flips this body flag while it is
+ * mounted in its collapsed 460px form, and the rule restores the minimap the moment the
+ * overlay closes or expands. Unlayered on purpose so it outranks Tailwind's `md:block`.
+ */
+body[data-live-watch-open='true'] .react-flow__minimap {
+  display: none;
+}
+
+/*
+ * The build-completion toast lives inside the top rail now; its own component is a
+ * self-anchored bar, so inside the rail it opts out of absolute placement and wraps instead.
+ * Tailwind v4 emits `-translate-x-1/2` as the standalone `translate` property driven by
+ * `--tw-translate-x/y`, so reset both the variables and the independent transform property.
+ * `!important` keeps LightningCSS from folding/dropping the standalone `translate` reset in
+ * the production stylesheet; without it the toast stays shifted left by half its width.
+ */
+.canvas-top-rail-slot [data-build-toast='true'] {
+  --tw-translate-x: 0px;
+  --tw-translate-y: 0px;
+  translate: none !important;
+  transform: none;
+  position: static;
+  max-width: 100%;
+  pointer-events: auto;
+}
+
+.canvas-top-rail-slot [data-build-toast='true'] > div {
+  height: auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  padding-top: 0.5rem;
+  padding-bottom: 0.5rem;
+}
+
+.canvas-top-rail-slot [data-build-toast='true'] span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}

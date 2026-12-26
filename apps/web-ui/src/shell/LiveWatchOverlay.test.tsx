@@ -46,7 +46,12 @@ async function flush(): Promise<void> {
 async function mount(
   overrides: Partial<Parameters<typeof LiveWatchOverlay>[0]> = {},
   client: LiveWatchClient = fakeClient(),
-): Promise<{ container: HTMLElement; client: LiveWatchClient; onClose: ReturnType<typeof vi.fn> }> {
+): Promise<{
+  container: HTMLElement;
+  client: LiveWatchClient;
+  onClose: ReturnType<typeof vi.fn>;
+  unmount: () => Promise<void>;
+}> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -66,7 +71,14 @@ async function mount(
     );
   });
   await flush();
-  return { container, client, onClose };
+  const unmount = async (): Promise<void> => {
+    const index = roots.indexOf(root);
+    if (index >= 0) roots.splice(index, 1);
+    await act(async () => {
+      root.unmount();
+    });
+  };
+  return { container, client, onClose, unmount };
 }
 
 describe('LiveWatchOverlay read-only top bar', () => {
@@ -109,6 +121,112 @@ describe('LiveWatchOverlay read-only top bar', () => {
     // The right-hand actions must not shrink when the URL is long.
     const closeButton = container.querySelector('[aria-label="关闭观看窗口"]');
     expect(closeButton?.parentElement?.className).toContain('shrink-0');
+  });
+});
+
+describe('LiveWatchOverlay collapsed floor metrics (Issue #136 fix round 1)', () => {
+  it('reports the measured collapsed height, updates with the log panel, and releases when expanded', async () => {
+    const onCollapsedMetricsChange = vi.fn();
+    const { container } = await mount({
+      log: [
+        {
+          ts: 1,
+          phase: '执行操作',
+          tool: 'browser_goto',
+          status: 'ok' as const,
+          summaryZh: '打开网页',
+        },
+      ],
+      onCollapsedMetricsChange,
+    });
+    expect(onCollapsedMetricsChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ collapsed: true, height: 420, width: 460 }),
+    );
+    const shell = container.querySelector<HTMLElement>('[data-live-watch="true"]');
+    expect(shell).not.toBeNull();
+    expect((shell as HTMLElement).style.maxHeight).toBe('calc(100vh - 280px)');
+    expect(shell?.textContent).toBeDefined();
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.className).toContain('max-h-[calc(100vh-280px)]');
+    vi.spyOn(shell as HTMLElement, 'getBoundingClientRect').mockReturnValue({
+      left: 804,
+      width: 460,
+      height: 620,
+    } as unknown as DOMRect);
+
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-live-watch-log-toggle="true"]')?.click();
+    });
+    await flush();
+    expect(onCollapsedMetricsChange).toHaveBeenLastCalledWith({
+      collapsed: true,
+      left: 804,
+      width: 460,
+      height: 620,
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLElement>('[aria-label="放大全屏"]')?.click();
+    });
+    await flush();
+    expect(onCollapsedMetricsChange).toHaveBeenLastCalledWith({
+      collapsed: false,
+      left: 0,
+      width: 0,
+      height: 0,
+    });
+  });
+});
+
+describe('LiveWatchOverlay collapsed floor metrics resize regression (Issue #136 fix round 3)', () => {
+  it('re-reports left on window resize when the fixed panel size is unchanged, and cleans up on unmount', async () => {
+    const onCollapsedMetricsChange = vi.fn();
+    const { container, unmount } = await mount({ onCollapsedMetricsChange });
+    const shell = container.querySelector<HTMLElement>('[data-live-watch="true"]');
+    expect(shell).not.toBeNull();
+    const rectSpy = vi.spyOn(shell as HTMLElement, 'getBoundingClientRect');
+
+    rectSpy.mockReturnValue({
+      left: 964,
+      width: 460,
+      height: 420,
+    } as unknown as DOMRect);
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    await flush();
+    expect(onCollapsedMetricsChange).toHaveBeenLastCalledWith({
+      collapsed: true,
+      left: 964,
+      width: 460,
+      height: 420,
+    });
+
+    const callsBeforeResize = onCollapsedMetricsChange.mock.calls.length;
+    rectSpy.mockReturnValue({
+      left: 804,
+      width: 460,
+      height: 420,
+    } as unknown as DOMRect);
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    await flush();
+    expect(onCollapsedMetricsChange).toHaveBeenLastCalledWith({
+      collapsed: true,
+      left: 804,
+      width: 460,
+      height: 420,
+    });
+    expect(onCollapsedMetricsChange.mock.calls.length).toBe(callsBeforeResize + 1);
+
+    await unmount();
+    const callsAfterUnmount = onCollapsedMetricsChange.mock.calls.length;
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(onCollapsedMetricsChange.mock.calls.length).toBe(callsAfterUnmount);
+    rectSpy.mockRestore();
   });
 });
 
@@ -652,5 +770,40 @@ describe('实时执行日志 auto-follow', () => {
     expect(list.scrollTop).toBe(900);
     expect(list.getAttribute('data-follow-tail')).toBe('true');
     expect(list.parentElement?.querySelector('[data-jump-to-latest="true"]')).toBeNull();
+  });
+});
+
+describe('LiveWatchOverlay floor coordination (Issue #136)', () => {
+  it('claims the bottom-right corner while collapsed and releases it on expand or close', async () => {
+    const { container } = await mount();
+    const shell = container.querySelector<HTMLElement>('[data-live-watch="true"]');
+    expect(shell?.style.width).toBe('460px');
+    expect(shell?.style.right).toBe('16px');
+    expect(shell?.style.bottom).toBe('16px');
+    expect(document.body.getAttribute('data-live-watch-open')).toBe('true');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="放大全屏"]')?.click();
+      await Promise.resolve();
+    });
+    expect(document.body.hasAttribute('data-live-watch-open')).toBe(false);
+  });
+
+  it('releases the minimap claim on unmount and wraps long error text', async () => {
+    const failing = fakeClient({
+      issueTicket: vi.fn(async () => {
+        throw new Error('无法签发实时画面票据：' + '非常长的错误说明'.repeat(12));
+      }),
+    });
+    const { container } = await mount({}, failing);
+    expect(document.body.getAttribute('data-live-watch-open')).toBe('true');
+    const error = container.querySelector<HTMLElement>('.break-words');
+    expect(error?.className).toContain('break-words');
+    expect(error?.textContent).toContain('无法签发实时画面票据');
+    const root = roots.pop();
+    await act(async () => {
+      root?.unmount();
+    });
+    container.remove();
+    expect(document.body.hasAttribute('data-live-watch-open')).toBe(false);
   });
 });
