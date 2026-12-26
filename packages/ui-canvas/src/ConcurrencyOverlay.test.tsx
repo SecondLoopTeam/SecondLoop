@@ -134,6 +134,62 @@ describe('ConcurrencyOverlay background', () => {
     expect(html).not.toContain('data-concurrency-progress');
   });
 
+  it('keeps the lane header maxWidth, truncate and full title at 60% zoom for a long source label', () => {
+    const longSource = '超长来源清单名称'.repeat(12);
+    const longGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.id === 'list-topics' ? { ...node, label: longSource } : node,
+      ),
+    };
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay
+        layer="background"
+        graph={longGraph}
+        boxes={boxes}
+        viewport={{ x: 0, y: 0, zoom: 0.6 }}
+      />,
+    );
+    const fullLabel = `按项并发 · 源自「${longSource}」`;
+    expect(html).toContain(`title="${fullLabel}"`);
+    expect(html).toContain('truncate');
+    const match = /<button[^>]*data-lane-label="lane:e-indep"[^>]*style="([^"]*)"/u.exec(html);
+    expect(match).not.toBeNull();
+    const style = parseStyle(match?.[1] ?? '');
+    const maxWidth = px(style, 'maxWidth');
+    expect(maxWidth).toBeGreaterThan(0);
+    // At 0.6 zoom the screen-space lane width is 408 * 0.6 = 244.8, less 24 * 0.6 padding.
+    expect(maxWidth).toBeCloseTo(244.8 - 14.4, 4);
+  });
+
+  it('truncates a long lane title with maxWidth and full title in production flow space', () => {
+    const longSource = '超长来源清单名称'.repeat(12);
+    const longGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.id === 'list-topics' ? { ...node, label: longSource } : node,
+      ),
+    };
+    const html = renderToStaticMarkup(
+      <ConcurrencyOverlay
+        layer="background"
+        space="flow"
+        graph={longGraph}
+        boxes={boxes}
+        viewport={{ x: 0, y: 0, zoom: 1 }}
+      />,
+    );
+    const fullLabel = `按项并发 · 源自「${longSource}」`;
+    expect(html).toContain('data-overlay-space="flow"');
+    expect(html).toContain(`title="${fullLabel}"`);
+    expect(html).toContain('truncate');
+    const match = /<button[^>]*data-lane-label="lane:e-indep"[^>]*style="([^"]*)"/u.exec(html);
+    expect(match).not.toBeNull();
+    const style = parseStyle(match?.[1] ?? '');
+    // Flow-space lane width is 408, less 24 padding on each side (only 12 left inset + 12 right).
+    expect(px(style, 'maxWidth')).toBeCloseTo(384, 4);
+  });
+
   it('excludes the upstream source card from the swimlane union and keeps breathing padding', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyOverlay layer="background" graph={graph} boxes={boxes} viewport={{ x: 0, y: 0, zoom: 1 }} />,

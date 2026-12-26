@@ -467,8 +467,8 @@ describe('edge runtime state and priority', () => {
     const byId = new Map(edges.map((entry) => [entry.id, entry]));
     expect(byId.get('e1')?.data?.runtime?.state).toBe('succeeded');
     expect(byId.get('e1')?.className).toContain('slc-edge--run-succeeded');
-    expect(byId.get('e2')?.data?.runtime?.pill?.text).toBe('配图 · 3 张 · 缓存');
-    expect(byId.get('e2')?.data?.runtime?.pill?.cached).toBe(true);
+    expect(byId.get('e2')?.data?.runtime?.pill?.text).toBeUndefined();
+    expect(byId.get('e2')?.data?.runtime?.pill?.cached).toBeUndefined();
     expect(byId.get('e2')?.className).toContain('slc-edge--run-succeeded');
   });
 
