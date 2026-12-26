@@ -15,7 +15,9 @@ import {
   type SkillEvolutionFrozenState,
   type SkillEvolutionNodeState,
   type SkillVariantPackage,
+  type SkillVariantApplySummary,
   type SkillVersionEvent,
+  type SkillVersionOrigin,
   type SkillVersionPointer,
   type SkillVersionScoreSummary,
   type SkillVersionStatus,
@@ -199,6 +201,7 @@ export function toSkillVersionView(row: SkillVersionRow): SkillVersionView {
     nodeId: row.nodeId,
     contentHash: row.contentHash,
     status: row.status,
+    origin: row.origin,
     createdAt: isoString(row.createdAt),
     ...(row.parentVersionId === null || row.parentVersionId === undefined
       ? {}
@@ -294,18 +297,20 @@ export async function listSkillVersionRows(
     graphId: string;
     nodeId: string;
     limit?: number;
+    /** Issue #146: optional source filter for `GET /workbench/evolution/versions`. */
+    origin?: SkillVersionOrigin;
   },
 ): Promise<SkillVersionRow[]> {
+  const scope = [
+    eq(skillVersions.workspaceId, params.workspaceId),
+    eq(skillVersions.graphId, params.graphId),
+    eq(skillVersions.nodeId, params.nodeId),
+  ];
+  if (params.origin !== undefined) scope.push(eq(skillVersions.origin, params.origin));
   return await db
     .select()
     .from(skillVersions)
-    .where(
-      and(
-        eq(skillVersions.workspaceId, params.workspaceId),
-        eq(skillVersions.graphId, params.graphId),
-        eq(skillVersions.nodeId, params.nodeId),
-      ),
-    )
+    .where(and(...scope))
     .orderBy(desc(skillVersions.createdAt), desc(skillVersions.id))
     .limit(params.limit ?? 50);
 }
@@ -334,6 +339,8 @@ export async function listSkillVersionsWithStats(
     graphId: string;
     nodeId: string;
     limit?: number;
+    /** Issue #146: filter by source origin. */
+    origin?: SkillVersionOrigin;
   },
 ): Promise<SkillVersionViewWithStats[]> {
   const workspaceId = params.workspaceId ?? deps.config.workspaceId;
@@ -342,6 +349,7 @@ export async function listSkillVersionsWithStats(
     graphId: params.graphId,
     nodeId: params.nodeId,
     ...(params.limit === undefined ? {} : { limit: params.limit }),
+    ...(params.origin === undefined ? {} : { origin: params.origin }),
   });
   const versionIds = rows.map((row) => row.id);
   const rollbackActorByVersion = new Map<string, 'auto' | 'manual'>();
@@ -545,6 +553,7 @@ async function compensatePointer(
     previousPointer: SkillVersionPointerRow | null;
     now: Date;
   },
+  options: { throwOnError?: boolean } = {},
 ): Promise<void> {
   try {
     if (params.previousPointer === null) {
@@ -582,8 +591,11 @@ async function compensatePointer(
           sql`${skillVersionPointers.activeVersionId} IS NOT DISTINCT FROM ${params.reservedActiveVersionId}`,
         ),
       );
-  } catch {
-    // Best-effort compensation: the original conflict is still reported to the caller.
+  } catch (error) {
+    // Best-effort by default (old callers still get the original conflict). Callers that must
+    // surface a freeze/pointer rollback failure (restoreLinkage / compensateAll / sync) pass
+    // `throwOnError: true` so the failure is collected into an AggregateError upstream.
+    if (options.throwOnError === true) throw error;
   }
 }
 
@@ -591,7 +603,7 @@ async function compensatePointer(
  * Guard a `skill_versions.status` write so a reservation that has already been superseded by
  * a newer pointer epoch cannot overwrite the newer winner's status row.
  */
-function pointerEpochCondition(
+export function pointerEpochCondition(
   workspaceId: string,
   graphId: string,
   nodeId: string,
@@ -608,6 +620,320 @@ function pointerEpochCondition(
       AND p."epoch" >= ${minEpoch}
       AND p."active_version_id" IS NOT DISTINCT FROM ${expectedActiveVersionId}
   )`;
+}
+
+/**
+ * Issue #146: post-activation linkage for a *manual* baseline landing (accept / promote / restore).
+ * Same-node `auto_evolution` pending proposals expire, in-flight trials are cancelled and any
+ * auto-rollback freeze is lifted, so a manual baseline is never left frozen or shadowed by stale
+ * automation. Idempotent; returns the ids it changed for {@link SkillVariantApplySummary}.
+ */
+async function applyManualActivationLinkage(
+  deps: Dependencies,
+  params: {
+    workspaceId: string;
+    graphId: string;
+    nodeId: string;
+    versionId: string;
+    now: Date;
+    supersedeProposals?: boolean;
+    cancelTrials?: boolean;
+    liftFreeze?: boolean;
+    /** Reason stamped on superseded pending proposals (default `superseded_by_user_edit`). */
+    expiredReason?: string;
+    /** Do not cancel the trial whose `candidate_version_id` is this version (accept keeps its own). */
+    excludeTrialVersionId?: string;
+  },
+): Promise<{
+  expiredProposalIds: string[];
+  cancelledTrialIds: string[];
+  unfrozen: boolean;
+}> {
+  const { workspaceId, graphId, nodeId, versionId, now } = params;
+  const supersedeProposals = params.supersedeProposals ?? true;
+  const cancelTrials = params.cancelTrials ?? true;
+  const liftFreeze = params.liftFreeze ?? true;
+  const expiredReason = params.expiredReason ?? 'superseded_by_user_edit';
+  const excludeTrialVersionId = params.excludeTrialVersionId;
+  const expiredProposalIds: string[] = [];
+  const cancelledTrialIds: string[] = [];
+  let unfrozen = false;
+  if (supersedeProposals) {
+    const pendingAuto = await deps.db
+      .select({ id: skillEvolutionProposals.id })
+      .from(skillEvolutionProposals)
+      .where(
+        and(
+          eq(skillEvolutionProposals.workspaceId, workspaceId),
+          eq(skillEvolutionProposals.graphId, graphId),
+          eq(skillEvolutionProposals.nodeId, nodeId),
+          eq(skillEvolutionProposals.status, 'pending'),
+          eq(skillEvolutionProposals.origin, 'auto_evolution'),
+        ),
+      );
+    if (pendingAuto.length > 0) {
+      await deps.db
+        .update(skillEvolutionProposals)
+        .set({ status: 'superseded', expiredReason })
+        .where(
+          and(
+            eq(skillEvolutionProposals.workspaceId, workspaceId),
+            eq(skillEvolutionProposals.graphId, graphId),
+            eq(skillEvolutionProposals.nodeId, nodeId),
+            eq(skillEvolutionProposals.status, 'pending'),
+            eq(skillEvolutionProposals.origin, 'auto_evolution'),
+          ),
+        );
+      for (const row of pendingAuto) expiredProposalIds.push(row.id);
+    }
+  }
+  if (cancelTrials) {
+    const trialScope = [
+      eq(skillVersionTrials.workspaceId, workspaceId),
+      eq(skillVersionTrials.graphId, graphId),
+      eq(skillVersionTrials.nodeId, nodeId),
+      inArray(skillVersionTrials.status, ['pending', 'running']),
+      ...(excludeTrialVersionId === undefined
+        ? []
+        : [ne(skillVersionTrials.candidateVersionId, excludeTrialVersionId)]),
+    ];
+    const runningTrials = await deps.db
+      .select({ id: skillVersionTrials.id })
+      .from(skillVersionTrials)
+      .where(and(...trialScope));
+    if (runningTrials.length > 0) {
+      await deps.db
+        .update(skillVersionTrials)
+        .set({ status: 'cancelled', finishedAt: now })
+        .where(and(...trialScope));
+      for (const row of runningTrials) cancelledTrialIds.push(row.id);
+    }
+  }
+  if (liftFreeze) {
+    // Only a pointer that actually carries a freeze should report `unfrozen`.
+    const pointer = await loadSkillVersionPointer(deps.db, {
+      workspaceId,
+      graphId,
+      nodeId,
+    });
+    const hasFreeze =
+      pointer !== null &&
+      ((pointer.evolutionFrozenAt !== null && pointer.evolutionFrozenAt !== undefined) ||
+        (pointer.evolutionFrozenReason !== null && pointer.evolutionFrozenReason !== undefined));
+    if (hasFreeze) {
+      const cleared = await deps.db
+        .update(skillVersionPointers)
+        .set({
+          evolutionFrozenAt: null,
+          evolutionFrozenUntil: null,
+          evolutionFrozenReason: null,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(skillVersionPointers.workspaceId, workspaceId),
+            eq(skillVersionPointers.graphId, graphId),
+            eq(skillVersionPointers.nodeId, nodeId),
+            eq(skillVersionPointers.activeVersionId, versionId),
+          ),
+        )
+        .returning({ nodeId: skillVersionPointers.nodeId });
+      if (cleared.length > 0) unfrozen = true;
+    }
+  }
+  return { expiredProposalIds, cancelledTrialIds, unfrozen };
+}
+
+export interface VersionStatusSnapshot {
+  id: string;
+  nodeId: string;
+  status: SkillVersionStatus;
+  origin: SkillVersionOrigin;
+  activatedAt: Date | null;
+  retiredAt: Date | null;
+}
+
+async function snapshotNodeVersionRows(
+  deps: Dependencies,
+  workspaceId: string,
+  graphId: string,
+  nodeId: string,
+): Promise<VersionStatusSnapshot[]> {
+  const rows = await deps.db
+    .select()
+    .from(skillVersions)
+    .where(
+      and(
+        eq(skillVersions.workspaceId, workspaceId),
+        eq(skillVersions.graphId, graphId),
+        eq(skillVersions.nodeId, nodeId),
+      ),
+    );
+  return rows.map((row) => ({
+    id: row.id,
+    nodeId,
+    status: row.status,
+    origin: row.origin,
+    activatedAt: row.activatedAt ?? null,
+    retiredAt: row.retiredAt ?? null,
+  }));
+}
+
+/**
+ * Restore version rows to snapshots without tripping the single-active partial unique index: per
+ * node, first demote every snapshot-non-active row, then activate AT MOST ONE snapshot-active row
+ * (preferring `preferredActiveId` when it belongs to that node), downgrading any other snapshot-
+ * active rows to `retired`. Per-step failures are collected and re-thrown as an `AggregateError`
+ * (never silently swallowed).
+ */
+export async function restoreVersionSnapshots(
+  deps: Dependencies,
+  snapshots: VersionStatusSnapshot[],
+  preferredActiveId: string | null,
+  context: string,
+): Promise<void> {
+  const errors: unknown[] = [];
+  const groups = new Map<string, VersionStatusSnapshot[]>();
+  for (const snapshot of snapshots) {
+    const group = groups.get(snapshot.nodeId);
+    if (group === undefined) groups.set(snapshot.nodeId, [snapshot]);
+    else group.push(snapshot);
+  }
+  try {
+    for (const group of groups.values()) {
+      const activeSnapshots = group.filter((snapshot) => snapshot.status === 'active');
+      const chosenActiveId =
+        preferredActiveId !== null && activeSnapshots.some((snapshot) => snapshot.id === preferredActiveId)
+          ? preferredActiveId
+          : (activeSnapshots[0]?.id ?? null);
+      for (const snapshot of group) {
+        if (snapshot.status === 'active') continue;
+        try {
+          await deps.db
+            .update(skillVersions)
+            .set({
+              status: snapshot.status,
+              origin: snapshot.origin,
+              activatedAt: snapshot.activatedAt,
+              retiredAt: snapshot.retiredAt,
+            })
+            .where(eq(skillVersions.id, snapshot.id));
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      for (const snapshot of activeSnapshots) {
+        const status: SkillVersionStatus = snapshot.id === chosenActiveId ? 'active' : 'retired';
+        try {
+          await deps.db
+            .update(skillVersions)
+            .set({
+              status,
+              origin: snapshot.origin,
+              activatedAt: snapshot.activatedAt,
+              retiredAt: snapshot.retiredAt,
+            })
+            .where(eq(skillVersions.id, snapshot.id));
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    }
+  } catch (error) {
+    errors.push(error);
+  }
+  if (errors.length > 0) {
+    throw new AggregateError(errors, `restoreVersionSnapshots failed (${context})`);
+  }
+}
+
+/**
+ * Issue #146 R2: single-point guarded active switch shared by promote / rollback / sync / heal.
+ *
+ * Snapshots the node's version rows, then (1) demotes the previous active, (2) retires any other
+ * active row, (3) activates the target requiring an exact `returning` hit, (4) re-checks exactly one
+ * `active` row equals the target. On any failure it restores the snapshot (two-pass, guarded) and
+ * re-throws; the caller is responsible for compensating the pointer. Returns a `revert()` closure
+ * so a LATER failure (e.g. the draft save) can restore the same snapshot.
+ */
+export async function switchActiveVersionGuarded(
+  deps: Dependencies,
+  params: {
+    workspaceId: string;
+    graphId: string;
+    nodeId: string;
+    targetVersionId: string;
+    demotePreviousTo: 'retired' | 'rolled_back';
+    previousActiveId?: string | null;
+    epochGuard: ReturnType<typeof pointerEpochCondition>;
+    now: Date;
+  },
+): Promise<{ revert: () => Promise<void>; row: SkillVersionRow }> {
+  const { workspaceId, graphId, nodeId, targetVersionId, now } = params;
+  const snapshots = await snapshotNodeVersionRows(deps, workspaceId, graphId, nodeId);
+  const revert = (): Promise<void> =>
+    restoreVersionSnapshots(deps, snapshots, params.previousActiveId ?? null, `switch:${nodeId}`);
+  try {
+    if (params.previousActiveId && params.previousActiveId !== targetVersionId) {
+      await deps.db
+        .update(skillVersions)
+        .set(
+          params.demotePreviousTo === 'rolled_back'
+            ? { status: 'rolled_back' }
+            : { status: 'retired', retiredAt: now },
+        )
+        .where(
+          and(eq(skillVersions.id, params.previousActiveId), params.epochGuard),
+        );
+    }
+    await deps.db
+      .update(skillVersions)
+      .set({ status: 'retired', retiredAt: now })
+      .where(
+        and(
+          eq(skillVersions.workspaceId, workspaceId),
+          eq(skillVersions.graphId, graphId),
+          eq(skillVersions.nodeId, nodeId),
+          eq(skillVersions.status, 'active'),
+          ne(skillVersions.id, targetVersionId),
+          params.epochGuard,
+        ),
+      );
+    const activated = await deps.db
+      .update(skillVersions)
+      .set({ status: 'active', activatedAt: now, retiredAt: null })
+      .where(and(eq(skillVersions.id, targetVersionId), params.epochGuard))
+      .returning({ id: skillVersions.id });
+    if (activated.length !== 1) {
+      throw new SkillVersionPointerConflictError('版本激活写回未命中目标行（并发指针冲突）');
+    }
+    const actives = await deps.db
+      .select({ id: skillVersions.id })
+      .from(skillVersions)
+      .where(
+        and(
+          eq(skillVersions.workspaceId, workspaceId),
+          eq(skillVersions.graphId, graphId),
+          eq(skillVersions.nodeId, nodeId),
+          eq(skillVersions.status, 'active'),
+        ),
+      );
+    if (actives.length !== 1 || actives[0]?.id !== targetVersionId) {
+      throw new SkillVersionPointerConflictError('版本激活后唯一 active 校验失败');
+    }
+    const row = await loadSkillVersionRow(deps.db, workspaceId, targetVersionId);
+    if (row === null) {
+      throw new SkillVersionPointerConflictError('版本激活后读取目标行失败');
+    }
+    return { revert, row };
+  } catch (error) {
+    try {
+      await revert();
+    } catch (revertError) {
+      throw new AggregateError([error, revertError], '版本切换失败且回滚快照也失败');
+    }
+    throw error;
+  }
 }
 
 /**
@@ -676,6 +1002,8 @@ export interface RegisterVersionCandidateInput {
   baseSkillVersion?: string;
   /** Draft node used to derive the exact variant override identity without an extra load. */
   node?: StepNode;
+  /** Where this version came from (Issue #146). Defaults to `auto_evolution`. */
+  origin?: SkillVersionOrigin;
   /** Internal callers (restore/rollback preparation) may register a historical stable row. */
   status?: SkillVersionStatus;
   /** Internal preparation rows (pre-A3 historical targets) do not emit a registered event. */
@@ -726,6 +1054,7 @@ export async function registerVersionCandidate(
       nodeId: input.nodeId,
       contentHash,
       status: input.status ?? 'candidate',
+      origin: input.origin ?? 'auto_evolution',
       skillId: input.skillId ?? node?.skillRef?.skillId ?? null,
       baseSkillVersion: input.baseSkillVersion ?? node?.skillRef?.skillVersion ?? null,
       variant,
@@ -774,7 +1103,29 @@ export async function registerVersionCandidate(
   if (row === undefined) {
     throw new Error(`failed to load existing skill version for content hash ${contentHash}`);
   }
-  return { version: row, inserted: false };
+  // Issue #146 P1: reconcile the source `origin` when a content-addressed row is reused.
+  // A user explicitly re-applying content identical to an existing auto/observed version must
+  // promote that row to a manual baseline (otherwise auto-rollback could revert the user's own
+  // action); conversely an `auto_evolution` reuse must never downgrade a user baseline.
+  const requestedOrigin = input.origin ?? 'auto_evolution';
+  const USER_ORIGINS: ReadonlySet<SkillVersionOrigin> = new Set([
+    'step_edit',
+    'step_fix',
+    'manual_edit',
+  ]);
+  let finalRow = row;
+  if (
+    USER_ORIGINS.has(requestedOrigin) &&
+    (row.origin === 'auto_evolution' || row.origin === 'observed_unattributed')
+  ) {
+    const updated = await deps.db
+      .update(skillVersions)
+      .set({ origin: requestedOrigin })
+      .where(eq(skillVersions.id, row.id))
+      .returning();
+    finalRow = updated[0] ?? row;
+  }
+  return { version: finalRow, inserted: false };
 }
 
 /**
@@ -995,6 +1346,18 @@ export interface PromoteVersionParams {
   /** Preloaded draft node + revision (used by accept to keep its load/CAS sequence). */
   node?: StepNode;
   draftRevision?: number;
+  /**
+   * Issue #146 R2: tune the post-promotion linkage. `accept` (adopting another auto candidate)
+   * must not cancel the adopted version's OWN trial nor mark others `superseded_by_user_edit`, so
+   * it passes `excludeTrialVersionId` + a neutral `expiredReason`.
+   */
+  landingLinkage?: {
+    supersedeProposals?: boolean;
+    cancelTrials?: boolean;
+    liftFreeze?: boolean;
+    expiredReason?: string;
+    excludeTrialVersionId?: string;
+  };
 }
 
 export interface VersionStateMutationResult {
@@ -1006,6 +1369,8 @@ export interface VersionStateMutationResult {
   fromVersionId?: string | null;
   toVersionId?: string;
   epoch?: number;
+  /** Issue #146: linkage summary when a manual promotion lands a new active baseline. */
+  applySummary?: SkillVariantApplySummary;
 }
 
 export async function promoteVersion(
@@ -1152,6 +1517,43 @@ export async function promoteVersion(
     });
   }
 
+  const now2 = new Date();
+  const epochGuard = pointerEpochCondition(
+    workspaceId,
+    row.graphId,
+    row.nodeId,
+    cas.row.epoch,
+    row.id,
+  );
+  // Issue #146 R2 P0: switch the active row BEFORE persisting the draft, with `returning` + exact
+  // snapshot compensation. A status-write failure here reverts pointer+statuses to the pre-call
+  // state (no fork, no pointer→non-active, no missing/double active); the draft is only written
+  // once the version state is consistent.
+  let switched: { revert: () => Promise<void>; row: SkillVersionRow };
+  try {
+    switched = await switchActiveVersionGuarded(deps, {
+      workspaceId,
+      graphId: row.graphId,
+      nodeId: row.nodeId,
+      targetVersionId: row.id,
+      demotePreviousTo: 'retired',
+      previousActiveId: cas.previousActiveVersionId,
+      epochGuard,
+      now: now2,
+    });
+  } catch (error) {
+    await compensatePointer(deps.db, {
+      workspaceId,
+      graphId: row.graphId,
+      nodeId: row.nodeId,
+      reservedActiveVersionId: row.id,
+      reservedEpoch: cas.row.epoch,
+      previousPointer: cas.previousPointer,
+      now: new Date(),
+    });
+    throw error;
+  }
+
   let applied: MutateWorkbenchResponse & { revision: number };
   try {
     const result = await mutateDraft(deps, {
@@ -1167,12 +1569,19 @@ export async function promoteVersion(
         },
       ],
       label: params.label ?? 'skill version promote',
+      skipVariantSync: true,
     });
     if (result.revision === undefined) {
       throw new Error('mutateDraft did not return a revision');
     }
     applied = { ...result, revision: result.revision };
   } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      await switched.revert();
+    } catch (revertError) {
+      cleanupErrors.push(revertError);
+    }
     await compensatePointer(deps.db, {
       workspaceId,
       graphId: row.graphId,
@@ -1182,43 +1591,13 @@ export async function promoteVersion(
       previousPointer: cas.previousPointer,
       now: new Date(),
     });
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], 'promote: 草案保存失败且状态回滚不完整');
+    }
     throw error;
   }
 
-  const now2 = new Date();
-  const epochGuard = pointerEpochCondition(
-    workspaceId,
-    row.graphId,
-    row.nodeId,
-    cas.row.epoch,
-    row.id,
-  );
-  const updated = await deps.db
-    .update(skillVersions)
-    .set({ status: 'active', activatedAt: now2, retiredAt: null })
-    .where(and(eq(skillVersions.id, row.id), epochGuard))
-    .returning();
-  let updatedRow = updated[0];
-  if (updatedRow === undefined) {
-    const latest = await loadSkillVersionRow(deps.db, workspaceId, row.id);
-    if (latest === null || latest.status !== 'active') {
-      throw new SkillVersionPointerConflictError('版本晋升状态写回未生效（并发指针冲突）');
-    }
-    updatedRow = latest;
-  }
-  await deps.db
-    .update(skillVersions)
-    .set({ status: 'retired', retiredAt: now2 })
-    .where(
-      and(
-        eq(skillVersions.workspaceId, workspaceId),
-        eq(skillVersions.graphId, row.graphId),
-        eq(skillVersions.nodeId, row.nodeId),
-        eq(skillVersions.status, 'active'),
-        ne(skillVersions.id, row.id),
-        epochGuard,
-      ),
-    );
+  const updatedRow = switched.row;
 
   await recordSkillVersionEventIdempotent(deps.db, {
     id: `sve:promoted:${row.graphId}:${row.nodeId}:${row.id}:${cas.previousActiveVersionId ?? ''}`,
@@ -1234,6 +1613,31 @@ export async function promoteVersion(
     detail: { ...(params.detail ?? {}) },
   });
 
+  // Issue #146: a manual promotion lands a fresh baseline → expire stale auto proposals, cancel
+  // in-flight trials and lift any auto-rollback freeze, reporting the ids for the response.
+  const manualLanding = (params.actor ?? 'manual') !== 'auto';
+  const landing = params.landingLinkage ?? {};
+  const linkage = manualLanding
+    ? await applyManualActivationLinkage(deps, {
+        workspaceId,
+        graphId: row.graphId,
+        nodeId: row.nodeId,
+        versionId: row.id,
+        now: now2,
+        ...(landing.supersedeProposals === undefined
+          ? {}
+          : { supersedeProposals: landing.supersedeProposals }),
+        ...(landing.cancelTrials === undefined ? {} : { cancelTrials: landing.cancelTrials }),
+        ...(landing.liftFreeze === undefined ? {} : { liftFreeze: landing.liftFreeze }),
+        ...(landing.expiredReason === undefined
+          ? {}
+          : { expiredReason: landing.expiredReason }),
+        ...(landing.excludeTrialVersionId === undefined
+          ? {}
+          : { excludeTrialVersionId: landing.excludeTrialVersionId }),
+      })
+    : { expiredProposalIds: [], cancelledTrialIds: [], unfrozen: false };
+
   return {
     changed: true,
     version: toSkillVersionView(updatedRow),
@@ -1243,6 +1647,12 @@ export async function promoteVersion(
     fromVersionId: cas.previousActiveVersionId,
     toVersionId: row.id,
     epoch: cas.row.epoch,
+    applySummary: {
+      newActiveVersionId: row.id,
+      expiredProposalIds: linkage.expiredProposalIds,
+      cancelledTrialIds: linkage.cancelledTrialIds,
+      unfrozen: linkage.unfrozen,
+    },
   };
 }
 
@@ -1442,6 +1852,7 @@ export async function retireVersion(
       baseRevision: draft.revision,
       mutations: [mutation],
       label: params.label ?? 'skill version retire',
+      skipVariantSync: true,
     });
     if (result.revision === undefined) throw new Error('mutateDraft did not return a revision');
     applied = { ...result, revision: result.revision };
@@ -1554,6 +1965,10 @@ export interface RollbackToVersionParams {
   freeze?: boolean;
   now?: Date;
   detail?: Record<string, unknown>;
+  /** Issue #146 R2: keep the adopted version's own trial alive when accepting a candidate. */
+  excludeTrialVersionId?: string;
+  /** Issue #146 R2: reason stamped on superseded pending proposals (default `superseded_by_user_edit`). */
+  expiredReason?: string;
   /** The active version known to the caller when no pointer row exists yet (Wave 1 fallback). */
   fromVersionId?: string | null;
 }
@@ -1567,6 +1982,8 @@ export interface RollbackToVersionResult {
   fromVersionId?: string | null;
   toVersionId?: string;
   epoch?: number;
+  /** Issue #146: linkage summary when a manual rollback lands a new active baseline. */
+  applySummary?: SkillVariantApplySummary;
 }
 
 export async function rollbackToVersion(
@@ -1658,6 +2075,43 @@ export async function rollbackToVersion(
     throw new SkillVersionPointerConflictError('版本回滚指针 CAS 失败');
   }
 
+  const now2 = params.now ?? new Date();
+  const previousActive = cas.previousActiveVersionId ?? params.fromVersionId ?? null;
+  const epochGuard = pointerEpochCondition(
+    workspaceId,
+    params.graphId,
+    params.nodeId,
+    cas.row.epoch,
+    row.id,
+  );
+  // Issue #146 R2 P0: switch the active row BEFORE persisting the draft, with `returning` + exact
+  // snapshot compensation, so a status-write failure reverts pointer+statuses to the pre-call
+  // state rather than leaving the pointer on a non-active row or a missing/double active row.
+  let switched: { revert: () => Promise<void>; row: SkillVersionRow };
+  try {
+    switched = await switchActiveVersionGuarded(deps, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: params.nodeId,
+      targetVersionId: row.id,
+      demotePreviousTo: 'rolled_back',
+      previousActiveId: previousActive,
+      epochGuard,
+      now: now2,
+    });
+  } catch (error) {
+    await compensatePointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: params.nodeId,
+      reservedActiveVersionId: row.id,
+      reservedEpoch: cas.row.epoch,
+      previousPointer: cas.previousPointer,
+      now: new Date(),
+    });
+    throw error;
+  }
+
   let applied: MutateWorkbenchResponse & { revision: number };
   try {
     const result = await mutateDraft(deps, {
@@ -1675,10 +2129,17 @@ export async function rollbackToVersion(
       label:
         params.label ??
         (params.actor === 'auto' ? 'skill auto rollback' : 'skill version rollback'),
+      skipVariantSync: true,
     });
     if (result.revision === undefined) throw new Error('mutateDraft did not return a revision');
     applied = { ...result, revision: result.revision };
   } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      await switched.revert();
+    } catch (revertError) {
+      cleanupErrors.push(revertError);
+    }
     await compensatePointer(deps.db, {
       workspaceId,
       graphId: params.graphId,
@@ -1688,59 +2149,13 @@ export async function rollbackToVersion(
       previousPointer: cas.previousPointer,
       now: new Date(),
     });
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], 'rollback: 草案保存失败且状态回滚不完整');
+    }
     throw error;
   }
 
-  const now2 = params.now ?? new Date();
-  const previousActive = cas.previousActiveVersionId ?? params.fromVersionId ?? null;
-  const epochGuard = pointerEpochCondition(
-    workspaceId,
-    params.graphId,
-    params.nodeId,
-    cas.row.epoch,
-    row.id,
-  );
-  if (previousActive !== null && previousActive !== row.id) {
-    await deps.db
-      .update(skillVersions)
-      .set({ status: 'rolled_back' })
-      .where(
-        and(
-          eq(skillVersions.workspaceId, workspaceId),
-          eq(skillVersions.graphId, params.graphId),
-          eq(skillVersions.nodeId, params.nodeId),
-          eq(skillVersions.id, previousActive),
-          epochGuard,
-        ),
-      );
-  }
-  const updated = await deps.db
-    .update(skillVersions)
-    .set({ status: 'active', activatedAt: now2, retiredAt: null })
-    .where(and(eq(skillVersions.id, row.id), epochGuard))
-    .returning();
-  let updatedRow = updated[0];
-  if (updatedRow === undefined) {
-    const latest = await loadSkillVersionRow(deps.db, workspaceId, row.id);
-    if (latest === null || latest.status !== 'active') {
-      throw new SkillVersionPointerConflictError('版本回滚状态写回未生效（并发指针冲突）');
-    }
-    updatedRow = latest;
-  }
-  // At most one active row per node: a compensation may have resurrected an older active row.
-  await deps.db
-    .update(skillVersions)
-    .set({ status: 'retired', retiredAt: now2 })
-    .where(
-      and(
-        eq(skillVersions.workspaceId, workspaceId),
-        eq(skillVersions.graphId, params.graphId),
-        eq(skillVersions.nodeId, params.nodeId),
-        eq(skillVersions.status, 'active'),
-        ne(skillVersions.id, row.id),
-        epochGuard,
-      ),
-    );
+  const updatedRow = switched.row;
 
   const eventVersionId = previousActive ?? row.id;
   const baseRollbackEventId = skillVersionRollbackEventId({
@@ -1781,6 +2196,23 @@ export async function rollbackToVersion(
       );
   }
 
+  // Issue #146: a manual rollback lands a fresh baseline → expire stale auto proposals, cancel
+  // in-flight trials and lift any freeze. Auto rollback keeps its freeze and touches none.
+  const manualLanding = params.actor === 'manual' && freeze !== true;
+  const linkage = manualLanding
+    ? await applyManualActivationLinkage(deps, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: params.nodeId,
+        versionId: row.id,
+        now: now2,
+        ...(params.excludeTrialVersionId === undefined
+          ? {}
+          : { excludeTrialVersionId: params.excludeTrialVersionId }),
+        ...(params.expiredReason === undefined ? {} : { expiredReason: params.expiredReason }),
+      })
+    : { expiredProposalIds: [], cancelledTrialIds: [], unfrozen: false };
+
   return {
     changed: true,
     version: toSkillVersionView(updatedRow),
@@ -1790,7 +2222,997 @@ export async function rollbackToVersion(
     fromVersionId: previousActive,
     toVersionId: row.id,
     epoch: cas.row.epoch,
+    applySummary: {
+      newActiveVersionId: row.id,
+      expiredProposalIds: linkage.expiredProposalIds,
+      cancelledTrialIds: linkage.cancelledTrialIds,
+      unfrozen: linkage.unfrozen,
+    },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Issue #146 unified "apply skill variant" domain service
+// ---------------------------------------------------------------------------
+
+export interface VariantApplyTarget {
+  nodeId: string;
+  /** The variant package the node body should hold after the apply. */
+  variant: SkillVariantPackage;
+  /** Precomputed override hash, when the caller already has it. */
+  contentHash?: string;
+  /** The pre-apply draft node (used to derive the override hash). */
+  node?: StepNode;
+  summary?: string;
+  sourceProposalId?: string;
+}
+
+export interface ApplyVariantsWithPointerParams {
+  workspaceId?: string;
+  graphId: string;
+  /** Explicit source origin for every registered version. */
+  origin: SkillVersionOrigin;
+  targets: VariantApplyTarget[];
+  label?: string;
+  actor?: 'auto' | 'manual';
+  detail?: Record<string, unknown>;
+  now?: Date;
+  /** Performs the actual draft save (and any post-save promotions). Throw to trigger compensation. */
+  saveDraft: () => Promise<void>;
+}
+
+export interface ApplyVariantsWithPointerResult {
+  applySummary?: SkillVariantApplySummary;
+}
+
+/**
+ * The unified two-phase "apply a skill variant to active" protocol (Issue #146).
+ *
+ * For every target: register/reuse the immutable content-addressed version with the explicit
+ * origin and `parent=prevActiveId`, reserve the pointer CAS (epoch + prevActiveId), then run
+ * the caller's draft save. On any failure the exact reservation (`epoch + prevActiveId`) is
+ * compensated — never a double `active` nor a dirty pointer is left behind. On success it
+ * batch-links the node: old `active→retired`, same-node pending `auto_evolution` proposals
+ * → `superseded` (reason `superseded_by_user_edit`), in-flight trials → `cancelled`, stale
+ * `trial`/`canary` versions retired, and any auto-rollback freeze atomically lifted — returning
+ * a {@link SkillVariantApplySummary}.
+ */
+export async function applyVariantsWithPointer(
+  deps: Dependencies,
+  params: ApplyVariantsWithPointerParams,
+): Promise<ApplyVariantsWithPointerResult> {
+  const workspaceId = params.workspaceId ?? deps.config.workspaceId;
+  const now = params.now ?? new Date();
+  if (params.targets.length === 0) {
+    await params.saveDraft();
+    return {};
+  }
+
+  interface Prepared {
+    target: VariantApplyTarget;
+    node: StepNode;
+    versionId: string;
+    contentHash: string;
+    prevActiveId: string | null;
+    pointerBefore: SkillVersionPointerRow | null;
+    alreadyActive: boolean;
+  }
+  interface Reservation extends Prepared {
+    reservedEpoch: number;
+    previousPointer: SkillVersionPointerRow | null;
+  }
+
+  // Phase 1 — prepare only: register/reuse the immutable row (reconciling its `origin`) and read
+  // the current pointer. NO row status and NO pointer is touched here, so an early failure
+  // leaves absolutely nothing behind.
+  const prepared: Prepared[] = [];
+  // `registerVersionCandidate` may reconcile a reused row's `origin` (auto/observed → manual). If
+  // any later phase fails, restore the pre-registration origin so a rejected apply does not
+  // permanently relabel the existing row (P1-1).
+  const originReverts: Array<{ id: string; origin: SkillVersionOrigin }> = [];
+  const restoreOrigins = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    for (const revert of originReverts) {
+      try {
+        await deps.db
+          .update(skillVersions)
+          .set({ origin: revert.origin })
+          .where(eq(skillVersions.id, revert.id));
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'restoreOrigins incomplete');
+    }
+  };
+  // P1-1 (R3): the prepare loop can partially reconcile a reused row's `origin` before a later
+  // target throws (missing node / hash / register failure). Wrap it so any error first restores
+  // the origins already mutated, aggregating a restore failure with the original error.
+  try {
+  for (const target of params.targets) {
+    const node =
+      target.node ??
+      requireStepNode(
+        (await deps.workbench.load(workspaceId, params.graphId))!.graph,
+        target.nodeId,
+      );
+    let contentHash = target.contentHash;
+    if (contentHash === undefined) {
+      if (node.skillRef === undefined) {
+        throw new Error(`cannot derive content hash for variant on node "${target.nodeId}"`);
+      }
+      contentHash = skillVariantHash(buildSkillVariantOverride(node, target.variant));
+    }
+    const pointerBefore = await loadSkillVersionPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: target.nodeId,
+    });
+    const prevActiveId = pointerBefore?.activeVersionId ?? null;
+    const existingBefore = await loadSkillVersionRow(
+      deps.db,
+      workspaceId,
+      computeSkillVersionId(params.graphId, target.nodeId, contentHash),
+    );
+    // Register/reuse with the explicit origin. Even when the pointer already targets this row
+    // (alreadyActive), registering reconciles `origin` (auto/observed → manual) without moving it.
+    const registered = await registerVersionCandidate(deps, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: target.nodeId,
+      variant: target.variant,
+      contentHash,
+      node,
+      origin: params.origin,
+      status: 'candidate',
+      ...(prevActiveId === null ? {} : { parentVersionId: prevActiveId }),
+      ...(target.summary === undefined ? {} : { summary: target.summary }),
+      ...(target.sourceProposalId === undefined
+        ? {}
+        : { sourceProposalId: target.sourceProposalId }),
+      now,
+    });
+    const versionId = registered.version.id;
+    if (existingBefore !== null && existingBefore.origin !== registered.version.origin) {
+      originReverts.push({ id: versionId, origin: existingBefore.origin });
+    }
+    prepared.push({
+      target: { ...target, node, contentHash },
+      node,
+      versionId,
+      contentHash,
+      prevActiveId,
+      pointerBefore,
+      alreadyActive: prevActiveId === versionId,
+    });
+  }
+  } catch (error) {
+    try {
+      await restoreOrigins();
+    } catch (restoreError) {
+      throw new AggregateError([error, restoreError], 'apply prepare failed and origin restore failed');
+    }
+    throw error;
+  }
+
+  // Phase 2 — reserve the pointer CAS for every target that is not already the active row.
+  const reservations: Reservation[] = [];
+  const compensateAll = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    for (const reservation of reservations) {
+      try {
+        await compensatePointer(
+          deps.db,
+          {
+            workspaceId,
+            graphId: params.graphId,
+            nodeId: reservation.target.nodeId,
+            reservedActiveVersionId: reservation.versionId,
+            reservedEpoch: reservation.reservedEpoch,
+            previousPointer: reservation.previousPointer,
+            now: new Date(),
+          },
+          { throwOnError: true },
+        );
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'compensateAll incomplete');
+    }
+  };
+  for (const item of prepared) {
+    if (item.alreadyActive) continue;
+    const cas = await casPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: item.target.nodeId,
+      newActiveVersionId: item.versionId,
+      expectedEpoch: item.pointerBefore?.epoch ?? 0,
+      expectedActiveVersionId: item.prevActiveId,
+      now,
+    });
+    if (cas === null) {
+      const cleanupErrors: unknown[] = [];
+      try {
+        await compensateAll();
+      } catch (compensateError) {
+        cleanupErrors.push(compensateError);
+      }
+      try {
+        await restoreOrigins();
+      } catch (originError) {
+        cleanupErrors.push(originError);
+      }
+      const latest = await loadSkillVersionPointer(deps.db, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: item.target.nodeId,
+      });
+      const conflict = new SkillVersionPointerConflictError(
+        '技能变体应用时指针 CAS 失败（epoch 或 active 已变化）',
+        {
+          ...(latest === null
+            ? {}
+            : { actualEpoch: latest.epoch, actualActiveVersionId: latest.activeVersionId ?? null }),
+        },
+      );
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([conflict, ...cleanupErrors], 'apply CAS failed and rollback incomplete');
+      }
+      throw conflict;
+    }
+    reservations.push({
+      ...item,
+      reservedEpoch: cas.row.epoch,
+      previousPointer: cas.previousPointer,
+    });
+  }
+
+  // Phase 3 — linkage. Every row/proposal/trial/freeze we mutate is snapshotted first, so a
+  // failure here rewinds every changed status exactly (no half-linked state) and then
+  // compensates the reserved pointers. Retire-before-activate respects the single-active
+  // partial unique index (`skill_versions_active_node_idx`), so "two active rows" never commits.
+  type VersionStatus = (typeof skillVersions.$inferSelect)['status'];
+  type TrialStatus = (typeof skillVersionTrials.$inferSelect)['status'];
+  const versionReverts: Array<{
+    id: string;
+    nodeId: string;
+    status: VersionStatus;
+    origin: SkillVersionOrigin;
+    activatedAt: Date | null;
+    retiredAt: Date | null;
+  }> = [];
+  const proposalReverts: string[] = [];
+  const trialReverts: Array<{ id: string; status: TrialStatus; finishedAt: Date | null }> = [];
+  const expiredProposalIds: string[] = [];
+  const cancelledTrialIds: string[] = [];
+  let unfrozen = false;
+  let newActiveVersionId: string | undefined;
+
+  const restoreLinkage = async (): Promise<void> => {
+    // Restore every mutated row through the shared, per-node, single-active-safe snapshot restore,
+    // then rewind proposals/trials. Each part is attempted even if an earlier one fails, and any
+    // failure is aggregated and re-thrown (never silently swallowed). Freeze restoration is left
+    // to `compensatePointer`, which reverts the reserved pointer epoch/active together with its
+    // freeze fields — so it never blindly overwrites a concurrent writer.
+    const errors: unknown[] = [];
+    try {
+      await restoreVersionSnapshots(
+        deps,
+        versionReverts.map((row) => ({
+          id: row.id,
+          nodeId: row.nodeId,
+          status: row.status,
+          origin: row.origin,
+          activatedAt: row.activatedAt,
+          retiredAt: row.retiredAt,
+        })),
+        null,
+        `apply:${params.graphId}`,
+      );
+    } catch (error) {
+      errors.push(error);
+    }
+    for (const id of proposalReverts) {
+      try {
+        await deps.db
+          .update(skillEvolutionProposals)
+          .set({ status: 'pending', expiredReason: null })
+          .where(eq(skillEvolutionProposals.id, id));
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    for (const row of trialReverts) {
+      try {
+        await deps.db
+          .update(skillVersionTrials)
+          .set({ status: row.status, finishedAt: row.finishedAt })
+          .where(eq(skillVersionTrials.id, row.id));
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, 'restoreLinkage incomplete');
+    }
+  };
+
+  const snapshotNodes = new Set<string>();
+  try {
+    for (const reservation of reservations) {
+      const { target, versionId, prevActiveId, reservedEpoch } = reservation;
+      newActiveVersionId = newActiveVersionId ?? versionId;
+      // Fail closed if a concurrent writer already moved the pointer away from our reservation.
+      const pointerNow = await loadSkillVersionPointer(deps.db, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: target.nodeId,
+      });
+      if (
+        pointerNow === null ||
+        pointerNow.epoch !== reservedEpoch ||
+        (pointerNow.activeVersionId ?? null) !== versionId
+      ) {
+        throw new SkillVersionPointerConflictError('技能变体联动前指针已被并发改写');
+      }
+      const epochGuard = pointerEpochCondition(
+        workspaceId,
+        params.graphId,
+        target.nodeId,
+        reservedEpoch,
+        versionId,
+      );
+
+      if (!snapshotNodes.has(target.nodeId)) {
+        snapshotNodes.add(target.nodeId);
+        const rows = await deps.db
+          .select()
+          .from(skillVersions)
+          .where(
+            and(
+              eq(skillVersions.workspaceId, workspaceId),
+              eq(skillVersions.graphId, params.graphId),
+              eq(skillVersions.nodeId, target.nodeId),
+            ),
+          );
+        for (const row of rows) {
+          versionReverts.push({
+            id: row.id,
+            nodeId: target.nodeId,
+            status: row.status,
+            origin: row.origin,
+            activatedAt: row.activatedAt ?? null,
+            retiredAt: row.retiredAt ?? null,
+          });
+        }
+      }
+
+      const pendingAuto = await deps.db
+        .select({ id: skillEvolutionProposals.id })
+        .from(skillEvolutionProposals)
+        .where(
+          and(
+            eq(skillEvolutionProposals.workspaceId, workspaceId),
+            eq(skillEvolutionProposals.graphId, params.graphId),
+            eq(skillEvolutionProposals.nodeId, target.nodeId),
+            eq(skillEvolutionProposals.status, 'pending'),
+            eq(skillEvolutionProposals.origin, 'auto_evolution'),
+          ),
+        );
+      const runningTrials = await deps.db
+        .select({
+          id: skillVersionTrials.id,
+          status: skillVersionTrials.status,
+          finishedAt: skillVersionTrials.finishedAt,
+        })
+        .from(skillVersionTrials)
+        .where(
+          and(
+            eq(skillVersionTrials.workspaceId, workspaceId),
+            eq(skillVersionTrials.graphId, params.graphId),
+            eq(skillVersionTrials.nodeId, target.nodeId),
+            inArray(skillVersionTrials.status, ['pending', 'running']),
+          ),
+        );
+      const hasFreeze =
+        (pointerNow.evolutionFrozenAt !== null && pointerNow.evolutionFrozenAt !== undefined) ||
+        (pointerNow.evolutionFrozenReason !== null &&
+          pointerNow.evolutionFrozenReason !== undefined);
+
+      // 1) Retire the previous active row first (explicit, whatever its legacy status was).
+      if (prevActiveId !== null && prevActiveId !== versionId) {
+        await deps.db
+          .update(skillVersions)
+          .set({ status: 'retired', retiredAt: now })
+          .where(and(eq(skillVersions.id, prevActiveId), epochGuard));
+      }
+      // 2) Retire any other still-active row (defensive against pre-existing duplicates).
+      await deps.db
+        .update(skillVersions)
+        .set({ status: 'retired', retiredAt: now })
+        .where(
+          and(
+            eq(skillVersions.workspaceId, workspaceId),
+            eq(skillVersions.graphId, params.graphId),
+            eq(skillVersions.nodeId, target.nodeId),
+            eq(skillVersions.status, 'active'),
+            ne(skillVersions.id, versionId),
+            epochGuard,
+          ),
+        );
+      // 3) Retire stale in-flight trial/canary version rows (the new baseline supersedes them).
+      await deps.db
+        .update(skillVersions)
+        .set({ status: 'retired', retiredAt: now })
+        .where(
+          and(
+            eq(skillVersions.workspaceId, workspaceId),
+            eq(skillVersions.graphId, params.graphId),
+            eq(skillVersions.nodeId, target.nodeId),
+            inArray(skillVersions.status, ['trial', 'canary']),
+          ),
+        );
+      // 4) NOW activate the target: no other `active` row remains on the node, so the partial
+      //    unique index cannot trip. A zero-row update means our reservation was superseded.
+      const activated = await deps.db
+        .update(skillVersions)
+        .set({ status: 'active', activatedAt: now, retiredAt: null })
+        .where(and(eq(skillVersions.id, versionId), epochGuard))
+        .returning({ id: skillVersions.id });
+      if (activated.length === 0) {
+        throw new SkillVersionPointerConflictError(
+          '技能变体激活状态写回失败（并发指针冲突）',
+        );
+      }
+      // 5) Expire same-node pending `auto_evolution` proposals (superseded by a user edit).
+      if (pendingAuto.length > 0) {
+        await deps.db
+          .update(skillEvolutionProposals)
+          .set({ status: 'superseded', expiredReason: 'superseded_by_user_edit' })
+          .where(
+            and(
+              eq(skillEvolutionProposals.workspaceId, workspaceId),
+              eq(skillEvolutionProposals.graphId, params.graphId),
+              eq(skillEvolutionProposals.nodeId, target.nodeId),
+              eq(skillEvolutionProposals.status, 'pending'),
+              eq(skillEvolutionProposals.origin, 'auto_evolution'),
+            ),
+          );
+        for (const row of pendingAuto) {
+          expiredProposalIds.push(row.id);
+          proposalReverts.push(row.id);
+        }
+      }
+      // 6) Cancel in-flight trials (their candidate baseline is stale).
+      if (runningTrials.length > 0) {
+        await deps.db
+          .update(skillVersionTrials)
+          .set({ status: 'cancelled', finishedAt: now })
+          .where(
+            and(
+              eq(skillVersionTrials.workspaceId, workspaceId),
+              eq(skillVersionTrials.graphId, params.graphId),
+              eq(skillVersionTrials.nodeId, target.nodeId),
+              inArray(skillVersionTrials.status, ['pending', 'running']),
+            ),
+          );
+        for (const row of runningTrials) {
+          cancelledTrialIds.push(row.id);
+          trialReverts.push({
+            id: row.id,
+            status: row.status,
+            finishedAt: row.finishedAt ?? null,
+          });
+        }
+      }
+      // 7) Atomically lift any auto-rollback freeze so a fresh baseline is not stuck frozen.
+      if (hasFreeze) {
+        const cleared = await deps.db
+          .update(skillVersionPointers)
+          .set({
+            evolutionFrozenAt: null,
+            evolutionFrozenUntil: null,
+            evolutionFrozenReason: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(skillVersionPointers.workspaceId, workspaceId),
+              eq(skillVersionPointers.graphId, params.graphId),
+              eq(skillVersionPointers.nodeId, target.nodeId),
+              eq(skillVersionPointers.activeVersionId, versionId),
+            ),
+          )
+          .returning({ nodeId: skillVersionPointers.nodeId });
+        if (cleared.length > 0) unfrozen = true;
+      }
+    }
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      await restoreLinkage();
+    } catch (restoreError) {
+      cleanupErrors.push(restoreError);
+    }
+    try {
+      await compensateAll();
+    } catch (compensateError) {
+      cleanupErrors.push(compensateError);
+    }
+    try {
+      await restoreOrigins();
+    } catch (originError) {
+      cleanupErrors.push(originError);
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], 'apply linkage failed and rollback was incomplete');
+    }
+    throw error;
+  }
+
+  // Phase 4 — persist the draft LAST. The draft write is the real commit point: if it fails,
+  // rewind every status/linkage change and the reserved pointers, leaving no fork behind
+  // (the graph on disk is still the pre-apply baseline). Doing this before linkage would let a
+  // later linkage failure leave "draft saved but pointer/proposal/trial/freeze not updated".
+  try {
+    await params.saveDraft();
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+    try {
+      await restoreLinkage();
+    } catch (restoreError) {
+      cleanupErrors.push(restoreError);
+    }
+    try {
+      await compensateAll();
+    } catch (compensateError) {
+      cleanupErrors.push(compensateError);
+    }
+    try {
+      await restoreOrigins();
+    } catch (originError) {
+      cleanupErrors.push(originError);
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError([error, ...cleanupErrors], 'apply draft save failed and rollback was incomplete');
+    }
+    throw error;
+  }
+
+  // Phase 5 — terminal audit events, only once every status write and the draft are durable.
+  for (const reservation of reservations) {
+    await recordSkillVersionEventIdempotent(deps.db, {
+      id: `sve:promoted:${params.graphId}:${reservation.target.nodeId}:${reservation.versionId}:${reservation.prevActiveId ?? ''}`,
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: reservation.target.nodeId,
+      versionId: reservation.versionId,
+      ...(reservation.prevActiveId === null
+        ? {}
+        : { baselineVersionId: reservation.prevActiveId }),
+      kind: 'promoted',
+      actor: params.actor ?? 'manual',
+      detail: { ...(params.detail ?? {}), origin: params.origin },
+    });
+  }
+
+  if (newActiveVersionId === undefined) return {};
+  return {
+    applySummary: {
+      newActiveVersionId,
+      expiredProposalIds,
+      cancelledTrialIds,
+      unfrozen,
+    },
+  };
+}
+
+/**
+ * Issue #146: reconcile `skill_version_pointers` to a draft snapshot that was already restored
+ * (canvas undo/redo). For every step node whose variant differs between `beforeGraph` and
+ * `afterGraph`, register a `manual_edit` version and advance the pointer to it, running the same
+ * supersede-trial / unfreeze linkage. Best effort: a lost pointer CAS leaves the prior pointer
+ * rather than corrupting it, and missing version tables degrade to a no-op.
+ */
+export async function syncPointersToDraft(
+  deps: Dependencies,
+  params: {
+    workspaceId?: string;
+    graphId: string;
+    beforeGraph: GraphIR;
+    afterGraph: GraphIR;
+    origin?: SkillVersionOrigin;
+    now?: Date;
+  },
+): Promise<SkillVariantApplySummary[]> {
+  const workspaceId = params.workspaceId ?? deps.config.workspaceId;
+  const origin = params.origin ?? 'manual_edit';
+  const now = params.now ?? new Date();
+  const summaries: SkillVariantApplySummary[] = [];
+  const targets: Array<{ nodeId: string; contentHash: string; variant: SkillVariantPackage; node: StepNode }> = [];
+  for (const afterNode of params.afterGraph.nodes) {
+    if (afterNode.nodeType !== 'step' || afterNode.skillRef?.variant === undefined) continue;
+    const beforeNode = params.beforeGraph.nodes.find((node) => node.id === afterNode.id);
+    if (beforeNode === undefined || beforeNode.nodeType !== 'step') continue;
+    const afterHash = skillVariantHash(afterNode.skillRef.variant);
+    const beforeHash =
+      beforeNode.skillRef?.variant === undefined ? undefined : skillVariantHash(beforeNode.skillRef.variant);
+    if (beforeHash === afterHash) continue;
+    targets.push({
+      nodeId: afterNode.id,
+      contentHash: afterHash,
+      variant: {
+        skillMarkdown: afterNode.skillRef.variant.skillMarkdown ?? '',
+        scripts: { ...(afterNode.skillRef.variant.scripts ?? {}) },
+      },
+      node: beforeNode,
+    });
+  }
+  for (const target of targets) {
+    const versionId = computeSkillVersionId(params.graphId, target.nodeId, target.contentHash);
+    const pointerBefore = await loadSkillVersionPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: target.nodeId,
+    });
+    const prevActiveId = pointerBefore?.activeVersionId ?? null;
+    if (prevActiveId === versionId) continue;
+    // P1 (R5): registering with a user origin can promote a reused auto/observed row's origin.
+    // Snapshot it first and provide a restore closure used on every non-success exit path.
+    const existingBefore = await loadSkillVersionRow(deps.db, workspaceId, versionId);
+    const prevOrigin = existingBefore?.origin ?? null;
+    const registered = await registerVersionCandidate(deps, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: target.nodeId,
+      variant: target.variant,
+      contentHash: target.contentHash,
+      node: target.node,
+      origin,
+      status: 'candidate',
+      ...(prevActiveId === null ? {} : { parentVersionId: prevActiveId }),
+      now,
+    });
+    const restoreOrigin = async (): Promise<void> => {
+      if (prevOrigin !== null && registered.version.origin !== prevOrigin) {
+        await deps.db
+          .update(skillVersions)
+          .set({ origin: prevOrigin })
+          .where(eq(skillVersions.id, versionId));
+      }
+    };
+    const cas = await casPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: target.nodeId,
+      newActiveVersionId: versionId,
+      expectedEpoch: pointerBefore?.epoch ?? 0,
+      expectedActiveVersionId: prevActiveId,
+      now,
+    });
+    if (cas === null) {
+      try {
+        await restoreOrigin();
+      } catch (originError) {
+        throw new AggregateError([originError], 'sync origin restore failed after CAS miss');
+      }
+      continue;
+    }
+    const epochGuard = pointerEpochCondition(
+      workspaceId,
+      params.graphId,
+      target.nodeId,
+      cas.row.epoch,
+      versionId,
+    );
+    let switched: { revert: () => Promise<void>; row: SkillVersionRow };
+    const compensateSync = async (): Promise<void> => {
+      await compensatePointer(
+        deps.db,
+        {
+          workspaceId,
+          graphId: params.graphId,
+          nodeId: target.nodeId,
+          reservedActiveVersionId: versionId,
+          reservedEpoch: cas.row.epoch,
+          previousPointer: cas.previousPointer,
+          now: new Date(),
+        },
+        { throwOnError: true },
+      );
+    };
+    try {
+      switched = await switchActiveVersionGuarded(deps, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: target.nodeId,
+        targetVersionId: versionId,
+        demotePreviousTo: 'retired',
+        previousActiveId: prevActiveId,
+        epochGuard,
+        now,
+      });
+    } catch (error) {
+      const cleanupErrors: unknown[] = [];
+      try {
+        await compensateSync();
+      } catch (compensateError) {
+        cleanupErrors.push(compensateError);
+      }
+      try {
+        await restoreOrigin();
+      } catch (originError) {
+        cleanupErrors.push(originError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], 'sync switch failed and rollback incomplete');
+      }
+      throw error;
+    }
+    // P1-2 (R3/R4): linkage (proposal/trial/freeze) is guarded. Snapshot the proposal/trial rows
+    // we may change FIRST, then on any failure restore their exact prior state, rewind the version
+    // snapshot via `switched.revert()`, and compensate the pointer — aggregating any rollback
+    // failure with the original error so we never leave proposal=superseded / trial=cancelled while
+    // versions/pointer rolled back.
+    type ProposalStatus = (typeof skillEvolutionProposals.$inferSelect)['status'];
+    type SyncTrialStatus = (typeof skillVersionTrials.$inferSelect)['status'];
+    const proposalReverts: Array<{
+      id: string;
+      status: ProposalStatus;
+      expiredReason: string | null;
+    }> = [];
+    const trialReverts: Array<{ id: string; status: SyncTrialStatus; finishedAt: Date | null }> = [];
+    let expiredProposalIds: string[] = [];
+    let cancelledTrialIds: string[] = [];
+    let unfrozen = false;
+    try {
+      const pendingAuto = await deps.db
+        .select({
+          id: skillEvolutionProposals.id,
+          status: skillEvolutionProposals.status,
+          expiredReason: skillEvolutionProposals.expiredReason,
+        })
+        .from(skillEvolutionProposals)
+        .where(
+          and(
+            eq(skillEvolutionProposals.workspaceId, workspaceId),
+            eq(skillEvolutionProposals.graphId, params.graphId),
+            eq(skillEvolutionProposals.nodeId, target.nodeId),
+            eq(skillEvolutionProposals.status, 'pending'),
+            eq(skillEvolutionProposals.origin, 'auto_evolution'),
+          ),
+        );
+      if (pendingAuto.length > 0) {
+        for (const row of pendingAuto) {
+          proposalReverts.push({ id: row.id, status: row.status, expiredReason: row.expiredReason ?? null });
+        }
+        await deps.db
+          .update(skillEvolutionProposals)
+          .set({ status: 'superseded', expiredReason: 'superseded_by_user_edit' })
+          .where(
+            and(
+              eq(skillEvolutionProposals.workspaceId, workspaceId),
+              eq(skillEvolutionProposals.graphId, params.graphId),
+              eq(skillEvolutionProposals.nodeId, target.nodeId),
+              eq(skillEvolutionProposals.status, 'pending'),
+              eq(skillEvolutionProposals.origin, 'auto_evolution'),
+            ),
+          );
+        expiredProposalIds = pendingAuto.map((row) => row.id);
+      }
+      const runningTrials = await deps.db
+        .select({
+          id: skillVersionTrials.id,
+          status: skillVersionTrials.status,
+          finishedAt: skillVersionTrials.finishedAt,
+        })
+        .from(skillVersionTrials)
+        .where(
+          and(
+            eq(skillVersionTrials.workspaceId, workspaceId),
+            eq(skillVersionTrials.graphId, params.graphId),
+            eq(skillVersionTrials.nodeId, target.nodeId),
+            inArray(skillVersionTrials.status, ['pending', 'running']),
+          ),
+        );
+      if (runningTrials.length > 0) {
+        for (const row of runningTrials) {
+          trialReverts.push({ id: row.id, status: row.status, finishedAt: row.finishedAt ?? null });
+        }
+        await deps.db
+          .update(skillVersionTrials)
+          .set({ status: 'cancelled', finishedAt: now })
+          .where(
+            and(
+              eq(skillVersionTrials.workspaceId, workspaceId),
+              eq(skillVersionTrials.graphId, params.graphId),
+              eq(skillVersionTrials.nodeId, target.nodeId),
+              inArray(skillVersionTrials.status, ['pending', 'running']),
+            ),
+          );
+        cancelledTrialIds = runningTrials.map((row) => row.id);
+      }
+      // A manual baseline landing (undo/redo back to a non-auto version) must also lift any
+      // auto-rollback freeze, reusing the shared unfreeze logic.
+      if (origin !== 'auto_evolution') {
+        const linkage = await applyManualActivationLinkage(deps, {
+          workspaceId,
+          graphId: params.graphId,
+          nodeId: target.nodeId,
+          versionId,
+          now,
+          supersedeProposals: false,
+          cancelTrials: false,
+          liftFreeze: true,
+        });
+        unfrozen = linkage.unfrozen;
+      }
+    } catch (error) {
+      const cleanupErrors: unknown[] = [];
+      for (const row of proposalReverts) {
+        try {
+          await deps.db
+            .update(skillEvolutionProposals)
+            .set({ status: row.status, expiredReason: row.expiredReason })
+            .where(eq(skillEvolutionProposals.id, row.id));
+        } catch (proposalError) {
+          cleanupErrors.push(proposalError);
+        }
+      }
+      for (const row of trialReverts) {
+        try {
+          await deps.db
+            .update(skillVersionTrials)
+            .set({ status: row.status, finishedAt: row.finishedAt })
+            .where(eq(skillVersionTrials.id, row.id));
+        } catch (trialError) {
+          cleanupErrors.push(trialError);
+        }
+      }
+      try {
+        await switched.revert();
+      } catch (revertError) {
+        cleanupErrors.push(revertError);
+      }
+      try {
+        await compensateSync();
+      } catch (compensateError) {
+        cleanupErrors.push(compensateError);
+      }
+      try {
+        await restoreOrigin();
+      } catch (originError) {
+        cleanupErrors.push(originError);
+      }
+      if (cleanupErrors.length > 0) {
+        throw new AggregateError([error, ...cleanupErrors], 'sync linkage failed and rollback incomplete');
+      }
+      throw error;
+    }
+    summaries.push({
+      newActiveVersionId: versionId,
+      expiredProposalIds,
+      cancelledTrialIds,
+      unfrozen,
+    });
+  }
+  return summaries;
+}
+
+/**
+ * Issue #146 historical self-heal: repair only nodes whose pointer's `active` content hash no
+ * longer matches the current draft variant (a historical fork). The draft baseline wins; it is
+ * registered as a `manual_edit` version and the pointer advanced to it, retiring the old active.
+ * Nodes whose pointer already matches are untouched, so repeated runs are idempotent.
+ */
+export async function healDivergedPointers(
+  deps: Dependencies,
+  params: { workspaceId?: string; graphId: string; nodeId?: string; graph?: GraphIR; now?: Date },
+): Promise<{ changed: boolean; healedNodeIds: string[] }> {
+  const workspaceId = params.workspaceId ?? deps.config.workspaceId;
+  const now = params.now ?? new Date();
+  let graph = params.graph;
+  if (graph === undefined) {
+    const draft = await deps.workbench.load(workspaceId, params.graphId);
+    graph = draft?.graph;
+  }
+  if (graph === undefined) return { changed: false, healedNodeIds: [] };
+  const healedNodeIds: string[] = [];
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'step' || node.skillRef?.variant === undefined) continue;
+    if (params.nodeId !== undefined && node.id !== params.nodeId) continue;
+    const pointer = await loadSkillVersionPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: node.id,
+    });
+    if (pointer === null || pointer.activeVersionId === null) continue;
+    const activeRow = await loadSkillVersionRow(deps.db, workspaceId, pointer.activeVersionId);
+    if (activeRow === null) continue;
+    const draftHash = skillVariantHash(node.skillRef.variant);
+    if (activeRow.contentHash === draftHash) continue;
+    const versionId = computeSkillVersionId(params.graphId, node.id, draftHash);
+    if (versionId === pointer.activeVersionId) continue;
+    // P1 (R5): same origin-restore guard as sync — registering with `manual_edit` may promote a
+    // reused auto/observed row's origin; every non-success exit must restore it.
+    const existingBefore = await loadSkillVersionRow(deps.db, workspaceId, versionId);
+    const prevOrigin = existingBefore?.origin ?? null;
+    const registered = await registerVersionCandidate(deps, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: node.id,
+      variant: {
+        skillMarkdown: node.skillRef.variant.skillMarkdown ?? '',
+        scripts: { ...(node.skillRef.variant.scripts ?? {}) },
+      },
+      contentHash: draftHash,
+      node,
+      origin: 'manual_edit',
+      status: 'candidate',
+      parentVersionId: pointer.activeVersionId,
+      now,
+    });
+    const restoreOrigin = async (): Promise<void> => {
+      if (prevOrigin !== null && registered.version.origin !== prevOrigin) {
+        await deps.db
+          .update(skillVersions)
+          .set({ origin: prevOrigin })
+          .where(eq(skillVersions.id, versionId));
+      }
+    };
+    const cas = await casPointer(deps.db, {
+      workspaceId,
+      graphId: params.graphId,
+      nodeId: node.id,
+      newActiveVersionId: versionId,
+      expectedEpoch: pointer.epoch,
+      expectedActiveVersionId: pointer.activeVersionId,
+      now,
+    });
+    if (cas === null) {
+      await restoreOrigin();
+      continue;
+    }
+    const epochGuard = pointerEpochCondition(
+      workspaceId,
+      params.graphId,
+      node.id,
+      cas.row.epoch,
+      versionId,
+    );
+    try {
+      await switchActiveVersionGuarded(deps, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: node.id,
+        targetVersionId: versionId,
+        demotePreviousTo: 'retired',
+        previousActiveId: pointer.activeVersionId,
+        epochGuard,
+        now,
+      });
+    } catch {
+      // Read-path best effort: compensate the pointer so it never points at a non-active row, then
+      // skip this node (a later GET retries the heal) rather than failing the whole state read.
+      await compensatePointer(deps.db, {
+        workspaceId,
+        graphId: params.graphId,
+        nodeId: node.id,
+        reservedActiveVersionId: versionId,
+        reservedEpoch: cas.row.epoch,
+        previousPointer: cas.previousPointer,
+        now: new Date(),
+      });
+      await restoreOrigin();
+      continue;
+    }
+    healedNodeIds.push(node.id);
+  }
+  return { changed: healedNodeIds.length > 0, healedNodeIds };
 }
 
 // ---------------------------------------------------------------------------

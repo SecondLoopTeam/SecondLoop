@@ -100,6 +100,7 @@ function pendingProposal(): SkillEvolutionProposalView {
     skillPackageDiff: diffSkillVariants(previousVariant, proposedVariant),
     summary: '把收集脚本改得更稳，并补充一段规范校验。',
     status: 'pending',
+    origin: 'auto_evolution',
     createdAt: '2026-01-01T00:00:00.000Z',
   };
 }
@@ -459,6 +460,7 @@ function makeVersion(over: Partial<SkillVersionView> = {}): SkillVersionView {
     baseSkillVersion: '1.4',
     status: 'active',
     summary: '稳定基线版本',
+    origin: 'auto_evolution',
     createdAt: '2026-12-25T03:00:00.000Z',
     ...over,
   };

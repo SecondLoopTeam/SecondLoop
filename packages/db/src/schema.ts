@@ -31,12 +31,14 @@ import type {
   SkillEvolutionAttemptStatus,
   SkillEvolutionProposalStatus,
   SkillProcessSummary,
+  SkillProposalOrigin,
   SkillRunOutcome,
   SkillRunSignals,
   SkillSampleFailureCategory,
   SkillVariantOverride,
   SkillVariantPackage,
   SkillVersionEventKind,
+  SkillVersionOrigin,
   SkillVersionStatus,
   SkillVersionTrialMode,
   SkillVersionTrialStatus,
@@ -995,6 +997,10 @@ export const skillEvolutionProposals = pgTable(
     /** Attempt that produced this proposal, pointing at `skill_evolution_attempts.id`. */
     sourceAttemptId: text('source_attempt_id'),
     status: text('status').$type<SkillEvolutionProposalStatus>().notNull().default('pending'),
+    /** Where this proposal came from (Issue #146): `auto_evolution` or `step_fix`. */
+    origin: text('origin').$type<SkillProposalOrigin>().notNull().default('auto_evolution'),
+    /** Why an expired proposal was retired (`superseded_by_user_edit`, ...), when applicable. */
+    expiredReason: text('expired_reason'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -1708,6 +1714,8 @@ export const skillVersions = pgTable(
     parentVersionId: text('parent_version_id'),
     /** candidate | trial | canary | active | retired | rolled_back */
     status: text('status').$type<SkillVersionStatus>().notNull().default('candidate'),
+    /** Where this version came from (Issue #146). */
+    origin: text('origin').$type<SkillVersionOrigin>().notNull().default('auto_evolution'),
     skillId: text('skill_id'),
     baseSkillVersion: text('base_skill_version'),
     variant: jsonb('variant').$type<SkillVariantPackage>(),
@@ -1721,6 +1729,10 @@ export const skillVersions = pgTable(
     // Content-addressing: one row per concrete body on a node.
     uniqueIndex('skill_versions_content_idx').on(table.graphId, table.nodeId, table.contentHash),
     index('skill_versions_node_status_idx').on(table.graphId, table.nodeId, table.status),
+    // At most one `active` version per node, enforced by the DB (Issue #146).
+    uniqueIndex('skill_versions_active_node_idx')
+      .on(table.workspaceId, table.graphId, table.nodeId)
+      .where(sql`${table.status} = 'active'`),
   ],
 );
 

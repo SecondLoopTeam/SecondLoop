@@ -1029,7 +1029,8 @@ describe('Issue #108 L0: failure classification, long-term samples and rolling s
       `CREATE TABLE IF NOT EXISTS "skill_versions" (
         "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
         "node_id" text NOT NULL, "content_hash" text NOT NULL, "parent_version_id" text,
-        "status" text DEFAULT 'candidate' NOT NULL, "skill_id" text, "base_skill_version" text,
+        "status" text DEFAULT 'candidate' NOT NULL, "origin" text DEFAULT 'auto_evolution' NOT NULL,
+        "skill_id" text, "base_skill_version" text,
         "variant" jsonb, "summary" text, "source_proposal_id" text,
         "created_at" timestamp with time zone DEFAULT now() NOT NULL,
         "activated_at" timestamp with time zone, "retired_at" timestamp with time zone

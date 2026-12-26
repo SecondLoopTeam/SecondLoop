@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { drizzle } from 'drizzle-orm/postgres-js';
+import { sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
 import type { BlackboardSnapshot, GraphIR, StepEditStreamEvent, StepEditTask } from '@secondloop/core';
@@ -108,6 +109,7 @@ function makeHarness(
   const bus = createSelfhostStepEditEventBus({ db: db as never });
   const graph = fixtureGraph();
   const deps = {
+    db: db as never,
     config: {
       workspaceId: 'ws-1',
       actorId: 'operator',
@@ -218,6 +220,15 @@ describe('step-edit routes (Seam 3)', () => {
       );
       expect(finalized.status).toBe(200);
       expect(((await finalized.json()) as { status: string }).status).toBe('applied');
+
+      // Issue #146: a repeated `applied` finalize is homomorphic idempotent (200, not 409).
+      const finalizedAgain = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/finalize`, 'POST', { outcome: 'applied' }),
+      );
+      expect(finalizedAgain.status).toBe(200);
+      const againBody = (await finalizedAgain.json()) as { status: string; alreadyApplied?: boolean };
+      expect(againBody.status).toBe('applied');
+      expect(againBody.alreadyApplied).toBe(true);
 
       // Default list hides applied tasks (badges/capsules stay clean); the drawer's recovery
       // query opts in with includeApplied=1 to rebuild the applied fix panel after a remount.
@@ -720,4 +731,62 @@ describe('step-edit routes — R3-P2-1 guarded baseRevision refresh', () => {
       harness.bus.closeAll();
     });
   }, 30_000);
+});
+
+describe('step-edit routes — Issue #146 finalize(applied) applySummary', () => {
+  it('returns applySummary.newActiveVersionId from the live pointer on applied + idempotent repeat', async () => {
+    await withDb(async (db) => {
+      await db.execute(sql`
+        CREATE TABLE "skill_version_pointers" (
+          "workspace_id" text NOT NULL, "graph_id" text NOT NULL, "node_id" text NOT NULL,
+          "active_version_id" text, "epoch" integer DEFAULT 0 NOT NULL,
+          "evolution_frozen_at" timestamp with time zone,
+          "evolution_frozen_until" timestamp with time zone, "evolution_frozen_reason" text,
+          "rolled_back_to_version_id" text,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+          CONSTRAINT "skill_version_pointers_pk" PRIMARY KEY("workspace_id","graph_id","node_id")
+        )
+      `);
+      await db.execute(sql`
+        INSERT INTO "skill_version_pointers" ("workspace_id","graph_id","node_id","active_version_id","epoch","updated_at")
+        VALUES ('ws-1','g-1',${NODE_ID},'skv-live',3, now())
+      `);
+      const harness = makeHarness(db, {
+        invokeFastNode: async () => ({ outputText: JSON.stringify(VALID_EDIT_REPLY), usage: emptyUsage }),
+      });
+      const created = await harness.app.request(
+        request('/step-edit-tasks', 'POST', { graphId: 'g-1', nodeId: NODE_ID, instruction: '改温暖点', baseRevision: 1 }),
+      );
+      expect(created.status).toBe(202);
+      const { taskId } = (await created.json()) as { taskId: string };
+      await waitFor(harness.store, taskId, (task) => task.status === 'ready');
+
+      const finalized = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/finalize`, 'POST', { outcome: 'applied' }),
+      );
+      expect(finalized.status).toBe(200);
+      const body = (await finalized.json()) as {
+        status: string;
+        applySummary?: { newActiveVersionId: string; expiredProposalIds?: string[]; cancelledTrialIds?: string[]; unfrozen?: boolean };
+      };
+      expect(body.status).toBe('applied');
+      expect(body.applySummary?.newActiveVersionId).toBe('skv-live');
+      // P2 honesty: apply-time-only linkage fields must be ABSENT, never faked as []/false.
+      expect(body.applySummary?.expiredProposalIds).toBeUndefined();
+      expect(body.applySummary?.cancelledTrialIds).toBeUndefined();
+      expect(body.applySummary?.unfrozen).toBeUndefined();
+
+      const again = await harness.app.request(
+        request(`/step-edit-tasks/${taskId}/finalize`, 'POST', { outcome: 'applied' }),
+      );
+      expect(again.status).toBe(200);
+      const againBody = (await again.json()) as {
+        alreadyApplied?: boolean;
+        applySummary?: { newActiveVersionId: string };
+      };
+      expect(againBody.alreadyApplied).toBe(true);
+      expect(againBody.applySummary?.newActiveVersionId).toBe('skv-live');
+      harness.bus.closeAll();
+    });
+  });
 });

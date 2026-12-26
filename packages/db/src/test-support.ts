@@ -147,6 +147,8 @@ const DDL = [
     "base_variant" jsonb,
     "source_attempt_id" text,
     "status" text DEFAULT 'pending' NOT NULL,
+    "origin" text DEFAULT 'auto_evolution' NOT NULL,
+    "expired_reason" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE INDEX "skill_evolution_proposals_node_status_idx" ON "skill_evolution_proposals" USING btree ("graph_id","node_id","status")`,

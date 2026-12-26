@@ -75,6 +75,7 @@ describe('evolutionStateChanged (P1-5 / Issue #68 D6)', () => {
         },
         summary: '补充规范',
         status: 'pending',
+        origin: 'auto_evolution',
         createdAt: '2026-01-01T00:00:00.000Z',
       },
     },
@@ -226,6 +227,7 @@ describe('evolutionStateChanged version lifecycle (Issue 110)', () => {
         nodeId: 's-1',
         contentHash: 'h1',
         status: 'active',
+        origin: 'auto_evolution',
         createdAt: '2026-01-01T00:00:00.000Z',
       },
       versions: [
@@ -236,6 +238,7 @@ describe('evolutionStateChanged version lifecycle (Issue 110)', () => {
           nodeId: 's-1',
           contentHash: 'h2',
           status: 'candidate',
+          origin: 'auto_evolution',
           createdAt: '2026-01-01T00:01:00.000Z',
         },
       ],

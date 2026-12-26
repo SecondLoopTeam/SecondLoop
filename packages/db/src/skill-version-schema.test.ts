@@ -13,8 +13,10 @@ import {
 } from './schema.js';
 import {
   SKILL_EVOLUTION_CANDIDATE_KINDS,
+  SKILL_PROPOSAL_ORIGINS,
   SKILL_SAMPLE_FAILURE_CATEGORIES,
   SKILL_VERSION_EVENT_KINDS,
+  SKILL_VERSION_ORIGINS,
   SKILL_VERSION_STATUSES,
   SKILL_VERSION_TRIAL_MODES,
   SKILL_VERSION_TRIAL_STATUSES,
@@ -37,6 +39,10 @@ const migrationSql = readFileSync(
   new URL('../migrations/0030_skill_evolution_versions.sql', import.meta.url),
   'utf8',
 );
+const migration0032Sql = readFileSync(
+  new URL('../migrations/0032_skill_lifecycle_origin.sql', import.meta.url),
+  'utf8',
+);
 
 function columnNames(table: Record<string | symbol, unknown>): string[] {
   return Object.entries(table)
@@ -53,6 +59,7 @@ const VERSION_COLUMNS = [
   'content_hash',
   'parent_version_id',
   'status',
+  'origin',
   'skill_id',
   'base_skill_version',
   'variant',
@@ -67,7 +74,14 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
   it('defines skill_versions with the agreed columns and indexes', () => {
     const names = columnNames(skillVersions as unknown as Record<string | symbol, unknown>);
     expect(names).toEqual(expect.arrayContaining(VERSION_COLUMNS));
-    for (const name of names) expect(migrationSql).toContain(`"${name}"`);
+    // `origin` arrives in 0032; every other column is created by 0030.
+    for (const name of names) {
+      if (name === 'origin') {
+        expect(migration0032Sql).toContain('"origin"');
+        continue;
+      }
+      expect(migrationSql).toContain(`"${name}"`);
+    }
     expect(migrationSql).toContain(
       'CREATE UNIQUE INDEX IF NOT EXISTS "skill_versions_content_idx" ON "skill_versions" USING btree ("graph_id","node_id","content_hash")',
     );
@@ -75,6 +89,22 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
       'CREATE INDEX IF NOT EXISTS "skill_versions_node_status_idx" ON "skill_versions" USING btree ("graph_id","node_id","status")',
     );
     expect(migrationSql).toContain('"status" text DEFAULT \'candidate\' NOT NULL');
+    // Issue #146: origin column + single-active partial unique index arrive in 0032.
+    expect(migration0032Sql).toContain('ADD COLUMN IF NOT EXISTS "origin" text');
+    expect(migration0032Sql).toContain(
+      'CREATE UNIQUE INDEX IF NOT EXISTS "skill_versions_active_node_idx" ON "skill_versions" USING btree ("workspace_id","graph_id","node_id") WHERE "status" = \'active\'',
+    );
+  });
+
+  it('adds proposal origin/expired_reason in migration 0032', () => {
+    expect(migration0032Sql).toContain(
+      'ALTER TABLE "skill_evolution_proposals" ADD COLUMN IF NOT EXISTS "origin" text DEFAULT \'auto_evolution\' NOT NULL',
+    );
+    expect(migration0032Sql).toContain(
+      'ALTER TABLE "skill_evolution_proposals" ADD COLUMN IF NOT EXISTS "expired_reason" text',
+    );
+    // Idempotent duplicate-active cleanup runs before the unique index is created.
+    expect(migration0032Sql).toContain('UPDATE "skill_versions" v');
   });
 
   it('defines skill_version_pointers with the frozen fields and CAS epoch', () => {
@@ -209,7 +239,7 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
     expect(schemaSource).not.toContain('skill_version_stats');
   });
 
-  it('registers 0030/0031 in the drizzle journal with contiguous idx and increasing when', () => {
+  it('registers 0030/0031/0032 in the drizzle journal with contiguous idx and increasing when', () => {
     const journal = JSON.parse(
       readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
     ) as { entries: Array<{ idx: number; tag: string; when: number }> };
@@ -218,11 +248,14 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
     );
     const v30 = journal.entries.find((entry) => entry.tag === '0030_skill_evolution_versions');
     const v31 = journal.entries.find((entry) => entry.tag === '0031_authwall_evidence');
+    const v32 = journal.entries.find((entry) => entry.tag === '0032_skill_lifecycle_origin');
     const v29 = journal.entries.find((entry) => entry.tag === '0029_interaction_cards_and_failure_diagnosis');
     expect(v30).toMatchObject({ idx: 30, tag: '0030_skill_evolution_versions' });
     expect(v31).toMatchObject({ idx: 31, tag: '0031_authwall_evidence' });
+    expect(v32).toMatchObject({ idx: 32, tag: '0032_skill_lifecycle_origin' });
     expect(v30!.when).toBeGreaterThan(v29!.when);
     expect(v31!.when).toBeGreaterThan(v30!.when);
+    expect(v32!.when).toBeGreaterThan(v31!.when);
   });
 
   it('migrates a fresh database twice idempotently and aggregates the stats view', async () => {
@@ -314,6 +347,71 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
       await admin.end({ timeout: 5 });
     }
   }, 120_000);
+
+  it('0032 cleans duplicate active rows, reruns idempotently and enforces the single-active index', async () => {
+    const adminUrl = new URL(testDatabaseUrl());
+    const dbName = `sl_0032_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const admin = postgres(adminUrl.toString(), { max: 1 });
+    const target = new URL(adminUrl.toString());
+    target.pathname = `/${dbName}`;
+    const sql = postgres(target.toString(), { max: 1 });
+    const db = drizzle(sql);
+    let created = false;
+    const runSqlFile = async (text: string): Promise<void> => {
+      for (const statement of text.split('--> statement-breakpoint')) {
+        const trimmed = statement.trim();
+        if (trimmed === '') continue;
+        await sql.unsafe(trimmed);
+      }
+    };
+    try {
+      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
+      created = true;
+      const migrationsFolder = fileURLToPath(new URL('../migrations', import.meta.url));
+      await migrate(db, { migrationsFolder });
+
+      // Simulate a pre-0032 forked database: drop the guard index, then seed a pointer that
+      // names one active row plus two newer duplicate `active` rows on the same node.
+      await sql`drop index if exists "skill_versions_active_node_idx"`;
+      await sql`
+        insert into skill_version_pointers (workspace_id, graph_id, node_id, active_version_id, epoch)
+        values ('ws-1', 'g1', 'n1', 'skv_keep', 3)
+      `;
+      await sql`
+        insert into skill_versions (id, workspace_id, graph_id, node_id, content_hash, status, created_at)
+        values
+          ('skv_keep', 'ws-1', 'g1', 'n1', 'ch-keep', 'active', '2026-01-01T00:00:01Z'),
+          ('skv_dup1', 'ws-1', 'g1', 'n1', 'ch-dup1', 'active', '2026-01-01T00:00:02Z'),
+          ('skv_dup2', 'ws-1', 'g1', 'n1', 'ch-dup2', 'active', '2026-01-01T00:00:03Z')
+      `;
+
+      // Re-run 0032 twice: the cleanup must keep exactly the pointer's row active, retire the
+      // rest, and the whole file must be idempotent (second run is a no-op, not an error).
+      await runSqlFile(migration0032Sql);
+      await runSqlFile(migration0032Sql);
+
+      const active = await sql<Array<{ id: string }>>`
+        select id from skill_versions where graph_id = 'g1' and node_id = 'n1' and status = 'active'
+      `;
+      expect(active.map((row) => row.id)).toEqual(['skv_keep']);
+      const retired = await sql<Array<{ id: string }>>`
+        select id from skill_versions where graph_id = 'g1' and node_id = 'n1' and status = 'retired' order by id
+      `;
+      expect(retired.map((row) => row.id)).toEqual(['skv_dup1', 'skv_dup2']);
+
+      // The partial unique index now rejects a second `active` row on the same node.
+      await expect(
+        sql`
+          insert into skill_versions (id, workspace_id, graph_id, node_id, content_hash, status)
+          values ('skv_new', 'ws-1', 'g1', 'n1', 'ch-new', 'active')
+        `,
+      ).rejects.toMatchObject({ code: '23505' });
+    } finally {
+      await sql.end({ timeout: 5 });
+      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
+      await admin.end({ timeout: 5 });
+    }
+  }, 120_000);
 });
 
 describe('skill version pure contract (Issue #107 Wave 0)', () => {
@@ -363,5 +461,14 @@ describe('skill version pure contract (Issue #107 Wave 0)', () => {
     expect(SKILL_EVOLUTION_CANDIDATE_KINDS).toEqual(['prompt', 'script', 'both']);
     expect(SKILL_SAMPLE_FAILURE_CATEGORIES).toContain('upstream_noise');
     expect(SKILL_SAMPLE_FAILURE_CATEGORIES).toContain('other');
+    // Issue #146 source isolation enums.
+    expect(SKILL_PROPOSAL_ORIGINS).toEqual(['auto_evolution', 'step_fix']);
+    expect(SKILL_VERSION_ORIGINS).toEqual([
+      'auto_evolution',
+      'step_edit',
+      'step_fix',
+      'manual_edit',
+      'observed_unattributed',
+    ]);
   });
 });

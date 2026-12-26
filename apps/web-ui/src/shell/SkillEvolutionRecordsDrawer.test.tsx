@@ -40,6 +40,7 @@ function makeRecord(
     },
     summary: '把抓取脚本沉淀为伴随脚本',
     status: 'applied',
+    origin: 'auto_evolution',
     createdAt: '2026-01-01T00:00:00.000Z',
     acknowledgedAt: '2026-01-01T00:01:00.000Z',
     ...over,

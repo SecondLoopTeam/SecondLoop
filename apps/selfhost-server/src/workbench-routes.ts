@@ -30,6 +30,8 @@ import {
   MutationError,
   ProvenanceError,
   SKILL_EVOLUTION_ROUTES,
+  SKILL_PROPOSAL_ORIGINS,
+  SKILL_VERSION_ORIGINS,
   applyMutations,
   assertNoRemoveReaddSameNode,
   canRun,
@@ -67,6 +69,7 @@ import {
 } from './skill-evolve-guard.js';
 import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
 import type { SkillVariantPackage } from '@secondloop/core';
+import type { SkillVariantApplySummary, SkillVersionOrigin } from '@secondloop/core';
 import { applyScriptsPatches, variantGateCandidates, type ScriptsPatch } from './linkage-scripts.js';
 import { planDeterministicFieldSyncDetailed, planStepOutputSync } from './linkage-sync.js';
 import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
@@ -81,12 +84,15 @@ import {
   backfillHistoricalAppliedProposals,
   decorateVersionNodeStates,
   ensureStableVersionForRollback,
+  healDivergedPointers,
   isOptionalVersionSchemaError,
+  applyVariantsWithPointer,
   listSkillVersionsWithStats,
   promoteVersion,
   registerVersionCandidate,
   retireVersion,
   rollbackToVersion,
+  syncPointersToDraft,
 } from './skill-version-state.js';
 import {
   listSkillVersionTrials,
@@ -290,6 +296,42 @@ async function assertScriptsPassStaticGates(
 }
 
 /**
+ * Issue #146: collect every step node whose variant package changed between the pre- and
+ * post-apply graphs, as targets for the unified version/pointer apply service.
+ */
+function collectVariantApplyTargets(
+  before: GraphIR,
+  after: GraphIR,
+): Array<{ nodeId: string; variant: SkillVariantPackage; contentHash: string; node: StepNode }> {
+  const targets: Array<{
+    nodeId: string;
+    variant: SkillVariantPackage;
+    contentHash: string;
+    node: StepNode;
+  }> = [];
+  for (const afterNode of after.nodes) {
+    if (afterNode.nodeType !== 'step' || afterNode.skillRef?.variant === undefined) continue;
+    const beforeNode = before.nodes.find((node) => node.id === afterNode.id);
+    if (beforeNode === undefined || beforeNode.nodeType !== 'step') continue;
+    const beforeVariant = beforeNode.skillRef?.variant;
+    const afterVariant = afterNode.skillRef.variant;
+    const afterHash = skillVariantHash(afterVariant);
+    const beforeHash = beforeVariant === undefined ? undefined : skillVariantHash(beforeVariant);
+    if (beforeHash === afterHash) continue;
+    targets.push({
+      nodeId: afterNode.id,
+      variant: {
+        skillMarkdown: afterVariant.skillMarkdown ?? '',
+        scripts: { ...(afterVariant.scripts ?? {}) },
+      },
+      contentHash: afterHash,
+      node: beforeNode,
+    });
+  }
+  return targets;
+}
+
+/**
  * Apply a batch, optionally as a dry run.
  *
  * A dry run computes the same diff and the same diagnostics and then throws the result
@@ -308,8 +350,18 @@ export async function mutateDraft(
     origin?: 'agent' | 'user';
     /** Issue #83 2A: filename-scoped script patches merged into the batch's variant writes. */
     scriptsPatches?: ScriptsPatch[];
+    /**
+     * Issue #146: explicit source origin for any skill version this batch registers. When omitted
+     * it derives from `origin` (`agent`→`step_edit`, `user`→`manual_edit`).
+     */
+    variantOrigin?: SkillVersionOrigin;
+    /**
+     * Issue #146: internal callers that already own version/pointer handling (promote/retire/
+     * rollback/restore) set this so `mutateDraft` does not run the unified apply service again.
+     */
+    skipVariantSync?: boolean;
   },
-): Promise<MutateWorkbenchResponse> {
+): Promise<MutateWorkbenchResponse & { applySummary?: SkillVariantApplySummary }> {
   const graphId = await resolveGraphId(deps, params.graphId);
   if (graphId === null) throw new DraftMissing();
   const draft = await deps.workbench.load(deps.config.workspaceId, graphId);
@@ -500,17 +552,51 @@ export async function mutateDraft(
     };
   }
 
-  const saved = await deps.workbench.save({
-    workspaceId: deps.config.workspaceId,
-    graphId,
-    graph: finalApply.graph,
-    blackboard,
-    positions: draft.positions,
-    baseRevision: params.baseRevision,
-    pushUndo: true,
-    undoLabel: params.label ?? 'edit',
-  });
-  if (!saved.ok) throw new RevisionConflict(saved.revision);
+  const doSave = async () => {
+    const result = await deps.workbench.save({
+      workspaceId: deps.config.workspaceId,
+      graphId,
+      graph: finalApply.graph,
+      blackboard,
+      positions: draft.positions,
+      baseRevision: params.baseRevision,
+      pushUndo: true,
+      undoLabel: params.label ?? 'edit',
+    });
+    if (!result.ok) throw new RevisionConflict(result.revision);
+    return result;
+  };
+
+  // Issue #146: any variant change lands through the unified version/pointer apply service so the
+  // new baseline is registered with an explicit origin, the pointer advances atomically, and
+  // stale automatic-optimisation proposals / trials expire. Internal callers that already own
+  // version handling (promote/retire/rollback/restore) opt out with `skipVariantSync`.
+  const variantTargets =
+    params.skipVariantSync === true || (deps as { db?: unknown }).db === undefined
+      ? []
+      : collectVariantApplyTargets(draft.graph, finalApply.graph);
+  let saved!: Awaited<ReturnType<typeof doSave>>;
+  let applySummary: SkillVariantApplySummary | undefined;
+  if (variantTargets.length > 0) {
+    try {
+      const outcome = await applyVariantsWithPointer(deps, {
+        graphId,
+        origin: params.variantOrigin ?? (origin === 'agent' ? 'step_edit' : 'manual_edit'),
+        targets: variantTargets,
+        ...(params.label === undefined ? {} : { label: params.label }),
+        saveDraft: async () => {
+          saved = await doSave();
+        },
+      });
+      applySummary = outcome.applySummary;
+    } catch (versionError) {
+      if (!isOptionalVersionSchemaError(versionError)) throw versionError;
+      // Minimal pre-#146 fixture schemas lack the version tables: plain save is still correct.
+      saved = await doSave();
+    }
+  } else {
+    saved = await doSave();
+  }
 
   // Only after the draft is durably saved: writing the skill package first would leave a
   // promoted skill on disk for a batch that then lost the CAS race and was never applied.
@@ -538,6 +624,7 @@ export async function mutateDraft(
     // itself was a no-op save.
     canRedo: saved.canRedo,
     ...(autoSynced === undefined ? {} : { autoSynced }),
+    ...(applySummary === undefined ? {} : { applySummary }),
   };
 }
 
@@ -617,6 +704,20 @@ export async function undoDraft(
   // The restored state is a whole snapshot, so the diff is computed against what was on
   // screen rather than stored: the canvas needs to highlight what came *back*.
   const applied = applyMutations(undone.restored.graph, []);
+  // Issue #146: keep `skill_version_pointers` in lockstep with the restored draft so an undo
+  // never leaves the pointer ahead of the canvas (or a phantom candidate behind). Best effort —
+  // a minimal fixture without the version tables degrades to a no-op.
+  try {
+    if ((deps as { db?: unknown }).db !== undefined) {
+      await syncPointersToDraft(deps, {
+        graphId,
+        beforeGraph: before.graph,
+        afterGraph: undone.restored.graph,
+      });
+    }
+  } catch (versionError) {
+    if (!isOptionalVersionSchemaError(versionError)) throw versionError;
+  }
   // Undo can resurrect a pointer to a vault row deleted since: reconcile before returning so
   // the pre-flight and UI see `filled:false` (待填写) instead of a stale `filled:true`.
   const blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(undone.restored.blackboard));
@@ -980,6 +1081,8 @@ async function applyPackageToDraft(
       },
     ],
     label: params.label,
+    // Accept/restore/promote already own version + pointer handling; skip the generic sync.
+    skipVariantSync: true,
   });
   if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
   return { ...applied, revision: applied.revision };
@@ -1009,6 +1112,10 @@ export async function acceptSkillEvolutionProposal(
   const row = await loadSkillEvolutionProposal(deps, workspaceId, proposalId);
   if (row === null) throw new ProposalNotFound();
   if (row.status !== 'pending') throw new ProposalNotPending(row.status);
+  // Issue #146: only `auto_evolution` proposals belong to the automatic-optimisation accept
+  // path. A `step_fix` (or any non-auto) proposal is applied at its own call site, so adopting
+  // it here would mislabel its version as `auto_evolution` and wrongly expose it to auto-rollback.
+  if (row.origin !== 'auto_evolution') throw new ProposalNotPending(row.status);
 
   const draft = await deps.workbench.load(workspaceId, row.graphId);
   if (draft === null) throw new DraftMissing();
@@ -1072,6 +1179,7 @@ export async function acceptSkillEvolutionProposal(
     throw new ProposalNotPending(latest?.status ?? 'applied');
   }
   let applied: MutateWorkbenchResponse;
+  let acceptApplySummary: SkillVariantApplySummary | undefined;
   try {
     try {
       // Issue #110 A3: delegate to the unified version service — register the immutable
@@ -1124,7 +1232,14 @@ export async function acceptSkillEvolutionProposal(
           label: 'skill evolution accept',
           actor: 'manual',
           detail: { proposalId },
+          // Adopting an auto candidate is NOT a user edit that supersedes it: keep its own trial
+          // alive and label the expired stale proposals neutrally (R2 P1-3).
+          landingLinkage: {
+            excludeTrialVersionId: registered.version.id,
+            expiredReason: 'superseded_by_accept',
+          },
         });
+        acceptApplySummary = promoted.applySummary;
         applied =
           promoted.mutate === undefined
             ? await applyPackageToDraft(deps, {
@@ -1149,7 +1264,10 @@ export async function acceptSkillEvolutionProposal(
           baseRevision: draft.revision,
           label: 'skill evolution accept',
           detail: { proposalId },
+          excludeTrialVersionId: registered.version.id,
+          expiredReason: 'superseded_by_accept',
         });
+        acceptApplySummary = rolled.applySummary;
         applied =
           rolled.mutate === undefined
             ? await applyPackageToDraft(deps, {
@@ -1173,6 +1291,7 @@ export async function acceptSkillEvolutionProposal(
         baseRevision: draft.revision,
         mutations: [mutation],
         label: 'skill evolution accept',
+        skipVariantSync: true,
       });
       if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
     }
@@ -1224,6 +1343,7 @@ export async function acceptSkillEvolutionProposal(
     canRedo: applied.canRedo,
     proposal: proposalView,
     node: nodeState,
+    ...(acceptApplySummary === undefined ? {} : { applySummary: acceptApplySummary }),
   };
 }
 
@@ -1297,6 +1417,7 @@ export async function applyEvolutionRestore(
     baseRevision: params.baseRevision,
     mutations: [mutation],
     label: params.label ?? 'skill evolution restore',
+    skipVariantSync: true,
   });
   if (applied.revision === undefined) throw new Error('mutateDraft returned no revision');
   if (params.proposalId !== undefined) {
@@ -1343,6 +1464,7 @@ export async function restoreSkillEvolution(
   if (appliedRow === null) throw new ProposalNotFound();
 
   let applied: MutateWorkbenchResponse & { revision: number };
+  let restoreApplySummary: SkillVariantApplySummary | undefined;
   try {
     const restoreNode = requireEvolutionStepNode(draft.graph, request.nodeId);
     const previousHash = skillVariantHash(
@@ -1372,6 +1494,7 @@ export async function restoreSkillEvolution(
       proposalId: appliedRow.id,
       label: 'skill evolution restore',
     });
+    restoreApplySummary = rolled.applySummary;
     if (rolled.mutate === undefined || rolled.mutate.revision === undefined) {
       applied = await applyPackageToDraft(deps, {
         graphId: request.graphId,
@@ -1420,6 +1543,7 @@ export async function restoreSkillEvolution(
     canUndo: applied.canUndo,
     canRedo: applied.canRedo,
     node: nodeState,
+    ...(restoreApplySummary === undefined ? {} : { applySummary: restoreApplySummary }),
   };
 }
 
@@ -1510,6 +1634,17 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
     try {
       const draft = await loadDraft(deps, resolvedGraphId);
       try {
+        // Issue #146: heal a historical fork (pointer active hash !== draft variant hash) first,
+        // then backfill nodes that never had a pointer at all.
+        await healDivergedPointers(deps, {
+          workspaceId: deps.config.workspaceId,
+          graphId: resolvedGraphId,
+          graph: draft.graph,
+        });
+      } catch (healError) {
+        if (!isOptionalVersionSchemaError(healError)) throw healError;
+      }
+      try {
         await backfillHistoricalAppliedProposals(deps, {
           workspaceId: deps.config.workspaceId,
           graphId: resolvedGraphId,
@@ -1564,9 +1699,27 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
     if (typeof id !== 'string' || id === '') {
       return c.json({ error: 'id 必填' }, 400);
     }
+    // Issue #146: the automatic-evolution record detail defaults to `auto_evolution`; a
+    // `step_fix` proposal is only returned when the caller explicitly asks for it (`origin=all`
+    // or `origin=step_fix`).
+    const originRaw = c.req.query('origin');
+    const validProposalOrigins: readonly string[] = SKILL_PROPOSAL_ORIGINS;
+    if (
+      originRaw !== undefined &&
+      originRaw !== '' &&
+      originRaw !== 'all' &&
+      !validProposalOrigins.includes(originRaw)
+    ) {
+      return c.json({ error: 'origin 非法' }, 400);
+    }
     try {
       const response = await getSkillEvolutionRecord(deps, deps.config.workspaceId, id);
       if (response === null) return c.json({ error: 'proposal_not_found' }, 404);
+      const record = response.record;
+      if (record.kind === 'proposal' && originRaw !== 'all') {
+        const wanted = originRaw === undefined || originRaw === '' ? 'auto_evolution' : originRaw;
+        if (record.origin !== wanted) return c.json({ error: 'proposal_not_found' }, 404);
+      }
       return c.json(response);
     } catch (error) {
       return errorResponse(c, error);
@@ -1700,6 +1853,12 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
     if (typeof graphId !== 'string' || graphId === '' || typeof nodeId !== 'string' || nodeId === '') {
       return c.json({ error: 'graphId 和 nodeId 必填' }, 400);
     }
+    // Issue #146: optional `origin` source filter; reject an unknown value explicitly.
+    const originRaw = c.req.query('origin');
+    const validOrigins: readonly string[] = SKILL_VERSION_ORIGINS;
+    if (originRaw !== undefined && originRaw !== '' && !validOrigins.includes(originRaw)) {
+      return c.json({ error: 'origin 非法' }, 400);
+    }
     try {
       try {
         await backfillHistoricalAppliedProposals(deps, {
@@ -1714,6 +1873,9 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
         workspaceId: deps.config.workspaceId,
         graphId,
         nodeId,
+        ...(originRaw === undefined || originRaw === ''
+          ? {}
+          : { origin: originRaw as (typeof SKILL_VERSION_ORIGINS)[number] }),
       });
       return c.json({ versions });
     } catch (error) {
@@ -1772,6 +1934,7 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
               canRedo: result.mutate.canRedo,
             }),
         ...(result.epoch === undefined ? {} : { epoch: result.epoch }),
+        ...(result.applySummary === undefined ? {} : { applySummary: result.applySummary }),
       });
     } catch (error) {
       return errorResponse(c, error);
@@ -1900,6 +2063,7 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
               canRedo: result.mutate.canRedo,
             }),
         ...(result.epoch === undefined ? {} : { epoch: result.epoch }),
+        ...(result.applySummary === undefined ? {} : { applySummary: result.applySummary }),
       });
     } catch (error) {
       return errorResponse(c, error);

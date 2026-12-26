@@ -19,11 +19,12 @@ import {
   buildSkillVariantOverride,
   latestAppliedSkillEvolutionProposal,
 } from './skill-evolve-guard.js';
-import { loadNodeFrozenState, type SkillVersionPointerRow } from './skill-evolve-runtime.js';
+import { loadNodeFrozenState, loadSkillVersionPointer, type SkillVersionPointerRow } from './skill-evolve-runtime.js';
 import { loadVersionStats } from './skill-run-insights.js';
 import {
   SkillVersionPointerConflictError,
   ensureStableVersionForRollback,
+  loadSkillVersionRow,
   rollbackToVersion,
 } from './skill-version-state.js';
 import { RevisionConflict } from './workbench-routes.js';
@@ -332,6 +333,7 @@ export async function resolveEvolutionRollbackContext(
     workspaceId,
     graphId,
     nodeId,
+    { origin: 'auto_evolution' },
   );
   if (appliedProposal === null) {
     return { context: null, reason: 'no_active_version' };
@@ -445,6 +447,30 @@ export async function autoRollback(
     const reason = resolved.reason ?? 'no_active_version';
     return { action: reason === 'draft_mismatch' ? 'skipped' : 'none', reason };
   }
+  // Issue #146: never auto-roll-back a baseline the operator applied themselves. Only an
+  // `auto_evolution` origin is eligible for automatic degradation rollback; a `step_edit` /
+  // `step_fix` / `manual_edit` (or an unattributed snapshot) is explicitly exempt. This applies
+  // only when the live version is the pointer's active one (the A3 path); the Wave-1 fallback
+  // (no pointer) is legacy auto-evolution and stays eligible.
+  let activeOrigin: string = 'auto_evolution';
+  const pointerRow =
+    frozen.pointer ??
+    (await loadSkillVersionPointer(deps.db, { workspaceId, graphId, nodeId }));
+  if (
+    pointerRow !== null &&
+    pointerRow.activeVersionId !== null &&
+    pointerRow.activeVersionId === context.activeVersionId
+  ) {
+    const activeRow = await loadSkillVersionRow(deps.db, workspaceId, context.activeVersionId);
+    activeOrigin = activeRow?.origin ?? 'auto_evolution';
+  }
+  if (activeOrigin !== 'auto_evolution') {
+    return {
+      action: 'skipped',
+      reason: 'manual_baseline_exempt',
+      fromVersionId: context.activeVersionId,
+    };
+  }
   const target = context.rollbackTarget;
   if (target === undefined) {
     return {
@@ -500,6 +526,7 @@ export async function autoRollback(
       workspaceId,
       graphId,
       nodeId,
+      { origin: 'auto_evolution' },
     );
     if (appliedProposal !== null) {
       const proposedHash = skillVariantHash(

@@ -272,6 +272,17 @@ export type SkillEvolutionProposalStatus =
   | 'rolled_back';
 
 /**
+ * Where one `skill_evolution_proposals` row came from (closed set, Issue #146).
+ *
+ * `auto_evolution` is the system's own optimisation suggestion. `step_fix` is a fix the
+ * operator produced from a failure diagnosis. The two never share a view: the automatic
+ * evolution surface filters strictly to `auto_evolution`, so a user fix never masquerades as
+ * an automatic optimisation.
+ */
+export const SKILL_PROPOSAL_ORIGINS = ['auto_evolution', 'step_fix'] as const;
+export type SkillProposalOrigin = (typeof SKILL_PROPOSAL_ORIGINS)[number];
+
+/**
  * Lifecycle of one `skill_evolution_attempts` row. Closed set.
  *
  * Execution states (`running`, `failed`, `skipped`) live on attempts, not on proposals:
@@ -332,6 +343,10 @@ export interface SkillEvolutionProposal {
   proposedVariant: SkillVariantPackage;
   summary: string;
   status: SkillEvolutionProposalStatus;
+  /** Where this proposal came from (Issue #146). */
+  origin: SkillProposalOrigin;
+  /** Why an expired proposal was retired (`superseded_by_user_edit`, ...), when applicable. */
+  expiredReason?: string;
   createdAt: Date;
 }
 
@@ -350,6 +365,10 @@ export interface SkillEvolutionProposalView {
   /** Operator-facing one-line Chinese explanation of the proposal. */
   summary: string;
   status: SkillEvolutionProposalStatus;
+  /** Where this proposal came from (Issue #146): `auto_evolution` or `step_fix`. */
+  origin: SkillProposalOrigin;
+  /** Why an expired proposal was retired (`superseded_by_user_edit`, ...), when applicable. */
+  expiredReason?: string;
   createdAt: string;
   /** ISO timestamp the operator acknowledged (read) this record; absent while unread. */
   acknowledgedAt?: string;
@@ -583,6 +602,8 @@ export interface AcceptSkillEvolutionProposalResponse {
   proposal: SkillEvolutionProposalView;
   /** The node's evolution state after the apply, so the canvas need not re-fetch. */
   node: SkillEvolutionNodeState;
+  /** Issue #146: linkage summary when this accept promoted a new active baseline. */
+  applySummary?: SkillVariantApplySummary;
 }
 
 /** `POST /workbench/evolution/proposals/:id/reject`. */
@@ -615,6 +636,8 @@ export interface RestoreSkillEvolutionResponse {
   canRedo: boolean;
   /** The node's evolution state after the restore. */
   node: SkillEvolutionNodeState;
+  /** Issue #146: linkage summary when this restore landed a new active baseline. */
+  applySummary?: SkillVariantApplySummary;
 }
 
 // ---------------------------------------------------------------------------
@@ -636,6 +659,41 @@ export const SKILL_VERSION_STATUSES = [
   'rolled_back',
 ] as const;
 export type SkillVersionStatus = (typeof SKILL_VERSION_STATUSES)[number];
+
+/**
+ * Where one immutable `skill_versions` row came from (closed set, Issue #146).
+ *
+ * - `auto_evolution`: the system's own optimisation engine promoted it.
+ * - `step_edit`: an operator's manual AI single-step edit.
+ * - `step_fix`: an operator's failure-diagnosis fix.
+ * - `manual_edit`: a manual canvas edit / undo-restored baseline.
+ * - `observed_unattributed`: a run snapshot we could not attribute to a known baseline;
+ *   excluded from automatic evolution candidates and degradation alerts.
+ */
+export const SKILL_VERSION_ORIGINS = [
+  'auto_evolution',
+  'step_edit',
+  'step_fix',
+  'manual_edit',
+  'observed_unattributed',
+] as const;
+export type SkillVersionOrigin = (typeof SKILL_VERSION_ORIGINS)[number];
+
+/**
+ * The structured linkage summary returned when a user edit / version apply promotes a new
+ * active baseline (Issue #146).
+ *
+ * - `newActiveVersionId`: the version that is now live.
+ * - `expiredProposalIds`: same-node `auto_evolution` pending proposals superseded by this edit.
+ * - `cancelledTrialIds`: in-flight trials/canaries expired because their candidate is stale.
+ * - `unfrozen`: whether an auto-rollback freeze was lifted by landing this edit.
+ */
+export interface SkillVariantApplySummary {
+  newActiveVersionId: string;
+  expiredProposalIds: string[];
+  cancelledTrialIds: string[];
+  unfrozen: boolean;
+}
 
 /** Why one long-term sample attempt failed (closed set). */
 export const SKILL_SAMPLE_FAILURE_CATEGORIES = [
@@ -713,6 +771,8 @@ export interface SkillVersionRecord {
   contentHash: string;
   parentVersionId?: string;
   status: SkillVersionStatus;
+  /** Where this version came from (Issue #146). */
+  origin: SkillVersionOrigin;
   skillId?: string;
   baseSkillVersion?: string;
   variant?: SkillVariantPackage;
@@ -732,6 +792,8 @@ export interface SkillVersionView {
   contentHash: string;
   parentVersionId?: string;
   status: SkillVersionStatus;
+  /** Where this version came from (Issue #146). */
+  origin: SkillVersionOrigin;
   skillId?: string;
   baseSkillVersion?: string;
   variant?: SkillVariantPackage;
