@@ -225,8 +225,8 @@ describe('deriveEdgeRuntimes muted', () => {
   });
 });
 
-describe('deriveEdgeRuntimes succeeded and pills', () => {
-  it('marks a successful data edge succeeded and adds a single-copy pill', () => {
+describe('deriveEdgeRuntimes succeeded without runtime data pills', () => {
+  it('marks a successful data edge succeeded without repeating the artifact title', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -234,13 +234,11 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
         runNode('a-text', 'succeeded', { artifact: envelope('a-text') }),
       ]),
     );
-    expect(result['e-text']).toEqual({
-      state: 'succeeded',
-      pill: { text: '文案 · 1 份', cached: false },
-    });
+    expect(result['e-text']).toEqual({ state: 'succeeded' });
+    expect(result['e-text']?.pill).toBeUndefined();
   });
 
-  it('appends the cache suffix when the artifact came from cache', () => {
+  it('never attaches a cache pill when the artifact came from cache', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -251,13 +249,11 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
         }),
       ]),
     );
-    expect(result['e-text']).toEqual({
-      state: 'succeeded',
-      pill: { text: '文案 · 1 份 · 缓存', cached: true },
-    });
+    expect(result['e-text']).toEqual({ state: 'succeeded' });
+    expect(result['e-text']?.pill).toBeUndefined();
   });
 
-  it('treats an artifact waiting for approval as produced', () => {
+  it('treats an artifact waiting for approval as produced without a pill', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -265,13 +261,11 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
         runNode('a-text', 'waiting_approval', { artifact: envelope('a-text') }),
       ]),
     );
-    expect(result['e-text']).toEqual({
-      state: 'succeeded',
-      pill: { text: '文案 · 1 份', cached: false },
-    });
+    expect(result['e-text']).toEqual({ state: 'succeeded' });
+    expect(result['e-text']?.pill).toBeUndefined();
   });
 
-  it('counts list media URLs for an image album', () => {
+  it('keeps list, audio, video and json artifacts succeeded with no data pill', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -280,67 +274,18 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
           artifact: envelope('a-img', 'image'),
           mediaUrls: ['a.png', 'b.png', 'c.png'],
         }),
-      ]),
-    );
-    expect(result['e-img']).toEqual({
-      state: 'succeeded',
-      pill: { text: '配图 · 3 张', cached: false },
-    });
-  });
-
-  it('falls back to named items and then to one for a list artifact', () => {
-    const withItems = deriveEdgeRuntimes(
-      fixtureGraph(),
-      makeRun([
-        runNode('s2', 'succeeded'),
-        runNode('a-img', 'succeeded', {
-          artifact: envelope('a-img', 'image'),
-          items: [{ url: 'a.png' }, { url: 'b.png' }],
-        }),
-      ]),
-    );
-    expect(withItems['e-img']?.pill?.text).toBe('配图 · 2 张');
-
-    const fallback = deriveEdgeRuntimes(
-      fixtureGraph(),
-      makeRun([
-        runNode('s2', 'succeeded'),
-        runNode('a-img', 'succeeded', { artifact: envelope('a-img', 'image') }),
-      ]),
-    );
-    expect(fallback['e-img']?.pill?.text).toBe('配图 · 1 张');
-  });
-
-  it('uses 段 for audio/video and 份 for other media', () => {
-    const result = deriveEdgeRuntimes(
-      fixtureGraph(),
-      makeRun([
-        runNode('s2', 'succeeded'),
         runNode('a-audio', 'succeeded', { artifact: envelope('a-audio', 'audio') }),
         runNode('a-video', 'succeeded', { artifact: envelope('a-video', 'video') }),
         runNode('a-json', 'succeeded', { artifact: envelope('a-json', 'json') }),
       ]),
     );
-    expect(result['e-audio']?.pill?.text).toBe('音频 · 1 段');
-    expect(result['e-video']?.pill?.text).toBe('视频 · 1 段');
-    expect(result['e-json']?.pill?.text).toBe('结构化文案 · 1 份');
+    for (const id of ['e-img', 'e-audio', 'e-video', 'e-json']) {
+      expect(result[id]).toEqual({ state: 'succeeded' });
+      expect(result[id]?.pill).toBeUndefined();
+    }
   });
 
-  it('uses the single cardinality count even when mediaUrls has more entries', () => {
-    const result = deriveEdgeRuntimes(
-      fixtureGraph(),
-      makeRun([
-        runNode('s1', 'succeeded'),
-        runNode('a-text', 'succeeded', {
-          artifact: envelope('a-text'),
-          mediaUrls: ['a.md', 'b.md'],
-        }),
-      ]),
-    );
-    expect(result['e-text']?.pill?.text).toBe('文案 · 1 份');
-  });
-
-  it('only puts a pill on a successful data step_to_artifact edge', () => {
+  it('never puts a pill on any successful edge', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -350,13 +295,13 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
       ]),
     );
     expect(result['e-in']).toEqual({ state: 'succeeded' });
-    expect(result['e-text']?.pill).toBeDefined();
+    expect(result['e-text']).toEqual({ state: 'succeeded' });
     expect(result['e-branch']).toEqual({ state: 'succeeded' });
     expect(result['e-loop']).toEqual({ state: 'succeeded' });
     expect(result['e-prune']).toEqual({ state: 'succeeded' });
-    expect(result['e-branch']?.pill).toBeUndefined();
-    expect(result['e-loop']?.pill).toBeUndefined();
-    expect(result['e-prune']?.pill).toBeUndefined();
+    for (const view of Object.values(result)) {
+      expect(view.pill).toBeUndefined();
+    }
   });
 
   it('lets an artifact waiting for approval feed a succeeded step', () => {
@@ -381,7 +326,7 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
     expect(result['e-in']).toEqual({ state: 'idle' });
   });
 
-  it('produces a pill from a cache hit even when the artifact envelope is absent', () => {
+  it('produces no pill from a cache hit even when the artifact envelope is absent', () => {
     const result = deriveEdgeRuntimes(
       fixtureGraph(),
       makeRun([
@@ -389,10 +334,8 @@ describe('deriveEdgeRuntimes succeeded and pills', () => {
         runNode('a-text', 'succeeded', { fromCache: true }),
       ]),
     );
-    expect(result['e-text']).toEqual({
-      state: 'succeeded',
-      pill: { text: '文案 · 1 份 · 缓存', cached: true },
-    });
+    expect(result['e-text']).toEqual({ state: 'succeeded' });
+    expect(result['e-text']?.pill).toBeUndefined();
   });
 
   it('does not produce a pill when the target has neither an artifact nor a cache hit', () => {

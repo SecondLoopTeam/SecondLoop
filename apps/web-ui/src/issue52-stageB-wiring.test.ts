@@ -191,7 +191,7 @@ describe('canvas flat-tiled concurrency visuals', () => {
     expect(runtimeEdge).toContain('slc-edge--conc-lane');
     expect(runtimeEdge).toContain('slc-edge--conc-converge');
     expect(runtimeEdge).toContain('placeEdgePill');
-    expect(runtimeEdge).toContain('laneFanoutLabel');
+    expect(runtimeEdge).not.toContain('laneFanoutLabel');
     expect(runtimeEdge).toContain('laneConvergenceLabel');
     expect(runtimeEdge).toContain('ConcurrencyHoverContext');
     expect(runtimeEdge).toContain('litLaneIds');

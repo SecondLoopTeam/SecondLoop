@@ -1,9 +1,21 @@
-import { BaseEdge, EdgeLabelRenderer, getBezierPath, useInternalNode } from '@xyflow/react';
+import {
+  BaseEdge,
+  EdgeLabelRenderer,
+  getBezierPath,
+  useEdgesStore,
+  useInternalNode,
+  useNodesStore,
+} from '@xyflow/react';
 import type { EdgeProps, InternalNode } from '@xyflow/react';
-import { createContext, useContext } from 'react';
+import { createContext, useContext, useMemo } from 'react';
 import { ConcurrencyHoverContext } from './ConcurrencyOverlay.js';
-import { laneConvergenceLabel, laneFanoutLabel } from './concurrency.js';
-import type { EdgePillBox } from './edge-pill.js';
+import { laneConvergenceLabel } from './concurrency.js';
+import type {
+  EdgePillBox,
+  EdgePillPlacement,
+  EdgePillPoint,
+  EdgePillSize,
+} from './edge-pill.js';
 import { EDGE_PILL_GAP, estimatePillSize, placeEdgePill } from './edge-pill.js';
 import type { FlowEdge, FlowEdgeData } from './graph-to-flow.js';
 
@@ -150,6 +162,251 @@ function measuredBox(node: InternalNode | undefined): EdgePillBox | null {
   };
 }
 
+export interface EdgeHandleGeometry {
+  id: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  position: string;
+}
+
+export interface EdgeNodeGeometry {
+  box: EdgePillBox;
+  hidden: boolean;
+  sourcePosition?: string;
+  targetPosition?: string;
+  sourceHandles: EdgeHandleGeometry[];
+  targetHandles: EdgeHandleGeometry[];
+}
+
+interface SerializedNode {
+  id: string;
+  x: number;
+  y: number;
+  measuredWidth: number | null;
+  measuredHeight: number | null;
+  widthProp: number | null;
+  heightProp: number | null;
+  hidden: boolean;
+  sourcePosition?: string;
+  targetPosition?: string;
+  sourceHandles: EdgeHandleGeometry[];
+  targetHandles: EdgeHandleGeometry[];
+}
+
+export interface SiblingLabel {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle: string | null;
+  targetHandle: string | null;
+  label: string;
+}
+
+function edgeLabelOf(data: FlowEdgeData, selected = false): string | undefined {
+  const label = diffLabelOf(data) ?? staticLabelOf(data);
+  if (label !== undefined) return label;
+  const visual = visualStateOf(data);
+  if (!selected && data.concurrencyRole === 'converge' && data.ghost !== true && (visual === 'valid' || visual === 'succeeded')) return laneConvergenceLabel();
+  return undefined;
+}
+
+function parseNodeBoxes(key: string): Map<string, EdgeNodeGeometry> {
+  const nodes = new Map<string, EdgeNodeGeometry>();
+  if (key === '') return nodes;
+  const rows = JSON.parse(key) as SerializedNode[];
+  for (const row of rows) {
+    const width = row.measuredWidth ?? row.widthProp ?? 0;
+    const height = row.measuredHeight ?? row.heightProp ?? 0;
+    if (width <= 0 || height <= 0) continue;
+    nodes.set(row.id, {
+      box: { x: row.x, y: row.y, width, height },
+      hidden: row.hidden,
+      ...(row.sourcePosition === undefined ? {} : { sourcePosition: row.sourcePosition }),
+      ...(row.targetPosition === undefined ? {} : { targetPosition: row.targetPosition }),
+      sourceHandles: row.sourceHandles,
+      targetHandles: row.targetHandles,
+    });
+  }
+  return nodes;
+}
+
+function parseSiblingLabels(key: string): SiblingLabel[] {
+  return JSON.parse(key) as SiblingLabel[];
+}
+
+function handlePoint(box: EdgePillBox, position: EdgeProps['sourcePosition']): EdgePillPoint {
+  switch (String(position)) {
+    case 'left':
+      return { x: box.x, y: box.y + box.height / 2 };
+    case 'top':
+      return { x: box.x + box.width / 2, y: box.y };
+    case 'bottom':
+      return { x: box.x + box.width / 2, y: box.y + box.height };
+    case 'right':
+    default:
+      return { x: box.x + box.width, y: box.y + box.height / 2 };
+  }
+}
+
+function resolveEdgeEndpoint(
+  node: EdgeNodeGeometry | undefined,
+  fallbackBox: EdgePillBox | null,
+  handleId: string | null | undefined,
+  kind: 'source' | 'target',
+  fallbackPosition: string,
+): { x: number; y: number; position: EdgeProps['sourcePosition'] } | null {
+  const box = node?.box ?? fallbackBox;
+  if (box === null) return null;
+  const handles = kind === 'source' ? node?.sourceHandles : node?.targetHandles;
+  let handle: EdgeHandleGeometry | undefined;
+  if (handles !== undefined && handles.length > 0) {
+    handle = handleId ? handles.find((candidate) => candidate.id === handleId) : handles[0];
+  }
+  if (handle !== undefined) {
+    const position = handle.position as EdgeProps['sourcePosition'];
+    const x = box.x + handle.x;
+    const y = box.y + handle.y;
+    switch (handle.position) {
+      case 'top':
+        return { x: x + handle.width / 2, y, position };
+      case 'right':
+        return { x: x + handle.width, y: y + handle.height / 2, position };
+      case 'bottom':
+        return { x: x + handle.width / 2, y: y + handle.height, position };
+      case 'left':
+        return { x, y: y + handle.height / 2, position };
+      default:
+        return { ...handlePoint(box, position), position };
+    }
+  }
+  const nodePosition = kind === 'source' ? node?.sourcePosition : node?.targetPosition;
+  const position = (nodePosition ?? fallbackPosition) as EdgeProps['sourcePosition'];
+  return { ...handlePoint(box, position), position };
+}
+
+export interface EdgeLabelPlacementInput {
+  sourceNode: EdgeNodeGeometry | undefined;
+  targetNode: EdgeNodeGeometry | undefined;
+  sourceBox: EdgePillBox | null;
+  targetBox: EdgePillBox | null;
+  sourceHandleId?: string | null;
+  targetHandleId?: string | null;
+  sourcePosition: string;
+  targetPosition: string;
+  label: string;
+  obstacles: readonly EdgePillBox[];
+  occupied?: readonly EdgePillBox[];
+}
+
+export interface EdgeLabelPlacementResult {
+  placement: EdgePillPlacement;
+  midpoint: EdgePillPoint;
+  pill: EdgePillBox;
+}
+
+export function placeEdgeLabelFor(input: EdgeLabelPlacementInput): EdgeLabelPlacementResult | null {
+  const sourcePoint = resolveEdgeEndpoint(
+    input.sourceNode,
+    input.sourceBox,
+    input.sourceHandleId,
+    'source',
+    input.sourcePosition,
+  );
+  const targetPoint = resolveEdgeEndpoint(
+    input.targetNode,
+    input.targetBox,
+    input.targetHandleId,
+    'target',
+    input.targetPosition,
+  );
+  if (sourcePoint === null || targetPoint === null) return null;
+  const [, x, y] = getBezierPath({
+    sourceX: sourcePoint.x,
+    sourceY: sourcePoint.y,
+    sourcePosition: sourcePoint.position,
+    targetX: targetPoint.x,
+    targetY: targetPoint.y,
+    targetPosition: targetPoint.position,
+  });
+  const midpoint = { x, y };
+  const size = estimatePillSize(input.label);
+  const placement = placeEdgePill({
+    source: input.sourceBox,
+    target: input.targetBox,
+    midpoint,
+    pill: size,
+    gap: EDGE_PILL_GAP,
+    obstacles: input.obstacles,
+    occupied: input.occupied ?? [],
+  });
+  return { placement, midpoint, pill: pillBoxAt(placement.x, placement.y, size) };
+}
+
+function otherBoxesFor(
+  nodes: ReadonlyMap<string, EdgeNodeGeometry>,
+  sourceId: string,
+  targetId: string,
+): EdgePillBox[] {
+  const boxes: EdgePillBox[] = [];
+  for (const [nodeId, node] of nodes) {
+    if (nodeId === sourceId || nodeId === targetId) continue;
+    if (node.hidden) continue;
+    boxes.push(node.box);
+  }
+  return boxes;
+}
+
+export interface SiblingOccupiedInput {
+  edgeId: string;
+  source: string;
+  sourceBox: EdgePillBox | null;
+  nodes: ReadonlyMap<string, EdgeNodeGeometry>;
+  siblings: readonly SiblingLabel[];
+  sourcePosition: string;
+  targetPosition: string;
+}
+
+export function computeSiblingOccupied(input: SiblingOccupiedInput): EdgePillBox[] {
+  const occupied: EdgePillBox[] = [];
+  for (const sibling of input.siblings) {
+    if (!(sibling.id < input.edgeId)) continue;
+    const sourceNode = input.nodes.get(sibling.source);
+    const targetNode = input.nodes.get(sibling.target);
+    const siblingSourceBox =
+      sourceNode?.box ?? (sibling.source === input.source ? input.sourceBox : null);
+    const siblingTargetBox = targetNode?.box ?? null;
+    if (siblingSourceBox === null || siblingTargetBox === null) continue;
+    const placed = placeEdgeLabelFor({
+      sourceNode,
+      targetNode,
+      sourceBox: siblingSourceBox,
+      targetBox: siblingTargetBox,
+      sourceHandleId: sibling.sourceHandle,
+      targetHandleId: sibling.targetHandle,
+      sourcePosition: input.sourcePosition,
+      targetPosition: input.targetPosition,
+      label: sibling.label,
+      obstacles: otherBoxesFor(input.nodes, sibling.source, sibling.target),
+      occupied,
+    });
+    if (placed !== null && placed.placement.visible) {
+      occupied.push(placed.pill);
+    }
+  }
+  return occupied;
+}
+
+function pillBoxAt(x: number, y: number, size: EdgePillSize): EdgePillBox {
+  return {
+    x: x - size.width / 2,
+    y: y - size.height / 2,
+    width: size.width,
+    height: size.height,
+  };
+}
+
 export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   const {
     id,
@@ -169,6 +426,109 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   const { litLaneIds } = useContext(ConcurrencyHoverContext);
   const sourceNode = useInternalNode(source);
   const targetNode = useInternalNode(target);
+  const preliminaryLabel =
+    data === undefined ? undefined : (diffLabelOf(data) ?? staticLabelOf(data));
+  const needsLabel =
+    preliminaryLabel !== undefined ||
+    (data !== undefined && data.concurrencyRole === 'converge');
+  // Narrow store selectors: only label-bearing edges subscribe, and only to a primitive
+  // signature of node geometry (boxes, handles, visibility) and sibling edge descriptors,
+  // so panning or selecting does not re-render every edge on the canvas.
+  const nodeRectsKey = useNodesStore((state) => {
+    if (!needsLabel) return '';
+    const rows: SerializedNode[] = [];
+    for (const [nodeId, node] of state.nodeLookup) {
+      const measuredWidth = node.measured.width ?? null;
+      const measuredHeight = node.measured.height ?? null;
+      const widthProp = node.width ?? null;
+      const heightProp = node.height ?? null;
+      const width = measuredWidth ?? widthProp ?? 0;
+      const height = measuredHeight ?? heightProp ?? 0;
+      if (width <= 0 || height <= 0) continue;
+      const position = node.internals.positionAbsolute;
+      const handleBounds = node.internals.handleBounds;
+      const sourceHandles: EdgeHandleGeometry[] = (handleBounds?.source ?? []).map((handle) => ({
+        id: handle.id ?? null,
+        x: handle.x,
+        y: handle.y,
+        width: handle.width,
+        height: handle.height,
+        position: String(handle.position),
+      }));
+      const targetHandles: EdgeHandleGeometry[] = (handleBounds?.target ?? []).map((handle) => ({
+        id: handle.id ?? null,
+        x: handle.x,
+        y: handle.y,
+        width: handle.width,
+        height: handle.height,
+        position: String(handle.position),
+      }));
+      rows.push({
+        id: nodeId,
+        x: position.x,
+        y: position.y,
+        measuredWidth,
+        measuredHeight,
+        widthProp,
+        heightProp,
+        hidden: node.hidden === true,
+        ...(node.sourcePosition === undefined
+          ? {}
+          : { sourcePosition: String(node.sourcePosition) }),
+        ...(node.targetPosition === undefined
+          ? {}
+          : { targetPosition: String(node.targetPosition) }),
+        sourceHandles,
+        targetHandles,
+      });
+    }
+    rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return JSON.stringify(rows);
+  });
+  const siblingEdgesKey = useEdgesStore((state) => {
+    if (!needsLabel) return '[]';
+    const rows: SiblingLabel[] = [];
+    for (const edge of state.edges) {
+      if (edge.source !== source || edge.hidden === true) continue;
+      const flowData = edge.data as unknown as FlowEdgeData | undefined;
+      if (flowData === undefined) continue;
+      const label = edgeLabelOf(flowData, edge.selected === true);
+      if (label === undefined) continue;
+      rows.push({
+        id: edge.id,
+        source: edge.source,
+        target: edge.target,
+        sourceHandle: edge.sourceHandle ?? null,
+        targetHandle: edge.targetHandle ?? null,
+        label,
+      });
+    }
+    rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return JSON.stringify(rows);
+  });
+  const nodeBoxes = useMemo(() => parseNodeBoxes(nodeRectsKey), [nodeRectsKey]);
+  const siblingLabels = useMemo(() => parseSiblingLabels(siblingEdgesKey), [siblingEdgesKey]);
+  const sourceBox = measuredBox(sourceNode) ?? nodeBoxes.get(source)?.box ?? null;
+  const targetBox = measuredBox(targetNode) ?? nodeBoxes.get(target)?.box ?? null;
+  const nodeGeometries = new Map(nodeBoxes);
+  if (!nodeGeometries.has(source) && sourceBox !== null) {
+    nodeGeometries.set(source, {
+      box: sourceBox,
+      hidden: false,
+      sourceHandles: [],
+      targetHandles: [],
+    });
+  }
+  if (!nodeGeometries.has(target) && targetBox !== null) {
+    nodeGeometries.set(target, {
+      box: targetBox,
+      hidden: false,
+      sourceHandles: [],
+      targetHandles: [],
+    });
+  }
+  // The rendered SVG path and disconnect button always use React Flow's authoritative
+  // handle anchors from props; resolveEdgeEndpoint is only for label avoidance/prediction.
   const [edgePath, labelX, labelY] = getBezierPath({
     sourceX,
     sourceY,
@@ -217,44 +577,43 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   const isLoop = data.kind === 'loop';
 
   const diffLabel = diffLabelOf(data);
-  const runtime = data.runtime;
-  const showPill =
-    diffLabel === undefined &&
-    data.ghost !== true &&
-    runtime?.state === 'succeeded' &&
-    runtime.pill !== undefined;
-  const pill = showPill ? runtime?.pill : undefined;
-  const placement =
-    pill === undefined
-      ? null
-      : placeEdgePill({
-          source: measuredBox(sourceNode),
-          target: measuredBox(targetNode),
-          midpoint: { x: labelX, y: labelY },
-          pill: estimatePillSize(pill.text),
-          gap: EDGE_PILL_GAP,
-        });
-  const staticLabel = diffLabel ?? (pill === undefined ? staticLabelOf(data) : undefined);
-  // Issue #126: the always-on micro label names the edge's concurrency role, positioned
-  // by the same card-clearing clamp as the data pill, and suppressed when a pill or static
-  // label is already drawn so one line never carries two labels.
+  const staticLabel = diffLabel ?? staticLabelOf(data);
+  // Issue #126: the convergence edge keeps its compact 汇总 micro label, positioned by the
+  // same card-clearing clamp as the old data pill and suppressed when a static label is
+  // already drawn so one line never carries two labels. Fan-out edges no longer repeat the
+  // swimlane header's 按项并发 / 同源续跑 micro label.
   const concLabel = !concShown
     ? undefined
-    : concRole === 'fanout'
-      ? laneFanoutLabel({ kind: concKind })
-      : concRole === 'converge'
-        ? laneConvergenceLabel()
-        : undefined;
-  const concPlacement =
-    concLabel === undefined
-      ? null
-      : placeEdgePill({
-          source: measuredBox(sourceNode),
-          target: measuredBox(targetNode),
-          midpoint: { x: labelX, y: labelY },
-          pill: estimatePillSize(concLabel),
-          gap: EDGE_PILL_GAP,
-        });
+    : concRole === 'converge'
+      ? laneConvergenceLabel()
+      : undefined;
+  const needsPlacement = staticLabel !== undefined || concLabel !== undefined;
+  const obstacles = needsPlacement ? otherBoxesFor(nodeGeometries, source, target) : [];
+  const occupied = needsPlacement
+    ? computeSiblingOccupied({
+        edgeId: id,
+        source,
+        sourceBox,
+        nodes: nodeGeometries,
+        siblings: siblingLabels,
+        sourcePosition,
+        targetPosition,
+      })
+    : [];
+  const placeLabel = (text: string) =>
+    placeEdgePill({
+      source: sourceBox,
+      target: targetBox,
+      midpoint: { x: labelX, y: labelY },
+      pill: estimatePillSize(text),
+      gap: EDGE_PILL_GAP,
+      obstacles,
+      occupied,
+    });
+  // Every retained label (branch/loop/prune/diff/type warning and convergence) goes through
+  // the same card-clearing clamp so a 180px-capped label never covers any card or sibling.
+  const staticPlacement = staticLabel === undefined ? null : placeLabel(staticLabel);
+  const concPlacement = concLabel === undefined ? null : placeLabel(concLabel);
   // A data edge that a type diagnostic flags is still clickable even when not selected: the
   // reviewer-flagged fourth entry (Issue #83 §1 / R2b P1-2). Fields gaps open the unified
   // alignment drawer; incompatible/media gaps keep the edge-warning repair panel.
@@ -263,7 +622,6 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
     data.ghost !== true &&
     data.diffHighlight === undefined &&
     data.typeState !== 'valid' &&
-    pill === undefined &&
     staticLabel !== undefined &&
     (edgeWarn?.onOpenAlignment !== undefined || edgeWarn?.onOpenEdgeWarning !== undefined);
   // Only a healthy data edge offers a quick disconnect; a branch's handle and a ghost's
@@ -274,18 +632,9 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
   // Issue #126 T1: light the concurrency edge and its micro-label when its lane joins the
   // currently hovered lineage family (driven by Canvas's ConcurrencyHoverContext).
   const concLit = concShown && data.laneId !== undefined && litLaneIds.has(data.laneId);
-  const concLabelTone =
-    concRole === 'converge'
-      ? concLit
-        ? 'border-lane-indep-border bg-independent-soft text-independent-ink shadow-sm'
-        : 'border-lane-indep-border/60 bg-surface/95 text-independent-ink'
-      : concKind === 'same-source'
-        ? concLit
-          ? 'border-lane-same-border bg-same-soft text-same-ink shadow-sm'
-          : 'border-lane-same-border/65 bg-same-soft/90 text-same-ink'
-        : concLit
-          ? 'border-lane-indep-border bg-independent-soft text-independent-ink shadow-sm'
-          : 'border-lane-indep-border/65 bg-independent-soft/90 text-independent-ink';
+  const concLabelTone = concLit
+    ? 'border-lane-indep-border bg-independent-soft text-independent-ink shadow-sm'
+    : 'border-lane-indep-border/60 bg-surface/95 text-independent-ink';
 
   return (
     <>
@@ -316,27 +665,17 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
         />
       </g>
       <EdgeLabelRenderer>
-        {pill !== undefined && placement?.visible === true ? (
-          <div
-            className="nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border border-pill-border bg-pill-bg px-2 py-0.5 font-mono-sm text-mono-sm text-pill-ink"
-            style={{
-              transform: `translate(-50%, -50%) translate(${String(placement.x)}px, ${String(placement.y)}px)`,
-            }}
-            data-edge-pill={id}
-          >
-            {pill.text}
-          </div>
-        ) : staticLabel === undefined ? null : actionableEdge ? (
+        {staticLabel === undefined ||
+        staticPlacement === null ||
+        !staticPlacement.visible ? null : actionableEdge ? (
           <button
             type="button"
             data-edge-warning={id}
             data-edge-warning-state={data.typeState}
-            title={
-              data.typeState === 'incompatible' ? '类型不匹配，查看修复方式' : '字段需核对，查看差异'
-            }
-            className={`nodrag nopan pointer-events-auto absolute whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm shadow-sm transition-colors hover:brightness-95 ${LABEL_TONE[visual]}`}
+            title={staticLabel}
+            className={`nodrag nopan pointer-events-auto absolute max-w-[180px] truncate whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm shadow-sm transition-colors hover:brightness-95 ${LABEL_TONE[visual]}`}
             style={{
-              transform: `translate(-50%, -50%) translate(${String(labelX)}px, ${String(labelY)}px)`,
+              transform: `translate(-50%, -50%) translate(${String(staticPlacement.x)}px, ${String(staticPlacement.y)}px)`,
             }}
             onClick={(event) => {
               event.stopPropagation();
@@ -347,21 +686,22 @@ export function RuntimeEdge(props: EdgeProps<FlowEdge>) {
           </button>
         ) : (
           <div
-            className={`nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm ${LABEL_TONE[visual]}`}
+            title={staticLabel}
+            className={`nodrag nopan pointer-events-auto absolute max-w-[180px] truncate whitespace-nowrap rounded-[4px] border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm ${LABEL_TONE[visual]}`}
             style={{
-              transform: `translate(-50%, -50%) translate(${String(labelX)}px, ${String(labelY)}px)`,
+              transform: `translate(-50%, -50%) translate(${String(staticPlacement.x)}px, ${String(staticPlacement.y)}px)`,
             }}
           >
             {staticLabel}
           </div>
         )}
         {concLabel !== undefined &&
-        pill === undefined &&
         staticLabel === undefined &&
         concPlacement !== null &&
         concPlacement.visible ? (
           <div
-            className={`nodrag nopan pointer-events-none absolute whitespace-nowrap rounded-full border px-1.5 py-0.5 font-label-sm text-label-sm transition-colors ${concLabelTone}`}
+            title={concLabel}
+            className={`nodrag nopan pointer-events-auto absolute max-w-[180px] truncate whitespace-nowrap rounded-full border px-1.5 py-0.5 font-label-sm text-label-sm transition-colors ${concLabelTone}`}
             style={{
               transform: `translate(-50%, -50%) translate(${String(concPlacement.x)}px, ${String(concPlacement.y)}px)`,
             }}

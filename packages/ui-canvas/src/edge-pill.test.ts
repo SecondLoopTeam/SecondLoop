@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EdgePillBox } from './edge-pill.js';
-import { EDGE_PILL_GAP, estimatePillSize, placeEdgePill } from './edge-pill.js';
+import { EDGE_PILL_GAP, EDGE_PILL_MAX_WIDTH, estimatePillSize, placeEdgePill } from './edge-pill.js';
 
 function pillRect(
   placement: { x: number; y: number },
@@ -76,7 +76,7 @@ describe('placeEdgePill', () => {
     expect(distance(rect, tight)).toBeGreaterThanOrEqual(8);
   });
 
-  it('keeps the 8px clearance when the target card is lower than the source', () => {
+  it('prefers the collision-free original midpoint when the target card is lower than the source', () => {
     const lower: EdgePillBox = { x: 150, y: 200, width: 100, height: 80 };
     const placement = placeEdgePill({
       source,
@@ -87,7 +87,9 @@ describe('placeEdgePill', () => {
     });
 
     expect(placement.visible).toBe(true);
-    expect(placement.placement).toBe('above');
+    expect(placement.placement).toBe('midpoint');
+    expect(placement.x).toBe(125);
+    expect(placement.y).toBe(140);
     const rect = pillRect(placement, pill);
     expect(distance(rect, source)).toBeGreaterThanOrEqual(8);
     expect(distance(rect, lower)).toBeGreaterThanOrEqual(8);
@@ -132,5 +134,160 @@ describe('placeEdgePill', () => {
     expect(short.width).toBeGreaterThan(0);
     expect(long.width).toBeGreaterThan(short.width);
     expect(short.height).toBeGreaterThan(0);
+  });
+
+  it('caps the estimated width at EDGE_PILL_MAX_WIDTH so it matches the DOM max-w cap', () => {
+    const huge = estimatePillSize('这是一个非常非常长的分支条件'.repeat(10));
+    expect(huge.width).toBe(EDGE_PILL_MAX_WIDTH);
+    expect(huge.height).toBe(22);
+    expect(estimatePillSize('短').width).toBeLessThan(EDGE_PILL_MAX_WIDTH);
+
+    const placement = placeEdgePill({
+      source,
+      target,
+      midpoint: { x: 120, y: 40 },
+      pill: huge,
+      gap: EDGE_PILL_GAP,
+    });
+    expect(placement.visible).toBe(true);
+    expect(distance(pillRect(placement, huge), source)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(pillRect(placement, huge), target)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+  });
+
+  it('stacks two 180px sibling branch labels from one source without overlap at a 48px gap', () => {
+    const branchSource: EdgePillBox = { x: 76, y: 0, width: 200, height: 60 };
+    const targetA: EdgePillBox = { x: 324, y: 0, width: 200, height: 60 };
+    const targetB: EdgePillBox = { x: 324, y: 240, width: 200, height: 60 };
+    const size = estimatePillSize('超长分支条件'.repeat(30));
+    expect(size.width).toBe(EDGE_PILL_MAX_WIDTH);
+
+    const first = placeEdgePill({
+      source: branchSource,
+      target: targetA,
+      midpoint: { x: 300, y: 30 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [targetB],
+    });
+    expect(first.visible).toBe(true);
+    const firstRect = pillRect(first, size);
+    expect(distance(firstRect, branchSource)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(firstRect, targetA)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(firstRect, targetB)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+
+    const second = placeEdgePill({
+      source: branchSource,
+      target: targetB,
+      midpoint: { x: 300, y: 30 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [targetA],
+      occupied: [firstRect],
+    });
+    expect(second.visible).toBe(true);
+    const secondRect = pillRect(second, size);
+    expect(distance(secondRect, branchSource)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(secondRect, targetA)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(secondRect, targetB)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(distance(secondRect, firstRect)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(first.x === second.x && first.y === second.y).toBe(false);
+  });
+
+  it('clears a third neighbouring card above the right column and keeps siblings distinct', () => {
+    const branchSource: EdgePillBox = { x: 76, y: 0, width: 200, height: 60 };
+    const upperNeighbour: EdgePillBox = { x: 324, y: -120, width: 200, height: 120 };
+    const targetA: EdgePillBox = { x: 324, y: 240, width: 200, height: 60 };
+    const targetB: EdgePillBox = { x: 324, y: 480, width: 200, height: 60 };
+    const size = estimatePillSize('超长分支条件'.repeat(30));
+
+    const first = placeEdgePill({
+      source: branchSource,
+      target: targetA,
+      midpoint: { x: 300, y: 30 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [upperNeighbour, targetB],
+    });
+    expect(first.visible).toBe(true);
+    const firstRect = pillRect(first, size);
+    for (const card of [branchSource, upperNeighbour, targetA, targetB]) {
+      expect(distance(firstRect, card)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    }
+
+    const second = placeEdgePill({
+      source: branchSource,
+      target: targetB,
+      midpoint: { x: 300, y: 30 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [upperNeighbour, targetA],
+      occupied: [firstRect],
+    });
+    expect(second.visible).toBe(true);
+    const secondRect = pillRect(second, size);
+    for (const card of [branchSource, upperNeighbour, targetA, targetB]) {
+      expect(distance(secondRect, card)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    }
+    expect(distance(secondRect, firstRect)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    expect(firstRect.y + firstRect.height).toBeLessThan(upperNeighbour.y + upperNeighbour.height);
+  });
+
+  it('ignores a far unrelated card and keeps local labels at y=-19 and y=-49 (P1-B)', () => {
+    const localSource: EdgePillBox = { x: 0, y: 0, width: 100, height: 60 };
+    const localTarget: EdgePillBox = { x: 148, y: 0, width: 100, height: 60 };
+    const farCard: EdgePillBox = { x: 1300, y: -1200, width: 100, height: 80 };
+    const size = estimatePillSize('超长分支条件'.repeat(30));
+    expect(size.width).toBe(EDGE_PILL_MAX_WIDTH);
+
+    const first = placeEdgePill({
+      source: localSource,
+      target: localTarget,
+      midpoint: { x: 100, y: 50 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [farCard],
+    });
+    expect(first.visible).toBe(true);
+    expect(first.placement).toBe('above');
+    expect(first.x).toBe(100);
+    expect(first.y).toBe(-19);
+    const firstRect = pillRect(first, size);
+    for (const card of [localSource, localTarget, farCard]) {
+      expect(distance(firstRect, card)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    }
+
+    const second = placeEdgePill({
+      source: localSource,
+      target: localTarget,
+      midpoint: { x: 100, y: 50 },
+      pill: size,
+      gap: EDGE_PILL_GAP,
+      obstacles: [farCard],
+      occupied: [firstRect],
+    });
+    expect(second.visible).toBe(true);
+    expect(second.x).toBe(100);
+    expect(second.y).toBe(-49);
+    expect(second.y).not.toBe(-1219);
+    const secondRect = pillRect(second, size);
+    for (const card of [localSource, localTarget, farCard]) {
+      expect(distance(secondRect, card)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+    }
+    expect(distance(secondRect, firstRect)).toBeGreaterThanOrEqual(EDGE_PILL_GAP);
+  });
+
+  it('keeps the original midpoint when it is clear of all cards on a wide edge', () => {
+    const wideSource: EdgePillBox = { x: 0, y: 0, width: 100, height: 60 };
+    const wideTarget: EdgePillBox = { x: 400, y: 0, width: 100, height: 60 };
+    const obstacle: EdgePillBox = { x: 200, y: 200, width: 100, height: 60 };
+    const placement = placeEdgePill({
+      source: wideSource,
+      target: wideTarget,
+      midpoint: { x: 300, y: 30 },
+      pill: { width: 180, height: 22 },
+      gap: EDGE_PILL_GAP,
+      obstacles: [obstacle],
+    });
+    expect(placement).toEqual({ x: 300, y: 30, visible: true, placement: 'midpoint' });
   });
 });

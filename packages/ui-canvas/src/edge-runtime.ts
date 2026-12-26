@@ -1,18 +1,21 @@
-import type { GraphIR, MediaKind, RunNodeView, RunView } from '@secondloop/core';
-import { isArtifactNode } from '@secondloop/core';
+import type { GraphIR, RunNodeView, RunView } from '@secondloop/core';
 
 /**
  * The runtime state of one connection, derived only from the graph and the run snapshot.
  *
- * The canvas draws edges from this: a failed edge never shows a produced-count pill, a
- * pruned or not-yet-reached edge is muted, and only a successful `data` edge from a step to
- * its artifact can carry the compact output pill.
+ * The canvas draws edges from this: a failed edge is failed, a pruned or not-yet-reached
+ * edge is muted, and a successful `data` edge from a step to its artifact is succeeded.
+ * Edges no longer carry a runtime data pill that repeats the artifact card title.
  */
 
 export type EdgeRunState = 'idle' | 'succeeded' | 'running' | 'failed' | 'muted';
 
 export interface EdgeRuntimeView {
   state: EdgeRunState;
+  /**
+   * @deprecated Edges no longer render a runtime data pill. Kept optional for source
+   * compatibility with existing consumers; deriveEdgeRuntimes never populates it.
+   */
   pill?: { text: string; cached: boolean };
 }
 
@@ -53,12 +56,6 @@ function succeededForDirection(
   return false;
 }
 
-function unitForMedia(media: MediaKind): string {
-  if (media === 'image') return '张';
-  if (media === 'audio' || media === 'video') return '段';
-  return '份';
-}
-
 export function deriveEdgeRuntimes(
   graph: GraphIR,
   run: RunView | null,
@@ -70,7 +67,6 @@ export function deriveEdgeRuntimes(
   }
 
   const runNodes = new Map(run.nodes.map((node) => [node.nodeId, node]));
-  const graphNodes = new Map(graph.nodes.map((node) => [node.id, node]));
   const result: Record<string, EdgeRuntimeView> = {};
 
   for (const edge of graph.edges) {
@@ -94,28 +90,7 @@ export function deriveEdgeRuntimes(
       continue;
     }
 
-    const view: EdgeRuntimeView = { state: 'succeeded' };
-    const targetNode = graphNodes.get(edge.target);
-    if (
-      edge.kind === 'data' &&
-      edge.direction === 'step_to_artifact' &&
-      targetNode !== undefined &&
-      isArtifactNode(targetNode) &&
-      target !== undefined &&
-      (target.artifact !== undefined || target.fromCache === true)
-    ) {
-      const count =
-        targetNode.dataType.cardinality === 'single'
-          ? 1
-          : (target.mediaUrls?.length ?? target.items?.length ?? 1);
-      const unit = unitForMedia(targetNode.dataType.media);
-      const cached = target.fromCache === true;
-      view.pill = {
-        text: `${targetNode.label} · ${count} ${unit}${cached ? ' · 缓存' : ''}`,
-        cached,
-      };
-    }
-    result[edge.id] = view;
+    result[edge.id] = { state: 'succeeded' };
   }
 
   return result;
