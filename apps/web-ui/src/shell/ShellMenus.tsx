@@ -302,11 +302,16 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
   // stopPropagation keep the key from also reaching window-level handlers (the drawers behind
   // the menu) once the menu has taken it; focus then returns to the trigger so keyboard flow
   // continues where it started.
+  //
+  // The `defaultPrevented` guard is what stops a single Escape closing TWO surfaces: the
+  // CommandPalette's own Escape handler preventDefault()s but keeps bubbling, so without this
+  // check the same key would close the palette AND this menu behind it.
   useEffect(() => {
     const scope = scopeRef.current;
     const release = pushEscapeScope(scope);
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
+      if (event.defaultPrevented) return;
       if (!isTopEscapeScope(scope)) return;
       event.preventDefault();
       event.stopPropagation();

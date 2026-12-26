@@ -6,6 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunHistoryEntry } from '@secondloop/core';
 import { RunHistoryMenu } from './ShellMenus.js';
 import type { RunHistoryMenuProps } from './ShellMenus.js';
+import { TopBar } from './TopBar.js';
+import type { TopBarProps } from './TopBar.js';
+import { CommandPalette } from './CommandPalette.js';
 import { CanvasTopRail } from './CanvasTopRail.js';
 import { NotificationQueue, usePausableDismissTimer } from './NotificationQueue.js';
 import { escapeScopeDepth, pushEscapeScope } from './modal-escape-scope.js';
@@ -48,6 +51,36 @@ function props(over: Partial<RunHistoryMenuProps> = {}): RunHistoryMenuProps {
     onLoadMore: () => undefined,
     hasMore: false,
     onClose: () => undefined,
+    ...over,
+  };
+}
+
+function topBarProps(over: Partial<TopBarProps> = {}): TopBarProps {
+  return {
+    workflowName: '验收工作台',
+    runLabel: '第 3 次',
+    runTone: 'idle',
+    warnings: 0,
+    errors: 0,
+    pendingApprovals: 0,
+    pendingLogins: 0,
+    deliverableCount: 0,
+    canRun: true,
+    isRunning: false,
+    isDark: false,
+    onOpenWorkflowMenu: () => undefined,
+    onOpenRunMenu: () => undefined,
+    onRun: () => undefined,
+    onStop: () => undefined,
+    onFocusApprovals: () => undefined,
+    onTidy: () => undefined,
+    onUndo: () => undefined,
+    onRedo: () => undefined,
+    canUndo: false,
+    canRedo: false,
+    onOpenDeliverables: () => undefined,
+    onToggleTheme: () => undefined,
+    onOpenSettings: () => undefined,
     ...over,
   };
 }
@@ -186,14 +219,12 @@ describe('RunHistoryMenu · dismiss on blank click / Escape', () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it('toggles closed from the trigger itself without a pointerdown→click reopen flicker', async () => {
-    function TriggerHarness(): React.JSX.Element {
+  it('toggles closed from the real TopBar trigger without a pointerdown→click reopen flicker', async () => {
+    function TopBarTriggerHarness(): React.JSX.Element {
       const [open, setOpen] = React.useState(true);
       return (
         <>
-          <button data-run-menu-trigger="true" onClick={() => setOpen((value) => !value)}>
-            第 3 次
-          </button>
+          <TopBar {...topBarProps({ onOpenRunMenu: () => setOpen((value) => !value) })} />
           {open ? <RunHistoryMenu {...props({ onClose: () => setOpen(false) })} /> : null}
         </>
       );
@@ -204,19 +235,80 @@ describe('RunHistoryMenu · dismiss on blank click / Escape', () => {
     const root = createRoot(container);
     roots.push(root);
     await act(async () => {
-      root.render(<TriggerHarness />);
+      root.render(<TopBarTriggerHarness />);
     });
     expect(menuPresent(container)).toBe(true);
 
-    const trigger = container.querySelector<HTMLElement>('[data-run-menu-trigger="true"]')!;
+    // Use the REAL trigger button rendered by TopBar, and click one of its nested spans as a
+    // browser would (the pointerdown target is the child, not the button itself).
+    const trigger = container.querySelector<HTMLButtonElement>('[data-run-menu-trigger="true"]');
+    expect(trigger).not.toBeNull();
+    const child = trigger!.querySelector<HTMLElement>('span') ?? trigger!;
     await act(async () => {
-      // The real browser sequence: pointerdown then click on the same trigger.
-      trigger.dispatchEvent(new Event('pointerdown', { bubbles: true }));
-      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      child.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
 
     // Closed and NOT reopened: a pointerdown close would have let the click re-open it.
     expect(menuPresent(container)).toBe(false);
+  });
+
+  it('does not let one Escape also close the run menu behind an open CommandPalette (P1)', async () => {
+    // The palette's own Escape handler calls preventDefault() but keeps bubbling, so without a
+    // `defaultPrevented` guard a single Escape would close BOTH surfaces. Mount the real
+    // CommandPalette and a real RunHistoryMenu together, palette opened on top.
+    function PaletteOverMenuHarness(): React.JSX.Element {
+      const [paletteOpen, setPaletteOpen] = React.useState(true);
+      const [runMenuOpen, setRunMenuOpen] = React.useState(true);
+      return (
+        <>
+          <button data-run-menu-trigger="true" onClick={() => setRunMenuOpen((value) => !value)}>
+            第 3 次
+          </button>
+          <CommandPalette
+            open={paletteOpen}
+            commands={[{ id: 'run', group: 'action', title: '运行整图', keywords: [] }]}
+            onClose={() => setPaletteOpen(false)}
+            onExecute={() => undefined}
+          />
+          {runMenuOpen ? (
+            <RunHistoryMenu {...props({ onClose: () => setRunMenuOpen(false) })} />
+          ) : null}
+        </>
+      );
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<PaletteOverMenuHarness />);
+    });
+
+    const search = container.querySelector<HTMLInputElement>('[aria-label="搜索命令"]');
+    expect(search).not.toBeNull();
+    expect(menuPresent(container)).toBe(true);
+
+    // First Escape: closes only the palette, the run menu stays open.
+    await act(async () => {
+      search!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(container.querySelector('[aria-label="搜索命令"]')).toBeNull();
+    expect(menuPresent(container)).toBe(true);
+
+    // Second Escape: now the run menu closes and focus returns to its trigger.
+    await act(async () => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(menuPresent(container)).toBe(false);
+    expect(document.activeElement).toBe(
+      container.querySelector('[data-run-menu-trigger="true"]'),
+    );
   });
 });
 
@@ -292,17 +384,39 @@ describe('run-history menu ↔ top rail / notification queue linkage', () => {
 
   it('wires App to derive the rail/queue from runMenuOpen and close it via setRunMenuOpen(false)', () => {
     expect(app).toContain('hidden={runMenuOpen}');
-    expect(app).toContain('paused={runMenuOpen}');
+    // Target the NotificationQueue's own prop (the `paused={runMenuOpen}` at App.tsx around
+    // the BuildCompletionToast is a different surface), so this pins the queue's real input.
+    const queue = app.match(/<NotificationQueue paused=\{([^}]+)\}>/u);
+    expect(queue).not.toBeNull();
+    expect(queue![1]).toContain('runMenuOpen');
     expect(app).toMatch(/<RunHistoryMenu[\s\S]*?onClose=\{\(\) => setRunMenuOpen\(false\)\}/u);
   });
 });
 
 describe('RunHistoryMenu · escape scope hygiene', () => {
-  it('releases its escape scope when unmounted', async () => {
-    const { container } = mountMenu();
+  it('releases its escape scope and listener when unmounted', async () => {
+    const onClose = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    addTrigger();
+    act(() => {
+      root.render(<RunHistoryMenu {...props({ onClose })} />);
+    });
     // The menu owns exactly one LIFO escape scope while open.
     expect(escapeScopeDepth()).toBe(1);
-    void container;
+
+    await act(async () => {
+      root.unmount();
+    });
+    // Unmount pops the scope AND removes the keydown listener.
+    expect(escapeScopeDepth()).toBe(0);
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('only reacts to Escape while it is the innermost scope', () => {
