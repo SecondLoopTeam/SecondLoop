@@ -1,7 +1,9 @@
-import React from 'react';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ReactFlowProvider } from '@xyflow/react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ArtifactCard } from './ArtifactCard.js';
 import { StepCard } from './StepCard.js';
 import { CanvasRuntimeContext } from './canvas-context.js';
@@ -132,6 +134,58 @@ function render(node: React.ReactElement, rt: CanvasRuntimeValue): string {
   );
 }
 
+const mountedRoots: Array<ReturnType<typeof createRoot>> = [];
+afterEach(async () => {
+  for (const root of mountedRoots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+});
+
+async function mount(node: React.ReactElement, rt: CanvasRuntimeValue): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  mountedRoots.push(root);
+  await act(async () => {
+    root.render(
+      React.createElement(
+        ReactFlowProvider,
+        null,
+        React.createElement(CanvasRuntimeContext.Provider, { value: rt }, node),
+      ),
+    );
+  });
+  return container;
+}
+
+function buttonByText(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find(
+    (button) => (button.textContent ?? '').trim() === text,
+  );
+}
+
+function moreItem(key: string): HTMLButtonElement | null {
+  return document.body.querySelector<HTMLButtonElement>(
+    `[data-card-more-menu="true"] [data-more-item="${key}"]`,
+  );
+}
+
+async function openMore(container: HTMLElement): Promise<void> {
+  if (document.body.querySelector('[data-card-more-menu="true"]') !== null) {
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+  }
+  const trigger = container.querySelector<HTMLButtonElement>('[data-card-more-trigger]');
+  if (trigger === null) throw new Error('missing more trigger');
+  await act(async () => {
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
 /** How many times a button's visible label appears in the markup. */
 function labels(html: string, text: string): number {
   return html.split(`>${text}<`).length - 1;
@@ -140,24 +194,29 @@ function labels(html: string, text: string): number {
 const props = (data: unknown): never => ({ id: 'n1', data, selected: false }) as never;
 
 describe('detail tier action buttons', () => {
-  it('draws each step action once, not a second set under the card', () => {
+  it('exposes only the ≤3 high-frequency step actions and never duplicates them', () => {
     const detail = render(React.createElement(StepCard, props(stepData())), runtime('detail'));
     const standard = render(React.createElement(StepCard, props(stepData())), runtime('standard'));
 
-    expect(labels(detail, '仅重试此步')).toBe(1);
-    expect(labels(detail, '重跑下游')).toBe(1);
     expect(labels(detail, '查看详情')).toBe(1);
-    // The detail tier is not allowed to grow a second row of the same actions.
-    expect(labels(detail, '仅重试此步')).toBe(labels(standard, '仅重试此步'));
-    expect(labels(detail, '重跑下游')).toBe(labels(standard, '重跑下游'));
+    expect(labels(detail, 'AI 修改')).toBe(1);
+    expect(detail).toContain('data-card-more-trigger="n1"');
+    // Rerun actions live in 更多 rather than as extra exposed buttons.
+    expect(labels(detail, '仅重试此步')).toBe(0);
+    expect(labels(detail, '重跑下游')).toBe(0);
+    expect(labels(detail, '查看详情')).toBe(labels(standard, '查看详情'));
+    expect(labels(detail, 'AI 修改')).toBe(labels(standard, 'AI 修改'));
   });
 
-  it('draws each artifact action once, and never two controls named 全屏审校', () => {
+  it('exposes only the ≤3 high-frequency artifact actions and keeps 更多 as the single entry', () => {
     const detail = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
 
     expect(labels(detail, '全屏审校')).toBe(1);
-    expect(labels(detail, '下载')).toBe(1);
-    expect(labels(detail, '切换类型')).toBe(1);
+    expect(labels(detail, '复制文案')).toBe(1);
+    expect(detail).toContain('data-card-more-trigger="n1"');
+    // Download and type switching live inside 更多.
+    expect(labels(detail, '下载')).toBe(0);
+    expect(labels(detail, '切换类型')).toBe(0);
     expect(detail).not.toContain('aria-label="全屏审校"');
   });
 
@@ -246,8 +305,11 @@ describe('direction A interaction regressions', () => {
       runtime('detail', { streams: { n1: cacheStream } }),
     );
 
-    // The bolt is drawn as <CardIcon name="bolt" />; a second literal ⚡ would double it.
-    expect(cached).toContain('已复用缓存结果（未重跑）');
+    // The cache cue is the short 缓存 chip with the bolt icon; no literal ⚡ and no long copy.
+    expect(cached).toContain('data-cache-badge="true"');
+    expect(cached).toContain('title="已复用上次缓存结果，未重新计费"');
+    expect(cached).toContain('>缓存<');
+    expect(cached).not.toContain('已复用缓存结果（未重跑）');
     expect(cached).not.toContain('\u26a1');
     // Both the footer button and the floating bar trigger carry this card's id, so a press on
     // another card's trigger can be told apart and closes this switcher.
@@ -276,7 +338,8 @@ describe('failure recovery actions', () => {
     );
     expect(labels(html, '仅重试此步')).toBe(1);
     expect(labels(html, '重跑下游')).toBe(1);
-    expect(html).toContain('去检查模型设置');
+    // 更多 owns the settings shortcut, so the failure body does not duplicate it.
+    expect(html).not.toContain('去检查模型设置');
     expect(html).toContain('连不上模型服务');
   });
 
@@ -285,9 +348,10 @@ describe('failure recovery actions', () => {
       React.createElement(StepCard, props(stepData())),
       failedRuntime({ state: 'failed', error: 'cannot read output manifest' }),
     );
-    // One pair in the floating bar and one pair in the failure block.
+    // 仅重试此步 is exposed in the toolbar and repeated in the failure block; 重跑下游
+    // stays in the failure block while the toolbar menu keeps it reachable.
     expect(labels(html, '仅重试此步')).toBe(2);
-    expect(labels(html, '重跑下游')).toBe(2);
+    expect(labels(html, '重跑下游')).toBe(1);
     // A business failure (missing manifest) must not send the operator to credentials.
     expect(html).not.toContain('去检查模型设置');
     expect(html).toContain('没有产出约定的产物文件');
@@ -306,20 +370,71 @@ describe('failure recovery actions', () => {
     expect(business).not.toContain('去检查模型设置');
   });
 
-  it('attributes a failed artifact with no own error to its producing step', () => {
-    const html = render(
+  it('shortens an upstream failure to 上游未成功 · 查看原因 and selects the producer', async () => {
+    const onSelectNode = vi.fn();
+    const rt = runtime('detail', {
+      onSelectNode,
+      graph: graphWithProducer(),
+      runtimes: {
+        n1: {
+          state: 'failed',
+          attempt: 0,
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+        p1: {
+          state: 'failed',
+          attempt: 0,
+          error: 'fetch failed',
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+    });
+    const html = render(React.createElement(ArtifactCard, props(artifactData())), rt);
+    expect(html).toContain('data-artifact-upstream-failure="true"');
+    expect(html).toContain('上游未成功 · 查看原因');
+    expect(html).not.toContain('上游「生图步骤」执行失败');
+    expect(html).not.toContain('连不上模型服务');
+    // The settings shortcut lives only in 更多 (asserted interactively below), never in the body.
+    expect(html).not.toContain('去检查模型设置');
+
+    const container = await mount(React.createElement(ArtifactCard, props(artifactData())), rt);
+    const link = container.querySelector<HTMLButtonElement>('[data-artifact-upstream-failure="true"]');
+    expect(link).not.toBeNull();
+    await act(async () => {
+      link?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onSelectNode).toHaveBeenCalledWith('p1');
+  });
+
+  it('still offers the settings shortcut inside 更多 when only the artifact itself has the error', async () => {
+    const onOpenSettings = vi.fn();
+    const container = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      failedRuntime({ state: 'failed', error: 'fetch failed' }, { onOpenSettings }),
+    );
+    expect(container.textContent).toContain('连不上模型服务');
+    expect(container.textContent).not.toContain('去检查模型设置');
+    expect(container.querySelector('[data-artifact-upstream-failure]')).toBeNull();
+    await openMore(container);
+    const settings = moreItem('open-settings');
+    expect(settings).not.toBeNull();
+    await act(async () => {
+      settings?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer the settings menu item when a non-bad artifact carries a model-config error', async () => {
+    const onOpenSettings = vi.fn();
+    const container = await mount(
       React.createElement(ArtifactCard, props(artifactData())),
       runtime('detail', {
-        graph: graphWithProducer(),
+        onOpenSettings,
         runtimes: {
           n1: {
-            state: 'failed',
-            attempt: 0,
-            awaitingApproval: false,
-            branchCandidates: [],
-          },
-          p1: {
-            state: 'failed',
+            state: 'aborted',
             attempt: 0,
             error: 'fetch failed',
             awaitingApproval: false,
@@ -328,19 +443,8 @@ describe('failure recovery actions', () => {
         },
       }),
     );
-    expect(html).toContain('上游「生图步骤」执行失败');
-    expect(html).toContain('连不上模型服务');
-    expect(html).toContain('去检查模型设置');
-  });
-
-  it('still shows the settings shortcut when only the artifact itself has the error', () => {
-    const html = render(
-      React.createElement(ArtifactCard, props(artifactData())),
-      failedRuntime({ state: 'failed', error: 'fetch failed' }),
-    );
-    expect(html).toContain('连不上模型服务');
-    expect(html).toContain('去检查模型设置');
-    expect(html).not.toContain('上游「');
+    await openMore(container);
+    expect(moreItem('open-settings')).toBeNull();
   });
 });
 
@@ -454,28 +558,31 @@ describe('pruned cards and diff badges', () => {
 });
 
 describe('floating action bar layout', () => {
-  // The bar floats above the card and used to be pinned to the card's left edge, so a wide
-  // set of actions wrapped into a vertical brick that covered the connection pill below. The
-  // contract now is a single horizontal capsule, centred over the card, that never wraps.
-  const containerClass =
-    'bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2';
-
-  it('lays the artifact floating bar out as a centred, single-line capsule', () => {
+  it('lays the artifact floating bar out as a width-controlled, single-line capsule', () => {
     const html = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
 
-    expect(html).toContain(containerClass);
-    // The button row must not wrap into stacked labels.
-    expect(html).toContain('floating-shadow flex flex-nowrap items-center gap-1');
-    // Each action keeps its label on one line.
-    expect(html).toContain('whitespace-nowrap shrink-0');
+    expect(html).toContain('data-card-toolbar="true"');
+    expect(html).toContain('bottom-full left-1/2 z-20');
+    expect(html).toContain('max-w-[276px]');
+    expect(html).toContain('-translate-x-1/2');
+    // The button row must not wrap into stacked labels or stretch past its cap.
+    expect(html).toContain('floating-shadow flex max-w-full flex-nowrap items-center');
+    expect(html).toContain('overflow-hidden');
+    expect(html).toContain('whitespace-nowrap');
+    expect(html).toContain('shrink-0');
   });
 
-  it('lays the step floating bar out as a centred, single-line capsule', () => {
+  it('lays the step floating bar out as a width-controlled, single-line capsule', () => {
     const html = render(React.createElement(StepCard, props(stepData())), runtime('detail'));
 
-    expect(html).toContain(containerClass);
-    expect(html).toContain('floating-shadow flex flex-nowrap items-center gap-1');
-    expect(html).toContain('whitespace-nowrap shrink-0');
+    expect(html).toContain('data-card-toolbar="true"');
+    expect(html).toContain('bottom-full left-1/2 z-20');
+    expect(html).toContain('max-w-[232px]');
+    expect(html).toContain('-translate-x-1/2');
+    expect(html).toContain('floating-shadow flex max-w-full flex-nowrap items-center');
+    expect(html).toContain('overflow-hidden');
+    expect(html).toContain('whitespace-nowrap');
+    expect(html).toContain('shrink-0');
   });
 });
 
@@ -569,17 +676,342 @@ describe('card body delegation and download URL (Issue #67)', () => {
     expect(html).toContain(`title="${full}"`);
   });
 
-  it('keys the 下载 button off view.downloadUrl: enabled with one, disabled without', () => {
-    const withUrl = render(
+  it('keys the 下载 menu item off view.downloadUrl: enabled with one, disabled without', async () => {
+    const withUrl = await mount(
       React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
       nodeRuntime({ media: 'json', downloadUrl: '/artifacts/art-1.json', preview: { json: { a: 1 } } }),
     );
-    expect(buttonOpenTag(withUrl, '下载')).not.toMatch(/\bdisabled(?!:)/u);
+    await openMore(withUrl);
+    const enabled = buttonByText(document.body, '下载');
+    expect(enabled).toBeDefined();
+    expect(enabled?.disabled).toBe(false);
 
-    const withoutUrl = render(
+    const withoutUrl = await mount(
       React.createElement(ArtifactCard, props(artifactData({ media: 'json' }))),
       nodeRuntime({ media: 'json', preview: { json: { a: 1 } } }),
     );
-    expect(buttonOpenTag(withoutUrl, '下载')).toMatch(/\bdisabled(?!:)/u);
+    await openMore(withoutUrl);
+    const disabled = buttonByText(document.body, '下载');
+    expect(disabled).toBeDefined();
+    expect(disabled?.disabled).toBe(true);
+  });
+});
+
+
+/**
+ * Issue #134: the controlled 「更多 ⋯」 menu must keep every original action reachable,
+ * dismiss on Escape / outside pointerdown, and stay mutually exclusive with the type switcher.
+ */
+describe('card toolbar 更多 menu', () => {
+  it('keeps every step action reachable from 更多 on an active run', async () => {
+    const onOpenAgent = vi.fn();
+    const onRerun = vi.fn();
+    const rt = runtime('detail', {
+      onOpenAgent,
+      onRerun,
+      onRuntimeSteer: noop,
+      runStatus: 'running',
+    });
+    const container = await mount(
+      React.createElement(StepCard, props(stepData())),
+      rt,
+    );
+    expect(buttonByText(container, '临时纠偏')).toBeDefined();
+    expect(buttonByText(container, '查看详情')).toBeDefined();
+    await openMore(container);
+    const menu = document.body.querySelector('[data-card-more-menu="true"]');
+    expect(menu).not.toBeNull();
+    expect(container.querySelector('[data-card-more-menu="true"]')).toBeNull();
+    expect(menu?.parentElement).toBe(document.body);
+    for (const label of ['AI 修改', '仅重试此步', '重跑下游']) {
+      expect(buttonByText(document.body, label)).toBeDefined();
+    }
+    await act(async () => {
+      buttonByText(document.body, 'AI 修改')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenAgent).toHaveBeenCalledWith('n1');
+    await openMore(container);
+    await act(async () => {
+      buttonByText(document.body, '重跑下游')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onRerun).toHaveBeenCalledWith('n1', 'downstream');
+  });
+
+  it('keeps every artifact action reachable from 更多 and closes on Escape', async () => {
+    const onOpenReview = vi.fn();
+    const onCopyArtifactText = vi.fn();
+    const onOpenCompareOriginal = vi.fn();
+    const onRestoreOriginal = vi.fn();
+    const onFreezeList = vi.fn();
+    const onEditArtifactType = vi.fn();
+    const rt = runtime('detail', {
+      onOpenReview,
+      onCopyArtifactText,
+      onOpenCompareOriginal,
+      onRestoreOriginal,
+      onFreezeList,
+      onEditArtifactType,
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          artifact: { ...({
+            artifactId: 'art-1',
+            runId: 'run-1',
+            nodeId: 'n1',
+            attempt: 1,
+            inputHash: 'hash',
+            type: 'markdown',
+            summary: '一段文案',
+            storageUri: 'storage://art-1',
+            sizeBytes: 128,
+            origin: 'manual',
+          }) },
+          aiOriginalArtifactId: 'ai-orig-1',
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+    });
+    const container = await mount(
+      React.createElement(ArtifactCard, props(artifactData({ cardinality: 'list' }))),
+      rt,
+    );
+    expect(buttonByText(container, '全屏审校')).toBeDefined();
+    expect(buttonByText(container, '复制文案')).toBeDefined();
+    await openMore(container);
+    const menu = document.body.querySelector('[data-card-more-menu="true"]');
+    expect(menu).not.toBeNull();
+    expect(menu?.parentElement).toBe(document.body);
+    for (const label of ['下载', '对比 AI 原稿', '恢复 AI 原稿', '冻结为测试数据', '切换类型']) {
+      expect(buttonByText(document.body, label)).toBeDefined();
+    }
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+  });
+
+  it('closes the artifact 更多 menu on an outside pointerdown and keeps type switching exclusive', async () => {
+    const container = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail'),
+    );
+    await openMore(container);
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).not.toBeNull();
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+
+    await openMore(container);
+    await act(async () => {
+      buttonByText(document.body, '切换类型')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+    const switcher = container.querySelector<HTMLElement>('[role="group"][aria-label="产物类型"]');
+    expect(switcher).not.toBeNull();
+    // The type switcher is anchored `absolute` inside the card footer (not `fixed` inside
+    // React Flow's transform), so it does not suffer the portal offset bug.
+    expect(switcher?.className).toContain('absolute');
+    expect(switcher?.className).not.toContain('fixed');
+
+    // Opening 更多 while the type switcher is open closes the switcher instead of stacking.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-card-more-trigger]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).not.toBeNull();
+    expect(container.querySelector('[role="group"][aria-label="产物类型"]')).toBeNull();
+  });
+});
+
+describe('card toolbar portal placement and viewport guards (review fix)', () => {
+  it('portals the menu to document.body and clamps its fixed coordinates to the viewport', async () => {
+    const previousWidth = window.innerWidth;
+    const previousHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 500 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 400 });
+    try {
+      const container = await mount(
+        React.createElement(StepCard, props(stepData())),
+        runtime('detail', { onRuntimeSteer: noop, runStatus: 'running' }),
+      );
+      const trigger = container.querySelector<HTMLButtonElement>('[data-card-more-trigger]');
+      expect(trigger).not.toBeNull();
+      if (trigger !== null) {
+        trigger.getBoundingClientRect = () =>
+          ({
+            left: 450,
+            top: 360,
+            bottom: 380,
+            right: 490,
+            width: 40,
+            height: 20,
+            x: 450,
+            y: 360,
+            toJSON: () => ({}),
+          }) as DOMRect;
+      }
+      await act(async () => {
+        trigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      const menu = document.body.querySelector<HTMLElement>('[data-card-more-menu="true"]');
+      expect(menu).not.toBeNull();
+      expect(menu?.parentElement).toBe(document.body);
+      expect(container.querySelector('[data-card-more-menu="true"]')).toBeNull();
+      // Step active menu has 3 items -> 3 * 32 + 8 = 104px tall.
+      // left = 500 - 208 - 8 = 284, top = 400 - 104 - 8 = 288.
+      expect(menu?.style.left).toBe('284px');
+      expect(menu?.style.top).toBe('288px');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: previousWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: previousHeight });
+    }
+  });
+
+  it('closes on window resize and captured scroll / wheel events', async () => {
+    const container = await mount(
+      React.createElement(StepCard, props(stepData())),
+      runtime('detail', { onRuntimeSteer: noop, runStatus: 'running' }),
+    );
+
+    await openMore(container);
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+
+    await openMore(container);
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new Event('scroll'));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+
+    await openMore(container);
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new Event('wheel'));
+    });
+    expect(document.body.querySelector('[data-card-more-menu="true"]')).toBeNull();
+  });
+
+  it('restores 去检查模型设置 inside 更多 for a model-config failure', async () => {
+    const onOpenSettings = vi.fn();
+    const failedRuntime = runtime('detail', {
+      onOpenSettings,
+      runtimes: {
+        n1: {
+          state: 'failed',
+          attempt: 1,
+          error: 'fetch failed',
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+    });
+    const editable = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      failedRuntime,
+    );
+    await openMore(editable);
+    const settings = moreItem('open-settings');
+    expect(settings).not.toBeNull();
+    expect(settings?.textContent).toContain('去检查模型设置');
+    expect(settings?.disabled).toBe(false);
+    await act(async () => {
+      settings?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides 去检查模型设置 in read-only snapshots', async () => {
+    const onOpenSettings = vi.fn();
+    const readOnly = await mount(
+      React.createElement(ArtifactCard, props(artifactData())),
+      runtime('detail', {
+        onOpenSettings,
+        readOnly: true,
+        runtimes: {
+          n1: {
+            state: 'failed',
+            attempt: 1,
+            error: 'fetch failed',
+            awaitingApproval: false,
+            branchCandidates: [],
+          },
+        },
+      }),
+    );
+    await openMore(readOnly);
+    expect(moreItem('open-settings')).toBeNull();
+  });
+
+  it('keeps 上游未成功 · 查看原因 when the producer failed without an error string', async () => {
+    const onSelectNode = vi.fn();
+    const rt = runtime('detail', {
+      onSelectNode,
+      graph: graphWithProducer(),
+      runtimes: {
+        n1: {
+          state: 'failed',
+          attempt: 0,
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+        p1: {
+          state: 'failed',
+          attempt: 0,
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+    });
+    const html = render(React.createElement(ArtifactCard, props(artifactData())), rt);
+    expect(html).toContain('data-artifact-upstream-failure="true"');
+    expect(html).toContain('上游未成功 · 查看原因');
+
+    const container = await mount(React.createElement(ArtifactCard, props(artifactData())), rt);
+    const link = container.querySelector<HTMLButtonElement>('[data-artifact-upstream-failure="true"]');
+    expect(link).not.toBeNull();
+    await act(async () => {
+      link?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onSelectNode).toHaveBeenCalledWith('p1');
+  });
+
+  it('offers 去检查模型设置 from 更多 on an upstream model-config failure too', async () => {
+    const onOpenSettings = vi.fn();
+    const rt = runtime('detail', {
+      onOpenSettings,
+      graph: graphWithProducer(),
+      runtimes: {
+        n1: {
+          state: 'failed',
+          attempt: 0,
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+        p1: {
+          state: 'failed',
+          attempt: 0,
+          error: 'fetch failed',
+          awaitingApproval: false,
+          branchCandidates: [],
+        },
+      },
+    });
+    const container = await mount(React.createElement(ArtifactCard, props(artifactData())), rt);
+    await openMore(container);
+    const settings = moreItem('open-settings');
+    expect(settings).not.toBeNull();
+    expect(settings?.textContent).toContain('去检查模型设置');
+    await act(async () => {
+      settings?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
 });

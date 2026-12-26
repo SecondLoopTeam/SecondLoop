@@ -57,11 +57,11 @@ export function AiEditBadgeChip(props: { badge: AiEditBadge; onOpen(): void; cla
         event.stopPropagation();
         props.onOpen();
       }}
-      className={`nodrag nopan inline-flex max-w-full shrink-0 items-center truncate whitespace-nowrap rounded-full border px-1.5 py-0.5 font-label-sm text-label-sm ${
+      className={`nodrag nopan inline-flex max-w-full shrink-0 items-center overflow-hidden whitespace-nowrap rounded-full border px-1.5 py-0.5 font-label-sm text-label-sm ${
         aiEditBadgeClass(props.badge)
       } ${props.className ?? ''}`}
     >
-      {aiEditBadgeLabel(props.badge)}
+      <span className="min-w-0 truncate">{aiEditBadgeLabel(props.badge)}</span>
     </button>
   );
 }

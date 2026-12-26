@@ -90,16 +90,19 @@ describe('StepCard skill unavailable state (Issue #51)', () => {
     expect(html).not.toContain('公共');
   });
 
-  it('keeps a healthy public skill on 公共', () => {
+  it('keeps a healthy public skill on the concise 就绪 status without a 公共 prefix', () => {
     const html = render({ skillId: 'note-writer' });
-    expect(html).toContain('公共 · 就绪');
+    expect(html).toContain('>就绪<');
+    expect(html).not.toContain('公共 · 就绪');
     expect(html).not.toContain('技能不可用');
     expect(html).not.toContain('data-skill-unavailable');
   });
 
-  it('keeps a draft-private variant on 定制', () => {
+  it('drops the daily 定制 prefix from a draft-private variant status line', () => {
     const html = render({ variantBase: 'note-writer', variantId: 'n1-variant' });
-    expect(html).toContain('定制 · 就绪');
+    expect(html).toContain('>就绪<');
+    expect(html).not.toContain('定制 · 就绪');
+    expect(html).not.toContain('定制');
     expect(html).not.toContain('技能不可用');
   });
 

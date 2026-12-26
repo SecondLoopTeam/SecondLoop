@@ -99,9 +99,10 @@ describe('StepCard — MCP step', () => {
     expect(html).toContain('Notion 官方 MCP · query_database');
   });
 
-  it('carries the MCP source badge in the subtitle', () => {
+  it('shows the concise ready status without a source prefix', () => {
     const html = render();
-    expect(html).toContain('MCP · 就绪');
+    expect(html).toContain('>就绪<');
+    expect(html).not.toContain('MCP · 就绪');
   });
 
   it('draws no binding line for a non-MCP step', () => {

@@ -29,8 +29,10 @@ const SAFE_HREF = /^(?:https?:|mailto:)/iu;
 
 const DENSITY_ROOT: Record<PreviewDensity, string> = {
   // The card clamps its own height and fades the bottom only when it actually overflows.
-  // `overflow-hidden` is the clamp; there is deliberately no `overflow-y-auto` and no
-  // `nowheel`, because a card that scrolls would fight the canvas for the wheel.
+  // `overflow-hidden` is the clamp; there is deliberately no `overflow-y-auto` on the root,
+  // because a card that scrolls vertically would fight the canvas for the wheel. Wide tables
+  // are the one exception: their own wrapper is horizontally scrollable and marked
+  // `nowheel`/`nodrag` so React Flow does not zoom/pan or drag the node while scrolling it.
   card: 'max-h-[156px] overflow-hidden px-2 py-1.5',
   drawer: '',
   reference: 'max-h-[96px] overflow-hidden',
@@ -84,7 +86,7 @@ const CODE_BLOCK_CLASS = 'font-mono-sm text-mono-sm text-md-code-ink';
 const InPreContext = createContext(false);
 
 function proseComponents(density: PreviewDensity): Components {
-  const tableWrap = density === 'drawer' ? 'my-2 overflow-x-auto' : 'my-2 overflow-hidden';
+  const tableWrap = 'my-2 overflow-x-auto nowheel nodrag nopan';
   return {
     a: ({ href, children }) =>
       href !== undefined && SAFE_HREF.test(href) ? (

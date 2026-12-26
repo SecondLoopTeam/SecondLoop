@@ -66,7 +66,8 @@ export function StreamProgress({
 
       {text.length > 0 ? (
         <pre
-          className={`overflow-hidden whitespace-pre-wrap break-words font-body-sm text-body-sm leading-relaxed text-text-secondary ${
+          data-stream-progress="true"
+          className={`overflow-hidden whitespace-pre-wrap break-words font-body-sm text-body-sm leading-[18px] text-text-secondary ${
             fade ? 'card-text-fade' : ''
           }`}
           style={{ maxHeight: `${String(lines * 18)}px` }}

@@ -325,6 +325,9 @@ export function aggregateItemProgress(
 /**
  * The aggregate line under a running concurrency card, in the design's exact order:
  * `共20 · 进行中4 · 成功13 · 失败2 · 待接管1`.
+ *
+ * Kept as the full detail string for hover titles (and Sub-3 compatibility); the card
+ * surface itself uses `compactProgressSummary` below.
  */
 export function progressSummary(progress: ItemProgress): string {
   return [
@@ -334,6 +337,48 @@ export function progressSummary(progress: ItemProgress): string {
     `失败${progress.failed}`,
     `待接管${progress.takeover}`,
   ].join(' · ');
+}
+
+export interface CompactProgressAlert {
+  kind: 'failed' | 'takeover';
+  label: string;
+  count: number;
+}
+
+export interface CompactProgress {
+  /** Single-line summary for the card surface, e.g. `进行中 6/7` or `已完成 1/1`. */
+  summary: string;
+  /** Exception chips only when there is a failure or a takeover waiting for the operator. */
+  alerts: readonly CompactProgressAlert[];
+  /** Full five-count breakdown, kept for the hover title. */
+  detail: string;
+}
+
+/**
+ * The compact, single-line concurrency progress the canvas card shows (Issue #134).
+ *
+ * The old five-count line wrapped onto two lines and clipped inside a 232px card. The card
+ * now shows one short line and only surfaces failure / takeover chips when their count is
+ * non-zero, while the full breakdown stays available through `progressSummary` on hover.
+ */
+export function compactProgressSummary(progress: ItemProgress): CompactProgress {
+  const active = progress.running + progress.pending;
+  const summary =
+    active > 0
+      ? `进行中 ${String(progress.running)}/${String(progress.total)}`
+      : `已完成 ${String(progress.approved)}/${String(progress.total)}`;
+  const alerts: CompactProgressAlert[] = [];
+  if (progress.failed > 0) {
+    alerts.push({ kind: 'failed', label: `失败 ${String(progress.failed)}`, count: progress.failed });
+  }
+  if (progress.takeover > 0) {
+    alerts.push({
+      kind: 'takeover',
+      label: `待接管 ${String(progress.takeover)}`,
+      count: progress.takeover,
+    });
+  }
+  return { summary, alerts, detail: progressSummary(progress) };
 }
 
 /** The four progress-bar segments as percentages (approved/running/failed/takeover). */

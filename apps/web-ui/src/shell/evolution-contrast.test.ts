@@ -96,7 +96,7 @@ describe('Issue #68 明暗双主题对比度', () => {
       new URL('../../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
     ];
     for (const file of files) {
-      const source = readFileSync(file, 'utf8');
+      const source = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu, '');
       expect(source, file.pathname).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
     }
   });

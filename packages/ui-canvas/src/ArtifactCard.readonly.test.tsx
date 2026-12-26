@@ -129,6 +129,19 @@ function buttonByText(container: HTMLElement, text: string): HTMLButtonElement |
   );
 }
 
+async function openMore(container: HTMLElement): Promise<void> {
+  if (document.body.querySelector('[data-card-more-menu="true"]') !== null) {
+    await act(async () => {
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    });
+  }
+  const trigger = container.querySelector<HTMLButtonElement>('[data-card-more-trigger]');
+  if (trigger === null) throw new Error('missing more trigger');
+  await act(async () => {
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
 describe('ArtifactCard in a read-only snapshot', () => {
   it('hides / disables the inline draft-write controls (replace image, restore, type switch)', async () => {
     const data = artifactData();
@@ -268,7 +281,8 @@ describe('ArtifactCard downloads (Issue #67 AC-4)', () => {
           } as never),
           runtime(nodeRuntime({ media, downloadUrl: '/artifacts/art-1', preview })),
         );
-        const download = buttonByText(container, '下载');
+        await openMore(container);
+        const download = buttonByText(document.body, '下载');
         expect(download).not.toBeUndefined();
         expect(download?.disabled).toBe(false);
         await act(async () => {
@@ -290,7 +304,8 @@ describe('ArtifactCard downloads (Issue #67 AC-4)', () => {
       } as never),
       runtime(nodeRuntime({ media: 'json', preview: { json: { a: 1 } } })),
     );
-    const download = buttonByText(container, '下载');
+    await openMore(container);
+    const download = buttonByText(document.body, '下载');
     expect(download?.disabled).toBe(true);
   });
 });

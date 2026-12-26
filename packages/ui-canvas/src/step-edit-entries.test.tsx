@@ -197,31 +197,95 @@ describe('step card AI-edit badge (four states)', () => {
 });
 
 describe('step card 临时纠偏 (runtime steering)', () => {
-  it('is hidden when no run is active', () => {
+  it('is absent from the card body and toolbar when no run is active', () => {
     const html = staticRender(runtime({ onRuntimeSteer: noop, runStatus: 'succeeded' }));
     expect(html).not.toContain('data-runtime-steer="true"');
+    expect(html).not.toContain('>临时纠偏<');
+    expect(html).not.toContain('只改本次结果（临时纠偏）');
   });
 
-  it('appears and posts through onRuntimeSteer for queued / waiting_approval', () => {
-    for (const status of ['queued', 'waiting_approval'] as const) {
+  it('exposes 临时纠偏 in the floating toolbar for queued / running / waiting_approval', () => {
+    for (const status of ['queued', 'running', 'waiting_approval'] as const) {
       const html = staticRender(runtime({ onRuntimeSteer: noop, runStatus: status }));
-      expect(html).toContain('data-runtime-steer="true"');
-      expect(html).toContain('只改本次结果');
+      expect(html).toContain('data-toolbar-action="steer"');
+      expect(html).toContain('>临时纠偏<');
+      expect(html).toContain('title="仅影响本次运行，不修改流程模板"');
+      // The long inline explanation and form are gone from the card body until clicked.
+      expect(html).not.toContain('data-runtime-steer="true"');
+      expect(html).not.toContain('只改本次结果（临时纠偏）');
+      expect(html).not.toContain('仅影响本次运行，不修改流程模板</p>');
+      if (status === 'waiting_approval') {
+        expect(html).toContain('该步骤待审批，纠偏将在其继续执行时生效');
+      } else {
+        expect(html).not.toContain('该步骤待审批，纠偏将在其继续执行时生效');
+      }
     }
   });
 
-  it('shows the honest waiting_approval hint', () => {
-    const html = staticRender(runtime({ onRuntimeSteer: noop, runStatus: 'waiting_approval' }));
-    expect(html).toContain('纠偏将在其继续执行时生效');
-  });
-
-  it('sends the typed correction through onRuntimeSteer', () => {
+  it('shows the approval-state hint inside the opened steering panel', async () => {
     const onRuntimeSteer = vi.fn();
-    const container = mount(runtime({ onRuntimeSteer, runStatus: 'running' }));
-    const open = buttonByText(container, '只改本次结果（临时纠偏）');
+    const container = mount(runtime({ onRuntimeSteer, runStatus: 'waiting_approval' }));
+    const open = buttonByText(container, '临时纠偏');
     expect(open).toBeDefined();
     act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    const panel = container.querySelector('[data-runtime-steer="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.textContent).toContain('该步骤待审批，纠偏将在其继续执行时生效');
+  });
 
+  it('lets the steering panel close via toggle, close button and Escape, and keeps hint text wrapping', () => {
+    const onRuntimeSteer = vi.fn();
+    const container = mount(runtime({ onRuntimeSteer, runStatus: 'running' }));
+    const open = buttonByText(container, '临时纠偏');
+    expect(open).toBeDefined();
+
+    // Toggle open, then toggle closed from the same toolbar button.
+    act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    const panel = container.querySelector<HTMLElement>('[data-runtime-steer="true"]');
+    expect(panel).not.toBeNull();
+    expect(panel?.className).toContain('whitespace-normal');
+    const hint = panel?.querySelector<HTMLElement>('[data-runtime-steer-hint="true"]');
+    expect(hint?.className).toContain('whitespace-normal');
+    expect(hint?.className).toContain('break-words');
+    expect(hint?.textContent).toContain('仅影响本次运行，不修改流程模板');
+    act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-runtime-steer="true"]')).toBeNull();
+
+    // Explicit 关闭 button exits the panel.
+    act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-runtime-steer="true"]')).not.toBeNull();
+    const close = container.querySelector<HTMLButtonElement>('button[aria-label="关闭临时纠偏"]');
+    expect(close).not.toBeNull();
+    act(() => close?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-runtime-steer="true"]')).toBeNull();
+
+    // Escape exits the panel too.
+    act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(container.querySelector('[data-runtime-steer="true"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(container.querySelector('[data-runtime-steer="true"]')).toBeNull();
+  });
+
+  it('keeps the active-run toolbar to three buttons with AI 修改 inside 更多', () => {
+    const html = staticRender(runtime({ onRuntimeSteer: noop, runStatus: 'running' }));
+    expect(html).toContain('data-toolbar-action="steer"');
+    expect(html).toContain('data-toolbar-action="details"');
+    expect(html).toContain('data-card-more-trigger="s1"');
+    expect(html).not.toContain('>AI 修改<');
+  });
+
+  it('sends the typed correction through onRuntimeSteer from the floating toolbar', () => {
+    const onRuntimeSteer = vi.fn();
+    const container = mount(runtime({ onRuntimeSteer, runStatus: 'running' }));
+    const open = buttonByText(container, '临时纠偏');
+    expect(open).toBeDefined();
+    expect(open?.getAttribute('title')).toBe('仅影响本次运行，不修改流程模板');
+    act(() => open?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+
+    const panel = container.querySelector('[data-runtime-steer="true"]');
+    expect(panel).not.toBeNull();
     const textarea = container.querySelector(
       'textarea[aria-label="临时纠偏指令"]',
     ) as HTMLTextAreaElement;

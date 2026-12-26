@@ -5,7 +5,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { BranchOutput, StepFlowNode, StepModelBadge } from './graph-to-flow.js';
 import { describeSkipReason, formatCost, formatDuration, toolActionSummary } from './run-state.js';
-import { SOURCE_BADGE, sourceOf } from './skill-variant.js';
 import { StreamProgress } from './StreamProgress.js';
 import { ChatTextarea } from './ChatTextarea.js';
 import { AiEditBadgeChip } from './ai-edit-badge.js';
@@ -14,19 +13,17 @@ import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import {
   aggregateItemProgress,
+  compactProgressSummary,
   progressSegments,
   progressSummary,
 } from './concurrency.js';
 import { ConcurrencyBadge, useNodeConcurrencyBadge } from './ConcurrencyOverlay.js';
+import { CardToolbar } from './card-toolbar.js';
+import type { CardToolbarAction } from './card-toolbar.js';
+import type { CardMoreMenuItem } from './card-more-menu.js';
 import { CardIcon } from './icons.js';
 import type { CardIconName } from './icons.js';
-import {
-  BRANCH_ANCHOR_START_Y,
-  BRANCH_ROW_HEIGHT,
-  NODE_ANCHOR_Y,
-  STEP_HEADER_MIN_HEIGHT,
-  forkBandSpacerHeight,
-} from './node-size.js';
+import { NODE_ANCHOR_Y } from './node-size.js';
 
 /**
  * A step, drawn as a compact blue capsule (Direction A).
@@ -197,6 +194,22 @@ function resolveEvolutionCardDisplay(
   };
 }
 
+/**
+ * Checkpoint payloads can carry raw tool/page text. The card only ever prints one short
+ * plain-language sentence; anything long, URL-like or stack-like is left to the detail
+ * drawer that the action opens.
+ */
+const CHECKPOINT_DETAIL_MAX = 32;
+
+function shortCheckpointDetail(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const text = raw.trim().replace(/\s+/gu, ' ');
+  if (text === '' || text.length > CHECKPOINT_DETAIL_MAX) return undefined;
+  if (/https?:\/\//iu.test(text)) return undefined;
+  if (/(?:error|exception|traceback|stack|\bat\s+\S+)/iu.test(text)) return undefined;
+  return text;
+}
+
 export function StepCard(props: NodeProps<StepFlowNode>) {
   const { id, data, selected } = props;
   // While a connection is dragged from another card, this node reports how well it would
@@ -217,10 +230,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
   const latestEvolutionAttempt = evolutionState?.latestAttempt;
   const evolutionVisible = evolutionMode !== null;
   const evolutionUnread = (evolutionState?.unreadCount ?? 0) > 0;
-  // Cache cue precedence: the live stream wins when present, then the run view passthrough
-  // (so a refreshed page with no events still shows the reuse pill).
-  const fromCache = stream?.fromCache === true || node?.fromCache === true;
-  const cacheSourceRunId = stream?.cacheSourceRunId ?? node?.cacheSourceRunId;
   const evolutionFailedReasonCode = evolutionDisplay.failedReasonCode;
   const evolutionFailedReasonMessage = evolutionDisplay.failedReasonMessage;
   const evolutionFailedLabel =
@@ -258,10 +267,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     runtime.readOnly !== true &&
     runtime.onRuntimeSteer !== undefined &&
     (runStatus === 'queued' || runStatus === 'running' || runStatus === 'waiting_approval');
-  const runtimeSteerHint =
-    runStatus === 'waiting_approval'
-      ? '该步骤待审批，纠偏将在其继续执行时生效'
-      : '仅影响本次运行，不修改流程模板';
   const missingField = (data.inputPorts ?? [])
     .flatMap((port) => Object.keys(port.dataType.requiredFields ?? {}))
     .find((key) => key.trim() !== '');
@@ -287,6 +292,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             : 'border-danger/30 bg-danger-soft/70';
   const [steering, setSteering] = useState(false);
   const [instruction, setInstruction] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
 
   const state = node?.state ?? 'queued';
   const status = statusOf(state);
@@ -307,12 +313,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : highlight.modifiedNodeIds.includes(id)
         ? 'modified'
         : null;
-  const source = sourceOf(
-    data.kind,
-    data.variantBase !== undefined,
-    data.skillUnavailable === true,
-  );
-  const sourceBadge = SOURCE_BADGE[source];
   const skillUnavailable = data.skillUnavailable === true;
   // A `request_human_login` checkpoint parks the step until the operator completes a live
   // login. Its payload travels on the stream, so the card can offer the drawer directly.
@@ -338,6 +338,37 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : `${checkpoint.protocol ?? 'http:'}//${checkpoint.host}${
           checkpoint.port === undefined ? '' : `:${String(checkpoint.port)}`
         }`);
+  const loginSite =
+    checkpoint?.siteDomain !== undefined && checkpoint.siteDomain.length <= 48
+      ? checkpoint.siteDomain
+      : undefined;
+  const loginDetail = shortCheckpointDetail(checkpoint?.reason);
+  const loginSummary =
+    loginSite === undefined
+      ? `该站点需要登录${loginDetail === undefined ? '，请打开登录窗口完成登录' : `：${loginDetail}`}`
+      : `站点：${loginSite} 需要登录${loginDetail === undefined ? '，请打开登录窗口完成登录' : `：${loginDetail}`}`;
+  const localAddressRaw =
+    localOrigin !== undefined && localOrigin.length <= 48 ? localOrigin : checkpoint?.host;
+  const localAddress =
+    localAddressRaw === undefined
+      ? undefined
+      : localAddressRaw.length <= 32
+        ? localAddressRaw
+        : `${localAddressRaw.slice(0, 31)}…`;
+  const localDetail = shortCheckpointDetail(checkpoint?.reason);
+  const localSummary = `${localAddress === undefined ? '' : `地址：${localAddress} `}${
+    localDetail ?? '该步骤需要访问本地地址，授权后才能继续'
+  }`;
+  const sensitiveDetail =
+    shortCheckpointDetail(checkpoint?.action) ?? shortCheckpointDetail(checkpoint?.reason);
+  const sensitiveIntent = shortCheckpointDetail(checkpoint?.intent);
+  const sensitiveSummary = `即将执行高危操作：${
+    sensitiveDetail ?? '该步骤即将执行不可撤销的操作'
+  }${sensitiveIntent === undefined ? '' : `（${sensitiveIntent}）`}`;
+  const stallDetail = shortCheckpointDetail(checkpoint?.stallReason);
+  const stallSummary = operatorTakeover
+    ? (stallDetail ?? '你正在手动操作该网页，完成后交回 AI 继续。')
+    : (stallDetail ?? '这一步可能卡住了，需要你来决定怎么继续。');
   // Live first, run view second. The stream only ever carries a step's own events, and the
   // cost lands on the *artifact's* `artifact_ready` — so right after a refresh, when there is
   // no live frame, the number has to come from the run view or the card reads as free.
@@ -409,6 +440,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    */
   const itemProgress = aggregateItemProgress(runtime.nodeItems?.[id]);
   const showItemProgress = itemProgress.total > 0;
+  const compactProgress = showItemProgress ? compactProgressSummary(itemProgress) : undefined;
   const concurrency = useNodeConcurrencyBadge(id, runtime.graph, runtime.nodeItems, runtime.readOnly);
   const concurrencyBadge = data.ghost ? null : concurrency.badge;
   // Issue #83 regression: a field-gap warning is a full-width row under the head, so an
@@ -422,37 +454,55 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    * it doing" in one breath — the source badge and the runtime micro-state fused, so the card
    * no longer needs the corner badge that used to collide with the artifact head.
    */
-  const subtitle =
+  const durationPart =
+    usage?.durationMs === undefined ? undefined : formatDuration(usage.durationMs);
+  const checkpointLabel = browserLogin
+    ? '需要登录'
+    : localNetworkAccess
+      ? '等待本地地址授权'
+      : sensitiveAction
+        ? '等待高危操作确认'
+        : stalled
+          ? '需要人工介入'
+          : operatorTakeover
+            ? '人工接管中'
+            : '待确认';
+  const baseStatusLabel =
     status === 'bad'
-      ? { text: `${sourceBadge} · 执行失败`, className: 'text-danger-ink font-medium' }
+      ? '执行失败'
       : status === 'aborted'
-        ? { text: `${sourceBadge} · 已中止`, className: 'text-warning-ink font-medium' }
+        ? '已中止'
         : status === 'busy'
-        ? { text: `${sourceBadge} · 运行中`, className: 'text-accent-ink font-medium' }
-        : status === 'waiting'
-          ? {
-              text: browserLogin
-                ? `${sourceBadge} · 需要登录`
-                : localNetworkAccess
-                  ? `${sourceBadge} · 等待本地地址授权`
-                  : sensitiveAction
-                    ? `${sourceBadge} · 等待高危操作确认`
-                    : stalled
-                      ? `${sourceBadge} · 需要人工介入`
-                      : operatorTakeover
-                        ? `${sourceBadge} · 人工接管中`
-                        : `${sourceBadge} · 待确认`,
-              className: 'text-warning-ink font-medium',
-            }
-          : status === 'ok'
-            ? {
-                text: usageLine === '' ? `${sourceBadge} · 已完成` : `${sourceBadge} · ${usageLine}`,
-                className: 'text-text-secondary',
-              }
-            : skillUnavailable
-              ? { text: `${sourceBadge} · 就绪`, className: 'text-danger-ink font-medium' }
-              : { text: `${sourceBadge} · 就绪`, className: 'text-text-secondary' };
-  const subtitleMono = status === 'ok' && usageLine !== '';
+          ? '运行中'
+          : status === 'waiting'
+            ? checkpointLabel
+            : status === 'ok'
+              ? '已完成'
+              : skillUnavailable
+                ? '技能不可用 · 就绪'
+                : '就绪';
+  const visibleStatusLabel =
+    status === 'ok' && durationPart !== undefined
+      ? `已完成 · ${durationPart}`
+      : baseStatusLabel;
+  const statusTitle = [baseStatusLabel, usageLine]
+    .filter((part) => part !== '')
+    .join(' · ');
+  const statusClassName =
+    status === 'bad'
+      ? 'text-danger-ink font-medium'
+      : status === 'aborted'
+        ? 'text-warning-ink font-medium'
+        : status === 'busy'
+          ? 'text-accent-ink font-medium'
+          : status === 'waiting'
+            ? 'text-warning-ink font-medium'
+            : status === 'ok'
+              ? 'text-text-secondary'
+              : skillUnavailable
+                ? 'text-danger-ink font-medium'
+                : 'text-text-secondary';
+  const subtitleMono = status === 'ok' && durationPart !== undefined;
 
   /*
    * One outline at a time. Selection outranks run state — it is what the operator just did —
@@ -483,9 +533,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         : '';
 
   const showFloatingBar = lod !== 'overview';
-  const floatingBarVisible = selected
-    ? 'opacity-100'
-    : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
+  const steeringOpen = runtimeSteerVisible && steering;
+  useEffect(() => {
+    if (!runtimeSteerVisible) setSteering(false);
+  }, [runtimeSteerVisible]);
+  useEffect(() => {
+    if (!steeringOpen) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setSteering(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [steeringOpen]);
+  const floatingBarVisible =
+    selected || steeringOpen || moreOpen
+      ? 'opacity-100'
+      : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
 
   // Zoomed out, the card is a map pin: disc, title, one subtitle line. Its buttons and
   // micro-metrics belong to the working zoom, not the map.
@@ -508,7 +571,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     lod,
     status,
     skipped,
-    steering,
     checkpointKind,
     usageLine,
     errorText,
@@ -518,7 +580,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     evolutionMode,
     latestEvolutionAttempt?.id,
     evolutionUnread,
-    fromCache,
     fieldGap,
     showItemProgress,
     hasMountedMcp,
@@ -531,6 +592,146 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       : status === 'ok'
         ? 'bg-step-icon-ok'
         : 'bg-step-icon-bg';
+
+  const detailsAction: CardToolbarAction = {
+    key: 'details',
+    icon: 'info',
+    label: '查看详情',
+    onClick: () => runtime.onSelectNode(id),
+  };
+  const aiEditAction: CardToolbarAction = {
+    key: 'ai-edit',
+    icon: 'auto_awesome',
+    label: 'AI 修改',
+    onClick: () => runtime.onOpenAgent(id),
+  };
+  const rerunSingleAction: CardToolbarAction = {
+    key: 'rerun-single',
+    icon: 'play_arrow',
+    label: '仅重试此步',
+    onClick: () => runtime.onRerun(id, 'single'),
+  };
+  const rerunDownstreamItem: CardMoreMenuItem = {
+    key: 'rerun-downstream',
+    icon: 'fast_forward',
+    label: '重跑下游',
+    onClick: () => runtime.onRerun(id, 'downstream'),
+  };
+  const rerunSingleItem: CardMoreMenuItem = {
+    key: 'rerun-single',
+    icon: 'play_arrow',
+    label: '仅重试此步',
+    onClick: () => runtime.onRerun(id, 'single'),
+  };
+  const aiEditItem: CardMoreMenuItem = {
+    key: 'ai-edit',
+    icon: 'auto_awesome',
+    label: 'AI 修改',
+    onClick: () => runtime.onOpenAgent(id),
+  };
+  const loginItem: CardMoreMenuItem[] = browserLogin
+    ? [
+        {
+          key: 'open-login',
+          icon: 'login',
+          label: '打开登录窗口',
+          onClick: () => runtime.onOpenLogin(id),
+        },
+      ]
+    : [];
+  let toolbarActions: CardToolbarAction[] = [];
+  let toolbarMoreItems: CardMoreMenuItem[] = [];
+  if (runtime.readOnly === true) {
+    toolbarActions = [
+      detailsAction,
+      ...(browserLogin
+        ? [
+            {
+              key: 'open-login',
+              icon: 'login' as const,
+              label: '打开登录窗口',
+              onClick: () => runtime.onOpenLogin(id),
+            },
+          ]
+        : []),
+    ];
+  } else if (runtimeSteerVisible) {
+    toolbarActions = [
+      {
+        key: 'steer',
+        icon: 'bolt',
+        label: '临时纠偏',
+        title: '仅影响本次运行，不修改流程模板',
+        description:
+          runStatus === 'waiting_approval'
+            ? '该步骤待审批，纠偏将在其继续执行时生效'
+            : '仅影响本次运行，不修改流程模板',
+        active: steeringOpen,
+        onClick: () => {
+          setSteering((open) => !open);
+          setMoreOpen(false);
+        },
+      },
+      detailsAction,
+    ];
+    toolbarMoreItems = [aiEditItem, rerunSingleItem, rerunDownstreamItem, ...loginItem];
+  } else if (status === 'idle') {
+    toolbarActions = [detailsAction, aiEditAction];
+    toolbarMoreItems = [rerunSingleItem, rerunDownstreamItem, ...loginItem];
+  } else {
+    toolbarActions = [detailsAction, rerunSingleAction];
+    toolbarMoreItems = [aiEditItem, rerunDownstreamItem, ...loginItem];
+  }
+  const steeringPanel = steeringOpen ? (
+    <div
+      data-runtime-steer="true"
+      className="floating-shadow w-[216px] max-w-full whitespace-normal rounded-[8px] border border-border-step bg-card-artifact p-1.5"
+    >
+      <div className="mb-1 flex items-start justify-between gap-2 whitespace-normal">
+        <p
+          data-runtime-steer-hint="true"
+          className="min-w-0 flex-1 whitespace-normal break-words font-label-sm text-label-sm leading-snug text-text-muted"
+        >
+          {runStatus === 'waiting_approval'
+            ? '该步骤待审批，纠偏将在其继续执行时生效'
+            : '仅影响本次运行，不修改流程模板'}
+        </p>
+        <button
+          type="button"
+          aria-label="关闭临时纠偏"
+          title="关闭临时纠偏"
+          className="shrink-0 whitespace-nowrap rounded px-1 font-label-sm text-label-sm text-text-muted hover:bg-surface-sunken hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          onClick={() => setSteering(false)}
+        >
+          关闭
+        </button>
+      </div>
+      <form
+        className="flex items-center gap-1"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submitSteer();
+        }}
+      >
+        <ChatTextarea
+          value={instruction}
+          onChange={setInstruction}
+          onSubmit={submitSteer}
+          placeholder="只改本次结果：告诉这一步本次要怎么调整"
+          ariaLabel="临时纠偏指令"
+          maxHeight={72}
+          className="min-h-7 min-w-0 flex-1 resize-none whitespace-normal break-words rounded-[4px] border border-border-step bg-card-artifact px-1.5 py-0.5 font-label-sm text-label-sm"
+        />
+        <button
+          type="submit"
+          disabled={instruction.trim() === ''}
+          className="h-7 shrink-0 whitespace-nowrap rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
+        >
+          发送纠偏
+        </button>
+      </form>
+    </div>
+  ) : undefined;
   return (
     <div className="relative">
       <article
@@ -564,59 +765,25 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
        * and it flickered away from under the cursor on the way to a button.
        */}
       {showFloatingBar ? (
-        <div
-          className={`nodrag nopan absolute bottom-full left-1/2 z-20 w-max max-w-none -translate-x-1/2 whitespace-nowrap pb-2 transition-opacity ${floatingBarVisible}`}
-        >
-          <div className="floating-shadow flex flex-nowrap items-center gap-1 rounded-[8px] border border-border-step bg-card-artifact px-1.5 py-1">
-            {runtime.readOnly === true ? null : (
-              <>
-                <FloatingAction
-                  icon="play_arrow"
-                  label="仅重试此步"
-                  onClick={() => runtime.onRerun(id, 'single')}
-                />
-                <FloatingDivider />
-                <FloatingAction
-                  icon="fast_forward"
-                  label="重跑下游"
-                  onClick={() => runtime.onRerun(id, 'downstream')}
-                />
-                <FloatingDivider />
-              </>
-            )}
-            <FloatingAction
-              icon="info"
-              label="查看详情"
-              onClick={() => runtime.onSelectNode(id)}
-            />
-            {runtime.readOnly === true ? null : (
-              <>
-                <FloatingDivider />
-                <FloatingAction
-                  icon="auto_awesome"
-                  label="AI 修改"
-                  onClick={() => runtime.onOpenAgent(id)}
-                />
-              </>
-            )}
-            {browserLogin ? (
-              <>
-                <FloatingDivider />
-                <FloatingAction
-                  icon="login"
-                  label="打开登录窗口"
-                  onClick={() => runtime.onOpenLogin(id)}
-                />
-              </>
-            ) : null}
-          </div>
-        </div>
+        <CardToolbar
+          actions={toolbarActions}
+          moreItems={toolbarMoreItems}
+          moreOpen={moreOpen}
+          onMoreOpenChange={(open) => {
+            setMoreOpen(open);
+            if (open) setSteering(false);
+          }}
+          moreTriggerId={id}
+          visibleClass={floatingBarVisible}
+          maxWidthClass="max-w-[232px]"
+          panel={steeringPanel}
+          ariaLabel="步骤操作"
+        />
       ) : null}
 
       {/* Head: the fixed 36px solid action disc, then two compact lines. */}
       <div
         className={`flex w-full gap-3 ${stacked ? 'items-start' : 'items-center'}`}
-        style={forked ? { minHeight: STEP_HEADER_MIN_HEIGHT } : undefined}
       >
         <div
           className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
@@ -644,23 +811,25 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             {data.label}
           </h3>
           <div
-            className="mt-0.5 flex min-w-0 items-center justify-between gap-1.5"
+            className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1"
             data-step-status-line="true"
           >
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span
-                className={`min-w-0 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${subtitle.className}`}
-                title={subtitle.text}
-              >
-                {subtitle.text}
-              </span>
-              {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
-                <ModelBadgeChip badge={data.modelBadge} />
-              ) : null}
-              {aiEdit === undefined ? null : (
-                <AiEditBadgeChip badge={aiEdit} onOpen={() => runtime.onOpenAgent(id)} />
-              )}
-            </div>
+            <span
+              className={`min-w-[56px] flex-1 truncate ${subtitleMono ? 'font-mono-sm text-mono-sm' : 'font-label-sm text-label-sm'} ${statusClassName}`}
+              title={statusTitle}
+            >
+              {visibleStatusLabel}
+            </span>
+            {typeof data.modelBadge === 'object' && data.modelBadge !== null ? (
+              <ModelBadgeChip badge={data.modelBadge} />
+            ) : null}
+            {aiEdit === undefined ? null : (
+              <AiEditBadgeChip
+                badge={aiEdit}
+                className="max-w-[112px]"
+                onOpen={() => runtime.onOpenAgent(id)}
+              />
+            )}
             {concurrencyBadge !== null && !showItemProgress ? (
               <ConcurrencyBadge
                 badge={concurrencyBadge}
@@ -685,20 +854,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               {data.mcpServerName ?? data.mcpServerId} · {data.mcpToolName}
             </span>
           ) : null}
-          {fromCache ? (
-            <span
-              data-cache-pill="true"
-              title={
-                cacheSourceRunId === undefined
-                  ? '已复用缓存结果（未重跑）'
-                  : `来源运行：${cacheSourceRunId}`
-              }
-              className="mt-1 inline-flex w-fit max-w-full items-center gap-1 rounded-full border border-border bg-card-artifact px-2 py-0.5 font-label-sm text-label-sm text-text-secondary"
-            >
-              <CardIcon name="cached" size={12} className="shrink-0" />
-              <span className="truncate">已复用缓存结果（未重跑）</span>
-            </span>
-          ) : null}
           {diffBadge === null ? null : (
             <span
               className={`mt-1 inline-flex w-fit items-center rounded-[4px] border px-1.5 py-0.5 font-label-sm text-label-sm ${diffBadgeClass(diffBadge)}`}
@@ -708,6 +863,47 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           )}
         </div>
       </div>
+
+      {forked ? (
+        <div className="flex w-full min-w-0 flex-col items-end gap-1" data-branch-rail="true">
+          {data.branchOutputs.map((branch) => (
+            <div key={branch.handleId} className="nodrag nopan flex w-full min-w-0 justify-end">
+              <div
+                className={`inline-flex h-[26px] max-w-full items-center gap-1.5 whitespace-nowrap rounded-full border ${
+                  detailed ? 'pl-2.5 pr-2.5' : 'p-1 pr-2.5'
+                } ${BRANCH_PILL[branch.tone]}`}
+              >
+                {detailed ? (
+                  <span
+                    className="min-w-0 truncate font-label-sm text-label-sm font-medium"
+                    title={branch.label}
+                  >
+                    {branch.label}
+                  </span>
+                ) : null}
+                {/*
+                 * A 16px hit area around an 8px dot: the visible mark stays the design's size
+                 * while the target the pointer has to hit is large enough to grab. The handle is
+                 * static inside this in-flow pill, and `top: auto` clears React Flow's default
+                 * percentage anchor.
+                 */}
+                <Handle
+                  type="source"
+                  position={Position.Right}
+                  id={branch.handleId}
+                  style={{ top: 'auto' }}
+                  className="!static !m-0 !flex !h-4 !w-4 !min-h-0 !min-w-0 !transform-none !items-center !justify-center !rounded-full !border-0 !bg-transparent"
+                >
+                  <span
+                    className="pointer-events-none h-2 w-2 rounded-full bg-current"
+                    aria-hidden="true"
+                  />
+                </Handle>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {hasMountedMcp ? (
         <div
@@ -724,14 +920,6 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
         </div>
       ) : null}
 
-      {forked ? (
-        <div
-          aria-hidden="true"
-          data-fork-band-spacer="true"
-          className="w-full"
-          style={{ height: forkBandSpacerHeight(data.branchOutputs.length) }}
-        />
-      ) : null}
 
       {fieldGap ? (
         <button
@@ -752,8 +940,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             →
           </span>
-          {/* Full field list, never truncated: wrapping is what lets every gap stay named. */}
-          <span className="min-w-0 flex-1 break-words">{fieldGapText}</span>
+          <span className="line-clamp-2 min-w-0 flex-1 break-words">{fieldGapText}</span>
         </button>
       ) : null}
 
@@ -798,7 +985,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       ) : status === 'bad' ? (
         <div className="flex flex-col gap-2.5">
           <div className="rounded-[8px] border border-step-fail-border bg-danger-soft px-2.5 py-2">
-            <p className="line-clamp-3 font-body-sm text-body-sm leading-relaxed text-danger-ink">
+            <p className="line-clamp-3 break-words font-body-sm text-body-sm leading-relaxed text-danger-ink">
               {errorText ?? '这一步没有跑成功，可以重试'}
             </p>
           </div>
@@ -807,7 +994,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               data-step-external-failure="true"
               className="rounded-[8px] border border-warning/40 bg-warning-soft/50 px-2.5 py-1.5"
             >
-              <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+              <p className="line-clamp-2 break-words font-body-sm text-body-sm leading-relaxed text-warning-ink">
                 外部故障，可重试：模型服务/网络/浏览器环境/容器等外部原因，通常无需修改技能。
               </p>
             </div>
@@ -856,12 +1043,9 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       ) : status === 'aborted' ? (
         <div className="flex flex-col gap-2.5" data-step-aborted="true">
           <div className="rounded-[8px] border border-warning/40 bg-warning-soft/50 px-2.5 py-2">
-            <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+            <p className="break-words font-body-sm text-body-sm leading-relaxed text-warning-ink">
               已中止，可按需重试
             </p>
-            {usageLine === '' ? null : (
-              <p className="mt-1 font-mono-sm text-mono-sm text-text-secondary">{usageLine}</p>
-            )}
           </div>
           {detailed && runtime.readOnly !== true ? (
             <div className="nodrag nopan flex flex-wrap gap-1">
@@ -885,71 +1069,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           ) : null}
         </div>
       ) : errorText !== undefined && !skipped ? (
-        <p className="line-clamp-3 rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
+        <p className="line-clamp-3 break-words rounded-[4px] bg-danger-soft px-2 py-1.5 font-body-sm text-body-sm leading-snug text-danger-ink">
           {errorText}
         </p>
       ) : null}
 
-      {/* 「只改本次结果」— a run-scoped temporary correction, distinct from the AI template edit.
-          Rides /workbench/agent so it works while queued / running / waiting_approval. */}
-      {runtimeSteerVisible ? (
-        <div className="nodrag nopan flex flex-col gap-1" data-runtime-steer="true">
-          {steering ? (
-            <form
-              className="flex items-center gap-1"
-              onSubmit={(event) => {
-                event.preventDefault();
-                submitSteer();
-              }}
-            >
-              <ChatTextarea
-                value={instruction}
-                onChange={setInstruction}
-                onSubmit={submitSteer}
-                placeholder="只改本次结果：告诉这一步本次要怎么调整"
-                ariaLabel="临时纠偏指令"
-                maxHeight={72}
-                className="min-h-7 min-w-0 flex-1 resize-none rounded-[4px] border border-border-step bg-card-artifact px-1.5 py-0.5 font-label-sm text-label-sm"
-              />
-              <button
-                type="submit"
-                disabled={instruction.trim() === ''}
-                className="h-7 rounded-[4px] bg-accent-solid px-2 font-label-sm text-label-sm text-white hover:bg-accent-solid-hover disabled:opacity-40"
-              >
-                发送纠偏
-              </button>
-            </form>
-          ) : (
-            <button
-              type="button"
-              data-runtime-steer-open="true"
-              className="flex h-6 w-fit items-center gap-1 rounded-[6px] border border-border-step bg-card-artifact px-2 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken"
-              onClick={() => setSteering(true)}
-            >
-              <CardIcon name="bolt" size={12} />
-              只改本次结果（临时纠偏）
-            </button>
-          )}
-          <p className="font-label-sm text-label-sm text-text-muted" data-runtime-steer-hint="true">
-            {runtimeSteerHint}
-          </p>
-        </div>
-      ) : null}
-
       {browserLogin ? (
         <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
-          <div className="font-label-md text-label-md font-medium text-warning-ink">需要登录</div>
-          {checkpoint?.siteDomain === undefined ? null : (
-            <p className="mt-0.5 break-words font-label-sm text-label-sm text-text-secondary">
-              站点：{checkpoint.siteDomain}
-            </p>
-          )}
-          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
-            {checkpoint?.reason ?? '该站点需要登录后才能继续'}
+          <p
+            data-checkpoint-summary="true"
+            className="line-clamp-3 whitespace-normal break-words font-body-sm text-body-sm leading-snug text-warning-ink"
+          >
+            {loginSummary}
           </p>
           <button
             type="button"
-            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
             onClick={() => runtime.onOpenLogin(id)}
           >
             <CardIcon name="login" size={14} />
@@ -960,20 +1095,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
       {localNetworkAccess ? (
         <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
-          <div className="font-label-md text-label-md font-medium text-warning-ink">
-            等待本地地址授权
-          </div>
-          {localOrigin === undefined ? null : (
-            <p className="mt-0.5 break-words font-mono-sm text-mono-sm leading-snug text-text-primary">
-              地址：{localOrigin}
-            </p>
-          )}
-          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
-            {checkpoint?.reason ?? '该步骤需要访问本地地址，授权后才能继续'}
+          <p
+            data-checkpoint-summary="true"
+            className="line-clamp-3 whitespace-normal break-words font-body-sm text-body-sm leading-snug text-warning-ink"
+          >
+            {localSummary}
           </p>
           <button
             type="button"
-            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
             onClick={openInterruption}
           >
             <CardIcon name="warning" size={14} />
@@ -984,20 +1114,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
       {sensitiveAction ? (
         <div className="nodrag nopan rounded-[8px] border border-warning/50 bg-warning-soft/60 px-2.5 py-2">
-          <div className="font-label-md text-label-md font-medium text-warning-ink">
-            等待高危操作确认
-          </div>
-          <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-primary">
-            {checkpoint?.action ?? checkpoint?.reason ?? '该步骤即将执行不可撤销的操作'}
+          <p
+            data-checkpoint-summary="true"
+            className="line-clamp-3 whitespace-normal break-words font-body-sm text-body-sm leading-snug text-warning-ink"
+          >
+            {sensitiveSummary}
           </p>
-          {checkpoint?.intent === undefined ? null : (
-            <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
-              {checkpoint.intent}
-            </p>
-          )}
           <button
             type="button"
-            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
             onClick={openInterruption}
           >
             <CardIcon name="warning" size={14} />
@@ -1008,16 +1133,15 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
 
       {stalled || operatorTakeover ? (
         <div className="nodrag nopan rounded-[8px] border border-danger/40 bg-danger-soft/60 px-2.5 py-2">
-          <div className="font-label-md text-label-md font-medium text-danger-ink">
-            {operatorTakeover ? '人工接管中' : '需要人工介入'}
-          </div>
-          <p className="mt-0.5 line-clamp-3 break-words font-body-sm text-body-sm leading-snug text-text-primary">
-            {checkpoint?.stallReason ??
-              (operatorTakeover ? '你正在手动操作该网页，完成后交回 AI 继续。' : '这一步可能卡住了，需要你来决定怎么继续。')}
+          <p
+            data-checkpoint-summary="true"
+            className="line-clamp-3 whitespace-normal break-words font-body-sm text-body-sm leading-snug text-danger-ink"
+          >
+            {stallSummary}
           </p>
           <button
             type="button"
-            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
+            className="mt-1.5 flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-[6px] bg-accent-solid font-label-md text-label-md text-white hover:bg-accent-solid-hover"
             onClick={() => runtime.onOpenStalled?.(id, checkpoint!)}
           >
             <CardIcon name="warning" size={14} />
@@ -1027,7 +1151,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
       ) : null}
 
       {skipped ? (
-        <p className="rounded-[4px] border border-dashed border-border-step px-2 py-1 font-body-sm text-body-sm text-text-secondary">
+        <p className="break-words rounded-[4px] border border-dashed border-border-step px-2 py-1 font-body-sm text-body-sm text-text-secondary">
           已跳过：{describeSkipReason(node?.skipReason ?? '')}
         </p>
       ) : null}
@@ -1056,9 +1180,16 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               style={{ width: `${String(progressSegments(itemProgress).takeover)}%` }}
             />
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
-            <p className="min-w-0 font-mono-sm text-[10px] leading-tight text-text-secondary">
-              {progressSummary(itemProgress)}
+          <div
+            data-concurrency-summary-row="true"
+            className="flex min-w-0 items-center justify-between gap-1.5 whitespace-nowrap"
+          >
+            <p
+              data-concurrency-summary="true"
+              title={progressSummary(itemProgress)}
+              className="shrink-0 whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary"
+            >
+              {compactProgress?.summary}
             </p>
             {concurrencyBadge === null ? null : (
               <ConcurrencyBadge
@@ -1074,12 +1205,32 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
               />
             )}
           </div>
+          {compactProgress !== undefined && compactProgress.alerts.length > 0 ? (
+            <div
+              data-concurrency-alerts="true"
+              className="mt-1 flex min-w-0 flex-wrap items-center gap-1 whitespace-nowrap"
+            >
+              {compactProgress.alerts.map((alert) => (
+                <span
+                  key={alert.kind}
+                  data-concurrency-alert={alert.kind}
+                  className={`inline-flex h-[18px] shrink-0 items-center whitespace-nowrap rounded-full px-1.5 font-mono-sm text-[10px] font-medium leading-none ${
+                    alert.kind === 'failed'
+                      ? 'bg-danger-soft text-danger-ink'
+                      : 'bg-warning-soft text-warning-ink'
+                  }`}
+                >
+                  {alert.label}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
       {evolutionVisible ? (
         <div
-          className={`-mx-3.5 -mb-3.5 flex min-w-0 flex-row items-center justify-between gap-2 self-stretch whitespace-nowrap rounded-b-[20px] border-t px-3 py-1.5 ${evolutionFooterTone}`}
+          className={`-mx-3.5 -mb-3.5 flex min-w-0 flex-row items-center justify-between gap-2 self-stretch overflow-hidden whitespace-nowrap rounded-b-[20px] border-t px-3 py-1.5 ${evolutionFooterTone}`}
           data-evolution-badge-group="true"
         >
           {evolutionMode === 'evolving' ? (
@@ -1098,11 +1249,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           ) : evolutionMode === 'interrupted' ? (
             <div
               data-evolution-badge="interrupted"
-              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 overflow-hidden whitespace-nowrap"
             >
-              <div className="flex min-w-0 flex-row items-center gap-1.5">
+              <div className="flex min-w-0 flex-1 flex-row items-center gap-1.5">
                 <span
-                  className="whitespace-nowrap font-label-sm text-label-sm font-medium text-text-secondary"
+                  className="min-w-0 truncate whitespace-nowrap font-label-sm text-label-sm font-medium text-text-secondary"
                   title={
                     evolutionDisplay.interruption === undefined
                       ? undefined
@@ -1131,10 +1282,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           ) : evolutionMode === 'pending' ? (
             <div
               data-evolution-badge="pending"
-              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 overflow-hidden whitespace-nowrap"
             >
-              <div className="flex min-w-0 flex-row items-center gap-1.5">
-                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-warning-ink">
+              <div className="flex min-w-0 flex-1 flex-row items-center gap-1.5">
+                <span className="min-w-0 truncate whitespace-nowrap font-label-sm text-label-sm font-medium text-warning-ink">
                   ⚠ 待确认优化
                 </span>
                 {evolutionUnread ? (
@@ -1157,10 +1308,10 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           ) : evolutionMode === 'applied' ? (
             <div
               data-evolution-badge="applied"
-              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 overflow-hidden whitespace-nowrap"
             >
-              <div className="flex min-w-0 flex-row items-center gap-1.5">
-                <span className="whitespace-nowrap font-label-sm text-label-sm font-medium text-success-ink">
+              <div className="flex min-w-0 flex-1 flex-row items-center gap-1.5">
+                <span className="min-w-0 truncate whitespace-nowrap font-label-sm text-label-sm font-medium text-success-ink">
                   ✨ 已自动优化
                 </span>
                 {evolutionUnread ? (
@@ -1183,11 +1334,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           ) : (
             <div
               data-evolution-badge="failed"
-              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 whitespace-nowrap"
+              className="flex w-full min-w-0 flex-row items-center justify-between gap-2 overflow-hidden whitespace-nowrap"
             >
-              <div className="flex min-w-0 flex-row items-center gap-1.5">
+              <div className="flex min-w-0 flex-1 flex-row items-center gap-1.5">
                 <span
-                  className="whitespace-nowrap font-label-sm text-label-sm font-medium text-danger-ink"
+                  className="min-w-0 truncate whitespace-nowrap font-label-sm text-label-sm font-medium text-danger-ink"
                   title={
                     evolutionFailedReasonMessage === undefined
                       ? evolutionFailedReasonCode === 'interrupted'
@@ -1247,55 +1398,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
        * pill at overview zoom would make its edge disappear (and warn `008`). At that zoom
        * the pill shrinks to its dot, which is all a map pin needs.
        *
-       * Each pill row is absolutely positioned at a fixed top offset (the main handle at
-       * ANCHOR_Y, the fork handles stepping down from there), so a card that grows when a
-       * run starts cannot drag its branch lines down with it. Both zoom tiers reserve the
-       * same right padding for the handle so its x anchor cannot drift across the LOD
-       * threshold, and the pill keeps pointer events so nodrag/nopan still work.
+       * The branch rail is an in-flow block below the header (Issue #134), so pills never
+       * cover the title or status line. The handles are static inside their 26px pill rows;
+       * both zoom tiers reserve the same right padding so the x anchor cannot drift across
+       * the LOD threshold, and the pill keeps pointer events so nodrag/nopan still work.
        */}
-      {forked ? (
-        <div className="pointer-events-none absolute inset-0" data-fork-handles="true">
-          {data.branchOutputs.map((branch, index) => (
-            <div
-              key={branch.handleId}
-              className={`nodrag nopan pointer-events-auto absolute right-0 inline-flex max-w-full -translate-y-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border ${
-                detailed ? 'pl-2.5 pr-2.5 py-1' : 'p-1 pr-2.5'
-              } ${BRANCH_PILL[branch.tone]}`}
-              style={{
-                top: BRANCH_ANCHOR_START_Y + index * BRANCH_ROW_HEIGHT,
-              }}
-            >
-              {detailed ? (
-                <span
-                  className="min-w-0 truncate font-label-sm text-label-sm font-medium"
-                  title={branch.label}
-                >
-                  {branch.label}
-                </span>
-              ) : null}
-              {/*
-               * A 16px hit area around an 8px dot: the visible mark stays the design's size
-               * while the target the pointer has to hit is large enough to grab. The handle is
-               * static inside this absolutely positioned pill — its row owns the fixed top
-               * offset — and `top: auto` clears React Flow's default percentage anchor.
-               */}
-              <Handle
-                type="source"
-                position={Position.Right}
-                id={branch.handleId}
-                style={{ top: 'auto' }}
-                className="!static !m-0 !flex !h-4 !w-4 !min-h-0 !min-w-0 !transform-none !items-center !justify-center !rounded-full !border-0 !bg-transparent"
-              >
-                <span
-                  className="pointer-events-none h-2 w-2 rounded-full bg-current"
-                  aria-hidden="true"
-                />
-              </Handle>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
       {/*
        * The plain right-hand source handle. A fork keeps it as well: an ordinary data edge
        * out of the same step has nowhere else to attach, and the drag-off-a-card gesture

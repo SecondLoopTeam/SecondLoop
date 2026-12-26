@@ -352,8 +352,8 @@ describe('StepCard Skill evolution 1A four-state footer', () => {
   });
 });
 
-describe('StepCard cache reuse pill (Issue #68 D1)', () => {
-  it('shows a neutral cache pill when the step reused a cached result', () => {
+describe('StepCard cache reuse cue (Issue #134 slimming)', () => {
+  it('omits the old in-card cache capsule even when the step reused a cached result', () => {
     const html = render({
       streams: {
         n1: {
@@ -367,19 +367,11 @@ describe('StepCard cache reuse pill (Issue #68 D1)', () => {
         },
       },
     });
-    expect(html).toContain('data-cache-pill="true"');
-    expect(html).toContain('已复用缓存结果（未重跑）');
-    const pill = /<span[^>]*data-cache-pill="true"[^>]*>([\s\S]*?)<\/span>/u.exec(html)?.[1] ?? '';
-    expect(pill).toContain('<svg');
-  });
-
-  it('hides the cache pill when the step ran fresh', () => {
-    const html = render();
     expect(html).not.toContain('data-cache-pill');
     expect(html).not.toContain('已复用缓存结果');
   });
 
-  it('shows the cache pill from the run view alone (refresh without events)', () => {
+  it('stays absent when the run view alone reports fromCache', () => {
     const html = render({
       runtimes: {
         n1: {
@@ -392,9 +384,32 @@ describe('StepCard cache reuse pill (Issue #68 D1)', () => {
         },
       },
     });
-    expect(html).toContain('data-cache-pill="true"');
-    expect(html).toContain('已复用缓存结果（未重跑）');
-    expect(html).toContain('title="来源运行：run-source-7"');
+    expect(html).not.toContain('data-cache-pill');
+    expect(html).not.toContain('已复用缓存结果');
+  });
+});
+
+describe('StepCard evolution footer narrow-width safety', () => {
+  it('truncates the footer label instead of overflowing the 232px card', () => {
+    const html = render({
+      evolution: {
+        n1: {
+          latestAttempt: {
+            id: 'sea:run-9:n1::1',
+            nodeId: 'n1',
+            runId: 'run-9',
+            attempt: 1,
+            status: 'failed',
+            reasonMessage: '这是一段非常长的失败原因说明，用来验证窄卡片下不会把按钮挤出卡片右缘',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          },
+        },
+      },
+    });
+    const group = classOf(html, 'data-evolution-badge-group="true"');
+    expect(group).toContain('overflow-hidden');
+    expect(group).toContain('min-w-0');
+    expect(html).toContain('min-w-0 truncate');
   });
 });
 

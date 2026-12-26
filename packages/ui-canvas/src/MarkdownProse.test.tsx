@@ -45,6 +45,24 @@ describe('MarkdownProse', () => {
     expect(text).toContain('苹果');
   });
 
+  it('wraps a wide table in an outer overflow-x-auto scroller on card density too', async () => {
+    const container = await mount(
+      <MarkdownProse
+        content={'| 名称 | 说明 | 数量 | 备注 |\n| --- | --- | --- | --- |\n| 苹果 | 很长的说明 | 2 | 无 |'}
+        density="card"
+      />,
+    );
+    const table = container.querySelector('table');
+    expect(table).not.toBeNull();
+    const wrapper = table?.parentElement;
+    expect(wrapper?.className).toContain('overflow-x-auto');
+    expect(wrapper?.className).not.toContain('overflow-hidden');
+    // The horizontal scroller must opt out of React Flow's wheel zoom and node drag.
+    expect(wrapper?.className).toContain('nowheel');
+    expect(wrapper?.className).toContain('nodrag');
+    expect(wrapper?.className).toContain('nopan');
+  });
+
   it('opens links in a new tab without an opener', async () => {
     const container = await mount(
       <MarkdownProse content={'[官网](https://example.com/a?b=1)'} density="card" />,

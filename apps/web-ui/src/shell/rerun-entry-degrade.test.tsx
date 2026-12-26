@@ -134,15 +134,20 @@ function runtime(over: Partial<CanvasRuntimeValue> = {}): CanvasRuntimeValue {
   } as CanvasRuntimeValue;
 }
 
-function floatingButton(container: HTMLElement, text: string): HTMLButtonElement | undefined {
-  const bars = Array.from(container.querySelectorAll('.floating-shadow'));
-  for (const bar of bars) {
-    const found = Array.from(bar.querySelectorAll('button')).find(
-      (candidate) => (candidate.textContent ?? '').trim() === text,
-    );
-    if (found !== undefined) return found as HTMLButtonElement;
-  }
-  return undefined;
+function moreMenuItem(key: string): HTMLButtonElement | undefined {
+  return (
+    document.body.querySelector<HTMLButtonElement>(
+      `[data-card-more-menu="true"] [data-more-item="${key}"]`,
+    ) ?? undefined
+  );
+}
+
+async function openMore(container: HTMLElement): Promise<void> {
+  const trigger = container.querySelector<HTMLButtonElement>('[data-card-more-trigger]');
+  if (trigger === null) throw new Error('missing more trigger');
+  await act(async () => {
+    trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
 }
 
 describe('canvas step-card floating bar → onRerun downstream', () => {
@@ -160,15 +165,20 @@ describe('canvas step-card floating bar → onRerun downstream', () => {
         </ReactFlowProvider>,
       );
     });
-    const downstream = floatingButton(container, '重跑下游');
-    const single = floatingButton(container, '仅重试此步');
+    await openMore(container);
+    const downstream = moreMenuItem('rerun-downstream');
     expect(downstream).toBeDefined();
-    expect(single).toBeDefined();
     await act(async () => {
-      downstream!.click();
-      single!.click();
+      downstream!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(onRerun).toHaveBeenCalledWith('s1', 'downstream');
+
+    await openMore(container);
+    const single = moreMenuItem('rerun-single');
+    expect(single).toBeDefined();
+    await act(async () => {
+      single!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     expect(onRerun).toHaveBeenCalledWith('s1', 'single');
     await act(async () => root.unmount());
   });

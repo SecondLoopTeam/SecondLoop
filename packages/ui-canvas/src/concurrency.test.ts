@@ -3,6 +3,7 @@ import type { ArtifactNode, BipartiteEdge, GraphIR, PortSpec, StepNode } from '@
 import {
   STACK_LAYERS,
   aggregateItemProgress,
+  compactProgressSummary,
   deriveConcurrencyLanes,
   isRuntimeCount,
   itemCountBadge,
@@ -176,6 +177,29 @@ describe('item state normalisation + aggregate progress', () => {
     const progress = aggregateItemProgress(undefined);
     expect(progress.total).toBe(0);
     expect(progressSegments(progress).approved).toBe(0);
+  });
+
+  it('summarises active progress on one line and surfaces failure/takeover alerts only when non-zero', () => {
+    const active = aggregateItemProgress([
+      ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
+      ...Array.from({ length: 4 }, () => ({ state: 'running' })),
+      ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
+      { state: 'takeover' },
+    ]);
+    const compact = compactProgressSummary(active);
+    expect(compact.summary).toBe('进行中 4/20');
+    expect(compact.alerts).toEqual([
+      { kind: 'failed', label: '失败 2', count: 2 },
+      { kind: 'takeover', label: '待接管 1', count: 1 },
+    ]);
+    expect(compact.detail).toBe('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
+
+    const done = compactProgressSummary(
+      aggregateItemProgress([{ state: 'approved' }, { state: 'approved' }]),
+    );
+    expect(done.summary).toBe('已完成 2/2');
+    expect(done.alerts).toEqual([]);
+    expect(done.detail).toBe('共2 · 进行中0 · 成功2 · 失败0 · 待接管0');
   });
 
   it('shows ×N in design mode and the true count at runtime', () => {
