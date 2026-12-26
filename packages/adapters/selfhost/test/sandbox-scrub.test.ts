@@ -80,6 +80,22 @@ async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 5_000): Pr
   }
 }
 
+/**
+ * Resolve true only when `path` is genuinely absent. `fs.stat` rejects with ENOENT for a
+ * missing path, but with other codes (EACCES, EIO, ENOTDIR, …) when something is actually
+ * wrong. Treating those as "deleted" would let a secret that is still on disk slip past the
+ * guard, so only ENOENT returns true; every other error is rethrown.
+ */
+async function statMissing(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOENT') return true;
+    throw error;
+  }
+}
+
 describe('sandbox secret persistence guards (Issue #33 P0/P1)', () => {
   let workdirRoot: string;
   let sandbox: SelfhostSandbox | undefined;
@@ -158,8 +174,31 @@ describe('sandbox secret persistence guards (Issue #33 P0/P1)', () => {
     expect(storedText).not.toContain(SECRET);
     expect(storedText).toContain('***');
 
-    // The controlled secret files are erased once the container is gone.
-    await expect(stat(join(workspaceDir, 'input', 'secrets'))).rejects.toThrow();
+    // The controlled secret files are erased once the container is gone. `finish()` writes
+    // container.log and stores artifacts before its `finally` drops `input/secrets`, so wait
+    // for the postcondition instead of asserting on the same tick that wrote the log. Only a
+    // genuine absence (ENOENT) counts: any other stat failure must surface, never pass as a
+    // successful deletion.
+    const secretsDir = join(workspaceDir, 'input', 'secrets');
+    await waitFor(() => statMissing(secretsDir));
+    await expect(stat(secretsDir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('treats only ENOENT as gone; a non-ENOENT stat error is rethrown, never mistaken for deletion', async () => {
+    // Absent path: ENOENT -> gone.
+    expect(await statMissing(join(workdirRoot, 'definitely-absent'))).toBe(true);
+
+    // A path beneath a regular file fails with ENOTDIR (not ENOENT). If the wait loop treated
+    // that as "gone", a broken or permission-denied stat could mask a secret still on disk,
+    // so it must reject instead of resolving.
+    const filePath = join(workdirRoot, 'not-a-dir');
+    await writeFile(filePath, 'x');
+    await expect(statMissing(join(filePath, 'child'))).rejects.toMatchObject({ code: 'ENOTDIR' });
+
+    // A still-present directory is reported as present (the wait loop keeps polling).
+    const presentDir = join(workdirRoot, 'still-here');
+    await mkdir(presentDir);
+    expect(await statMissing(presentDir)).toBe(false);
   });
 
   it('scrubs host paths from persisted container logs while keeping /workspace readable', async () => {
