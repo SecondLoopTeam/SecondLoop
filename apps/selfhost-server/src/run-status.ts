@@ -19,11 +19,87 @@ import type {
  */
 
 /**
+ * The item key an event is scoped to, or `undefined` for a whole-step event.
+ *
+ * The interpreter puts `itemKey` on both the event envelope and its payload; older logs
+ * may carry only one. Normalising both places here keeps every parent-state check honest
+ * about whether an event belongs to one concurrent item or the whole node.
+ */
+export function eventItemKey(
+  event: Pick<CanvasStreamEvent, 'itemKey' | 'payload'>,
+): string | undefined {
+  const fromEvent = event.itemKey;
+  if (typeof fromEvent === 'string' && fromEvent !== '') return fromEvent;
+  const fromPayload = event.payload?.['itemKey'];
+  return typeof fromPayload === 'string' && fromPayload !== '' ? fromPayload : undefined;
+}
+
+/** True when an event describes the whole node, not one concurrent item. */
+export function isWholeStepEvent(
+  event: Pick<CanvasStreamEvent, 'itemKey' | 'payload'>,
+): boolean {
+  return eventItemKey(event) === undefined;
+}
+
+/**
+ * Parent state derived from item-scoped events while the aggregate event has not landed.
+ *
+ * An item's success is never the parent's success: only the aggregate `artifact_ready`
+ * without an `itemKey` closes the node. Child activity still has to surface honestly —
+ * running/queued work keeps the parent busy, a pending decision makes it
+ * `waiting_approval`, and a failed/aborted item is not hidden behind a sibling's success.
+ */
+function itemDerivedParentState(
+  itemEvents: readonly CanvasStreamEvent[],
+  awaiting: boolean,
+  answered: boolean,
+): string {
+  const lastByItem = new Map<string, CanvasStreamEvent>();
+  for (const event of itemEvents) {
+    const key = eventItemKey(event) ?? '';
+    const previous = lastByItem.get(key);
+    if (previous === undefined || event.seq >= previous.seq) lastByItem.set(key, event);
+  }
+  const states: string[] = [];
+  for (const event of lastByItem.values()) {
+    switch (event.kind) {
+      case 'node_failed':
+        states.push(event.payload?.['reason'] === 'rejected' ? 'aborted' : 'failed');
+        break;
+      case 'node_aborted':
+        states.push('aborted');
+        break;
+      case 'node_queued':
+        states.push('queued');
+        break;
+      case 'checkpoint_waiting':
+        states.push(awaiting && !answered ? 'waiting_approval' : 'running');
+        break;
+      default:
+        // node_started / artifact_ready / checkpoint_resolved / mid-flight events mean this
+        // item is in progress or settled; the parent stays running until the aggregate lands.
+        states.push('running');
+        break;
+    }
+  }
+  if (states.includes('waiting_approval')) return 'waiting_approval';
+  if (states.includes('failed')) return 'failed';
+  if (states.includes('aborted')) return 'aborted';
+  if (states.includes('running')) return 'running';
+  if (states.length > 0 && states.every((state) => state === 'queued')) return 'queued';
+  return 'queued';
+}
+
+/**
  * Reconstruct a node's lifecycle state from its stream events.
  *
  * The last phase-defining event wins: a node that started and then failed is `failed`,
  * not `running`. `checkpoint_waiting` means `waiting_approval` until a matching decision
  * exists. A node with no events never ran, which is what `queued` means.
+ *
+ * Item-scoped events (Issue #133) are read only as child activity; they can never satisfy
+ * the parent as a terminal `artifact_ready`. The aggregate event without an `itemKey` is
+ * what closes the node.
  */
 export function stateFromEvents(
   events: readonly CanvasStreamEvent[],
@@ -33,7 +109,9 @@ export function stateFromEvents(
   hasRecordedArtifact: boolean,
   isEntry = false,
 ): string {
-  const own = events.filter((event) => event.nodeId === nodeId);
+  const ownAll = events.filter((event) => event.nodeId === nodeId);
+  const own = ownAll.filter(isWholeStepEvent);
+  const itemEvents = ownAll.filter((event) => !isWholeStepEvent(event));
   const last = own[own.length - 1];
   // An entry artifact is the run's *input*, not something a step generates: no step writes
   // it, so no `artifact_ready` is ever emitted and it carries no producer. Deriving it from
@@ -43,10 +121,11 @@ export function stateFromEvents(
     return awaiting && !answered ? 'waiting_approval' : 'succeeded';
   }
   if (last === undefined) {
-    // No events at all. A recorded artifact row is still durable proof the node finished
-    // (a memoized step may have replayed without re-emitting `artifact_ready`), so it lands
-    // on `succeeded` rather than `queued`.
+    // No whole-step events. A recorded aggregate artifact row is still durable proof the
+    // node finished (a memoized step may have replayed without re-emitting `artifact_ready`),
+    // so it lands on `succeeded` rather than `queued`.
     if (hasRecordedArtifact) return awaiting && !answered ? 'waiting_approval' : 'succeeded';
+    if (itemEvents.length > 0) return itemDerivedParentState(itemEvents, awaiting, answered);
     return 'queued';
   }
   // An artifact row means the node finished, whatever the log managed to record.
@@ -178,6 +257,7 @@ export function deriveArtifactNodeState(input: {
   isEntry: boolean;
   executionState?: string;
   producerNodeIds?: readonly string[];
+  approvals?: readonly { nodeId: string; attempt: number; itemKey?: string }[];
 }): string {
   const derived =
     input.executionState ??
@@ -197,10 +277,24 @@ export function deriveArtifactNodeState(input: {
     return input.awaiting && !input.answered ? 'waiting_approval' : 'succeeded';
   }
   if (!input.isEntry && input.producerNodeIds !== undefined && input.producerNodeIds.length > 0) {
-    const producerStates = input.producerNodeIds.map((id) =>
-      stateFromEvents(input.events, id, false, false, false),
+    const producerStates = input.producerNodeIds.map((id) => {
+      const { awaiting, answered } = checkpointStatus(input.events, input.approvals ?? [], id);
+      return stateFromEvents(input.events, id, awaiting, answered, false);
+    });
+    const borrowed = borrowProducerTerminal(derived, producerStates);
+    if (borrowed !== derived) return borrowed;
+    // Item-scoped child activity keeps the aggregate product busy/waiting until the whole
+    // aggregate event lands; a plain whole-step producer still follows the existing rule.
+    const producerHasItemActivity = input.producerNodeIds.some((id) =>
+      input.events.some((event) => event.nodeId === id && !isWholeStepEvent(event)),
     );
-    return borrowProducerTerminal(derived, producerStates);
+    if (producerHasItemActivity && (borrowed === 'queued' || borrowed === 'running')) {
+      if (producerStates.some((state) => state === 'waiting_approval')) return 'waiting_approval';
+      if (borrowed === 'queued' && producerStates.some((state) => state === 'running')) {
+        return 'running';
+      }
+    }
+    return borrowed;
   }
   return derived;
 }
@@ -210,7 +304,12 @@ export function hasOwnTerminalEvent(
   events: readonly CanvasStreamEvent[],
   nodeId: string,
 ): boolean {
-  return events.some((event) => event.nodeId === nodeId && TERMINAL_EVENT_KINDS.has(event.kind));
+  return events.some(
+    (event) =>
+      event.nodeId === nodeId &&
+      isWholeStepEvent(event) &&
+      TERMINAL_EVENT_KINDS.has(event.kind),
+  );
 }
 
 /** A node's checkpoint: does it wait, and was *the wait it is in* answered? */
@@ -232,6 +331,7 @@ export function checkpointResolvedByEvents(
     nodeId: string;
     attempt: number;
     seq: number;
+    itemKey?: string;
     checkpointId?: string;
     checkpointKind?: string;
   },
@@ -239,6 +339,8 @@ export function checkpointResolvedByEvents(
   return events.some((event) => {
     if ((event.kind as string) !== 'checkpoint_resolved' || event.seq <= mark.seq) return false;
     const payload = event.payload ?? {};
+    const resolvedItemKey = eventItemKey(event) ?? '';
+    if (resolvedItemKey !== (mark.itemKey ?? '')) return false;
     const resolvedId =
       typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined;
     if (mark.checkpointId !== undefined && resolvedId !== undefined) {
@@ -273,35 +375,47 @@ export function checkpointResolvedByEvents(
  */
 export function checkpointStatus(
   events: readonly CanvasStreamEvent[],
-  approvals: readonly { nodeId: string; attempt: number }[],
+  approvals: readonly { nodeId: string; attempt: number; itemKey?: string }[],
   nodeId: string,
 ): CheckpointStatus {
-  const latest = events
-    .filter((event) => event.nodeId === nodeId && event.kind === 'checkpoint_waiting')
-    .at(-1);
-  if (latest === undefined) return { awaiting: false, answered: false };
-  const checkpointKind =
-    typeof latest.payload?.['checkpointKind'] === 'string'
-      ? (latest.payload['checkpointKind'] as string)
-      : undefined;
-  const checkpointId =
-    typeof latest.payload?.['checkpointId'] === 'string'
-      ? (latest.payload['checkpointId'] as string)
-      : undefined;
-  const answeredByApproval = approvals.some(
-    (entry) => entry.nodeId === nodeId && entry.attempt === latest.attempt,
-  );
-  const answeredByResolved =
-    answeredByApproval
-      ? false
-      : checkpointResolvedByEvents(events, {
-          nodeId,
-          attempt: latest.attempt,
-          seq: latest.seq,
-          ...(checkpointId === undefined ? {} : { checkpointId }),
-          ...(checkpointKind === undefined ? {} : { checkpointKind }),
-        });
-  return { awaiting: true, answered: answeredByApproval || answeredByResolved };
+  const waitsByItem = new Map<string, CanvasStreamEvent>();
+  for (const event of events) {
+    if (event.nodeId !== nodeId || event.kind !== 'checkpoint_waiting') continue;
+    const itemKey = eventItemKey(event) ?? '';
+    const previous = waitsByItem.get(itemKey);
+    if (previous === undefined || event.seq >= previous.seq) waitsByItem.set(itemKey, event);
+  }
+  if (waitsByItem.size === 0) return { awaiting: false, answered: false };
+  let allAnswered = true;
+  for (const [itemKey, latest] of waitsByItem) {
+    const checkpointKind =
+      typeof latest.payload?.['checkpointKind'] === 'string'
+        ? (latest.payload['checkpointKind'] as string)
+        : undefined;
+    const checkpointId =
+      typeof latest.payload?.['checkpointId'] === 'string'
+        ? (latest.payload['checkpointId'] as string)
+        : undefined;
+    const answeredByApproval = approvals.some(
+      (entry) =>
+        entry.nodeId === nodeId &&
+        entry.attempt === latest.attempt &&
+        (entry.itemKey ?? '') === itemKey,
+    );
+    const answeredByResolved =
+      answeredByApproval
+        ? false
+        : checkpointResolvedByEvents(events, {
+            nodeId,
+            attempt: latest.attempt,
+            seq: latest.seq,
+            ...(itemKey === '' ? {} : { itemKey }),
+            ...(checkpointId === undefined ? {} : { checkpointId }),
+            ...(checkpointKind === undefined ? {} : { checkpointKind }),
+          });
+    if (!answeredByApproval && !answeredByResolved) allAnswered = false;
+  }
+  return { awaiting: true, answered: allAnswered };
 }
 
 /**
@@ -337,6 +451,10 @@ export function stateFromProducedArtifacts(
   if (producedStates.every((state) => state === 'succeeded' || state === 'skipped')) {
     return 'succeeded';
   }
+  // A product that is explicitly running keeps its step running even when no item-level
+  // `node_started` landed on the step (e.g. every item was a cache hit waiting for the
+  // aggregate event).
+  if (producedStates.some((state) => state === 'running')) return 'running';
   // Not `running` blindly: a step whose output is merely absent has not necessarily started.
   // Claiming it runs leaves a node spinning that the planner has not reached yet — what a
   // downstream node showed while an upstream checkpoint was still waiting on a human.
@@ -384,7 +502,7 @@ export function deriveRunStatus(stored: string, states: readonly string[]): RunV
 export function deriveStatusFromEvents(
   graph: GraphIR,
   events: readonly CanvasStreamEvent[],
-  approvals: readonly { nodeId: string; attempt: number }[],
+  approvals: readonly { nodeId: string; attempt: number; itemKey?: string }[],
   storedStatus: string,
 ): RunSummary['status'] {
   // No artifact table here, so `hasRecordedArtifact` is always false and the events are the
@@ -414,6 +532,7 @@ export function deriveStatusFromEvents(
         answered,
         hasRecordedArtifact: false,
         isEntry: entryIds.has(node.id),
+        approvals,
         ...(producerNodeIds === undefined ? {} : { producerNodeIds }),
       }),
     );

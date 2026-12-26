@@ -8,8 +8,10 @@ import {
 } from './routes.js';
 import {
   borrowProducerTerminal,
+  checkpointStatus,
   deriveArtifactNodeState,
   deriveRunStatus,
+  deriveStatusFromEvents,
   entryArtifactIdSet,
   stateFromProducedArtifacts,
 } from './run-status.js';
@@ -438,5 +440,210 @@ describe('deriveRunStatus aborted branch', () => {
   it('keeps a stored terminal status authoritative', () => {
     expect(deriveRunStatus('succeeded', ['aborted'])).toBe('succeeded');
     expect(deriveRunStatus('failed', ['aborted'])).toBe('failed');
+  });
+});
+
+/**
+ * Issue #133: concurrent item events belong to the individual items, never the parent.
+ *
+ * A cached item's `artifact_ready` used to satisfy the whole artifact node, so the step and
+ * the run flipped to succeeded while six sibling items were still running — and the cache
+ * flag stuck to the parent. The parent only closes on the aggregate event with no itemKey.
+ */
+function elementGraph(): GraphIR {
+  return {
+    graphId: 'graph-element',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      {
+        id: 'list-src',
+        nodeType: 'artifact',
+        label: '源列表',
+        dataType: { media: 'json', cardinality: 'list', elementType: { media: 'json', cardinality: 'single' } },
+      },
+      {
+        id: 's-elem',
+        nodeType: 'step',
+        label: '并发处理',
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 'x', skillVersion: '1' },
+        inputs: [],
+        outputs: [],
+        config: {},
+        budget: { maxTokens: 1 },
+      },
+      {
+        id: 'a-mid',
+        nodeType: 'artifact',
+        label: '结果列表',
+        dataType: { media: 'json', cardinality: 'list', elementType: { media: 'json', cardinality: 'single' } },
+      },
+    ],
+    edges: [
+      {
+        id: 'e-src',
+        source: 'list-src',
+        target: 's-elem',
+        direction: 'artifact_to_step',
+        slot: 'item',
+        kind: 'data',
+        fanout: 'element',
+      },
+      {
+        id: 'e-mid',
+        source: 's-elem',
+        target: 'a-mid',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  } as GraphIR;
+}
+
+function itemEvent(
+  seq: number,
+  nodeId: string,
+  kind: CanvasStreamEvent['kind'],
+  itemKey: string,
+  payload: Record<string, unknown> = {},
+): CanvasStreamEvent {
+  return { ...event(seq, kind, payload), nodeId, itemKey } as CanvasStreamEvent;
+}
+
+describe('concurrent item parent derivation (Issue #133)', () => {
+  it('keeps step, artifact and run running when one cached item finished and six run', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: true, artifactId: 'old-a' }),
+      ...Array.from({ length: 6 }, (_, index) =>
+        itemEvent(index + 2, 's-elem', 'node_started', `e${String(index + 2)}`),
+      ),
+    ];
+
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'queued')).toBe('running');
+
+    const artifactState = deriveArtifactNodeState({
+      events,
+      nodeId: 'a-mid',
+      awaiting: false,
+      answered: false,
+      hasRecordedArtifact: false,
+      isEntry: false,
+      producerNodeIds: ['s-elem'],
+    });
+    expect(artifactState).toBe('running');
+    expect(
+      stateFromProducedArtifacts(
+        [artifactState],
+        events.filter((entry) => entry.nodeId === 's-elem'),
+      ),
+    ).toBe('running');
+    expect(cachedArtifactIdFromEvents(events, 'a-mid')).toBeUndefined();
+  });
+
+  it('keeps the parent running when the first uncached item succeeded and siblings run', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'fresh-a' }),
+      ...Array.from({ length: 5 }, (_, index) =>
+        itemEvent(index + 2, 's-elem', 'node_started', `e${String(index + 2)}`),
+      ),
+    ];
+
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'queued')).toBe('running');
+  });
+
+  it('shows waiting_approval when an item waits for a decision and another succeeded', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'fresh-a' }),
+      itemEvent(2, 'a-mid', 'checkpoint_waiting', 'e2', { checkpointKind: 'stalled' }),
+      itemEvent(3, 's-elem', 'node_started', 'e3'),
+    ];
+    const approvals: Array<{ nodeId: string; attempt: number; itemKey?: string }> = [];
+
+    expect(deriveStatusFromEvents(elementGraph(), events, approvals, 'queued')).toBe(
+      'waiting_approval',
+    );
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: true,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+        approvals,
+      }),
+    ).toBe('waiting_approval');
+
+    // Once that item's decision is recorded, the parent stays running until the aggregate.
+    expect(
+      deriveStatusFromEvents(
+        elementGraph(),
+        events,
+        [{ nodeId: 'a-mid', attempt: 1, itemKey: 'e2' }],
+        'queued',
+      ),
+    ).toBe('running');
+  });
+
+  it('only reaches a terminal state after the whole aggregate artifact_ready', () => {
+    const items: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'a1' }),
+      itemEvent(2, 'a-mid', 'artifact_ready', 'e2', { fromCache: true, artifactId: 'a2' }),
+      itemEvent(3, 's-elem', 'node_started', 'e1'),
+      itemEvent(4, 's-elem', 'node_started', 'e2'),
+    ];
+    expect(deriveStatusFromEvents(elementGraph(), items, [], 'queued')).toBe('running');
+
+    const aggregate = { ...event(5, 'artifact_ready', { fromCache: false, artifactId: 'agg' }), nodeId: 'a-mid' };
+    expect(deriveStatusFromEvents(elementGraph(), [...items, aggregate], [], 'queued')).toBe(
+      'succeeded',
+    );
+  });
+
+  it('resolves item checkpoints per itemKey, not by a sibling decision', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 'a-mid', 'checkpoint_waiting', 'e1'),
+      itemEvent(2, 'a-mid', 'checkpoint_waiting', 'e2'),
+    ];
+    expect(
+      checkpointStatus(events, [{ nodeId: 'a-mid', attempt: 1, itemKey: 'e1' }], 'a-mid'),
+    ).toEqual({ awaiting: true, answered: false });
+    expect(
+      checkpointStatus(
+        events,
+        [
+          { nodeId: 'a-mid', attempt: 1, itemKey: 'e1' },
+          { nodeId: 'a-mid', attempt: 1, itemKey: 'e2' },
+        ],
+        'a-mid',
+      ),
+    ).toEqual({ awaiting: true, answered: true });
+  });
+});
+
+/**
+ * The cache flag must follow the last whole-step artifact event only. A historical item hit
+ * cannot stick to the parent, and a later fresh whole artifact clears an earlier cache hit.
+ */
+describe('cachedArtifactIdFromEvents whole-event scope (Issue #133)', () => {
+  it('ignores an item-scoped cache hit', () => {
+    const itemHit = {
+      ...event(1, 'artifact_ready', { fromCache: true, artifactId: 'old-a' }),
+      nodeId: 'a-mid',
+      itemKey: 'e1',
+    } as CanvasStreamEvent;
+    expect(cachedArtifactIdFromEvents([itemHit], 'a-mid')).toBeUndefined();
+  });
+
+  it('reads only the last whole artifact_ready event', () => {
+    const events = [
+      event(1, 'artifact_ready', { fromCache: true, artifactId: 'old-a' }),
+      event(2, 'artifact_ready', { fromCache: false, artifactId: 'new-a' }),
+    ];
+    expect(cachedArtifactIdFromEvents(events, 'card')).toBeUndefined();
   });
 });

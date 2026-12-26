@@ -219,6 +219,19 @@ export function deriveNodeStreams(
   }
 
   for (const event of events) {
+    // Item-scoped events (Issue #133) describe one concurrent item, not the parent node.
+    // They are tracked by the per-item progress API; letting them into the parent stream
+    // painted a cached child as a reused whole artifact and cleared the producer's waiting
+    // checkpoint before the aggregate event ever arrived.
+    const payloadItemKey = event.payload?.['itemKey'];
+    const itemKey =
+      typeof event.itemKey === 'string' && event.itemKey !== ''
+        ? event.itemKey
+        : typeof payloadItemKey === 'string' && payloadItemKey !== ''
+          ? payloadItemKey
+          : undefined;
+    if (itemKey !== undefined) continue;
+
     const seen = lastSeqByNode[event.nodeId];
     if (seen !== undefined && event.seq <= seen) continue;
     lastSeqByNode[event.nodeId] = event.seq;

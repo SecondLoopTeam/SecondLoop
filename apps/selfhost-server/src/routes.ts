@@ -160,6 +160,7 @@ import {
   deriveRunStatus,
   entryArtifactIdSet,
   hasOwnTerminalEvent,
+  isWholeStepEvent,
   stateFromEvents,
   stateFromProducedArtifacts,
   withRunModelSnapshotDto,
@@ -3415,9 +3416,13 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
   const artifactStateById = new Map<string, string>();
   for (const node of graph.nodes) {
     if (!isArtifactNode(node)) continue;
+    // Parent artifact state only trusts the whole-step row (no itemKey); per-item rows
+    // belong to the concurrent children and must not close the aggregate early (Issue #133).
     const recorded =
       pickArtifactRow(
-        artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
+        artifactRows
+          .filter((entry) => entry.nodeId === node.id && (entry.itemKey ?? '') === '')
+          .map(toEnvelope),
       ) ?? (await resolveCachedArtifact(deps, events, node.id));
     const execution = executions.find((entry) => entry.nodeId === node.id);
     const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
@@ -3431,6 +3436,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
         answered,
         hasRecordedArtifact: recorded !== undefined,
         isEntry: entryIds.has(node.id),
+        approvals: approvalRows,
         ...(execution?.state === undefined ? {} : { executionState: execution.state }),
         ...(producerNodeIds === undefined ? {} : { producerNodeIds }),
       }),
@@ -3455,7 +3461,9 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     // manual one, and `find` returns whichever the database happened to order first. The
     // canvas would then show one version while a downstream step consumed the other.
     const picked = pickArtifactRow(
-      artifactRows.filter((entry) => entry.nodeId === node.id).map(toEnvelope),
+      artifactRows
+        .filter((entry) => entry.nodeId === node.id && (entry.itemKey ?? '') === '')
+        .map(toEnvelope),
     );
     const recorded = picked ?? (await resolveCachedArtifact(deps, events, node.id));
     // A step reports through its artifacts: if it recorded no terminal event of its own,
@@ -5508,14 +5516,24 @@ async function resolveCacheSourceRunId(
 }
 
 function cachedSourceRunIdFromEvents(
-  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  events: readonly {
+    nodeId: string;
+    kind: string;
+    itemKey?: string;
+    payload: Record<string, unknown>;
+  }[],
   nodeId: string,
 ): string | undefined {
-  const hit = events
-    .filter((event) => event.nodeId === nodeId && event.kind === 'artifact_ready')
-    .filter((event) => event.payload['fromCache'] === true)
+  const last = events
+    .filter(
+      (event) =>
+        event.nodeId === nodeId &&
+        event.kind === 'artifact_ready' &&
+        isWholeStepEvent(event),
+    )
     .at(-1);
-  const sourceRunId = hit?.payload['sourceRunId'];
+  if (last === undefined || last.payload['fromCache'] !== true) return undefined;
+  const sourceRunId = last.payload['sourceRunId'];
   return typeof sourceRunId === 'string' && sourceRunId !== '' ? sourceRunId : undefined;
 }
 
@@ -5551,14 +5569,26 @@ async function resolveCachedArtifact(
  * consumed on the latest attempt, not the first.
  */
 export function cachedArtifactIdFromEvents(
-  events: readonly { nodeId: string; kind: string; payload: Record<string, unknown> }[],
+  events: readonly {
+    nodeId: string;
+    kind: string;
+    itemKey?: string;
+    payload: Record<string, unknown>;
+  }[],
   nodeId: string,
 ): string | undefined {
-  const hit = events
-    .filter((event) => event.nodeId === nodeId && event.kind === 'artifact_ready')
-    .filter((event) => event.payload['fromCache'] === true)
+  // Only the last whole-step artifact event decides the parent's cache flag: an earlier
+  // cache hit cannot stick past a fresh aggregate, and item-scoped hits belong to children.
+  const last = events
+    .filter(
+      (event) =>
+        event.nodeId === nodeId &&
+        event.kind === 'artifact_ready' &&
+        isWholeStepEvent(event),
+    )
     .at(-1);
-  const artifactId = hit?.payload['artifactId'];
+  if (last === undefined || last.payload['fromCache'] !== true) return undefined;
+  const artifactId = last.payload['artifactId'];
   return typeof artifactId === 'string' ? artifactId : undefined;
 }
 

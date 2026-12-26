@@ -3133,12 +3133,41 @@ export function App() {
     [laneStepKey],
   );
 
+  // Item-scoped structural events keep the concurrent progress counts live even when
+  // `run.status` stays `running`. A selection/status change still clears the rows; an item
+  // event only refreshes them so the counts never flicker back to empty.
+  const itemsResetKey = `${selectedRunId ?? ''}|${laneStepKey}|${run?.status ?? ''}`;
+  const lastItemsResetKey = useRef(itemsResetKey);
   useEffect(() => {
-    setItemsByNode({});
-    setItemsError({});
+    if (lastItemsResetKey.current !== itemsResetKey) {
+      lastItemsResetKey.current = itemsResetKey;
+      setItemsByNode({});
+      setItemsError({});
+    }
     if (selectedRunId === null || laneStepKey === '') return;
     void reloadNodeItems();
-  }, [selectedRunId, laneStepKey, run?.status, reloadNodeItems]);
+  }, [
+    itemsResetKey,
+    selectedRunId,
+    laneStepKey,
+    reloadNodeItems,
+    stream.events.reduce(
+      (count, event) => {
+        const itemKey = event.itemKey ?? event.payload?.['itemKey'];
+        if (typeof itemKey !== 'string' || itemKey === '') return count;
+        return event.kind === 'node_queued' ||
+          event.kind === 'node_started' ||
+          event.kind === 'artifact_ready' ||
+          event.kind === 'checkpoint_waiting' ||
+          event.kind === 'checkpoint_resolved' ||
+          event.kind === 'node_failed' ||
+          event.kind === 'node_aborted'
+          ? count + 1
+          : count;
+      },
+      0,
+    ),
+  ]);
 
   const reloadEvolutionStatus = useCallback(async (): Promise<void> => {
     const targetRunId = selectedRunIdRef.current;

@@ -212,6 +212,18 @@ const h = vi.hoisted(() => {
   const getRun = vi.fn(async (): Promise<unknown> => {
     throw new Error('no run in test');
   });
+  const getNodeItems = vi.fn(async (_runId: string, nodeId: string) => ({
+    nodeId,
+    autoRelease: true,
+    items: [] as Array<{ itemKey: string; state: string; attempt: number }>,
+  }));
+  const getNodeEvolutionStatus = vi.fn(async (runId: string, nodeId: string) => ({
+    runId,
+    nodeId,
+    applied: null,
+    pendingAbsorbCount: 0,
+    running: false,
+  }));
   const getRunGraph = vi.fn(async (): Promise<unknown> => {
     throw new Error('no run graph in test');
   });
@@ -261,6 +273,8 @@ const h = vi.hoisted(() => {
     redoWorkbench,
     getRun,
     getRunGraph,
+    getNodeItems,
+    getNodeEvolutionStatus,
     issueBrowserLiveViewTicket,
     submitInterruptionDecision,
     resumeBrowserCheckpoint,
@@ -289,6 +303,8 @@ vi.mock('./api.js', async (importOriginal) => {
     redoWorkbench: h.redoWorkbench,
     getRun: h.getRun,
     getRunGraph: h.getRunGraph,
+    getNodeItems: h.getNodeItems,
+    getNodeEvolutionStatus: h.getNodeEvolutionStatus,
     issueBrowserLiveViewTicket: h.issueBrowserLiveViewTicket,
     submitInterruptionDecision: h.submitInterruptionDecision,
     resumeBrowserCheckpoint: h.resumeBrowserCheckpoint,
@@ -501,6 +517,16 @@ beforeEach(() => {
   h.listSkills.mockReset().mockResolvedValue([]);
   h.getRun.mockReset().mockRejectedValue(new Error('no run in test'));
   h.getRunGraph.mockReset().mockRejectedValue(new Error('no run graph in test'));
+  h.getNodeItems.mockReset().mockResolvedValue({ nodeId: 's-elem', autoRelease: true, items: [] });
+  h.getNodeEvolutionStatus
+    .mockReset()
+    .mockImplementation(async (runId: string, nodeId: string) => ({
+      runId,
+      nodeId,
+      applied: null,
+      pendingAbsorbCount: 0,
+      running: false,
+    }));
   h.revision.value = 1;
   h.flags.canUndo = false;
   h.flags.canRedo = false;
@@ -804,5 +830,129 @@ describe('Closing the node drawer — the canvas survives an external deselect',
     await flushTasks();
     expect(container.querySelector('[data-node-drawer]')?.getAttribute('data-node-id')).toBe('format');
     expect(container.querySelector('.react-flow')).not.toBeNull();
+  });
+});
+
+
+describe('Issue #133 — concurrent item events refresh progress while the run stays running', () => {
+  it('updates item counts on item events and keeps the stop button enabled', async () => {
+    const concurrentGraph: GraphIR = {
+      graphId: 'g1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a-src',
+          nodeType: 'artifact',
+          label: '源列表',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single' },
+          },
+        },
+        {
+          id: 's-elem',
+          nodeType: 'step',
+          label: '并发处理',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+        {
+          id: 'a-mid',
+          nodeType: 'artifact',
+          label: '结果',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single' },
+          },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-src',
+          source: 'a-src',
+          target: 's-elem',
+          direction: 'artifact_to_step',
+          slot: 'item',
+          kind: 'data',
+          fanout: 'element',
+        },
+        {
+          id: 'e-mid',
+          source: 's-elem',
+          target: 'a-mid',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    } as unknown as GraphIR;
+    h.graphs.set('g1', concurrentGraph);
+    h.getRunGraph.mockResolvedValue({
+      graph: concurrentGraph,
+      graphVersion: 1,
+      graphId: 'g1',
+      runId: 'r1',
+    });
+    h.getRun.mockResolvedValue(
+      makeRun({
+        runId: 'r1',
+        status: 'running',
+        graphVersion: 1,
+        nodes: [
+          { nodeId: 's-elem', nodeType: 'step', state: 'running', attempt: 1 },
+          { nodeId: 'a-mid', nodeType: 'artifact', state: 'running', attempt: 1 },
+        ],
+      }),
+    );
+    let itemTotal = 2;
+    h.getNodeItems.mockImplementation(async (_runId: string, nodeId: string) => ({
+      nodeId,
+      autoRelease: true,
+      items: Array.from({ length: itemTotal }, (_, index) => ({
+        itemKey: `e${String(index + 1)}`,
+        state: 'running',
+        attempt: 1,
+      })),
+    }));
+
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+
+    expect(container.textContent).toContain('共2');
+    const stopButton = buttonByTitle(container, '停止正在进行的运行');
+    expect(stopButton).toBeTruthy();
+    expect(stopButton?.disabled).toBe(false);
+
+    const source = FakeEventSource.instances.at(-1);
+    expect(source).toBeTruthy();
+    itemTotal = 3;
+    await act(async () => {
+      source!.emit({
+        runId: 'r1',
+        nodeId: 's-elem',
+        attempt: 1,
+        itemKey: 'e3',
+        seq: 1,
+        ts: 1,
+        kind: 'node_started',
+        payload: { itemKey: 'e3' },
+      });
+    });
+    await flushTasks();
+    await flushTasks();
+
+    expect(h.getNodeItems.mock.calls.length).toBeGreaterThan(1);
+    expect(container.textContent).toContain('共3');
+    expect(buttonByTitle(container, '停止正在进行的运行')?.disabled).toBe(false);
   });
 });

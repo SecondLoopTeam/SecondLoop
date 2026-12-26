@@ -14,7 +14,7 @@ import {
   secretParamKeys,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
-import { checkpointResolvedByEvents, deriveStatusFromEvents } from './run-status.js';
+import { checkpointResolvedByEvents, deriveStatusFromEvents, eventItemKey } from './run-status.js';
 
 /**
  * Run history: one workflow's runs, newest first, as a page.
@@ -159,24 +159,35 @@ export async function listRunHistory(
       // actually answered (and a later new wait stays pending).
       const waiting = new Map<
         string,
-        { nodeId: string; attempt: number; seq: number; checkpointId?: string; checkpointKind?: string }
+        {
+          nodeId: string;
+          attempt: number;
+          seq: number;
+          itemKey?: string;
+          checkpointId?: string;
+          checkpointKind?: string;
+        }
       >();
       for (const event of events) {
         if (event.kind !== 'checkpoint_waiting') continue;
         const payload = event.payload ?? {};
+        const itemKey = eventItemKey(event);
         const checkpointId =
           typeof payload['checkpointId'] === 'string' ? payload['checkpointId'] : undefined;
         const checkpointKind =
           typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined;
-        waiting.set(`${event.nodeId}#${event.attempt}`, {
+        waiting.set(`${event.nodeId}\u0000${itemKey ?? ''}\u0000${event.attempt}`, {
           nodeId: event.nodeId,
           attempt: event.attempt,
           seq: event.seq,
+          ...(itemKey === undefined ? {} : { itemKey }),
           ...(checkpointId === undefined ? {} : { checkpointId }),
           ...(checkpointKind === undefined ? {} : { checkpointKind }),
         });
       }
-      for (const entry of decided) waiting.delete(`${entry.nodeId}#${entry.attempt}`);
+      for (const entry of decided) {
+        waiting.delete(`${entry.nodeId}\u0000${entry.itemKey ?? ''}\u0000${entry.attempt}`);
+      }
       // An in-place answer is a `checkpoint_resolved` event, not an approval row: drop those
       // waits too, or a finished run keeps a stale history badge.
       for (const [key, mark] of [...waiting]) {
