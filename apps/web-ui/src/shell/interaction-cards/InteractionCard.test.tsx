@@ -210,9 +210,9 @@ describe('InteractionCard · 5 类 × 4 态渲染', () => {
     const diff = await mount(
       <InteractionCard card={view(diffCard())} status="pending" onRespond={noop} onSkip={noop} />,
     );
-    expect(byText(diff, 'button', '应用修改并单步重跑')).not.toBeNull();
-    expect(byText(diff, 'button', '仅应用修改')).not.toBeNull();
-    expect(byText(diff, 'button', '暂不修改（继续讨论）')).not.toBeNull();
+    expect(byText(diff, 'button', '应用修复并单步重跑')).not.toBeNull();
+    expect(byText(diff, 'button', '仅应用修复')).not.toBeNull();
+    expect(byText(diff, 'button', '继续讨论')).not.toBeNull();
   });
 
   it('单选：选项可点、aria-checked 切换、确认选择回传 optionId', async () => {
@@ -307,14 +307,10 @@ describe('InteractionCard · 5 类 × 4 态渲染', () => {
     const container = await mount(
       <InteractionCard card={view(diffCard())} status="pending" onRespond={onRespond} onSkip={noop} />,
     );
-    const pres = Array.from(container.querySelectorAll('pre'));
-    expect(pres.length).toBeGreaterThan(0);
-    for (const pre of pres) {
-      expect(pre.className).toContain('whitespace-pre');
-      expect(pre.className).toContain('overflow-x-auto');
-      expect(pre.className).not.toContain('break-all');
-    }
-    await click(byText(container, 'button', '应用修改并单步重跑'));
+    const diffRoot = container.querySelector('[data-skill-package-diff="true"]');
+    expect(diffRoot).not.toBeNull();
+    expect(diffRoot?.className).not.toContain('break-all');
+    await click(byText(container, 'button', '应用修复并单步重跑'));
     expect(onRespond).toHaveBeenCalledWith({ kind: 'skill_diff_confirm', action: 'apply_and_rerun' });
   });
 
@@ -540,13 +536,13 @@ describe('InteractionCard · 可访问性与边界', () => {
         card={view(diffCard())}
         status="applied"
         response={{ kind: 'skill_diff_confirm', action: 'apply_and_rerun' }}
-        answerSummary="已选择：应用修改并单步重跑"
+        answerSummary="已选择：应用修复并单步重跑"
         onRespond={noop}
         onSkip={noop}
       />,
     );
     expect(applied.querySelector('[data-interaction-status="applied"]')).not.toBeNull();
-    expect(applied.textContent).toContain('已选择：应用修改并单步重跑');
+    expect(applied.textContent).toContain('已选择：应用修复并单步重跑');
 
     const expired = await mount(
       <InteractionCard card={view(singleCard())} status="expired" onRespond={noop} onSkip={noop} />,

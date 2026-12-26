@@ -7,9 +7,13 @@ import type {
 } from '@secondloop/core';
 import {
   EVOLUTION_STATUS_LABEL,
+  SKILL_VERSION_ORIGIN_LABEL,
+  SKILL_VERSION_ORIGIN_TONE,
   evolutionRecordStatus,
   evolutionRecordSummary,
   evolutionRecordUnread,
+  skillVersionMatchesOriginFilter,
+  skillVersionOriginGroup,
 } from '../lib/evolution-status.js';
 
 function proposal(over: Partial<SkillEvolutionProposalView> = {}): SkillEvolutionRecordView {
@@ -136,5 +140,45 @@ describe('evolution status wording (P2 ①)', () => {
     expect(stepCard).toContain('优化失败');
     expect(stepCard).toContain('上次优化已中断');
     expect(stepCard).not.toContain('已复用缓存结果（未重跑）');
+  });
+});
+
+describe('Issue #147 version origin labels, tones and filter', () => {
+  const ALL_ORIGINS = [
+    'auto_evolution',
+    'step_edit',
+    'step_fix',
+    'manual_edit',
+    'observed_unattributed',
+  ] as const;
+
+  it('labels every origin and tones them with semantic tokens only (no hex)', () => {
+    expect(SKILL_VERSION_ORIGIN_LABEL.step_edit).toBe('AI 指令修改');
+    expect(SKILL_VERSION_ORIGIN_LABEL.step_fix).toBe('按报错修复');
+    expect(SKILL_VERSION_ORIGIN_LABEL.auto_evolution).toBe('系统自动优化');
+    expect(SKILL_VERSION_ORIGIN_LABEL.manual_edit).toBe('手动编辑');
+    expect(SKILL_VERSION_ORIGIN_LABEL.observed_unattributed).toBe('未归因历史');
+    for (const origin of ALL_ORIGINS) {
+      expect(SKILL_VERSION_ORIGIN_LABEL[origin].length).toBeGreaterThan(0);
+      expect(SKILL_VERSION_ORIGIN_TONE[origin]).not.toMatch(/#[0-9a-fA-F]{3,8}/u);
+    }
+    // AI-driven sources reuse the accent tint; manual/unattributed recede to the sunken surface.
+    expect(SKILL_VERSION_ORIGIN_TONE.step_edit).toContain('bg-accent-soft');
+    expect(SKILL_VERSION_ORIGIN_TONE.step_fix).toContain('bg-accent-soft');
+    expect(SKILL_VERSION_ORIGIN_TONE.manual_edit).toContain('bg-surface-sunken');
+    expect(SKILL_VERSION_ORIGIN_TONE.observed_unattributed).toContain('bg-surface-sunken');
+  });
+
+  it('groups every non-auto origin as human and filters accordingly', () => {
+    expect(skillVersionOriginGroup('auto_evolution')).toBe('auto');
+    for (const origin of ALL_ORIGINS.filter((value) => value !== 'auto_evolution')) {
+      expect(skillVersionOriginGroup(origin)).toBe('human');
+    }
+    expect(skillVersionMatchesOriginFilter('auto_evolution', 'all')).toBe(true);
+    expect(skillVersionMatchesOriginFilter('step_edit', 'all')).toBe(true);
+    expect(skillVersionMatchesOriginFilter('auto_evolution', 'auto')).toBe(true);
+    expect(skillVersionMatchesOriginFilter('step_edit', 'auto')).toBe(false);
+    expect(skillVersionMatchesOriginFilter('step_fix', 'human')).toBe(true);
+    expect(skillVersionMatchesOriginFilter('auto_evolution', 'human')).toBe(false);
   });
 });

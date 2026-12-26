@@ -2,6 +2,7 @@ import type {
   InteractionAnswerV1,
   InteractionCardRecord,
   InteractionCardV1,
+  SkillVariantApplySummary,
   SkillVariantOverride,
   SkillVariantPackage,
   StepEditTask,
@@ -78,6 +79,8 @@ export interface ApplySkillFixResult {
   proposalId?: string;
   runId?: string;
   rerunError?: { message: string };
+  /** Issue #147 P1-4: the #146 apply-linkage summary (expired proposals / cancelled trials / unfrozen). */
+  applySummary?: SkillVariantApplySummary;
 }
 
 export class SkillFixApplyError extends Error {
@@ -331,6 +334,7 @@ export async function applySkillFix(
     ...(proposalId === undefined ? {} : { proposalId }),
     ...(runId === undefined ? {} : { runId }),
     ...(rerunError === undefined ? {} : { rerunError }),
+    ...(applied.applySummary === undefined ? {} : { applySummary: applied.applySummary }),
   };
 }
 
@@ -603,6 +607,7 @@ async function respondSkillDiffConfirm(
       ...(result.proposalId === undefined ? {} : { proposalId: result.proposalId }),
       ...(result.runId === undefined ? {} : { runId: result.runId }),
       ...(result.rerunError === undefined ? {} : { rerunError: result.rerunError }),
+      ...(result.applySummary === undefined ? {} : { applySummary: result.applySummary }),
     },
   };
 }

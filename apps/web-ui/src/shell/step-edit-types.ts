@@ -13,6 +13,7 @@ import type {
   StepEditModelNoticePayload,
   StepEditPausedPayload,
   StepEditPhase,
+  SkillVariantApplySummary,
   StepEditReasoningDeltaPayload,
   StepEditRepairRoundPayload,
   StepEditStagePayload,
@@ -58,6 +59,12 @@ export interface StepEditAppliedFixResult {
   proposalId?: string;
   runId?: string;
   rerunError?: { message: string };
+  /**
+   * Issue #147 P1-4: the #146 apply linkage summary, when the backend returns one. The current
+   * `step-fix-apply` response omits it (forward-compatible optional), so the B2 path always
+   * refreshes evolution state regardless and shows the linkage toast only when present.
+   */
+  applySummary?: SkillVariantApplySummary;
 }
 
 export type StepEditStageKey = 'ability' | 'drafting' | 'validating' | 'ready';
@@ -160,6 +167,12 @@ export interface StepEditView {
   interactionError: string | null;
   /** The applied result of a `skill_diff_confirm` (drives the applied + restore slot). */
   appliedResult: StepEditAppliedFixResult | null;
+  /**
+   * Issue #147 A4: a `finalize` (结算) failure after the draft was already applied. Non-null
+   * keeps the task alive so the operator can retry settlement without losing the saved canvas
+   * change; the drawer renders a visible error with a one-click 「重试结算」 action.
+   */
+  finalizeError: string | null;
 }
 
 const STAGE_ORDER: readonly StepEditStageKey[] = ['ability', 'drafting', 'validating', 'ready'];
@@ -218,6 +231,7 @@ export function initStepEditView(
     interactionCardStatus: 'pending',
     interactionError: null,
     appliedResult: null,
+    finalizeError: null,
   };
 }
 

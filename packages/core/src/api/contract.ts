@@ -25,6 +25,7 @@ import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
 import type { FieldChange } from '../graph/step-field-diff.js';
 import type { ScriptsPatch } from '../contracts/step-edit.js';
+import type { SkillVariantApplySummary } from '../contracts/skill-evolution.js';
 import type {
   InteractionAnswerV1,
   InteractionCardKind,
@@ -1270,6 +1271,8 @@ export interface RespondInteractionCardResponse {
     runId?: string;
     /** `apply_and_rerun` 时重跑启动失败的人话原因（草稿已应用，不回滚）。 */
     rerunError?: { message: string };
+    /** Issue #147 P1-4: 应用联动摘要（旧自动优化过期 / 试跑取消 / 冻结解除），透传自 apply。 */
+    applySummary?: SkillVariantApplySummary;
   };
 }
 

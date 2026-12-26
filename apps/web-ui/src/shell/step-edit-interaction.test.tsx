@@ -7,6 +7,7 @@ import { initStepEditView, projectStepEditEvent } from './step-edit-types.js';
 import type { StepEditView } from './step-edit-types.js';
 import { StepEditDrawer, StepEditDrawerView } from './StepEditDrawer.js';
 import type { StepEditDrawerViewProps } from './StepEditDrawer.js';
+import { refreshVersionStateGuarded } from '../App.js';
 
 /**
  * Issue #95 WP5 · S7b — the single-step drawer's failure-diagnosis chain.
@@ -210,9 +211,9 @@ describe('StepEditDrawerView — Issue #95 diagnosis card states', () => {
     expect(container.querySelector('[data-step-edit-state="preview"]')).not.toBeNull();
     expect(container.querySelector('[data-interaction-card-kind="skill_diff_confirm"]')).not.toBeNull();
     expect(container.textContent).toContain('技能改动对比确认');
-    expect(container.textContent).toContain('应用修改并单步重跑');
-    expect(container.textContent).toContain('仅应用修改');
-    expect(container.textContent).toContain('暂不修改（继续讨论）');
+    expect(container.textContent).toContain('应用修复并单步重跑');
+    expect(container.textContent).toContain('仅应用修复');
+    expect(container.textContent).toContain('继续讨论');
     expect(container.textContent).toContain('跳过');
     // The diff renders as preformatted text (whitespace-pre / overflow-x-auto, never break-all).
     const pre = container.querySelector('.whitespace-pre');
@@ -230,7 +231,7 @@ describe('StepEditDrawerView — Issue #95 diagnosis card states', () => {
       onRespondInteraction,
     });
     await act(async () => {
-      clickByText(container, '应用修改并单步重跑');
+      clickByText(container, '应用修复并单步重跑');
     });
     expect(onRespondInteraction).toHaveBeenCalledTimes(1);
     const [cardId, answer] = onRespondInteraction.mock.calls[0] as [string, InteractionAnswerV1];
@@ -252,9 +253,9 @@ describe('StepEditDrawerView — Issue #95 diagnosis card states', () => {
     expect(container.querySelector('[data-step-fix-applied="true"]')).not.toBeNull();
     expect(container.textContent).toContain('已应用并重跑');
     expect(container.textContent).toContain('run-new-1');
-    expect(container.textContent).toContain('恢复上一版');
+    expect(container.textContent).toContain('回退到修改前');
     await act(async () => {
-      clickByText(container, '恢复上一版');
+      clickByText(container, '回退到修改前');
     });
     await settle();
     expect(onRestorePrevious).toHaveBeenCalledTimes(1);
@@ -287,7 +288,7 @@ describe('StepEditDrawerView — Issue #95 diagnosis card states', () => {
     const container = await mountView({
       view: makeView({
         status: 'ready',
-        interactionCard: { ...diffCard, status: 'answered', answerSummary: '已选择：暂不修改（继续讨论）' },
+        interactionCard: { ...diffCard, status: 'answered', answerSummary: '已选择：继续讨论' },
         interactionCardStatus: 'answered',
       }),
       onContinueWith,
@@ -730,7 +731,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(container.querySelector('[data-interaction-card-kind="skill_diff_confirm"]')).not.toBeNull();
 
     await act(async () => {
-      clickByText(container, '应用修改并单步重跑');
+      clickByText(container, '应用修复并单步重跑');
     });
     await settle();
 
@@ -758,7 +759,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(container.querySelector('[data-step-fix-applied="true"]')).not.toBeNull();
 
     await act(async () => {
-      clickByText(container, '恢复上一版');
+      clickByText(container, '回退到修改前');
     });
     await settle();
 
@@ -775,6 +776,61 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(container.textContent).toContain('已恢复');
   });
 
+  it('forwards the B2 applySummary to onFixApplied (Issue #147 P1-4)', async () => {
+    respondBody = {
+      ok: true,
+      card: { ...diffCard, status: 'applied' },
+      result: {
+        revision: 6,
+        proposalId: 'p1',
+        runId: 'run-new-1',
+        applySummary: {
+          expiredProposalIds: ['p-old'],
+          cancelledTrialIds: ['trial-1'],
+          unfrozen: true,
+        },
+      },
+    };
+    const onFixApplied = vi.fn();
+    const container = await mount(drawer(onFixApplied));
+    await settle();
+    const source = FakeEventSource.instances.at(-1);
+    await act(async () => {
+      source?.onopen?.();
+      source?.emit({
+        seq: 1,
+        ts: 1000,
+        taskId: 't1',
+        kind: 'draft_ready',
+        phase: 'ready',
+        payload: { mutations: [], summary: '修正字段提取规则', scriptsPatches: [] },
+      });
+      source?.emit({
+        seq: 2,
+        ts: 1001,
+        taskId: 't1',
+        kind: 'interaction_requested',
+        phase: 'ready',
+        payload: { cardId: 'card-diff', kind: 'skill_diff_confirm' },
+      });
+    });
+    await settle();
+    await act(async () => {
+      clickByText(container, '应用修复并单步重跑');
+    });
+    await settle();
+    expect(onFixApplied).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: 'run-new-1',
+        revision: 6,
+        applySummary: expect.objectContaining({
+          expiredProposalIds: ['p-old'],
+          unfrozen: true,
+        }),
+      }),
+    );
+  });
+
   it('rebuilds an applied skill-diff panel from GET on remount and restores with the applied revision', async () => {
     currentTask = { ...baseTaskSummary, status: 'applied' };
     detailAppliedFix = {
@@ -784,7 +840,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
       runId: 'run-new-1',
     };
     cardsForTask = [
-      { ...diffCard, status: 'applied', answerSummary: '已选择：应用修改并单步重跑' },
+      { ...diffCard, status: 'applied', answerSummary: '已选择：应用修复并单步重跑' },
     ];
     evolutionState = {
       nodes: {
@@ -809,7 +865,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(container.querySelector('[data-step-restore="true"]')).not.toBeNull();
 
     await act(async () => {
-      clickByText(container, '恢复上一版');
+      clickByText(container, '回退到修改前');
     });
     await settle();
 
@@ -894,7 +950,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     await settle();
 
     await act(async () => {
-      clickByText(container, '仅应用修改');
+      clickByText(container, '仅应用修复');
     });
     await settle();
 
@@ -915,7 +971,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
       card: {
         ...diffCard,
         status: 'answered',
-        answerSummary: '已选择：暂不修改（继续讨论）',
+        answerSummary: '已选择：继续讨论',
       },
       continuation: { kind: 'step_edit_resume', taskId: 't1' },
     };
@@ -944,7 +1000,7 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     await settle();
 
     await act(async () => {
-      clickByText(container, '暂不修改（继续讨论）');
+      clickByText(container, '继续讨论');
     });
     await settle();
 
@@ -974,5 +1030,26 @@ describe('StepEditDrawer — Issue #95 diagnosis flow (hook integration)', () =>
     expect(JSON.parse(String(continueCall?.body))).toEqual({
       instruction: '改用翻页兜底策略再试一次',
     });
+  });
+});
+
+describe('refreshVersionStateGuarded (Issue #147 P1-4)', () => {
+  it('resolves and reports the error instead of rejecting when the refresh fails', async () => {
+    const onError = vi.fn();
+    const boom = new Error('reload failed');
+    await expect(
+      refreshVersionStateGuarded(async () => {
+        throw boom;
+      }, onError),
+    ).resolves.toBeUndefined();
+    expect(onError).toHaveBeenCalledWith(boom);
+  });
+
+  it('awaits the refresh and does not call onError on success', async () => {
+    const onError = vi.fn();
+    const refresh = vi.fn(async () => undefined);
+    await refreshVersionStateGuarded(refresh, onError);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
   });
 });

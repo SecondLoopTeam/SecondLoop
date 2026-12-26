@@ -109,6 +109,7 @@ import type {
   RuntimeVariantOverride,
   SerializedBrowserState,
   SecretVaultPort,
+  SkillVariantApplySummary,
   StallReport,
 } from '@secondloop/core';
 import {
@@ -407,6 +408,8 @@ export interface StepEditInteractionRespondResult {
     proposalId?: string;
     runId?: string;
     rerunError?: { message: string };
+    /** Issue #147 P1-4: #146 apply-linkage summary passthrough. */
+    applySummary?: SkillVariantApplySummary;
   };
 }
 

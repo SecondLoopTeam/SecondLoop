@@ -218,7 +218,7 @@ describe('StepCard in a read-only snapshot', () => {
         readOnly: true,
         evolution: {
           'step-1': {
-            applied: { variantId: 'v1', proposalId: 'p1' },
+            applied: { variantId: 'v1', proposalId: 'p1', origin: 'auto_evolution' },
           } as never,
         },
       }),

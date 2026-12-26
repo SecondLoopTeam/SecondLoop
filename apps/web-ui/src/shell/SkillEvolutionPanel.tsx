@@ -1,9 +1,10 @@
-import { createContext, useContext, useMemo, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import type {
   SkillEvolutionNodeState,
   SkillPackageDiff,
   SkillVariantPackage,
   SkillVariantSnapshot,
+  SkillVersionOrigin,
   SkillVersionStatus,
   SkillVersionView,
 } from '@secondloop/core';
@@ -14,10 +15,15 @@ import { Icon } from '../icons/Icon.js';
 import { SKILL_VERSION_CONFLICT_MESSAGE, isSkillVersionConflict } from '../api.js';
 import {
   formatSkillVersionLabel,
+  SKILL_VERSION_ORIGIN_FILTER_LABEL,
+  SKILL_VERSION_ORIGIN_LABEL,
+  SKILL_VERSION_ORIGIN_TONE,
   SKILL_VERSION_STATUS_LABEL,
   SKILL_VERSION_STATUS_TONE,
+  skillVersionMatchesOriginFilter,
+  skillVersionOriginGroup,
 } from '../lib/evolution-status.js';
-import type { TrialBlockedReason } from '../lib/evolution-status.js';
+import type { SkillVersionOriginFilter, TrialBlockedReason } from '../lib/evolution-status.js';
 import {
   SkillVersionScoreTable,
   extractVersionScoreMetrics,
@@ -484,6 +490,20 @@ function VersionStatusBadge(props: { status: SkillVersionStatus }) {
   );
 }
 
+/** Issue #147: the source-origin badge shown on every version row/card. */
+function VersionOriginBadge(props: { origin: SkillVersionOrigin }) {
+  return (
+    <span
+      data-version-origin-badge={props.origin}
+      className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 font-label-sm text-label-sm font-medium ${SKILL_VERSION_ORIGIN_TONE[props.origin]}`}
+    >
+      {SKILL_VERSION_ORIGIN_LABEL[props.origin]}
+    </span>
+  );
+}
+
+export { VersionOriginBadge };
+
 function trialSafetyFromState(state: SkillEvolutionNodeState | undefined): SkillVersionTrialSafety | undefined {
   const safety = state?.trial?.safety;
   if (typeof safety !== 'object' || safety === null) return undefined;
@@ -517,8 +537,19 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
   const [versionSubmitting, setVersionSubmitting] = useState<VersionAction | null>(null);
   const [versionError, setVersionError] = useState<string | null>(null);
   const [versionConflict, setVersionConflict] = useState(false);
-  const pending = state?.pending;
-  const applied = state?.applied;
+  // Issue #147: source filter + expanded-history-version selection for the version timeline.
+  const [versionOriginFilter, setVersionOriginFilter] = useState<SkillVersionOriginFilter>('all');
+  const [expandedVersionId, setExpandedVersionId] = useState<string | null>(null);
+  // P2-4: a reused panel instance must not leak the previous node's source filter.
+  useEffect(() => {
+    setVersionOriginFilter('all');
+    setExpandedVersionId(null);
+  }, [props.nodeId]);
+  // Issue #147 P1-1/P2-2: only a live, auto-originated pending proposal is a real todo.
+  const pending =
+    state?.pending?.origin === 'auto_evolution' && state.pending.expiredReason === undefined
+      ? state.pending
+      : undefined;
   const versions = useMemo(() => {
     const list = state?.versions ?? [];
     if (state?.activeVersion === undefined) return list;
@@ -528,7 +559,29 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
   }, [state?.activeVersion, state?.versions]);
   const activeVersion =
     state?.activeVersion ?? versions.find((version) => version.status === 'active');
+  // Issue #147 P1-1: only a state whose applied proposal is explicitly `auto_evolution` AND whose
+  // active version is not a manual/AI edit may be painted as 「已自动优化」. Fail closed: a missing
+  // origin (legacy/unknown) or any non-auto origin suppresses the green applied panel.
+  const appliedSuppressedReason:
+    | 'unknown_origin'
+    | 'non_auto_applied'
+    | 'human_active'
+    | null =
+    state?.applied === undefined
+      ? null
+      : state.applied.origin === undefined
+        ? 'unknown_origin'
+        : state.applied.origin !== 'auto_evolution'
+          ? 'non_auto_applied'
+          : activeVersion !== undefined && activeVersion.origin !== 'auto_evolution'
+            ? 'human_active'
+            : null;
+  const applied = appliedSuppressedReason === null ? state?.applied : undefined;
   const candidateVersions = versions.filter((version) => version.id !== activeVersion?.id);
+  // The source filter only narrows the history cards; the active version card is always shown.
+  const filteredCandidateVersions = candidateVersions.filter((version) =>
+    skillVersionMatchesOriginFilter(version.origin, versionOriginFilter),
+  );
   const trial = state?.trial;
   const hasVersionSection =
     activeVersion !== undefined ||
@@ -545,23 +598,37 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
     actions?.versionScores?.(props.nodeId, version.id) ??
     extractVersionScoreMetrics(version) ?? { sampleCount: 0 };
 
-  const trialCandidate =
-    (trial === undefined
+  const hasExplicitCandidate = trial?.candidateVersionId !== undefined;
+  const explicitCandidate =
+    trial === undefined
       ? undefined
-      : versions.find((version) => version.id === trial.candidateVersionId)) ??
-    versions.find(
-      (version) =>
-        version.status === 'candidate' ||
-        version.status === 'trial' ||
-        version.status === 'canary',
-    ) ??
-    candidateVersions[0];
-  const trialBaseline =
-    (trial?.baselineVersionId === undefined
+      : versions.find((version) => version.id === trial.candidateVersionId);
+  const trialCandidate = hasExplicitCandidate
+    ? explicitCandidate?.origin === 'auto_evolution'
+      ? explicitCandidate
+      : undefined
+    : versions.find(
+        (version) =>
+          version.origin === 'auto_evolution' &&
+          (version.status === 'candidate' ||
+            version.status === 'trial' ||
+            version.status === 'canary'),
+      );
+  // Issue #147 P1-3: a human baseline must never be compared against an auto candidate. An
+  // explicit non-auto baseline invalidates the comparison entirely (no fallback to active).
+  const hasExplicitBaseline = trial?.baselineVersionId !== undefined;
+  const explicitBaseline =
+    trial?.baselineVersionId === undefined
       ? undefined
-      : versions.find((version) => version.id === trial.baselineVersionId)) ??
-    activeVersion ??
-    versions.find((version) => version.id !== trialCandidate?.id);
+      : versions.find((version) => version.id === trial.baselineVersionId);
+  const trialBaseline = hasExplicitBaseline
+    ? explicitBaseline?.origin === 'auto_evolution'
+      ? explicitBaseline
+      : undefined
+    : ((activeVersion?.origin === 'auto_evolution' ? activeVersion : undefined) ??
+      versions.find(
+        (version) => version.id !== trialCandidate?.id && version.origin === 'auto_evolution',
+      ));
 
   const onStartTrial = props.onStartTrial ?? actions?.onStartTrial;
   const onPromoteVersion = props.onPromoteVersion ?? actions?.onPromoteVersion;
@@ -591,7 +658,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
     }
   };
 
-  if (pending === undefined && applied === undefined && !hasVersionSection) return null;
+  if (pending === undefined && state?.applied === undefined && !hasVersionSection) return null;
 
   const runAction = async (kind: EvolutionAction, action: (() => void | Promise<void>) | undefined): Promise<void> => {
     if (action === undefined || submitting !== null) return;
@@ -609,9 +676,13 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
   const versionCard = (version: SkillVersionView) => {
     const status = version.status;
     const isActive = status === 'active';
-    const canPromote = status === 'candidate' || status === 'trial' || status === 'canary';
-    const canRollback = status === 'retired' || status === 'rolled_back';
-    const canTrial = !isActive && status !== 'trial';
+    // Issue #147 B2: only the system's own optimisation is a real candidate. A user's manual /
+    // AI single-step version (step_edit / step_fix / manual_edit / observed_unattributed) is
+    // history, never a promotion/degradation candidate.
+    const isAuto = version.origin === 'auto_evolution';
+    const canPromote = isAuto && (status === 'candidate' || status === 'trial' || status === 'canary');
+    const canRollback = status === 'retired' || status === 'rolled_back' || (!isAuto && !isActive);
+    const canTrial = isAuto && !isActive && status !== 'trial';
     const safety = resolveSafety(version.id);
     const metrics = resolveScore(version);
     const metricParts: string[] = [];
@@ -629,7 +700,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
     if (tokens !== undefined) {
       metricParts.push(`Token ${formatScoreTokens(tokens)} tok`);
     }
-    const trialBlocked = !isActive && safety?.eligible === false;
+    const trialBlocked = isAuto && !isActive && safety?.eligible === false;
     const disabledBase = versionSubmitting !== null || props.readOnly === true;
     const label = formatSkillVersionLabel(version);
     const isTrialCandidate = trial?.candidateVersionId === version.id;
@@ -640,6 +711,8 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             trial.completedSamples,
           )}/${String(trial.targetSamples)} 样本`;
     const readOnlyTitle = props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined;
+    const showDetail = expandedVersionId === version.id;
+    const diffBase = activeVersion?.variant;
     return (
       <div
         key={version.id}
@@ -656,6 +729,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             <span className="rounded-lg border border-border/60 bg-surface-raised px-1.5 py-0.5 font-mono-md text-mono-md text-text-primary">
               {label}
             </span>
+            <VersionOriginBadge origin={version.origin} />
             <VersionStatusBadge status={status} />
           </div>
           <span className="font-body-sm text-body-sm text-text-secondary">
@@ -692,6 +766,47 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             <span className="break-words">{blockedTrialCopy(safety)}</span>
           </div>
         )}
+        {isActive ? null : (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            data-version-action="toggle-diff"
+            data-version-id={version.id}
+            aria-expanded={showDetail}
+            onClick={() => setExpandedVersionId((current) => (current === version.id ? null : version.id))}
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken"
+          >
+            {showDetail ? '收起对比' : '对比当前生效版本'}
+          </button>
+        </div>
+        )}
+        {showDetail && !isActive ? (
+          <div
+            data-version-diff="true"
+            className="space-y-2 rounded-lg border border-border bg-surface p-2"
+          >
+            <p
+              data-version-diff-direction="true"
+              className="break-words font-label-sm text-label-sm text-text-secondary"
+            >
+              {activeVersion === undefined
+                ? '当前暂无正式生效版本，下方仅展示该历史版本自身内容'
+                : `对比方向：${label}（历史）→ 当前正式生效版本`}
+            </p>
+            <SkillPackageDiffView before={version.variant} after={diffBase ?? EMPTY_VARIANT} />
+            {version.variant?.skillMarkdown !== undefined &&
+            version.variant.skillMarkdown.trim() !== '' ? (
+              <details className="overflow-hidden rounded-lg border border-border">
+                <summary className="cursor-pointer bg-surface-sunken px-2 py-1 font-mono-sm text-mono-sm text-text-secondary">
+                  查看完整 SKILL.md 快照
+                </summary>
+                <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words bg-surface-raised p-2 font-mono-sm text-mono-sm leading-relaxed text-text-primary">
+                  {version.variant.skillMarkdown}
+                </pre>
+              </details>
+            ) : null}
+          </div>
+        ) : null}
         <div className="flex flex-wrap items-center gap-1.5 pt-1">
           {isActive ? (
             <button
@@ -712,8 +827,9 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             >
               {versionSubmitting === 'retire' ? '停用中…' : '停用当前生效版本'}
             </button>
-          ) : (
+          ) : isAuto ? (
             <>
+          {canTrial ? (
           <button
             type="button"
             data-version-action="start-trial"
@@ -738,6 +854,8 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
           >
             {versionSubmitting === 'trial' ? '发起中…' : '发起试跑'}
           </button>
+          ) : null}
+          {canPromote ? (
           <button
             type="button"
             data-version-action="promote"
@@ -756,6 +874,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
           >
             {versionSubmitting === 'promote' ? '晋升中…' : '晋升生效'}
           </button>
+          ) : null}
           <button
             type="button"
             data-version-action="retire"
@@ -774,26 +893,39 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
           >
             {versionSubmitting === 'retire' ? '停用中…' : '停用'}
           </button>
+          {canRollback ? (
           <button
             type="button"
             data-version-action="rollback-to"
             data-version-id={version.id}
             disabled={disabledBase || !canRollback || onRollbackVersion === undefined}
             title={props.readOnly === true ? readOnlyTitle : undefined}
-            onClick={() =>
-              void runVersionAction(
-                'rollback',
-                props.readOnly === true || !canRollback || onRollbackVersion === undefined
-                  ? undefined
-                  : () => onRollbackVersion(props.nodeId, version.id),
-              )
-            }
+            onClick={() => {
+              if (props.readOnly === true || !canRollback || onRollbackVersion === undefined) return;
+              onRollbackVersion(props.nodeId, version.id);
+            }}
             className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
           >
-            {versionSubmitting === 'rollback' ? '回退中…' : '回退到此版本'}
+            {versionSubmitting === 'rollback' ? '恢复中…' : '恢复到此版本'}
           </button>
+          ) : null}
 
             </>
+          ) : (
+          <button
+            type="button"
+            data-version-action="rollback-to"
+            data-version-id={version.id}
+            disabled={disabledBase || onRollbackVersion === undefined}
+            title={props.readOnly === true ? readOnlyTitle : undefined}
+            onClick={() => {
+              if (props.readOnly === true || onRollbackVersion === undefined) return;
+              onRollbackVersion(props.nodeId, version.id);
+            }}
+            className="h-7 rounded-lg border border-border bg-surface-raised px-2.5 font-label-md text-label-md text-text-primary transition-all hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+          >
+            {versionSubmitting === 'rollback' ? '恢复中…' : '恢复到此版本'}
+          </button>
           )}
         </div>
       </div>
@@ -810,6 +942,30 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="font-label-md text-label-md text-text-primary">技能版本</h3>
+          </div>
+          <div
+            role="tablist"
+            aria-label="版本来源筛选"
+            data-version-origin-filter-group="true"
+            className="flex flex-wrap items-center gap-1.5"
+          >
+            {(['all', 'human', 'auto'] as SkillVersionOriginFilter[]).map((option) => (
+              <button
+                key={option}
+                type="button"
+                role="tab"
+                aria-selected={versionOriginFilter === option}
+                data-version-origin-filter={option}
+                onClick={() => setVersionOriginFilter(option)}
+                className={
+                  versionOriginFilter === option
+                    ? 'rounded-full bg-accent-solid px-2.5 py-1 font-label-sm text-label-sm font-medium text-white'
+                    : 'rounded-full border border-border bg-surface px-2.5 py-1 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken'
+                }
+              >
+                {SKILL_VERSION_ORIGIN_FILTER_LABEL[option]}
+              </button>
+            ))}
           </div>
           {state?.lastRollback === undefined ? null : (
             <div
@@ -833,8 +989,20 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
             </p>
           )}
           {activeVersion === undefined ? null : versionCard(activeVersion)}
-          {candidateVersions.map((version) => versionCard(version))}
-          {trialBaseline === undefined && trialCandidate === undefined ? null : (
+          {filteredCandidateVersions.map((version) => versionCard(version))}
+          {versions.length >= 50 ? (
+            <p
+              data-version-limit-hint="true"
+              className="flex items-center gap-1 rounded-lg bg-surface-sunken px-2.5 py-1.5 font-body-sm text-body-sm text-text-secondary"
+            >
+              <Icon name="info" size={14} className="shrink-0" />
+              当前最多显示最近 50 条版本记录
+            </p>
+          ) : null}
+          {trialBaseline === undefined ||
+          trialCandidate === undefined ||
+          trialCandidate.origin !== 'auto_evolution' ||
+          trialBaseline.origin !== 'auto_evolution' ? null : (
             <SkillVersionScoreTable
               baseline={trialBaseline === undefined ? { sampleCount: 0 } : resolveScore(trialBaseline)}
               candidate={
@@ -888,6 +1056,21 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
           )}
         </section>
       )}
+      {appliedSuppressedReason === null ? null : (
+        <p
+          data-evolution-applied-hidden={appliedSuppressedReason}
+          className="flex items-start gap-1.5 rounded-lg bg-surface-sunken px-2.5 py-1.5 font-body-sm text-body-sm text-text-secondary"
+        >
+          <Icon name="info" size={14} className="mt-0.5 shrink-0" />
+          <span className="break-words">
+            {appliedSuppressedReason === 'human_active'
+              ? '当前生效版本为人工/AI 修改，已不显示为自动优化结果'
+              : appliedSuppressedReason === 'unknown_origin'
+                ? '当前版本来源未确认，已不显示为自动优化结果'
+                : '该自动优化结果关联的版本来源非自动优化，已不显示为自动优化结果'}
+          </span>
+        </p>
+      )}
       {applied === undefined ? null : (
         <section
           data-evolution-panel="applied"
@@ -908,7 +1091,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
               className="flex h-7 items-center justify-center gap-1 rounded-lg border border-success/40 bg-surface px-2.5 font-label-sm text-label-sm text-success-ink hover:bg-success-soft/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
             >
               <Icon name="history" size={13} />
-              {submitting === 'restore' ? '恢复中…' : '一键恢复上一版'}
+              {submitting === 'restore' ? '撤回中…' : '撤回本次自动优化'}
             </button>
           </div>
           <p
@@ -967,7 +1150,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
               }
               className="flex h-7 items-center justify-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
             >
-              {submitting === 'accept' ? '采纳中…' : '采纳'}
+              {submitting === 'accept' ? '采纳中…' : '采纳自动优化'}
             </button>
             <button
               type="button"
@@ -984,7 +1167,7 @@ export function SkillEvolutionPanel(props: SkillEvolutionPanelProps) {
               }
               className="flex h-7 items-center justify-center gap-1 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:opacity-40"
             >
-              {submitting === 'reject' ? '忽略中…' : '忽略'}
+              {submitting === 'reject' ? '忽略中…' : '忽略建议'}
             </button>
           </div>
         </section>

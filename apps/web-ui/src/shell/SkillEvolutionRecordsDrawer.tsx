@@ -3,25 +3,30 @@ import type {
   SkillEvolutionNodeState,
   SkillEvolutionRecordView,
   SkillVersionEvent,
+  SkillVersionOrigin,
   SkillVersionStatus,
   SkillVersionView,
 } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
-import { SkillPackageDiffView } from './SkillEvolutionPanel.js';
+import { SkillPackageDiffView, VersionOriginBadge } from './SkillEvolutionPanel.js';
 import {
   EVOLUTION_STATUS_LABEL,
   EVOLUTION_STATUS_TONE,
   SKILL_VERSION_EVENT_LABEL,
+  SKILL_VERSION_ORIGIN_FILTER_LABEL,
   SKILL_VERSION_ROLLBACK_ACTOR_LABEL,
   SKILL_VERSION_STATUS_LABEL,
   SKILL_VERSION_STATUS_TONE,
   evolutionAttemptInterrupted,
+  evolutionExpiredReason,
   evolutionRecordStatus,
   evolutionRecordSummary,
   evolutionRecordUnread,
   formatSkillVersionLabel,
+  skillVersionMatchesOriginFilter,
   skillVersionRollbackActor,
 } from '../lib/evolution-status.js';
+import type { SkillVersionOriginFilter } from '../lib/evolution-status.js';
 import {
   SKILL_VERSION_CONFLICT_MESSAGE,
   isSkillVersionConflict,
@@ -168,6 +173,8 @@ type VersionRow = {
   nodeId: string;
   label: string;
   status: SkillVersionStatus;
+  /** Issue #147: the source origin for the badge + filter (absent on legacy event rows). */
+  origin?: SkillVersionOrigin;
   version?: SkillVersionView;
   event?: SkillVersionEvent;
   actor?: 'auto' | 'manual';
@@ -230,14 +237,24 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     setFilter(props.initialFilter ?? 'all');
   }, [props.initialFilter]);
 
+  // P2-4: reset the source filter when the drawer's open target changes, so a reused instance
+  // never shows an empty list because of a leftover filter from another node/run.
+  useEffect(() => {
+    setVersionOriginFilter('all');
+  }, [props.focusRecordId, props.focusRunId, props.initialFilter]);
+
   const stateOf = (record: SkillEvolutionRecordView): SkillEvolutionNodeState | undefined =>
     props.nodeStates?.[record.nodeId];
 
   const sorted = useMemo(
     () =>
-      [...records].sort(
-        (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
-      ),
+      [...records]
+        // Issue #147 B: the automatic-evolution surface never shows a non-auto proposal. The
+        // backend already isolates, but this keeps a stray `step_fix` row from ever appearing.
+        .filter((record) => record.kind !== 'proposal' || record.origin === 'auto_evolution')
+        .sort(
+          (left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt),
+        ),
     [records],
   );
 
@@ -286,6 +303,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
           nodeId: version.nodeId,
           label: formatSkillVersionLabel(version),
           status: version.status,
+          origin: version.origin,
           version,
           ...(latestEvent === undefined ? {} : { event: latestEvent }),
           ...(actor === undefined ? {} : { actor }),
@@ -325,12 +343,27 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     return rows;
   }, [props.unreadCount, props.versionEvents, props.versionUnreadIds, props.versions]);
 
+  // Issue #147: source filter for the version timeline (events rows have no origin → always kept).
+  const [versionOriginFilter, setVersionOriginFilter] = useState<SkillVersionOriginFilter>('all');
+  const filteredVersionTimeline = useMemo(
+    () =>
+      versionTimeline.filter((row) =>
+        row.origin === undefined ? true : skillVersionMatchesOriginFilter(row.origin, versionOriginFilter),
+      ),
+    [versionTimeline, versionOriginFilter],
+  );
+  // The active version the diff is compared against ("该历史版本 vs 当前正式生效版本").
+  const activeVersionForDiff = useMemo(
+    () => (props.versions ?? []).find((version) => version.status === 'active'),
+    [props.versions],
+  );
+
   const selectedVersionRow = useMemo(
     () =>
-      versionTimeline.find((row) => row.key === selectedVersionKey) ??
-      versionTimeline[0] ??
+      filteredVersionTimeline.find((row) => row.key === selectedVersionKey) ??
+      filteredVersionTimeline[0] ??
       null,
-    [selectedVersionKey, versionTimeline],
+    [selectedVersionKey, filteredVersionTimeline],
   );
 
   const focusKey = `${props.focusRecordId ?? ''}|${props.focusRunId ?? ''}`;
@@ -454,7 +487,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
     <aside
       data-skill-evolution-records-drawer="true"
       aria-label="技能优化记录"
-      className="z-20 flex h-full w-[520px] max-w-[92vw] shrink-0 flex-col border-l border-border bg-surface-raised shadow-[-4px_0_16px_rgba(15,23,42,0.05)]"
+      className="z-20 flex h-full w-[520px] max-w-[92vw] shrink-0 flex-col border-l border-border bg-surface-raised modal-shadow"
     >
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
         <div className="flex items-center gap-2">
@@ -525,7 +558,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
               {props.error}
             </p>
           ) : null}
-          {props.loading !== true && filter === 'versions' && versionTimeline.length === 0 ? (
+          {props.loading !== true && filter === 'versions' && filteredVersionTimeline.length === 0 ? (
             <p
               data-evolution-versions-empty="true"
               className="px-4 py-3 font-body-sm text-body-sm text-text-secondary"
@@ -539,9 +572,43 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
             </p>
           ) : null}
           {filter === 'versions' ? (
+            <>
+              <div
+                role="tablist"
+                aria-label="版本来源筛选"
+                data-version-origin-filter-group="true"
+                className="flex flex-wrap items-center gap-1.5 border-b border-border/60 bg-surface-sunken/20 px-4 py-2"
+              >
+                {(['all', 'human', 'auto'] as SkillVersionOriginFilter[]).map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    role="tab"
+                    aria-selected={versionOriginFilter === option}
+                    data-version-origin-filter={option}
+                    onClick={() => setVersionOriginFilter(option)}
+                    className={
+                      versionOriginFilter === option
+                        ? 'rounded-full bg-accent-solid px-2.5 py-1 font-label-sm text-label-sm font-medium text-white'
+                        : 'rounded-full border border-border bg-surface px-2.5 py-1 font-label-sm text-label-sm text-text-secondary transition-colors hover:bg-surface-sunken'
+                    }
+                  >
+                    {SKILL_VERSION_ORIGIN_FILTER_LABEL[option]}
+                  </button>
+                ))}
+              </div>
+            {(props.versions ?? []).length >= 50 ? (
+              <p
+                data-version-limit-hint="true"
+                className="mx-4 mt-2 flex items-center gap-1 rounded-lg bg-surface-sunken px-2.5 py-1.5 font-body-sm text-body-sm text-text-secondary"
+              >
+                <Icon name="info" size={14} className="shrink-0" />
+                当前最多显示最近 50 条版本记录
+              </p>
+            ) : null}
             <div data-evolution-version-timeline="true" className="relative px-2 py-1">
               <div className="pointer-events-none absolute bottom-3 left-[19px] top-3 w-px bg-border" />
-              {versionTimeline.map((row) => {
+              {filteredVersionTimeline.map((row) => {
                 const isSelected = selectedVersionRow?.key === row.key;
                 const rollback = row.status === 'rolled_back' || row.actor !== undefined;
                 return (
@@ -576,6 +643,9 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                             {nodeLabel(row.nodeId)} · {row.label}
                           </span>
                           <VersionRowBadge status={row.status} />
+                          {row.origin === undefined ? null : (
+                            <VersionOriginBadge origin={row.origin} />
+                          )}
                           {row.actor === 'auto' ? (
                             <span
                               data-version-rollback-actor="auto"
@@ -606,6 +676,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                 );
               })}
             </div>
+            </>
           ) : null}
           {filter === 'versions' ? null : visible.map((record) => {
             const status = evolutionRecordStatus(record, stateOf(record));
@@ -687,6 +758,9 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                     {nodeLabel(selectedVersionRow.nodeId)} · {selectedVersionRow.label}
                   </span>
                   <VersionRowBadge status={selectedVersionRow.status} />
+                  {selectedVersionRow.origin === undefined ? null : (
+                    <VersionOriginBadge origin={selectedVersionRow.origin} />
+                  )}
                   {selectedVersionRow.actor === 'auto' ? (
                     <span className="rounded border border-danger/40 px-1.5 py-0.5 font-mono-sm text-mono-sm text-danger-ink">
                       {SKILL_VERSION_ROLLBACK_ACTOR_LABEL.auto}
@@ -748,6 +822,34 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   </pre>
                 </div>
               ) : null}
+              {selectedVersionRow.version === undefined || selectedVersionRow.status === 'active' ? null : (
+                <div
+                  data-version-diff="true"
+                  className="flex min-h-0 flex-col gap-1 rounded-lg border border-border bg-surface p-2"
+                >
+                  <div className="flex items-center justify-between font-label-sm text-label-sm text-text-secondary">
+                    <span>与当前生效版本的内容对比</span>
+                    <span className="font-mono-sm">
+                      {selectedVersionRow.label} →{' '}
+                      {activeVersionForDiff === undefined
+                        ? '当前暂无正式生效版本'
+                        : formatSkillVersionLabel(activeVersionForDiff)}
+                    </span>
+                  </div>
+                  {activeVersionForDiff === undefined ? (
+                    <p
+                      data-version-diff-no-active="true"
+                      className="break-words rounded bg-surface-sunken px-2 py-1 font-label-sm text-label-sm text-text-secondary"
+                    >
+                      当前暂无正式生效版本，下方仅展示该历史版本自身内容
+                    </p>
+                  ) : null}
+                  <SkillPackageDiffView
+                    before={selectedVersionRow.version.variant}
+                    after={activeVersionForDiff?.variant}
+                  />
+                </div>
+              )}
             </div>
           )
         ) : selected === null ? (
@@ -775,6 +877,14 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
             >
               {rowSummary(selected)}
             </p>
+            {selected.kind === 'proposal' && evolutionExpiredReason(selected) !== null ? (
+              <p
+                data-evolution-expired-reason="true"
+                className="mb-2 rounded-lg bg-surface-sunken px-2 py-1.5 font-body-sm text-body-sm text-text-secondary"
+              >
+                {evolutionExpiredReason(selected)}
+              </p>
+            ) : null}
             {selected.kind === 'attempt' ? (
               <div data-evolution-attempt-detail="true" className="space-y-2">
                 {interruption === undefined ? null : (
@@ -875,9 +985,10 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   <span>{busy === 'retire' ? '停用中…' : '停用当前生效版本'}</span>
                 </button>
               </>
-            ) : selectedVersionRow.status === 'candidate' ||
+            ) : (selectedVersionRow.status === 'candidate' ||
               selectedVersionRow.status === 'trial' ||
-              selectedVersionRow.status === 'canary' ? (
+              selectedVersionRow.status === 'canary') &&
+              selectedVersionRow.origin === 'auto_evolution' ? (
               <>
                 <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
                   {props.readOnly === true
@@ -935,9 +1046,12 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                 <span className="min-w-0 truncate font-body-sm text-body-sm text-text-secondary">
                   {props.readOnly === true
                     ? '历史回看为只读，无法修改草稿'
-                    : '历史回滚版本可重新试跑或手动回退'}
+                    : selectedVersionRow.origin === 'auto_evolution'
+                      ? '历史回滚版本可重新试跑或恢复到此版本'
+                      : '人工/AI 修改版本，仅可恢复到此版本'}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {selectedVersionRow.origin === 'auto_evolution' ? (
                   <button
                     type="button"
                     data-version-action="start-trial"
@@ -956,6 +1070,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   >
                     {busy === 'trial' ? '发起中…' : '发起试跑'}
                   </button>
+                  ) : null}
                   <button
                     type="button"
                     data-version-action="rollback-to"
@@ -965,17 +1080,16 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                       props.onRollbackVersion === undefined
                     }
                     title={props.readOnly === true ? '历史回看为只读，无法修改草稿' : undefined}
-                    onClick={() =>
-                      void run('rollback', () =>
-                        props.onRollbackVersion?.(
-                          selectedVersionRow.nodeId,
-                          selectedVersionRow.key,
-                        ),
-                      )
-                    }
+                    onClick={() => {
+                      if (props.readOnly === true || props.onRollbackVersion === undefined) return;
+                      props.onRollbackVersion(
+                        selectedVersionRow.nodeId,
+                        selectedVersionRow.key,
+                      );
+                    }}
                     className="flex h-8 items-center justify-center rounded-lg border border-accent-solid bg-surface-raised px-3 font-label-md text-label-md text-accent-ink transition-all hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
                   >
-                    {busy === 'rollback' ? '回退中…' : '回退到此版本'}
+                    {busy === 'rollback' ? '恢复中…' : '恢复到此版本'}
                   </button>
                 </div>
               </>
@@ -1002,7 +1116,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                 className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md font-medium text-text-primary transition-all duration-150 hover:border-danger hover:bg-danger-soft/40 active:scale-95 disabled:opacity-40"
               >
                 <Icon name="undo" size={16} />
-                <span>{busy === 'restore' ? '恢复中…' : '一键恢复上一版'}</span>
+                <span>{busy === 'restore' ? '撤回中…' : '撤回本次自动优化'}</span>
               </button>
             </>
           ) : selectedStatus === 'pending' ? (
@@ -1021,7 +1135,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   onClick={() => void run('reject', () => props.onReject(selected.id))}
                   className="flex h-8 items-center justify-center rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
                 >
-                  {busy === 'reject' ? '忽略中…' : '忽略'}
+                  {busy === 'reject' ? '忽略中…' : '忽略建议'}
                 </button>
                 <button
                   type="button"
@@ -1031,7 +1145,7 @@ export function SkillEvolutionRecordsDrawer(props: SkillEvolutionRecordsDrawerPr
                   onClick={() => void run('accept', () => props.onAccept(selected.id))}
                   className="flex h-8 items-center justify-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
                 >
-                  {busy === 'accept' ? '采纳中…' : '采纳'}
+                  {busy === 'accept' ? '采纳中…' : '采纳自动优化'}
                 </button>
               </div>
             </>

@@ -7,7 +7,6 @@ import type {
   InteractionCardView,
   MiniFormField,
   SkillDiffAction,
-  SkillDiffFile,
 } from '@secondloop/core';
 import {
   summarizeInteractionAnswer,
@@ -15,6 +14,7 @@ import {
   validateInteractionCard,
 } from '@secondloop/core';
 import { Icon } from '../../icons/Icon.js';
+import { StepEditSkillDiff } from '../StepEditSkillDiff.js';
 import type { InteractionCardDisplayStatus, InteractionCardProps } from './types.js';
 
 /**
@@ -31,22 +31,10 @@ import type { InteractionCardDisplayStatus, InteractionCardProps } from './types
  * 绝不白屏、绝不渲染破损卡片（对应 Spec §5 L3）。
  */
 
-const CHANGE_LABEL: Record<SkillDiffFile['change'], string> = {
-  added: '新增',
-  modified: '修改',
-  removed: '删除',
-};
-
-const CHANGE_TONE: Record<SkillDiffFile['change'], string> = {
-  added: 'text-success',
-  modified: 'text-warning-ink',
-  removed: 'text-danger',
-};
-
 const ACTION_LABEL: Record<SkillDiffAction, string> = {
-  apply_and_rerun: '应用修改并单步重跑',
-  apply_only: '仅应用修改',
-  discuss: '暂不修改（继续讨论）',
+  apply_and_rerun: '应用修复并单步重跑',
+  apply_only: '仅应用修复',
+  discuss: '继续讨论',
   skip: '跳过',
 };
 
@@ -742,11 +730,7 @@ function SkillDiffBody(
         <p className="font-body-sm text-body-sm leading-snug text-text-secondary">{payload.reason}</p>
       </div>
 
-      <div className="space-y-2">
-        {payload.diff.files.map((file, index) => (
-          <DiffFileBlock key={`${file.path}-${index}`} file={file} />
-        ))}
-      </div>
+      <StepEditSkillDiff source="failure_diagnosis" files={payload.diff.files} />
 
       {/* 吸底操作栏：本卡三动作即是最终确认，不再叠加 confirm 卡（产品细节 ①）。 */}
       <div className="flex flex-wrap items-center justify-end gap-space-sm border-t border-border/40 pt-2">
@@ -778,46 +762,6 @@ function SkillDiffBody(
             {ACTION_LABEL[action]}
           </button>
         ))}
-      </div>
-    </div>
-  );
-}
-
-function DiffFileBlock(props: { file: SkillDiffFile }) {
-  const { file } = props;
-  return (
-    <div className="overflow-hidden rounded-lg border border-border/60 bg-surface-sunken/60">
-      <div className="flex items-center justify-between gap-2 border-b border-border/40 px-2.5 py-1.5">
-        <span className="truncate font-mono-sm text-mono-sm text-text-primary">{file.path}</span>
-        <span className="flex shrink-0 items-center gap-2">
-          {file.byteDelta !== undefined ? (
-            <span className="font-mono-sm text-mono-sm text-text-muted">
-              {file.byteDelta > 0 ? `+${file.byteDelta}` : String(file.byteDelta)} B
-            </span>
-          ) : null}
-          <span className={`font-label-sm text-label-sm ${CHANGE_TONE[file.change]}`}>
-            {CHANGE_LABEL[file.change]}
-          </span>
-        </span>
-      </div>
-      <div className="space-y-1 px-2.5 py-2">
-        {file.beforeExcerpt !== undefined && file.beforeExcerpt !== '' ? (
-          <div>
-            <div className="font-label-sm text-label-sm text-text-muted">改前</div>
-            {/* 产品细节 ②：Diff 用 whitespace-pre overflow-x-auto，禁 break-all 断字。 */}
-            <pre className="mt-0.5 overflow-x-auto whitespace-pre rounded bg-surface px-2 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
-              {file.beforeExcerpt}
-            </pre>
-          </div>
-        ) : null}
-        {file.afterExcerpt !== undefined && file.afterExcerpt !== '' ? (
-          <div>
-            <div className="font-label-sm text-label-sm text-text-muted">改后</div>
-            <pre className="mt-0.5 overflow-x-auto whitespace-pre rounded bg-surface px-2 py-1.5 font-mono-sm text-mono-sm text-text-primary">
-              {file.afterExcerpt}
-            </pre>
-          </div>
-        ) : null}
       </div>
     </div>
   );
@@ -983,11 +927,7 @@ function ArchivedDetail(props: { payload: InteractionCardV1; response: Interacti
           <p className="font-body-sm text-body-sm text-text-secondary">
             结果：{action === undefined ? '未作答' : ACTION_LABEL[action]}
           </p>
-          <div className="space-y-2">
-            {payload.diff.files.map((file, index) => (
-              <DiffFileBlock key={`${file.path}-${index}`} file={file} />
-            ))}
-          </div>
+          <StepEditSkillDiff source="failure_diagnosis" files={payload.diff.files} />
         </div>
       );
     }

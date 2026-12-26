@@ -4,6 +4,7 @@ import type {
   GraphMutation,
   InteractionAnswerV1,
   InteractionCardView,
+  SkillVariantApplySummary,
   StepEditStreamEvent,
   TypeDiagnostic,
 } from '@secondloop/core';
@@ -74,6 +75,19 @@ export interface StepEditTaskDetail extends StepEditTaskSummary {
 }
 
 /**
+ * The outcome of an apply: `ok` is false when the draft write itself failed (nothing landed).
+ * `needsFinalizeRetry` is true when the draft landed but the settlement (finalize) failed, so
+ * the caller must keep the drawer open on the retry banner instead of closing it.
+ */
+export interface StepEditApplyResult {
+  ok: boolean;
+  /** Issue #146: the linkage summary when this apply promoted a new active baseline. */
+  applySummary?: SkillVariantApplySummary;
+  /** The draft landed but `finalize` failed; show the retry banner, do not close. */
+  needsFinalizeRetry?: boolean;
+}
+
+/**
  * The surface the drawer consumes. `view` is the pure projection; the actions are already
  * token-aware and relative-URL based, so a caller never builds a request itself.
  */
@@ -100,7 +114,11 @@ export interface StepEditController {
    * is always the revision the proposal was generated from (the task's `baseRevision`), never a
    * revision the caller observed later — a newer revision would silently overwrite edits made
    * to the canvas after the AI started. */
-  apply(): Promise<boolean>;
+  apply(): Promise<StepEditApplyResult>;
+  /** Issue #147 A4: a settlement (finalize) failure after a successful draft apply. */
+  finalizeError: string | null;
+  /** Issue #147 A4: retry the settlement of the task whose draft is already applied. */
+  retryFinalize(): Promise<void>;
   /** Reload any active task for this (graph, node) and reattach the stream. Returns found. */
   resume(): Promise<boolean>;
   clearConflict(): void;
@@ -335,6 +353,10 @@ export function useStepEditTaskStream(
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [restoring, setRestoring] = useState(false);
   const [restoreError, setRestoreError] = useState<string | null>(null);
+  // Issue #147 A4: settlement (finalize) failure after the draft already landed. Keeping this
+  // state alive lets the operator retry without losing the saved canvas change.
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
+  const [finalizeTaskId, setFinalizeTaskId] = useState<string | null>(null);
   // Issue #95: the status the GET task-detail reported on resume. It lets a refresh land on
   // `awaiting_input` before the SSE replays the interaction event (and is superseded once it does).
   const [resumedStatus, setResumedStatus] = useState<string | null>(null);
@@ -607,6 +629,8 @@ export function useStepEditTaskStream(
       setActionError(null);
       setConflict(false);
       appliedRef.current = false;
+      setFinalizeError(null);
+      setFinalizeTaskId(null);
       releaseLayoutHold();
       resetPreview();
       resetInteraction();
@@ -717,6 +741,8 @@ export function useStepEditTaskStream(
   );
 
   const discard = useCallback(async () => {
+    setFinalizeError(null);
+    setFinalizeTaskId(null);
     if (taskId === null) {
       setTaskId(null);
       setEvents([]);
@@ -749,15 +775,17 @@ export function useStepEditTaskStream(
   }, [taskId, basePath, token, notifyTaskStateChange, resetInteraction, releaseLayoutHold]);
 
   const apply = useCallback(
-    async (): Promise<boolean> => {
-      if (taskId === null) return false;
+    async (): Promise<StepEditApplyResult> => {
+      if (taskId === null) return { ok: false };
       const mutations = baseView.mutations;
       const scriptsPatches = baseView.scriptsPatches;
       setBusy(true);
       setActionError(null);
       setConflict(false);
+      setFinalizeError(null);
+      setFinalizeTaskId(null);
       try {
-        await mutateWorkbench({
+        const response = (await mutateWorkbench({
           mutations,
           baseRevision: baseRevisionRef.current,
           graphId,
@@ -765,32 +793,77 @@ export function useStepEditTaskStream(
           origin: 'agent',
           label: 'AI 修改步骤',
           ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
-        });
-        // Release the active slot so a refresh cannot resurrect the applied preview.
-        await requestVoid(
-          basePath,
-          token,
-          `/step-edit-tasks/${encodeURIComponent(taskId)}/finalize`,
-          'POST',
-          { outcome: 'applied' },
-        ).catch(() => undefined);
+        })) as { applySummary?: SkillVariantApplySummary };
+        const applySummary = response.applySummary;
+        // The draft is durably applied now; from here a settlement failure must never be
+        // swallowed, or the active slot stays held and a refresh resurrects the preview.
+        appliedRef.current = true;
+        try {
+          await requestVoid(
+            basePath,
+            token,
+            `/step-edit-tasks/${encodeURIComponent(taskId)}/finalize`,
+            'POST',
+            { outcome: 'applied' },
+          );
+        } catch (finalizeCause) {
+          setFinalizeError(
+            `修改已保存到画布，但结算任务失败：${errorMessage(finalizeCause)}。可点击「重试结算」重试，画布改动不会丢失。`,
+          );
+          setFinalizeTaskId(taskId);
+          notifyTaskStateChange();
+          return {
+            ok: true,
+            needsFinalizeRetry: true,
+            ...(applySummary === undefined ? {} : { applySummary }),
+          };
+        }
         setTaskId(null);
         setEvents([]);
-        appliedRef.current = true;
+        setFinalizeTaskId(null);
         notifyTaskStateChange();
-        return true;
+        return { ok: true, ...(applySummary === undefined ? {} : { applySummary }) };
       } catch (error) {
+        appliedRef.current = false;
         if (isRevisionConflict(error)) {
           setConflict(true);
           releaseLayoutHold();
         } else setActionError(errorMessage(error));
-        return false;
+        return { ok: false };
       } finally {
         setBusy(false);
       }
     },
     [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange, releaseLayoutHold],
   );
+
+  /** Issue #147 A4: retry settling a task whose draft is already applied. */
+  const retryFinalize = useCallback(async (): Promise<void> => {
+    const id = finalizeTaskId;
+    if (id === null) return;
+    setBusy(true);
+    setFinalizeError(null);
+    try {
+      await requestVoid(
+        basePath,
+        token,
+        `/step-edit-tasks/${encodeURIComponent(id)}/finalize`,
+        'POST',
+        { outcome: 'applied' },
+      );
+      setFinalizeTaskId(null);
+      setTaskId(null);
+      setEvents([]);
+      appliedRef.current = true;
+      notifyTaskStateChange();
+    } catch (error) {
+      setFinalizeError(
+        `重试结算仍然失败：${errorMessage(error)}。可再次点击「重试结算」，画布改动不会丢失。`,
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, [finalizeTaskId, basePath, token, notifyTaskStateChange]);
 
   const resume = useCallback(async (): Promise<boolean> => {
     setBusy(true);
@@ -927,7 +1000,10 @@ export function useStepEditTaskStream(
         const response = await respondInteractionCard(cardId, { answer }, basePath, token);
         setInteractionCard(response.card);
         setInteractionCardStatus(response.card.status as InteractionCardDisplayStatus);
-        const result = response.card.status === 'applied' ? (response.result ?? null) : null;
+        // Issue #147 P1-4: forward the #146 applySummary the backend now returns for B2 apply
+        // (apply_only / apply_and_rerun) so the drawer can pop the linkage toast.
+        const result: StepEditAppliedFixResult | null =
+          response.card.status === 'applied' ? (response.result ?? null) : null;
         if (result !== null) {
           setAppliedResult(result);
           // WP6 D2: subsequent 「恢复上一版」 must CAS against the freshly applied revision, not
@@ -1015,6 +1091,7 @@ export function useStepEditTaskStream(
       interactionCardStatus,
       interactionError,
       appliedResult,
+      finalizeError,
     }),
     [
       baseView,
@@ -1027,6 +1104,7 @@ export function useStepEditTaskStream(
       interactionCardStatus,
       interactionError,
       appliedResult,
+      finalizeError,
     ],
   );
 
@@ -1056,6 +1134,8 @@ export function useStepEditTaskStream(
     retry,
     discard,
     apply,
+    finalizeError,
+    retryFinalize,
     resume,
     clearConflict,
     interactionBusy,
