@@ -83,7 +83,7 @@ export interface ScrollInPageParams {
 
 export interface ScrollInPageResult {
   /** Only present on a remote JSHandle. Never serialized into a tool result. */
-  held?: { node: any; owner: any; document: any; removeGuard?: () => void };
+  held?: { node: any; owner: any; document: any; lastScroll?: ScrollStateSnapshot; removeGuard?: () => void };
   status: ScrollStatus;
   descriptor?: ScrollDescriptorInPage;
   target?: ScrollTargetSummary;
@@ -341,7 +341,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     let style: { overflowY?: string; overflow?: string } | undefined;
     try {
       const view = el.ownerDocument?.defaultView ?? g;
-      if (typeof view.getComputedStyle === 'function') style = view.getComputedStyle(el);
+      if (el.nodeType === 1 && typeof view.getComputedStyle === 'function') style = view.getComputedStyle(el);
     } catch {
       style = undefined;
     }
@@ -418,14 +418,24 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
 
   // Intersect in the local viewport, translating through each enclosing frame. Check
   // the ancestors above the target too (e.g. an aria-hidden panel or clipped carousel).
-  function visibleRect(el: any, rect: any) {
+  function visibleRect(el: any, rect: any, text = false) {
     let left = rect.left, top = rect.top, right = rect.right ?? left + rect.width,
       bottom = rect.bottom ?? top + rect.height;
     let node = el;
     for (let depth = 0; node != null && depth < 64; depth += 1) {
       const owner = node.ownerDocument ?? doc;
       const view = owner.defaultView ?? g;
+      if (node.nodeType !== 1) return null;
       const style = view.getComputedStyle?.(node);
+      if (text && node === el) {
+        const fill = style?.webkitTextFillColor || style?.color || '';
+        if (/^(?:transparent|rgba\(.*?,\s*0\)|.*\/\s*0\))$/u.test(fill)) return null;
+      }
+      // Bounding boxes ignore clip-path. Require a painted hit within the clipped subtree.
+      if (style?.clipPath && style.clipPath !== 'none') {
+        const hit = node.getRootNode().elementFromPoint((left + right) / 2, (top + bottom) / 2);
+        if (!containsNode(node, hit)) return null;
+      }
       if (style?.display === 'none' || style?.visibility === 'hidden' ||
           style?.opacity === '0' || node.getAttribute?.('aria-hidden') === 'true' ||
           node.hasAttribute?.('hidden')) return null;
@@ -468,7 +478,8 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
       if (Date.now() > until) break;
       if (!node) continue;
       if (node.nodeType === 3) {
-        const parent = node.parentElement ?? node.parentNode;
+        const parent = composedParent(node);
+        if (!parent) continue;
         const range = node.ownerDocument?.createRange();
         const value = String(node.nodeValue ?? '').slice(0, 600);
         if (!value.trim()) continue;
@@ -478,7 +489,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
         }
         const rects = range?.getClientRects() ?? [parent.getBoundingClientRect()];
         for (let i = 0; i < Math.min(rects.length, 40); i += 1) {
-          const visible = visibleRect(parent, rects[i]);
+          const visible = visibleRect(parent, rects[i], true);
           if (!visible) continue;
           // A wrapped text node can straddle the viewport. Sample only the visible lines.
           if (rects.length === 1 && visible.width >= rects[i].width) out += ' ' + value;
@@ -487,7 +498,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
               if (Date.now() > until) break;
               range.setStart(node, j);
               range.setEnd(node, j + 1);
-              if (visibleRect(parent, range.getBoundingClientRect())) out += value[j];
+              if (visibleRect(parent, range.getBoundingClientRect(), true)) out += value[j];
             }
           }
           break;
@@ -496,7 +507,11 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
       }
       if (['script', 'style', 'noscript', 'template'].includes(tagOf(node))) continue;
       const children: any[] = [];
-      let child = (node.shadowRoot ?? node).firstChild;
+      // Assigned content replaces fallback children. Walk the slot itself on the way
+      // back up so hidden shadow ancestors also apply to light-DOM text.
+      const assigned = tagOf(node) === 'slot' ? node.assignedNodes() : [];
+      let child = assigned.length ? null : (node.shadowRoot ?? node).firstChild;
+      for (let i = 0; i < Math.min(40, assigned.length); i += 1) children.push(assigned[i]);
       while (child != null && children.length < 40) {
         children.push(child);
         child = child.nextSibling;
@@ -528,7 +543,9 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
 
   function composedParent(el: any): any {
     if (el === null || el === undefined) return null;
-    if (el.parentElement !== null && el.parentElement !== undefined) return el.parentElement;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    if (el.parentNode?.nodeType === 1) return el.parentNode;
     const root = rootNodeOf(el);
     if (root !== null && root !== undefined && root.host !== undefined) return root.host;
     return null;
@@ -717,7 +734,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
   function visiblePoint(el: any, wheel = false) {
     const rect = visibleRect(el, el.getBoundingClientRect());
     if (!rect) return null;
-    for (const fy of [0.5, 0.1, 0.9]) {
+    for (const fy of [0.5, 0.1, 0.9, 0.25, 0.75]) {
       for (const fx of [0.5, 0.1, 0.9]) {
         const x = rect.left + rect.width * fx, y = rect.top + rect.height * fy;
         const hit = elementAtPoint(x, y, doc, 0, 0, 0);
@@ -739,9 +756,12 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     const width = Number(g.innerWidth ?? 0);
     const height = Number(g.innerHeight ?? 0);
     const seen: any[] = [];
-    const push = (el: any): void => {
+    const push = (el: any, hit = false): void => {
       if (el === null || el === undefined) return;
-      if (seen.indexOf(el) < 0 && visiblePoint(el)) seen.push(el);
+      if (seen.includes(el)) return;
+      // A deep grid hit already proved this ancestor is exposed, even if every
+      // local probe point lies behind an overlay.
+      if (hit ? visibleRect(el, el.getBoundingClientRect()) : visiblePoint(el)) seen.push(el);
     };
     for (const yRatio of ys) {
       for (const xRatio of xs) {
@@ -754,7 +774,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
           if (visited.indexOf(node) >= 0) break;
           visited.push(node);
           const verdict = elementCanScroll(node);
-          if (verdict.scrollable && !isRootNode(node)) push(node);
+          if (verdict.scrollable && !isRootNode(node)) push(node, true);
           node = composedParent(node);
           hops += 1;
         }
@@ -861,7 +881,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     const point = params.interactionPoint;
     const hit = point && elementAtPoint(point.x, point.y, doc, 0, 0, 0);
     const node = firstScrollableReceiver(hit);
-    if (!node || !visiblePoint(node) || doc.visibilityState !== 'visible' ||
+    if (!node || !visibleRect(node, node.getBoundingClientRect()) || doc.visibilityState !== 'visible' ||
         (params.binding && (!connected(params.binding.held) || params.binding.held?.node !== node))) {
       return { status: 'not_scrollable' };
     }
@@ -873,7 +893,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     const descriptor = params.descriptor ?? { kind: 'window' as const };
     const node = binding ? binding.node : descriptor.kind === 'window' ? g : elementFromDescriptor(descriptor);
     if (!node || (params.binding && !connected(binding))) {
-      return { status: 'not_scrollable', reason: 'target_detached' };
+      return { status: 'not_scrollable', reason: 'target_detached', after: binding?.lastScroll };
     }
     const state = () => node === g ? windowSnapshot() : elementState(node);
     const before = state();
@@ -890,7 +910,16 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
           if (!connected(binding) || !receiverAt(point.x, point.y, node)) event.preventDefault();
         };
         view.addEventListener('wheel', guard, { passive: false });
-        binding.removeGuard = () => view.removeEventListener('wheel', guard);
+        // Capture runs before the target's onscroll can detach it. Read the real
+        // offset here, since a disconnected element reports scrollTop zero.
+        const observe = () => {
+          if (connected(binding)) binding.lastScroll = state();
+        };
+        node.addEventListener('scroll', observe, true);
+        binding.removeGuard = () => {
+          node.removeEventListener('scroll', observe, true);
+          view.removeEventListener('wheel', guard);
+        };
       }
       return { status: 'ok', before, hitPoint };
     }
@@ -965,9 +994,10 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
   // Focused element and last click point; merge scrollable candidates and boundary, and if
   // they disagree do not guess.
   const interactionEls: any[] = [];
-  const considerInteraction = (node: any): void => {
+  const considerInteraction = (node: any, clicked = false): void => {
     const el = firstScrollableReceiver(node);
-    if (el && !interactionEls.includes(el) && visiblePoint(el)) interactionEls.push(el);
+    if (!el || interactionEls.includes(el)) return;
+    if (clicked ? visibleRect(el, el.getBoundingClientRect()) : visiblePoint(el)) interactionEls.push(el);
   };
   let active = doc.activeElement;
   for (let depth = 0; active && depth < MAX_ROOT_DEPTH; depth += 1) {
@@ -981,7 +1011,7 @@ export function scrollInPage(params: ScrollInPageParams): ScrollInPageResult {
     const hit = elementAtPoint(point.x, point.y, doc, 0, 0, 0);
     const prior = params.interaction?.held;
     if (!params.interaction || (connected(prior) && firstScrollableReceiver(hit) === prior?.node)) {
-      considerInteraction(hit);
+      considerInteraction(hit, true);
     }
   }
   if (interactionEls.length === 1) return resolveElement(interactionEls[0]);

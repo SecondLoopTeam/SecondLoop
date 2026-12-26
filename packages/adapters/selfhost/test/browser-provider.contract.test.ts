@@ -477,6 +477,63 @@ describe.skipIf(!available)(
       }
     });
 
+    it('keeps exposed rows, rendered slot text and the last wheel offset before removal', async () => {
+      if (!provider) throw new Error('provider missing');
+      const { sessionId } = await provider.createSession({
+        workspaceId: 'ws-scroll', ownerActorId: 'actor-scroll', mode: 'automation',
+        allowedDomains: [testHost], initialUrl: loginUrl, viewport: { width: 1000, height: 800 },
+        maxDurationSec: 120, idleTimeoutSec: 120,
+      });
+      try {
+        const page = await provider.pageFor(sessionId);
+        if (!page) throw new Error('no live page');
+        const pane = (id: string, text: string) =>
+          `<div id="${id}" tabindex="0" style="height:400px;width:400px;overflow:auto">
+            <div style="height:1600px">${text}</div></div>`;
+        const side = `<aside style="position:absolute;right:0;top:0">${pane('side', 'side')}</aside>`;
+        const masks = [0, 160, 340].map((y) =>
+          `<div style="position:absolute;top:${y}px;width:400px;height:${y === 160 ? 80 : 60}px;background:black"></div>`,
+        ).join('');
+        await page.setContent('<body style="margin:0;overflow:hidden">' + pane('main', 'main') + side + masks);
+        await page.evaluate('main.scrollTop = 1200');
+        const result = await provider.scroll(sessionId, { direction: 'down' });
+        expect(result.status).toBe('ambiguous_scroll_containers');
+        expect(result.candidates?.map((c) => c.progress).sort()).toEqual([0, 1]);
+        await page.evaluate('main.focus()');
+        expect((await provider.scroll(sessionId, { direction: 'down' })).status).toBe('already_at_boundary');
+        await provider.clickAt(sessionId, 0.1, 0.125);
+        await page.evaluate('main.blur()');
+        expect((await provider.scroll(sessionId, { direction: 'down' })).status).toBe('already_at_boundary');
+        expect(await page.evaluate('side.scrollTop')).toBe(0);
+
+        await page.setContent('<div id="host"></div>' + pane('main', `
+          <span style="clip-path:inset(100%)"><b>clipped</b></span>
+          <span style="color:transparent">clear</span>
+          <span style="-webkit-text-fill-color:transparent">transparent</span>
+          <div id="slots"><span slot="show">visible</span><span slot="hide">hidden</span>unused</div>`) + side);
+        await page.evaluate(`host.attachShadow({mode:'open'}).textContent='direct';
+          slots.attachShadow({mode:'open'}).innerHTML='<slot name="show">fallback</slot><section style="opacity:0"><slot name="hide"></slot></section>'`);
+        const candidates = await provider.scroll(sessionId, { direction: 'down' });
+        expect(candidates.candidates?.map((c) => c.anchor).sort()).toEqual(['side', 'visible']);
+        const scroll = { direction: 'down' as const, selector: '#main' };
+        expect((await provider.scroll(sessionId, { ...scroll, amount: 1 })).visibleSummary).toBe('visible');
+
+        await page.setContent(pane('main', 'start'));
+        await page.evaluate(`window.wheels = 0; main.onwheel = () => wheels++;
+          main.onscroll = () => { window.actual = main.scrollTop; main.remove(); }`);
+        const interrupted = await provider.scroll(sessionId, { ...scroll, amount: 200, humanize: true });
+        const actual = await page.evaluate('window.actual');
+        expect(await page.evaluate('window.wheels')).toBe(1);
+        expect(actual).toBeGreaterThan(0);
+        expect(interrupted).toMatchObject({
+          reason: 'target_detached', moved: true, after: actual, delta: actual,
+          steps: [{ before: 0, after: actual, delta: actual, reason: 'target_detached' }],
+        });
+      } finally {
+        await provider.releaseSession(sessionId, 'scroll-target');
+      }
+    });
+
     it('P0-1: describePoint pierces an open shadow root and returns the inner button text', async () => {
       if (provider === undefined) throw new Error('provider missing');
       const params = {

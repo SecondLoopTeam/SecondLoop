@@ -1593,7 +1593,7 @@ describe.skipIf(!available)(`browser MCP gateway (${reason === '' ? 'docker + br
 });
 
 
-describe('browser_scroll real browser — inner container with the window locked', () => {
+describe.skipIf(!available)('browser_scroll real browser — inner container with the window locked', () => {
   it('picks the inner panel by geometry (anonymous) with and without a click point', async () => {
     const { gateway } = makeGateway();
     const client = await connectClient(gateway, issueToken(gateway, { runId: 'run-scroll-inner' }));
