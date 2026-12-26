@@ -4,9 +4,10 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { Agent } from '@earendil-works/pi-agent-core';
 import type { AgentMessage, AgentTool, StreamFn } from '@earendil-works/pi-agent-core';
 import type { McpOutputSaver } from '@earendil-works/pi-mcp';
-import { SKILL_EVOLVE_TOOL_NAME, scrubPatterns } from '@secondloop/core';
+import { SKILL_EVOLVE_TOOL_NAME, interpolate, normalizeBlackboard, scrubPatterns, secretParamKeys } from '@secondloop/core';
 import type {
   ArtifactType,
+  BlackboardSnapshot,
   OutputManifest,
   SkillProcessSummary,
   SkillProcessSummaryStep,
@@ -899,6 +900,82 @@ function composeSystemMessage(
   return blocks.join('\n\n');
 }
 
+/**
+ * Resolve `{{param:key}}` tokens in a trusted text value against the run's frozen blackboard,
+ * expanding only explicitly referenced non-sensitive shared parameters. A secret, missing or
+ * empty value keeps its literal token so no sensitive plaintext reaches the model prompt.
+ */
+function interpolateNonSecretParams(text: string, blackboard: BlackboardSnapshot): string {
+  if (!text.includes('{{')) return text;
+  const normalized = normalizeBlackboard(blackboard);
+  const secretKeys = secretParamKeys(normalized);
+  return interpolate(text, {
+    resolveParam: (key) => {
+      if (secretKeys.has(key)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(normalized.entries, key)) return undefined;
+      const value = normalized.entries[key];
+      if (typeof value === 'string') return value;
+      if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+      if (value === null || value === undefined) return undefined;
+      return JSON.stringify(value);
+    },
+  }).text;
+}
+
+/** One open fenced-code delimiter: the marker character and its run length. */
+interface FenceDelimiter {
+  char: '`' | '~';
+  length: number;
+}
+
+/** Match a fenced-code *opening* line (CommonMark: up to 3 spaces, then ≥3 backticks/tildes). */
+function matchFenceOpen(line: string): FenceDelimiter | undefined {
+  const match = /^\s{0,3}(`{3,}|~{3,})/u.exec(line);
+  const marker = match?.[1];
+  if (marker === undefined) return undefined;
+  return { char: marker[0] as '`' | '~', length: marker.length };
+}
+
+/** True when `line` closes `fence`: same marker character, run length ≥ the opener, trailing spaces only. */
+function isFenceClose(line: string, fence: FenceDelimiter): boolean {
+  const match = /^\s{0,3}(`{3,}|~{3,})\s*$/u.exec(line);
+  const marker = match?.[1];
+  if (marker === undefined) return false;
+  return marker[0] === fence.char && marker.length >= fence.length;
+}
+
+/**
+ * Resolve `{{param:key}}` tokens in the SKILL.md **body** against the run's frozen blackboard,
+ * expanding only explicitly referenced non-sensitive shared parameters.
+ *
+ * Fenced code blocks (```` ``` ```` / `~~~`) are left byte-for-byte intact: a `{{param:...}}`
+ * inside one is a script example, not a reference to expand. Only prose outside the fences is
+ * interpolated; an inline single backtick is *not* a fence, so prose like ``打开
+ * `{{param:accountRef}}` 主页`` is still resolved. The frontmatter is parsed out before this
+ * (`renderSystemMessage`) and companion scripts are separate files, so neither is ever touched.
+ */
+function interpolateSkillBody(body: string, blackboard: BlackboardSnapshot): string {
+  if (!body.includes('{{')) return body;
+  const lines = body.split('\n');
+  const out: string[] = [];
+  let fence: FenceDelimiter | undefined;
+  for (const line of lines) {
+    if (fence !== undefined) {
+      out.push(line);
+      if (isFenceClose(line, fence)) fence = undefined;
+      continue;
+    }
+    const open = matchFenceOpen(line);
+    if (open !== undefined) {
+      fence = open;
+      out.push(line);
+      continue;
+    }
+    out.push(interpolateNonSecretParams(line, blackboard));
+  }
+  return out.join('\n');
+}
+
 export class SkillHarness {
   readonly skillManifest: SkillManifest;
   readonly systemMessage: string;
@@ -972,7 +1049,6 @@ export class SkillHarness {
     const skillDir = options.skillDir ?? join(workspaceDir, SKILL_DIR_NAME);
 
     const skillManifest = await loadSkillManifest(skillDir);
-    const skillSystemMessage = renderSystemMessage(skillManifest);
 
     const input = await prepareWorkspaceInput({
       inputDir: join(workspaceDir, INPUT_DIR_NAME),
@@ -980,6 +1056,13 @@ export class SkillHarness {
       prefetchThresholdBytes:
         options.prefetchThresholdBytes ?? DEFAULT_PREFETCH_THRESHOLD_BYTES,
     });
+
+    // Issue #145: resolve non-sensitive `{{param:key}}` references in the SKILL.md body before
+    // the body becomes the leading system message injected into the container.
+    const skillSystemMessage = interpolateSkillBody(
+      renderSystemMessage(skillManifest),
+      input.blackboard,
+    );
 
     const saveOutput = options.saveOutput ?? createWorkspaceOutputSaver(workspaceDir);
     const mcp = toAgentTools(options.mcpConnections ?? [], {

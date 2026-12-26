@@ -1,7 +1,14 @@
-import { mkdir, open, readFile, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, join, posix } from 'node:path';
 import type { ArtifactEnvelope, ArtifactType, BlackboardSnapshot } from '@secondloop/core';
-import { normalizeBlackboard, secretFileName, secretParamEnvName, sharedAssetFileName } from '@secondloop/core';
+import {
+  interpolate,
+  normalizeBlackboard,
+  secretFileName,
+  secretParamEnvName,
+  secretParamKeys,
+  sharedAssetFileName,
+} from '@secondloop/core';
 import { ARTIFACT_TYPES, artifactExtension } from './artifact-types.js';
 import type { SkillManifest } from './skill-manifest.js';
 
@@ -121,6 +128,9 @@ export async function prepareWorkspaceInput(
   const prefetched: PrefetchedInput[] = [];
   const deferred: DeferredInput[] = [];
   const taken = new Set<string>();
+  // Slots whose resolved text/JSON body changed length: their `sizeBytes` must be synced back
+  // into `/workspace/input/index.json` so the container-visible metadata matches the disk file.
+  const indexSizeUpdates = new Map<string, number>();
 
   for (const [inputSlot, entry] of Object.entries(index)) {
     assertSafeInputSlot(inputSlot);
@@ -144,13 +154,29 @@ export async function prepareWorkspaceInput(
 
     taken.add(fileName);
     const written = await downloadToFile(entry, targetPath);
+    // Issue #145: a textual upstream body may carry `{{param:key}}` references (e.g. account.txt).
+    // Resolve the explicitly referenced non-sensitive ones in the file we just landed, so the
+    // value reaches the executor instead of the literal placeholder. Binary inputs are untouched.
+    let sizeBytes = written;
+    if (TEXTUAL_INPUT_TYPES.has(entry.type)) {
+      sizeBytes = await resolveDownloadedInputBody(targetPath, entry.type, blackboard);
+      if (sizeBytes !== written) {
+        // Keep the in-memory index (and, below, the on-disk `index.json`) honest about the bytes.
+        entry.sizeBytes = sizeBytes;
+        indexSizeUpdates.set(inputSlot, sizeBytes);
+      }
+    }
 
     prefetched.push({
       inputSlot,
       artifactId: entry.artifactId,
       relativePath: posix.join(UPSTREAM_DIR_NAME, inputSlot, fileName),
-      sizeBytes: written,
+      sizeBytes,
     });
+  }
+
+  if (indexSizeUpdates.size > 0) {
+    await writeInputIndexSizes(inputDir, indexSizeUpdates);
   }
 
   // Issue #33: pull each uploaded shared asset to `input/shared/<sanitised-name>` so a browser
@@ -386,6 +412,140 @@ async function downloadToFile(entry: InputIndexEntry, targetPath: string): Promi
   }
   await handle.close();
   return written;
+}
+
+/** Input media whose body is UTF-8 text we can safely resolve; binary types are never touched. */
+const TEXTUAL_INPUT_TYPES: ReadonlySet<ArtifactType> = new Set<ArtifactType>([
+  'text',
+  'markdown',
+  'json',
+]);
+
+/**
+ * Resolve `{{param:key}}` tokens in a trusted text value against the run's frozen blackboard,
+ * expanding only explicitly referenced non-sensitive shared parameters. A secret, missing or
+ * empty value keeps its literal token so no sensitive plaintext is ever written to a file.
+ *
+ * Kept byte-identical to the copies in `sandbox.ts`, `routes.ts` and `harness.ts`: the File Write
+ * Boundaries forbid adding a shared helper to `packages/core`, so every call site re-uses the
+ * same core `interpolate` + `secretParamKeys` + `normalizeBlackboard` with this exact policy.
+ */
+function interpolateNonSecretParams(text: string, blackboard: BlackboardSnapshot): string {
+  if (!text.includes('{{')) return text;
+  const normalized = normalizeBlackboard(blackboard);
+  const secretKeys = secretParamKeys(normalized);
+  return interpolate(text, {
+    resolveParam: (key) => {
+      if (secretKeys.has(key)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(normalized.entries, key)) return undefined;
+      const value = normalized.entries[key];
+      if (typeof value === 'string') return value;
+      if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+      if (value === null || value === undefined) return undefined;
+      return JSON.stringify(value);
+    },
+  }).text;
+}
+
+/**
+ * Recursively resolve string leaves of a parsed JSON value. Arrays and **plain** objects keep
+ * their shape; a non-plain object (e.g. `Date`, `Map`, class instance) and every non-string
+ * primitive (number/boolean/null/undefined) keep their exact type. A `__proto__` key is written
+ * as an own data property via `Object.defineProperty` (never the prototype setter) so it cannot
+ * pollute the rebuilt object's prototype. Each original leaf is visited once, so a substituted
+ * value that itself contains `{{param:...}}` is never re-scanned.
+ */
+function interpolateJsonValue(
+  value: unknown,
+  blackboard: BlackboardSnapshot,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (typeof value === 'string') return interpolateNonSecretParams(value, blackboard);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out = value.map((item) => interpolateJsonValue(item, blackboard, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    // Only plain objects are rebuilt; a Date or other non-plain object stays by reference.
+    if (proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      Object.defineProperty(out, key, {
+        value: interpolateJsonValue(nested, blackboard, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Resolve a downloaded textual input body. JSON is parsed and only its string leaves are
+ * interpolated (structure/quotes/escapes stay valid); an unparsable JSON body falls back to plain
+ * text. Returns the resolved text (unchanged when nothing matched).
+ */
+function resolveInputText(text: string, type: ArtifactType, blackboard: BlackboardSnapshot): string {
+  if (!text.includes('{{')) return text;
+  if (type === 'json') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // Not valid JSON: treat it as ordinary text so a placeholder is still resolved safely.
+      return interpolateNonSecretParams(text, blackboard);
+    }
+    return JSON.stringify(interpolateJsonValue(parsed, blackboard), null, 2);
+  }
+  return interpolateNonSecretParams(text, blackboard);
+}
+
+/** Resolve a landed textual upstream file in place and return its (possibly new) byte length. */
+async function resolveDownloadedInputBody(
+  targetPath: string,
+  type: ArtifactType,
+  blackboard: BlackboardSnapshot,
+): Promise<number> {
+  const raw = await readFile(targetPath, 'utf8');
+  const resolved = resolveInputText(raw, type, blackboard);
+  if (resolved === raw) return Buffer.byteLength(raw, 'utf8');
+  const bytes = Buffer.from(resolved, 'utf8');
+  await writeFile(targetPath, bytes);
+  return bytes.byteLength;
+}
+
+/**
+ * Persist rewritten byte lengths into `/workspace/input/index.json` so the metadata the container
+ * reads agrees with the resolved text/JSON file now on disk. Only `sizeBytes` is patched; every
+ * other field (including the already-resolved `summary`, and the provenance-only `inputHash`) is
+ * left untouched. A missing/unparsable index is a no-op.
+ */
+async function writeInputIndexSizes(
+  inputDir: string,
+  sizes: ReadonlyMap<string, number>,
+): Promise<void> {
+  const filePath = join(inputDir, INPUT_INDEX_FILE_NAME);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(filePath, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed)) return;
+  for (const [slot, size] of sizes) {
+    const row = parsed[slot];
+    if (isRecord(row)) row.sizeBytes = size;
+  }
+  await writeFile(filePath, JSON.stringify(parsed), 'utf8');
 }
 
 /**

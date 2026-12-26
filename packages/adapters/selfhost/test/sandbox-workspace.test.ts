@@ -139,6 +139,69 @@ describe('dispatchSkillJob workspace layout', () => {
     expect(findMount(join(workspaceDir, 'skill'))?.readOnly).toBe(true);
   });
 
+  it('resolves non-sensitive params in upstream summaries written to input/index.json (Issue #145)', async () => {
+    const docker = fakeDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 256, cpus: 1, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      skillsRoot,
+    });
+
+    const envelope = (nodeId: string, summary: string) => ({
+      artifactId: `a-${nodeId}`,
+      runId: 'run-1',
+      nodeId,
+      attempt: 1,
+      inputHash: `h-${nodeId}`,
+      type: 'text' as const,
+      summary,
+      storageUri: `sl://local/artifact/${nodeId}.txt`,
+      sizeBytes: 10,
+    });
+
+    await sandbox.dispatchSkillJob({
+      runId: 'run-1',
+      nodeId: 'node-1',
+      attempt: 1,
+      skillUri: 'skill://demo-skill',
+      upstream: [
+        { slot: 'account', artifact: envelope('a-account', 'account={{param:accountRef}}') },
+        { slot: 'token', artifact: envelope('a-token', 'token={{param:apiKey}}') },
+        { slot: 'literal', artifact: envelope('a-literal', 'plain {{not-a-param}}') },
+      ],
+      blackboardSnapshot: {
+        version: 2,
+        contentHash: 'hash',
+        entries: { accountRef: 'MS4wLjABAAAA' },
+        assetUris: {},
+        params: [
+          { key: 'accountRef', secret: false },
+          { key: 'apiKey', secret: true },
+        ],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+        assets: [],
+      },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral',
+    } as never);
+
+    const dir = join(workdirRoot, docker.created[0]?.replace('secondloop-job-', '') ?? '');
+    const index = JSON.parse(await readFile(join(dir, 'input', 'index.json'), 'utf8'));
+    expect(index.account.summary).toBe('account=MS4wLjABAAAA');
+    expect(index.account.summary).not.toContain('{{param:');
+    // A secret placeholder stays literal — its plaintext never enters the workspace file.
+    expect(index.token.summary).toBe('token={{param:apiKey}}');
+    // An ordinary non-namespaced literal is untouched.
+    expect(index.literal.summary).toBe('plain {{not-a-param}}');
+  });
+
   it('appends operator revision notes to the job prompt the container receives', async () => {
     // P1-12: the executor already forwards `revisionInstructions`, but the sandbox job used
     // to drop them; the assembled prompt is what the container actually runs. Assert on the
