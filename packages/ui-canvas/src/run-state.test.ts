@@ -358,6 +358,38 @@ describe('deriveNodeStreams cache source run id (P2-1)', () => {
     expect(streams['art-2']?.fromCache).toBe(false);
     expect(streams['art-2']?.cacheSourceRunId).toBeUndefined();
   });
+
+  it('does not mark a same-run replay as cross-run cache reuse (P0-4)', () => {
+    const streams = deriveNodeStreams([
+      {
+        runId: 'run-2',
+        nodeId: 'art-1',
+        attempt: 1,
+        seq: 1,
+        ts: 1000,
+        kind: 'artifact_ready',
+        payload: { fromCache: true, sourceRunId: 'run-2', artifactId: 'own-row' },
+      },
+    ]);
+    expect(streams['art-1']?.fromCache).toBe(false);
+    expect(streams['art-1']?.cacheSourceRunId).toBeUndefined();
+  });
+
+  it('still marks a different source run as cross-run cache reuse', () => {
+    const streams = deriveNodeStreams([
+      {
+        runId: 'run-2',
+        nodeId: 'art-1',
+        attempt: 1,
+        seq: 1,
+        ts: 1000,
+        kind: 'artifact_ready',
+        payload: { fromCache: true, sourceRunId: 'run-1', artifactId: 'old-row' },
+      },
+    ]);
+    expect(streams['art-1']?.fromCache).toBe(true);
+    expect(streams['art-1']?.cacheSourceRunId).toBe('run-1');
+  });
 });
 
 describe('toolActionSummary', () => {

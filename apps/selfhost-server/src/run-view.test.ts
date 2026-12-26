@@ -12,6 +12,7 @@ import {
   deriveArtifactNodeState,
   deriveRunStatus,
   deriveStatusFromEvents,
+  effectiveCheckpointWaits,
   entryArtifactIdSet,
   stateFromProducedArtifacts,
 } from './run-status.js';
@@ -509,8 +510,9 @@ function itemEvent(
   kind: CanvasStreamEvent['kind'],
   itemKey: string,
   payload: Record<string, unknown> = {},
+  attempt = 1,
 ): CanvasStreamEvent {
-  return { ...event(seq, kind, payload), nodeId, itemKey } as CanvasStreamEvent;
+  return { ...event(seq, kind, payload, attempt), nodeId, itemKey } as CanvasStreamEvent;
 }
 
 describe('concurrent item parent derivation (Issue #133)', () => {
@@ -622,6 +624,118 @@ describe('concurrent item parent derivation (Issue #133)', () => {
         'a-mid',
       ),
     ).toEqual({ awaiting: true, answered: true });
+  });
+});
+
+describe('concurrent item attempt and sibling overrides (Issue #133 review round 1)', () => {
+  it('keeps the parent running when a rejected artifact retries as attempt 2', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 's-elem', 'node_started', 'e1', {}, 1),
+      itemEvent(2, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'a1' }, 1),
+      itemEvent(3, 'a-mid', 'checkpoint_waiting', 'e1', {}, 1),
+      itemEvent(4, 'a-mid', 'node_failed', 'e1', { reason: 'rejected' }, 1),
+      itemEvent(5, 's-elem', 'node_started', 'e1', {}, 2),
+    ];
+    const approvals = [{ nodeId: 'a-mid', attempt: 1, itemKey: 'e1', decision: 'reject' }];
+    expect(deriveStatusFromEvents(elementGraph(), events, approvals, 'queued')).toBe('running');
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+        approvals,
+      }),
+    ).toBe('running');
+  });
+
+  it('keeps the parent running when one item failed and a sibling is still running/queued', () => {
+    const events: CanvasStreamEvent[] = [
+      itemEvent(1, 's-elem', 'node_started', 'e1', {}, 1),
+      itemEvent(2, 's-elem', 'node_failed', 'e1', { error: 'boom' }, 1),
+      itemEvent(3, 's-elem', 'node_started', 'e2', {}, 1),
+      itemEvent(4, 's-elem', 'node_queued', 'e3', {}, 1),
+    ];
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'queued')).toBe('running');
+    expect(stateFromEvents(events, 's-elem', false, false, false)).toBe('running');
+    expect(
+      deriveArtifactNodeState({
+        events,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+      }),
+    ).toBe('running');
+  });
+
+  it('reopens the parent when a new attempt starts after an old aggregate artifact_ready', () => {
+    const concurrentEvents: CanvasStreamEvent[] = [
+      itemEvent(1, 's-elem', 'node_started', 'e1', {}, 1),
+      itemEvent(2, 'a-mid', 'artifact_ready', 'e1', { fromCache: false, artifactId: 'a1' }, 1),
+      { ...event(3, 'artifact_ready', { fromCache: false, artifactId: 'agg' }, 1), nodeId: 'a-mid' },
+      itemEvent(4, 's-elem', 'node_started', 'e1', {}, 2),
+    ];
+    expect(deriveStatusFromEvents(elementGraph(), concurrentEvents, [], 'queued')).toBe('running');
+    expect(
+      deriveArtifactNodeState({
+        events: concurrentEvents,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+      }),
+    ).toBe('running');
+
+    const wholeRetryEvents: CanvasStreamEvent[] = [
+      { ...event(1, 'node_started', {}, 1), nodeId: 's-elem' },
+      { ...event(2, 'artifact_ready', { fromCache: false, artifactId: 'agg' }, 1), nodeId: 'a-mid' },
+      { ...event(3, 'node_started', {}, 2), nodeId: 's-elem' },
+    ];
+    expect(deriveStatusFromEvents(elementGraph(), wholeRetryEvents, [], 'queued')).toBe('running');
+    expect(
+      deriveArtifactNodeState({
+        events: wholeRetryEvents,
+        nodeId: 'a-mid',
+        awaiting: false,
+        answered: false,
+        hasRecordedArtifact: false,
+        isEntry: false,
+        producerNodeIds: ['s-elem'],
+      }),
+    ).toBe('running');
+  });
+
+  it('drops dead/expired checkpoint waits in the shared effective set', () => {
+    const events = [
+      { ...event(1, 'checkpoint_waiting', {}, 1), nodeId: 'a-mid', itemKey: 'e1' },
+      { ...event(2, 'node_started', {}, 2), nodeId: 'a-mid', itemKey: 'e1' },
+    ];
+    expect(effectiveCheckpointWaits(events, [])).toEqual([]);
+
+    const pending = [{ ...event(3, 'checkpoint_waiting', {}, 1), nodeId: 'a-mid', itemKey: 'e2' }];
+    expect(effectiveCheckpointWaits(pending, [])).toHaveLength(1);
+    expect(effectiveCheckpointWaits(pending, [], { terminalRun: true })).toEqual([]);
+    expect(
+      effectiveCheckpointWaits(pending, [{ nodeId: 'a-mid', attempt: 1, itemKey: 'e2' }]),
+    ).toEqual([]);
+  });
+
+  it('treats a pending wait as waiting even when a whole aggregate artifact_ready is present', () => {
+    const events: CanvasStreamEvent[] = [
+      { ...event(1, 'checkpoint_waiting', {}, 1), nodeId: 'a-mid' },
+      { ...event(2, 'artifact_ready', { fromCache: false, artifactId: 'agg' }, 1), nodeId: 'a-mid' },
+    ];
+    expect(stateFromEvents(events, 'a-mid', true, false, false)).toBe('waiting_approval');
+    expect(stateFromEvents(events, 'a-mid', true, false, true)).toBe('waiting_approval');
+    expect(deriveStatusFromEvents(elementGraph(), events, [], 'running')).toBe('waiting_approval');
   });
 });
 

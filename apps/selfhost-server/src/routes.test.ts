@@ -1802,6 +1802,75 @@ describe('run status across the history list and the detail view', () => {
     expect(answered.history.pendingApprovals).toBe(0);
   });
 
+  it('agrees a pending wait with a whole aggregate artifact_ready stays waiting in both views', async () => {
+    const aggregateRow = {
+      id: 'agg-1', workspaceId: 'ws-test', runId: 'run-1', nodeId: 'art-1',
+      attempt: 1, inputHash: 'h-agg', type: 'markdown', summary: 'aggregate',
+      storageUri: 'sl://local/ws/ws-test/runs/run-1/art-1/agg.md', sizeBytes: 10,
+      manifestUri: null, previewMeta: null, origin: 'run', itemKey: '',
+      items: null, partial: false, createdAt: new Date('2026-01-01T00:00:00Z'),
+    };
+    const { detail, history } = await statuses({
+      storedStatus: 'running',
+      events: [
+        event(1, 'art-1', 'checkpoint_waiting', 1, { checkpointKind: 'stalled' }),
+        event(2, 'art-1', 'artifact_ready', 1, { fromCache: false, artifactId: 'agg-1' }),
+      ],
+      graphSnapshot: stepGraph(),
+      artifactRows: [aggregateRow],
+    });
+    expect(detail).toBe('waiting_approval');
+    expect(history.status).toBe('waiting_approval');
+    expect(history.pendingApprovals).toBe(1);
+  });
+
+  it('drops a dead wait after the run is aborted in both detail and history', async () => {
+    const { detail, history } = await statuses({
+      storedStatus: 'aborted',
+      events: [
+        event(1, 'step-1', 'node_started', 1),
+        event(2, 'art-1', 'checkpoint_waiting', 1, { checkpointKind: 'stalled' }),
+      ],
+      graphSnapshot: stepGraph(),
+    });
+    expect(detail).toBe('aborted');
+    expect(history.status).toBe('aborted');
+    expect(history.pendingApprovals).toBe(0);
+  });
+
+  it('agrees a concurrent rejected item retry keeps detail and history running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'artifact_ready', payload: { fromCache: false, artifactId: 'a1', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 3, ts: 3, kind: 'checkpoint_waiting', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 'a-mid', attempt: 1, itemKey: 'e1', seq: 4, ts: 4, kind: 'node_failed', payload: { reason: 'rejected', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 2, itemKey: 'e1', seq: 5, ts: 5, kind: 'node_started', payload: { itemKey: 'e1' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+      approvalRows: [{ nodeId: 'a-mid', itemKey: 'e1', attempt: 1, decision: 'reject' }],
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
+  });
+
+  it('agrees a concurrent partial failure with a running sibling stays running', async () => {
+    const events: StreamEvent[] = [
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 1, ts: 1, kind: 'node_started', payload: { itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e1', seq: 2, ts: 2, kind: 'node_failed', payload: { error: 'boom', itemKey: 'e1' } },
+      { runId: 'run-1', nodeId: 's-elem', attempt: 1, itemKey: 'e2', seq: 3, ts: 3, kind: 'node_started', payload: { itemKey: 'e2' } },
+    ];
+    const { detail, history } = await statuses({
+      storedStatus: 'queued',
+      events,
+      graphSnapshot: elementGraph(),
+    });
+    expect(detail).toBe('running');
+    expect(history.status).toBe('running');
+  });
+
   it('agrees that a rejected-then-reopened checkpoint still waits, against one pending approval', async () => {
     // Attempt 1 was rejected, so `approvals` holds a row for (art-1, 1); attempt 2 is parked
     // on a new `checkpoint_waiting`. Node-id-only matching read that fresh wait as answered.

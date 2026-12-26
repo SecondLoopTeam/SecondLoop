@@ -3097,35 +3097,78 @@ export function App() {
   );
   const laneStepKey = laneStepIds.join('|');
 
+  const itemsRequestSeqRef = useRef(0);
+  const itemsLatestRequestRef = useRef<Record<string, number>>({});
+  const itemsBulkInFlightRef = useRef(false);
+  const itemsBulkPendingRef = useRef<{ targetRunId: string; ids: string[] } | null>(null);
+
   const reloadNodeItems = useCallback(
     async (nodeId?: string): Promise<void> => {
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
       const ids = nodeId === undefined ? laneStepIds : [nodeId];
       if (ids.length === 0) return;
-      setItemsLoading((current) => {
-        const next = { ...current };
-        for (const id of ids) next[id] = true;
-        return next;
-      });
-      await Promise.all(
-        ids.map(async (id) => {
-          try {
-            const result = await getNodeItems(targetRunId, id);
-            if (selectedRunIdRef.current !== targetRunId) return;
-            setItemsByNode((current) => ({ ...current, [id]: result }));
-            setItemsError((current) => ({ ...current, [id]: null }));
-          } catch (cause) {
-            if (selectedRunIdRef.current !== targetRunId) return;
-            setItemsError((current) => ({
-              ...current,
-              [id]: cause instanceof Error ? cause.message : String(cause),
-            }));
-          } finally {
-            setItemsLoading((current) => ({ ...current, [id]: false }));
-          }
-        }),
-      );
+
+      const loadIds = async (
+        runIdForRequest: string,
+        idsToLoad: readonly string[],
+      ): Promise<void> => {
+        setItemsLoading((current) => {
+          const next = { ...current };
+          for (const id of idsToLoad) next[id] = true;
+          return next;
+        });
+        await Promise.all(
+          idsToLoad.map(async (id) => {
+            const key = `${runIdForRequest}\u0000${id}`;
+            const seq = ++itemsRequestSeqRef.current;
+            itemsLatestRequestRef.current[key] = seq;
+            try {
+              const result = await getNodeItems(runIdForRequest, id);
+              if (selectedRunIdRef.current !== runIdForRequest) return;
+              if (itemsLatestRequestRef.current[key] !== seq) return;
+              setItemsByNode((current) => ({ ...current, [id]: result }));
+              setItemsError((current) => ({ ...current, [id]: null }));
+            } catch (cause) {
+              if (selectedRunIdRef.current !== runIdForRequest) return;
+              if (itemsLatestRequestRef.current[key] !== seq) return;
+              setItemsError((current) => ({
+                ...current,
+                [id]: cause instanceof Error ? cause.message : String(cause),
+              }));
+            } finally {
+              if (
+                selectedRunIdRef.current === runIdForRequest &&
+                itemsLatestRequestRef.current[key] === seq
+              ) {
+                setItemsLoading((current) => ({ ...current, [id]: false }));
+              }
+            }
+          }),
+        );
+      };
+
+      if (nodeId !== undefined) {
+        await loadIds(targetRunId, ids);
+        return;
+      }
+      if (itemsBulkInFlightRef.current) {
+        // Coalesce the many item events of a concurrent step into one trailing refresh.
+        itemsBulkPendingRef.current = { targetRunId, ids };
+        return;
+      }
+      itemsBulkInFlightRef.current = true;
+      try {
+        await loadIds(targetRunId, ids);
+        while (itemsBulkPendingRef.current !== null) {
+          const next = itemsBulkPendingRef.current;
+          itemsBulkPendingRef.current = null;
+          if (selectedRunIdRef.current !== next.targetRunId) continue;
+          await loadIds(next.targetRunId, next.ids);
+        }
+      } finally {
+        itemsBulkInFlightRef.current = false;
+      }
     },
     // `laneStepKey` is the stable string form of `laneStepIds`; depending on the string keeps
     // the callback identity steady across renders that rebuild the same lane list.
@@ -3141,6 +3184,7 @@ export function App() {
   useEffect(() => {
     if (lastItemsResetKey.current !== itemsResetKey) {
       lastItemsResetKey.current = itemsResetKey;
+      itemsLatestRequestRef.current = {};
       setItemsByNode({});
       setItemsError({});
     }
@@ -3153,15 +3197,23 @@ export function App() {
     reloadNodeItems,
     stream.events.reduce(
       (count, event) => {
-        const itemKey = event.itemKey ?? event.payload?.['itemKey'];
-        if (typeof itemKey !== 'string' || itemKey === '') return count;
+        const fromEvent = event.itemKey;
+        const fromPayload = event.payload?.['itemKey'];
+        const itemKey =
+          typeof fromEvent === 'string' && fromEvent !== ''
+            ? fromEvent
+            : typeof fromPayload === 'string' && fromPayload !== ''
+              ? fromPayload
+              : undefined;
+        if (itemKey === undefined) return count;
         return event.kind === 'node_queued' ||
           event.kind === 'node_started' ||
           event.kind === 'artifact_ready' ||
           event.kind === 'checkpoint_waiting' ||
           event.kind === 'checkpoint_resolved' ||
           event.kind === 'node_failed' ||
-          event.kind === 'node_aborted'
+          event.kind === 'node_aborted' ||
+          event.kind === 'node_skipped'
           ? count + 1
           : count;
       },

@@ -413,15 +413,21 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
       return { ...stream, lastSeq: event.seq };
 
     case 'artifact_ready': {
-      const fromCache = event.payload['fromCache'] === true;
-      const sourceRunId = fromCache ? readString(event.payload, ['sourceRunId']) : undefined;
+      const rawFromCache = event.payload['fromCache'] === true;
+      const sourceRunId = rawFromCache
+        ? readString(event.payload, ['sourceRunId'])
+        : undefined;
+      // P0-4 parity with the server: a durable replay of this same run looks up its own
+      // earlier row; only a different source run is cross-run cache reuse.
+      const sameRunReplay = sourceRunId !== undefined && sourceRunId === event.runId;
+      const fromCache = rawFromCache && !sameRunReplay;
       return {
         ...stream,
         lastSeq: event.seq,
         waiting: false,
         checkpoint: undefined,
         fromCache,
-        cacheSourceRunId: sourceRunId,
+        cacheSourceRunId: fromCache ? sourceRunId : undefined,
         ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
       };
     }

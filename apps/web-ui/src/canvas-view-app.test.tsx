@@ -224,6 +224,7 @@ const h = vi.hoisted(() => {
     pendingAbsorbCount: 0,
     running: false,
   }));
+  const submitItemApproval = vi.fn(async () => ({ ok: true }));
   const getRunGraph = vi.fn(async (): Promise<unknown> => {
     throw new Error('no run graph in test');
   });
@@ -275,6 +276,7 @@ const h = vi.hoisted(() => {
     getRunGraph,
     getNodeItems,
     getNodeEvolutionStatus,
+    submitItemApproval,
     issueBrowserLiveViewTicket,
     submitInterruptionDecision,
     resumeBrowserCheckpoint,
@@ -305,6 +307,7 @@ vi.mock('./api.js', async (importOriginal) => {
     getRunGraph: h.getRunGraph,
     getNodeItems: h.getNodeItems,
     getNodeEvolutionStatus: h.getNodeEvolutionStatus,
+    submitItemApproval: h.submitItemApproval,
     issueBrowserLiveViewTicket: h.issueBrowserLiveViewTicket,
     submitInterruptionDecision: h.submitInterruptionDecision,
     resumeBrowserCheckpoint: h.resumeBrowserCheckpoint,
@@ -527,6 +530,7 @@ beforeEach(() => {
       pendingAbsorbCount: 0,
       running: false,
     }));
+  h.submitItemApproval.mockReset().mockResolvedValue({ ok: true });
   h.revision.value = 1;
   h.flags.canUndo = false;
   h.flags.canRedo = false;
@@ -954,5 +958,310 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     expect(h.getNodeItems.mock.calls.length).toBeGreaterThan(1);
     expect(container.textContent).toContain('共3');
     expect(buttonByTitle(container, '停止正在进行的运行')?.disabled).toBe(false);
+  });
+
+  function concurrentLaneGraph(): GraphIR {
+    return {
+      graphId: 'g1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a-src',
+          nodeType: 'artifact',
+          label: '源列表',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single' },
+          },
+        },
+        {
+          id: 's-elem',
+          nodeType: 'step',
+          label: '并发处理',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 'x', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+        {
+          id: 'a-mid',
+          nodeType: 'artifact',
+          label: '结果',
+          dataType: {
+            media: 'json',
+            cardinality: 'list',
+            elementType: { media: 'json', cardinality: 'single' },
+          },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-src',
+          source: 'a-src',
+          target: 's-elem',
+          direction: 'artifact_to_step',
+          slot: 'item',
+          kind: 'data',
+          fanout: 'element',
+        },
+        {
+          id: 'e-mid',
+          source: 's-elem',
+          target: 'a-mid',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    } as unknown as GraphIR;
+  }
+
+  function prepareRunningLane(items: () => Array<{ itemKey: string; state: string; attempt: number }>) {
+    const laneGraph = concurrentLaneGraph();
+    h.graphs.set('g1', laneGraph);
+    h.getRunGraph.mockResolvedValue({
+      graph: laneGraph,
+      graphVersion: 1,
+      graphId: 'g1',
+      runId: 'r1',
+    });
+    h.getRun.mockResolvedValue(
+      makeRun({
+        runId: 'r1',
+        status: 'running',
+        graphVersion: 1,
+        nodes: [
+          { nodeId: 's-elem', nodeType: 'step', state: 'running', attempt: 1 },
+          { nodeId: 'a-mid', nodeType: 'artifact', state: 'running', attempt: 1 },
+        ],
+      }),
+    );
+    h.getNodeItems.mockImplementation(async (_runId: string, nodeId: string) => ({
+      nodeId,
+      autoRelease: false,
+      items: items(),
+    }));
+    window.history.replaceState(null, '', '/?graph=g1&run=r1');
+  }
+
+  it('refreshes items on node_skipped and when envelope itemKey is empty but payload has it', async () => {
+    let itemTotal = 2;
+    prepareRunningLane(() =>
+      Array.from({ length: itemTotal }, (_, index) => ({
+        itemKey: `e${String(index + 1)}`,
+        state: 'running',
+        attempt: 1,
+      })),
+    );
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共2');
+
+    const source = FakeEventSource.instances.at(-1)!;
+    itemTotal = 3;
+    await act(async () => {
+      source.emit({
+        runId: 'r1',
+        nodeId: 's-elem',
+        attempt: 1,
+        itemKey: 'e3',
+        seq: 1,
+        ts: 1,
+        kind: 'node_skipped',
+        payload: { itemKey: 'e3', reason: 'upstream_failed' },
+      });
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共3');
+
+    itemTotal = 4;
+    await act(async () => {
+      source.emit({
+        runId: 'r1',
+        nodeId: 's-elem',
+        attempt: 1,
+        itemKey: '',
+        seq: 2,
+        ts: 2,
+        kind: 'node_started',
+        payload: { itemKey: 'e4' },
+      });
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共4');
+  });
+
+  it('coalesces continuous item events into one trailing items refresh', async () => {
+    prepareRunningLane(() => [{ itemKey: 'e1', state: 'running', attempt: 1 }]);
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const pending: Array<ReturnType<typeof deferred<unknown>>> = [];
+    h.getNodeItems.mockImplementation(() => {
+      const response = deferred<unknown>();
+      pending.push(response);
+      return response.promise as Promise<{
+        nodeId: string;
+        autoRelease: boolean;
+        items: Array<{ itemKey: string; state: string; attempt: number }>;
+      }>;
+    });
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+    expect(pending).toHaveLength(1);
+
+    const source = FakeEventSource.instances.at(-1)!;
+    for (let index = 1; index <= 3; index += 1) {
+      await act(async () => {
+        source.emit({
+          runId: 'r1',
+          nodeId: 's-elem',
+          attempt: 1,
+          itemKey: `e${String(index)}`,
+          seq: index,
+          ts: index,
+          kind: 'node_started',
+          payload: { itemKey: `e${String(index)}` },
+        });
+      });
+      await flushTasks();
+    }
+    expect(pending).toHaveLength(1);
+
+    pending[0]!.resolve({
+      nodeId: 's-elem',
+      autoRelease: true,
+      items: [{ itemKey: 'e1', state: 'running', attempt: 1 }],
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(pending).toHaveLength(2);
+    pending[1]!.resolve({
+      nodeId: 's-elem',
+      autoRelease: true,
+      items: Array.from({ length: 3 }, (_, index) => ({
+        itemKey: `e${String(index + 1)}`,
+        state: 'running',
+        attempt: 1,
+      })),
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共3');
+  });
+
+  it('ignores an older single-node items response that resolves after a newer one', async () => {
+    const laneGraph = concurrentLaneGraph();
+    h.graphs.set('g1', laneGraph);
+    h.listRuns.mockResolvedValue({
+      runs: [runSummary({ runId: 'r1', status: 'running', statusLabel: '运行中' })],
+    });
+    h.getRun.mockResolvedValue(
+      makeRun({
+        runId: 'r1',
+        status: 'running',
+        graphVersion: 1,
+        nodes: [
+          { nodeId: 's-elem', nodeType: 'step', state: 'running', attempt: 1 },
+          { nodeId: 'a-mid', nodeType: 'artifact', state: 'running', attempt: 1 },
+        ],
+      }),
+    );
+    h.getNodeItems.mockImplementation(async (_runId: string, nodeId: string) => ({
+      nodeId,
+      autoRelease: false,
+      items: [{ itemKey: 'e1', state: 'awaiting_approval', attempt: 1 }],
+    }));
+    window.history.replaceState(null, '', '/?graph=g1');
+    const container = await mountApp();
+    await flushTasks();
+    await flushTasks();
+    await flushTasks();
+    expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
+    expect(container.textContent).toContain('共1');
+
+    const flowNode = container.querySelector('.react-flow__node[data-id="s-elem"]');
+    expect(flowNode).not.toBeNull();
+    await act(async () => {
+      flowNode!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+    const singleTab = buttonContaining(container, '仅调单条');
+    expect(singleTab).toBeTruthy();
+    await click(singleTab!);
+    await flushTasks();
+
+    const deferred = <T,>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const approval1 = deferred<{ ok: true }>();
+    const approval2 = deferred<{ ok: true }>();
+    h.submitItemApproval
+      .mockReset()
+      .mockImplementationOnce(() => approval1.promise)
+      .mockImplementationOnce(() => approval2.promise);
+
+    const pendingResponses: Array<ReturnType<typeof deferred<unknown>>> = [];
+    h.getNodeItems.mockImplementation((_runId: string, nodeId: string) => {
+      const response = deferred<unknown>();
+      pendingResponses.push(response);
+      return response.promise as Promise<{
+        nodeId: string;
+        autoRelease: boolean;
+        items: Array<{ itemKey: string; state: string; attempt: number }>;
+      }>;
+    });
+
+    const adjust = buttonByText(container, '单条微调放行');
+    expect(adjust).toBeTruthy();
+    await click(adjust!);
+    await click(adjust!);
+    await flushTasks();
+    expect(h.submitItemApproval).toHaveBeenCalledTimes(2);
+
+    approval1.resolve({ ok: true });
+    await flushTasks();
+    approval2.resolve({ ok: true });
+    await flushTasks();
+    await flushTasks();
+    expect(pendingResponses).toHaveLength(2);
+
+    pendingResponses[1]!.resolve({
+      nodeId: 's-elem',
+      autoRelease: false,
+      items: [
+        { itemKey: 'e1', state: 'approved', attempt: 1 },
+        { itemKey: 'e2', state: 'awaiting_approval', attempt: 1 },
+      ],
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共2');
+
+    pendingResponses[0]!.resolve({
+      nodeId: 's-elem',
+      autoRelease: false,
+      items: [{ itemKey: 'e1', state: 'awaiting_approval', attempt: 1 }],
+    });
+    await flushTasks();
+    await flushTasks();
+    expect(container.textContent).toContain('共2');
   });
 });
