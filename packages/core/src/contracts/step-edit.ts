@@ -323,6 +323,41 @@ export interface StepEditDraftSummary {
   instruction: string;
 }
 
+/** `POST /step-edit-tasks/:id/retry` / `continue` payload legend is above. */
+
+/**
+ * `POST /step-edit-tasks/:id/finalize` request (Issue #82, Issue #146 idempotency).
+ *
+ * `outcome='applied'` finalises a `ready` preview; repeating it on an already-`applied` task is
+ * idempotent (200 with the current settled state) instead of a 409 conflict. `outcome='discard'`
+ * abandons the task.
+ */
+export interface StepEditFinalizeRequest {
+  outcome: 'applied' | 'discard';
+}
+
+/**
+ * `POST /step-edit-tasks/:id/finalize` response (Issue #146).
+ *
+ * `applySummary` only carries the fields the finalize path can actually verify at hand-off. The
+ * linkage counters (expired proposals / cancelled trials / unfreeze) happen at apply time inside
+ * the runner and are NOT re-observable here, so they are deliberately omitted rather than faked as
+ * `[]` / `false`.
+ */
+export interface StepEditFinalizeApplySummary {
+  /** The active skill version after landing the applied variant (read from the live pointer). */
+  newActiveVersionId: string;
+}
+
+export interface StepEditFinalizeResponse {
+  ok: true;
+  status: string;
+  /** True when the request was a repeat of an already-`applied` finalize (idempotent 200). */
+  alreadyApplied?: boolean;
+  /** Only the verifiable fields from landing the applied variant — never synthesized counters. */
+  applySummary?: StepEditFinalizeApplySummary;
+}
+
 /**
  * 一条单步修改任务（`step_edit_tasks` 的行）。
  *

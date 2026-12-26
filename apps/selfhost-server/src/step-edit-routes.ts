@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import type { StepEditStreamEvent, StepEditTask } from '@secondloop/core';
+import type { StepEditFinalizeApplySummary, StepEditStreamEvent, StepEditTask } from '@secondloop/core';
 import { scrubRunText } from '@secondloop/adapters-selfhost';
 import {
   STEP_EDIT_ACTIVE_STATUSES,
@@ -11,6 +11,31 @@ import type { Dependencies } from './deps.js';
 import { runStepEditJob } from './step-edit-runner.js';
 import { FAILURE_DIAGNOSIS_INSTRUCTION, collectFailureEvidence } from './step-diagnosis.js';
 import { latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
+import { loadSkillVersionPointer } from './skill-evolve-runtime.js';
+
+/**
+ * Issue #146: the truthful linkage a `finalize(applied)` can report. The variant and its
+ * `expiredProposalIds`/`cancelledTrialIds`/`unfrozen` linkage are applied at preview time, not at
+ * finalize, so those counters are not re-observable here. We therefore return ONLY the version we
+ * can verify from the live pointer — never synthesize `[]`/`false`. Omitted when no pointer/active
+ * row exists.
+ */
+async function finalizeApplySummary(
+  deps: Dependencies,
+  task: Pick<StepEditTask, 'graphId' | 'nodeId'>,
+): Promise<StepEditFinalizeApplySummary | undefined> {
+  try {
+    const pointer = await loadSkillVersionPointer(deps.db, {
+      workspaceId: deps.config.workspaceId,
+      graphId: task.graphId,
+      nodeId: task.nodeId,
+    });
+    if (pointer === null || pointer.activeVersionId === null) return undefined;
+    return { newActiveVersionId: pointer.activeVersionId };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * The single-step edit REST + SSE surface (Issue #82 WP1).
@@ -614,6 +639,18 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
     // `applied` / `abandoned` are BOTH outside the partial-unique-index statuses, so either one
     // releases the (graph, node) active slot — a refresh can no longer resurrect the old preview.
     if (body.outcome === 'applied') {
+      // Issue #146: `applied` finalize is homomorphic idempotent. A repeat on an already-applied
+      // task returns 200 with the current settled state instead of a 409 conflict, so a retried
+      // request (lost response / double click) never surfaces a false error.
+      if (task.status === 'applied') {
+        const summary = await finalizeApplySummary(deps, task);
+        return c.json({
+          ok: true,
+          status: 'applied',
+          alreadyApplied: true,
+          ...(summary === undefined ? {} : { applySummary: summary }),
+        });
+      }
       // Only a `ready` preview may be applied; a concurrent stop/discard/resume must not be
       // overwritten. Conditional so a terminal row is never resurrected (P0-3).
       const applied = await deps.stepEditTasks.updateStatusIf(task.id, 'applied', ['ready'], {
@@ -621,13 +658,29 @@ export function createStepEditRoutes(deps: Dependencies): Hono {
       });
       if (!applied) {
         const current = await deps.stepEditTasks.load(task.id);
+        // A concurrent finalize that won the race also settles `applied`; treat it as the same
+        // idempotent success rather than a conflict.
+        if (current?.status === 'applied') {
+          const summary = await finalizeApplySummary(deps, task);
+          return c.json({
+            ok: true,
+            status: 'applied',
+            alreadyApplied: true,
+            ...(summary === undefined ? {} : { applySummary: summary }),
+          });
+        }
         return c.json({ error: '仅可从已就绪的预览应用', status: current?.status ?? task.status }, 409);
       }
       await deps.stepEditEvents
         .append(task.id, { kind: 'settled', phase: 'ready', payload: { reason: 'applied' } })
         .catch(() => undefined);
       await expireCardsForTask(deps.db, task.id, Date.now()).catch(() => undefined);
-      return c.json({ ok: true, status: 'applied' });
+      const summary = await finalizeApplySummary(deps, task);
+      return c.json({
+        ok: true,
+        status: 'applied',
+        ...(summary === undefined ? {} : { applySummary: summary }),
+      });
     }
 
     // `discard` MUST abort any in-flight run first, otherwise the runner keeps streaming and its

@@ -86,6 +86,9 @@ const MIGRATIONS = [
   // Issue #107 Wave 0: browser_sessions.auth_wall_evidence (nullable jsonb) for the unified
   // login-intercept evidence column.
   '0031_authwall_evidence.sql',
+  // Issue #146 (Wave 1): proposal/version source isolation columns + single-active partial
+  // unique index. Registered so every adapter suite bootstrapping this shared schema gets them.
+  '0032_skill_lifecycle_origin.sql',
 ];
 
 export interface TestDatabase {
@@ -138,9 +141,15 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 /**
  * Each migration is guarded by what it is responsible for, so applying an
  * already-applied file is a no-op rather than an error. Most files create a table;
- * a file that only adds a column to an existing table is guarded by that column.
+ * a file that only adds a column to an existing table is guarded by that column. A
+ * multi-object migration lists every object so a partially applied file is re-run (each
+ * statement is idempotent) instead of being wrongly skipped.
  */
-type MigrationGuard = string | { table: string; column: string };
+type GuardCheck =
+  | string
+  | { table: string; column: string }
+  | { index: string };
+type MigrationGuard = GuardCheck | GuardCheck[];
 
 const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0000_lonely_umar.sql': 'runs',
@@ -230,7 +239,41 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0031 only adds `browser_sessions.auth_wall_evidence`; guard on the column so a re-run is a
   // no-op.
   '0031_authwall_evidence.sql': { table: 'browser_sessions', column: 'auth_wall_evidence' },
+  // 0032 adds `skill_versions.origin` / `skill_evolution_proposals.origin`+`expired_reason` and
+  // the `skill_versions_active_node_idx` single-active partial index. Guard on ALL four objects so
+  // a partially applied file (e.g. an interrupted re-run) is re-run and completes the remaining
+  // columns + index instead of being skipped.
+  '0032_skill_lifecycle_origin.sql': [
+    { table: 'skill_versions', column: 'origin' },
+    { table: 'skill_evolution_proposals', column: 'origin' },
+    { table: 'skill_evolution_proposals', column: 'expired_reason' },
+    { index: 'skill_versions_active_node_idx' },
+  ],
 };
+
+async function guardPresent(client: Sql, guard: GuardCheck): Promise<boolean> {
+  if (typeof guard === 'string') {
+    const rows = await client`
+      select 1 from information_schema.tables
+      where table_schema = 'public' and table_name = ${guard}
+    `;
+    return rows.length > 0;
+  }
+  if ('index' in guard) {
+    const rows = await client`
+      select 1 from pg_indexes
+      where schemaname = 'public' and indexname = ${guard.index}
+    `;
+    return rows.length > 0;
+  }
+  const rows = await client`
+    select 1 from information_schema.columns
+    where table_schema = 'public'
+      and table_name = ${guard.table}
+      and column_name = ${guard.column}
+  `;
+  return rows.length > 0;
+}
 
 async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
   const guard = MIGRATION_GUARDS[fileName];
@@ -238,19 +281,15 @@ async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
     throw new Error(`migration ${fileName} has no guard; add it to MIGRATION_GUARDS`);
   }
 
-  const existing =
-    typeof guard === 'string'
-      ? await client`
-          select 1 from information_schema.tables
-          where table_schema = 'public' and table_name = ${guard}
-        `
-      : await client`
-          select 1 from information_schema.columns
-          where table_schema = 'public'
-            and table_name = ${guard.table}
-            and column_name = ${guard.column}
-        `;
-  if (existing.length > 0) return;
+  const checks = Array.isArray(guard) ? guard : [guard];
+  let allPresent = true;
+  for (const check of checks) {
+    if (!(await guardPresent(client, check))) {
+      allPresent = false;
+      break;
+    }
+  }
+  if (allPresent) return;
 
   const raw = await readFile(join(MIGRATIONS_DIR, fileName), 'utf8');
   for (const statement of splitStatements(raw)) {

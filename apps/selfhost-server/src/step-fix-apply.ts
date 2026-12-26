@@ -258,6 +258,9 @@ export async function applySkillFix(
       baseRevision: draft.revision,
       mutations: workingMutations,
       label: 'AI 按报错修复技能',
+      // Issue #146: a failure-diagnosis fix registers a `step_fix` version, never polluting the
+      // automatic-evolution surface.
+      variantOrigin: 'step_fix',
     });
   } catch (error: unknown) {
     if (error instanceof RevisionConflict) {
@@ -291,6 +294,7 @@ export async function applySkillFix(
       status: 'applied',
       definitionFingerprint,
       baseVariant: before,
+      origin: 'step_fix',
     });
     proposalId = row.id;
   } catch (error: unknown) {

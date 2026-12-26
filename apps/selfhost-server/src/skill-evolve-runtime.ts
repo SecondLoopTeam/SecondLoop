@@ -516,17 +516,23 @@ export function insightFingerprint(insight: InsightFingerprintInput): string {
  */
 export async function supersedePendingProposals(
   db: RepositoryDb,
-  params: { workspaceId: string; graphId: string; nodeId: string },
+  params: { workspaceId: string; graphId: string; nodeId: string; expiredReason?: string },
 ): Promise<void> {
   await db
     .update(skillEvolutionProposals)
-    .set({ status: 'superseded' })
+    .set({
+      status: 'superseded',
+      ...(params.expiredReason === undefined ? {} : { expiredReason: params.expiredReason }),
+    })
     .where(
       and(
         eq(skillEvolutionProposals.workspaceId, params.workspaceId),
         eq(skillEvolutionProposals.graphId, params.graphId),
         eq(skillEvolutionProposals.nodeId, params.nodeId),
         eq(skillEvolutionProposals.status, 'pending'),
+        // Issue #146: only automatic-evolution suggestions are superseded by a user edit;
+        // a pending `step_fix` proposal is never silently retired by the auto surface.
+        eq(skillEvolutionProposals.origin, 'auto_evolution'),
       ),
     );
 }

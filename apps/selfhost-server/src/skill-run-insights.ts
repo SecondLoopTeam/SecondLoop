@@ -32,6 +32,7 @@ import {
   skillEvolutionAttempts,
   skillEvolutionProposals,
   skillRunInsights,
+  skillVersionPointers,
   skillVersionSamples,
   skillVersions,
 } from '@secondloop/db/schema';
@@ -1175,22 +1176,70 @@ async function recordSkillVersionSample(
   const { draft, version, usage } = params;
   const itemKey = draft.itemKey ?? '';
   if (version.graphId !== '' && version.contentHash !== undefined && version.versionId !== undefined) {
-    await db
-      .insert(skillVersions)
-      .values({
-        id: version.versionId,
-        workspaceId: draft.workspaceId,
-        graphId: version.graphId,
-        nodeId: draft.nodeId,
-        contentHash: version.contentHash,
-        status: 'candidate',
-        skillId: draft.skillId,
-        baseSkillVersion: draft.skillVersion,
-        ...(version.variant === undefined ? {} : { variant: version.variant }),
-      })
-      .onConflictDoNothing({
-        target: [skillVersions.graphId, skillVersions.nodeId, skillVersions.contentHash],
-      });
+    // Issue #146 anti-pollution: never let a run snapshot *backfill* a candidate version that
+    // would leak into automatic evolution. If the content is already a known baseline (an
+    // existing version row, or the pointer's active version), record only the sample. Only a
+    // genuinely unattributed new snapshot is registered, and then as `observed_unattributed`
+    // (excluded from automatic optimisation candidates / degradation alerts).
+    const existingRows = await db
+      .select({ id: skillVersions.id })
+      .from(skillVersions)
+      .where(
+        and(
+          eq(skillVersions.graphId, version.graphId),
+          eq(skillVersions.nodeId, draft.nodeId),
+          eq(skillVersions.contentHash, version.contentHash),
+        ),
+      )
+      .limit(1);
+    let alreadyKnown = existingRows.length > 0;
+    if (!alreadyKnown) {
+      // A minimal fixture may not create `skill_version_pointers`; a missing table means
+      // "no pointer", never a reason to skip recording the sample.
+      try {
+        const pointerRows = await db
+          .select({ activeVersionId: skillVersionPointers.activeVersionId })
+          .from(skillVersionPointers)
+          .where(
+            and(
+              eq(skillVersionPointers.workspaceId, draft.workspaceId),
+              eq(skillVersionPointers.graphId, version.graphId),
+              eq(skillVersionPointers.nodeId, draft.nodeId),
+            ),
+          )
+          .limit(1);
+        const activeVersionId = pointerRows[0]?.activeVersionId ?? null;
+        if (activeVersionId !== null) {
+          const activeRows = await db
+            .select({ contentHash: skillVersions.contentHash })
+            .from(skillVersions)
+            .where(eq(skillVersions.id, activeVersionId))
+            .limit(1);
+          if (activeRows[0]?.contentHash === version.contentHash) alreadyKnown = true;
+        }
+      } catch {
+        // No pointer table in this fixture — treat as unattributed.
+      }
+    }
+    if (!alreadyKnown) {
+      await db
+        .insert(skillVersions)
+        .values({
+          id: version.versionId,
+          workspaceId: draft.workspaceId,
+          graphId: version.graphId,
+          nodeId: draft.nodeId,
+          contentHash: version.contentHash,
+          status: 'candidate',
+          origin: 'observed_unattributed',
+          skillId: draft.skillId,
+          baseSkillVersion: draft.skillVersion,
+          ...(version.variant === undefined ? {} : { variant: version.variant }),
+        })
+        .onConflictDoNothing({
+          target: [skillVersions.graphId, skillVersions.nodeId, skillVersions.contentHash],
+        });
+    }
   }
   const failureCategory = toSampleFailureCategory(draft.signals, draft.outcome);
   await db

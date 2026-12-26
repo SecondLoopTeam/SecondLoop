@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import postgres from 'postgres';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type {
   ArtifactNode,
   BipartiteEdge,
@@ -27,17 +30,31 @@ import {
   ActiveFallbackRequiredError,
   SkillVersionPointerConflictError,
   SkillVersionTransitionError,
+  applyVariantsWithPointer,
   backfillHistoricalAppliedProposals,
   decorateVersionNodeStates,
+  healDivergedPointers,
   listSkillVersionRows,
   listSkillVersionsWithStats,
+  pointerEpochCondition,
   promoteVersion,
   registerVersionCandidate,
+  restoreVersionSnapshots,
   retireVersion,
   rollbackToVersion,
+  switchActiveVersionGuarded,
+  syncPointersToDraft,
   toSkillVersionView,
+  type VersionStatusSnapshot,
 } from './skill-version-state.js';
-import { RevisionConflict } from './workbench-routes.js';
+import {
+  insertSkillEvolutionProposal,
+  latestAppliedSkillEvolutionProposal,
+  listSkillEvolutionProposals,
+} from './skill-evolve-guard.js';
+import { supersedePendingProposals } from './skill-evolve-runtime.js';
+import { resolveEvolutionRollbackContext } from './skill-degradation-monitor.js';
+import { RevisionConflict, mutateDraft } from './workbench-routes.js';
 
 const testDatabaseUrl = (): string =>
   process.env.SECONDLOOP_TEST_DATABASE_URL ??
@@ -64,12 +81,12 @@ const DDL = [
     "previous_variant" jsonb NOT NULL, "proposed_variant" jsonb NOT NULL, "summary" text NOT NULL,
     "insight_fingerprint" text, "acknowledged_at" timestamp with time zone,
     "definition_fingerprint" text, "base_variant" jsonb, "source_attempt_id" text,
-    "status" text DEFAULT 'pending' NOT NULL, "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    "status" text DEFAULT 'pending' NOT NULL, "origin" text DEFAULT 'auto_evolution' NOT NULL, "expired_reason" text, "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "skill_versions" (
     "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
     "node_id" text NOT NULL, "content_hash" text NOT NULL, "parent_version_id" text,
-    "status" text DEFAULT 'candidate' NOT NULL, "skill_id" text, "base_skill_version" text,
+    "status" text DEFAULT 'candidate' NOT NULL, "origin" text DEFAULT 'auto_evolution' NOT NULL, "skill_id" text, "base_skill_version" text,
     "variant" jsonb, "summary" text, "source_proposal_id" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     "activated_at" timestamp with time zone, "retired_at" timestamp with time zone
@@ -134,6 +151,28 @@ async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
     await client.unsafe(`CREATE SCHEMA "${schema}"`);
     await client.unsafe(`SET search_path TO "${schema}"`);
     for (const statement of DDL) await client.unsafe(statement);
+    return await run(drizzle(client) as unknown as PgDatabase<any>);
+  } finally {
+    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await client.end({ timeout: 5 });
+  }
+}
+
+/**
+ * Same schema as {@link withDb} but WITH the `skill_versions_active_node_idx` partial unique
+ * index, so ordering bugs (two active rows / `23505`) actually surface. Kept separate because
+ * older Issue #110 tests deliberately seed duplicate actives and would break under the index.
+ */
+async function withActiveIndex<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
+  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
+  const client = postgres(testDatabaseUrl(), { max: 1 });
+  try {
+    await client.unsafe(`CREATE SCHEMA "${schema}"`);
+    await client.unsafe(`SET search_path TO "${schema}"`);
+    for (const statement of DDL) await client.unsafe(statement);
+    await client.unsafe(
+      `CREATE UNIQUE INDEX "skill_versions_active_node_idx" ON "skill_versions" ("workspace_id","graph_id","node_id") WHERE "status" = 'active'`,
+    );
     return await run(drizzle(client) as unknown as PgDatabase<any>);
   } finally {
     await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -933,3 +972,1176 @@ describe('Issue #110 rework: pointer reservation guards and active-row cleanup',
       expect(pointer.activeVersionId).toBeNull();
     });
   });
+
+describe('Issue #146: unified apply + source isolation', () => {
+  const autoProposal = (
+    id: string,
+    origin: 'auto_evolution' | 'step_fix',
+    status: 'pending' | 'applied' | 'rejected' | 'superseded' | 'rolled_back',
+  ) => ({
+    id,
+    workspaceId: WORKSPACE,
+    graphId: GRAPH,
+    nodeId: NODE,
+    baseRevision: 1,
+    preChangeRevision: 1,
+    previousVariant: pkg('v1'),
+    proposedVariant: pkg('v2'),
+    summary: id,
+    status,
+    origin,
+  });
+
+  it('applyVariantsWithPointer lands a manual baseline and batch-links supersede/cancel/unfreeze', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+
+      const saveAs = (variant: SkillVariantPackage) => async (): Promise<void> => {
+        const d = await workbench.load(WORKSPACE, GRAPH);
+        const saved = await workbench.save({
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          graph: graphWith(NODE, variant),
+          blackboard: BLACKBOARD,
+          positions: d!.positions,
+          baseRevision: d!.revision,
+          pushUndo: true,
+        });
+        if (!saved.ok) throw new Error('save conflict');
+      };
+
+      // Put v1 live first.
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: saveAs(v1),
+      });
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+
+      // Seed an auto pending proposal, a running trial, and a degraded freeze.
+      const prop = await insertSkillEvolutionProposal(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: v1,
+        proposedVariant: v2,
+        summary: 'auto',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+      await db.insert(skillVersionTrials).values({
+        id: 'trial-1',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        candidateVersionId: v2Id,
+        mode: 'shadow',
+        status: 'running',
+        targetSamples: 3,
+      });
+      await db
+        .update(skillVersionPointers)
+        .set({ evolutionFrozenAt: new Date(), evolutionFrozenReason: 'degraded' })
+        .where(eq(skillVersionPointers.nodeId, NODE));
+
+      const draft2 = await workbench.load(WORKSPACE, GRAPH);
+      const result = await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v2, node: draftNode(draft2) }],
+        saveDraft: saveAs(v2),
+      });
+
+      expect(result.applySummary).toBeDefined();
+      expect(result.applySummary!.newActiveVersionId).toBe(v2Id);
+      expect(result.applySummary!.expiredProposalIds).toEqual([prop.id]);
+      expect(result.applySummary!.cancelledTrialIds).toEqual(['trial-1']);
+      expect(result.applySummary!.unfrozen).toBe(true);
+
+      const v1Row = (await db.select().from(skillVersions).where(eq(skillVersions.id, v1Id)))[0]!;
+      const v2Row = (await db.select().from(skillVersions).where(eq(skillVersions.id, v2Id)))[0]!;
+      expect(v1Row.status).toBe('retired');
+      expect(v2Row.status).toBe('active');
+      expect(v2Row.origin).toBe('manual_edit');
+
+      const propRow = (
+        await db.select().from(skillEvolutionProposals).where(eq(skillEvolutionProposals.id, prop.id))
+      )[0]!;
+      expect(propRow.status).toBe('superseded');
+      expect(propRow.expiredReason).toBe('superseded_by_user_edit');
+      const trialRow = (await db.select().from(skillVersionTrials).where(eq(skillVersionTrials.id, 'trial-1')))[0]!;
+      expect(trialRow.status).toBe('cancelled');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v2Id);
+      expect(pointer.evolutionFrozenAt).toBeNull();
+      expect(pointer.evolutionFrozenReason).toBeNull();
+    });
+  });
+
+  it('supersedePendingProposals only supersedes auto_evolution pendings', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('v1'));
+      await db.insert(skillEvolutionProposals).values([
+        autoProposal('sep-auto', 'auto_evolution', 'pending'),
+        autoProposal('sep-fix', 'step_fix', 'pending'),
+      ]);
+      await supersedePendingProposals(db, { workspaceId: WORKSPACE, graphId: GRAPH, nodeId: NODE });
+      const rows = await db.select().from(skillEvolutionProposals);
+      const byId = new Map(rows.map((row) => [row.id, row.status]));
+      expect(byId.get('sep-auto')).toBe('superseded');
+      expect(byId.get('sep-fix')).toBe('pending');
+    });
+  });
+
+  it('listSkillEvolutionProposals isolates origins and can opt out', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('v1'));
+      const deps = makeDeps(db, workbench);
+      await db.insert(skillEvolutionProposals).values([
+        autoProposal('sep-auto', 'auto_evolution', 'pending'),
+        autoProposal('sep-fix', 'step_fix', 'applied'),
+      ]);
+      const autoOnly = await listSkillEvolutionProposals(deps, WORKSPACE, GRAPH);
+      expect(autoOnly.map((row) => row.id)).toEqual(['sep-auto']);
+      const all = await listSkillEvolutionProposals(deps, WORKSPACE, GRAPH, NODE, { origin: 'all' });
+      expect(all.map((row) => row.id).sort()).toEqual(['sep-auto', 'sep-fix']);
+    });
+  });
+
+  it('healDivergedPointers repairs a forked pointer once and is idempotent', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      // v1 live via pointer.
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: async () => {},
+      });
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      // Draft diverges to v2 without touching the pointer (historical fork).
+      const d = await workbench.load(WORKSPACE, GRAPH);
+      await workbench.save({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        graph: graphWith(NODE, v2),
+        blackboard: BLACKBOARD,
+        positions: d!.positions,
+        baseRevision: d!.revision,
+        pushUndo: true,
+      });
+
+      const first = await healDivergedPointers(deps, { graphId: GRAPH });
+      expect(first.changed).toBe(true);
+      expect(first.healedNodeIds).toEqual([NODE]);
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v2Id);
+      const v1Row = (await db.select().from(skillVersions).where(eq(skillVersions.id, v1Id)))[0]!;
+      expect(v1Row.status).toBe('retired');
+      const v2Row = (await db.select().from(skillVersions).where(eq(skillVersions.id, v2Id)))[0]!;
+      expect(v2Row.status).toBe('active');
+      expect(v2Row.origin).toBe('manual_edit');
+
+      const second = await healDivergedPointers(deps, { graphId: GRAPH });
+      expect(second.changed).toBe(false);
+    });
+  });
+});
+
+describe('Issue #146 R1: apply compensation, origin reconciliation, sync & degradation fallback', () => {
+  async function saveAs(
+    workbench: ReturnType<typeof createWorkbenchStore>,
+    variant: SkillVariantPackage,
+  ): Promise<() => Promise<void>> {
+    return async () => {
+      const d = await workbench.load(WORKSPACE, GRAPH);
+      const saved = await workbench.save({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        graph: graphWith(NODE, variant),
+        blackboard: BLACKBOARD,
+        positions: d!.positions,
+        baseRevision: d!.revision,
+        pushUndo: true,
+      });
+      if (!saved.ok) throw new Error('save conflict');
+    };
+  }
+
+  it('compensates pointer + status when the draft save fails, leaving no double active (with the unique index)', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      // Land v1 live first.
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: await saveAs(workbench, v1),
+      });
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+
+      // Applying v2 succeeds through linkage but the draft save throws (simulated CAS loss).
+      await expect(
+        applyVariantsWithPointer(deps, {
+          graphId: GRAPH,
+          origin: 'step_fix',
+          targets: [{ nodeId: NODE, variant: v2, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+          saveDraft: async () => {
+            throw new Error('draft-cas-lost');
+          },
+        }),
+      ).rejects.toThrow('draft-cas-lost');
+
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v1Id);
+      const rows = await db.select().from(skillVersions);
+      const active = rows.filter((row) => row.status === 'active');
+      expect(active).toHaveLength(1);
+      expect(active[0]!.id).toBe(v1Id);
+      const v2Row = rows.find((row) => row.id === v2Id)!;
+      expect(v2Row.status).toBe('candidate');
+    });
+  });
+
+  it('retires the old active before activating (no 23505) and reuses a pre-registered candidate row', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: await saveAs(workbench, v1),
+      });
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      // Pre-register v2 as a *candidate* row, exercising the reuse branch under the index.
+      await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: draftNode(await workbench.load(WORKSPACE, GRAPH)),
+        status: 'candidate',
+      });
+      const res = await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v2, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: await saveAs(workbench, v2),
+      });
+      expect(res.applySummary!.newActiveVersionId).toBe(v2Id);
+      const rows = await db.select().from(skillVersions);
+      const active = rows.filter((row) => row.status === 'active');
+      expect(active).toHaveLength(1);
+      expect(active[0]!.id).toBe(v2Id);
+      expect(rows.find((row) => row.id === v1Id)!.status).toBe('retired');
+      // Re-applying the same content is a no-op (already active) and keeps a single active row.
+      const again = await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v2, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: async () => {},
+      });
+      expect((await db.select().from(skillVersions)).filter((row) => row.status === 'active')).toHaveLength(1);
+      expect(again.applySummary).toBeUndefined();
+    });
+  });
+
+  it('reconciles origin both ways when a content hash is reused', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      const node = () => draftNode({ graph: graphWith(NODE, v1) } as never);
+      // auto_evolution row for v2.
+      const auto = await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: node(),
+        origin: 'auto_evolution',
+      });
+      expect(auto.version.origin).toBe('auto_evolution');
+      // A user applies the SAME content as step_fix → the row is promoted to step_fix.
+      const promoted = await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: node(),
+        origin: 'step_fix',
+      });
+      expect(promoted.inserted).toBe(false);
+      expect(promoted.version.origin).toBe('step_fix');
+      // A manual baseline for v1…
+      const manual = await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v1,
+        node: node(),
+        origin: 'manual_edit',
+      });
+      expect(manual.version.origin).toBe('manual_edit');
+      // …is never downgraded when auto_evolution tries to reuse the same content.
+      const notDowngraded = await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v1,
+        node: node(),
+        origin: 'auto_evolution',
+      });
+      expect(notDowngraded.version.origin).toBe('manual_edit');
+    });
+  });
+
+  it('latestApplied / degradation fallback never treats an applied step_fix as an auto baseline', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v2);
+      const deps = makeDeps(db, workbench);
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-fix-applied',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: v1,
+        proposedVariant: v2,
+        summary: 'fix',
+        status: 'applied',
+        origin: 'step_fix',
+      });
+      const all = await latestAppliedSkillEvolutionProposal(deps, WORKSPACE, GRAPH, NODE);
+      expect(all?.id).toBe('sep-fix-applied');
+      const autoOnly = await latestAppliedSkillEvolutionProposal(deps, WORKSPACE, GRAPH, NODE, {
+        origin: 'auto_evolution',
+      });
+      expect(autoOnly).toBeNull();
+      const resolved = await resolveEvolutionRollbackContext(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+      });
+      expect(resolved.context).toBeNull();
+      expect(resolved.reason).toBe('no_active_version');
+    });
+  });
+
+  it('syncPointersToDraft advances the pointer to the restored draft purely by content hash', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: async () => {},
+      });
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      // Undo/redo restore: the snapshot carries no version ids, only the old/new graphs.
+      const summaries = await syncPointersToDraft(deps, {
+        graphId: GRAPH,
+        beforeGraph: graphWith(NODE, v1),
+        afterGraph: graphWith(NODE, v2),
+        origin: 'manual_edit',
+      });
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.newActiveVersionId).toBe(v2Id);
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v2Id);
+      const rows = await db.select().from(skillVersions);
+      expect(rows.find((row) => row.id === v1Id)!.status).toBe('retired');
+      const v2Row = rows.find((row) => row.id === v2Id)!;
+      expect(v2Row.status).toBe('active');
+      expect(v2Row.origin).toBe('manual_edit');
+      expect(rows.filter((row) => row.status === 'active')).toHaveLength(1);
+
+      // Redo back to v1: the reverse snapshot must move the pointer back and swap active/retired.
+      const redo = await syncPointersToDraft(deps, {
+        graphId: GRAPH,
+        beforeGraph: graphWith(NODE, v2),
+        afterGraph: graphWith(NODE, v1),
+        origin: 'manual_edit',
+      });
+      expect(redo).toHaveLength(1);
+      expect(redo[0]!.newActiveVersionId).toBe(v1Id);
+      const pointerRedo = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointerRedo.activeVersionId).toBe(v1Id);
+      const rowsRedo = await db.select().from(skillVersions);
+      expect(rowsRedo.find((row) => row.id === v1Id)!.status).toBe('active');
+      expect(rowsRedo.find((row) => row.id === v2Id)!.status).toBe('retired');
+      expect(rowsRedo.filter((row) => row.status === 'active')).toHaveLength(1);
+    });
+  });
+
+  it('mutateDraft maps origin agent→step_edit and user→manual_edit onto the registered version', async () => {
+    const skillsRoot = await mkdtemp(join(tmpdir(), 'sl-146-origin-skills-'));
+    try {
+      await mkdir(join(skillsRoot, 'writer'));
+      await writeFile(
+        join(skillsRoot, 'writer', 'SKILL.md'),
+        '---\nname: writer\ndescription: 写文案\nrole: business\nexecutionTier: agentic\ninputs: []\noutputs:\n  - slot: out\n    label: Out\n    required: true\n    dataType:\n      media: json\n      cardinality: single\nconfigSchema: []\n---\n\n# 写文案\n',
+      );
+      const run = async (origin: 'agent' | 'user'): Promise<string | undefined> => {
+        let result: string | undefined;
+        await withActiveIndex(async (db) => {
+          const base = graphWith(NODE);
+          let current = {
+            graph: base,
+            blackboard: BLACKBOARD,
+            positions: {},
+            revision: 1,
+            canUndo: false,
+            canRedo: false,
+          };
+          const workbench = {
+            load: async () => current,
+            save: async (params: { baseRevision: number; graph: GraphIR; blackboard: unknown }) => {
+              if (params.baseRevision !== current.revision) return { ok: false as const, revision: current.revision };
+              current = { ...current, graph: params.graph, revision: current.revision + 1, canUndo: true };
+              return { ok: true as const, revision: current.revision, canUndo: true, canRedo: false };
+            },
+            canUndo: async () => true,
+            canRedo: async () => false,
+          };
+          const deps = {
+            config: { workspaceId: WORKSPACE, skillsRoot },
+            db,
+            workbench,
+            workflows: { latest: async () => ({ graphId: GRAPH }) },
+          } as unknown as Dependencies;
+          await mutateDraft(deps, {
+            graphId: GRAPH,
+            baseRevision: 1,
+            origin,
+            mutations: [
+              { kind: 'updateStep', nodeId: NODE, patch: { variant: variantOverride(NODE, pkg('edit')) } },
+            ],
+          });
+          const rows = await db.select().from(skillVersions);
+          result = rows.find((row) => row.status === 'active')?.origin ?? rows[0]?.origin;
+        });
+        return result;
+      };
+      expect(await run('agent')).toBe('step_edit');
+      expect(await run('user')).toBe('manual_edit');
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Issue #146 R2: guarded switch, origin restore, accept-trial exclusion', () => {
+  async function landLive(
+    db: PgDatabase<any>,
+    workbench: ReturnType<typeof createWorkbenchStore>,
+    variant: SkillVariantPackage,
+    origin: 'manual_edit' | 'auto_evolution' = 'manual_edit',
+  ) {
+    const deps = makeDeps(db, workbench);
+    await applyVariantsWithPointer(deps, {
+      graphId: GRAPH,
+      origin,
+      targets: [{ nodeId: NODE, variant, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+      saveDraft: async () => {
+        const d = await workbench.load(WORKSPACE, GRAPH);
+        await workbench.save({
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          graph: graphWith(NODE, variant),
+          blackboard: BLACKBOARD,
+          positions: d!.positions,
+          baseRevision: d!.revision,
+          pushUndo: false,
+        });
+      },
+    });
+    return deps;
+  }
+
+  function failingSave(workbench: ReturnType<typeof createWorkbenchStore>) {
+    return new Proxy(workbench, {
+      get(target, prop) {
+        if (prop === 'save') {
+          return async () => {
+            throw new Error('injected-save-failure');
+          };
+        }
+        const value = (target as unknown as Record<string | symbol, unknown>)[prop];
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+  }
+
+  it('restores a reused row’s original origin when the apply fails before commit', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      // Pre-insert v2 as an auto_evolution candidate; applying it as manual_edit would promote
+      // its origin — the failure must roll that back to auto_evolution (not leave it mislabeled).
+      await db.insert(skillVersions).values({
+        id: v2Id,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        contentHash: skillVariantHash(variantOverride(NODE, v2)),
+        status: 'candidate',
+        origin: 'auto_evolution',
+        variant: variantOverride(NODE, v2) as never,
+      });
+      await expect(
+        applyVariantsWithPointer(deps, {
+          graphId: GRAPH,
+          origin: 'manual_edit',
+          targets: [{ nodeId: NODE, variant: v2, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+          saveDraft: async () => {
+            throw new Error('boom');
+          },
+        }),
+      ).rejects.toThrow('boom');
+      const rows = await db.select().from(skillVersions);
+      const v2Row = rows.find((row) => row.id === v2Id)!;
+      expect(v2Row.origin).toBe('auto_evolution');
+      expect(v2Row.status).toBe('candidate');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v1Id);
+      expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([v1Id]);
+    });
+  });
+
+  it('restoreVersionSnapshots dedupes a corrupt multi-active snapshot, keeping only the preferred active', async () => {
+    // Base schema has no single-active index, so we can seed the corrupt input the helper defends against.
+    await withDb(async (db) => {
+      await db.insert(skillVersions).values([
+        {
+          id: 'skv_dup_a',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash: 'hash-a',
+          status: 'active',
+          origin: 'auto_evolution',
+        },
+        {
+          id: 'skv_dup_b',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash: 'hash-b',
+          status: 'active',
+          origin: 'manual_edit',
+        },
+      ]);
+      const snapshots: VersionStatusSnapshot[] = [
+        { id: 'skv_dup_a', nodeId: NODE, status: 'active', origin: 'auto_evolution', activatedAt: null, retiredAt: null },
+        { id: 'skv_dup_b', nodeId: NODE, status: 'active', origin: 'manual_edit', activatedAt: null, retiredAt: null },
+      ];
+      const workbench = createWorkbenchStore(db);
+      await restoreVersionSnapshots(makeDeps(db, workbench), snapshots, 'skv_dup_b', 'test');
+      const rows = await db.select().from(skillVersions);
+      expect(rows.find((row) => row.id === 'skv_dup_b')!.status).toBe('active');
+      expect(rows.find((row) => row.id === 'skv_dup_a')!.status).toBe('retired');
+      expect(rows.filter((row) => row.status === 'active')).toHaveLength(1);
+    });
+  });
+
+  it('switchActiveVersionGuarded restores the snapshot and throws when activation hits no row', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: draftNode(await workbench.load(WORKSPACE, GRAPH)),
+        status: 'candidate',
+        origin: 'manual_edit',
+      });
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      const guard = pointerEpochCondition(WORKSPACE, GRAPH, NODE, pointer.epoch, v1Id);
+      // Target id does not exist → the activation `returning` is empty → failure + revert.
+      await expect(
+        switchActiveVersionGuarded(deps, {
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          targetVersionId: 'skv_missing',
+          demotePreviousTo: 'retired',
+          previousActiveId: v1Id,
+          epochGuard: guard,
+          now: new Date(),
+        }),
+      ).rejects.toBeInstanceOf(SkillVersionPointerConflictError);
+      const rows = await db.select().from(skillVersions);
+      expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([v1Id]);
+    });
+  });
+
+  it('promoteVersion compensates status + pointer when the draft save fails', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const goodDeps = await landLive(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await registerVersionCandidate(goodDeps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: draftNode(await workbench.load(WORKSPACE, GRAPH)),
+        status: 'candidate',
+        origin: 'manual_edit',
+      });
+      const deps = makeDeps(db, failingSave(workbench));
+      await expect(
+        promoteVersion(deps, { versionId: v2Id, workspaceId: WORKSPACE, graphId: GRAPH, nodeId: NODE }),
+      ).rejects.toThrow('injected-save-failure');
+      const rows = await db.select().from(skillVersions);
+      expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([v1Id]);
+      expect(rows.find((row) => row.id === v2Id)!.status).toBe('candidate');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v1Id);
+      // Compensation fences forward (epoch only grows); the key invariant is the active id, not a
+      // rollback of the epoch counter.
+      expect(pointer.epoch).toBeGreaterThan(1);
+    });
+  });
+
+  it('rollbackToVersion compensates status + pointer when the draft save fails', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      await landLive(db, workbench, v2);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      const failingDeps = makeDeps(db, failingSave(workbench));
+      await expect(
+        rollbackToVersion(failingDeps, {
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          targetVersionId: v1Id,
+          actor: 'manual',
+          reasonCode: 'r2-test',
+        }),
+      ).rejects.toThrow('injected-save-failure');
+      const rows = await db.select().from(skillVersions);
+      expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([v2Id]);
+      expect(rows.find((row) => row.id === v1Id)!.status).toBe('retired');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v2Id);
+    });
+  });
+
+  it('accept (promote with landingLinkage) keeps the adopted version’s own trial and labels expired proposals neutrally', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: draftNode(await workbench.load(WORKSPACE, GRAPH)),
+        status: 'candidate',
+        origin: 'auto_evolution',
+      });
+      await db.insert(skillVersionTrials).values([
+        {
+          id: 'trial-self',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          candidateVersionId: v2Id,
+          baselineVersionId: null,
+          mode: 'shadow',
+          status: 'running',
+          targetSamples: 3,
+          completedSamples: 0,
+          runIds: [] as never,
+        },
+        {
+          id: 'trial-other',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          candidateVersionId: 'skv-other',
+          baselineVersionId: null,
+          mode: 'shadow',
+          status: 'running',
+          targetSamples: 3,
+          completedSamples: 0,
+          runIds: [] as never,
+        },
+      ]);
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-auto-pending',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('base') as never,
+        proposedVariant: pkg('prop') as never,
+        summary: 'auto',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+      const result = await promoteVersion(deps, {
+        versionId: v2Id,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        actor: 'manual',
+        landingLinkage: { excludeTrialVersionId: v2Id, expiredReason: 'superseded_by_accept' },
+      });
+      expect(result.applySummary!.newActiveVersionId).toBe(v2Id);
+      const trials = await db.select().from(skillVersionTrials);
+      expect(trials.find((row) => row.id === 'trial-self')!.status).toBe('running');
+      expect(trials.find((row) => row.id === 'trial-other')!.status).toBe('cancelled');
+      expect(result.applySummary!.cancelledTrialIds).toEqual(['trial-other']);
+      const proposals = await db.select().from(skillEvolutionProposals);
+      const expired = proposals.find((row) => row.id === 'sep-auto-pending')!;
+      expect(expired.status).toBe('superseded');
+      expect(expired.expiredReason).toBe('superseded_by_accept');
+      expect(result.applySummary!.expiredProposalIds).toEqual(['sep-auto-pending']);
+    });
+  });
+});
+
+describe('Issue #146 R3: prepare-phase origin rollback, sync linkage guard, pointer-compensation surfacing', () => {
+  async function landLive(
+    db: PgDatabase<any>,
+    workbench: ReturnType<typeof createWorkbenchStore>,
+    variant: SkillVariantPackage,
+  ) {
+    const deps = makeDeps(db, workbench);
+    await applyVariantsWithPointer(deps, {
+      graphId: GRAPH,
+      origin: 'manual_edit',
+      targets: [{ nodeId: NODE, variant, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+      saveDraft: async () => {
+        const d = await workbench.load(WORKSPACE, GRAPH);
+        await workbench.save({
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          graph: graphWith(NODE, variant),
+          blackboard: BLACKBOARD,
+          positions: d!.positions,
+          baseRevision: d!.revision,
+          pushUndo: false,
+        });
+      },
+    });
+    return deps;
+  }
+
+  function collectMessages(error: unknown, out: string[] = [], seen = new Set<unknown>()): string[] {
+    if (error === null || error === undefined) return out;
+    if (typeof error === 'object' && seen.has(error)) return out;
+    if (typeof error === 'object') seen.add(error);
+    if (error instanceof AggregateError) {
+      for (const inner of error.errors) collectMessages(inner, out, seen);
+    }
+    if (error instanceof Error) {
+      out.push(error.message);
+      const cause = (error as { cause?: unknown }).cause;
+      if (cause !== undefined) collectMessages(cause, out, seen);
+    } else {
+      out.push(String(error));
+    }
+    return out;
+  }
+
+  it('P1-1: rolls back a reuse-row origin already promoted when a later target throws in prepare', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      // Existing auto_evolution row for node 1; applying it as manual_edit promotes its origin.
+      await db.insert(skillVersions).values({
+        id: v2Id,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        contentHash: skillVariantHash(variantOverride(NODE, v2)),
+        status: 'candidate',
+        origin: 'auto_evolution',
+        variant: variantOverride(NODE, v2) as never,
+      });
+      // Second target points at a node missing from the draft → prepare throws AFTER node 1 promoted.
+      await expect(
+        applyVariantsWithPointer(deps, {
+          graphId: GRAPH,
+          origin: 'manual_edit',
+          targets: [
+            { nodeId: NODE, variant: v2 },
+            { nodeId: 's-missing', variant: pkg('v3') },
+          ],
+          saveDraft: async () => {},
+        }),
+      ).rejects.toThrow();
+      const v2Row = (await db.select().from(skillVersions)).find((row) => row.id === v2Id)!;
+      expect(v2Row.origin).toBe('auto_evolution');
+      expect(v2Row.status).toBe('candidate');
+    });
+  });
+
+  it('P1-2: syncPointersToDraft restores proposal/trial + version/pointer when the trial update throws after the proposal was superseded', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-r3-pending',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('base') as never,
+        proposedVariant: pkg('prop') as never,
+        summary: 'pending',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+      await db.insert(skillVersionTrials).values({
+        id: 'trial-r3',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        candidateVersionId: v2Id,
+        baselineVersionId: null,
+        mode: 'shadow',
+        status: 'running',
+        targetSamples: 3,
+        completedSamples: 0,
+        runIds: [] as never,
+      });
+      // The proposal UPDATE succeeds first (pending→superseded), then the trial UPDATE throws —
+      // the failure must roll the already-superseded proposal back to pending/null.
+      await db.execute(
+        sql.raw(
+          `CREATE FUNCTION r3_fail_trial_update() RETURNS trigger AS $$ BEGIN IF NEW.status = 'cancelled' THEN RAISE EXCEPTION 'trial linkage boom'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+        ),
+      );
+      await db.execute(
+        sql.raw(
+          `CREATE TRIGGER r3_fail_trial_trg BEFORE UPDATE ON skill_version_trials FOR EACH ROW EXECUTE FUNCTION r3_fail_trial_update()`,
+        ),
+      );
+      await expect(
+        syncPointersToDraft(deps, {
+          graphId: GRAPH,
+          beforeGraph: graphWith(NODE, v1),
+          afterGraph: graphWith(NODE, v2),
+          origin: 'manual_edit',
+        }),
+      ).rejects.toThrow(/skill_version_trials/);
+      const proposal = (await db.select().from(skillEvolutionProposals)).find(
+        (row) => row.id === 'sep-r3-pending',
+      )!;
+      expect(proposal.status).toBe('pending');
+      expect(proposal.expiredReason).toBeNull();
+      const trial = (await db.select().from(skillVersionTrials)).find((row) => row.id === 'trial-r3')!;
+      expect(trial.status).toBe('running');
+      const rows = await db.select().from(skillVersions);
+      const active = rows.filter((row) => row.status === 'active');
+      expect(active).toHaveLength(1);
+      expect(active[0]!.id).toBe(v1Id);
+      expect(rows.find((row) => row.id === v2Id)!.status).toBe('candidate');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v1Id);
+    });
+  });
+
+  it('P1-2: syncPointersToDraft lifts an auto-rollback freeze when landing a manual baseline', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await db
+        .update(skillVersionPointers)
+        .set({ evolutionFrozenAt: new Date(), evolutionFrozenReason: 'auto_rollback' })
+        .where(eq(skillVersionPointers.nodeId, NODE));
+      const summaries = await syncPointersToDraft(deps, {
+        graphId: GRAPH,
+        beforeGraph: graphWith(NODE, v1),
+        afterGraph: graphWith(NODE, v2),
+        origin: 'manual_edit',
+      });
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]!.newActiveVersionId).toBe(v2Id);
+      expect(summaries[0]!.unfrozen).toBe(true);
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.evolutionFrozenAt).toBeNull();
+      expect(pointer.evolutionFrozenReason).toBeNull();
+    });
+  });
+
+  it('P1-3: a pointer-compensation failure during rollback surfaces as AggregateError, not swallowed', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landLive(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await registerVersionCandidate(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        variant: v2,
+        node: draftNode(await workbench.load(WORKSPACE, GRAPH)),
+        status: 'candidate',
+        origin: 'manual_edit',
+      });
+      // Fail ONLY the rollback direction (active v2 → v1); the forward CAS (v1 → v2) still works.
+      await db.execute(
+        sql.raw(
+          `CREATE FUNCTION r3_fail_compensate() RETURNS trigger AS $$ BEGIN IF NEW.active_version_id = '${v1Id}' AND OLD.active_version_id = '${v2Id}' THEN RAISE EXCEPTION 'pointer rollback boom'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+        ),
+      );
+      await db.execute(
+        sql.raw(
+          `CREATE TRIGGER r3_fail_compensate_trg BEFORE UPDATE ON skill_version_pointers FOR EACH ROW EXECUTE FUNCTION r3_fail_compensate()`,
+        ),
+      );
+      let caught: unknown;
+      try {
+        await applyVariantsWithPointer(deps, {
+          graphId: GRAPH,
+          origin: 'manual_edit',
+          targets: [{ nodeId: NODE, variant: v2 }],
+          saveDraft: async () => {
+            throw new Error('draft-fail');
+          },
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(AggregateError);
+      const messages = collectMessages(caught);
+      expect(messages.some((message) => message.includes('draft-fail'))).toBe(true);
+      expect(messages.some((message) => message.includes('pointer rollback boom'))).toBe(true);
+    });
+  });
+});
+
+describe('Issue #146 R5: sync/heal origin restore on non-success exit', () => {
+  async function landVariant(
+    db: PgDatabase<any>,
+    workbench: ReturnType<typeof createWorkbenchStore>,
+    variant: SkillVariantPackage,
+  ) {
+    const deps = makeDeps(db, workbench);
+    await applyVariantsWithPointer(deps, {
+      graphId: GRAPH,
+      origin: 'manual_edit',
+      targets: [{ nodeId: NODE, variant, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+      saveDraft: async () => {
+        const d = await workbench.load(WORKSPACE, GRAPH);
+        await workbench.save({
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          graph: graphWith(NODE, variant),
+          blackboard: BLACKBOARD,
+          positions: d!.positions,
+          baseRevision: d!.revision,
+          pushUndo: false,
+        });
+      },
+    });
+    return deps;
+  }
+
+  it('syncPointersToDraft restores a reused row’s origin to auto_evolution when linkage fails', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = await landVariant(db, workbench, v1);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await db.insert(skillVersions).values({
+        id: v2Id,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        contentHash: skillVariantHash(variantOverride(NODE, v2)),
+        status: 'candidate',
+        origin: 'auto_evolution',
+        variant: variantOverride(NODE, v2) as never,
+      });
+      await db.insert(skillEvolutionProposals).values({
+        id: 'sep-r5-pending',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('base') as never,
+        proposedVariant: pkg('prop') as never,
+        summary: 'pending',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+      await db.insert(skillVersionTrials).values({
+        id: 'trial-r5',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        candidateVersionId: v2Id,
+        baselineVersionId: null,
+        mode: 'shadow',
+        status: 'running',
+        targetSamples: 3,
+        completedSamples: 0,
+        runIds: [] as never,
+      });
+      await db.execute(
+        sql.raw(
+          `CREATE FUNCTION r5_fail_trial() RETURNS trigger AS $$ BEGIN IF NEW.status = 'cancelled' THEN RAISE EXCEPTION 'trial boom'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+        ),
+      );
+      await db.execute(
+        sql.raw(
+          `CREATE TRIGGER r5_fail_trial_trg BEFORE UPDATE ON skill_version_trials FOR EACH ROW EXECUTE FUNCTION r5_fail_trial()`,
+        ),
+      );
+      await expect(
+        syncPointersToDraft(deps, {
+          graphId: GRAPH,
+          beforeGraph: graphWith(NODE, v1),
+          afterGraph: graphWith(NODE, v2),
+          origin: 'manual_edit',
+        }),
+      ).rejects.toThrow();
+      const v2Row = (await db.select().from(skillVersions)).find((row) => row.id === v2Id)!;
+      expect(v2Row.origin).toBe('auto_evolution');
+      expect(v2Row.status).toBe('candidate');
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(v1Id);
+    });
+  });
+
+  it('healDivergedPointers restores a reused row’s origin to auto_evolution when the switch fails', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const vA = pkg('va');
+      const vB = pkg('vb');
+      await seedDraft(db, workbench, vA);
+      const deps = await landVariant(db, workbench, vA);
+      const vAId = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, vA)));
+      const vBId = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, vB)));
+      // Fork the draft to vB without moving the pointer, so heal tries to advance pointer→vB.
+      await workbench.save({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        graph: graphWith(NODE, vB),
+        blackboard: BLACKBOARD,
+        positions: (await workbench.load(WORKSPACE, GRAPH))!.positions,
+        baseRevision: (await workbench.load(WORKSPACE, GRAPH))!.revision,
+        pushUndo: false,
+      });
+      await db.insert(skillVersions).values({
+        id: vBId,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        contentHash: skillVariantHash(variantOverride(NODE, vB)),
+        status: 'candidate',
+        origin: 'auto_evolution',
+        variant: variantOverride(NODE, vB) as never,
+      });
+      // Fail only the switch's activation of the vB row (id-scoped) so the revert (vA→active) is safe.
+      await db.execute(
+        sql.raw(
+          `CREATE FUNCTION r5_fail_activate() RETURNS trigger AS $$ BEGIN IF NEW.id = '${vBId}' AND NEW.status = 'active' THEN RAISE EXCEPTION 'activate boom'; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql`,
+        ),
+      );
+      await db.execute(
+        sql.raw(
+          `CREATE TRIGGER r5_fail_activate_trg BEFORE UPDATE ON skill_versions FOR EACH ROW EXECUTE FUNCTION r5_fail_activate()`,
+        ),
+      );
+      const result = await healDivergedPointers(deps, { graphId: GRAPH });
+      expect(result.healedNodeIds).not.toContain(NODE);
+      const vBRow = (await db.select().from(skillVersions)).find((row) => row.id === vBId)!;
+      expect(vBRow.origin).toBe('auto_evolution');
+      expect(vBRow.status).toBe('candidate');
+      const rows = await db.select().from(skillVersions);
+      expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([vAId]);
+      const pointer = (await db.select().from(skillVersionPointers))[0]!;
+      expect(pointer.activeVersionId).toBe(vAId);
+    });
+  });
+});

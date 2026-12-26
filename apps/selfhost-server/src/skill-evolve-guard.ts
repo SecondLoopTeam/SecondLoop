@@ -25,6 +25,7 @@ import type {
   SkillEvolutionNodeState,
   SkillEvolutionProposalStatus,
   SkillEvolutionProposalView,
+  SkillProposalOrigin,
   SkillRunOutcome,
   SkillVariantOverride,
   SkillVariantPackage,
@@ -1620,6 +1621,8 @@ export function toSkillEvolutionProposalView(
     skillPackageDiff: diffSkillVariants(previousVariant, proposedVariant),
     summary: row.summary,
     status: row.status,
+    origin: row.origin,
+    ...(row.expiredReason == null ? {} : { expiredReason: row.expiredReason }),
     createdAt: isoString(row.createdAt),
     ...(row.acknowledgedAt == null
       ? {}
@@ -1655,6 +1658,8 @@ export interface InsertProposalInput {
   baseVariant?: SkillVariantPackage;
   /** Attempt that produced this proposal (Issue #68). */
   sourceAttemptId?: string;
+  /** Where this proposal came from (Issue #146). Defaults to `auto_evolution`. */
+  origin?: SkillProposalOrigin;
   /** Read marker; omitted for a fresh unread proposal. */
   acknowledgedAt?: Date;
 }
@@ -1690,6 +1695,7 @@ export async function insertSkillEvolutionProposal(
       proposedVariant: normalizePackage(input.proposedVariant),
       summary: input.summary,
       status: input.status,
+      origin: input.origin ?? 'auto_evolution',
       ...(input.insightFingerprint === undefined
         ? {}
         : { insightFingerprint: input.insightFingerprint }),
@@ -1733,12 +1739,18 @@ export async function listSkillEvolutionProposals(
   workspaceId: string,
   graphId: string,
   nodeId?: string,
+  options: { origin?: SkillProposalOrigin | 'all' } = {},
 ): Promise<SkillEvolutionProposalRow[]> {
   const scope = [
     eq(skillEvolutionProposals.workspaceId, workspaceId),
     eq(skillEvolutionProposals.graphId, graphId),
   ];
   if (nodeId !== undefined) scope.push(eq(skillEvolutionProposals.nodeId, nodeId));
+  // Issue #146 source isolation: the automatic-evolution surface only ever sees
+  // `auto_evolution` proposals. Internal callers that must resolve an `applied` row across
+  // every origin (restore / degradation) opt out with `origin: 'all'`.
+  const origin = options.origin ?? 'auto_evolution';
+  if (origin !== 'all') scope.push(eq(skillEvolutionProposals.origin, origin));
   return await deps.db
     .select()
     .from(skillEvolutionProposals)
@@ -2442,8 +2454,15 @@ export async function latestAppliedSkillEvolutionProposal(
   workspaceId: string,
   graphId: string,
   nodeId: string,
+  options: { origin?: SkillProposalOrigin | 'all' } = {},
 ): Promise<SkillEvolutionProposalRow | null> {
-  const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId);
+  // Issue #146: callers that drive automatic optimisation (degradation fallback) must restrict
+  // to `auto_evolution` so an applied `step_fix` can never masquerade as an auto baseline. The
+  // default stays `'all'` for callers that legitimately resolve any applied proposal (the
+  // step-edit appliedFix panel, restore).
+  const rows = await listSkillEvolutionProposals(deps, workspaceId, graphId, nodeId, {
+    origin: options.origin ?? 'all',
+  });
   return sortNewestFirst(rows).find((row) => row.status === 'applied') ?? null;
 }
 
@@ -2661,6 +2680,7 @@ export async function applyOrStageSkillEvolution(
       baseRevision,
       mutations: [mutation],
       label: 'skill evolution apply',
+      variantOrigin: 'auto_evolution',
     });
     appliedRevision = applied.revision;
     const appliedNode = applied.graph.nodes.find(

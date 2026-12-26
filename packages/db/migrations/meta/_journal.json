@@ -225,6 +225,13 @@
 			"when": 1796314400000,
 			"tag": "0031_authwall_evidence",
 			"breakpoints": true
+		},
+		{
+			"idx": 32,
+			"version": "7",
+			"when": 1796318000000,
+			"tag": "0032_skill_lifecycle_origin",
+			"breakpoints": true
 		}
 	]
 }

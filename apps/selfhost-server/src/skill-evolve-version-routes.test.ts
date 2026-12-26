@@ -56,7 +56,7 @@ const DDL = [
     "previous_variant" jsonb NOT NULL, "proposed_variant" jsonb NOT NULL, "summary" text NOT NULL,
     "insight_fingerprint" text, "acknowledged_at" timestamp with time zone,
     "definition_fingerprint" text, "base_variant" jsonb, "source_attempt_id" text,
-    "status" text DEFAULT 'pending' NOT NULL, "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    "status" text DEFAULT 'pending' NOT NULL, "origin" text DEFAULT 'auto_evolution' NOT NULL, "expired_reason" text, "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "skill_evolution_claims" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "holder" text,
@@ -76,7 +76,7 @@ const DDL = [
   `CREATE TABLE "skill_versions" (
     "id" text PRIMARY KEY NOT NULL, "workspace_id" text NOT NULL, "graph_id" text NOT NULL,
     "node_id" text NOT NULL, "content_hash" text NOT NULL, "parent_version_id" text,
-    "status" text DEFAULT 'candidate' NOT NULL, "skill_id" text, "base_skill_version" text,
+    "status" text DEFAULT 'candidate' NOT NULL, "origin" text DEFAULT 'auto_evolution' NOT NULL, "skill_id" text, "base_skill_version" text,
     "variant" jsonb, "summary" text, "source_proposal_id" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     "activated_at" timestamp with time zone, "retired_at" timestamp with time zone
@@ -1021,6 +1021,268 @@ describe('Issue #110 A3: version / trial routes', () => {
       expect(state.nodes[NODE]?.versions).toHaveLength(1);
       const pointer = (await h.db.select().from(skillVersionPointers))[0]!;
       expect(pointer.activeVersionId).toBe(state.nodes[NODE]?.activeVersion?.id);
+    });
+  });
+
+  it('accepting an expired/superseded proposal answers 409', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const id = await seedPendingProposal(h, pkg('base'), pkg('proposed'));
+      // Simulate the proposal having been expired by a user edit.
+      await h.db
+        .update(skillEvolutionProposals)
+        .set({ status: 'superseded', expiredReason: 'superseded_by_user_edit' })
+        .where(eq(skillEvolutionProposals.id, id));
+      const res = await h.app.request(
+        request('POST', `/workbench/evolution/proposals/${id}/accept`, {}),
+      );
+      expect(res.status).toBe(409);
+    });
+  });
+
+  it('GET /records hides step_fix proposals; GET /versions filters by origin', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      await h.db.insert(skillEvolutionProposals).values([
+        {
+          id: 'sep-auto',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          baseRevision: 1,
+          preChangeRevision: 1,
+          previousVariant: pkg('base'),
+          proposedVariant: pkg('auto'),
+          summary: 'auto',
+          status: 'pending',
+          origin: 'auto_evolution',
+        },
+        {
+          id: 'sep-fix',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          baseRevision: 1,
+          preChangeRevision: 1,
+          previousVariant: pkg('base'),
+          proposedVariant: pkg('fix'),
+          summary: 'fix',
+          status: 'applied',
+          origin: 'step_fix',
+        },
+      ]);
+      const recordsRes = await h.app.request(
+        request('GET', `/workbench/evolution/records?graphId=${GRAPH}`),
+      );
+      expect(recordsRes.status).toBe(200);
+      const records = (await recordsRes.json()) as { records: Array<{ id: string; origin: string }> };
+      expect(records.records.map((r) => r.id)).toEqual(['sep-auto']);
+      expect(records.records.every((r) => r.origin === 'auto_evolution')).toBe(true);
+
+      await h.db.insert(skillVersions).values([
+        {
+          id: 'skv_obs',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash: 'ch-obs',
+          status: 'candidate',
+          origin: 'observed_unattributed',
+        },
+        {
+          id: 'skv_manual',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash: 'ch-manual',
+          status: 'candidate',
+          origin: 'manual_edit',
+        },
+      ]);
+      const filtered = await h.app.request(
+        request('GET', `/workbench/evolution/versions?graphId=${GRAPH}&nodeId=${NODE}&origin=manual_edit`),
+      );
+      expect(filtered.status).toBe(200);
+      const body = (await filtered.json()) as { versions: Array<{ id: string; origin: string }> };
+      expect(body.versions.map((v) => v.id)).toEqual(['skv_manual']);
+      expect(body.versions[0]?.origin).toBe('manual_edit');
+    });
+  });
+});
+
+describe('Issue #146 R1: applySummary passthrough & record-detail origin isolation', () => {
+  it('accept returns a SkillVariantApplySummary with the new active version', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const base = pkg('base');
+      const proposed = pkg('proposed');
+      const pendingId = await seedPendingProposal(h, base, proposed);
+      const res = await h.app.request(
+        request('POST', `/workbench/evolution/proposals/${pendingId}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      const proposedId = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, proposed)));
+      expect(body.applySummary).toBeDefined();
+      expect(body.applySummary!.newActiveVersionId).toBe(proposedId);
+      expect(body.applySummary!.expiredProposalIds).toEqual([]);
+      expect(body.applySummary!.cancelledTrialIds).toEqual([]);
+      expect(body.applySummary!.unfrozen).toBe(false);
+    });
+  });
+
+  it('promote returns a SkillVariantApplySummary', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const candidate = await register(h, pkg('cand'));
+      const res = await h.app.request(
+        request('POST', `/workbench/evolution/versions/${candidate.id}/promote`, {
+          graphId: GRAPH,
+          nodeId: NODE,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { applySummary?: { newActiveVersionId: string } };
+      expect(body.applySummary?.newActiveVersionId).toBe(candidate.id);
+    });
+  });
+
+  it('restore returns a SkillVariantApplySummary back to the pre-apply baseline', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const base = pkg('base');
+      const proposed = pkg('proposed');
+      const pendingId = await seedPendingProposal(h, base, proposed);
+      const acceptRes = await h.app.request(
+        request('POST', `/workbench/evolution/proposals/${pendingId}/accept`, { baseRevision: 1 }),
+      );
+      expect(acceptRes.status).toBe(200);
+      const restoreRes = await h.app.request(
+        request('POST', '/workbench/evolution/restore', { graphId: GRAPH, nodeId: NODE }),
+      );
+      expect(restoreRes.status).toBe(200);
+      const body = (await restoreRes.json()) as RestoreSkillEvolutionResponse;
+      const baseId = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, base)));
+      expect(body.applySummary).toBeDefined();
+      expect(body.applySummary!.newActiveVersionId).toBe(baseId);
+    });
+  });
+
+  it('accept rejects a non-auto_evolution (step_fix) proposal with 409', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const id = `sep-${randomUUID()}`;
+      await h.db.insert(skillEvolutionProposals).values({
+        id,
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('base'),
+        proposedVariant: pkg('fixture'),
+        summary: 'fix',
+        status: 'pending',
+        origin: 'step_fix',
+      });
+      const res = await h.app.request(
+        request('POST', `/workbench/evolution/proposals/${id}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(409);
+    });
+  });
+
+  it('record detail defaults to auto_evolution and only exposes step_fix on explicit origin', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      await h.db.insert(skillEvolutionProposals).values([
+        {
+          id: 'sep-auto-detail',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          baseRevision: 1,
+          preChangeRevision: 1,
+          previousVariant: pkg('base'),
+          proposedVariant: pkg('auto'),
+          summary: 'auto',
+          status: 'applied',
+          origin: 'auto_evolution',
+        },
+        {
+          id: 'sep-fix-detail',
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          baseRevision: 1,
+          preChangeRevision: 1,
+          previousVariant: pkg('base'),
+          proposedVariant: pkg('fix'),
+          summary: 'fix',
+          status: 'applied',
+          origin: 'step_fix',
+        },
+      ]);
+      const stepFixDefault = await h.app.request(
+        request('GET', '/workbench/evolution/records/proposal?id=sep-fix-detail'),
+      );
+      expect(stepFixDefault.status).toBe(404);
+      const stepFixExplicit = await h.app.request(
+        request('GET', '/workbench/evolution/records/proposal?id=sep-fix-detail&origin=step_fix'),
+      );
+      expect(stepFixExplicit.status).toBe(200);
+      const fixBody = (await stepFixExplicit.json()) as { record: { origin?: string } };
+      expect(fixBody.record.origin).toBe('step_fix');
+      const autoDefault = await h.app.request(
+        request('GET', '/workbench/evolution/records/proposal?id=sep-auto-detail'),
+      );
+      expect(autoDefault.status).toBe(200);
+      const autoBody = (await autoDefault.json()) as { record: { origin?: string } };
+      expect(autoBody.record.origin).toBe('auto_evolution');
+    });
+  });
+});
+
+describe('Issue #146 R2: accept keeps the adopted candidate’s own trial', () => {
+  it('does not cancel the accepted version trial nor mark its own proposal superseded_by_user_edit', async () => {
+    await withHarness(pkg('base'), async (h) => {
+      const base = pkg('base');
+      const proposed = pkg('proposed');
+      const pendingId = await seedPendingProposal(h, base, proposed);
+      const proposedId = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, proposed)));
+      await h.db.insert(skillVersionTrials).values({
+        id: 'trial-self',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        candidateVersionId: proposedId,
+        baselineVersionId: null,
+        mode: 'shadow',
+        status: 'running',
+        targetSamples: 3,
+        completedSamples: 0,
+        runIds: [] as never,
+      });
+      await h.db.insert(skillEvolutionProposals).values({
+        id: 'sep-other-pending',
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: base,
+        proposedVariant: pkg('other'),
+        summary: 'other',
+        status: 'pending',
+        origin: 'auto_evolution',
+      });
+      const res = await h.app.request(
+        request('POST', `/workbench/evolution/proposals/${pendingId}/accept`, { baseRevision: 1 }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as AcceptSkillEvolutionProposalResponse;
+      expect(body.applySummary?.newActiveVersionId).toBe(proposedId);
+      const selfTrial = (await h.db.select().from(skillVersionTrials)).find((row) => row.id === 'trial-self')!;
+      expect(selfTrial.status).toBe('running');
+      expect(body.applySummary?.cancelledTrialIds).not.toContain('trial-self');
+      const other = (await h.db.select().from(skillEvolutionProposals)).find(
+        (row) => row.id === 'sep-other-pending',
+      )!;
+      expect(other.status).toBe('superseded');
+      expect(other.expiredReason).toBe('superseded_by_accept');
     });
   });
 });

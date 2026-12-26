@@ -8,6 +8,7 @@ import {
   reconcileSecretFilled,
   resolveGraphId,
 } from './workbench-routes.js';
+import { isOptionalVersionSchemaError, syncPointersToDraft } from './skill-version-state.js';
 
 /**
  * Redo: the forward half of the undo cursor.
@@ -47,6 +48,18 @@ export async function redoDraft(
   // The restored state is a whole snapshot, so the diff is computed against what is on
   // screen rather than stored: the canvas needs to highlight what came *back*.
   const applied = applyMutations(redone.restored.graph, []);
+  // Issue #146: keep `skill_version_pointers` in lockstep with the redone draft (same as undo).
+  try {
+    if ((deps as { db?: unknown }).db !== undefined) {
+      await syncPointersToDraft(deps, {
+        graphId,
+        beforeGraph: before.graph,
+        afterGraph: redone.restored.graph,
+      });
+    }
+  } catch (versionError) {
+    if (!isOptionalVersionSchemaError(versionError)) throw versionError;
+  }
   // Like loadDraft / undoDraft: a redo can resurrect a pointer whose vault row was deleted
   // since, so reconcile before returning or pre-flight would stay silent (Issue #33 P2-1).
   const blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(redone.restored.blackboard));
