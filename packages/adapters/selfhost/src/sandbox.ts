@@ -3,6 +3,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ArtifactEnvelope,
   ArtifactType,
+  BlackboardSnapshot,
   DispatchSkillJobParams,
   DispatchSkillJobResult,
   SandboxPort,
@@ -19,6 +20,7 @@ import {
   scrubPatterns,
   secretFileName,
   secretParamEnvName,
+  secretParamKeys,
   sharedAssetFileName,
   interpolate,
 } from '@secondloop/core';
@@ -1313,6 +1315,29 @@ function resolveSkillSource(skillUri: string, skillsRoot: string | undefined): s
 }
 
 /**
+ * Resolve `{{param:key}}` tokens in trusted workspace text (e.g. an upstream artifact summary)
+ * against the job's frozen blackboard, expanding only explicitly referenced non-sensitive
+ * parameters. A secret, missing or empty value keeps its literal token so no sensitive plaintext
+ * is ever written into a workspace file.
+ */
+function interpolateNonSecretParams(text: string, blackboard: BlackboardSnapshot): string {
+  if (!text.includes('{{')) return text;
+  const normalized = normalizeBlackboard(blackboard);
+  const secretKeys = secretParamKeys(normalized);
+  return interpolate(text, {
+    resolveParam: (key) => {
+      if (secretKeys.has(key)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(normalized.entries, key)) return undefined;
+      const value = normalized.entries[key];
+      if (typeof value === 'string') return value;
+      if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+      if (value === null || value === undefined) return undefined;
+      return JSON.stringify(value);
+    },
+  }).text;
+}
+
+/**
  * Write `/workspace/input/index.json`, keyed by input slot.
  *
  * The workspace contract is `/workspace/input/upstream/<slot>/`, and a skill is told to
@@ -1328,6 +1353,10 @@ async function writeIndex(
   for (const entry of params.upstream) {
     index[entry.slot] = {
       ...entry.artifact,
+      // Issue #145: resolve non-sensitive `{{param:key}}` references in the upstream summary the
+      // downstream harness reads from index.json (and inlines into its prompt), so a parameter
+      // value reaches the executor instead of the literal placeholder. Secrets stay literal.
+      summary: interpolateNonSecretParams(entry.artifact.summary, params.blackboardSnapshot),
       downloadUrl:
         options.resolveArtifactDownloadUrl === undefined
           ? ''

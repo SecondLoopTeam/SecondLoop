@@ -250,3 +250,248 @@ describe('encodeEntryBody zip robustness (F-11)', () => {
     expect(new TextDecoder().decode(body?.bytes)).toBe('still here');
   });
 });
+
+/**
+ * Issue #145: an entry's typed text is per-run input that may reference a shared parameter
+ * (`{{param:accountRef}}`). It must be resolved against the frozen blackboard before the bytes
+ * are stored, so the value reaches the downstream file (e.g. `account.txt`), the artifact
+ * summary and the content-derived `inputHash`.
+ */
+describe('encodeEntryBody entry-text interpolation (Issue #145)', () => {
+  function blackboard(over: {
+    entries?: Record<string, unknown>;
+    params?: Array<{ key: string; secret: boolean }>;
+    secretRefs?: Record<string, { vaultId: string; version: number; filled: boolean }>;
+  }) {
+    return {
+      version: 2,
+      contentHash: 'hash',
+      entries: over.entries ?? {},
+      assetUris: {},
+      ...(over.params === undefined ? {} : { params: over.params }),
+      ...(over.secretRefs === undefined ? {} : { secretRefs: over.secretRefs }),
+    };
+  }
+
+  it('resolves a non-sensitive text param into the entry body and summary', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'text',
+      { value: 'account={{param:accountRef}}' },
+      blackboard({
+        entries: { accountRef: 'MS4wLjABAAAA' },
+        params: [{ key: 'accountRef', secret: false }],
+      }),
+    );
+
+    const text = new TextDecoder().decode(body?.bytes);
+    expect(text).toBe('account=MS4wLjABAAAA');
+    expect(body?.summary).toBe('account=MS4wLjABAAAA');
+    expect(text).not.toContain('{{param:');
+  });
+
+  it('never expands a secret param, keeping its literal token everywhere', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'text',
+      { value: 'token={{param:apiKey}}' },
+      blackboard({
+        entries: {},
+        params: [{ key: 'apiKey', secret: true }],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+      }),
+    );
+
+    const text = new TextDecoder().decode(body?.bytes);
+    expect(text).toBe('token={{param:apiKey}}');
+    expect(body?.summary).not.toContain('MY_API_KEY_VALUE');
+    expect(body?.summary).toContain('{{param:apiKey}}');
+  });
+
+  it('leaves missing, unknown and escaped literals untouched', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'text',
+      { value: '{{param:absent}} {{not-a-param}} \\{{param:accountRef}}' },
+      blackboard({
+        entries: { accountRef: 'RESOLVED' },
+        params: [{ key: 'accountRef', secret: false }],
+      }),
+    );
+
+    const text = new TextDecoder().decode(body?.bytes);
+    // A missing param and a non-namespaced literal survive; the escaped token unescapes to the
+    // literal braces without being resolved (matching `interpolate`'s escape contract).
+    expect(text).toBe('{{param:absent}} {{not-a-param}} {{param:accountRef}}');
+    expect(text).not.toContain('RESOLVED');
+  });
+
+  it('changes the stored bytes and content hash when a non-sensitive param value changes', async () => {
+    const { deps } = storageWith(null);
+    const input = { value: '{{param:accountRef}}' };
+    const a = await encodeEntryBody(
+      deps,
+      'text',
+      input,
+      blackboard({ entries: { accountRef: 'AAAA' }, params: [{ key: 'accountRef', secret: false }] }),
+    );
+    const b = await encodeEntryBody(
+      deps,
+      'text',
+      input,
+      blackboard({ entries: { accountRef: 'BBBB' }, params: [{ key: 'accountRef', secret: false }] }),
+    );
+
+    expect(Buffer.from(a!.bytes).toString('hex')).not.toBe(Buffer.from(b!.bytes).toString('hex'));
+    // The artifact summary is derived from the resolved text, so it tracks the parameter too.
+    expect(a!.summary).toBe('AAAA');
+    expect(b!.summary).toBe('BBBB');
+  });
+
+  it('leaves the typed text unchanged when no blackboard is supplied (legacy callers)', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(deps, 'text', { value: 'keep {{param:accountRef}}' });
+    expect(new TextDecoder().decode(body?.bytes)).toBe('keep {{param:accountRef}}');
+  });
+});
+
+/**
+ * Issue #145 P1-1b: a JSON object/array entry value must have only its string leaves resolved,
+ * keeping structure and scalar types, and the content-derived hash must follow the resolved bytes.
+ */
+describe('encodeEntryBody JSON entry-value interpolation (Issue #145)', () => {
+  function bb(entries: Record<string, unknown>) {
+    return {
+      version: 2,
+      contentHash: 'h',
+      entries,
+      assetUris: {},
+      params: [
+        { key: 'accountRef', secret: false },
+        { key: 'apiKey', secret: true },
+      ],
+      secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+    };
+  }
+
+  it('resolves string leaves and preserves types/structure of a JSON object entry', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'json',
+      {
+        value: {
+          name: '{{param:accountRef}}',
+          count: 3,
+          ok: true,
+          nil: null,
+          nested: ['{{param:accountRef}}', 5],
+          deep: { id: '{{param:accountRef}}' },
+        },
+      },
+      bb({ accountRef: 'MS4wLjABAAAA' }),
+    );
+
+    const parsed = JSON.parse(new TextDecoder().decode(body?.bytes));
+    expect(parsed).toEqual({
+      name: 'MS4wLjABAAAA',
+      count: 3,
+      ok: true,
+      nil: null,
+      nested: ['MS4wLjABAAAA', 5],
+      deep: { id: 'MS4wLjABAAAA' },
+    });
+    expect(typeof parsed.count).toBe('number');
+    expect(parsed.ok).toBe(true);
+    expect(parsed.nil).toBeNull();
+    expect(body?.summary).toContain('MS4wLjABAAAA');
+    expect(body?.summary).not.toContain('{{param:accountRef}}');
+  });
+
+  it('never leaks a secret param in a JSON entry (literal token preserved)', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'json',
+      { value: { token: '{{param:apiKey}}', name: '{{param:accountRef}}' } },
+      bb({ accountRef: 'RESOLVED' }),
+    );
+
+    const text = new TextDecoder().decode(body?.bytes);
+    const parsed = JSON.parse(text);
+    expect(parsed).toEqual({ token: '{{param:apiKey}}', name: 'RESOLVED' });
+    expect(text).not.toContain('MY_API_KEY_VALUE');
+  });
+
+  it('changes the stored bytes/hash for a JSON entry when a non-sensitive param changes', async () => {
+    const { deps } = storageWith(null);
+    const input = { value: { name: '{{param:accountRef}}' } };
+    const a = await encodeEntryBody(deps, 'json', input, bb({ accountRef: 'AAAA' }));
+    const b = await encodeEntryBody(deps, 'json', input, bb({ accountRef: 'BBBB' }));
+
+    expect(Buffer.from(a!.bytes).toString('hex')).not.toBe(Buffer.from(b!.bytes).toString('hex'));
+    expect(a!.summary).not.toBe(b!.summary);
+    expect(a!.summary).toContain('AAAA');
+    expect(b!.summary).toContain('BBBB');
+  });
+
+  it('keeps quotes/newlines valid and leaves an all-literal JSON value intact', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'json',
+      { value: { note: 'line1\nline2 "quoted"', count: 7 } },
+      bb({ accountRef: 'UNUSED' }),
+    );
+
+    const parsed = JSON.parse(new TextDecoder().decode(body?.bytes));
+    expect(parsed).toEqual({ note: 'line1\nline2 "quoted"', count: 7 });
+  });
+
+  it('does not mutate the frozen entry value (snapshot immutability)', async () => {
+    const { deps } = storageWith(null);
+    const input = { value: { name: '{{param:accountRef}}' } };
+    await encodeEntryBody(deps, 'json', input, bb({ accountRef: 'RESOLVED' }));
+    // The historical `sourceInput` on the frozen snapshot is never rewritten in place; only the
+    // derived artifact bytes are resolved.
+    expect(input.value).toEqual({ name: '{{param:accountRef}}' });
+  });
+
+  it('preserves a __proto__ own property without polluting Object.prototype', async () => {
+    const { deps } = storageWith(null);
+    // JSON.parse creates `__proto__` as an own data property (not via the setter).
+    const value = JSON.parse(
+      '{"__proto__":{"x":"{{param:accountRef}}"},"name":"{{param:accountRef}}","secret":"{{param:apiKey}}"}',
+    );
+    const body = await encodeEntryBody(deps, 'json', { value }, bb({ accountRef: 'RESOLVED' }));
+    const text = new TextDecoder().decode(body?.bytes);
+    const parsed = JSON.parse(text);
+
+    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(true);
+    expect(parsed['__proto__']).toEqual({ x: 'RESOLVED' });
+    expect(parsed.name).toBe('RESOLVED');
+    expect(parsed.secret).toBe('{{param:apiKey}}');
+    // No prototype pollution: neither a fresh object nor Object.prototype gained `x`.
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+    expect((Object.prototype as unknown as Record<string, unknown>).x).toBeUndefined();
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+  });
+
+  it('keeps a non-plain object (Date) intact instead of collapsing it to {}', async () => {
+    const { deps } = storageWith(null);
+    const body = await encodeEntryBody(
+      deps,
+      'json',
+      { value: { when: new Date('2020-01-02T03:04:05.000Z'), name: '{{param:accountRef}}' } },
+      bb({ accountRef: 'RESOLVED' }),
+    );
+    const parsed = JSON.parse(new TextDecoder().decode(body?.bytes));
+    // JSON.stringify serialises a Date to its ISO string; the helper must not turn it into {}.
+    expect(parsed.when).toBe('2020-01-02T03:04:05.000Z');
+    expect(typeof parsed.when).toBe('string');
+    expect(parsed.name).toBe('RESOLVED');
+  });
+});

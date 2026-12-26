@@ -163,6 +163,177 @@ describe('SkillHarness.create', () => {
     expect(harness.skillManifest.frontmatter.prefetchInputs).toBe(true);
   });
 
+  it('resolves non-sensitive params in the SKILL.md body, never the frontmatter or a secret (Issue #145)', async () => {
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: account-writer',
+        'description: uses {{param:accountRef}}',
+        'prefetchInputs: false',
+        'allowedTools:',
+        '  - read_file',
+        '---',
+        '',
+        '# Role',
+        '',
+        '账号：{{param:accountRef}}',
+        '密钥：{{param:apiKey}}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(workspaceDir, 'input', 'blackboard.json'),
+      JSON.stringify({
+        version: 2,
+        contentHash: 'h',
+        entries: { accountRef: 'MS4wLjABAAAA' },
+        assetUris: {},
+        params: [
+          { key: 'accountRef', secret: false },
+          { key: 'apiKey', secret: true },
+        ],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+        assets: [],
+      }),
+      'utf8',
+    );
+
+    const harness = await SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() });
+
+    expect(harness.systemMessage).toContain('账号：MS4wLjABAAAA');
+    expect(harness.systemMessage).not.toContain('{{param:accountRef}}');
+    // A secret placeholder is never expanded into the prompt.
+    expect(harness.systemMessage).toContain('密钥：{{param:apiKey}}');
+    expect(harness.systemMessage).not.toContain('MY_API_KEY_VALUE');
+    // The frontmatter is parsed before the body and is never interpolated.
+    expect(harness.skillManifest.frontmatter.description).toBe('uses {{param:accountRef}}');
+  });
+
+  it('keeps fenced code examples literal while resolving prose, including inline backticks (Issue #145)', async () => {
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: fence-test',
+        'description: uses {{param:accountRef}}',
+        'prefetchInputs: false',
+        'allowedTools:',
+        '  - read_file',
+        '---',
+        '',
+        '# Role',
+        '',
+        '打开 `{{param:accountRef}}` 主页。',
+        '',
+        '```ts',
+        'const id = "{{param:accountRef}}";',
+        '```',
+        '',
+        '~~~bash',
+        'echo "{{param:accountRef}}"',
+        '~~~',
+        '',
+        '密钥：{{param:apiKey}}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(workspaceDir, 'input', 'blackboard.json'),
+      JSON.stringify({
+        version: 2,
+        contentHash: 'h',
+        entries: { accountRef: 'MS4wLjABAAAA' },
+        assetUris: {},
+        params: [
+          { key: 'accountRef', secret: false },
+          { key: 'apiKey', secret: true },
+        ],
+        secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+        assets: [],
+      }),
+      'utf8',
+    );
+
+    const harness = await SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() });
+
+    // Prose outside a fence is resolved, including a token wrapped in inline single backticks.
+    expect(harness.systemMessage).toContain('打开 `MS4wLjABAAAA` 主页。');
+    // Both fenced examples (```` ``` ```` and `~~~`) are preserved byte-for-byte.
+    expect(harness.systemMessage).toContain('const id = "{{param:accountRef}}";');
+    expect(harness.systemMessage).toContain('echo "{{param:accountRef}}"');
+    const leftover = harness.systemMessage.match(/\{\{param:accountRef\}\}/gu) ?? [];
+    expect(leftover).toHaveLength(2);
+    // A secret placeholder in prose stays literal and never leaks its plaintext.
+    expect(harness.systemMessage).toContain('密钥：{{param:apiKey}}');
+    expect(harness.systemMessage).not.toContain('MY_API_KEY_VALUE');
+    // Frontmatter is never part of the body and is never interpolated.
+    expect(harness.skillManifest.frontmatter.description).toBe('uses {{param:accountRef}}');
+  });
+
+  it('handles fence edge cases: indented, nested-backtick, CRLF and unclosed fences (Issue #145)', async () => {
+    // CRLF line endings on disk, an indented ``` fence, a 4-backtick fence wrapping a 3-backtick
+    // example line, and a final unclosed ~~~ fence.
+    await writeFile(
+      join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: fence-edge',
+        'description: uses {{param:accountRef}}',
+        'prefetchInputs: false',
+        'allowedTools:',
+        '  - read_file',
+        '---',
+        '',
+        '# Role',
+        '',
+        '正文：{{param:accountRef}} 与内联 `{{param:accountRef}}`。',
+        '',
+        '  ```ts',
+        '  const a = "{{param:accountRef}}";',
+        '  ```',
+        '',
+        '````md',
+        '示例包含 ``` 三反引号',
+        '{{param:accountRef}}',
+        '````',
+        '',
+        '~~~',
+        '未闭合 fence：',
+        '{{param:accountRef}}',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(workspaceDir, 'input', 'blackboard.json'),
+      JSON.stringify({
+        version: 2,
+        contentHash: 'h',
+        entries: { accountRef: 'MS4wLjABAAAA' },
+        assetUris: {},
+        params: [{ key: 'accountRef', secret: false }],
+        secretRefs: {},
+        assets: [],
+      }),
+      'utf8',
+    );
+
+    const harness = await SkillHarness.create({ workspaceDir, streamFn: fakeStreamFn() });
+
+    // Prose (plain + inline single backticks) is still resolved over CRLF input.
+    expect(harness.systemMessage).toContain('正文：MS4wLjABAAAA 与内联 `MS4wLjABAAAA`。');
+    // The indented fence and the 4-backtick fence (which contains a 3-backtick example) stay
+    // literal, and the unclosed ~~~ fence keeps its tail literal too: three tokens survive.
+    expect(harness.systemMessage).toContain('const a = "{{param:accountRef}}";');
+    expect(harness.systemMessage).toContain('示例包含 ``` 三反引号');
+    const leftover = harness.systemMessage.match(/\{\{param:accountRef\}\}/gu) ?? [];
+    expect(leftover).toHaveLength(3);
+    expect(harness.skillManifest.frontmatter.description).toBe('uses {{param:accountRef}}');
+  });
+
   it('appends each contributing MCP server instructions to the leading system message', async () => {
     const client = {
       callTool: async () => ({ content: [] }),

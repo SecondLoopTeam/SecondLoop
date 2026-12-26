@@ -84,6 +84,7 @@ import type {
   UndoWorkbenchResponse,
   WorkbenchState,
   SourceInput,
+  BlackboardSnapshot,
 } from '@secondloop/core';
 import {
   MEDIA_EXTENSIONS,
@@ -105,6 +106,8 @@ import {
   resolveRunModels,
   sourceInputAttachments,
   classifyStepFailure,
+  interpolate,
+  secretParamKeys,
 } from '@secondloop/core';
 import type { SandboxResultStatus, SkillRunSignals } from '@secondloop/core';
 import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
@@ -997,7 +1000,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // step ... to run". Materialising them here keeps every execution of the function looking
     // at an identical artifact set.
     try {
-      await seedEntryArtifacts(deps, runId, graphSnapshot);
+      await seedEntryArtifacts(deps, runId, graphSnapshot, draft.blackboard);
 
       await deps.durableRunner.runner.triggerRun({
         runId,
@@ -5241,6 +5244,74 @@ function validateModelOverrides(params: {
 }
 
 /**
+ * Resolve `{{param:key}}` tokens in trusted entry text against the run's frozen blackboard.
+ *
+ * Only explicitly referenced **non-sensitive** parameters are expanded; a secret, missing or
+ * empty value keeps its literal token (`interpolate` yields the token plus a warning), so a
+ * sensitive plaintext can never land in an entry file, its summary or its `inputHash`.
+ */
+function interpolateNonSecretParams(text: string, blackboard: BlackboardSnapshot): string {
+  if (!text.includes('{{')) return text;
+  const normalized = normalizeBlackboard(blackboard);
+  const secretKeys = secretParamKeys(normalized);
+  return interpolate(text, {
+    resolveParam: (key) => {
+      if (secretKeys.has(key)) return undefined;
+      if (!Object.prototype.hasOwnProperty.call(normalized.entries, key)) return undefined;
+      const value = normalized.entries[key];
+      if (typeof value === 'string') return value;
+      if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+      if (value === null || value === undefined) return undefined;
+      return JSON.stringify(value);
+    },
+  }).text;
+}
+
+/**
+ * Recursively resolve non-sensitive `{{param:key}}` tokens in a JSON entry value's string leaves.
+ * Arrays and **plain** objects are rebuilt with the same shape; a non-plain object (e.g. `Date`,
+ * `Map`, a class instance) and every non-string primitive (number/boolean/null/undefined) are
+ * kept untouched so types never drift. A `__proto__` key is written as an own data property
+ * via `Object.defineProperty` (never the prototype setter) so it cannot pollute the rebuilt
+ * object's prototype. Each original string leaf is visited once, so a substituted value that
+ * itself contains `{{param:...}}` is never re-scanned (single-pass, no double interpolation).
+ */
+function interpolateJsonValue(
+  value: unknown,
+  blackboard: BlackboardSnapshot,
+  seen: WeakSet<object> = new WeakSet(),
+): unknown {
+  if (typeof value === 'string') return interpolateNonSecretParams(value, blackboard);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out = value.map((item) => interpolateJsonValue(item, blackboard, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    // Only plain objects (Object.prototype or null prototype) are rebuilt; a Date or other
+    // non-plain object is kept by reference so a later JSON.stringify still sees its real value.
+    if (proto !== Object.prototype && proto !== null) return value;
+    if (seen.has(value)) return value;
+    seen.add(value);
+    const out: Record<string, unknown> = proto === null ? Object.create(null) : {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      Object.defineProperty(out, key, {
+        value: interpolateJsonValue(nested, blackboard, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+/**
  * Turn every entry artifact's `sourceInput` into a stored artifact.
  *
  * An entry artifact is where a run begins: it has no producing step, so its value lives in the
@@ -5255,6 +5326,7 @@ async function seedEntryArtifacts(
   deps: Dependencies,
   runId: string,
   graph: GraphIR,
+  blackboard: BlackboardSnapshot,
 ): Promise<void> {
   const produced = new Set(
     graph.edges
@@ -5269,7 +5341,7 @@ async function seedEntryArtifacts(
     const input = node.sourceInput;
     if (input === undefined) continue;
 
-    const body = await encodeEntryBody(deps, node.dataType.media, input);
+    const body = await encodeEntryBody(deps, node.dataType.media, input, blackboard);
     if (body === null) continue;
 
     const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[body.type]}`;
@@ -5364,6 +5436,7 @@ export async function encodeEntryBody(
   deps: Dependencies,
   type: MediaKind,
   input: SourceInput,
+  blackboard?: BlackboardSnapshot,
 ): Promise<{
   bytes: ArrayBuffer;
   contentType: string;
@@ -5371,12 +5444,20 @@ export async function encodeEntryBody(
   type: MediaKind;
 } | null> {
   const attachments = sourceInputAttachments(input);
+  // Issue #145: resolve non-sensitive `{{param:key}}` tokens in the entry value before it is
+  // stored. A string entry is interpolated directly; a JSON object/array has only its string
+  // leaves interpolated (types preserved, structure intact); numbers/booleans/null are kept as
+  // is. This happens before serialisation, so the resolved value reaches the entry file (e.g.
+  // account.txt), the artifact summary and the content-derived `inputHash` — a changed parameter
+  // therefore misses the cache. Secret params stay literal and never leak.
+  const resolvedValue =
+    blackboard === undefined ? input.value : interpolateJsonValue(input.value, blackboard);
   const inlineText =
-    typeof input.value === 'string'
-      ? input.value
-      : input.value === undefined
+    typeof resolvedValue === 'string'
+      ? resolvedValue
+      : resolvedValue === undefined
         ? ''
-        : JSON.stringify(input.value, null, 2);
+        : JSON.stringify(resolvedValue, null, 2);
   const summary =
     inlineText.trim() !== ''
       ? inlineText.slice(0, 200)

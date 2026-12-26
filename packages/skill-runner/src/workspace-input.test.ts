@@ -34,6 +34,43 @@ const BLACKBOARD = {
   assetUris: {},
 };
 
+// Issue #145 fixtures: textual upstream bodies that carry `{{param:...}}` references.
+const ACCOUNT_BODY = 'account={{param:accountRef}} secret={{param:apiKey}} literal {{foo}}';
+const SINGLE_PASS_BODY = 'value={{param:alias}}';
+const JSON_BODY = JSON.stringify({
+  name: '{{param:accountRef}}',
+  note: 'a "quoted"\nvalue',
+  secret: '{{param:apiKey}}',
+  count: 3,
+  ok: true,
+  nil: null,
+  nested: ['{{param:accountRef}}', 5],
+});
+const PNG_BODY = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff]);
+const PROTO_BODY =
+  '{"__proto__":{"x":"{{param:accountRef}}"},"name":"{{param:accountRef}}","secret":"{{param:apiKey}}"}';
+
+/** A blackboard with one non-sensitive param and one secret parameter. */
+function interpolationBlackboard(
+  entries: Record<string, unknown> = { accountRef: 'MS4wLjABAAAA' },
+): Record<string, unknown> {
+  return {
+    version: 2,
+    contentHash: 'h',
+    entries,
+    assetUris: {},
+    params: [
+      { key: 'accountRef', secret: false },
+      ...Object.keys(entries)
+        .filter((key) => key !== 'accountRef')
+        .map((key) => ({ key, secret: false })),
+      { key: 'apiKey', secret: true },
+    ],
+    secretRefs: { apiKey: { vaultId: 'v', version: 1, filled: true } },
+    assets: [],
+  };
+}
+
 beforeAll(async () => {
   server = createServer((req, res) => {
     const path = req.url ?? '/';
@@ -52,6 +89,31 @@ beforeAll(async () => {
       // Larger than the byte budget the index declares, to prove the cap is enforced.
       res.writeHead(200, { 'content-type': 'text/markdown' });
       res.end(Buffer.alloc(64, 1));
+      return;
+    }
+    if (path === '/files/account.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(ACCOUNT_BODY);
+      return;
+    }
+    if (path === '/files/single-pass.txt') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(SINGLE_PASS_BODY);
+      return;
+    }
+    if (path === '/files/data.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON_BODY);
+      return;
+    }
+    if (path === '/files/proto.json') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(PROTO_BODY);
+      return;
+    }
+    if (path === '/files/photo.png') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end(PNG_BODY);
       return;
     }
     res.writeHead(404);
@@ -412,5 +474,141 @@ describe('renderInputContext (P1-2 input injection)', () => {
       deferred: [],
     };
     expect(await renderInputContext(empty, { inputDir: dir })).toBe('');
+  });
+});
+
+/**
+ * Issue #145: an upstream *text* input file (e.g. account.txt) may reference a shared parameter.
+ * The body landed in `input/upstream/<slot>/` must resolve explicitly referenced non-sensitive
+ * params before the container executor reads it, while secrets and ordinary literals survive.
+ */
+describe('prepareWorkspaceInput upstream text-body interpolation (Issue #145)', () => {
+  function typedEnvelope(
+    artifactId: string,
+    type: ArtifactType,
+    body: Uint8Array | string,
+    downloadUrl: string,
+  ) {
+    const sizeBytes =
+      typeof body === 'string' ? Buffer.byteLength(body, 'utf8') : body.byteLength;
+    return { ...envelope(artifactId, sizeBytes, downloadUrl), type };
+  }
+
+  it('resolves non-sensitive refs in a text body and keeps secret/missing/non-namespaced literals', async () => {
+    await seed({
+      blackboard: interpolationBlackboard(),
+      index: {
+        account: typedEnvelope('account.txt', 'text', ACCOUNT_BODY, `${baseUrl}/files/account.txt`),
+      },
+    });
+
+    const report = await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const text = await readFile(join(inputDir, 'upstream', 'account', 'account.txt'), 'utf8');
+
+    expect(text).toBe('account=MS4wLjABAAAA secret={{param:apiKey}} literal {{foo}}');
+    expect(text).not.toContain('MY_API_KEY_VALUE');
+    expect(text).not.toContain('{{param:accountRef}}');
+    // The reported size reflects the rewritten (resolved) bytes.
+    expect(report.prefetched[0]?.sizeBytes).toBe(Buffer.byteLength(text, 'utf8'));
+  });
+
+  it('never re-scans a substituted value (single pass, no secret leak)', async () => {
+    await seed({
+      // The non-sensitive alias expands to a token that names the secret.
+      blackboard: interpolationBlackboard({ accountRef: 'ignored', alias: '{{param:apiKey}}' }),
+      index: {
+        alias: typedEnvelope('single-pass.txt', 'text', SINGLE_PASS_BODY, `${baseUrl}/files/single-pass.txt`),
+      },
+    });
+
+    await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const text = await readFile(join(inputDir, 'upstream', 'alias', 'alias.txt'), 'utf8');
+
+    // The inserted `{{param:apiKey}}` is NOT expanded on the second pass, so no plaintext leaks.
+    expect(text).toBe('value={{param:apiKey}}');
+    expect(text).not.toContain('MY_API_KEY_VALUE');
+  });
+
+  it('interpolates JSON string leaves only, preserving structure, quotes and scalar types', async () => {
+    await seed({
+      blackboard: interpolationBlackboard(),
+      index: {
+        data: typedEnvelope('data.json', 'json', JSON_BODY, `${baseUrl}/files/data.json`),
+      },
+    });
+
+    await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const raw = await readFile(join(inputDir, 'upstream', 'data', 'data.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+
+    expect(parsed).toEqual({
+      name: 'MS4wLjABAAAA',
+      note: 'a "quoted"\nvalue',
+      secret: '{{param:apiKey}}',
+      count: 3,
+      ok: true,
+      nil: null,
+      nested: ['MS4wLjABAAAA', 5],
+    });
+    expect(typeof parsed.count).toBe('number');
+    expect(parsed.ok).toBe(true);
+    expect(parsed.nil).toBeNull();
+    expect(Array.isArray(parsed.nested)).toBe(true);
+  });
+
+  it('never touches a binary (image) upstream body byte-for-byte', async () => {
+    await seed({
+      blackboard: interpolationBlackboard(),
+      index: {
+        photo: typedEnvelope('photo.png', 'image', PNG_BODY, `${baseUrl}/files/photo.png`),
+      },
+    });
+
+    await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const bytes = await readFile(join(inputDir, 'upstream', 'photo', 'photo.png'));
+
+    expect(bytes.equals(PNG_BODY)).toBe(true);
+  });
+
+  it('syncs the resolved byte length back into input/index.json (summary/inputHash untouched)', async () => {
+    await seed({
+      blackboard: interpolationBlackboard(),
+      index: {
+        account: typedEnvelope('account.txt', 'text', ACCOUNT_BODY, `${baseUrl}/files/account.txt`),
+      },
+    });
+
+    const report = await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const text = await readFile(join(inputDir, 'upstream', 'account', 'account.txt'), 'utf8');
+    const index = JSON.parse(await readFile(join(inputDir, 'index.json'), 'utf8'));
+
+    const resolvedLength = Buffer.byteLength(text, 'utf8');
+    expect(resolvedLength).not.toBe(Buffer.byteLength(ACCOUNT_BODY, 'utf8'));
+    expect(index.account.sizeBytes).toBe(resolvedLength);
+    expect(report.prefetched[0]?.sizeBytes).toBe(resolvedLength);
+    // Other metadata is preserved verbatim.
+    expect(index.account.summary).toBe('summary of account.txt');
+    expect(index.account.inputHash).toBe('sha256:deadbeef');
+  });
+
+  it('preserves a __proto__ own property from a JSON body without prototype pollution', async () => {
+    await seed({
+      blackboard: interpolationBlackboard(),
+      index: {
+        proto: typedEnvelope('proto.json', 'json', PROTO_BODY, `${baseUrl}/files/proto.json`),
+      },
+    });
+
+    await prepareWorkspaceInput({ inputDir, manifest: frontmatter() });
+    const parsed = JSON.parse(
+      await readFile(join(inputDir, 'upstream', 'proto', 'proto.json'), 'utf8'),
+    );
+
+    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(true);
+    expect(parsed['__proto__']).toEqual({ x: 'MS4wLjABAAAA' });
+    expect(parsed.name).toBe('MS4wLjABAAAA');
+    expect(parsed.secret).toBe('{{param:apiKey}}');
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
   });
 });
