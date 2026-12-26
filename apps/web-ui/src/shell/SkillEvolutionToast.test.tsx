@@ -222,7 +222,7 @@ describe('SkillEvolutionToast (Issue #68 E1)', () => {
 
 
 describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
-  it('renders a persistent role=alert with red accent, badge, reason and both actions', () => {
+  it('renders a persistent role=alert with red accent, concise rollback sentence and one reason action', () => {
     const html = renderToStaticMarkup(
       <SkillEvolutionToast
         stepName="清洗商品数据"
@@ -238,29 +238,28 @@ describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
     expect(html).toContain('role="alert"');
     expect(html).toContain('data-evolution-toast-variant="rolled_back"');
     expect(html).toContain('自动回滚 · 需确认');
-    expect(html).toContain('步骤「清洗商品数据」触发自动回滚：连续失败 3 次，已恢复至稳定版 v1.4');
+    expect(html).toContain('已自动回滚：步骤「清洗商品数据」已恢复至稳定版 v1.4');
+    expect(html).not.toContain('连续失败 3 次');
     expect(html).toContain('border-l-2');
     expect(html).toContain('border-l-danger');
-    expect(html).toContain('data-evolution-toast-action="view-baseline"');
-    expect(html).toContain('查看基线对比');
-    expect(html).toContain('data-evolution-toast-action="view-version-records"');
-    expect(html).toContain('查看版本记录');
+    expect(html).toContain('data-evolution-toast-action="view-reason"');
+    expect(html).toContain('查看原因');
+    expect(html).not.toContain('查看基线对比');
+    expect(html).not.toContain('查看版本记录');
     expect(html).not.toContain('一键恢复');
   });
 
   it('never auto-dismisses and waits for the close/action buttons', async () => {
     vi.useFakeTimers();
     const onClose = vi.fn();
-    const onViewBaseline = vi.fn();
-    const onViewVersionRecords = vi.fn();
+    const onViewReason = vi.fn();
     const { container, unmount } = await mount(
       <SkillEvolutionToast
         stepName="清洗商品数据"
         variant="rolled_back"
         restoredVersionLabel="v1.4"
         onViewDiff={() => undefined}
-        onViewBaseline={onViewBaseline}
-        onViewVersionRecords={onViewVersionRecords}
+        onViewReason={onViewReason}
         onClose={onClose}
       />,
     );
@@ -271,14 +270,10 @@ describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
 
     await act(async () => {
       container
-        .querySelector<HTMLButtonElement>('[data-evolution-toast-action="view-baseline"]')
-        ?.click();
-      container
-        .querySelector<HTMLButtonElement>('[data-evolution-toast-action="view-version-records"]')
+        .querySelector<HTMLButtonElement>('[data-evolution-toast-action="view-reason"]')
         ?.click();
     });
-    expect(onViewBaseline).toHaveBeenCalledTimes(1);
-    expect(onViewVersionRecords).toHaveBeenCalledTimes(1);
+    expect(onViewReason).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       container.querySelector<HTMLButtonElement>('button[aria-label="关闭自动回滚提醒"]')?.click();

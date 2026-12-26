@@ -1,19 +1,28 @@
 {
   "targetType": "web",
   "name": "p15-artifact-card-actions",
-  "description": "P1.5 改稿文案卡的悬浮操作条与多候选图片卡的比稿入口：选中 p15-manual 的手动改稿文案卡后，断言悬浮条出现「复制文案 / 对比 AI 原稿 / 恢复 AI 原稿」与页脚「已手动改稿」徽标；切到 p15-branches，断言两张同生产者候选图片卡都给出「并排比稿 (2 方案)」与「替换本地图」。仅选中卡片，不打开审校弹窗、不写草稿。前置：node .ux-audit/p15-fixtures.mjs seed；1280/1440 × 明暗双主题均可跑（本剧本末尾演示暗色与 1440）。",
+  "description": "P1.5 改稿文案卡的悬浮操作条与多候选图片卡的比稿入口：先切到 p15-manual 第 1 次夹具 Run（Issue #122 起首开停留在草稿），断言悬浮条「复制文案」与页脚「已手动改稿」；Issue #134 把「对比/恢复 AI 原稿」收进「更多 ⋯」与全屏审校弹窗，故打开审校弹窗断言两枚按钮。切到 p15-branches，断言两张同生产者候选图片卡都给出「并排比稿 (2 方案)」与「替换本地图」。只读断言，不写草稿。前置：node .ux-audit/p15-fixtures.mjs seed；1280/1440 × 明暗双主题均可跑（本剧本末尾演示暗色与 1440）。",
   "steps": [
     { "name": "desktop-1280", "action": "viewport", "viewport": { "width": 1280, "height": 900 } },
     { "name": "open-manual", "action": "goto", "url": "{{baseUrl}}/?graph=p15-manual" },
     { "name": "manual-settle", "action": "wait", "ms": 2600 },
     { "name": "manual-name", "action": "assert", "expect": { "text": "P1.5 验收 · 手动改稿" } },
 
-    { "name": "select-note-card", "action": "click", "target": "[data-node-id=\"p15m-note\"] h3" },
-    { "name": "note-select-settle", "action": "wait", "ms": 500 },
+    { "name": "open-run-history", "action": "click", "target": "[data-run-menu-trigger=\"true\"]" },
+    { "name": "run-history-settle", "action": "wait", "ms": 400 },
+    { "name": "select-run-1", "action": "click", "target": "[data-run-locked] > div > button >> nth=0" },
+    { "name": "run-select-settle", "action": "wait", "ms": 1200 },
+    { "name": "manual-badge", "action": "assert", "expect": { "text": "已手动改稿" } },
+
+    { "name": "hover-note-card", "action": "hover", "target": "[data-node-id=\"p15m-note\"]" },
+    { "name": "hover-settle", "action": "wait", "ms": 400 },
     { "name": "action-copy", "action": "assert", "expect": { "text": "复制文案" } },
+    { "name": "open-review", "action": "click", "target": "全屏审校" },
+    { "name": "review-settle", "action": "wait", "ms": 600 },
     { "name": "action-compare", "action": "assert", "expect": { "text": "对比 AI 原稿" } },
     { "name": "action-restore", "action": "assert", "expect": { "text": "恢复 AI 原稿" } },
-    { "name": "manual-badge", "action": "assert", "expect": { "text": "已手动改稿" } },
+    { "name": "close-review", "action": "press", "key": "Escape" },
+    { "name": "close-review-settle", "action": "wait", "ms": 400 },
 
     { "name": "open-branches", "action": "goto", "url": "{{baseUrl}}/?graph=p15-branches" },
     { "name": "branches-settle", "action": "wait", "ms": 2600 },

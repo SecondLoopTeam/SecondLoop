@@ -87,3 +87,32 @@ describe('TopBar merged pending entry', () => {
     expect(html).not.toContain('data-pending-review-entry');
   });
 });
+describe('TopBar narrow-viewport avoidance (Issue #136)', () => {
+  it('scrolls the secondary cluster horizontally instead of clipping the header', () => {
+    const html = renderToStaticMarkup(
+      <TopBar
+        {...props({
+          warnings: 2,
+          errors: 1,
+          deliverableCount: 3,
+          evolutionUnreadCount: 2,
+          evolutionRunning: true,
+        })}
+      />,
+    );
+    expect(html).not.toContain('lg:overflow-hidden');
+    expect(html).toContain('min-w-0 flex-wrap items-center justify-end gap-1.5 overflow-x-auto');
+    expect(html).toContain('md:ml-auto md:w-auto md:flex-nowrap md:shrink');
+  });
+
+  it('collapses secondary action labels below 1440 while keeping the run label and aria labels', () => {
+    const html = renderToStaticMarkup(
+      <TopBar {...props({ deliverableCount: 4, evolutionUnreadCount: 1 })} />,
+    );
+    expect(html).toMatch(/class="hidden min-\[1440px\]:inline">技能优化动态<\/span>/u);
+    expect(html).toMatch(/class="hidden min-\[1440px\]:inline">整理画布<\/span>/u);
+    expect(html).toMatch(/class="hidden min-\[1440px\]:inline">交付物 \(/u);
+    expect(html).toContain('aria-label="交付物清单，共 4 个"');
+    expect(html).toContain('第 2 次');
+  });
+});

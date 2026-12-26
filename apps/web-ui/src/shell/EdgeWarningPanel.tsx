@@ -69,14 +69,14 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
     <aside
       role="dialog"
       aria-label="连线告警"
-      className="w-[300px] rounded-xl border border-warning/40 bg-surface-raised shadow-lg"
+      className="w-[300px] max-w-full rounded-xl border border-warning/40 bg-surface-raised shadow-lg"
     >
       <header className="flex items-start justify-between gap-2 border-b border-border/60 px-3 py-2">
-        <div className="flex items-start gap-1.5">
+        <div className="flex min-w-0 flex-1 items-start gap-1.5">
           <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-warning" />
           <div className="min-w-0">
             <h2 className="font-label-md text-label-md text-text-primary">连线告警</h2>
-            <p className="mt-0.5 font-body-sm text-body-sm leading-snug text-text-secondary">
+            <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
               {link.message}
             </p>
           </div>
@@ -99,8 +99,8 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
             onClick={props.onOpenAlignment}
             className="flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
           >
-            <Icon name="auto_fix_high" size={14} />
-            <span className="truncate">上下游联动对齐</span>
+            <Icon name="auto_fix_high" size={14} className="shrink-0" />
+            <span className="min-w-0 break-words text-left">上下游联动对齐</span>
           </button>
         )}
         {ordered.map((action) => {
@@ -115,12 +115,12 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
               onClick={() => props.onAction(action)}
               className={
                 destructive
-                  ? 'flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5 text-left font-label-md text-label-md text-danger hover:bg-danger-soft/60 disabled:opacity-40'
+                  ? 'flex items-center gap-1.5 rounded-lg border border-danger/30 bg-danger-soft/30 px-2 py-1.5 text-left font-label-md text-label-md text-danger-ink hover:bg-danger-soft/60 disabled:opacity-40'
                   : 'flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-left font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40'
               }
             >
-              <Icon name={iconFor(action.kind)} size={14} />
-              <span className="truncate">{label}</span>
+              <Icon name={iconFor(action.kind)} size={14} className="shrink-0" />
+              <span className="min-w-0 break-words text-left">{label}</span>
             </button>
           );
         })}
@@ -130,8 +130,8 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
           onClick={() => props.onAskAgent(repairInstruction)}
           className="flex items-center gap-1.5 rounded-lg bg-accent-solid px-2 py-1.5 text-left font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
         >
-          <Icon name="auto_fix_high" size={14} />
-          <span className="truncate">交给助手修复</span>
+          <Icon name="auto_fix_high" size={14} className="shrink-0" />
+          <span className="min-w-0 break-words text-left">交给助手修复</span>
         </button>
       </div>
     </aside>

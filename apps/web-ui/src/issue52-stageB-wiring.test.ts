@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
  */
 
 const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const topRail = readFileSync(new URL('./shell/CanvasTopRail.tsx', import.meta.url), 'utf8');
 const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8');
 const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
 const panel = readFileSync(new URL('./shell/NodeConcurrencyPanel.tsx', import.meta.url), 'utf8');
@@ -321,8 +322,9 @@ describe('trial-run three tiers + freeze list', () => {
 describe('stage A P2 cleanups', () => {
   it('dedupes the snapshot banner and drives the running notice from the overlay', () => {
     // The single read-only banner copy + prominent exit button (Issue #122 review P2-1).
-    expect(app).toMatch(/<span className="min-w-0 truncate">正在查看历史运行快照（只读）<\/span>/u);
-    expect(app).toContain('返回编辑草稿');
+    expect(topRail).toMatch(/min-w-0 break-words[^>]*>\{snapshotText\}/u);
+    expect(topRail).toContain('返回编辑草稿');
+    expect(app).toContain('viewingSnapshot={viewingSnapshot}');
     expect(app).not.toContain('正在查看历史运行快照 · 切回编辑草稿');
     // The old separate draft-isolation banner is gone (review P1-5); the running-run hint is
     // driven solely by `overlay.showRunningNotice` with the spec copy.

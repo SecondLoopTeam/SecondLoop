@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
  */
 
 const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const topRail = readFileSync(new URL('./shell/CanvasTopRail.tsx', import.meta.url), 'utf8');
 const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
 const stepCard = readFileSync(
   new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
@@ -30,8 +31,9 @@ describe('mode is derived from the URL, not from topology', () => {
 
   it('banners are driven by historyMode', () => {
     // The read-only banner condition is the mode, so a same-topology run still shows it.
-    expect(app).toContain('data-snapshot-banner="true"');
-    expect(app).toMatch(/\{viewingSnapshot \? \(/u);
+    expect(topRail).toContain('data-snapshot-banner="true"');
+    expect(topRail).toMatch(/\{props\.viewingSnapshot \? \(/u);
+    expect(app).toContain('viewingSnapshot={viewingSnapshot}');
   });
 });
 
@@ -78,7 +80,8 @@ describe('entry / exit navigation is atomic and routed', () => {
     expect(app).toMatch(/viewMode\.returnToDraft\(activeGraphIdRef\.current\)/u);
     expect(app).toMatch(/handleReturnToDraft[\s\S]*?workbench[\s\S]*?\.reload\(\)[\s\S]*?resetPreviewFromWorkbench/u);
     // Both exit affordances (top banner + drawer button) call it.
-    expect(app).toContain('onClick={() => handleReturnToDraft()}');
+    expect(app).toContain('onReturnToDraft={() => handleReturnToDraft()}');
+    expect(topRail).toContain('onClick={() => props.onReturnToDraft()}');
     expect(app).toContain('onExitSnapshot={() => handleReturnToDraft()}');
     expect(drawer).toContain('onExitSnapshot');
   });

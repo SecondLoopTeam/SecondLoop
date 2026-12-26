@@ -412,7 +412,7 @@ describe('LinkedApplyToast — actions and copy', () => {
       />,
     );
     expect(html).toContain('data-linked-apply-toast="true"');
-    expect(html).toContain('已自动联动更新 1 个产物、1 个下游步骤');
+    expect(html).toContain('已联动更新 1 个产物、1 个步骤');
     expect(html).toContain('含脚本更新');
     expect(html).toContain('data-linked-toast-action="view-changes"');
     expect(html).toContain('data-linked-toast-action="rerun-downstream"');
@@ -425,7 +425,7 @@ describe('LinkedApplyToast — actions and copy', () => {
       <FieldSyncToast artifactLabels={['点赞数报告']} onUndo={() => undefined} onClose={() => undefined} />,
     );
     expect(html).toContain('data-field-sync-toast="true"');
-    expect(html).toContain('已同步字段声明至产物「点赞数报告」');
+    expect(html).toContain('已同步 1 个产物的字段声明');
     expect(html).toContain('data-field-sync-toast-action="undo"');
   });
 

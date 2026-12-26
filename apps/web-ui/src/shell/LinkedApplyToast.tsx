@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
+import { usePausableDismissTimer } from './NotificationQueue.js';
 
 /**
  * Issue #83 1B/2A: the top-right, action-bearing light toast.
@@ -23,59 +23,40 @@ interface ActionToastShellProps {
 
 function ActionToastShell(props: ActionToastShellProps) {
   const dismissMs = props.autoDismissMs ?? LINKED_APPLY_TOAST_AUTO_DISMISS_MS;
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const remainingRef = useRef(dismissMs);
-  const startedAtRef = useRef(0);
-  const onCloseRef = useRef(props.onClose);
-  onCloseRef.current = props.onClose;
-
-  const clear = (): void => {
-    if (timerRef.current !== null) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-  const start = (): void => {
-    clear();
-    startedAtRef.current = Date.now();
-    timerRef.current = setTimeout(() => onCloseRef.current(), remainingRef.current);
-  };
-
-  useEffect(() => {
-    remainingRef.current = dismissMs;
-    start();
-    return clear;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.restartKey]);
+  const timer = usePausableDismissTimer({
+    durationMs: dismissMs,
+    restartKey: props.restartKey,
+    enabled: true,
+    onExpire: props.onClose,
+  });
 
   return (
     <div
-      className="pointer-events-none absolute right-4 top-4 z-30"
+      className="pointer-events-none max-w-full"
       data-linked-apply-toast={props.variant === 'linked' ? 'true' : undefined}
       data-field-sync-toast={props.variant === 'field-sync' ? 'true' : undefined}
       role="status"
     >
       <div
-        className="pointer-events-auto flex max-w-[600px] items-center gap-2 rounded-lg border border-success/40 bg-surface px-3 py-2 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
-        onMouseEnter={() => {
-          remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
-          clear();
-        }}
-        onMouseLeave={() => start()}
+        className="pointer-events-auto flex w-full max-w-[min(320px,calc(100vw-2rem))] min-w-0 flex-col gap-2 rounded-lg border border-success/40 bg-surface px-3 py-2 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
+        onMouseEnter={timer.onMouseEnter}
+        onMouseLeave={timer.onMouseLeave}
       >
-        <Icon name="check_circle" size={16} className="shrink-0 text-success" />
-        <span className="min-w-0 truncate font-body-sm text-body-sm text-text-primary">
-          {props.children}
-        </span>
-        <div className="flex shrink-0 items-center gap-1.5">{props.actions}</div>
-        <button
-          type="button"
-          onClick={props.onClose}
-          aria-label="关闭提示"
-          className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
-        >
-          <Icon name="close" size={14} />
-        </button>
+        <div className="flex min-w-0 items-start gap-2">
+          <Icon name="check_circle" size={16} className="mt-0.5 shrink-0 text-success" />
+          <span className="min-w-0 flex-1 break-words font-body-sm text-body-sm text-text-primary">
+            {props.children}
+          </span>
+          <button
+            type="button"
+            onClick={props.onClose}
+            aria-label="关闭提示"
+            className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary"
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-1.5">{props.actions}</div>
       </div>
     </div>
   );
@@ -133,12 +114,14 @@ export function LinkedApplyToast(props: LinkedApplyToastProps) {
         </>
       }
     >
-      已自动联动更新 {props.artifactCount} 个产物、{props.stepCount} 个下游步骤{scriptSuffix}
+      已联动更新 {props.artifactCount} 个产物、{props.stepCount} 个步骤{scriptSuffix}
     </ActionToastShell>
   );
 }
 
 export interface FieldSyncToastProps {
+  /** Monotonic event id from the caller; a new id restarts the countdown even for same-shape batches. */
+  eventId?: number | string;
   /** Artifact labels whose declarations were auto-filled. */
   artifactLabels: string[];
   onUndo(): void;
@@ -148,11 +131,16 @@ export interface FieldSyncToastProps {
 
 /** The deterministic (0-LLM) field-sync toast for a manual output-field save. */
 export function FieldSyncToast(props: FieldSyncToastProps) {
-  const names = props.artifactLabels.join('、');
+  const restartKey =
+    props.eventId !== undefined
+      ? `event:${String(props.eventId)}`
+      : `${String(props.artifactLabels.length)}:${props.artifactLabels[0] ?? ''}:${
+          props.artifactLabels[props.artifactLabels.length - 1] ?? ''
+        }`;
   return (
     <ActionToastShell
       variant="field-sync"
-      restartKey={names}
+      restartKey={restartKey}
       {...(props.autoDismissMs === undefined ? {} : { autoDismissMs: props.autoDismissMs })}
       onClose={props.onClose}
       actions={
@@ -166,7 +154,7 @@ export function FieldSyncToast(props: FieldSyncToastProps) {
         </button>
       }
     >
-      已同步字段声明至产物「{names}」
+      已同步 {props.artifactLabels.length} 个产物的字段声明
     </ActionToastShell>
   );
 }

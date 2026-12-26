@@ -13,7 +13,7 @@ import type {
   SkillSummary,
   StepNode,
 } from '@secondloop/core';
-import type { BrokenLink, LinkingAction, SkillOption } from '@secondloop/ui-canvas';
+import type { BrokenLink, LinkingAction, NodeStream, SkillOption } from '@secondloop/ui-canvas';
 import { NodeDetailDrawer } from './NodeDetailDrawer.js';
 import type { NodeDetailDrawerProps, DrawerTab } from './NodeDetailDrawer.js';
 import { EdgeWarningPanel } from './EdgeWarningPanel.js';
@@ -501,6 +501,24 @@ describe('edge warning panel', () => {
       expect(html).not.toContain(dead);
     }
   });
+
+  it('gives the header text a min-w-0 flex child so long warnings cannot push the close button out', async () => {
+    const container = await mount(
+      <EdgeWarningPanel
+        link={{ ...link(), message: '字段名'.repeat(80) }}
+        onAction={noop}
+        onAskAgent={noop}
+        onClose={noop}
+      />,
+    );
+    const header = container.querySelector('[role="dialog"] header');
+    const textColumn = header?.firstElementChild;
+    expect(textColumn?.className).toContain('min-w-0');
+    expect(textColumn?.className).toContain('flex-1');
+    expect(textColumn?.querySelector('p')?.className).toContain('break-words');
+    const close = header?.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    expect(close?.className).toContain('shrink-0');
+  });
 });
 
 describe('node switching distinctness', () => {
@@ -603,6 +621,23 @@ describe('single-step AI edit entries & runtime 临时纠偏 (Issue #82 WP2B)', 
     setInputValue(input, '这次只把语气调轻松');
     clickButton(container, '发送纠偏');
     expect(onRuntimeSteer).toHaveBeenCalledWith('step-1', '这次只把语气调轻松');
+  });
+
+  it('keeps the send-correction button on one line without overflowing its input row', async () => {
+    const container = await mount(
+      <NodeDetailDrawer
+        {...baseProps(step(), 'overview')}
+        run={{ ...runView(), status: 'running' }}
+        onRuntimeSteer={() => undefined}
+      />,
+    );
+    const input = container.querySelector<HTMLInputElement>('[data-runtime-steer="true"] input');
+    const button = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (candidate) => candidate.textContent?.trim() === '发送纠偏',
+    );
+    expect(input?.className).toContain('min-w-0');
+    expect(button?.className).toContain('whitespace-nowrap');
+    expect(button?.className).toContain('shrink-0');
   });
 });
 
@@ -1544,5 +1579,158 @@ describe('read-only history replay (Issue #122 review P0-1)', () => {
     const downstream = buttonByText(container, '重跑下游');
     expect(single?.disabled).toBe(true);
     expect(downstream?.disabled).toBe(true);
+  });
+});
+
+describe('drawer alignment and interruption entries (Issue #136)', () => {
+  function alignmentGraph(): GraphIR {
+    const base = graph();
+    return {
+      ...base,
+      nodes: base.nodes.map((node) => {
+        if (node.id === 'step-1' && node.nodeType === 'step') {
+          return {
+            ...node,
+            outputs: [
+              {
+                slot: 'out',
+                label: 'out',
+                required: true,
+                dataType: {
+                  media: 'json',
+                  cardinality: 'single',
+                  requiredFields: { title: 'string', 'videos[].likes': 'number' },
+                },
+              },
+            ],
+          };
+        }
+        if (node.id === 'art-1' && node.nodeType === 'artifact') {
+          return { ...node, dataType: { media: 'json', cardinality: 'single' } };
+        }
+        return node;
+      }),
+    };
+  }
+
+  it('renders the alignment entry for the focused artifact and calls onOpenAlignment', async () => {
+    const onOpenAlignment = vi.fn();
+    const props = {
+      ...baseProps(artifact()),
+      graph: alignmentGraph(),
+      onOpenAlignment,
+    };
+    const html = renderToStaticMarkup(<NodeDetailDrawer {...props} />);
+    expect(html).toContain('data-drawer-alignment-entry="true"');
+    expect(html).toContain('上下游联动对齐');
+    expect(html).toContain('产物「小红书首图文案」尚未同步');
+    expect(html).toContain('title、videos[].likes');
+
+    const container = await mount(<NodeDetailDrawer {...props} />);
+    const button = container.querySelector<HTMLButtonElement>('[data-drawer-alignment-action="true"]');
+    expect(button).not.toBeNull();
+    act(() => {
+      button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenAlignment).toHaveBeenCalledWith('art-1');
+  });
+
+  it('hides the alignment entry when the callback is absent or the graph is aligned', () => {
+    expect(render(artifact())).not.toContain('data-drawer-alignment-entry');
+    expect(
+      renderToStaticMarkup(
+        <NodeDetailDrawer
+          {...baseProps(artifact())}
+          graph={alignmentGraph()}
+          onOpenAlignment={() => undefined}
+        />,
+      ),
+    ).toContain('data-drawer-alignment-entry="true"');
+    expect(
+      renderToStaticMarkup(
+        <NodeDetailDrawer
+          {...baseProps(artifact())}
+          onOpenAlignment={() => undefined}
+        />,
+      ),
+    ).not.toContain('data-drawer-alignment-entry');
+  });
+
+  it('renders local_network_access and sensitive_action interruption entries and forwards the checkpoint', async () => {
+    const checkpoint: NonNullable<NodeStream['checkpoint']> = {
+      checkpointKind: 'local_network_access',
+      reason: '需要访问局域网内的打印机服务：' + '很长的说明'.repeat(12),
+      browserSessionId: 'sess-1',
+    };
+    const stream: NodeStream = {
+      attempt: 1,
+      text: '',
+      tools: [],
+      waiting: true,
+      lastSeq: 1,
+      fromCache: false,
+      edited: false,
+      checkpoint,
+    };
+    const onOpenInterruption = vi.fn();
+    const props = {
+      ...baseProps(step()),
+      streams: { 'step-1': stream },
+      onOpenInterruption,
+    };
+    const html = renderToStaticMarkup(<NodeDetailDrawer {...props} />);
+    expect(html).toContain('data-drawer-interruption-entry="true"');
+    expect(html).toContain('需要本地地址授权');
+    expect(html).toContain('处理授权');
+    expect(html).toContain('break-words');
+
+    const container = await mount(<NodeDetailDrawer {...props} />);
+    const button = container.querySelector<HTMLButtonElement>(
+      '[data-drawer-interruption-action="true"]',
+    );
+    act(() => {
+      button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenInterruption).toHaveBeenCalledWith('step-1', checkpoint);
+
+    const sensitive = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...baseProps(step())}
+        streams={{
+          'step-1': {
+            ...stream,
+            checkpoint: {
+              checkpointKind: 'sensitive_action',
+              action: '提交订单并扣款',
+            },
+          },
+        }}
+        onOpenInterruption={() => undefined}
+      />,
+    );
+    expect(sensitive).toContain('需要确认高危操作');
+    expect(sensitive).toContain('提交订单并扣款');
+    expect(sensitive).toContain('确认操作');
+  });
+
+  it('wraps long error and failure copy in the drawer', () => {
+    const props = baseProps(step());
+    const html = renderToStaticMarkup(
+      <NodeDetailDrawer
+        {...props}
+        run={{
+          ...props.run!,
+          nodes: [
+            {
+              nodeId: 'step-1',
+              state: 'failed',
+              attempt: 1,
+              error: '技能执行失败：' + '非常长的错误原因'.repeat(20),
+            },
+          ],
+        }}
+      />,
+    );
+    expect(html).toContain('break-words font-body-sm text-body-sm leading-relaxed text-danger-ink');
   });
 });

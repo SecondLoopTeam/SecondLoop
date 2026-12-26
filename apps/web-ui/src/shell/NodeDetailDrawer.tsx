@@ -55,6 +55,7 @@ import { FailureRelayPanel } from './FailureRelayPanel.js';
 import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
 import type { HotInheritView } from './NodeConcurrencyPanel.js';
 import { SkillEvolutionPanel } from './SkillEvolutionPanel.js';
+import { alignmentItemSentence, buildAlignmentItems } from './step-edit-alignment.js';
 import { PortFieldsEditor } from './PortFieldsEditor.js';
 import {
   ENTRY_BIG_EDITOR_ESCAPE_SCOPE,
@@ -143,6 +144,10 @@ export interface NodeDetailDrawerProps {
   onOpenLiveWatch?(nodeId: string, sessionId: string): void;
   /** Opens the 2A decision window for a `stalled` / `operator_takeover` checkpoint. */
   onOpenStalled?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
+  /** Opens the unified right-hand 「上下游联动对齐」 drawer for this node's field gap. */
+  onOpenAlignment?(nodeId: string): void;
+  /** Opens the authorization / confirmation dialog for a browser interruption checkpoint. */
+  onOpenInterruption?(nodeId: string, checkpoint: NonNullable<NodeStream['checkpoint']>): void;
   /** Direct shortcut to the model / provider settings dialog, when the shell offers one. */
   onOpenSettings?(): void;
   onCreateProfile(): void;
@@ -409,6 +414,56 @@ function SecretReferenceHint(props: {
         此步骤引用了敏感共享参数（{[...hits].join('、')}）。运行时将以受控方式解析并全程脱敏；请确认确有必要引用，避免把密钥暴露给无关步骤。
       </span>
     </p>
+  );
+}
+
+/**
+ * The drawer's entry to the unified 「上下游联动对齐」 view (Issue #136).
+ *
+ * The card's compact field-gap strip is the fast path; this is the complete one, naming
+ * every missing field for the focused node so the entry survives after the card sheds detail.
+ */
+function AlignmentEntryCard(props: {
+  graph: GraphIR;
+  nodeId: string;
+  readOnly?: boolean;
+  onOpenAlignment?(nodeId: string): void;
+}) {
+  const items = useMemo(
+    () => buildAlignmentItems(props.graph).filter((item) => item.focusNodeId === props.nodeId),
+    [props.graph, props.nodeId],
+  );
+  if (props.onOpenAlignment === undefined || items.length === 0) return null;
+  return (
+    <div
+      data-drawer-alignment-entry="true"
+      className="space-y-2 rounded-xl border border-warning/40 bg-warning-soft/50 p-space-md"
+    >
+      <div className="flex items-center gap-1.5 font-label-md text-label-md text-warning-ink">
+        <Icon name="warning" size={15} className="shrink-0" />
+        字段缺口
+      </div>
+      <ul className="space-y-1">
+        {items.map((item) => (
+          <li
+            key={item.key}
+            className="break-words font-body-sm text-body-sm leading-snug text-warning-ink"
+          >
+            {alignmentItemSentence(item)}
+          </li>
+        ))}
+      </ul>
+      <button
+        type="button"
+        data-drawer-alignment-action="true"
+        disabled={props.readOnly === true}
+        title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
+        onClick={() => props.onOpenAlignment?.(props.nodeId)}
+        className={`${PRIMARY_BTN} w-full`}
+      >
+        上下游联动对齐
+      </button>
+    </div>
   );
 }
 
@@ -726,6 +781,15 @@ function StepOverview(
       </p>
       <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
 
+      <AlignmentEntryCard
+        graph={graph}
+        nodeId={node.id}
+        readOnly={props.readOnly === true}
+        {...(props.onOpenAlignment === undefined
+          ? {}
+          : { onOpenAlignment: props.onOpenAlignment })}
+      />
+
       {concurrencyLane === undefined ? null : (
         <ConcurrencyStepPanel
           graph={graph}
@@ -820,6 +884,58 @@ function StepOverview(
         </div>
       ) : null}
 
+      {stream?.checkpoint?.checkpointKind === 'local_network_access' ||
+      stream?.checkpoint?.checkpointKind === 'sensitive_action' ? (
+        (() => {
+          const checkpoint = stream.checkpoint;
+          const localAccess = checkpoint.checkpointKind === 'local_network_access';
+          const origin =
+            checkpoint.origin ??
+            (checkpoint.host === undefined
+              ? undefined
+              : `${checkpoint.protocol ?? 'http:'}//${checkpoint.host}${
+                  checkpoint.port === undefined ? '' : `:${String(checkpoint.port)}`
+                }`);
+          const detail = localAccess
+            ? (checkpoint.reason ?? (origin === undefined ? undefined : `目标地址：${origin}`))
+            : (checkpoint.action ?? checkpoint.reason ?? checkpoint.intent);
+          return (
+            <div
+              data-drawer-interruption-entry="true"
+              className="space-y-2 rounded-xl border border-warning/50 bg-warning-soft/60 p-space-md"
+            >
+              <div className="flex items-center gap-1.5 font-label-md text-label-md text-warning-ink">
+                <Icon name="warning" size={15} className="shrink-0" />
+                {localAccess ? '需要本地地址授权' : '需要确认高危操作'}
+              </div>
+              <p className="break-words font-body-sm text-body-sm leading-snug text-text-secondary">
+                {detail ??
+                  (localAccess
+                    ? '该步骤需要访问本地地址，授权后才能继续。'
+                    : '该步骤即将执行不可撤销的操作，确认后才能继续。')}
+              </p>
+              {props.onOpenInterruption === undefined ? null : (
+                <button
+                  type="button"
+                  data-drawer-interruption-action="true"
+                  disabled={props.readOnly === true}
+                  title={props.readOnly === true ? '请先返回编辑草稿' : undefined}
+                  onClick={() =>
+                    props.onOpenInterruption?.(
+                      node.id,
+                      checkpoint as NonNullable<NodeStream['checkpoint']>,
+                    )
+                  }
+                  className={`${PRIMARY_BTN} w-full`}
+                >
+                  {localAccess ? '处理授权' : '确认操作'}
+                </button>
+              )}
+            </div>
+          );
+        })()
+      ) : null}
+
       <div className="space-y-space-sm">
         <div className="flex items-start gap-2">
           <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">输入</span>
@@ -908,11 +1024,11 @@ function StepOverview(
               value={steer}
               onChange={(event) => setSteer(event.target.value)}
               placeholder="告诉这一步本次要怎么调整"
-              className={INPUT_CLASS}
+              className={`${INPUT_CLASS} min-w-0`}
             />
             <button
               type="button"
-              className={PRIMARY_BTN}
+              className={`${PRIMARY_BTN} shrink-0 whitespace-nowrap`}
               disabled={steer.trim() === ''}
               onClick={sendSteer}
             >
@@ -920,12 +1036,12 @@ function StepOverview(
             </button>
           </div>
           {props.error === null || props.error === undefined ? null : (
-            <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+            <p className="break-words rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
               {props.error}
             </p>
           )}
           {props.notice === null || props.notice === undefined ? null : (
-            <p className="rounded-lg bg-success-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-success-ink">
+            <p className="break-words rounded-lg bg-success-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm text-success-ink">
               {props.notice}
             </p>
           )}
@@ -938,7 +1054,7 @@ function StepOverview(
             <Icon name="verified_user" size={15} />
             需要登录验证
           </div>
-          <p className="mt-1 font-body-sm text-body-sm leading-snug text-text-secondary">
+          <p className="mt-1 break-words font-body-sm text-body-sm leading-snug text-text-secondary">
             {stream?.checkpoint?.reason ?? '该站点需要登录后才能继续这一步。'}
           </p>
           <button
@@ -954,13 +1070,13 @@ function StepOverview(
       {status === 'failed' ? (
         <div className="space-y-3" data-step-failure="true">
           <div className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md">
-            <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">
+            <p className="break-words font-body-sm text-body-sm leading-relaxed text-danger-ink">
               {props.runNodeError === undefined ? '这一步没有跑成功，可以重试。' : describeRunError(props.runNodeError)}
             </p>
             {externalFailure ? (
               <p
                 data-node-external-failure="true"
-                className="rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm leading-relaxed text-warning-ink"
+                className="break-words rounded-lg border border-warning/40 bg-warning-soft/60 px-2.5 py-1.5 font-body-sm text-body-sm leading-relaxed text-warning-ink"
               >
                 外部故障，可重试：模型服务/网络/浏览器环境/容器等外部原因，通常无需修改技能。
               </p>
@@ -1052,11 +1168,11 @@ function StepOverview(
           className="space-y-2 rounded-xl border border-warning/40 bg-warning-soft/50 p-space-md"
           data-step-aborted="true"
         >
-          <p className="font-body-sm text-body-sm leading-relaxed text-warning-ink">
+          <p className="break-words font-body-sm text-body-sm leading-relaxed text-warning-ink">
             已中止，可按需重试
           </p>
           {props.runNodeError === undefined ? null : (
-            <p className="font-label-sm text-label-sm text-text-secondary">
+            <p className="break-words font-label-sm text-label-sm text-text-secondary">
               {describeRunError(props.runNodeError)}
             </p>
           )}
@@ -3183,7 +3299,7 @@ function TimelineView(props: {
   }
   if (props.error !== null) {
     return (
-      <p className="rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+      <p className="break-words rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
         {props.error}
       </p>
     );
@@ -3381,12 +3497,21 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
       </div>
 
       <div className="min-h-0 flex-1 space-y-space-md overflow-y-auto px-space-lg py-space-md">
+        <AlignmentEntryCard
+          graph={graph}
+          nodeId={node.id}
+          readOnly={props.readOnly === true}
+          {...(props.onOpenAlignment === undefined
+            ? {}
+            : { onOpenAlignment: props.onOpenAlignment })}
+        />
+
         {failure === null ? null : (
           <section
             data-artifact-failure="true"
             className="space-y-2 rounded-xl border border-danger/30 bg-danger-soft/60 p-space-md"
           >
-            <p className="font-body-sm text-body-sm leading-relaxed text-danger-ink">{failure.message}</p>
+            <p className="break-words font-body-sm text-body-sm leading-relaxed text-danger-ink">{failure.message}</p>
             <div className="flex flex-wrap gap-1.5">
               <button
                 type="button"
@@ -3683,7 +3808,7 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
                     aria-label={`删除附件 ${attachmentName(attachment)}`}
                     data-remove-attachment={attachment.assetUri}
                     onClick={() => removeAttachment(attachment)}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger-ink"
                   >
                     <Icon name="delete" size={13} />
                   </button>

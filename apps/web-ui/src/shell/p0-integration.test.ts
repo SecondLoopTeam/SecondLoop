@@ -186,7 +186,9 @@ describe('AI change preview wiring (module B)', () => {
   it('shows the checking notice while a preview is in flight', () => {
     expect(app).toContain('PreviewingNotice');
     expect(app).toMatch(/preview\.status === 'previewing'[\s\S]*?<PreviewingNotice/u);
-    expect(app).toContain('absolute left-1/2 top-16 z-30 -translate-x-1/2');
+    const diffAndDraft = readFileSync(new URL('./DiffAndDraft.tsx', import.meta.url), 'utf8');
+    expect(diffAndDraft).toContain('data-previewing-notice="true"');
+    expect(diffAndDraft).not.toContain('top-16');
   });
 
   it('shows the unapplied banner above the draft-isolation banner and returns to the active run', () => {

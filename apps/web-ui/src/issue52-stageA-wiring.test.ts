@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
  */
 
 const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const topRail = readFileSync(new URL('./shell/CanvasTopRail.tsx', import.meta.url), 'utf8');
 const settingsCenter = readFileSync(new URL('./shell/SettingsCenter.tsx', import.meta.url), 'utf8');
 const shellMenus = readFileSync(new URL('./shell/ShellMenus.tsx', import.meta.url), 'utf8');
 const drawer = readFileSync(new URL('./shell/NodeDetailDrawer.tsx', import.meta.url), 'utf8');
@@ -54,8 +55,8 @@ describe('historical snapshot replay', () => {
     expect(app).toMatch(/graph=\{displayGraph \?\? graph\}/u);
     // The banner is deduped and consistent: one 「正在查看历史运行快照（只读）」 label and one
     // prominent 「返回编辑草稿」 button (Issue #122 review P2-1).
-    expect(app).toMatch(/正在查看历史运行快照（只读）/u);
-    expect(app).toMatch(/返回编辑草稿/u);
+    expect(topRail).toMatch(/正在查看历史运行快照（只读/u);
+    expect(topRail).toMatch(/返回编辑草稿/u);
     expect(app).not.toMatch(/正在查看历史运行快照 · 切回编辑草稿/u);
   });
 
