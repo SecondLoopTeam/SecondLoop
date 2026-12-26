@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RunHistoryEntry, WorkflowSummary } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatRunTime } from './run-time-format.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { isRunFavorite, isRunLocked } from '../run-extras.js';
+import { isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
 
 /**
  * The two dropdowns the top bar opens.
@@ -22,11 +23,14 @@ function MenuShell(props: {
   align?: 'left' | 'right';
   /** Viewport coordinates of the trigger button; when given the menu is fixed there. */
   anchor?: { left: number; bottom: number } | null;
+  /** Optional handle to the positioned root so the owner can test clicks against it. */
+  rootRef?: React.Ref<HTMLDivElement>;
 }) {
   const align = props.align ?? 'left';
   if (props.anchor !== null && props.anchor !== undefined) {
     return (
       <div
+        ref={props.rootRef}
         style={{ position: 'fixed', left: props.anchor.left, top: props.anchor.bottom + 4 }}
         className={`z-50 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
       >
@@ -36,6 +40,7 @@ function MenuShell(props: {
   }
   return (
     <div
+      ref={props.rootRef}
       className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
     >
       {props.children}
@@ -262,12 +267,67 @@ const STATUS_LABEL: Record<string, string> = {
   waiting_approval: '待拍板',
 };
 
+let runMenuScopeSeq = 0;
+
 export function RunHistoryMenu(props: RunHistoryMenuProps) {
   const [deleteTarget, setDeleteTarget] = useState<RunHistoryEntry | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(props.onClose);
+  onCloseRef.current = props.onClose;
+  // Per-instance scope id: the menu is one layer in the shared LIFO Escape stack.
+  const scopeRef = useRef(`run-history-menu-${(runMenuScopeSeq += 1)}`);
+
+  // Close on a pointerdown outside the menu. The trigger counts as "inside": a pointerdown
+  // there would otherwise close the menu and the following click would toggle it straight back
+  // open (a visible flicker), so its click toggle owns that path. While a delete confirmation
+  // is up it owns every click (a full-screen z-[90] layer), so this handler steps aside.
+  useEffect(() => {
+    if (deleteTarget !== null) return;
+    const onPointerDown = (event: Event): void => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      const root = rootRef.current;
+      if (root !== null && root.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-run-menu-trigger="true"]') !== null) {
+        return;
+      }
+      onCloseRef.current();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [deleteTarget]);
+
+  // Escape closes the menu, but only while it is the innermost layer: a delete confirmation (or
+  // any dialog stacked above) owns Escape first via the shared LIFO scope. preventDefault +
+  // stopPropagation keep the key from also reaching window-level handlers (the drawers behind
+  // the menu) once the menu has taken it; focus then returns to the trigger so keyboard flow
+  // continues where it started.
+  //
+  // The `defaultPrevented` guard is what stops a single Escape closing TWO surfaces: the
+  // CommandPalette's own Escape handler preventDefault()s but keeps bubbling, so without this
+  // check the same key would close the palette AND this menu behind it.
+  useEffect(() => {
+    const scope = scopeRef.current;
+    const release = pushEscapeScope(scope);
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented) return;
+      if (!isTopEscapeScope(scope)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current();
+      document.querySelector<HTMLElement>('[data-run-menu-trigger="true"]')?.focus();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      release();
+    };
+  }, []);
 
   return (
     <>
-    <MenuShell width="w-[360px]" align="right" anchor={props.anchor ?? null}>
+    <MenuShell width="w-[360px]" align="right" anchor={props.anchor ?? null} rootRef={rootRef}>
       <div className="max-h-[360px] min-h-0 overflow-y-auto overscroll-contain p-1">
         {props.runs.length === 0 ? (
           <p className="px-2 py-3 font-body-sm text-body-sm text-text-muted">这个工作流还没有运行记录。</p>
