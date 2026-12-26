@@ -134,6 +134,6 @@ describe('evolution status wording (P2 ①)', () => {
     expect(stepCard).toContain('正在后台优化技能…');
     expect(stepCard).toContain('优化失败');
     expect(stepCard).toContain('上次优化已中断');
-    expect(stepCard).toContain('已复用缓存结果（未重跑）');
+    expect(stepCard).not.toContain('已复用缓存结果（未重跑）');
   });
 });

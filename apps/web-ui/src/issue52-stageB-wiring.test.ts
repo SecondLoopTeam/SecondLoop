@@ -125,7 +125,7 @@ describe('canvas flat-tiled concurrency visuals', () => {
     expect(canvas).toContain('nodeItems={nodeItems}');
     expect(canvas).toContain('trialRun: trialRun === true');
     expect(canvas).toContain('onOpenConcurrency');
-    expect(artifactCard).toContain('试跑预览');
+    expect(artifactCard).not.toContain('试跑预览');
   });
 
   it('draws solid swimlanes, card-matched stacks and embedded badges without decorative strands', () => {
