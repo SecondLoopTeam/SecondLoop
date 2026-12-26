@@ -29,6 +29,7 @@ function proposal(over: Partial<SkillEvolutionProposalView> = {}): SkillEvolutio
     },
     summary: '优化了步骤',
     status: 'applied',
+    origin: 'auto_evolution',
     createdAt: '2026-01-01T00:00:00.000Z',
     ...over,
   };

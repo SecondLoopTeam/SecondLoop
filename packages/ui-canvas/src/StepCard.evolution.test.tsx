@@ -101,6 +101,7 @@ const proposal = {
   skillPackageDiff: { skillMarkdownChanged: true, scripts: { added: [], updated: [], removed: [] } },
   summary: '优化了步骤说明',
   status: 'pending' as const,
+  origin: 'auto_evolution' as const,
   createdAt: '2026-01-01T00:00:00.000Z',
 };
 
