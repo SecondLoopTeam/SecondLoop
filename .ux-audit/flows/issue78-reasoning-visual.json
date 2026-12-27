@@ -702,8 +702,9 @@
     },
     {
       "name": "choose-max",
-      "action": "click",
-      "target": "[data-model-effort=\"max\"]"
+      "action": "select",
+      "target": "select[data-model-effort-select=\"true\"]",
+      "value": "max"
     },
     {
       "name": "max-settle",
@@ -714,7 +715,7 @@
       "name": "max-pressed",
       "action": "assert",
       "expect": {
-        "visible": "[data-model-effort=\"max\"][aria-pressed=\"true\"]"
+        "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"max\"]:checked)"
       }
     },
     {
@@ -755,7 +756,7 @@
       "name": "high-pressed",
       "action": "assert",
       "expect": {
-        "visible": "[data-model-effort=\"high\"][aria-pressed=\"true\"]"
+        "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"high\"]:checked)"
       }
     },
     {
@@ -1087,8 +1088,9 @@
     },
     {
       "name": "restore-choose-max",
-      "action": "click",
-      "target": "[data-model-effort=\"max\"]"
+      "action": "select",
+      "target": "select[data-model-effort-select=\"true\"]",
+      "value": "max"
     },
     {
       "name": "restore-choose-max-settle",
@@ -1099,7 +1101,7 @@
       "name": "restore-max-pressed",
       "action": "assert",
       "expect": {
-        "visible": "[data-model-effort=\"max\"][aria-pressed=\"true\"]"
+        "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"max\"]:checked)"
       }
     },
     {
