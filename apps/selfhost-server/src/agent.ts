@@ -71,6 +71,7 @@ import {
   findForbiddenAgentPayload,
   GRAPH_MUTATION_HARD_RULES,
   graphMutationShapesForScope,
+  ITEM_EXECUTION_GUIDANCE,
   MCP_STEP_SELECTION_GUIDANCE,
   NODE_SCOPED_MUTATION_KINDS,
   SUBTREE_MUTATION_KINDS,
@@ -901,7 +902,11 @@ export function describeNode(node: StepNode | ArtifactNode): string {
   // script exists and would leave it emitting the old, now-incomplete fields.
   const scriptNames = Object.keys(node.skillRef?.variant?.scripts ?? {});
   const scriptsPart = scriptNames.length === 0 ? '' : ` | scripts=[${scriptNames.join(',')}]`;
-  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]${scriptsPart}`;
+  const executionModePart =
+    node.itemExecutionMode === undefined
+      ? ''
+      : ` | itemExecutionMode=${node.itemExecutionMode}`;
+  return `step "${node.id}" (${node.label}) | ${source} | tier=${node.executionTier} | in=[${ins}] out=[${outs}]${scriptsPart}${executionModePart}`;
 }
 
 /**
@@ -2038,6 +2043,9 @@ function buildPrompt(params: PromptInput, context: ScopeContext, repair?: string
     ...describeScopedStepMcpMount(params),
     '',
     ...MCP_STEP_SELECTION_GUIDANCE,
+    '',
+    '## 逐条步骤与串并行决策准则',
+    ...ITEM_EXECUTION_GUIDANCE,
     neighbours,
     '',
     palette,

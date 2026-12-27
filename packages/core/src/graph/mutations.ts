@@ -419,6 +419,9 @@ function normalizeMcpServerMounts(mutation: GraphMutation, value: unknown): McpS
 /**
  * Reject MCP-related double-writes in `config`: the only canonical homes are the top-level
  * `StepNode.mcp` / `StepNode.mcpServers` / `StepNode.allowCache` fields.
+ *
+ * Issue #157: `itemExecutionMode` is likewise an execution-time switch stored only on the
+ * top-level node field, never inside `config`.
  */
 function rejectConfigMcp(mutation: GraphMutation, config: unknown): void {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) return;
@@ -440,6 +443,24 @@ function rejectConfigMcp(mutation: GraphMutation, config: unknown): void {
       '缓存开关只能写在步骤顶层的 allowCache 字段（StepNode.allowCache），禁止写入 config.allowCache。',
     );
   }
+  if (Object.prototype.hasOwnProperty.call(config, 'itemExecutionMode')) {
+    throw new MutationError(
+      mutation,
+      '逐条执行节奏只能写在步骤顶层的 itemExecutionMode 字段（StepNode.itemExecutionMode），禁止写入 config.itemExecutionMode。',
+    );
+  }
+}
+
+/** Issue #157: validate the top-level per-item scheduling mode before storing it. */
+function normalizeItemExecutionMode(
+  mutation: GraphMutation,
+  value: unknown,
+): 'parallel' | 'serial' | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 'parallel' && value !== 'serial') {
+    throw new MutationError(mutation, 'itemExecutionMode 只能是 "parallel" 或 "serial"。');
+  }
+  return value;
 }
 
 function mutationContext(options: ApplyMutationsOptions): MutationContext {
@@ -482,6 +503,8 @@ function applyOne(
         node = assignModels({ ...node }, models);
         // Issue #89: an MCP step's binding is canonical on the top-level `mcp` field.
         rejectConfigMcp(mutation, node.config);
+        // Issue #157: reject an invalid scheduling mode on creation rather than storing it.
+        normalizeItemExecutionMode(mutation, node.itemExecutionMode);
         if (node.kind === 'mcp') {
           // Issue #93: `mcp` (a single deterministic call) and `mcpServers` (dynamic skill
           // mounts) are semantically exclusive; reject a new mcp step that carries mounts.
@@ -680,6 +703,15 @@ function applyOne(
       if (patch.allowCache !== undefined) {
         // Issue #93: an execution-time cache switch, stored on the top-level `allowCache` field.
         after = { ...after, allowCache: patch.allowCache };
+      }
+
+      if (patch.itemExecutionMode !== undefined) {
+        // Issue #157: an execution-time scheduling switch, stored on the top-level field so
+        // toggling it never invalidates the input hash or the step-definition fingerprint.
+        after = {
+          ...after,
+          itemExecutionMode: normalizeItemExecutionMode(mutation, patch.itemExecutionMode),
+        };
       }
 
       return {

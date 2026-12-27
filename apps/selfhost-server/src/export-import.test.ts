@@ -850,3 +850,42 @@ describe('POST /workflows/import (formatVersion 1 compatibility)', () => {
     expect(target.saved).toHaveLength(0);
   });
 });
+
+
+describe('workflow export/import round-trip preserves itemExecutionMode (Issue #157)', () => {
+  it('keeps serial on the step through export and import', async () => {
+    const graph = sampleGraph();
+    graph.nodes = graph.nodes.map((node) =>
+      node.nodeType === 'step' && node.id === 'write'
+        ? { ...node, itemExecutionMode: 'serial' as const }
+        : node,
+    );
+    const source = harness({
+      models: [modelView(), imageModel()],
+      providers: [providerView()],
+      workflows: [
+        {
+          graphId: 'graph-source',
+          name: '串行流程',
+          graph,
+          blackboard: blackboardFixture(),
+        },
+      ],
+    });
+    const document = await exportWorkflow(source.app);
+    const exportedStep = document.graph.nodes.find((node) => node.id === 'write') as {
+      itemExecutionMode?: string;
+    };
+    expect(exportedStep.itemExecutionMode).toBe('serial');
+
+    const target = harness({ models: [modelView(), imageModel()], providers: [providerView()] });
+    const response = await target.app.request(
+      call('POST', '/workflows/import', { export: document }),
+    );
+    expect(response.status).toBe(201);
+    const importedStep = target.saved[0]?.graph.nodes.find((node) => node.id === 'write') as {
+      itemExecutionMode?: string;
+    };
+    expect(importedStep?.itemExecutionMode).toBe('serial');
+  });
+});

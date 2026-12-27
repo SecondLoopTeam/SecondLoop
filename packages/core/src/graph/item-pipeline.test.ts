@@ -1672,3 +1672,1397 @@ describe('empty-list trial guard (P1)', () => {
     ).toBe(true);
   });
 });
+
+
+/**
+ * Issue #157: per-item execution mode (`serial`) and upstream-failure vs manual-exclusion
+ * semantics. These drive the real scheduler through the in-memory repository seam.
+ */
+describe('itemExecutionMode serial scheduling (Issue #157)', () => {
+  function withExecutionMode(graph: GraphIR, stepId: string, mode: 'parallel' | 'serial'): GraphIR {
+    return {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.nodeType === 'step' && node.id === stepId ? { ...node, itemExecutionMode: mode } : node,
+      ),
+    };
+  }
+
+  function withIndependentStep(graph: GraphIR): GraphIR {
+    return {
+      ...graph,
+      nodes: [
+        ...graph.nodes,
+        artifactNode('a-other', JSON_SINGLE),
+        stepNode('s-other', {
+          inputs: [port('in', JSON_SINGLE)],
+          outputs: [port('out', JSON_SINGLE)],
+        }),
+        artifactNode('a-other-out', JSON_SINGLE),
+      ],
+      edges: [
+        ...graph.edges,
+        {
+          id: 'e-other-in',
+          source: 'a-other',
+          target: 's-other',
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+        },
+        {
+          id: 'e-other-out',
+          source: 's-other',
+          target: 'a-other-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    };
+  }
+
+  it('runs one item at a time in source order without blocking an independent node in the same wave', async () => {
+    const { interpreter } = harness();
+    const graph = withIndependentStep(withExecutionMode(singleStepGraph(), 's-a', 'serial'));
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const other: ArtifactEnvelope = {
+      artifactId: 'artifact-a-other',
+      runId: 'seed-run',
+      nodeId: 'a-other',
+      attempt: 1,
+      inputHash: 'other-hash',
+      type: 'json',
+      summary: 'other',
+      storageUri: 'artifacts/other.json',
+      sizeBytes: 1,
+    };
+    const durations: Record<string, number> = { e1: 45, e2: 5, e3: 10 };
+    const activeByStep = new Map<string, number>();
+    const maxByStep = new Map<string, number>();
+    const timeline: string[] = [];
+    const starts: string[] = [];
+
+    const result = await interpreter.run({
+      runId: 'run-serial-order',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([
+        ['a-src', source],
+        ['a-other', other],
+      ]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        const key = `${stepId}#${itemKey}`;
+        starts.push(key);
+        timeline.push(`start:${key}`);
+        const active = (activeByStep.get(stepId) ?? 0) + 1;
+        activeByStep.set(stepId, active);
+        maxByStep.set(stepId, Math.max(maxByStep.get(stepId) ?? 0, active));
+        await new Promise((resolve) =>
+          setTimeout(resolve, stepId === 's-a' ? (durations[itemKey] ?? 0) : 20),
+        );
+        activeByStep.set(stepId, active - 1);
+        timeline.push(`end:${key}`);
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(maxByStep.get('s-a')).toBe(1);
+    expect(starts.filter((key) => key.startsWith('s-a#'))).toEqual([
+      's-a#e1',
+      's-a#e2',
+      's-a#e3',
+    ]);
+    // Strict source order: each next item starts only after the previous one ended.
+    expect(timeline.indexOf('end:s-a#e1')).toBeLessThan(timeline.indexOf('start:s-a#e2'));
+    expect(timeline.indexOf('end:s-a#e2')).toBeLessThan(timeline.indexOf('start:s-a#e3'));
+    // The independent whole step in the same wave is not held behind the serial chain.
+    expect(timeline.indexOf('start:s-other#')).toBeLessThan(timeline.indexOf('end:s-a#e1'));
+  });
+
+  it('does not block the next item when an item is awaiting approval', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(withExecutionMode(singleStepGraph(), 's-a', 'serial'), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    let active = 0;
+    let maxActive = 0;
+    const timeline: string[] = [];
+    let releaseApproval!: () => void;
+    const approvalGate = new Promise<void>((resolve) => {
+      releaseApproval = resolve;
+    });
+    let approvalStartedResolve!: () => void;
+    const approvalStarted = new Promise<void>((resolve) => {
+      approvalStartedResolve = resolve;
+    });
+
+    const running = interpreter.run({
+      runId: 'run-serial-approval',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        timeline.push(`start:${itemKey}`);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        timeline.push(`end:${itemKey}`);
+        active -= 1;
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e1') {
+          approvalStartedResolve();
+          await approvalGate;
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+
+    await approvalStarted;
+    await waitFor(() => timeline.includes('start:e2'));
+    expect(timeline).toEqual(['start:e1', 'end:e1', 'start:e2']);
+    releaseApproval();
+    const result = await running;
+
+    expect(result.status).toBe('succeeded');
+    expect(maxActive).toBe(1);
+    expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+      'e1',
+      'e2',
+    ]);
+  });
+
+  it('keeps trialScope, retry-failed and reject flows working under serial', async () => {
+    // Trial scope: only the first two items, still strictly one at a time.
+    {
+      const { interpreter } = harness();
+      const graph = withExecutionMode(singleStepGraph(), 's-a', 'serial');
+      const source = listArtifact('a-src', ['e1', 'e2', 'e3', 'e4']);
+      const calls: string[] = [];
+      let active = 0;
+      let maxActive = 0;
+      const result = await interpreter.run({
+        runId: 'run-serial-trial',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        trialScope: { mode: 'firstN', n: 2 },
+        itemConcurrency: 4,
+        executeNode: async (context) => {
+          const itemKey = context.itemKey ?? '';
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          calls.push(itemKey);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          active -= 1;
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+      });
+      expect(calls).toEqual(['e1', 'e2']);
+      expect(maxActive).toBe(1);
+      expect(result.artifactsByNode.get('a-mid')?.partial).toBe(true);
+      expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+        'e1',
+        'e2',
+      ]);
+    }
+
+    // Retry failed item only: the seeded retry executes just e2 and aggregates the full list.
+    {
+      const { interpreter } = harness();
+      const graph = withExecutionMode(singleStepGraph('skip_failed'), 's-a', 'serial');
+      const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+      const first = await interpreter.run({
+        runId: 'run-serial-retry-1',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        itemConcurrency: 4,
+        executeNode: async (context) => {
+          const itemKey = context.itemKey ?? '';
+          if (itemKey === 'e2') return { status: 'failed', error: 'boom e2' };
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+      });
+      expect(first.status).toBe('succeeded');
+      const seed = new Map<string, ArtifactEnvelope>([['a-src', source]]);
+      for (const [key, artifact] of first.itemArtifacts ?? []) seed.set(key, artifact);
+      const calls: string[] = [];
+      const retry = await interpreter.run({
+        runId: 'run-serial-retry-2',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: seed,
+        itemSeedKeys: ['e2'],
+        itemConcurrency: 4,
+        executeNode: succeedItems({ calls }),
+      });
+      expect(calls).toEqual(['s-a#e2']);
+      expect(retry.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+        'e1',
+        'e2',
+        'e3',
+      ]);
+      expect(retry.artifactsByNode.get('a-mid')?.partial).toBeUndefined();
+    }
+
+    // Reject: the rejected item retries as attempt 2 and never overlaps its serial sibling.
+    {
+      const { interpreter } = harness();
+      const graph = withApprovalOn(withExecutionMode(singleStepGraph(), 's-a', 'serial'), 'a-mid');
+      const source = listArtifact('a-src', ['e1', 'e2']);
+      const attempts = new Map<string, number>();
+      const approvalCount = new Map<string, number>();
+      let active = 0;
+      let maxActive = 0;
+      const result = await interpreter.run({
+        runId: 'run-serial-reject',
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        itemConcurrency: 4,
+        executeNode: async (context) => {
+          const itemKey = context.itemKey ?? '';
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          attempts.set(itemKey, (attempts.get(itemKey) ?? 0) + 1);
+          await new Promise((resolve) => setTimeout(resolve, itemKey === 'e2' ? 25 : 5));
+          active -= 1;
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+        requestApproval: async (request) => {
+          const itemKey = request.itemKey ?? '';
+          const count = (approvalCount.get(itemKey) ?? 0) + 1;
+          approvalCount.set(itemKey, count);
+          if (itemKey === 'e1' && count === 1) {
+            return {
+              decision: 'reject',
+              actorId: 'operator',
+              idempotencyKey: 'reject-e1',
+              revisionInstruction: 'shorter',
+            };
+          }
+          return approveDecision(itemKey);
+        },
+      });
+      expect(result.status).toBe('succeeded');
+      expect(attempts.get('e1')).toBe(2);
+      expect(attempts.get('e2')).toBe(1);
+      expect(maxActive).toBe(1);
+      expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+        'e1',
+        'e2',
+      ]);
+    }
+  });
+});
+
+describe('upstream_failed vs manual exclusion (Issue #157)', () => {
+  it('distinguishes a failed item from a manual exclusion at the aggregate and fails closed by default', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3', 'e4', 'e5']);
+    const result = await interpreter.run({
+      runId: 'run-failed-vs-excluded',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 5,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        if (itemKey === 'e2') return { status: 'failed', error: 'boom e2' };
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e4') {
+          return { decision: 'exclude', actorId: 'operator', idempotencyKey: 'exclude-e4' };
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+
+    // Default policy is fail-closed: the aggregate is not silently published as a partial
+    // subset, and the error names the failed item — not the operator's deliberate exclusion.
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-mid')).toBe(false);
+    const error = result.errors.find((entry) => entry.nodeId === 's-a')?.error ?? '';
+    expect(error).toContain('element items failed');
+    expect(error).toContain('e2');
+    expect(error).not.toContain('e4');
+    const items = result.runItems ?? [];
+    expect(items.find((entry) => entry.itemKey === 'e2')?.state).toBe('failed');
+    expect(items.find((entry) => entry.itemKey === 'e4')).toMatchObject({
+      state: 'excluded',
+      error: null,
+    });
+
+    // Under explicit skip_failed the manual exclusion still leaves silently while the failed
+    // item drives the partial flag; both are absent from the retained subset.
+    const skip = await interpreter.run({
+      runId: 'run-failed-vs-excluded-skip',
+      graph: withApprovalOn(singleStepGraph('skip_failed'), 'a-mid'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 5,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        if (itemKey === 'e2') return { status: 'failed', error: 'boom e2' };
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        if (request.itemKey === 'e4') {
+          return { decision: 'exclude', actorId: 'operator', idempotencyKey: 'exclude-e4' };
+        }
+        return approveDecision(request.itemKey ?? '');
+      },
+    });
+    expect(skip.status).toBe('succeeded');
+    const mid = skip.artifactsByNode.get('a-mid');
+    expect(mid?.items?.map((item) => item.elementId)).toEqual(['e1', 'e3', 'e5']);
+    expect(mid?.partial).toBe(true);
+  });
+
+  it('propagates a failed upstream item as upstream_failed and fails closed downstream', async () => {
+    const { interpreter, eventBus } = harness();
+    // s-a keeps the failed slot as null (keep_null), so its aggregate still lists e2 and s-b
+    // plans it; s-b then sees e2 was not released by its upstream producer.
+    const graph = chainGraph('keep_null');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const result = await interpreter.run({
+      runId: 'run-upstream-failed-downstream',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 3,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        if (stepId === 's-a' && itemKey === 'e2') {
+          return { status: 'failed', error: 'boom e2' };
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    const mid = result.artifactsByNode.get('a-mid');
+    expect(mid?.items?.map((item) => item.elementId)).toEqual(['e1', 'e2', 'e3']);
+    expect(mid?.items?.[1]?.inline).toBeNull();
+    expect(mid?.partial).toBe(true);
+
+    const bItems = (result.runItems ?? []).filter((entry) => entry.nodeId === 's-b');
+    expect(bItems.find((entry) => entry.itemKey === 'e2')).toMatchObject({
+      state: 'excluded',
+      error: 'upstream_failed',
+    });
+    const skipped = eventBus.events.filter(
+      (event) => event.kind === 'node_skipped' && event.nodeId === 's-b',
+    );
+    expect(skipped.find((event) => event.itemKey === 'e2')?.payload['reason']).toBe('upstream_failed');
+
+    // Downstream aggregate fails closed with a message that names upstream_failed rather than
+    // blaming s-b's own execution.
+    expect(result.status).toBe('failed');
+    expect(result.artifactsByNode.has('a-out')).toBe(false);
+    const bError = result.errors.find((entry) => entry.nodeId === 's-b')?.error ?? '';
+    expect(bError).toContain('upstream_failed');
+    expect(bError).toContain('e2');
+    expect(bError).not.toContain('element items failed');
+  });
+
+  it('applies explicit skip_failed / keep_null to upstream_failed items as partial', async () => {
+    for (const policy of ['skip_failed', 'keep_null'] as const) {
+      const { interpreter } = harness();
+      const graph = chainGraph('keep_null');
+      const downstream = {
+        ...graph,
+        nodes: graph.nodes.map((node) =>
+          node.nodeType === 'step' && node.id === 's-b'
+            ? { ...node, partialFailurePolicy: policy }
+            : node,
+        ),
+      };
+      const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+      const result = await interpreter.run({
+        runId: `run-upstream-${policy}`,
+        graph: downstream,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        itemConcurrency: 3,
+        executeNode: async (context) => {
+          const stepId = context.planned.node.id;
+          const itemKey = context.itemKey ?? '';
+          if (stepId === 's-a' && itemKey === 'e2') {
+            return { status: 'failed', error: 'boom e2' };
+          }
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+      });
+      expect(result.status).toBe('succeeded');
+      const out = result.artifactsByNode.get('a-out');
+      expect(out?.partial).toBe(true);
+      expect(out?.items?.map((item) => item.elementId)).toEqual(
+        policy === 'skip_failed' ? ['e1', 'e3'] : ['e1', 'e2', 'e3'],
+      );
+      if (policy === 'keep_null') {
+        expect(out?.items?.[1]?.inline).toBeNull();
+      }
+    }
+  });
+});
+
+
+describe('serial scheduling regression fixes (Issue #157 review)', () => {
+  function withExecutionMode(graph: GraphIR, stepId: string, mode: 'parallel' | 'serial'): GraphIR {
+    return {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.nodeType === 'step' && node.id === stepId ? { ...node, itemExecutionMode: mode } : node,
+      ),
+    };
+  }
+
+  it('serializes multiple simultaneous approval-reject retries so peak concurrency stays 1 (P0-1)', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(withExecutionMode(singleStepGraph(), 's-a', 'serial'), 'a-mid');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const attempts = new Map<string, number>();
+    const approvalAttempts = new Map<string, number>();
+    const rejectResolvers: Array<() => void> = [];
+    let active = 0;
+    let maxActive = 0;
+
+    const result = await interpreter.run({
+      runId: 'run-serial-multi-reject',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        attempts.set(itemKey, (attempts.get(itemKey) ?? 0) + 1);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        const itemKey = request.itemKey ?? '';
+        const count = (approvalAttempts.get(itemKey) ?? 0) + 1;
+        approvalAttempts.set(itemKey, count);
+        if (count === 1) {
+          await new Promise<void>((resolve) => {
+            rejectResolvers.push(resolve);
+            if (rejectResolvers.length === 3) {
+              for (const release of rejectResolvers) release();
+            }
+          });
+          return {
+            decision: 'reject',
+            actorId: 'operator',
+            idempotencyKey: `reject:${itemKey}`,
+            revisionInstruction: 'redo',
+          };
+        }
+        return approveDecision(itemKey);
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(maxActive).toBe(1);
+    expect(attempts.get('e1')).toBe(2);
+    expect(attempts.get('e2')).toBe(2);
+    expect(attempts.get('e3')).toBe(2);
+    expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+      'e1',
+      'e2',
+      'e3',
+    ]);
+  });
+
+  it('starts a serial downstream in source order when upstream items finish in reverse (P0-2)', async () => {
+    const { interpreter } = harness();
+    const graph = withApprovalOn(withExecutionMode(chainGraph(), 's-b', 'serial'), 'a-out');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const upstreamDelays: Record<string, number> = { e1: 45, e2: 25, e3: 5 };
+    const downstreamStarts: string[] = [];
+    let activeDownstream = 0;
+    let maxDownstream = 0;
+    let releaseE1!: () => void;
+    const e1ApprovalGate = new Promise<void>((resolve) => {
+      releaseE1 = resolve;
+    });
+    let e1ApprovalStartedResolve!: () => void;
+    const e1ApprovalStarted = new Promise<void>((resolve) => {
+      e1ApprovalStartedResolve = resolve;
+    });
+
+    const running = interpreter.run({
+      runId: 'run-serial-source-order',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        if (stepId === 's-a') {
+          await new Promise((resolve) => setTimeout(resolve, upstreamDelays[itemKey] ?? 0));
+        } else {
+          downstreamStarts.push(`s-b#${itemKey}`);
+          activeDownstream += 1;
+          maxDownstream = Math.max(maxDownstream, activeDownstream);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          activeDownstream -= 1;
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        const itemKey = request.itemKey ?? '';
+        if (itemKey === 'e1') {
+          e1ApprovalStartedResolve();
+          await e1ApprovalGate;
+        }
+        return approveDecision(itemKey);
+      },
+    });
+
+    await e1ApprovalStarted;
+    await waitFor(() => downstreamStarts.includes('s-b#e2'));
+    // e1 is parked on its checkpoint and still releases e2; e3 can never jump ahead of e1/e2.
+    expect(downstreamStarts.slice(0, 2)).toEqual(['s-b#e1', 's-b#e2']);
+    releaseE1();
+    const result = await running;
+
+    expect(result.status).toBe('succeeded');
+    expect(downstreamStarts).toEqual(['s-b#e1', 's-b#e2', 's-b#e3']);
+    expect(maxDownstream).toBe(1);
+  });
+
+  it('waits for a persisted rejected upstream item to succeed on attempt 2 before running downstream (P1)', async () => {
+    const { interpreter, repository } = harness();
+    const graph = chainGraph();
+    const runId = 'run-persisted-rejected-upstream';
+    repository.items.set('s-a#e1#1', {
+      runId,
+      nodeId: 's-a',
+      itemKey: 'e1',
+      lineageId: null,
+      attempt: 1,
+      state: 'rejected',
+      variantHash: null,
+      inputHash: null,
+      error: 'rejected by operator',
+    });
+    const source = listArtifact('a-src', ['e1', 'e2']);
+    const calls: string[] = [];
+
+    const result = await interpreter.run({
+      runId,
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        calls.push(`${stepId}#${itemKey}#${context.attempt}`);
+        if (stepId === 's-a' && itemKey === 'e1') {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(calls).toContain('s-a#e1#2');
+    expect(calls).toContain('s-b#e1#1');
+    const bItems = (result.runItems ?? []).filter((entry) => entry.nodeId === 's-b');
+    expect(bItems.find((entry) => entry.itemKey === 'e1')?.state).toBe('succeeded');
+    expect(
+      bItems.some((entry) => entry.state === 'excluded' && entry.error === 'upstream_failed'),
+    ).toBe(false);
+    expect(result.artifactsByNode.get('a-out')?.items?.map((item) => item.elementId)).toEqual([
+      'e1',
+      'e2',
+    ]);
+  });
+
+  it('keeps upstream_failed keys when a last-failing upstream item shrinks the list (P1)', async () => {
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    for (const policy of [undefined, 'pause_for_retry'] as const) {
+      const { interpreter } = harness();
+      const base = chainGraph('skip_failed');
+      const graph: GraphIR = {
+        ...base,
+        nodes: base.nodes.map((node) =>
+          node.nodeType === 'step' && node.id === 's-b' && policy !== undefined
+            ? { ...node, partialFailurePolicy: policy }
+            : node,
+        ),
+      };
+      const result = await interpreter.run({
+        runId: `run-skip-shrink-${policy ?? 'default'}`,
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        itemConcurrency: 3,
+        executeNode: async (context) => {
+          const stepId = context.planned.node.id;
+          const itemKey = context.itemKey ?? '';
+          if (stepId === 's-a' && itemKey === 'e2') {
+            // The failed item finishes LAST; B must still capture it even though the reduced
+            // source list no longer contains e2 when B is replanned.
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return { status: 'failed', error: 'boom e2' };
+          }
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+      });
+
+      expect(result.status).toBe('failed');
+      expect(result.artifactsByNode.has('a-out')).toBe(false);
+      const bError = result.errors.find((entry) => entry.nodeId === 's-b')?.error ?? '';
+      expect(bError).toContain('upstream_failed');
+      expect(bError).toContain('e2');
+      const bItems = (result.runItems ?? []).filter((entry) => entry.nodeId === 's-b');
+      expect(bItems.find((entry) => entry.itemKey === 'e2')).toMatchObject({
+        state: 'excluded',
+        error: 'upstream_failed',
+      });
+    }
+
+    for (const policy of ['skip_failed', 'keep_null'] as const) {
+      const { interpreter } = harness();
+      const base = chainGraph('skip_failed');
+      const graph: GraphIR = {
+        ...base,
+        nodes: base.nodes.map((node) =>
+          node.nodeType === 'step' && node.id === 's-b'
+            ? { ...node, partialFailurePolicy: policy }
+            : node,
+        ),
+      };
+      const result = await interpreter.run({
+        runId: `run-skip-shrink-${policy}`,
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([['a-src', source]]),
+        itemConcurrency: 3,
+        executeNode: async (context) => {
+          const stepId = context.planned.node.id;
+          const itemKey = context.itemKey ?? '';
+          if (stepId === 's-a' && itemKey === 'e2') {
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return { status: 'failed', error: 'boom e2' };
+          }
+          return {
+            status: 'succeeded',
+            artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+          };
+        },
+      });
+      expect(result.status).toBe('succeeded');
+      const out = result.artifactsByNode.get('a-out');
+      expect(out?.partial).toBe(true);
+      expect(out?.items?.map((item) => item.elementId)).toEqual(
+        policy === 'skip_failed' ? ['e1', 'e3'] : ['e1', 'e2', 'e3'],
+      );
+      if (policy === 'keep_null') expect(out?.items?.[1]?.inline).toBeNull();
+    }
+  });
+
+
+  it('validates lineageInherit against the original scope when skip_failed shrinks the list (P1)', async () => {
+    const { interpreter } = harness();
+    const base = chainGraph('skip_failed');
+    const graph: GraphIR = {
+      ...base,
+      nodes: base.nodes.map((node) =>
+        node.nodeType === 'step' && node.id === 's-b'
+          ? { ...node, partialFailurePolicy: 'keep_null' }
+          : node,
+      ),
+      edges: base.edges.map((edge) =>
+        edge.id === 'e-mid-b' ? { ...edge, lineageInherit: true } : edge,
+      ),
+    };
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const result = await interpreter.run({
+      runId: 'run-skip-shrink-lineage',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 3,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        if (stepId === 's-a' && itemKey === 'e2') {
+          return { status: 'failed', error: 'boom e2' };
+        }
+        if (stepId === 's-a' && (itemKey === 'e1' || itemKey === 'e3')) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(result.status).toBe('succeeded');
+    expect(result.errors).toEqual([]);
+    const out = result.artifactsByNode.get('a-out');
+    expect(out?.partial).toBe(true);
+    expect(out?.items?.map((item) => item.elementId)).toEqual(['e1', 'e2', 'e3']);
+    expect(out?.items?.[1]?.inline).toBeNull();
+  });
+
+  it('contains a thrown retry error in attempt 2 without poisoning attempt 1 or stalling e3 (P1)', async () => {
+    const { interpreter, repository } = harness();
+    const graph = withApprovalOn(
+      withExecutionMode(singleStepGraph('skip_failed'), 's-a', 'serial'),
+      'a-mid',
+    );
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const approvalCount = new Map<string, number>();
+    const calls: string[] = [];
+    const observedHashes = new Map<string, string>();
+
+    const result = await interpreter.run({
+      runId: 'run-retry-throw',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        const callKey = `${itemKey}#${context.attempt}`;
+        observedHashes.set(callKey, context.planned.inputHash);
+        calls.push(callKey);
+        if (itemKey === 'e1' && context.attempt === 2) {
+          throw new Error('boom retry e1');
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        const itemKey = request.itemKey ?? '';
+        const count = (approvalCount.get(itemKey) ?? 0) + 1;
+        approvalCount.set(itemKey, count);
+        if (itemKey === 'e1' && count === 1) {
+          return {
+            decision: 'reject',
+            actorId: 'operator',
+            idempotencyKey: 'reject-e1',
+            revisionInstruction: 'redo',
+          };
+        }
+        return approveDecision(itemKey);
+      },
+    });
+
+    expect(calls).toContain('e3#1');
+    expect(repository.items.get('s-a#e1#1')).toMatchObject({
+      state: 'rejected',
+      inputHash: observedHashes.get('e1#1'),
+    });
+    expect(repository.items.get('s-a#e1#2')).toMatchObject({
+      state: 'failed',
+      error: 'boom retry e1',
+      inputHash: observedHashes.get('e1#2'),
+    });
+    expect(observedHashes.get('e1#2')).not.toBe(observedHashes.get('e1#1'));
+    expect((result.runItems ?? []).some((entry) => entry.state === 'running')).toBe(false);
+    expect(result.status).toBe('succeeded');
+    expect(result.artifactsByNode.get('a-mid')?.partial).toBe(true);
+    expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+      'e2',
+      'e3',
+    ]);
+  });
+
+  it('does not let serial-turn waiters occupy global slots and block an independent node (P1)', async () => {
+    const { interpreter } = harness();
+    const base = withApprovalOn(
+      withExecutionMode(singleStepGraph(), 's-a', 'serial'),
+      'a-mid',
+    );
+    const graph: GraphIR = {
+      ...base,
+      nodes: [
+        ...base.nodes,
+        artifactNode('a-z-in', JSON_SINGLE),
+        stepNode('s-z', {
+          inputs: [port('in', JSON_SINGLE)],
+          outputs: [port('out', JSON_SINGLE)],
+        }),
+        artifactNode('a-z-out', JSON_SINGLE),
+        stepNode('s-x', {
+          inputs: [port('in', JSON_SINGLE)],
+          outputs: [port('out', JSON_SINGLE)],
+        }),
+        artifactNode('a-x-out', JSON_SINGLE),
+      ],
+      edges: [
+        ...base.edges,
+        {
+          id: 'e-z-in',
+          source: 'a-z-in',
+          target: 's-z',
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+        },
+        {
+          id: 'e-z-out',
+          source: 's-z',
+          target: 'a-z-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+        {
+          id: 'e-x-in',
+          source: 'a-z-out',
+          target: 's-x',
+          direction: 'artifact_to_step',
+          slot: 'in',
+          kind: 'data',
+        },
+        {
+          id: 'e-x-out',
+          source: 's-x',
+          target: 'a-x-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    };
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const zIn: ArtifactEnvelope = {
+      artifactId: 'artifact-a-z-in',
+      runId: 'seed-run',
+      nodeId: 'a-z-in',
+      attempt: 1,
+      inputHash: 'z-in-hash',
+      type: 'json',
+      summary: 'z',
+      storageUri: 'artifacts/z-in.json',
+      sizeBytes: 1,
+    };
+    const rejectResolvers: Array<() => void> = [];
+    const approvalCount = new Map<string, number>();
+    const timeline: string[] = [];
+    let activeSerial = 0;
+    let maxSerial = 0;
+    let releaseZ!: () => void;
+    const zGate = new Promise<void>((resolve) => {
+      releaseZ = resolve;
+    });
+
+    const running = interpreter.run({
+      runId: 'run-serial-global-slot',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([
+        ['a-src', source],
+        ['a-z-in', zIn],
+      ]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        const stepId = context.planned.node.id;
+        const itemKey = context.itemKey ?? '';
+        if (stepId === 's-a') {
+          activeSerial += 1;
+          maxSerial = Math.max(maxSerial, activeSerial);
+          if (context.attempt === 2) {
+            timeline.push(`start:${stepId}#${itemKey}#2`);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 2));
+          }
+          activeSerial -= 1;
+        } else if (stepId === 's-z') {
+          await zGate;
+        } else if (stepId === 's-x') {
+          timeline.push('start:s-x');
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+      requestApproval: async (request) => {
+        const itemKey = request.itemKey ?? '';
+        const count = (approvalCount.get(itemKey) ?? 0) + 1;
+        approvalCount.set(itemKey, count);
+        if (count === 1) {
+          await new Promise<void>((resolve) => {
+            rejectResolvers.push(resolve);
+            if (rejectResolvers.length === 3) {
+              for (const release of rejectResolvers) release();
+            }
+          });
+          return {
+            decision: 'reject',
+            actorId: 'operator',
+            idempotencyKey: `reject:${itemKey}`,
+            revisionInstruction: 'redo',
+          };
+        }
+        return approveDecision(itemKey);
+      },
+    });
+
+    await waitFor(() => rejectResolvers.length === 3);
+    for (const release of rejectResolvers) release();
+    await waitFor(() => timeline.includes('start:s-a#e1#2'));
+    releaseZ();
+    const result = await running;
+
+    expect(result.status).toBe('succeeded');
+    expect(maxSerial).toBe(1);
+    expect(timeline).toContain('start:s-x');
+    // X must take the free global slot while e1#2 is still executing, before e2#2 starts.
+    expect(timeline.indexOf('start:s-x')).toBeLessThan(timeline.indexOf('start:s-a#e2#2'));
+  });
+
+  it('keeps downstream fail-closed when skip_failed shrinks an all-failed upstream list to empty (P1)', async () => {
+    const scenarios: Array<{ ids: string[]; delay: (itemKey: string) => number }> = [
+      { ids: ['only'], delay: () => 15 },
+      {
+        ids: ['e1', 'e2', 'e3'],
+        delay: (itemKey) => (itemKey === 'e1' ? 0 : itemKey === 'e2' ? 5 : 10),
+      },
+    ];
+    for (const scenario of scenarios) {
+      for (const policy of [undefined, 'pause_for_retry', 'keep_null'] as const) {
+        const { interpreter } = harness();
+        const base = chainGraph('skip_failed');
+        const graph: GraphIR = {
+          ...base,
+          nodes: base.nodes.map((node) =>
+            node.id === 's-b' && node.nodeType === 'step' && policy !== undefined
+              ? { ...node, partialFailurePolicy: policy }
+              : node,
+          ),
+        };
+        const source = listArtifact('a-src', scenario.ids);
+        const bCalls: string[] = [];
+        const result = await interpreter.run({
+          runId: `run-all-failed-${scenario.ids.length}-${policy ?? 'default'}`,
+          graph,
+          blackboard: blackboard(),
+          workspaceId: 'ws',
+          seedArtifacts: new Map([['a-src', source]]),
+          itemConcurrency: 4,
+          executeNode: async (context) => {
+            const stepId = context.planned.node.id;
+            const itemKey = context.itemKey ?? '';
+            if (stepId === 's-a') {
+              await new Promise((resolve) => setTimeout(resolve, scenario.delay(itemKey)));
+              return { status: 'failed', error: `boom ${itemKey}` };
+            }
+            bCalls.push(`${stepId}#${itemKey}`);
+            return {
+              status: 'succeeded',
+              artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+            };
+          },
+        });
+
+        const bItems = (result.runItems ?? []).filter((entry) => entry.nodeId === 's-b');
+        expect(bItems).toHaveLength(scenario.ids.length);
+        expect(
+          bItems.every(
+            (entry) => entry.state === 'excluded' && entry.error === 'upstream_failed',
+          ),
+        ).toBe(true);
+        expect(bCalls).toEqual([]);
+
+        if (policy === 'keep_null') {
+          expect(result.status).toBe('succeeded');
+          const out = result.artifactsByNode.get('a-out');
+          expect(out?.partial).toBe(true);
+          expect(out?.items?.map((item) => item.elementId)).toEqual(scenario.ids);
+          expect(out?.items?.every((item) => item.inline === null)).toBe(true);
+        } else {
+          expect(result.status).toBe('failed');
+          expect(result.artifactsByNode.has('a-out')).toBe(false);
+          const bError = result.errors.find((entry) => entry.nodeId === 's-b')?.error ?? '';
+          expect(bError).toContain('upstream_failed');
+          for (const id of scenario.ids) expect(bError).toContain(id);
+        }
+      }
+    }
+
+    // A source that was genuinely empty from the start (no upstream failure) keeps the
+    // original empty-output behavior and must not be misreported as upstream_failed.
+    const { interpreter, eventBus } = harness();
+    const emptyResult = await interpreter.run({
+      runId: 'run-empty-normal',
+      graph: chainGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', listArtifact('a-src', [])]]),
+      itemConcurrency: 4,
+      executeNode: succeedItems(),
+    });
+    expect(emptyResult.status).toBe('succeeded');
+    expect(emptyResult.errors).toEqual([]);
+    expect((emptyResult.runItems ?? []).some((entry) => entry.error === 'upstream_failed')).toBe(false);
+    expect(
+      eventBus.events.some(
+        (event) =>
+          event.kind === 'node_skipped' && event.payload['reason'] === 'upstream_failed',
+      ),
+    ).toBe(false);
+  });
+
+  it('contains a thrown persisted rejected replay and preserves its own attempt inputHash (P1/P2)', async () => {
+    const { interpreter, repository } = harness();
+    const runId = 'run-persisted-rejected-throw';
+    const graph = withExecutionMode(singleStepGraph('skip_failed'), 's-a', 'serial');
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    repository.items.set('s-a#e1#1', {
+      runId,
+      nodeId: 's-a',
+      itemKey: 'e1',
+      lineageId: null,
+      attempt: 1,
+      state: 'rejected',
+      variantHash: null,
+      inputHash: 'attempt-1-hash',
+      error: 'rejected by operator',
+    });
+    const calls: string[] = [];
+    let observedAttempt2Hash: string | undefined;
+
+    const result = await interpreter.run({
+      runId,
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        calls.push(`${itemKey}#${context.attempt}`);
+        if (itemKey === 'e1' && context.attempt === 2) {
+          observedAttempt2Hash = context.planned.inputHash;
+          throw new Error('boom persisted replay');
+        }
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+
+    expect(observedAttempt2Hash).toBeTruthy();
+    expect(result.status).toBe('succeeded');
+    expect(calls).toEqual(expect.arrayContaining(['e1#2', 'e2#1', 'e3#1']));
+    expect(repository.items.get('s-a#e1#1')).toMatchObject({
+      state: 'rejected',
+      inputHash: 'attempt-1-hash',
+    });
+    expect(repository.items.get('s-a#e1#2')).toMatchObject({
+      state: 'failed',
+      error: 'boom persisted replay',
+      inputHash: observedAttempt2Hash,
+    });
+    expect(repository.items.get('s-a#e1#2')?.inputHash).not.toBe('attempt-1-hash');
+    expect((result.runItems ?? []).some((entry) => entry.state === 'running')).toBe(false);
+    expect(result.artifactsByNode.get('a-mid')?.partial).toBe(true);
+    expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+      'e2',
+      'e3',
+    ]);
+  });
+
+  it('enforces the global concurrency limit for live retries (pool=1 and pool=2) (P1)', async () => {
+    for (const concurrency of [1, 2]) {
+      const { interpreter } = harness();
+      const base = withApprovalOn(
+        withExecutionMode(singleStepGraph(), 's-a', 'serial'),
+        'a-mid',
+      );
+      const graph: GraphIR = {
+        ...base,
+        nodes: [
+          ...base.nodes,
+          artifactNode('a-w-in', JSON_SINGLE),
+          stepNode('s-w', {
+            inputs: [port('in', JSON_SINGLE)],
+            outputs: [port('out', JSON_SINGLE)],
+          }),
+          artifactNode('a-w-out', JSON_SINGLE),
+          stepNode('s-z1', {
+            inputs: [port('in', JSON_SINGLE)],
+            outputs: [port('out', JSON_SINGLE)],
+          }),
+          artifactNode('a-z1-out', JSON_SINGLE),
+          stepNode('s-z2', {
+            inputs: [port('in', JSON_SINGLE)],
+            outputs: [port('out', JSON_SINGLE)],
+          }),
+          artifactNode('a-z2-out', JSON_SINGLE),
+        ],
+        edges: [
+          ...base.edges,
+          {
+            id: 'e-w-in',
+            source: 'a-w-in',
+            target: 's-w',
+            direction: 'artifact_to_step',
+            slot: 'in',
+            kind: 'data',
+          },
+          {
+            id: 'e-w-out',
+            source: 's-w',
+            target: 'a-w-out',
+            direction: 'step_to_artifact',
+            slot: 'out',
+            kind: 'data',
+          },
+          {
+            id: 'e-z1-in',
+            source: 'a-w-out',
+            target: 's-z1',
+            direction: 'artifact_to_step',
+            slot: 'in',
+            kind: 'data',
+          },
+          {
+            id: 'e-z1-out',
+            source: 's-z1',
+            target: 'a-z1-out',
+            direction: 'step_to_artifact',
+            slot: 'out',
+            kind: 'data',
+          },
+          {
+            id: 'e-z2-in',
+            source: 'a-w-out',
+            target: 's-z2',
+            direction: 'artifact_to_step',
+            slot: 'in',
+            kind: 'data',
+          },
+          {
+            id: 'e-z2-out',
+            source: 's-z2',
+            target: 'a-z2-out',
+            direction: 'step_to_artifact',
+            slot: 'out',
+            kind: 'data',
+          },
+        ],
+      };
+      const runId = `run-global-pool-${concurrency}`;
+      const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+      const wIn: ArtifactEnvelope = {
+        artifactId: 'artifact-a-w-in',
+        runId: 'seed-run',
+        nodeId: 'a-w-in',
+        attempt: 1,
+        inputHash: 'w-in-hash',
+        type: 'json',
+        summary: 'w',
+        storageUri: 'artifacts/w-in.json',
+        sizeBytes: 1,
+      };
+      let releaseW!: () => void;
+      const wGate = new Promise<void>((resolve) => {
+        releaseW = resolve;
+      });
+      let releaseZ!: () => void;
+      const zGate = new Promise<void>((resolve) => {
+        releaseZ = resolve;
+      });
+      const rejectResolvers: Array<() => void> = [];
+      const approvalCount = new Map<string, number>();
+      const calls: string[] = [];
+      const retryStarts: string[] = [];
+      let zStarted = 0;
+      let activeGlobal = 0;
+      let maxGlobal = 0;
+      let activeSerial = 0;
+      let maxSerial = 0;
+
+      const running = interpreter.run({
+        runId,
+        graph,
+        blackboard: blackboard(),
+        workspaceId: 'ws',
+        seedArtifacts: new Map([
+          ['a-src', source],
+          ['a-w-in', wIn],
+        ]),
+        itemConcurrency: concurrency,
+        executeNode: async (context) => {
+          const stepId = context.planned.node.id;
+          const itemKey = context.itemKey ?? '';
+          activeGlobal += 1;
+          maxGlobal = Math.max(maxGlobal, activeGlobal);
+          if (stepId === 's-a') {
+            activeSerial += 1;
+            maxSerial = Math.max(maxSerial, activeSerial);
+          }
+          try {
+            if (stepId === 's-a') {
+              calls.push(`${itemKey}#${context.attempt}`);
+              if (context.attempt === 2) {
+                retryStarts.push(itemKey);
+                await new Promise((resolve) => setTimeout(resolve, 10));
+              } else {
+                await new Promise((resolve) => setTimeout(resolve, 1));
+              }
+              return {
+                status: 'succeeded',
+                artifact: itemEnvelope(
+                  context.outputArtifact.id,
+                  itemKey,
+                  context.planned.inputHash,
+                ),
+              };
+            }
+            if (stepId === 's-w') await wGate;
+            if (stepId === 's-z1' || stepId === 's-z2') {
+              zStarted += 1;
+              await zGate;
+            }
+            const outputId = context.outputArtifact.id;
+            return {
+              status: 'succeeded',
+              artifact: {
+                artifactId: `artifact-${outputId}`,
+                runId,
+                nodeId: outputId,
+                attempt: context.attempt,
+                inputHash: context.planned.inputHash,
+                type: 'json',
+                summary: outputId,
+                storageUri: `artifacts/${outputId}.json`,
+                sizeBytes: 1,
+              },
+            };
+          } finally {
+            if (stepId === 's-a') activeSerial -= 1;
+            activeGlobal -= 1;
+          }
+        },
+        requestApproval: async (request) => {
+          const itemKey = request.itemKey ?? '';
+          const count = (approvalCount.get(itemKey) ?? 0) + 1;
+          approvalCount.set(itemKey, count);
+          if (count === 1) {
+            await new Promise<void>((resolve) => {
+              rejectResolvers.push(resolve);
+            });
+            return {
+              decision: 'reject',
+              actorId: 'operator',
+              idempotencyKey: `reject:${itemKey}`,
+              revisionInstruction: 'redo',
+            };
+          }
+          return approveDecision(itemKey);
+        },
+      });
+
+      await waitFor(() => rejectResolvers.length === 3);
+      releaseW();
+      await waitFor(() => zStarted >= concurrency);
+      for (const release of rejectResolvers) release();
+      // Let rejection callbacks enqueue their retries while all global slots are occupied.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseZ();
+      const result = await running;
+
+      expect(result.status).toBe('succeeded');
+      expect(maxGlobal).toBeLessThanOrEqual(concurrency);
+      expect(maxSerial).toBe(1);
+      expect(retryStarts.slice().sort()).toEqual(['e1', 'e2', 'e3']);
+      expect(calls.filter((call) => call.endsWith('#2')).sort()).toEqual([
+        'e1#2',
+        'e2#2',
+        'e3#2',
+      ]);
+      expect(result.artifactsByNode.get('a-mid')?.items?.map((item) => item.elementId)).toEqual([
+        'e1',
+        'e2',
+        'e3',
+      ]);
+    }
+  });
+});

@@ -37,6 +37,7 @@ import {
   itemArtifactKey,
   itemsOfArtifact,
   lineageMetaOf,
+  lineageRootArtifactNode,
   resolveElementSourceArtifact,
   sliceArtifactToItem,
   splitVirtualNodeId,
@@ -920,6 +921,28 @@ export class GraphInterpreter {
       }
     }
 
+    // Issue #157 P1: remember each element step's original source scope (after trial scope)
+    // before any upstream `skip_failed` aggregate can shrink the list on a later replan.
+    const originalItemIdsByStep = new Map<string, string[]>();
+    const captureOriginalItemScope = (stepId: string): void => {
+      if (originalItemIdsByStep.has(stepId)) return;
+      const edge = elementSourceEdge(graph, stepId);
+      if (edge === undefined) return;
+      const resolved = resolveElementSourceArtifact(graph, edge.source, artifactsByNode);
+      if (resolved === undefined) return;
+      const scoped = applyTrialScope(itemsOfArtifact(resolved.artifact), params.trialScope);
+      if (scoped.items.length === 0) return;
+      originalItemIdsByStep.set(
+        stepId,
+        scoped.items.map((item) => item.elementId),
+      );
+    };
+    for (const node of graph.nodes) {
+      if (node.nodeType === 'step' && elementSourceEdge(graph, node.id) !== undefined) {
+        captureOriginalItemScope(node.id);
+      }
+    }
+
     const cacheHits: string[] = [];
     const executed: string[] = [];
     const errors: Array<{ nodeId: string; error: string }> = [];
@@ -1117,6 +1140,120 @@ export class GraphInterpreter {
     }
     const queuedKeys = new Set<string>();
     const running = new Map<Promise<void>, { stepId: string; itemKey?: string }>();
+    // Issue #157: count the item tasks currently running per step so a `serial` step admits
+    // only one at a time. Approval waits are tracked in `approvalTasks`, not here, so a parked
+    // item never blocks the next sibling.
+    const runningByStep = new Map<string, number>();
+    /**
+     * Issue #157: unified admission queue for every item execution (first run, live reject
+     * retry, persisted rejected replay). A queued task occupies neither a global concurrency
+     * slot nor its serial step until admitted: `running.size < concurrency`, and for a serial
+     * step no item of that step is currently executing. Waiters never pre-hold a global slot.
+     */
+    interface QueuedItemTask {
+      stepId: string;
+      itemKey: string;
+      serial: boolean;
+      order: number;
+      start: () => void;
+    }
+    const queuedItemTasks: QueuedItemTask[] = [];
+    let admittingItemTasks = false;
+    const admitQueuedItemTasks = (): void => {
+      if (admittingItemTasks) return;
+      admittingItemTasks = true;
+      try {
+        while (running.size < concurrency) {
+          let chosen = -1;
+          for (let index = 0; index < queuedItemTasks.length; index += 1) {
+            const entry = queuedItemTasks[index]!;
+            if (entry.serial && (runningByStep.get(entry.stepId) ?? 0) > 0) continue;
+            if (chosen === -1) {
+              chosen = index;
+              continue;
+            }
+            const current = queuedItemTasks[chosen]!;
+            if (
+              entry.serial &&
+              current.serial &&
+              entry.stepId === current.stepId &&
+              entry.order < current.order
+            ) {
+              chosen = index;
+            }
+          }
+          if (chosen === -1) break;
+          const [entry] = queuedItemTasks.splice(chosen, 1);
+          entry!.start();
+        }
+      } finally {
+        admittingItemTasks = false;
+      }
+    };
+    const sourceOrderOfItem = (planned: PlannedStep): number => {
+      const itemKey = planned.itemKey ?? '';
+      const edge = elementSourceEdge(graph, planned.node.id);
+      if (edge === undefined) return Number.MAX_SAFE_INTEGER;
+      const resolved = resolveElementSourceArtifact(graph, edge.source, artifactsByNode);
+      const items = itemsOfArtifact(resolved?.artifact ?? artifactsByNode.get(edge.source));
+      const index = items.findIndex((item) => item.elementId === itemKey);
+      return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+    };
+    /**
+     * Enqueue and track one item execution. First runs, live retries and persisted rejected
+     * replays all pass through the same admission queue; only actually executing tasks enter
+     * `running` and increment `runningByStep` (Issue #157 P0-1/P1-3).
+     */
+    const trackItemTask = (
+      stepId: string,
+      itemKey: string,
+      run: () => Promise<void>,
+      serial: boolean,
+      order: number,
+    ): Promise<void> => {
+      let resolveCompletion!: () => void;
+      let rejectCompletion!: (error: unknown) => void;
+      const completion = new Promise<void>((resolve, reject) => {
+        resolveCompletion = resolve;
+        rejectCompletion = reject;
+      });
+      // Scheduler callers don't await this promise; mark it handled while keeping rejection
+      // observable to retry callers that do await it.
+      void completion.catch(() => {});
+      let tracked: Promise<void> | undefined;
+      const startExecution = (): void => {
+        runningByStep.set(stepId, (runningByStep.get(stepId) ?? 0) + 1);
+        let execution: Promise<void>;
+        try {
+          execution = run();
+        } catch (error) {
+          execution = Promise.reject(error);
+        }
+        tracked = execution.then(
+          () => {
+            if (tracked !== undefined) running.delete(tracked);
+            const next = (runningByStep.get(stepId) ?? 1) - 1;
+            if (next <= 0) runningByStep.delete(stepId);
+            else runningByStep.set(stepId, next);
+            resolveCompletion();
+            admitQueuedItemTasks();
+          },
+          (error) => {
+            if (tracked !== undefined) running.delete(tracked);
+            const next = (runningByStep.get(stepId) ?? 1) - 1;
+            if (next <= 0) runningByStep.delete(stepId);
+            else runningByStep.set(stepId, next);
+            rejectCompletion(error);
+            admitQueuedItemTasks();
+            throw error;
+          },
+        );
+        running.set(tracked, { stepId, itemKey });
+      };
+      queuedItemTasks.push({ stepId, itemKey, serial, order, start: startExecution });
+      admitQueuedItemTasks();
+      return completion;
+    };
     // Detached per-item approval waits. Keeping them out of `running` is what stops a pending
     // checkpoint from occupying a compute slot, so every item of a node can register its
     // `awaiting_approval` state concurrently instead of degrading to the pool's serial order.
@@ -1148,12 +1285,7 @@ export class GraphInterpreter {
     const concurrency = Math.max(1, Math.min(64, params.itemConcurrency ?? 6));
     const autoReleaseNodes = params.autoReleaseNodes;
     const autoReleases = (stepId: string): boolean => autoReleaseNodes?.has(stepId) === true;
-    const failedItemStates = new Set<RunItemState>([
-      'failed',
-      'rejected',
-      'aborted',
-      'excluded',
-    ]);
+    const failedItemStates = new Set<RunItemState>(['failed', 'aborted', 'excluded']);
     const releasedItemStates = new Set<RunItemState>(['succeeded', 'approved']);
     const itemState = (stepId: string, itemKey: string): RunItemState | undefined =>
       runItems.get(`${stepId}#${itemKey}`)?.state;
@@ -1161,9 +1293,26 @@ export class GraphInterpreter {
       const state = itemState(stepId, itemKey);
       return state !== undefined && releasedItemStates.has(state);
     };
-    const itemFailed = (stepId: string, itemKey: string): boolean => {
+    /**
+     * Why an upstream item blocks its downstream (Issue #157): an execution failure and a
+     * manual operator exclusion are both terminal, but only the former is `upstream_failed`.
+     * The distinction is carried through `run_items.error` without widening `RunItemState`.
+     */
+    const itemBlockReason = (
+      stepId: string,
+      itemKey: string,
+    ): 'upstream_failed' | 'excluded' | undefined => {
       const record = runItems.get(`${stepId}#${itemKey}`);
-      return record !== undefined && failedItemStates.has(record.state);
+      if (record === undefined) return undefined;
+      // `rejected` is a pending retry, not a terminal failure: a downstream item must wait for
+      // attempt+1 to settle instead of being written off as upstream_failed (Issue #157 P1).
+      if (record.state === 'failed' || record.state === 'aborted') {
+        return 'upstream_failed';
+      }
+      if (record.state === 'excluded') {
+        return record.error === 'upstream_failed' ? 'upstream_failed' : 'excluded';
+      }
+      return undefined;
     };
 
     const lineageEdgeOf = (stepId: string) =>
@@ -1234,7 +1383,7 @@ export class GraphInterpreter {
       return withForcedRerunToken(rehashed, overridden, revisionForItem, attempt);
     };
 
-    async function runItemTask(plannedIn: PlannedStep, attempt: number): Promise<void> {
+    async function runItemTask(plannedIn: PlannedStep, attempt: number, liveRetry = false): Promise<void> {
       let planned = plannedIn;
       const itemKey = planned.itemKey ?? '';
       const taskKey = `${planned.node.id}#${itemKey}`;
@@ -1422,24 +1571,53 @@ export class GraphInterpreter {
       });
       await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash }, itemKey);
 
-      const outcome = await executeNode({
-        runId,
-        graph,
-        blackboard,
-        planned,
-        outputArtifact,
-        emit: (kind, payload) => emit(step.id, attempt, kind, payload, itemKey),
-        revisionInstructions: revisionForItem,
-        attempt,
-        itemKey,
-        ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
-        virtualNodeId: planned.virtualNodeId ?? virtualNodeId(step.id, itemKey),
-        ...(planned.element === undefined ? {} : { element: planned.element }),
-        ...(planned.partial === undefined ? {} : { partial: planned.partial }),
-        ...(planned.sourceElementIds === undefined
-          ? {}
-          : { sourceElementIds: planned.sourceElementIds }),
-      });
+      let outcome: NodeOutcome;
+      try {
+        outcome = await executeNode({
+          runId,
+          graph,
+          blackboard,
+          planned,
+          outputArtifact,
+          emit: (kind, payload) => emit(step.id, attempt, kind, payload, itemKey),
+          revisionInstructions: revisionForItem,
+          attempt,
+          itemKey,
+          ...(planned.lineageId === undefined ? {} : { lineageId: planned.lineageId }),
+          virtualNodeId: planned.virtualNodeId ?? virtualNodeId(step.id, itemKey),
+          ...(planned.element === undefined ? {} : { element: planned.element }),
+          ...(planned.partial === undefined ? {} : { partial: planned.partial }),
+          ...(planned.sourceElementIds === undefined
+            ? {}
+            : { sourceElementIds: planned.sourceElementIds }),
+        });
+      } catch (error) {
+        // Ordinary executions must propagate durable wait signals to the replay driver.
+        // Only a live or persisted rejection retry settles a thrown error on its new attempt.
+        if (!liveRetry && persisted?.state !== 'rejected') throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        try {
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt,
+            state: 'failed',
+            variantHash,
+            inputHash: planned.inputHash,
+            error: message,
+          });
+          await emit(step.id, attempt, 'node_failed', { error: message }, itemKey);
+        } catch (settleError) {
+          errors.push({
+            nodeId: step.id,
+            error:
+              settleError instanceof Error ? settleError.message : String(settleError),
+          });
+        }
+        return;
+      }
       if (outcome.usage) accumulateUsage(usage, outcome.usage);
 
       if (outcome.status === 'succeeded') {
@@ -1516,6 +1694,26 @@ export class GraphInterpreter {
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         },
         itemKey,
+      );
+    }
+
+    /**
+     * Re-run one rejected item. It uses the same tracked serial turn as the scheduler's first
+     * runs, so multiple simultaneous rejections cannot overlap each other or a first-run
+     * sibling on a `serial` step (Issue #157 P0-1).
+     */
+    async function runRejectedItemRetry(planned: PlannedStep, attempt: number): Promise<void> {
+      const stepId = planned.node.id;
+      const itemKey = planned.itemKey ?? '';
+      const serial = planned.node.itemExecutionMode === 'serial';
+      // Live reject and persisted rejected replay share runItemTask's attempt-scoped failure
+      // settlement and the same admission queue (Issue #157 P1-2/P1-3).
+      await trackItemTask(
+        stepId,
+        itemKey,
+        () => runItemTask(planned, attempt, true),
+        serial,
+        serial ? sourceOrderOfItem(planned) : 0,
       );
     }
 
@@ -1611,7 +1809,7 @@ export class GraphInterpreter {
             }
             // Only this item re-runs, as its own next attempt, with the correction folded in.
             runItems.delete(taskKey);
-            await runItemTask(planned, attempt + 1);
+            await runRejectedItemRetry(planned, attempt + 1);
             return;
           }
 
@@ -1893,29 +2091,81 @@ export class GraphInterpreter {
         params.trialScope === undefined
           ? { items: sourceItems, truncated: false }
           : applyTrialScope(sourceItems, params.trialScope);
-      const expectedItems = trialScoped.items;
       const trialTruncated = trialScoped.truncated;
+      // Issue #157 P1: use the preserved original item scope carried by this run's plan, not
+      // the upstream `skip_failed` reduced source list. That keeps every failed original item
+      // in the fan-in and in lineage validation even when upstream failed it last.
+      const plannedElementIds = plannedItems
+        .map((planned) => planned.itemKey)
+        .filter((itemKey): itemKey is string => itemKey !== undefined);
+      const originalElementIds = originalItemIdsByStep.get(step.id);
+      const expectedElementIds =
+        originalElementIds !== undefined && originalElementIds.length > 0
+          ? originalElementIds
+          : plannedElementIds.length > 0
+            ? plannedElementIds
+            : trialScoped.items.map((item) => item.elementId);
+      const expectedItems: ArtifactItem[] = expectedElementIds.map((elementId) => {
+        const sourceItem = sourceItems.find((item) => item.elementId === elementId);
+        return sourceItem ?? { elementId };
+      });
+      const expectedIds = new Set(expectedItems.map((item) => item.elementId));
+      for (const record of runItems.values()) {
+        if (record.nodeId !== step.id) continue;
+        if (record.state !== 'excluded' || record.error !== 'upstream_failed') continue;
+        if (expectedIds.has(record.itemKey)) continue;
+        expectedIds.add(record.itemKey);
+        expectedItems.push({ elementId: record.itemKey });
+      }
+      // Restore upstream source order for merged failures when the root list is available, so
+      // `keep_null` still lays out e1/e2/e3 rather than appending a recovered e2 at the end.
+      const rootItems = itemsOfArtifact(
+        artifactsByNode.get(lineageRootArtifactNode(graph, elementEdge.source)),
+      );
+      if (rootItems.length > 0) {
+        const rootIndex = new Map(rootItems.map((item, index) => [item.elementId, index]));
+        expectedItems.sort((left, right) => {
+          const leftIndex = rootIndex.get(left.elementId) ?? Number.MAX_SAFE_INTEGER;
+          const rightIndex = rootIndex.get(right.elementId) ?? Number.MAX_SAFE_INTEGER;
+          return leftIndex - rightIndex;
+        });
+      }
 
       // Excluded items are the operator's deliberate removal: they leave the fan-in silently
-      // (not a failure) and make the aggregate a subset. Only genuine failures drive the policy.
+      // (not a failure) and make the aggregate a subset. Genuine execution failures AND items
+      // skipped because an upstream failed both drive the failure policy; the latter is
+      // persisted as state `excluded` with the machine-readable error `upstream_failed`
+      // (Issue #157), so it must never be mistaken for a deliberate operator exclusion.
       const isFailureState = (state: RunItemState | undefined): boolean =>
         state === 'failed' || state === 'rejected' || state === 'aborted';
+      const isUpstreamFailure = (record: RunItemRecord | undefined): boolean =>
+        record?.state === 'excluded' && record.error === 'upstream_failed';
 
       const failedKeys: string[] = [];
+      const upstreamFailedKeys: string[] = [];
+      const excludedKeys: string[] = [];
       for (const item of expectedItems) {
         const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
         if (isFailureState(stateRecord?.state)) failedKeys.push(item.elementId);
+        else if (isUpstreamFailure(stateRecord)) upstreamFailedKeys.push(item.elementId);
+        else if (stateRecord?.state === 'excluded') excludedKeys.push(item.elementId);
       }
-      const excludedAny = expectedItems.some(
-        (item) => runItems.get(`${step.id}#${item.elementId}`)?.state === 'excluded',
-      );
+      const excludedAny = excludedKeys.length > 0;
+      const failureKeys = [...failedKeys, ...upstreamFailedKeys];
       const policy: PartialFailurePolicy | undefined = step.partialFailurePolicy;
-      if (failedKeys.length > 0) {
+      if (failureKeys.length > 0) {
         if (policy === undefined || policy === 'pause_for_retry') {
+          const details: string[] = [];
+          if (failedKeys.length > 0) details.push(`element items failed: ${failedKeys.join(',')}`);
+          if (upstreamFailedKeys.length > 0) {
+            details.push(`upstream_failed: ${upstreamFailedKeys.join(',')}`);
+          }
           const error =
             policy === 'pause_for_retry'
-              ? `partial_failure_pause_for_retry: ${failedKeys.join(',')}`
-              : `element items failed: ${failedKeys.join(',')}`;
+              ? `partial_failure_pause_for_retry: ${failureKeys.join(',')}${
+                  upstreamFailedKeys.length > 0 ? ' (upstream_failed)' : ''
+                }`
+              : details.join('; ');
           errors.push({ nodeId: step.id, error });
           await emit(step.id, 1, 'node_failed', { error });
           return false;
@@ -1928,14 +2178,17 @@ export class GraphInterpreter {
       // contributed its hash and size, so the subset aggregate looked byte-identical to the
       // full one and a cache hit re-published the item the operator had just removed.
       const retainedKeys: string[] = [];
-      const partialFailure = failedKeys.length > 0;
+      const partialFailure = failureKeys.length > 0;
       for (const item of expectedItems) {
         const stateRecord = runItems.get(`${step.id}#${item.elementId}`);
-        // Excluded: not fanned in and never a failure.
-        if (stateRecord?.state === 'excluded') continue;
+        const upstreamFailed = isUpstreamFailure(stateRecord);
+        // Operator exclusion: not fanned in and never a failure. An upstream failure shares the
+        // `excluded` state (closed enum) but is NOT a deliberate removal — let the policy handle it.
+        if (stateRecord?.state === 'excluded' && !upstreamFailed) continue;
         const key = itemArtifactKey(outputArtifact.id, item.elementId);
         const artifact = itemArtifacts.get(key);
-        const failed = isFailureState(stateRecord?.state) || artifact === undefined;
+        const failed =
+          isFailureState(stateRecord?.state) || upstreamFailed || artifact === undefined;
         if (!failed && artifact !== undefined) {
           retainedKeys.push(item.elementId);
           if (artifact.items !== undefined && artifact.items.length > 0) {
@@ -1971,7 +2224,8 @@ export class GraphInterpreter {
 
       const lineageEdge = lineageEdgeOf(step.id);
       if (lineageEdge !== undefined) {
-        const sourceIds = sourceItems.map((item) => item.elementId);
+        // P1-1: validate against the preserved original scope, not the reduced source list.
+        const sourceIds = expectedItems.map((item) => item.elementId);
         const lastArtifact = [...itemArtifacts.entries()]
           .filter(([key]) => key.startsWith(`${outputArtifact.id}#`))
           .map(([, artifact]) => artifact)
@@ -2056,7 +2310,7 @@ export class GraphInterpreter {
           attempt,
           inputHash: aggregateHash,
           type: outputArtifact.dataType.media,
-          summary: `${outputItems.length}/${sourceItems.length} items`,
+          summary: `${outputItems.length}/${expectedItems.length} items`,
           storageUri: itemArtifactList[0]?.storageUri ?? `artifact://aggregate/${runId}/${outputArtifact.id}`,
           sizeBytes,
           items: outputItems,
@@ -2082,6 +2336,9 @@ export class GraphInterpreter {
       return true;
     };
 
+    // Issue #157 P1: preserve each element step's original item scope before an upstream
+    // `skip_failed` aggregate can shrink the source list and replanning drops failed items.
+    const originalPlannedByStep = new Map<string, PlannedStep[]>();
     for (;;) {
       const plan = buildPlan(selectedBranchNodeId);
       const allPlanned = plan.waves.flatMap((wave) => wave.steps);
@@ -2091,11 +2348,46 @@ export class GraphInterpreter {
         list.push(planned);
         plannedByStep.set(planned.node.id, list);
       }
+      for (const [stepId, items] of plannedByStep) {
+        captureOriginalItemScope(stepId);
+        if (originalPlannedByStep.has(stepId)) continue;
+        if (items.length > 0 && items.every((item) => item.itemKey !== undefined)) {
+          originalPlannedByStep.set(stepId, items);
+        }
+      }
+      const skippedStepIds = new Set(plan.skipped.map((entry) => entry.nodeId));
+      const effectivePlannedByStep = new Map<string, PlannedStep[]>();
+      const effectiveStepIds = new Set([
+        ...plannedByStep.keys(),
+        ...originalPlannedByStep.keys(),
+      ]);
+      for (const stepId of effectiveStepIds) {
+        const currentItems = plannedByStep.get(stepId) ?? [];
+        const original = originalPlannedByStep.get(stepId);
+        if (original === undefined) {
+          effectivePlannedByStep.set(stepId, currentItems);
+          continue;
+        }
+        // A branch-pruned / out-of-scope / frozen step is intentionally absent; never
+        // resurrect it just because it had an original plan. A step whose source list
+        // shrank to [] because upstream failed is not skipped and MUST stay in scope.
+        if (currentItems.length === 0 && skippedStepIds.has(stepId)) {
+          effectivePlannedByStep.set(stepId, currentItems);
+          continue;
+        }
+        const currentByKey = new Map(currentItems.map((item) => [item.itemKey, item]));
+        const originalKeys = new Set(original.map((item) => item.itemKey));
+        const merged = original.map((item) => currentByKey.get(item.itemKey) ?? item);
+        for (const item of currentItems) {
+          if (!originalKeys.has(item.itemKey)) merged.push(item);
+        }
+        effectivePlannedByStep.set(stepId, merged);
+      }
 
       // Aggregate an element step once every one of its planned items has been attempted and
       // none of them is still in flight.
       let progressed = false;
-      for (const [stepId, plannedItems] of plannedByStep) {
+      for (const [stepId, plannedItems] of effectivePlannedByStep) {
         if (aggregated.has(stepId)) continue;
         if (plannedItems.length === 0 || plannedItems.some((p) => p.itemKey === undefined)) {
           continue;
@@ -2111,7 +2403,8 @@ export class GraphInterpreter {
             state === undefined ||
             state === 'queued' ||
             state === 'running' ||
-            state === 'awaiting_approval'
+            state === 'awaiting_approval' ||
+            state === 'rejected'
           );
         });
         if (notSettled) continue;
@@ -2125,30 +2418,40 @@ export class GraphInterpreter {
       if (progressed) continue;
 
       const pending: Array<{ planned: PlannedStep; key: string; itemKey?: string; stepId: string }> = [];
-      for (const planned of allPlanned) {
+      const pendingKeys = new Set<string>();
+      const addPending = (planned: PlannedStep): void => {
         const stepId = planned.node.id;
         const key = planned.itemKey === undefined ? stepId : `${stepId}#${planned.itemKey}`;
-        if (attempted.has(key)) continue;
-        if (blockedWhole.has(stepId)) continue;
+        if (pendingKeys.has(key)) return;
+        if (attempted.has(key)) return;
+        if (blockedWhole.has(stepId)) return;
+        pendingKeys.add(key);
         pending.push({
           planned,
           key,
           stepId,
           ...(planned.itemKey === undefined ? {} : { itemKey: planned.itemKey }),
         });
+      };
+      for (const planned of allPlanned) addPending(planned);
+      // Re-include original item tasks that vanished from the reduced plan; taskStatus marks
+      // the ones whose upstream failed as `excluded` + `upstream_failed` (P1-1).
+      for (const plannedItems of effectivePlannedByStep.values()) {
+        for (const planned of plannedItems) addPending(planned);
       }
 
-      const artifactStatus = (
-        artifactId: string,
-        itemKey?: string,
-      ): 'ready' | 'waiting' | 'blocked' => {
+      type GateStatus = 'ready' | 'waiting' | 'blocked_upstream_failed' | 'blocked_excluded';
+      const artifactStatus = (artifactId: string, itemKey?: string): GateStatus => {
         if (artifactsByNode.has(artifactId)) return 'ready';
         if (entryIds.has(artifactId)) return 'ready';
         const producer = producerStepOfArtifactNode(artifactId);
         if (producer === undefined) return 'ready';
-        if (failedSteps.has(producer)) return 'blocked';
+        if (failedSteps.has(producer)) return 'blocked_upstream_failed';
         if (itemKey !== undefined) {
-          if (itemFailed(producer, itemKey)) return 'blocked';
+          const reason = itemBlockReason(producer, itemKey);
+          if (reason !== undefined) {
+            return reason === 'excluded' ? 'blocked_excluded' : 'blocked_upstream_failed';
+          }
           if (itemReleased(producer, itemKey)) return 'ready';
         }
         return 'waiting';
@@ -2156,7 +2459,7 @@ export class GraphInterpreter {
 
       const taskStatus = (
         task: { planned: PlannedStep; itemKey?: string; stepId: string },
-      ): 'ready' | 'waiting' | 'blocked' => {
+      ): GateStatus => {
         const stepId = task.stepId;
         const upstreamEdges = graph.edges.filter(
           (edge) =>
@@ -2165,7 +2468,7 @@ export class GraphInterpreter {
             (edge.kind === 'data' || edge.kind === 'branch'),
         );
         const elementEdge = elementSourceEdge(graph, stepId);
-        let status: 'ready' | 'waiting' | 'blocked' = 'ready';
+        let status: GateStatus = 'ready';
         for (const edge of upstreamEdges) {
           if (elementEdge !== undefined && edge.id === elementEdge.id) {
             if (task.itemKey === undefined) continue;
@@ -2174,21 +2477,26 @@ export class GraphInterpreter {
               // Gate on the item being RELEASED, not merely produced: a pending checkpoint
               // must not let downstream consume bytes the operator has not approved yet.
               if (itemReleased(producer, task.itemKey)) continue;
-              if (itemFailed(producer, task.itemKey)) return 'blocked';
+              const reason = itemBlockReason(producer, task.itemKey);
+              if (reason !== undefined) {
+                return reason === 'excluded' ? 'blocked_excluded' : 'blocked_upstream_failed';
+              }
               const aggregate = artifactsByNode.get(edge.source);
               if (aggregate !== undefined) {
                 const hasItem =
                   aggregate.items === undefined ||
                   aggregate.items.some((item) => item.elementId === task.itemKey);
                 if (hasItem) continue;
-                return 'blocked';
+                return 'blocked_upstream_failed';
               }
               status = 'waiting';
               continue;
             }
           }
           const current = artifactStatus(edge.source, task.itemKey);
-          if (current === 'blocked') return 'blocked';
+          if (current === 'blocked_upstream_failed' || current === 'blocked_excluded') {
+            return current;
+          }
           if (current === 'waiting') status = 'waiting';
         }
         return status;
@@ -2197,7 +2505,8 @@ export class GraphInterpreter {
       const ready: typeof pending = [];
       for (const task of pending) {
         const status = taskStatus(task);
-        if (status === 'blocked') {
+        if (status === 'blocked_upstream_failed' || status === 'blocked_excluded') {
+          const manualExclusion = status === 'blocked_excluded';
           attempted.add(task.key);
           if (task.itemKey !== undefined) {
             await recordItem({
@@ -2207,10 +2516,19 @@ export class GraphInterpreter {
               lineageId: task.planned.lineageId ?? null,
               attempt: 1,
               state: 'excluded',
+              // Issue #157: machine-readable marker so the downstream aggregate can tell an
+              // upstream execution failure apart from a deliberate operator exclusion.
+              error: manualExclusion ? null : 'upstream_failed',
               variantHash: actualVariantHash(task.planned.node) ?? null,
               inputHash: task.planned.inputHash,
             });
-            await emit(task.stepId, 1, 'node_skipped', { reason: 'upstream_failed' }, task.itemKey);
+            await emit(
+              task.stepId,
+              1,
+              'node_skipped',
+              { reason: manualExclusion ? 'excluded' : 'upstream_failed' },
+              task.itemKey,
+            );
           } else if (!blockedWhole.has(task.stepId)) {
             blockedWhole.add(task.stepId);
             errors.push({ nodeId: task.stepId, error: 'upstream step failed' });
@@ -2224,7 +2542,42 @@ export class GraphInterpreter {
       if (progressed) continue;
 
       for (const task of ready) {
-        if (running.size >= concurrency) break;
+        // Issue #157: item tasks (first run + every retry) all go through the unified
+        // admission queue below, which enforces the global slot limit and serial-per-step
+        // limit. Only whole-step tasks bypass the item queue and check the pool directly.
+        if (task.itemKey === undefined && running.size >= concurrency) continue;
+        if (
+          task.itemKey !== undefined &&
+          task.planned.node.itemExecutionMode === 'serial'
+        ) {
+          // P0-2: start in upstream source order even when an earlier item's upstream has not
+          // settled yet. An awaiting-approval predecessor releases the next item; a terminal
+          // predecessor (succeeded/approved/excluded/failed/aborted) releases it too. A
+          // running/queued/undefined/rejected predecessor blocks it so e3 can never overtake
+          // e1/e2 and no deadlock is introduced.
+          const stepItems = effectivePlannedByStep.get(task.stepId) ?? [];
+          const position = stepItems.findIndex(
+            (candidate) => candidate.itemKey === task.itemKey,
+          );
+          let blockedByPredecessor = false;
+          for (let index = 0; index < position; index += 1) {
+            const predecessorKey = stepItems[index]?.itemKey;
+            if (predecessorKey === undefined) continue;
+            const predecessorState = runItems.get(
+              `${task.stepId}#${predecessorKey}`,
+            )?.state;
+            if (
+              predecessorState === undefined ||
+              predecessorState === 'queued' ||
+              predecessorState === 'running' ||
+              predecessorState === 'rejected'
+            ) {
+              blockedByPredecessor = true;
+              break;
+            }
+          }
+          if (blockedByPredecessor) continue;
+        }
         attempted.add(task.key);
         if (!queuedKeys.has(task.key)) {
           queuedKeys.add(task.key);
@@ -2251,22 +2604,39 @@ export class GraphInterpreter {
             : persistedItem.state === 'rejected'
               ? persistedItem.attempt + 1
               : Math.max(persistedItem.attempt, attemptsByNode.get(attemptKey) ?? 0);
-        const promise =
-          task.itemKey === undefined
-            ? runWholeTask(task.planned, attempt)
-            : runItemTask(task.planned, attempt);
+        if (task.itemKey !== undefined) {
+          const serial = task.planned.node.itemExecutionMode === 'serial';
+          trackItemTask(
+            task.stepId,
+            task.itemKey,
+            () => runItemTask(task.planned, attempt),
+            serial,
+            serial ? sourceOrderOfItem(task.planned) : 0,
+          );
+          continue;
+        }
+        if (running.size >= concurrency) {
+          attempted.delete(task.key);
+          continue;
+        }
+        const promise = runWholeTask(task.planned, attempt);
         let tracked: Promise<void>;
         tracked = promise.finally(() => {
           running.delete(tracked);
+          admitQueuedItemTasks();
         });
-        running.set(tracked, {
-          stepId: task.stepId,
-          ...(task.itemKey === undefined ? {} : { itemKey: task.itemKey }),
-        });
+        running.set(tracked, { stepId: task.stepId });
       }
 
-      if (running.size > 0 || approvalTasks.size > 0) {
-        await Promise.race([...running.keys(), ...approvalTasks.values()]);
+      if (
+        running.size > 0 ||
+        approvalTasks.size > 0 ||
+        queuedItemTasks.length > 0
+      ) {
+        admitQueuedItemTasks();
+        if (running.size > 0 || approvalTasks.size > 0) {
+          await Promise.race([...running.keys(), ...approvalTasks.values()]);
+        }
         continue;
       }
       // Nothing is running and nothing more is ready: if tasks remain, their upstream failed

@@ -24,7 +24,7 @@ import {
   PRIVATE_STEP_TUNING_RULES,
   REQUIRED_FIELDS_CONTRACT_RULES,
 } from './agent.js';
-import { OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
+import { ITEM_EXECUTION_GUIDANCE, OBJECTIVE_FIDELITY_RULES } from './graph-mutation-contract.js';
 import { listProvenanceSkills } from './skills.js';
 
 /**
@@ -1766,9 +1766,51 @@ describe('describeNode — port fields + scripts context injection (Issue #83)',
     };
     expect(describeNode(artifact)).toContain('fields=videos[].link');
   });
+
+  it('surfaces itemExecutionMode when set and stays unchanged for legacy steps', () => {
+    const base: StepNode = {
+      id: 's',
+      nodeType: 'step',
+      label: 'S',
+      kind: 'skill',
+      executionTier: 'fast',
+      skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+      inputs: [],
+      outputs: [],
+      config: {},
+    };
+    expect(describeNode(base)).not.toContain('itemExecutionMode');
+    expect(describeNode({ ...base, itemExecutionMode: 'serial' })).toContain(
+      'itemExecutionMode=serial',
+    );
+    expect(describeNode({ ...base, itemExecutionMode: 'parallel' })).toContain(
+      'itemExecutionMode=parallel',
+    );
+  });
 });
 
 describe('buildPrompt — validateTypes diagnostics injection (Issue #83)', () => {
+  it('injects the itemExecutionMode two-layer guidance into the one-shot prompt', async () => {
+    let captured = '';
+    await proposeMutations({
+      llmGateway: {
+        invokeFastNode: async (params: { messages: Array<{ content: unknown }> }) => {
+          captured = String(params.messages[0]?.content ?? '');
+          return { outputText: '{"summary":"","mutations":[]}' };
+        },
+      } as never,
+      config: { actorId: 'operator' } as never,
+      graph: EMPTY_GRAPH,
+      blackboard: { entries: {}, assetUris: {}, version: 1, contentHash: '' } as never,
+      skills: [],
+      scope: { kind: 'graph' },
+      instruction: '搭一条流程',
+    });
+    expect(captured).toContain(ITEM_EXECUTION_GUIDANCE.join('\n'));
+    expect(captured).toContain('itemExecutionMode');
+    expect(captured).toContain('fanout: "element"');
+  });
+
   it('surfaces an incompatible type gap at the top of the one-shot prompt', async () => {
     const mismatched: GraphIR = {
       graphId: 'g-diag',

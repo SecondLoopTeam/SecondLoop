@@ -97,6 +97,7 @@ import {
   GRAPH_MUTATION_KINDS,
   graphMutationShapesForScope,
   isBrowserStepNode,
+  ITEM_EXECUTION_GUIDANCE,
   MCP_STEP_SELECTION_GUIDANCE,
   OBJECTIVE_FIDELITY_RULES,
   MUTATION_KINDS_REQUIRING_NODE_ID,
@@ -109,6 +110,7 @@ import {
   renderGraphMutationExample,
   truncateMcpInstructions,
   validateEnvBindingKinds,
+  validateItemExecutionModeShape,
   validateMcpMountsShape,
   validateProposalAccountBindings,
   validateSetBlackboardShape,
@@ -489,6 +491,12 @@ export function validateMutationStructure(
           `第 ${position} 条 addStep 的 node`,
         );
         if (mountError !== null) return mountError;
+        const modeError = validateItemExecutionModeShape(
+          nodeRecord['itemExecutionMode'],
+          nodeRecord['config'],
+          `第 ${position} 条 addStep 的 node`,
+        );
+        if (modeError !== null) return modeError;
         if (stepKind === 'mcp' && nodeRecord['mcpServers'] !== undefined) {
           return `第 ${position} 条 addStep 的 kind:"mcp" 使用顶层 mcp，不得同时提供 mcpServers（二者互斥）；需要运行时自主组合多个工具请改用 kind:"skill" + mcpServers。`;
         }
@@ -556,6 +564,12 @@ export function validateMutationStructure(
         `第 ${position} 条 updateStep 的 patch`,
       );
       if (patchMountError !== null) return patchMountError;
+      const patchModeError = validateItemExecutionModeShape(
+        patchRecord['itemExecutionMode'],
+        patchRecord['config'],
+        `第 ${position} 条 updateStep 的 patch`,
+      );
+      if (patchModeError !== null) return patchModeError;
     }
     if (kind === 'setApproval' && typeof record['requiresApproval'] !== 'boolean') {
       return `第 ${position} 条 setApproval 必须包含布尔字段 requiresApproval。`;
@@ -2312,6 +2326,9 @@ export function buildSystemPrompt(
     '## MCP 步骤选型（固定单动作 vs 开放多工具组合）',
     ...MCP_STEP_SELECTION_GUIDANCE,
     '',
+    '## 逐条步骤与串并行决策准则',
+    ...ITEM_EXECUTION_GUIDANCE,
+    '',
     '## 共享设定感知与主动规划（setBlackboard）',
     ...(sharedContext === undefined
       ? []
@@ -2337,7 +2354,7 @@ export function buildSystemPrompt(
     '- artifact 的载体是 node.dataType = { media, cardinality }；media ∈ markdown|text|json|image|audio|video|bundle，cardinality ∈ single|list。没有 artifactType 这种字段。',
     '- step 用 kind:"skill" 时必须有 skillRef:{skillId,skillVersion}（skillVersion 可默认 "1.0.0"）；step 的 inputs/outputs 直接使用 list_skills 返回的端口对象（它已是完整 PortSpec：{ slot, label, required, dataType:{ media, cardinality } }），照抄即可，切勿只写 { slot, media, cardinality }。用 kind:"light" 时用 lightSpec:{mode:"inline_prompt",prompt}（或 mode:"builtin_transform",transformOp）。',
     '- 每个 step 至少声明一个 outputs 输出端口；并且必须能运行：链路要以一个带 sourceInput 的入口产物（无入边）开头，逐级 connect 进入下游 step 的输入端口。',
-    '- connect 的 edge 只需 { source, target, slot }：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）。',
+    '- connect 的 edge 必填 { source, target, slot }，可选 kind / fanout / lineageInherit：source/target 是节点 id（可以是同一列表里前面 addArtifact/addStep 刚建的 id），slot 必须是接收方 step 声明的端口名（artifact→step 用该 step 的 inputs，step→artifact 用该 step 的 outputs）；需要逐项处理 list → single 时传 fanout: "element"，整份列表整体处理用 fanout: "whole"（或不传）。',
     '- 浏览器步骤（技能 allowedTools 含 browser_*）默认不绑定网站账号：node.config / patch.config 不填 browserProfileKey，登录态会在运行时按网站主域自动记忆与复用；仅当操作者明确指定使用某个真实存在且状态为 active 的账号连接时才绑定该 profileKey，绝不绑定 pending_login、expired、revoked 等失效账号。目标全部写进 config.objective（单一输入框，可含起始网址/站点名；未提供网址时不要编造固定网址）；不要再产出 targetUrl、maxPages、scope 键。浏览器类任务：若已有精确匹配的业务公共浏览器步骤优先直用；使用通用底板 `browser-agent` 时必须同批 `forkSkillVariant`。',
     '- 不要为浏览器步骤的 objective 写入「不登录」「无需登录」「禁止登录」等禁止登录的强禁令，除非操作者明确要求禁止登录：运行时遇到登录墙会主动请求人工登录并继续，写入此禁令只会让步骤在登录墙前卡死。',
     '- 若某公共技能在 list_skills 里标注 inputs 为 []，你一旦把它放进流程，就必须给该 step 额外声明一个与上游产物 media 匹配的输入端口并 connect 进来（否则会因“既无输入端口又无入边”而无法运行）；真正无需上游数据的孤立步骤不适合放进有上游的链路。',

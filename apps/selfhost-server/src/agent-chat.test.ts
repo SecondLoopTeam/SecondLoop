@@ -39,6 +39,7 @@ import {
   GRAPH_MUTATION_EXAMPLE,
   GRAPH_MUTATION_KINDS,
   GRAPH_MUTATION_SHAPES,
+  ITEM_EXECUTION_GUIDANCE,
   OBJECTIVE_FIDELITY_RULES,
 } from './graph-mutation-contract.js';
 import { PRIVATE_STEP_TUNING_RULES, REQUIRED_FIELDS_CONTRACT_RULES } from './agent.js';
@@ -2036,5 +2037,94 @@ describe('buildSystemPrompt — subtree scope line (Issue #83)', () => {
       expect(prompt).not.toContain(forbidden);
     }
     expect(prompt).not.toContain('端到端最小示例');
+  });
+});
+
+
+describe('itemExecutionMode prompt and structural validation (Issue #157)', () => {
+  it('removes the contradictory connect-only-{source,target,slot} line and covers fanout + two-layer guidance', () => {
+    const prompt = buildSystemPrompt({ kind: 'graph' });
+    expect(prompt).not.toContain('只需 { source, target, slot }');
+    expect(prompt).not.toContain('只需 `{ source, target, slot }`');
+    expect(prompt).toContain('fanout: "element"');
+    expect(prompt).toContain('itemExecutionMode');
+    expect(prompt).toContain(ITEM_EXECUTION_GUIDANCE.join('\n'));
+    expect(prompt).toContain('list → single');
+    expect(prompt).toContain('whole');
+    expect(prompt).toContain('依次逐条');
+    expect(prompt).toContain('同时运行');
+    expect(prompt).toContain('建图说明');
+  });
+
+  it('validateMutationStructure accepts top-level parallel/serial and rejects illegal values and config.itemExecutionMode', () => {
+    const step = (overrides: Record<string, unknown> = {}) => ({
+      id: 's1',
+      nodeType: 'step',
+      label: 'S',
+      kind: 'light',
+      executionTier: 'fast',
+      lightSpec: { mode: 'inline_prompt', prompt: 'x' },
+      inputs: [],
+      outputs: [
+        {
+          slot: 'out',
+          label: 'out',
+          required: true,
+          dataType: { media: 'json', cardinality: 'list' },
+        },
+      ],
+      config: {},
+      ...overrides,
+    });
+
+    expect(
+      validateMutationStructure(
+        [{ kind: 'addStep', node: step({ itemExecutionMode: 'parallel' }) }],
+        { kind: 'graph' },
+      ),
+    ).toBeNull();
+    expect(
+      validateMutationStructure(
+        [{ kind: 'addStep', node: step({ itemExecutionMode: 'serial' }) }],
+        { kind: 'graph' },
+      ),
+    ).toBeNull();
+    expect(
+      validateMutationStructure(
+        [{ kind: 'updateStep', nodeId: 's1', patch: { itemExecutionMode: 'serial' } }],
+        { kind: 'graph' },
+      ),
+    ).toBeNull();
+
+    expect(
+      validateMutationStructure(
+        [{ kind: 'addStep', node: step({ itemExecutionMode: 'queued' }) }],
+        { kind: 'graph' },
+      ),
+    ).toContain('itemExecutionMode');
+    expect(
+      validateMutationStructure(
+        [{ kind: 'updateStep', nodeId: 's1', patch: { itemExecutionMode: 'queued' } }],
+        { kind: 'graph' },
+      ),
+    ).toContain('itemExecutionMode');
+    expect(
+      validateMutationStructure(
+        [{ kind: 'addStep', node: step({ config: { itemExecutionMode: 'serial' } }) }],
+        { kind: 'graph' },
+      ),
+    ).toContain('config.itemExecutionMode');
+    expect(
+      validateMutationStructure(
+        [
+          {
+            kind: 'updateStep',
+            nodeId: 's1',
+            patch: { config: { itemExecutionMode: 'serial' } },
+          },
+        ],
+        { kind: 'graph' },
+      ),
+    ).toContain('config.itemExecutionMode');
   });
 });
