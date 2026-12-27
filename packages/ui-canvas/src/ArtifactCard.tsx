@@ -2,7 +2,7 @@ import { Handle, Position } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
-import type { ApprovalDecision, DataTypeSpec, GraphIR, MediaKind } from '@secondloop/core';
+import type { ApprovalDecision, ArtifactNode, DataTypeSpec, GraphIR, MediaKind } from '@secondloop/core';
 import { sourceInputAttachments } from '@secondloop/core';
 import { checkpointScope, useDecisionKeys } from './approval-key.js';
 import {
@@ -15,6 +15,7 @@ import type { ArtifactPreviewView, PreviewDensity } from './artifact-preview.js'
 import { describeSkipReason } from './run-state.js';
 import { useCanvasRuntime } from './canvas-context.js';
 import type { ArtifactFlowData, ArtifactFlowNode } from './graph-to-flow.js';
+import type { NodeRuntime } from './run-state.js';
 import type { LodTier } from './lod.js';
 import type { CanvasActions } from './canvas-context.js';
 import { MEDIA_LABEL, MEDIA_OPTIONS } from './node-creation.js';
@@ -65,6 +66,64 @@ const FORMAT_LABEL: Record<MediaKind, string> = {
   video: '视频',
   bundle: '文件包',
 };
+
+/** The counting unit a real multi-item media list reads in: 「N 张」「N 段」「N 份」. */
+const MEDIA_COUNT_UNIT: Partial<Record<MediaKind, string>> = {
+  image: '张',
+  video: '段',
+  audio: '段',
+  bundle: '份',
+};
+
+/** The generic word for a media list whose count is not known yet (nothing produced). */
+const MEDIA_MULTI_WORD: Partial<Record<MediaKind, string>> = {
+  image: '多张',
+  video: '多段',
+  audio: '多段',
+  bundle: '多份',
+};
+
+/**
+ * What a list artifact's footer/badge adds after its media name.
+ *
+ * Structured and text collections are always a 「列表」: their item count is carried by the
+ * corner `×N` badge, so the label must not repeat a runtime total (which is what made a
+ * single-file artifact read as 「多份」). Media and file collections name the true count
+ * instead — nothing produced yet says 「多张/多段/多份」, exactly one file says nothing (just
+ * the media name), and two or more spell out the real number.
+ */
+function listSuffix(media: MediaKind, count: number): string | null {
+  if (media === 'json' || media === 'text' || media === 'markdown') return '列表';
+  const unit = MEDIA_COUNT_UNIT[media];
+  const multi = MEDIA_MULTI_WORD[media];
+  if (unit === undefined || multi === undefined) return null;
+  if (count === 0) return multi;
+  if (count === 1) return null;
+  return `${count} ${unit}`;
+}
+
+/** The 「单份 / ?」second option in the type switcher, worded for the current media. */
+function listOptionLabel(media: MediaKind): string {
+  if (media === 'json' || media === 'text' || media === 'markdown') return '列表';
+  return MEDIA_MULTI_WORD[media] ?? '多份';
+}
+
+/**
+ * How many media files the artifact really produced.
+ *
+ * A declared `list` cardinality is not a count: a card can hold one file today (a partial
+ * run) or twenty. Read the run view's per-file collections first (`items`, then
+ * `mediaUrls`), fall back to “one exists” when only the single-file carrier is present, and
+ * 0 while nothing has been produced.
+ */
+function artifactMediaCount(node: NodeRuntime | undefined): number {
+  if (node === undefined) return 0;
+  const itemsCount = node.items?.length ?? 0;
+  if (itemsCount > 0) return itemsCount;
+  const mediaUrlsCount = node.mediaUrls?.length ?? 0;
+  if (mediaUrlsCount > 0) return mediaUrlsCount;
+  return node.artifact !== undefined || node.artifactUrl !== undefined ? 1 : 0;
+}
 
 /**
  * Whether a click target sits inside a link.
@@ -384,17 +443,36 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   const applyType = useCallback(
     (patch: Partial<DataTypeSpec>) => {
       if (readOnly) return;
-      const next: DataTypeSpec = {
-        media: data.media,
-        cardinality: data.cardinality,
-        ...(data.semanticTag === undefined ? {} : { semanticTag: data.semanticTag }),
-        ...(data.requiredFields === undefined ? {} : { requiredFields: data.requiredFields }),
-        ...patch,
-      };
+      /*
+       * The flow data mirrors only media/cardinality, so rebuilding the type from `data`
+       * silently dropped mediaConstraints and elementType on every switch. Read the real
+       * ArtifactNode.dataType off the graph and merge the patch onto it, then drop the two
+       * optional fields the new type can no longer honour: a different media cannot keep the
+       * old frame/mime constraints, and a non-list cannot keep an element type. Keeping them
+       * only when still applicable stops an incompatible dirty field from riding along.
+       */
+      const graphNode = graph?.nodes.find(
+        (candidate): candidate is ArtifactNode =>
+          candidate.id === id && candidate.nodeType === 'artifact',
+      );
+      const prev: DataTypeSpec =
+        graphNode !== undefined
+          ? graphNode.dataType
+          : {
+              media: data.media,
+              cardinality: data.cardinality,
+              ...(data.semanticTag === undefined ? {} : { semanticTag: data.semanticTag }),
+              ...(data.requiredFields === undefined
+                ? {}
+                : { requiredFields: data.requiredFields }),
+            };
+      const next: DataTypeSpec = { ...prev, ...patch };
+      if (next.media !== prev.media) delete next.mediaConstraints;
+      if (next.cardinality !== 'list') delete next.elementType;
       runtime.onEditArtifactType(id, next);
       setSwitchingType(false);
     },
-    [data, id, runtime, readOnly],
+    [data, graph, id, runtime, readOnly],
   );
 
   const role = data.entry
@@ -542,14 +620,16 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     selected || moreOpen
       ? 'opacity-100'
       : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto';
-  const mediaBadge = mediaCornerBadge(data);
+  const mediaCount = artifactMediaCount(node);
+  const mediaBadge = mediaCornerBadge(data, mediaCount);
+  const footerSuffix = data.cardinality === 'list' ? listSuffix(data.media, mediaCount) : null;
 
   const toolbarActions: CardToolbarAction[] = [];
   if (!data.entry) {
     toolbarActions.push({
       key: 'review',
       icon: 'open_in_full',
-      label: '全屏审校',
+      label: readOnly ? '全屏查看' : '全屏审校',
       onClick: () => runtime.onOpenReview(id),
     });
   }
@@ -1049,7 +1129,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               }}
             >
               {FORMAT_LABEL[data.media]}
-              {data.cardinality === 'list' ? ' · 多份' : ''}
+              {footerSuffix === null ? '' : ` · ${footerSuffix}`}
             </button>
             {switchingType && !readOnly ? (
               <TypeSwitcher media={data.media} cardinality={data.cardinality} onApply={applyType} />
@@ -1147,14 +1227,16 @@ function roleIcon(role: string): CardIconName | null {
 }
 
 /**
- * The corner stamp on a media frame: the source aspect ratio and whether there is more than
- * one image. Both are things the operator cannot read off a cropped `object-cover` frame,
- * and neither is worth a line of its own.
+ * The corner stamp on a media frame: the source aspect ratio and the real produced count.
+ *
+ * Both are things the operator cannot read off a cropped `object-cover` frame, and neither
+ * is worth a line of its own. The count half mirrors the footer: nothing produced yet says
+ * 「多张/多段/多份」, exactly one file says nothing, and two or more spell the number.
  */
-function mediaCornerBadge(data: ArtifactFlowData): string | null {
+function mediaCornerBadge(data: ArtifactFlowData, count: number): string | null {
   const parts = [
     data.aspectRatio === undefined ? null : `原图 ${data.aspectRatio}`,
-    data.cardinality === 'list' ? '多份' : null,
+    data.cardinality === 'list' ? listSuffix(data.media, count) : null,
   ].filter((part): part is string => part !== null);
   return parts.length === 0 ? null : parts.join(' · ');
 }
@@ -1234,7 +1316,7 @@ function TypeSwitcher(props: {
             }`}
             onClick={() => onApply({ cardinality: option })}
           >
-            {option === 'single' ? '单份' : '多份'}
+            {option === 'single' ? '单份' : listOptionLabel(media)}
           </button>
         ))}
       </div>
@@ -1349,15 +1431,17 @@ function ArtifactBody(props: {
     );
   }
 
-  // video / audio / file / json share the same wrapper; only video carries the media corner
-  // stamp the shared frame does not draw.
+  // video / audio / file / json share the same wrapper. Every media kind that owns a
+  // corner stamp (video, audio, file/bundle) draws it here; json/text never do.
   return (
     <div
       className={`relative ${openProps.className ?? ''}`}
       {...(openClick === undefined ? {} : { onClick: openClick, title: '打开全屏审校' })}
     >
       <ArtifactPreview view={view} density={density} />
-      {view.kind === 'video' ? <MediaBadge text={badge} /> : null}
+      {view.kind === 'video' || view.kind === 'audio' || view.kind === 'file' ? (
+        <MediaBadge text={badge} />
+      ) : null}
     </div>
   );
 }
@@ -1490,7 +1574,10 @@ function ImageArtifactBody(props: {
 function MediaBadge(props: { text: string | null }) {
   if (props.text === null) return null;
   return (
-    <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-[4px] bg-text-primary/85 px-1.5 py-0.5 font-mono-sm text-mono-sm text-card-artifact backdrop-blur-sm">
+    <span
+      data-media-badge="true"
+      className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-[4px] bg-text-primary/85 px-1.5 py-0.5 font-mono-sm text-mono-sm text-card-artifact backdrop-blur-sm"
+    >
       {props.text}
     </span>
   );

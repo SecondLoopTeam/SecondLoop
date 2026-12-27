@@ -343,7 +343,7 @@ describe('artifact footer single-line contract', () => {
       }),
     );
     expect(html).toContain('whitespace-nowrap shrink-0 font-mono-sm');
-    expect(html).toContain('JSON · 多份');
+    expect(html).toContain('JSON · 列表');
     expect(html).toContain('data-cache-badge="true"');
     expect(html).toContain('title="已复用上次缓存结果，未重新计费"');
     expect(html).toContain('>缓存<');
@@ -353,7 +353,7 @@ describe('artifact footer single-line contract', () => {
     expect(footer).toContain('shrink-0');
   });
 
-  it('keeps JSON · 多份, the short cache chip and a real ×7 badge on one non-wrapping footer line', async () => {
+  it('keeps JSON · 列表, the short cache chip and a real ×7 badge on one non-wrapping footer line', async () => {
     const graph = {
       graphId: 'g',
       version: 1,
@@ -428,9 +428,9 @@ describe('artifact footer single-line contract', () => {
     if (footer === null) return;
     expect(footer.className).toContain('min-w-0');
     expect(footer.className).not.toContain('flex-wrap');
-    expect(footer.textContent).toContain('JSON · 多份');
+    expect(footer.textContent).toContain('JSON · 列表');
     const formatButton = footer.querySelector<HTMLButtonElement>('[data-type-switcher-trigger]');
-    expect(formatButton?.textContent).toBe('JSON · 多份');
+    expect(formatButton?.textContent).toBe('JSON · 列表');
     expect(formatButton?.className).toContain('whitespace-nowrap shrink-0');
     const cache = footer.querySelector<HTMLElement>('[data-cache-badge="true"]');
     expect(cache).not.toBeNull();
@@ -454,6 +454,238 @@ describe('artifact footer single-line contract', () => {
     );
     expect(html).not.toContain('试跑预览');
     expect(html).not.toContain('data-trial-preview-badge');
+  });
+});
+
+describe('list label and true media count (Issue #169)', () => {
+  const FORMAT: Record<string, string> = { json: 'JSON', text: '文本', markdown: 'Markdown' };
+  const MEDIA: Array<{ media: ArtifactFlowData['media']; name: string; multi: string; unit: string }> =
+    [
+      { media: 'image', name: '图片', multi: '多张', unit: '张' },
+      { media: 'video', name: '视频', multi: '多段', unit: '段' },
+      { media: 'audio', name: '音频', multi: '多段', unit: '段' },
+      { media: 'bundle', name: '文件包', multi: '多份', unit: '份' },
+    ];
+
+  function runtimeWithCount(count: number): CanvasRuntimeValue {
+    return runtime('detail', {
+      runtimes: {
+        n1: {
+          state: 'succeeded',
+          attempt: 1,
+          awaitingApproval: false,
+          branchCandidates: [],
+          ...(count === 0
+            ? {}
+            : {
+                items: Array.from({ length: count }, (_, index) => ({
+                  url: `/f/${String(index)}.png`,
+                })),
+              }),
+        },
+      },
+    });
+  }
+
+  function triggerText(html: string): string {
+    return /data-type-switcher-trigger="n1"[^>]*>([^<]*)</u.exec(html)?.[1] ?? '';
+  }
+
+  function cardHtml(
+    media: ArtifactFlowData['media'],
+    cardinality: ArtifactFlowData['cardinality'],
+    count: number,
+    data: Partial<ArtifactFlowData> = {},
+  ): string {
+    return render(
+      React.createElement(ArtifactCard, props(artifactData({ media, cardinality, ...data }))),
+      runtimeWithCount(count),
+    );
+  }
+
+  it('keeps structured and text collections labelled 列表 at every produced count', () => {
+    for (const media of ['json', 'text', 'markdown'] as const) {
+      for (const count of [0, 1, 20]) {
+        expect(triggerText(cardHtml(media, 'list', count)), `${media}/${String(count)}`).toBe(
+          `${FORMAT[media] ?? ''} · 列表`,
+        );
+      }
+      expect(triggerText(cardHtml(media, 'single', 0))).toBe(FORMAT[media]);
+    }
+  });
+
+  it('labels a media list by its real produced count, never a blanket 多份', () => {
+    for (const { media, name, multi, unit } of MEDIA) {
+      expect(triggerText(cardHtml(media, 'list', 0)), `${media} draft`).toBe(`${name} · ${multi}`);
+      expect(triggerText(cardHtml(media, 'list', 1)), `${media} one`).toBe(name);
+      expect(triggerText(cardHtml(media, 'list', 3)), `${media} three`).toBe(
+        `${name} · 3 ${unit}`,
+      );
+      expect(triggerText(cardHtml(media, 'single', 0)), `${media} single`).toBe(name);
+    }
+  });
+
+  it('mirrors the true count in the media corner badge (image)', () => {
+    // The frame needs an image URL to render its badge; use the preview URL so a draft
+    // (no produced artifact yet) still mounts the frame while the count stays 0.
+    const imageHtml = (count: number): string =>
+      render(
+        React.createElement(
+          ArtifactCard,
+          props(artifactData({ media: 'image', cardinality: 'list', aspectRatio: '4:3' })),
+        ),
+        runtime('detail', {
+          runtimes: {
+            n1: {
+              state: 'succeeded',
+              attempt: 1,
+              awaitingApproval: false,
+              branchCandidates: [],
+              ...(count === 0
+                ? {}
+                : {
+                    items: Array.from({ length: count }, (_, index) => ({
+                      url: `/f/${String(index)}.png`,
+                    })),
+                  }),
+            },
+          },
+          previews: {
+            n1: { artifactId: 'art-1', media: 'image', url: '/a.png', sizeBytes: 0 } as never,
+          },
+        }),
+      );
+    expect(imageHtml(0)).toContain('原图 4:3 · 多张');
+    const one = imageHtml(1);
+    expect(one).toContain('原图 4:3');
+    expect(one).not.toContain('多张');
+    expect(imageHtml(3)).toContain('原图 4:3 · 3 张');
+  });
+
+  it('renders the real-count corner badge on audio and bundle lists', async () => {
+    async function badgeText(media: 'audio' | 'bundle', count: number): Promise<string | null> {
+      const container = await mount(
+        React.createElement(
+          ArtifactCard,
+          props(artifactData({ media, cardinality: 'list' })),
+        ),
+        runtime('detail', {
+          runtimes: {
+            n1: {
+              state: 'succeeded',
+              attempt: 1,
+              awaitingApproval: false,
+              branchCandidates: [],
+              ...(count === 0
+                ? {}
+                : {
+                    items: Array.from({ length: count }, (_, index) => ({
+                      url: `/f/${String(index)}.bin`,
+                    })),
+                  }),
+            },
+          },
+          previews: {
+            n1: { artifactId: 'art-1', media, url: `/a.${media}`, sizeBytes: 0 } as never,
+          },
+        }),
+      );
+      const badge = container.querySelector<HTMLElement>('[data-media-badge="true"]');
+      return badge === null ? null : badge.textContent;
+    }
+
+    // audio: 0 → 多段, 1 → no badge (no “多”), 2+ → N 段
+    expect(await badgeText('audio', 0)).toBe('多段');
+    expect(await badgeText('audio', 1)).toBeNull();
+    expect(await badgeText('audio', 2)).toBe('2 段');
+    expect(await badgeText('audio', 5)).toBe('5 段');
+
+    // bundle: 0 → 多份, 1 → no badge (no “多”), 2+ → N 份
+    expect(await badgeText('bundle', 0)).toBe('多份');
+    expect(await badgeText('bundle', 1)).toBeNull();
+    expect(await badgeText('bundle', 2)).toBe('2 份');
+    expect(await badgeText('bundle', 5)).toBe('5 份');
+  });
+
+  it('falls back through items, mediaUrls, a single artifact, then zero', () => {
+    const footerForNode = (node: Record<string, unknown>): string =>
+      triggerText(
+        render(
+          React.createElement(
+            ArtifactCard,
+            props(artifactData({ media: 'image', cardinality: 'list' })),
+          ),
+          runtime('detail', {
+            runtimes: {
+              n1: {
+                state: 'succeeded',
+                attempt: 1,
+                awaitingApproval: false,
+                branchCandidates: [],
+                ...node,
+              },
+            },
+          }),
+        ),
+      );
+
+    // items empty → falls back to a non-empty mediaUrls list
+    expect(footerForNode({ items: [], mediaUrls: ['/a', '/b', '/c'] })).toBe('图片 · 3 张');
+    // items and mediaUrls empty → falls back to an existing artifact (one copy)
+    expect(
+      footerForNode({ items: [], mediaUrls: [], artifact: envelope({ type: 'image' }) }),
+    ).toBe('图片');
+    // items and mediaUrls empty → falls back to artifactUrl (one copy)
+    expect(footerForNode({ items: [], mediaUrls: [], artifactUrl: '/a.png' })).toBe('图片');
+    // nothing produced at all → zero
+    expect(footerForNode({ items: [], mediaUrls: [] })).toBe('图片 · 多张');
+  });
+
+  it('prefers a non-empty items list over mediaUrls', () => {
+    const html = render(
+      React.createElement(ArtifactCard, props(artifactData({ media: 'image', cardinality: 'list' }))),
+      runtime('detail', {
+        runtimes: {
+          n1: {
+            state: 'succeeded',
+            attempt: 1,
+            awaitingApproval: false,
+            branchCandidates: [],
+            items: [{ url: '/1' }, { url: '/2' }],
+            mediaUrls: ['/a', '/b', '/c', '/d', '/e'],
+          },
+        },
+      }),
+    );
+    expect(triggerText(html)).toBe('图片 · 2 张');
+  });
+
+  it('words the type switch options for the current media', async () => {
+    const cases: Array<[ArtifactFlowData['media'], string]> = [
+      ['json', '列表'],
+      ['text', '列表'],
+      ['markdown', '列表'],
+      ['image', '多张'],
+      ['video', '多段'],
+      ['audio', '多段'],
+      ['bundle', '多份'],
+    ];
+    for (const [media, second] of cases) {
+      const container = await mount(
+        React.createElement(ArtifactCard, props(artifactData({ media, cardinality: 'single' }))),
+        runtime('detail'),
+      );
+      const trigger = container.querySelector<HTMLButtonElement>('[data-type-switcher-trigger]');
+      await act(async () => {
+        trigger?.click();
+      });
+      const group = container.querySelector('[role="group"][aria-label="产物类型"]');
+      const texts = Array.from(group?.querySelectorAll('button') ?? []).map((button) =>
+        (button.textContent ?? '').trim(),
+      );
+      expect(texts, media).toContain('单份');
+      expect(texts, media).toContain(second);
+    }
   });
 });
 

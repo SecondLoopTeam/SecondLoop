@@ -216,6 +216,8 @@ describe('canvas flat-tiled concurrency visuals', () => {
     // 4) The deliverable artifact card review button.
     expect(artifactCard).toContain('onOpenReview');
     expect(artifactCard).toContain('全屏审校');
+    // Issue #169: a read-only snapshot's floating action reads 全屏查看 instead.
+    expect(artifactCard).toContain('全屏查看');
     expect(artifactCard).toContain('审校');
   });
 });

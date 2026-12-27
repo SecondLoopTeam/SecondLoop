@@ -21,9 +21,27 @@ export const MEDIA_LABEL_ZH: Record<MediaKind, string> = {
   bundle: '文件包',
 };
 
+/**
+ * The parenthetical a list artifact carries after its media name.
+ *
+ * Structured and text collections are always a 「列表」 — their item count lives in the
+ * corner `×N` badge, so the label never stutters a runtime total. Media and file
+ * collections name what one more unit is: several pictures are 「多张」, several clips or
+ * tracks are 「多段」, and several packaged files are 「多份」.
+ */
+const LIST_SUFFIX_ZH: Record<MediaKind, string> = {
+  text: '（列表）',
+  markdown: '（列表）',
+  json: '（列表）',
+  image: '（多张）',
+  video: '（多段）',
+  audio: '（多段）',
+  bundle: '（多份）',
+};
+
 export function formatLabel(dataType: DataTypeSpec): string {
   const label = MEDIA_LABEL_ZH[dataType.media];
-  return dataType.cardinality === 'list' ? `${label}（多份）` : label;
+  return dataType.cardinality === 'list' ? `${label}${LIST_SUFFIX_ZH[dataType.media]}` : label;
 }
 
 function findNode(graph: GraphIR, nodeId: string | undefined): GraphNode | undefined {

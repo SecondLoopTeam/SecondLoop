@@ -186,7 +186,7 @@ describe('describeDiffDetail items and counts', () => {
     expect(texts).toContain('新增产物「新增素材」');
     expect(texts).toContain('新增步骤「新增步骤」');
     expect(texts).toContain(
-      '修改产物「封面成图」：名称改为「封面成图」；内容格式由「文案」改为「图片（多份）」',
+      '修改产物「封面成图」：名称改为「封面成图」；内容格式由「文案」改为「图片（多张）」',
     );
     expect(texts).toContain(
       '修改步骤「润色步骤」：名称改为「润色步骤」；技能选择已调整；步骤配置已调整；输入端口已调整；输出端口已调整；运行预算已调整',
@@ -217,7 +217,7 @@ describe('describeDiffDetail items and counts', () => {
     expect(formats[0]).toMatchObject({
       kind: 'format',
       tone: 'modified',
-      text: '内容格式变更：文案 → 图片（多份）',
+      text: '内容格式变更：文案 → 图片（多张）',
     });
   });
 
