@@ -1,5 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import { migrate } from 'drizzle-orm/postgres-js/migrator';
+import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
+import { testDatabaseUrl } from './test-support.js';
 import {
   browserAntibotSettings,
   proxyBindings,
@@ -20,6 +25,10 @@ import {
 
 const migrationSql = readFileSync(
   new URL('../migrations/0020_proxy_and_antibot.sql', import.meta.url),
+  'utf8',
+);
+const migration0033Sql = readFileSync(
+  new URL('../migrations/0033_browser_max_concurrency.sql', import.meta.url),
   'utf8',
 );
 
@@ -143,13 +152,33 @@ describe('proxy schema (Issue #57 M1)', () => {
   });
 
   it('defines browser_antibot_settings as a per-workspace singleton policy row', () => {
-    const block = expectTable(browserAntibotSettings, 'browser_antibot_settings');
+    const block = createBlock('browser_antibot_settings');
     expect(block).toContain('"workspace_id" text PRIMARY KEY NOT NULL');
     expect(block).toContain('"default_egress_kind" text DEFAULT \'direct\' NOT NULL');
     expect(block).toContain('"default_egress_target_id" text');
     expect(block).toContain('"headful_mode_ack" boolean DEFAULT false NOT NULL');
     expect(block).toContain('"humanize_default" boolean DEFAULT false NOT NULL');
     expect(block).toContain('"updated_at" timestamp with time zone DEFAULT now() NOT NULL');
+    // Issue #158 adds one nullable integer column via migration 0033, so the Drizzle table is
+    // the 0020 block plus exactly that column.
+    expect(migration0033Sql).toContain(
+      'ALTER TABLE "browser_antibot_settings" ADD COLUMN IF NOT EXISTS "browser_max_concurrency" integer;',
+    );
+    const drizzle = columnNames(
+      browserAntibotSettings as unknown as Record<string | symbol, unknown>,
+    ).sort();
+    const sql = [...sqlColumnNames(block), 'browser_max_concurrency'].sort();
+    expect(sql).toEqual(drizzle);
+  });
+
+  it('registers migration 0033 after 0032 with a monotonically increasing timestamp', () => {
+    const journal = JSON.parse(
+      readFileSync(new URL('../migrations/meta/_journal.json', import.meta.url), 'utf8'),
+    ) as { entries: Array<{ idx: number; when: number; tag: string }> };
+    const entry = journal.entries.find((item) => item.tag === '0033_browser_max_concurrency');
+    expect(entry).toMatchObject({ idx: 33, tag: '0033_browser_max_concurrency' });
+    const previous = journal.entries.find((item) => item.tag === '0032_skill_lifecycle_origin');
+    expect(entry!.when).toBeGreaterThan(previous!.when);
   });
 
   it('declares exactly the seven expected indexes for the seven tables', () => {
@@ -199,4 +228,98 @@ describe('proxy schema (Issue #57 M1)', () => {
       }
     }
   });
+
+
+function statementsOf(sql: string): string[] {
+  return sql
+    .split('--> statement-breakpoint')
+    .map((statement) => statement.trim())
+    .filter((statement) => statement !== '');
+}
+
+async function withTempDatabase(
+  label: string,
+  run: (sql: postgres.Sql) => Promise<void>,
+): Promise<void> {
+  const adminUrl = new URL(testDatabaseUrl());
+  const dbName = `secondloop_${label}_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 8)}`;
+  const admin = postgres(adminUrl.toString(), { max: 1 });
+  const target = new URL(adminUrl.toString());
+  target.pathname = `/${dbName}`;
+  const sql = postgres(target.toString(), { max: 1 });
+  let created = false;
+  try {
+    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
+    created = true;
+    await run(sql);
+  } finally {
+    await sql.end({ timeout: 5 });
+    if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
+    await admin.end({ timeout: 5 });
+  }
+}
+
+describe('browser_max_concurrency migration (Issue #158)', () => {
+  it('applies to an empty database with a nullable integer column', async () => {
+    await withTempDatabase('browser_conc_empty', async (sql) => {
+      const db = drizzle(sql);
+      await migrate(db, {
+        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
+      });
+      const columns = await sql<{ data_type: string; is_nullable: string }[]>`
+        select data_type, is_nullable from information_schema.columns
+        where table_schema = 'public'
+          and table_name = 'browser_antibot_settings'
+          and column_name = 'browser_max_concurrency'
+      `;
+      expect(columns).toEqual([{ data_type: 'integer', is_nullable: 'YES' }]);
+    });
+  }, 90_000);
+
+  it('is idempotent on a populated database and preserves existing rows', async () => {
+    await withTempDatabase('browser_conc_populated', async (sql) => {
+      const migrationsFolder = fileURLToPath(new URL('../migrations', import.meta.url));
+      const baseFiles = readdirSync(migrationsFolder)
+        .filter((name) => /^\d{4}_.*\.sql$/u.test(name) && Number(name.slice(0, 4)) <= 32)
+        .sort();
+      for (const name of baseFiles) {
+        for (const statement of statementsOf(
+          readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8'),
+        )) {
+          await sql.unsafe(statement);
+        }
+      }
+      await sql`
+        INSERT INTO browser_antibot_settings
+          (workspace_id, default_egress_kind, headful_mode_ack, humanize_default)
+        VALUES ('ws-legacy', 'direct', false, true)
+      `;
+      const statements = statementsOf(migration0033Sql);
+      await sql.unsafe(statements[0]!);
+      await sql.unsafe(statements[0]!);
+      const rows = await sql<{
+        workspace_id: string;
+        humanize_default: boolean;
+        browser_max_concurrency: number | null;
+      }[]>`
+        select workspace_id, humanize_default, browser_max_concurrency
+        from browser_antibot_settings where workspace_id = 'ws-legacy'
+      `;
+      expect(rows).toEqual([
+        { workspace_id: 'ws-legacy', humanize_default: true, browser_max_concurrency: null },
+      ]);
+      await sql`
+        UPDATE browser_antibot_settings SET browser_max_concurrency = 4
+        WHERE workspace_id = 'ws-legacy'
+      `;
+      const updated = await sql<{ browser_max_concurrency: number }[]>`
+        select browser_max_concurrency from browser_antibot_settings
+        where workspace_id = 'ws-legacy'
+      `;
+      expect(updated[0]?.browser_max_concurrency).toBe(4);
+    });
+  }, 90_000);
+});
 });

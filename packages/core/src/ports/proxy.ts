@@ -183,6 +183,18 @@ export interface ProxyGlobalSettingsView {
   defaultEgress: ProxyEgressRef;
   headfulModeAck: boolean;
   humanizeDefault: boolean;
+  /**
+   * Persisted browser concurrency ceiling; `null` follows the deployment default (Issue #158).
+   * Optional so pre-#158 clients/fixtures remain type-compatible; servers always return it.
+   */
+  browserMaxConcurrency?: number | null;
+  /** Effective ceiling currently applied (persisted value or deployment/env default). */
+  effectiveBrowserMaxConcurrency?: number;
+  /** Inclusive legal range for {@link browserMaxConcurrency}. */
+  browserMaxConcurrencyMin?: number;
+  browserMaxConcurrencyMax?: number;
+  /** Rough memory footprint of one concurrent browser window (MiB), for OOM guidance. */
+  estimatedMemoryMbPerWindow?: number;
   updatedAt: string;
 }
 
@@ -191,6 +203,11 @@ export interface ProxyGlobalSettingsInput {
   defaultEgress?: ProxyEgressRef;
   headfulModeAck?: boolean;
   humanizeDefault?: boolean;
+  /**
+   * `null` explicitly clears the persisted override so the deployment/env default applies;
+   * omitted (`undefined`) keeps the stored value.
+   */
+  browserMaxConcurrency?: number | null;
 }
 
 /**

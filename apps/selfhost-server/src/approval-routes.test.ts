@@ -992,4 +992,342 @@ describe('buildCheckpointKindFields (deps onCheckpointWaiting payload, Issue #10
     expect(buildCheckpointKindFields(sensitive)['authWallEvidence']).toBeUndefined();
     expect(buildCheckpointKindFields(localNet)['authWallEvidence']).toBeUndefined();
   });
+
+
+describe('GET /approvals/pending — sibling item isolation (Issue #158)', () => {
+  it('resolving item A by checkpointId never clears sibling item B with the same kind', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            checkpointId: 'cp-a',
+            browserSessionId: 'sess-a',
+            itemKey: 'item-a',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-b',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            checkpointId: 'cp-b',
+            browserSessionId: 'sess-b',
+            itemKey: 'item-b',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 3,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointId: 'cp-a',
+            checkpointKind: 'browser_login',
+            decision: 'login_completed',
+            nodeId: 'step-1',
+            attempt: 1,
+            itemKey: 'item-a',
+          },
+          ts: 3,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as {
+      approvals: Array<{ itemKey?: string; checkpointId?: string }>;
+    };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]).toMatchObject({ itemKey: 'item-b', checkpointId: 'cp-b' });
+  });
+
+  it('keeps sibling B when a malformed log reuses checkpointId and only payload names the resolved item', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-b',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            checkpointId: 'cp-shared',
+            browserSessionId: 'sess-b',
+            itemKey: 'item-b',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointId: 'cp-shared',
+            checkpointKind: 'browser_login',
+            decision: 'login_completed',
+            nodeId: 'step-1',
+            attempt: 1,
+            itemKey: 'item-a',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ itemKey?: string }> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]?.itemKey).toBe('item-b');
+  });
+
+  it('resolving item A without a checkpointId clears only A via node+item+attempt+kind', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            browserSessionId: 'sess-a',
+            itemKey: 'item-a',
+            action: 'A',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-b',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            browserSessionId: 'sess-b',
+            itemKey: 'item-b',
+            action: 'B',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 3,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            decision: 'approve',
+            nodeId: 'step-1',
+            attempt: 1,
+            itemKey: 'item-a',
+          },
+          ts: 3,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ itemKey?: string }> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]?.itemKey).toBe('item-b');
+  });
+  it('keeps sibling B pending after A resolves and then A produces its artifact', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            checkpointId: 'cp-a',
+            browserSessionId: 'sess-a',
+            itemKey: 'item-a',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-b',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'browser_login',
+            checkpointId: 'cp-b',
+            browserSessionId: 'sess-b',
+            itemKey: 'item-b',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 3,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointId: 'cp-a',
+            checkpointKind: 'browser_login',
+            decision: 'login_completed',
+            nodeId: 'step-1',
+            attempt: 1,
+            itemKey: 'item-a',
+          },
+          ts: 3,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'art-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 4,
+          kind: 'artifact_ready',
+          payload: { artifactId: 'art-a', itemKey: 'item-a' },
+          ts: 4,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ itemKey?: string }> };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]?.itemKey).toBe('item-b');
+  });
+
+  it('a resolved event with neither itemKey nor checkpointId does not clear ambiguous siblings', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-a',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            browserSessionId: 'sess-a',
+            itemKey: 'item-a',
+            action: 'A',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-b',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            browserSessionId: 'sess-b',
+            itemKey: 'item-b',
+            action: 'B',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 3,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            decision: 'approve',
+            nodeId: 'step-1',
+            attempt: 1,
+          },
+          ts: 3,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<{ itemKey?: string }> };
+    expect(body.approvals.map((entry) => entry.itemKey).sort()).toEqual(['item-a', 'item-b']);
+  });
+
+  it('a keyless resolved event still clears a unique item-scoped wait', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-only',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            browserSessionId: 'sess-only',
+            itemKey: 'item-only',
+            action: 'A',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_resolved',
+          payload: {
+            checkpointKind: 'sensitive_action',
+            decision: 'approve',
+            nodeId: 'step-1',
+            attempt: 1,
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+});
 });

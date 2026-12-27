@@ -110,6 +110,22 @@ function parseSettingsInput(
     }
     value.humanizeDefault = body['humanizeDefault'];
   }
+  if (body['browserMaxConcurrency'] !== undefined) {
+    const raw = body['browserMaxConcurrency'];
+    if (raw === null) {
+      value.browserMaxConcurrency = null;
+    } else if (
+      typeof raw !== 'number' ||
+      !Number.isFinite(raw) ||
+      !Number.isInteger(raw) ||
+      raw < 1 ||
+      raw > 8
+    ) {
+      return { ok: false, error: 'browserMaxConcurrency 必须是 1-8 的整数或 null' };
+    } else {
+      value.browserMaxConcurrency = raw;
+    }
+  }
   return { ok: true, value };
 }
 
@@ -467,6 +483,13 @@ export function registerProxyRoutes(api: Hono, deps: Dependencies): void {
     if (denied !== null) return denied;
     try {
       const settings = await g.store.putGlobalSettings(deps.config.workspaceId, parsed.value);
+      // Apply the effective ceiling immediately: raising it wakes queued sessions, lowering it
+      // only gates new acquisitions and never kills already-running containers (Issue #158).
+      const effectiveMax =
+        settings.effectiveBrowserMaxConcurrency ??
+        settings.browserMaxConcurrency ??
+        deps.config.browserMaxConcurrency;
+      deps.browserProvider?.setMaxConcurrency?.(effectiveMax);
       await recordAudit(g.identity, 'proxy.update', 'settings');
       return c.json(settings);
     } catch (error) {

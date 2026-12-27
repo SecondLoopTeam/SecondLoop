@@ -22,7 +22,14 @@ import {
   clearRunSecrets,
   registerRunSecret,
 } from '@secondloop/adapters-selfhost';
-import { approvals, artifacts as artifactsTable, nodeExecutions, runs } from '@secondloop/db/schema';
+import {
+  approvals,
+  artifacts as artifactsTable,
+  nodeExecutions,
+  runItems,
+  runNodeAutoRelease,
+  runs,
+} from '@secondloop/db/schema';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
 
@@ -5445,4 +5452,473 @@ describe('POST /runs model preflight gate (Issue #64)', () => {
     expect(response.status).toBe(201);
     expect(triggerRun).toHaveBeenCalledTimes(1);
   });
+
+
+describe('GET /runs/:runId/nodes/:nodeId/items — browser queue state derivation (Issue #158)', () => {
+  it('derives waitingForBrowser/waitingAhead from replayed payload and clears on acquired', async () => {
+    const graph: GraphIR = {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 's-a',
+          nodeType: 'step',
+          label: 'step',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 's', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+        },
+        {
+          id: 'a-out',
+          nodeType: 'artifact',
+          label: 'out',
+          dataType: { media: 'json', cardinality: 'single' },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-out',
+          source: 's-a',
+          target: 'a-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    } as unknown as GraphIR;
+    const runRow = {
+      id: 'run-q',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: 'running',
+      graphSnapshot: graph,
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+    const itemRows = [
+      {
+        runId: 'run-q',
+        nodeId: 's-a',
+        itemKey: 'e1',
+        lineageId: null,
+        attempt: 1,
+        state: 'running',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+      {
+        runId: 'run-q',
+        nodeId: 's-a',
+        itemKey: 'e2',
+        lineageId: null,
+        attempt: 1,
+        state: 'running',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+    ];
+    // Simulate event-bus replay: envelope `itemKey` survives, top-level `waitingAhead` does
+    // not; only payload.waitingAhead remains (the double-write requirement).
+    const replayedEvents = [
+      {
+        runId: 'run-q',
+        nodeId: 's-a',
+        itemKey: 'e1',
+        attempt: 1,
+        seq: 1,
+        ts: 1,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e1', waitingAhead: 2 },
+      },
+      {
+        runId: 'run-q',
+        nodeId: 's-a',
+        itemKey: 'e1',
+        attempt: 1,
+        seq: 2,
+        ts: 2,
+        kind: 'browser_queue_acquired',
+        payload: { itemKey: 'e1' },
+      },
+      {
+        runId: 'run-q',
+        nodeId: 's-a',
+        itemKey: 'e2',
+        attempt: 1,
+        seq: 3,
+        ts: 3,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e2', waitingAhead: 1 },
+      },
+    ] as unknown as CanvasStreamEvent[];
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const chain = {
+            from: (table: unknown) => {
+              const rows =
+                table === runs
+                  ? [runRow]
+                  : table === runItems
+                    ? itemRows
+                    : table === runNodeAutoRelease || table === artifactsTable
+                      ? []
+                      : [];
+              const next = {
+                from: () => next,
+                where: () => next,
+                orderBy: () => next,
+                limit: () => next,
+                then: (resolve: (value: unknown[]) => unknown) =>
+                  Promise.resolve(rows).then(resolve),
+              };
+              return next;
+            },
+          };
+          return chain;
+        },
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => replayedEvents },
+      storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+    } as unknown as Dependencies;
+    const app = createApiRoutes(deps);
+    const response = await app.request(
+      new Request('http://127.0.0.1/runs/run-q/nodes/s-a/items'),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      items: Array<{
+        itemKey: string;
+        state: string;
+        waitingForBrowser?: boolean;
+        waitingAhead?: number;
+      }>;
+    };
+    const byKey = new Map(body.items.map((item) => [item.itemKey, item]));
+    expect(byKey.get('e1')?.waitingForBrowser).toBeUndefined();
+    expect(byKey.get('e1')?.waitingAhead).toBeUndefined();
+    expect(byKey.get('e1')?.state).toBe('running');
+    expect(byKey.get('e2')?.waitingForBrowser).toBe(true);
+    expect(byKey.get('e2')?.waitingAhead).toBe(1);
+    expect(byKey.get('e2')?.state).toBe('running');
+  });
+
+  it('does not expand RunItemState when waiting for the browser queue', async () => {
+    const app = createApiRoutes({
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const chain = {
+            from: (table: unknown) => {
+              const rows =
+                table === runs
+                  ? [
+                      {
+                        id: 'run-q2',
+                        workspaceId: 'ws-test',
+                        graphId: 'g-1',
+                        graphVersion: 1,
+                        status: 'running',
+                        graphSnapshot: {
+                          graphId: 'g-1',
+                          version: 1,
+                          blackboardSchemaVersion: 1,
+                          nodes: [
+                            {
+                              id: 's-a',
+                              nodeType: 'step',
+                              label: 'step',
+                              kind: 'skill',
+                              executionTier: 'fast',
+                              skillRef: { skillId: 's', skillVersion: '1' },
+                              inputs: [],
+                              outputs: [],
+                              config: {},
+                            },
+                          ],
+                          edges: [],
+                        },
+                        blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+                      },
+                    ]
+                  : table === runItems
+                    ? [
+                        {
+                          runId: 'run-q2',
+                          nodeId: 's-a',
+                          itemKey: 'e1',
+                          lineageId: null,
+                          attempt: 1,
+                          state: 'running',
+                          variantHash: null,
+                          inputHash: null,
+                          error: null,
+                        },
+                      ]
+                    : [];
+              const next = {
+                from: () => next,
+                where: () => next,
+                orderBy: () => next,
+                limit: () => next,
+                then: (resolve: (value: unknown[]) => unknown) =>
+                  Promise.resolve(rows).then(resolve),
+              };
+              return next;
+            },
+          };
+          return chain;
+        },
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        replayAfterSeq: async () => [
+          {
+            runId: 'run-q2',
+            nodeId: 's-a',
+            itemKey: 'e1',
+            attempt: 1,
+            seq: 1,
+            ts: 1,
+            kind: 'browser_queue_waiting',
+            payload: { itemKey: 'e1', waitingAhead: 0 },
+          },
+        ] as unknown as CanvasStreamEvent[],
+      },
+    } as unknown as Dependencies);
+    const response = await app.request(
+      new Request('http://127.0.0.1/runs/run-q2/nodes/s-a/items'),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      items: Array<{ state: string; waitingForBrowser?: boolean; waitingAhead?: number }>;
+    };
+    expect(body.items[0]).toMatchObject({
+      state: 'running',
+      waitingForBrowser: true,
+      waitingAhead: 0,
+    });
+    expect(body.items[0]?.state).not.toBe('waiting_for_browser');
+  });
+  it('does not leak browser waiting state across nodes, attempts or terminal items', async () => {
+    const graph = {
+      graphId: 'g-1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 's-a',
+          nodeType: 'step',
+          label: 'step',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 's', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+        },
+        {
+          id: 's-other',
+          nodeType: 'step',
+          label: 'other',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 's', skillVersion: '1' },
+          inputs: [],
+          outputs: [],
+          config: {},
+        },
+        {
+          id: 'a-out',
+          nodeType: 'artifact',
+          label: 'out',
+          dataType: { media: 'json', cardinality: 'single' },
+        },
+      ],
+      edges: [
+        {
+          id: 'e-out',
+          source: 's-a',
+          target: 'a-out',
+          direction: 'step_to_artifact',
+          slot: 'out',
+          kind: 'data',
+        },
+      ],
+    } as unknown as GraphIR;
+    const runRow = {
+      id: 'run-q3',
+      workspaceId: 'ws-test',
+      graphId: 'g-1',
+      graphVersion: 1,
+      status: 'running',
+      graphSnapshot: graph,
+      blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    };
+    const itemRows = [
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e1',
+        lineageId: null,
+        attempt: 1,
+        state: 'succeeded',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e2',
+        lineageId: null,
+        attempt: 1,
+        state: 'running',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e3',
+        lineageId: null,
+        attempt: 2,
+        state: 'running',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e4',
+        lineageId: null,
+        attempt: 2,
+        state: 'running',
+        variantHash: null,
+        inputHash: null,
+        error: null,
+      },
+    ];
+    const replayedEvents = [
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e1',
+        attempt: 1,
+        seq: 1,
+        ts: 1,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e1', waitingAhead: 0 },
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-other',
+        itemKey: 'e2',
+        attempt: 1,
+        seq: 2,
+        ts: 2,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e2', waitingAhead: 0 },
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e3',
+        attempt: 1,
+        seq: 3,
+        ts: 3,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e3', waitingAhead: 0 },
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 's-a',
+        itemKey: 'e4',
+        attempt: 2,
+        seq: 4,
+        ts: 4,
+        kind: 'browser_queue_waiting',
+        payload: { itemKey: 'e4', waitingAhead: 0 },
+      },
+      {
+        runId: 'run-q3',
+        nodeId: 'a-out',
+        itemKey: 'e4',
+        attempt: 2,
+        seq: 5,
+        ts: 5,
+        kind: 'artifact_ready',
+        payload: { itemKey: 'e4' },
+      },
+    ] as unknown as CanvasStreamEvent[];
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const chain = {
+            from: (table: unknown) => {
+              const rows =
+                table === runs
+                  ? [runRow]
+                  : table === runItems
+                    ? itemRows
+                    : table === runNodeAutoRelease || table === artifactsTable
+                      ? []
+                      : [];
+              const next = {
+                from: () => next,
+                where: () => next,
+                orderBy: () => next,
+                limit: () => next,
+                then: (resolve: (value: unknown[]) => unknown) =>
+                  Promise.resolve(rows).then(resolve),
+              };
+              return next;
+            },
+          };
+          return chain;
+        },
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: { replayAfterSeq: async () => replayedEvents },
+      storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+    } as unknown as Dependencies;
+    const response = await createApiRoutes(deps).request(
+      new Request('http://127.0.0.1/runs/run-q3/nodes/s-a/items'),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      items: Array<{ itemKey: string; waitingForBrowser?: boolean; waitingAhead?: number }>;
+    };
+    for (const item of body.items) {
+      expect(item.waitingForBrowser).toBeUndefined();
+      expect(item.waitingAhead).toBeUndefined();
+    }
+  });
+});
 });

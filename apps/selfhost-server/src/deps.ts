@@ -937,6 +937,34 @@ export function createProxyIdentityChangeNotifier(
   };
 }
 
+/**
+ * Shape the `browser_session_started` event (Issue #23 WP3 / Issue #158): the envelope and
+ * payload both carry `itemKey` so item-fanout runs and replay can attribute the session.
+ */
+export function browserSessionStartedEvent(info: {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  itemKey?: string;
+  browserSessionId: string;
+  currentUrl?: string;
+}): CanvasStreamEvent {
+  return {
+    runId: info.runId,
+    nodeId: info.nodeId,
+    attempt: info.attempt,
+    ...(info.itemKey === undefined ? {} : { itemKey: info.itemKey }),
+    seq: 0,
+    ts: Date.now(),
+    kind: 'browser_session_started',
+    payload: {
+      browserSessionId: info.browserSessionId,
+      ...(info.itemKey === undefined ? {} : { itemKey: info.itemKey }),
+      ...(info.currentUrl === undefined ? {} : { currentUrl: info.currentUrl }),
+    },
+  } as CanvasStreamEvent;
+}
+
 export async function createDependencies(config: ServerConfig): Promise<Dependencies> {
   await mkdir(config.workdirRoot, { recursive: true });
   await mkdir(config.storageRoot, { recursive: true });
@@ -987,7 +1015,12 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
 
   // Job tokens are extended by the seconds a job spent paused for a human, so a long login
   // or operator takeover cannot make the token expire under the resumed step (Issue #23 P0-3).
-  let pausedMsByRun: (runId: string, nodeId: string, attempt: number) => number = () => 0;
+  let pausedMsByRun: (
+    runId: string,
+    nodeId: string,
+    attempt: number,
+    itemKey?: string,
+  ) => number = () => 0;
   // Issue #30 token renewal (rework P1-4): the active-job row in the database is the
   // authoritative check on every gateway request, even inside the initial TTL window. An
   // active job keeps its token valid past `proxyTokenTtlSec`; a finished, failed or aborted
@@ -1021,7 +1054,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   let stepControlRef: StepControlHub | undefined;
   let browserGatewayRef: BrowserMcpGateway | undefined;
   const resolvePausedGraceMs = (claims: SandboxProxyTokenClaims): number =>
-    pausedMsByRun(claims.runId, claims.nodeId, claims.attempt);
+    pausedMsByRun(claims.runId, claims.nodeId, claims.attempt, claims.itemKey);
 
   // Issue #62: the catalogue owns the credential ciphertext and the runtime resolution. The
   // gateway only knows the transport and the frozen ports, so a key saved in the dialog is live
@@ -1097,7 +1130,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     resolveArtifactDownloadUrl: async (artifact) =>
       storage.getDownloadUrl(artifact.storageUri.slice('sl://local/'.length)),
   });
-  pausedMsByRun = (runId, nodeId, attempt) => sandbox.pausedMsByRun(runId, nodeId, attempt);
+  pausedMsByRun = (runId, nodeId, attempt, itemKey) =>
+    sandbox.pausedMsByRun(runId, nodeId, attempt, itemKey);
   // --- Browser Use: encrypted login-state store, session runtime and the zero-key gateway ---
   const ttlDaysRaw = Number(process.env.SECONDLOOP_BROWSER_PROFILE_TTL_DAYS);
   const browserProfileTtlDays =
@@ -1206,6 +1240,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     vault: secretVault,
     // Issue #57 UX R1 P1-3: a new workspace starts at the deployment's intended desktop mode.
     defaultHeadfulModeAck: config.browserMode === 'headful',
+    // Issue #158: NULL persisted value follows the validated deployment/env ceiling.
+    defaultBrowserMaxConcurrency: config.browserMaxConcurrency,
     // The store's narrow `ProbeDialer` port is adapted field-for-field onto `EgressDialer.testNode`
     // so "测速" and a real CONNECT share one dial path.
     dialer: {
@@ -1319,6 +1355,58 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       console.log(formatEgressEventLine(event));
     },
   });
+  // Issue #158: boot from the workspace's persisted browser ceiling when present, falling back
+  // to the deployment env/default on any read failure — a DB hiccup must never block startup.
+  let initialBrowserMaxConcurrency = config.browserMaxConcurrency;
+  try {
+    const settings = await proxy.getGlobalSettings(config.workspaceId);
+    const effective = settings.effectiveBrowserMaxConcurrency ?? settings.browserMaxConcurrency;
+    if (
+      typeof effective === 'number' &&
+      Number.isInteger(effective) &&
+      effective >= 1 &&
+      effective <= 8
+    ) {
+      initialBrowserMaxConcurrency = effective;
+    }
+  } catch (error) {
+    console.warn(
+      '[browser] failed to read browser_max_concurrency; using deployment default',
+      error instanceof Error ? error.message : error,
+    );
+  }
+  const publishBrowserQueueEvent = async (
+    kind: 'browser_queue_waiting' | 'browser_queue_acquired' | 'browser_queue_abandoned',
+    info: {
+      runId: string;
+      nodeId: string;
+      attempt: number;
+      itemKey?: string;
+      waitingAhead?: number;
+    },
+  ): Promise<void> => {
+    try {
+      await eventBus.publish(info.runId, {
+        runId: info.runId,
+        nodeId: info.nodeId,
+        attempt: info.attempt,
+        ...(info.itemKey === undefined ? {} : { itemKey: info.itemKey }),
+        ...(info.waitingAhead === undefined ? {} : { waitingAhead: info.waitingAhead }),
+        seq: 0,
+        ts: Date.now(),
+        kind,
+        // Double-write itemKey + waitingAhead at the top level and inside payload: the event
+        // bus replays the envelope `itemKey` but not top-level `waitingAhead` (Issue #158).
+        payload: {
+          ...(info.itemKey === undefined ? {} : { itemKey: info.itemKey }),
+          ...(info.waitingAhead === undefined ? {} : { waitingAhead: info.waitingAhead }),
+        },
+      });
+    } catch (error) {
+      // Observability must never break session creation/queueing.
+      console.error(`[browser] failed to publish ${kind}`, error);
+    }
+  };
   const browserProvider = createSelfhostBrowserProvider({
     docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
     image: config.browserImage,
@@ -1331,7 +1419,10 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // session (the provider shallow-merges, caller wins), but no caller has to remember it.
     deviceProfile: resolveDefaultDeviceProfile(config),
     signingSecret: config.signingSecret,
-    maxConcurrency: config.browserMaxConcurrency,
+    maxConcurrency: initialBrowserMaxConcurrency,
+    onSessionQueued: (info) => publishBrowserQueueEvent('browser_queue_waiting', info),
+    onSessionAcquired: (info) => publishBrowserQueueEvent('browser_queue_acquired', info),
+    onSessionAbandoned: (info) => publishBrowserQueueEvent('browser_queue_abandoned', info),
     memoryMb: config.browserLimits.memoryMb,
     cpus: config.browserLimits.cpus,
     pidsLimit: config.browserLimits.pidsLimit,
@@ -1484,7 +1575,8 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     browserAccount,
     // Grace the browser MCP token expiry by the job's accumulated human-pause time, so a
     // long takeover does not turn the first post-resume tool call into a 401 storm.
-    pausedGraceMs: (claims) => pausedMsByRun(claims.runId, claims.nodeId, claims.attempt),
+    pausedGraceMs: (claims) =>
+      pausedMsByRun(claims.runId, claims.nodeId, claims.attempt, claims.itemKey),
     // Issue #30 token renewal: an expired token is accepted while its job is active.
     isJobActive,
     // Issue #33: `browser_file_upload` maps a Skill's sandbox shared-asset path back to the
@@ -1542,7 +1634,12 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         // HTTP decision routes, so resume the suspended step clock from the recorded location.
         const context = checkpointResolutionPublisher.contextFor(checkpointId);
         if (context !== undefined) {
-          sandbox.resumeJobClockByRun(context.runId, context.nodeId, context.attempt);
+          sandbox.resumeJobClockByRun(
+            context.runId,
+            context.nodeId,
+            context.attempt,
+            context.itemKey,
+          );
         }
         return checkpointResolutionPublisher.publish(checkpointId, checkpointKind, decision);
       },
@@ -1574,9 +1671,19 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       // re-publish means the wait already ended (the container was released), so resume there;
       // otherwise pause from the moment the checkpoint is announced.
       if (checkpoint.suspended === true) {
-        sandbox.resumeJobClockByRun(checkpoint.runId, checkpoint.nodeId, checkpoint.attempt);
+        sandbox.resumeJobClockByRun(
+          checkpoint.runId,
+          checkpoint.nodeId,
+          checkpoint.attempt,
+          checkpoint.itemKey,
+        );
       } else {
-        sandbox.pauseJobClockByRun(checkpoint.runId, checkpoint.nodeId, checkpoint.attempt);
+        sandbox.pauseJobClockByRun(
+          checkpoint.runId,
+          checkpoint.nodeId,
+          checkpoint.attempt,
+          checkpoint.itemKey,
+        );
       }
       try {
         const runRows = await db
@@ -1696,18 +1803,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     // read-only Live Watch before any checkpoint. Event bus assigns the seq (event.seq ignored).
     onSessionCreated: async (info) => {
       try {
-        await eventBus.publish(info.runId, {
-          runId: info.runId,
-          nodeId: info.nodeId,
-          attempt: info.attempt,
-          seq: 0,
-          ts: Date.now(),
-          kind: 'browser_session_started',
-          payload: {
-            browserSessionId: info.browserSessionId,
-            ...(info.currentUrl === undefined ? {} : { currentUrl: info.currentUrl }),
-          },
-        });
+        await eventBus.publish(info.runId, browserSessionStartedEvent(info));
       } catch (error) {
         // Observability must never break the step that just got its browser.
         console.error('[browser] failed to publish browser_session_started', error);
@@ -1789,10 +1885,20 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   // no longer exists has nobody to reach.
   stepControlRef = new StepControlHub({
     pauseClock: (location) => {
-      sandbox.pauseJobClockByRun(location.runId, location.nodeId, location.attempt);
+      sandbox.pauseJobClockByRun(
+        location.runId,
+        location.nodeId,
+        location.attempt,
+        location.itemKey,
+      );
     },
     resumeClock: (location) => {
-      sandbox.resumeJobClockByRun(location.runId, location.nodeId, location.attempt);
+      sandbox.resumeJobClockByRun(
+        location.runId,
+        location.nodeId,
+        location.attempt,
+        location.itemKey,
+      );
     },
     // `eventBus.publish` owns seq allocation (its single write chain overwrites `seq`), so
     // there is no need to replay the run log here (P2-4).

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { browserProfiles, proxyNodes, proxyRules, proxyTestResults } from '@secondloop/db/schema';
 import type { Dependencies } from '../src/deps.js';
@@ -26,7 +26,11 @@ afterAll(async () => {
   await database.close();
 });
 
-function harness(options?: { dialer?: ProxyProbeDialer }) {
+function harness(options?: {
+  dialer?: ProxyProbeDialer;
+  defaultBrowserMaxConcurrency?: number;
+  browserProvider?: { setMaxConcurrency: (next: number) => void; maxConcurrency?: number };
+}) {
   const workspaceId = `ws-proxy-${randomUUID()}`;
   const audit = createSelfhostAuditStore({ db: database.db });
   const vault = createSelfhostSecretVault({
@@ -38,12 +42,19 @@ function harness(options?: { dialer?: ProxyProbeDialer }) {
     workspaceId,
     vault,
     ...(options?.dialer === undefined ? {} : { dialer: options.dialer }),
+    ...(options?.defaultBrowserMaxConcurrency === undefined
+      ? {}
+      : { defaultBrowserMaxConcurrency: options.defaultBrowserMaxConcurrency }),
   });
   const deps = {
-    config: { workspaceId },
+    config: {
+      workspaceId,
+      browserMaxConcurrency: options?.defaultBrowserMaxConcurrency ?? 2,
+    },
     db: database.db,
     proxy,
     audit,
+    ...(options?.browserProvider === undefined ? {} : { browserProvider: options.browserProvider }),
     auth: {
       verifyRequest: async (req: Request) => {
         const header = req.headers.get('authorization');
@@ -1307,4 +1318,132 @@ describe('short credential scrubbing in bare user:pass@ (P2-3)', () => {
       .where(eq(proxyTestResults.nodeId, node.id));
     expect(rows[0]?.message ?? '').not.toContain(shortPw);
   });
+
+
+describe('browser max concurrency settings (Issue #158)', () => {
+  it('returns effective/persisted values, range and memory estimate with defaults', async () => {
+    const { app } = harness({ defaultBrowserMaxConcurrency: 3 });
+    const response = await call(app, 'GET', '/proxy/settings');
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 3,
+      browserMaxConcurrencyMin: 1,
+      browserMaxConcurrencyMax: 8,
+      estimatedMemoryMbPerWindow: 2048,
+    });
+  });
+
+  it('persists 1..8, keeps omitted fields, clears with null and applies immediately', async () => {
+    const setMaxConcurrency = vi.fn();
+    const { app } = harness({
+      defaultBrowserMaxConcurrency: 2,
+      browserProvider: { setMaxConcurrency },
+    });
+    const first = await call(app, 'PUT', '/proxy/settings', { browserMaxConcurrency: 4 });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({
+      browserMaxConcurrency: 4,
+      effectiveBrowserMaxConcurrency: 4,
+    });
+    expect(setMaxConcurrency).toHaveBeenLastCalledWith(4);
+
+    // Omitted field keeps the stored value (and still re-applies effective ceiling).
+    const omitted = await call(app, 'PUT', '/proxy/settings', { headfulModeAck: true });
+    expect(omitted.status).toBe(200);
+    expect(await omitted.json()).toMatchObject({
+      headfulModeAck: true,
+      browserMaxConcurrency: 4,
+      effectiveBrowserMaxConcurrency: 4,
+    });
+    expect(setMaxConcurrency).toHaveBeenLastCalledWith(4);
+
+    const cleared = await call(app, 'PUT', '/proxy/settings', { browserMaxConcurrency: null });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 2,
+    });
+    expect(setMaxConcurrency).toHaveBeenLastCalledWith(2);
+
+    const read = await call(app, 'GET', '/proxy/settings');
+    expect(await read.json()).toMatchObject({
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 2,
+    });
+  });
+
+  it('rejects every non-integer/out-of-range/string/NaN/Infinity value without writing or applying', async () => {
+    const setMaxConcurrency = vi.fn();
+    const { app } = harness({
+      defaultBrowserMaxConcurrency: 2,
+      browserProvider: { setMaxConcurrency },
+    });
+    for (const bad of [0, 9, 1.5, -1, '3', true, {}, []]) {
+      const response = await call(app, 'PUT', '/proxy/settings', {
+        browserMaxConcurrency: bad,
+      });
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as { error: string }).error).toContain(
+        'browserMaxConcurrency',
+      );
+    }
+    // JSON cannot encode NaN literally; `1e999` parses to Infinity, and malformed NaN is 400.
+    for (const rawBody of [
+      '{"browserMaxConcurrency":1e999}',
+      '{"browserMaxConcurrency":-1e999}',
+      '{"browserMaxConcurrency":NaN}',
+    ]) {
+      const response = await app.request(
+        new Request('http://127.0.0.1/proxy/settings', {
+          method: 'PUT',
+          headers: {
+            authorization: 'Bearer user',
+            'content-type': 'application/json',
+          },
+          body: rawBody,
+        }),
+      );
+      expect(response.status).toBe(400);
+    }
+    expect(setMaxConcurrency).not.toHaveBeenCalled();
+    const read = await call(app, 'GET', '/proxy/settings');
+    expect(await read.json()).toMatchObject({
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 2,
+    });
+  });
+
+  it('keeps PUT /proxy/settings human-only for the concurrency field', async () => {
+    const { app } = harness();
+    const denied = await call(
+      app,
+      'PUT',
+      '/proxy/settings',
+      { browserMaxConcurrency: 4 },
+      'agent',
+    );
+    expect(denied.status).toBe(403);
+    const read = await call(app, 'GET', '/proxy/settings', undefined, 'agent');
+    expect(read.status).toBe(200);
+    expect(await read.json()).toMatchObject({ effectiveBrowserMaxConcurrency: 2 });
+  });
+  it('interleaved PUTs that omit different fields do not roll back each other', async () => {
+    for (let iteration = 0; iteration < 5; iteration += 1) {
+      const { app } = harness({ defaultBrowserMaxConcurrency: 2 });
+      const [headful, concurrency] = await Promise.all([
+        call(app, 'PUT', '/proxy/settings', { headfulModeAck: true }),
+        call(app, 'PUT', '/proxy/settings', { browserMaxConcurrency: 5 }),
+      ]);
+      expect([headful.status, concurrency.status]).toEqual([200, 200]);
+      const read = await call(app, 'GET', '/proxy/settings');
+      expect(await read.json()).toMatchObject({
+        headfulModeAck: true,
+        browserMaxConcurrency: 5,
+        effectiveBrowserMaxConcurrency: 5,
+      });
+    }
+  });
+});
 });

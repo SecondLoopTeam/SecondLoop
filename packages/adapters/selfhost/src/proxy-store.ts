@@ -244,6 +244,12 @@ export interface SelfhostProxyStoreOptions {
    * Seeded from the deployment's `SECONDLOOP_BROWSER_MODE`: `headful` -> true, otherwise false.
    */
   defaultHeadfulModeAck?: boolean;
+  /**
+   * Deployment browser concurrency ceiling used when the workspace setting is NULL (Issue #158).
+   * Callers pass the validated config value; absent falls back to
+   * `SECONDLOOP_BROWSER_MAX_CONCURRENCY` / 2.
+   */
+  defaultBrowserMaxConcurrency?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +278,47 @@ const DEFAULT_PROBE_URL = 'https://www.gstatic.com/generate_204';
 const MAX_NAME_CHARS = 120;
 const MAX_PATTERN_CHARS = 253;
 const MAX_HOST_CHARS = 255;
+
+const BROWSER_MAX_CONCURRENCY_MIN = 1;
+const BROWSER_MAX_CONCURRENCY_MAX = 8;
+const ESTIMATED_MEMORY_MB_PER_WINDOW = 2048;
+const DEFAULT_BROWSER_MAX_CONCURRENCY = 2;
+
+function resolveDeploymentBrowserMaxConcurrency(configured: number | undefined): number {
+  if (
+    typeof configured === 'number' &&
+    Number.isInteger(configured) &&
+    configured >= BROWSER_MAX_CONCURRENCY_MIN &&
+    configured <= BROWSER_MAX_CONCURRENCY_MAX
+  ) {
+    return configured;
+  }
+  const raw = process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'];
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (
+      Number.isInteger(parsed) &&
+      parsed >= BROWSER_MAX_CONCURRENCY_MIN &&
+      parsed <= BROWSER_MAX_CONCURRENCY_MAX
+    ) {
+      return parsed;
+    }
+  }
+  return DEFAULT_BROWSER_MAX_CONCURRENCY;
+}
+
+function requireBrowserMaxConcurrency(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < BROWSER_MAX_CONCURRENCY_MIN ||
+    value > BROWSER_MAX_CONCURRENCY_MAX
+  ) {
+    throw new ProxyValidationError('浏览器并发上限必须是 1-8 的整数或 null');
+  }
+  return value;
+}
 
 function requireName(value: unknown, label = '名称'): string {
   if (typeof value !== 'string') throw new ProxyValidationError(`${label}必须是字符串`);
@@ -575,6 +622,9 @@ export function createSelfhostProxyStore(
 ): SelfhostProxyStore {
   const { db, vault, dialer } = options;
   const defaultHeadfulModeAck = options.defaultHeadfulModeAck === true;
+  const deploymentBrowserMaxConcurrency = resolveDeploymentBrowserMaxConcurrency(
+    options.defaultBrowserMaxConcurrency,
+  );
   const credentialVault: ProxyCredentialVault = createProxyCredentialVault({ vault });
   const defaultProbeUrl = options.defaultProbeUrl ?? DEFAULT_PROBE_URL;
 
@@ -899,12 +949,19 @@ export function createSelfhostProxyStore(
   }
 
   function settingsView(workspaceId: string, row: Awaited<ReturnType<typeof settingsRow>>): ProxyGlobalSettingsView {
+    const browserMaxConcurrency = row?.browserMaxConcurrency ?? null;
+    const effectiveBrowserMaxConcurrency = browserMaxConcurrency ?? deploymentBrowserMaxConcurrency;
     if (row === null) {
       return {
         workspaceId,
         defaultEgress: { kind: 'direct' },
         headfulModeAck: defaultHeadfulModeAck,
         humanizeDefault: false,
+        browserMaxConcurrency: null,
+        effectiveBrowserMaxConcurrency,
+        browserMaxConcurrencyMin: BROWSER_MAX_CONCURRENCY_MIN,
+        browserMaxConcurrencyMax: BROWSER_MAX_CONCURRENCY_MAX,
+        estimatedMemoryMbPerWindow: ESTIMATED_MEMORY_MB_PER_WINDOW,
         updatedAt: new Date().toISOString(),
       };
     }
@@ -921,6 +978,11 @@ export function createSelfhostProxyStore(
             },
       headfulModeAck: row.headfulModeAck,
       humanizeDefault: row.humanizeDefault,
+      browserMaxConcurrency,
+      effectiveBrowserMaxConcurrency,
+      browserMaxConcurrencyMin: BROWSER_MAX_CONCURRENCY_MIN,
+      browserMaxConcurrencyMax: BROWSER_MAX_CONCURRENCY_MAX,
+      estimatedMemoryMbPerWindow: ESTIMATED_MEMORY_MB_PER_WINDOW,
       updatedAt: row.updatedAt.toISOString(),
     };
   }
@@ -1444,6 +1506,7 @@ export function createSelfhostProxyStore(
           defaultEgressTargetId: null,
           headfulModeAck: defaultHeadfulModeAck,
           humanizeDefault: false,
+          browserMaxConcurrency: null,
           updatedAt: new Date(),
         })
         .onConflictDoNothing({ target: browserAntibotSettings.workspaceId });
@@ -1454,13 +1517,9 @@ export function createSelfhostProxyStore(
       workspaceId: string,
       input: ProxyGlobalSettingsInput,
     ): Promise<ProxyGlobalSettingsView> {
-      const existing = await settingsRow(workspaceId);
-      const currentKind: ProxyEgressKind = existing?.defaultEgressKind ?? 'direct';
-      const currentTargetId = existing?.defaultEgressTargetId ?? null;
       const requested = input.defaultEgress;
-      const kind = requested === undefined ? currentKind : requireEgressKind(requested.kind);
-      let targetId: string | null =
-        requested === undefined ? currentTargetId : (requested.targetId ?? null);
+      const kind = requested === undefined ? 'direct' : requireEgressKind(requested.kind);
+      let targetId: string | null = requested === undefined ? null : (requested.targetId ?? null);
       if (kind === 'direct') targetId = null;
       // P1-D: validate the target only when the default egress is explicitly being written.
       // A historical dangling default (node/pool already deleted) must not block unrelated
@@ -1493,34 +1552,46 @@ export function createSelfhostProxyStore(
           }
         }
       }
-      const headfulModeAck =
-        input.headfulModeAck === undefined
-          ? (existing?.headfulModeAck ?? defaultHeadfulModeAck)
-          : input.headfulModeAck;
-      const humanizeDefault =
-        input.humanizeDefault === undefined
-          ? (existing?.humanizeDefault ?? false)
-          : input.humanizeDefault;
+      const requestedHeadfulModeAck = input.headfulModeAck;
+      const requestedHumanizeDefault = input.humanizeDefault;
+      const requestedBrowserMaxConcurrency =
+        input.browserMaxConcurrency === undefined
+          ? undefined
+          : input.browserMaxConcurrency === null
+            ? null
+            : requireBrowserMaxConcurrency(input.browserMaxConcurrency);
       const now = new Date();
+      // Only explicitly supplied fields participate in the conflict update (Issue #158 P1-6):
+      // two interleaved PUTs each omitting different fields must merge against the latest row,
+      // not overwrite the other request's field with this request's stale read snapshot.
+      const updateSet: Partial<typeof browserAntibotSettings.$inferInsert> = { updatedAt: now };
+      if (requested !== undefined) {
+        updateSet.defaultEgressKind = kind;
+        updateSet.defaultEgressTargetId = targetId;
+      }
+      if (requestedHeadfulModeAck !== undefined) {
+        updateSet.headfulModeAck = requestedHeadfulModeAck;
+      }
+      if (requestedHumanizeDefault !== undefined) {
+        updateSet.humanizeDefault = requestedHumanizeDefault;
+      }
+      if (requestedBrowserMaxConcurrency !== undefined) {
+        updateSet.browserMaxConcurrency = requestedBrowserMaxConcurrency;
+      }
       await db
         .insert(browserAntibotSettings)
         .values({
           workspaceId,
-          defaultEgressKind: kind,
-          defaultEgressTargetId: targetId,
-          headfulModeAck,
-          humanizeDefault,
+          defaultEgressKind: requested === undefined ? 'direct' : kind,
+          defaultEgressTargetId: requested === undefined ? null : targetId,
+          headfulModeAck: requestedHeadfulModeAck ?? defaultHeadfulModeAck,
+          humanizeDefault: requestedHumanizeDefault ?? false,
+          browserMaxConcurrency: requestedBrowserMaxConcurrency ?? null,
           updatedAt: now,
         })
         .onConflictDoUpdate({
           target: browserAntibotSettings.workspaceId,
-          set: {
-            defaultEgressKind: kind,
-            defaultEgressTargetId: targetId,
-            headfulModeAck,
-            humanizeDefault,
-            updatedAt: now,
-          },
+          set: updateSet,
         });
       return this.getGlobalSettings(workspaceId);
     },

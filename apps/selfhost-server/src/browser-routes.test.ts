@@ -14,6 +14,7 @@ import {
   resolveSiteSessionState,
 } from './deps.js';
 import { createBrowserRoutes } from './browser-routes.js';
+import { browserSessionStartedEvent } from './deps.js';
 
 /**
  * Browser routes: authorisation, replay protection and crash-safety of the WebSocket upgrade.
@@ -145,7 +146,7 @@ interface RouteHarness {
   approvalRows: Array<Record<string, unknown>>;
   abortedJobs: string[];
   clearedActiveJobs: Array<{ runId: string; nodeId: string }>;
-  resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }>;
+  resumedClocks: Array<{ runId: string; nodeId: string; attempt: number; itemKey?: string }>;
   resolvedInterruptions: InterruptionCall[];
   resumedLogins: string[];
   upsertedProfiles: Array<Record<string, unknown>>;
@@ -185,6 +186,13 @@ function harness(options: {
    * `listRules` for the `trustCookieDomains` allowlist tests (Issue #57 M5 P2-4).
    */
   proxyRules?: Array<{ pattern: string; enabled?: boolean; trustCookieDomains?: string[] }>;
+  /** Provider live count / ceiling for the suspended-queue status route (Issue #158). */
+  liveCount?: number;
+  maxConcurrency?: number;
+  /** Item carried by the fake gateway's listed session (Issue #158). */
+  sessionItemKey?: string;
+  /** Pending browser_login checkpoint ids exposed by the fake gateway (Issue #158 P1-5). */
+  pendingLoginCheckpointIds?: string[];
 }): RouteHarness {
   const triggered: string[] = [];
   const released: string[] = [];
@@ -202,7 +210,12 @@ function harness(options: {
   const clearedJobItems: Array<{ nodeId: string; itemKey?: string }> = [];
   const abortedJobs: string[] = [];
   const clearedActiveJobs: Array<{ runId: string; nodeId: string }> = [];
-  const resumedClocks: Array<{ runId: string; nodeId: string; attempt: number }> = [];
+  const resumedClocks: Array<{
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    itemKey?: string;
+  }> = [];
   const resolvedInterruptions: InterruptionCall[] = [];
   const resumedLogins: string[] = [];
   const upsertedProfiles: Array<Record<string, unknown>> = [];
@@ -218,6 +231,9 @@ function harness(options: {
   let insertCalls = 0;
   const insertWins = options.insertWins ?? 1;
   const interruptionResolved = options.interruptionResolved ?? true;
+  const pendingLoginCheckpointIds = [
+    ...(options.pendingLoginCheckpointIds ?? (interruptionResolved ? ['cp-login-1'] : [])),
+  ];
   /** Every approval row the abort route wrote, in order (review 复审 #2). */
   const approvalRows: Array<Record<string, unknown>> = [];
   /** The `(run, node, item, attempt)` keys already claimed, so a sibling item is not a fake 409. */
@@ -280,8 +296,18 @@ function harness(options: {
       abortJob: async (jobId: string) => {
         abortedJobs.push(jobId);
       },
-      resumeJobClockByRun: (runId: string, nodeId: string, attempt: number) => {
-        resumedClocks.push({ runId, nodeId, attempt });
+      resumeJobClockByRun: (
+        runId: string,
+        nodeId: string,
+        attempt: number,
+        itemKey?: string,
+      ) => {
+        resumedClocks.push({
+          runId,
+          nodeId,
+          attempt,
+          ...(itemKey === undefined ? {} : { itemKey }),
+        });
         return true;
       },
     },
@@ -327,6 +353,60 @@ function harness(options: {
         resumedLogins.push(sessionId);
         return interruptionResolved;
       },
+      matchPendingLogin: (_sessionId: string, requestedCheckpointId?: string) => {
+        if (requestedCheckpointId !== undefined && requestedCheckpointId !== '') {
+          if (pendingLoginCheckpointIds.includes(requestedCheckpointId)) {
+            return { status: 'matched' as const, checkpointId: requestedCheckpointId };
+          }
+          return {
+            status: 'mismatch' as const,
+            ...(pendingLoginCheckpointIds.length === 1
+              ? { pendingCheckpointId: pendingLoginCheckpointIds[0]! }
+              : {}),
+          };
+        }
+        if (pendingLoginCheckpointIds.length === 0) return { status: 'none' as const };
+        if (pendingLoginCheckpointIds.length > 1) {
+          return {
+            status: 'ambiguous' as const,
+            pendingCount: pendingLoginCheckpointIds.length,
+          };
+        }
+        return { status: 'matched' as const, checkpointId: pendingLoginCheckpointIds[0]! };
+      },
+      resolvePendingLogin: (
+        sessionId: string,
+        resolveOptions?: { checkpointId?: string; currentUrl?: string },
+      ) => {
+        const requested = resolveOptions?.checkpointId;
+        const index =
+          requested !== undefined && requested !== ''
+            ? pendingLoginCheckpointIds.indexOf(requested)
+            : pendingLoginCheckpointIds.length === 1
+              ? 0
+              : -1;
+        if (requested !== undefined && requested !== '' && index < 0) {
+          return {
+            status: 'mismatch' as const,
+            ...(pendingLoginCheckpointIds.length === 1
+              ? { pendingCheckpointId: pendingLoginCheckpointIds[0]! }
+              : {}),
+          };
+        }
+        if (index < 0) {
+          return pendingLoginCheckpointIds.length > 1
+            ? { status: 'ambiguous' as const, pendingCount: pendingLoginCheckpointIds.length }
+            : { status: 'none' as const };
+        }
+        const [checkpointId] = pendingLoginCheckpointIds.splice(index, 1);
+        resumedLogins.push(sessionId);
+        resolvedInterruptions.push({
+          sessionId,
+          selector: checkpointId,
+          outcome: 'resumed',
+        });
+        return { status: 'resumed' as const, checkpointId: checkpointId! };
+      },
       resolveInterruption: (
         sessionId: string,
         selector: string | undefined,
@@ -342,6 +422,9 @@ function harness(options: {
           runId: 'run-1',
           nodeId: 'step-1',
           attempt: 1,
+          ...(options.sessionItemKey === undefined
+            ? {}
+            : { itemKey: options.sessionItemKey }),
         },
       ],
     },
@@ -353,7 +436,8 @@ function harness(options: {
       },
     },
     browserProvider: {
-      maxConcurrency: 2,
+      maxConcurrency: options.maxConcurrency ?? 2,
+      liveCount: options.liveCount ?? 1,
       listSuspendedSessions: () => [
         {
           sessionId: 'sess-1',
@@ -1267,7 +1351,7 @@ describe('POST /sessions/:id/complete-login — implicit site session', () => {
 
   it('releases the session when there is no waiting login (settings pre-login)', async () => {
     const state = harness({
-      sessionHandle: anonymousSession(),
+      sessionHandle: { ...anonymousSession(), mode: 'human_login' },
       currentUrl: 'https://www.douyin.com/user/abc',
       interruptionResolved: false,
     });
@@ -1286,6 +1370,7 @@ describe('POST /sessions/:id/interruption-decision', () => {
     const state = harness({
       sessionHandle: anonymousSession(),
       currentUrl: 'https://www.douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-1'],
     });
     const routes = createBrowserRoutes(state.deps);
     const response = await routes.api.request(
@@ -1311,6 +1396,7 @@ describe('POST /sessions/:id/interruption-decision', () => {
     const state = harness({
       sessionHandle: anonymousSession(),
       currentUrl: 'https://www.github.com/settings',
+      pendingLoginCheckpointIds: ['cp-1'],
     });
     const routes = createBrowserRoutes(state.deps);
     const response = await routes.api.request(
@@ -2362,7 +2448,7 @@ describe('checkpoint_resolved publishing (P0-5)', () => {
 
   it('complete-login does not publish checkpoint_resolved when there is no waiter', async () => {
     const state = harness({
-      sessionHandle: anonymousSession(),
+      sessionHandle: { ...anonymousSession(), mode: 'human_login' },
       currentUrl: 'https://www.douyin.com/user/1',
       interruptionResolved: false,
     });
@@ -2731,4 +2817,871 @@ describe('POST /checkpoints/:runId/:nodeId/abort — per-item scope', () => {
       { runId: 'run-1', nodeId: 'step-1', attempt: 1 },
     ]);
   });
+
+
+describe('browser concurrency regression fixes (Issue #158)', () => {
+  it('complete-login retries a CAS 409 by decrypting and merging concurrent unique cookies/storage', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'automation',
+        status: 'active',
+      },
+      currentUrl: 'https://douyin.com/user/abc',
+      sessionItemKey: 'item-a',
+      exportedState: {
+        schemaVersion: 1,
+        storageState: {
+          cookies: [
+            { domain: 'douyin.com', name: 'cookie-b', value: 'from-b', path: '/' },
+            { domain: 'douyin.com', name: 'shared', value: 'new-b', path: '/' },
+          ],
+          origins: [
+            {
+              origin: 'https://douyin.com',
+              localStorage: [
+                { name: 'local-b', value: 'from-b' },
+                { name: 'shared', value: 'new-b' },
+              ],
+            },
+          ],
+        },
+        sessionStorageByOrigin: {
+          'https://douyin.com': { 'session-b': 'from-b', shared: 'new-b' },
+        },
+        capturedAt: '2026-12-19T00:00:02.000Z',
+      },
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: (ws: string, actor: string, key: string) => Promise<unknown>;
+      loadDecryptedState: (
+        ws: string,
+        actor: string,
+        key: string,
+      ) => Promise<{ profile: Record<string, unknown>; state: SerializedBrowserState } | null>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    const originalSave = store.saveEncryptedState;
+    store.getProfile = async () => ({
+      id: 'profile-1',
+      profileKey: 'github',
+      status: 'active',
+      allowedDomains: ['douyin.com', '*.douyin.com'],
+      startUrl: 'https://douyin.com/login',
+      stateVersion: 3,
+    });
+    store.loadDecryptedState = async () => ({
+      profile: {
+        id: 'profile-1',
+        profileKey: 'github',
+        status: 'active',
+        allowedDomains: ['douyin.com', '*.douyin.com'],
+        startUrl: 'https://douyin.com/login',
+        stateVersion: 5,
+      },
+      state: {
+        schemaVersion: 1,
+        storageState: {
+          cookies: [
+            { domain: 'douyin.com', name: 'cookie-a', value: 'from-a', path: '/' },
+            { domain: 'douyin.com', name: 'shared', value: 'old-a', path: '/' },
+          ],
+          origins: [
+            {
+              origin: 'https://douyin.com',
+              localStorage: [
+                { name: 'local-a', value: 'from-a' },
+                { name: 'shared', value: 'old-a' },
+              ],
+            },
+          ],
+        },
+        sessionStorageByOrigin: {
+          'https://douyin.com': { 'session-a': 'from-a', shared: 'old-a' },
+        },
+        capturedAt: '2026-12-19T00:00:01.000Z',
+      },
+    });
+    store.saveEncryptedState = async (params) => {
+      if (params['expectedVersion'] === 3) {
+        state.savedStates.push(params);
+        throw new Error('save conflicted: stateVersion mismatch');
+      }
+      return originalSave(params);
+    };
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+        checkpointId: 'cp-login-1',
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'active', resumed: true });
+    expect(state.savedStates.map((entry) => entry['expectedVersion'])).toEqual([3, 5]);
+    const retryState = state.savedStates[1]?.['state'] as SerializedBrowserState;
+    const cookieNames = retryState.storageState.cookies.map((cookie) => cookie['name']);
+    expect(cookieNames).toEqual(expect.arrayContaining(['cookie-a', 'cookie-b', 'shared']));
+    expect(
+      retryState.storageState.cookies.find((cookie) => cookie['name'] === 'shared')?.['value'],
+    ).toBe('new-b');
+    const origin = retryState.storageState.origins.find((entry) => entry.origin === 'https://douyin.com');
+    expect(origin?.localStorage).toEqual(
+      expect.arrayContaining([
+        { name: 'local-a', value: 'from-a' },
+        { name: 'local-b', value: 'from-b' },
+        { name: 'shared', value: 'new-b' },
+      ]),
+    );
+    expect(retryState.sessionStorageByOrigin['https://douyin.com']).toMatchObject({
+      'session-a': 'from-a',
+      'session-b': 'from-b',
+      shared: 'new-b',
+    });
+    expect(state.resumedLogins).toEqual(['sess-1']);
+
+    const resolved = state.published.find((event) => event.kind === 'checkpoint_resolved');
+    expect(resolved).toBeDefined();
+    expect(resolved?.itemKey).toBe('item-a');
+    expect(resolved?.payload).toMatchObject({
+      checkpointId: 'cp-login-1',
+      checkpointKind: 'browser_login',
+      decision: 'login_completed',
+      itemKey: 'item-a',
+    });
+    expect(state.resumedClocks).toContainEqual({
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      itemKey: 'item-a',
+    });
+  });
+
+  it('complete-login surfaces an explicit recoverable Chinese 409 after a second CAS conflict and never resumes', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        status: 'active',
+      },
+      currentUrl: 'https://www.douyin.com/user/abc',
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      loadDecryptedState: () => Promise<{
+        profile: Record<string, unknown>;
+        state: SerializedBrowserState | null;
+      }>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    store.loadDecryptedState = async () => ({
+      profile: {
+        id: 'profile-auto',
+        profileKey: 'auto.douyin.com',
+        status: 'active',
+        allowedDomains: ['douyin.com', '*.douyin.com'],
+        startUrl: 'https://www.douyin.com/login',
+        stateVersion: 4,
+      },
+      state: null,
+    });
+    store.saveEncryptedState = async (params) => {
+      state.savedStates.push(params);
+      throw new Error('save conflicted: stateVersion mismatch');
+    };
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+      }),
+    );
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: string; code: string };
+    expect(body.code).toBe('login_state_conflict');
+    expect(body.error).toMatch(/登录态保存冲突/u);
+    expect(state.savedStates).toHaveLength(2);
+    expect(state.resumedLogins).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+    expect(state.published).toHaveLength(0);
+  });
+
+  it('complete-login returns 409 without resuming when the profile vanishes before retry', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        status: 'active',
+      },
+      currentUrl: 'https://www.douyin.com/user/abc',
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: (ws: string, actor: string, key: string) => Promise<unknown>;
+      loadDecryptedState: () => Promise<null>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    store.getProfile = async () => ({
+      id: 'profile-1',
+      profileKey: 'github',
+      status: 'active',
+      allowedDomains: ['douyin.com'],
+      startUrl: 'https://www.douyin.com/login',
+      stateVersion: 3,
+    });
+    store.loadDecryptedState = async () => null;
+    store.saveEncryptedState = async () => {
+      throw new Error('save conflicted: stateVersion mismatch');
+    };
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', { profileKey: 'github' }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'login_state_conflict' });
+    expect(state.resumedLogins).toHaveLength(0);
+  });
+
+  it('suspended status warns when held + suspended high-water exceeds the ceiling', async () => {
+    const low = harness({ maxConcurrency: 2, liveCount: 1 });
+    const lowRoutes = createBrowserRoutes(low.deps);
+    const lowResponse = await lowRoutes.api.request(
+      new Request('http://127.0.0.1/sessions/suspended'),
+    );
+    expect(lowResponse.status).toBe(200);
+    expect(await lowResponse.json()).toMatchObject({
+      count: 1,
+      suspendedCount: 1,
+      liveCount: 1,
+      occupiedCount: 2,
+      maxConcurrency: 2,
+      estimatedMemoryMbPerWindow: 2048,
+      memoryWarning: false,
+    });
+
+    const overloaded = harness({ maxConcurrency: 2, liveCount: 0 });
+    const suspended = Array.from({ length: 10 }, (_, index) => ({
+      sessionId: `sess-s-${String(index)}`,
+      workspaceId: WORKSPACE,
+      ownerActorId: 'actor-1',
+      mode: 'human_login',
+      status: 'awaiting_human_login',
+      createdAt: '2026-12-19T00:00:00.000Z',
+      suspendedAt: `2026-12-19T00:00:${String(index).padStart(2, '0')}.000Z`,
+    }));
+    (
+      overloaded.deps.browserProvider as unknown as {
+        listSuspendedSessions: () => unknown[];
+      }
+    ).listSuspendedSessions = () => suspended;
+    const overloadedRoutes = createBrowserRoutes(overloaded.deps);
+    const overloadedResponse = await overloadedRoutes.api.request(
+      new Request('http://127.0.0.1/sessions/suspended'),
+    );
+    expect(overloadedResponse.status).toBe(200);
+    expect(await overloadedResponse.json()).toMatchObject({
+      count: 10,
+      suspendedCount: 10,
+      liveCount: 0,
+      occupiedCount: 10,
+      maxConcurrency: 2,
+      memoryWarning: true,
+      highWaterMemoryWarning: true,
+    });
+
+    // Ceiling alone does not warn when no live or suspended session is actually occupying it.
+    const idleHighCeiling = harness({ maxConcurrency: 8, liveCount: 0 });
+    (
+      idleHighCeiling.deps.browserProvider as unknown as {
+        listSuspendedSessions: () => unknown[];
+      }
+    ).listSuspendedSessions = () => [];
+    const idleResponse = await createBrowserRoutes(idleHighCeiling.deps).api.request(
+      new Request('http://127.0.0.1/sessions/suspended'),
+    );
+    expect(await idleResponse.json()).toMatchObject({
+      occupiedCount: 0,
+      maxConcurrency: 8,
+      memoryWarning: false,
+    });
+  });
+
+  it('complete-login rejects a stale checkpointId with 409 before saving or releasing', async () => {
+    const state = harness({
+      sessionHandle: { ...anonymousSession(), mode: 'automation' },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-real'],
+    });
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        checkpointId: 'cp-stale',
+      }),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'login_checkpoint_mismatch' });
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+    expect(state.resumedLogins).toHaveLength(0);
+    expect(state.published).toHaveLength(0);
+  });
+
+  it('complete-login matches a unique pending login without checkpointId and returns the real id', async () => {
+    const state = harness({
+      sessionHandle: { ...anonymousSession(), mode: 'automation' },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-real'],
+    });
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      status: 'active',
+      resumed: true,
+      checkpointId: 'cp-real',
+    });
+    const resolved = state.published.find((event) => event.kind === 'checkpoint_resolved');
+    expect(resolved?.payload).toMatchObject({
+      checkpointId: 'cp-real',
+      checkpointKind: 'browser_login',
+    });
+  });
+
+  it('complete-login rejects an ambiguous no-id request when multiple logins are pending', async () => {
+    const state = harness({
+      sessionHandle: { ...anonymousSession(), mode: 'automation' },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-a', 'cp-b'],
+    });
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: 'login_checkpoint_ambiguous' });
+    expect(state.savedStates).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+    expect(state.resumedLogins).toHaveLength(0);
+  });
+
+  it('a duplicate complete-login on a resumed automation session is 409 and never releases it', async () => {
+    const state = harness({
+      sessionHandle: { ...anonymousSession(), mode: 'automation' },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-real'],
+    });
+    const routes = createBrowserRoutes(state.deps);
+    const first = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', { checkpointId: 'cp-real' }),
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ resumed: true, checkpointId: 'cp-real' });
+    const second = await routes.api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {}),
+    );
+    expect(second.status).toBe(409);
+    expect(await second.json()).toMatchObject({ code: 'no_pending_login' });
+    expect(state.released).toHaveLength(0);
+    expect(state.savedStates).toHaveLength(1);
+  });
+
+  it('interruption-decision resume and checkpoint_resolved carry the session itemKey', async () => {
+    const state = harness({ sessionItemKey: 'item-b' });
+    const routes = createBrowserRoutes(state.deps);
+    const response = await routes.api.request(
+      jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+        checkpointId: 'cp-b',
+        checkpointKind: 'local_network_access',
+        decision: 'allow_once',
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.resumedClocks).toContainEqual({
+      runId: 'run-1',
+      nodeId: 'step-1',
+      attempt: 1,
+      itemKey: 'item-b',
+    });
+    const resolved = state.published.find((event) => event.kind === 'checkpoint_resolved');
+    expect(resolved?.itemKey).toBe('item-b');
+    expect(resolved?.payload).toMatchObject({
+      checkpointId: 'cp-b',
+      itemKey: 'item-b',
+    });
+  });
+  it('deps browser_session_started event carries itemKey in envelope and payload', () => {
+    const event = browserSessionStartedEvent({
+      runId: 'run-s',
+      nodeId: 'step-s',
+      attempt: 2,
+      itemKey: 'item-s',
+      browserSessionId: 'sess-s',
+      currentUrl: 'https://example.com',
+    });
+    expect(event).toMatchObject({
+      runId: 'run-s',
+      nodeId: 'step-s',
+      attempt: 2,
+      itemKey: 'item-s',
+      kind: 'browser_session_started',
+      payload: {
+        browserSessionId: 'sess-s',
+        itemKey: 'item-s',
+        currentUrl: 'https://example.com',
+      },
+    });
+  });
+  it('operator takeover logs a redacted non-blocking 409 and still completes stop', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const state = harness({
+        sessionHandle: {
+          ...anonymousSession(),
+          profileId: 'profile-1',
+          mode: 'automation',
+        },
+        currentUrl: 'https://douyin.com/user/abc',
+      });
+      const store = state.deps.browserProfileStore as unknown as {
+        getProfile: () => Promise<unknown>;
+        loadDecryptedState: () => Promise<{
+          profile: Record<string, unknown>;
+          state: null;
+        }>;
+        saveEncryptedState: () => Promise<unknown>;
+      };
+      store.getProfile = async () => ({
+        id: 'profile-1',
+        profileKey: 'github',
+        status: 'active',
+        allowedDomains: ['douyin.com', '*.douyin.com'],
+        startUrl: 'https://douyin.com/login',
+        stateVersion: 3,
+      });
+      store.loadDecryptedState = async () => ({
+        profile: {
+          id: 'profile-1',
+          profileKey: 'github',
+          status: 'active',
+          allowedDomains: ['douyin.com', '*.douyin.com'],
+          startUrl: 'https://douyin.com/login',
+          stateVersion: 4,
+        },
+        state: null,
+      });
+      store.saveEncryptedState = async () => {
+        throw new Error('save conflicted: stateVersion mismatch secret-value');
+      };
+      const response = await createBrowserRoutes(state.deps).api.request(
+        jsonRequest('/sessions/sess-1/interruption-decision', 'POST', {
+          checkpointKind: 'operator_takeover',
+          decision: 'stop',
+          profileKey: 'github',
+        }),
+      );
+      expect(response.status).toBe(200);
+      const logged = warn.mock.calls.map((args) => args.map(String).join(' ')).join('\n');
+      expect(logged).toContain('login_state_conflict');
+      expect(logged).not.toContain('secret-value');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+});
+
+describe('Issue #158 R2 login persistence and login-entry consistency', () => {
+  const profile = (stateVersion: number): Record<string, unknown> => ({
+    id: 'profile-1',
+    profileKey: 'github',
+    status: 'active',
+    allowedDomains: ['douyin.com', '*.douyin.com'],
+    startUrl: 'https://douyin.com/login',
+    stateVersion,
+  });
+
+  function indexedDBState(records: Array<{ key: string; value: string }>): SerializedBrowserState {
+    return {
+      schemaVersion: 1,
+      storageState: {
+        cookies: [],
+        origins: [
+          {
+            origin: 'https://douyin.com',
+            indexedDB: [
+              {
+                name: 'auth',
+                stores: [{ name: 'tokens', records }],
+              },
+            ],
+          },
+        ],
+      },
+      sessionStorageByOrigin: {},
+      capturedAt: '2026-12-19T00:00:02.000Z',
+    };
+  }
+
+  function localState(value: string): SerializedBrowserState {
+    return {
+      schemaVersion: 1,
+      storageState: {
+        cookies: [],
+        origins: [
+          {
+            origin: 'https://douyin.com',
+            localStorage: [{ name: 'token', value }],
+          },
+        ],
+      },
+      sessionStorageByOrigin: {},
+      capturedAt: '2026-12-19T00:00:02.000Z',
+    };
+  }
+
+  it('P0 refuses a same-origin same-name IndexedDB conflict on CAS retry without overwriting or resuming', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'automation',
+        status: 'active',
+      },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-login-1'],
+      exportedState: indexedDBState([{ key: 'b', value: 'from-b' }]),
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: () => Promise<unknown>;
+      loadDecryptedState: () => Promise<{
+        profile: Record<string, unknown>;
+        state: SerializedBrowserState | null;
+      }>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    store.getProfile = async () => profile(3);
+    store.loadDecryptedState = async () => ({
+      profile: profile(5),
+      state: indexedDBState([{ key: 'a', value: 'from-a' }]),
+    });
+    store.saveEncryptedState = async (params) => {
+      state.savedStates.push(params);
+      throw new Error('save conflicted: stateVersion mismatch');
+    };
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+        checkpointId: 'cp-login-1',
+      }),
+    );
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: string; code: string };
+    expect(body.code).toBe('login_state_conflict');
+    expect(body.error).toMatch(/登录态保存冲突/u);
+    expect(state.savedStates).toHaveLength(1);
+    expect(state.resumedLogins).toHaveLength(0);
+    expect(state.resolvedInterruptions).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+    expect(state.published).toHaveLength(0);
+  });
+
+  it('P0 allows identical normalized IndexedDB content on CAS retry', async () => {
+    const latest = indexedDBState([{ key: 'a', value: 'same' }]);
+    const incoming = indexedDBState([{ key: 'a', value: 'same' }]);
+    // Same content with different object key insertion order must normalize equal.
+    const latestEntry = latest.storageState.origins[0]?.indexedDB?.[0] as Record<string, unknown>;
+    const reordered = {
+      stores: latestEntry['stores'],
+      name: latestEntry['name'],
+    };
+    latest.storageState.origins[0]!.indexedDB = [reordered];
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'automation',
+        status: 'active',
+      },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-login-1'],
+      exportedState: incoming,
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: () => Promise<unknown>;
+      loadDecryptedState: () => Promise<{
+        profile: Record<string, unknown>;
+        state: SerializedBrowserState | null;
+      }>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    const originalSave = store.saveEncryptedState;
+    store.getProfile = async () => profile(3);
+    store.loadDecryptedState = async () => ({ profile: profile(5), state: latest });
+    store.saveEncryptedState = async (params) => {
+      if (params['expectedVersion'] === 3) {
+        state.savedStates.push(params);
+        throw new Error('save conflicted: stateVersion mismatch');
+      }
+      return originalSave(params);
+    };
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+        checkpointId: 'cp-login-1',
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(state.savedStates.map((entry) => entry['expectedVersion'])).toEqual([3, 5]);
+    const merged = state.savedStates[1]?.['state'] as SerializedBrowserState;
+    expect(merged.storageState.origins[0]?.indexedDB).toHaveLength(1);
+    expect(state.resumedLogins).toEqual(['sess-1']);
+  });
+
+  it('P1-2 maps a merge-retry capacity failure to recoverable Chinese 409 without resuming', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'automation',
+        status: 'active',
+      },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-login-1'],
+      exportedState: localState('b'.repeat(4_400_000)),
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: () => Promise<unknown>;
+      loadDecryptedState: () => Promise<{
+        profile: Record<string, unknown>;
+        state: SerializedBrowserState | null;
+      }>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    store.getProfile = async () => profile(3);
+    store.loadDecryptedState = async () => ({
+      profile: profile(5),
+      state: localState('a'.repeat(4_400_000)),
+    });
+    store.saveEncryptedState = async (params) => {
+      state.savedStates.push(params);
+      if (params['expectedVersion'] === 3) {
+        throw new Error('save conflicted: stateVersion mismatch');
+      }
+      throw new Error(
+        'browser state plaintext is 8800000 bytes, over the 8388608-byte cap',
+      );
+    };
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+        checkpointId: 'cp-login-1',
+      }),
+    );
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as { error: string; code: string };
+    expect(body.code).toBe('login_state_conflict');
+    expect(body.error).toMatch(/登录态保存冲突/u);
+    expect(state.savedStates).toHaveLength(2);
+    expect(state.resumedLogins).toHaveLength(0);
+    expect(state.resolvedInterruptions).toHaveLength(0);
+    expect(state.released).toHaveLength(0);
+    expect(state.published).toHaveLength(0);
+  });
+
+  it('P1-2 keeps unrelated merge-retry infrastructure failures on the original error path', async () => {
+    const state = harness({
+      sessionHandle: {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        profileId: 'profile-1',
+        mode: 'automation',
+        status: 'active',
+      },
+      currentUrl: 'https://douyin.com/user/abc',
+      pendingLoginCheckpointIds: ['cp-login-1'],
+      exportedState: localState('new'),
+    });
+    const store = state.deps.browserProfileStore as unknown as {
+      getProfile: () => Promise<unknown>;
+      loadDecryptedState: () => Promise<{
+        profile: Record<string, unknown>;
+        state: SerializedBrowserState | null;
+      }>;
+      saveEncryptedState: (params: Record<string, unknown>) => Promise<unknown>;
+    };
+    store.getProfile = async () => profile(3);
+    store.loadDecryptedState = async () => ({ profile: profile(5), state: localState('old') });
+    store.saveEncryptedState = async (params) => {
+      state.savedStates.push(params);
+      if (params['expectedVersion'] === 3) {
+        throw new Error('save conflicted: stateVersion mismatch');
+      }
+      throw new Error('database connection lost');
+    };
+    const response = await createBrowserRoutes(state.deps).api.request(
+      jsonRequest('/sessions/sess-1/complete-login', 'POST', {
+        profileKey: 'github',
+        checkpointId: 'cp-login-1',
+      }),
+    );
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({
+      error: 'database connection lost',
+      code: 'browser_error',
+    });
+    expect(state.resumedLogins).toHaveLength(0);
+  });
+
+  const loginEntries = [
+    {
+      name: 'complete-login',
+      path: '/sessions/sess-1/complete-login',
+      body: (checkpointId?: string): Record<string, unknown> => ({
+        ...(checkpointId === undefined ? {} : { checkpointId }),
+      }),
+    },
+    {
+      name: 'interruption-decision browser_login',
+      path: '/sessions/sess-1/interruption-decision',
+      body: (checkpointId?: string): Record<string, unknown> => ({
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+        ...(checkpointId === undefined ? {} : { checkpointId }),
+      }),
+    },
+  ] as const;
+
+  for (const entry of loginEntries) {
+    describe(entry.name, () => {
+      const automationSession = {
+        sessionId: 'sess-1',
+        workspaceId: WORKSPACE,
+        ownerActorId: 'actor-1',
+        mode: 'automation',
+        status: 'active',
+      };
+
+      it('rejects a stale checkpointId with 409 before writing state or resolving anything', async () => {
+        const state = harness({
+          sessionHandle: automationSession,
+          currentUrl: 'https://douyin.com/user/abc',
+          pendingLoginCheckpointIds: ['cp-real'],
+        });
+        const response = await createBrowserRoutes(state.deps).api.request(
+          jsonRequest(entry.path, 'POST', entry.body('cp-stale')),
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: 'login_checkpoint_mismatch',
+          error: '登录断点已过期或与当前等待不匹配，请刷新页面后重试',
+        });
+        expect(state.savedStates).toHaveLength(0);
+        expect(state.upsertedProfiles).toHaveLength(0);
+        expect(state.resumedLogins).toHaveLength(0);
+        expect(state.resolvedInterruptions).toHaveLength(0);
+        expect(state.released).toHaveLength(0);
+        expect(state.published).toHaveLength(0);
+      });
+
+      it('rejects an ambiguous no-id request when multiple logins are pending', async () => {
+        const state = harness({
+          sessionHandle: automationSession,
+          currentUrl: 'https://douyin.com/user/abc',
+          pendingLoginCheckpointIds: ['cp-a', 'cp-b'],
+        });
+        const response = await createBrowserRoutes(state.deps).api.request(
+          jsonRequest(entry.path, 'POST', entry.body()),
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: 'login_checkpoint_ambiguous',
+          error: '当前有多个并发登录等待，请指定 checkpointId 后再提交',
+        });
+        expect(state.savedStates).toHaveLength(0);
+        expect(state.resumedLogins).toHaveLength(0);
+        expect(state.resolvedInterruptions).toHaveLength(0);
+        expect(state.released).toHaveLength(0);
+      });
+
+      it('matches a unique pending login without checkpointId and returns/resolves the real id', async () => {
+        const state = harness({
+          sessionHandle: automationSession,
+          currentUrl: 'https://douyin.com/user/abc',
+          pendingLoginCheckpointIds: ['cp-real'],
+        });
+        const response = await createBrowserRoutes(state.deps).api.request(
+          jsonRequest(entry.path, 'POST', entry.body()),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          status: 'active',
+          resumed: true,
+          ...(entry.name === 'complete-login' ? {} : { resolved: true }),
+          checkpointId: 'cp-real',
+        });
+        expect(state.savedStates).toHaveLength(1);
+        expect(state.resumedLogins).toEqual(['sess-1']);
+        expect(state.resolvedInterruptions).toEqual([
+          { sessionId: 'sess-1', selector: 'cp-real', outcome: 'resumed' },
+        ]);
+        const resolved = state.published.find((event) => event.kind === 'checkpoint_resolved');
+        expect(resolved?.payload).toMatchObject({
+          checkpointId: 'cp-real',
+          checkpointKind: 'browser_login',
+          decision: 'login_completed',
+        });
+      });
+
+      it('rejects a foreign sensitive_action checkpointId without writing state or consuming it', async () => {
+        const state = harness({
+          sessionHandle: automationSession,
+          currentUrl: 'https://douyin.com/user/abc',
+          pendingLoginCheckpointIds: ['cp-login-1'],
+        });
+        const response = await createBrowserRoutes(state.deps).api.request(
+          jsonRequest(entry.path, 'POST', entry.body('sensitive-action-1')),
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: 'login_checkpoint_mismatch',
+        });
+        expect(state.savedStates).toHaveLength(0);
+        expect(state.upsertedProfiles).toHaveLength(0);
+        expect(state.resumedLogins).toHaveLength(0);
+        expect(state.resolvedInterruptions).toHaveLength(0);
+        expect(state.released).toHaveLength(0);
+      });
+
+      it('keeps the human_login pre-login path when no waiter is pending', async () => {
+        const state = harness({
+          sessionHandle: { ...automationSession, mode: 'human_login' },
+          currentUrl: 'https://douyin.com/user/abc',
+          pendingLoginCheckpointIds: [],
+        });
+        const response = await createBrowserRoutes(state.deps).api.request(
+          jsonRequest(entry.path, 'POST', entry.body()),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          status: 'active',
+          resumed: false,
+          ...(entry.name === 'complete-login' ? {} : { resolved: false }),
+        });
+        expect(state.savedStates).toHaveLength(1);
+        expect(state.released).toEqual(['sess-1']);
+        expect(state.resumedLogins).toHaveLength(0);
+        expect(state.resolvedInterruptions).toHaveLength(0);
+      });
+    });
+  }
 });

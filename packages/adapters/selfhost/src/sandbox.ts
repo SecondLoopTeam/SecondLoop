@@ -171,8 +171,18 @@ export interface SelfhostSandbox extends SandboxPort {
   /** Resume a paused job clock, banking the paused interval. Idempotent. */
   resumeJobClock(jobId: string): boolean;
   /** Convenience for callbacks that know `(run, node, attempt)` instead of the job id. */
-  pauseJobClockByRun(runId: string, nodeId: string, attempt?: number): boolean;
-  resumeJobClockByRun(runId: string, nodeId: string, attempt?: number): boolean;
+  pauseJobClockByRun(
+    runId: string,
+    nodeId: string,
+    attempt?: number,
+    itemKey?: string,
+  ): boolean;
+  resumeJobClockByRun(
+    runId: string,
+    nodeId: string,
+    attempt?: number,
+    itemKey?: string,
+  ): boolean;
   /**
    * Whether the live job for `(run,node,attempt)` is currently paused for a human.
    *
@@ -180,12 +190,22 @@ export interface SelfhostSandbox extends SandboxPort {
    * budget while a human is answering a checkpoint, so a long pause or takeover is not killed
    * by the control plane before the operator can reply. Unknown job -> `false`.
    */
-  isJobClockPausedByRun(runId: string, nodeId: string, attempt?: number): boolean;
+  isJobClockPausedByRun(
+    runId: string,
+    nodeId: string,
+    attempt?: number,
+    itemKey?: string,
+  ): boolean;
   /**
    * Total milliseconds this job has spent paused for a human (banked + any ongoing pause).
    * Used to grace job-token expiry so a long pause does not cause a 401 storm on resume.
    */
-  pausedMsByRun(runId: string, nodeId: string, attempt?: number): number;
+  pausedMsByRun(
+    runId: string,
+    nodeId: string,
+    attempt?: number,
+    itemKey?: string,
+  ): number;
 }
 
 interface JobRecord {
@@ -677,15 +697,35 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     }
   }
 
-  function findJobByRun(runId: string, nodeId: string, attempt?: number): JobRecord | undefined {
+  function findJobByRun(
+    runId: string,
+    nodeId: string,
+    attempt?: number,
+    itemKey?: string,
+  ): JobRecord | undefined {
+    let matched: JobRecord | undefined;
     for (const job of jobs.values()) {
       if (job.params.runId !== runId || job.params.nodeId !== nodeId) continue;
       // `attempt === undefined` (or 0) means "whatever attempt this node is running": event
       // logs can lag the live job, and leaking a running clock is worse than a permissive match.
       if (attempt !== undefined && attempt > 0 && job.params.attempt !== attempt) continue;
-      return job;
+      // Item isolation (Issue #158): item-fanout siblings share run/node/attempt, so a clock
+      // operation that names an item must never hit its sibling's job.
+      if (
+        itemKey !== undefined &&
+        itemKey !== '' &&
+        (job.params.itemKey ?? '') !== itemKey
+      ) {
+        continue;
+      }
+      if (matched !== undefined) {
+        // Without an item key, multiple sibling jobs are ambiguous. Refuse to pick one rather
+        // than pausing/resuming the first sibling's clock by insertion order (Issue #158 P2-11).
+        if (itemKey === undefined || itemKey === '') return undefined;
+      }
+      matched = job;
     }
-    return undefined;
+    return matched;
   }
 
   /** Pause a live job's active clock. No-op on an unknown/killed job. */
@@ -999,23 +1039,23 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
       return job === undefined ? false : resumeClock(job);
     },
 
-    pauseJobClockByRun(runId, nodeId, attempt): boolean {
-      const job = findJobByRun(runId, nodeId, attempt);
+    pauseJobClockByRun(runId, nodeId, attempt, itemKey): boolean {
+      const job = findJobByRun(runId, nodeId, attempt, itemKey);
       return job === undefined ? false : pauseClock(job);
     },
 
-    resumeJobClockByRun(runId, nodeId, attempt): boolean {
-      const job = findJobByRun(runId, nodeId, attempt);
+    resumeJobClockByRun(runId, nodeId, attempt, itemKey): boolean {
+      const job = findJobByRun(runId, nodeId, attempt, itemKey);
       return job === undefined ? false : resumeClock(job);
     },
 
-    isJobClockPausedByRun(runId, nodeId, attempt): boolean {
-      const job = findJobByRun(runId, nodeId, attempt);
+    isJobClockPausedByRun(runId, nodeId, attempt, itemKey): boolean {
+      const job = findJobByRun(runId, nodeId, attempt, itemKey);
       return job !== undefined && !job.killed && job.clockPausedAtMs !== undefined;
     },
 
-    pausedMsByRun(runId, nodeId, attempt): number {
-      const job = findJobByRun(runId, nodeId, attempt);
+    pausedMsByRun(runId, nodeId, attempt, itemKey): number {
+      const job = findJobByRun(runId, nodeId, attempt, itemKey);
       if (job === undefined) return 0;
       const ongoing =
         job.clockPausedAtMs === undefined ? 0 : Math.max(0, Date.now() - job.clockPausedAtMs);

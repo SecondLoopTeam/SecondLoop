@@ -162,6 +162,152 @@ function filterBrowserStateForDomains(
   };
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+    return `{${entries
+      .map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value) ?? String(value);
+}
+
+/**
+ * True when every cookie / origin / sessionStorage entry in `state` is still inside the
+ * profile's declared allowedDomains scope. Used on a CAS 409 retry before merging a concurrent
+ * login snapshot into the latest decrypted state (Issue #158 P0).
+ */
+function browserStateWithinProfileScope(
+  state: SerializedBrowserState,
+  profile: BrowserProfileSummary,
+): boolean {
+  if (profile.allowedDomains.length === 0) return true;
+  const hostAllowed = (host: string): boolean =>
+    hostMatchesAllowedDomains(host, profile.allowedDomains);
+  for (const cookie of state.storageState.cookies) {
+    const domain = cookie['domain'];
+    if (typeof domain !== 'string' || !hostAllowed(domain)) return false;
+  }
+  for (const origin of state.storageState.origins) {
+    try {
+      if (!hostAllowed(new URL(origin.origin).hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  for (const origin of Object.keys(state.sessionStorageByOrigin)) {
+    try {
+      if (!hostAllowed(new URL(origin).hostname)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Deterministically merge two decrypted browser login snapshots (Issue #158 P0).
+ *
+ * Cookies and storage keys present on only one side are preserved; keys present on both sides
+ * take the incoming (this save's) value. The merge is scoped to one profile and validated by
+ * the caller before use, so a failed CAS retry never overwrites a concurrent login's unique
+ * cookies/localStorage/IndexedDB/sessionStorage.
+ */
+function mergeBrowserStates(
+  latest: SerializedBrowserState,
+  incoming: SerializedBrowserState,
+): SerializedBrowserState {
+  const cookieKey = (cookie: Record<string, unknown>): string => {
+    const domain = typeof cookie['domain'] === 'string' ? cookie['domain'] : '';
+    const name = typeof cookie['name'] === 'string' ? cookie['name'] : '';
+    const path = typeof cookie['path'] === 'string' ? cookie['path'] : '/';
+    const partition =
+      cookie['partitionKey'] === undefined ? '' : stableJson(cookie['partitionKey']);
+    return `${domain}\u0000${path}\u0000${name}\u0000${partition}`;
+  };
+  const cookiesByKey = new Map<string, Record<string, unknown>>();
+  for (const cookie of latest.storageState.cookies) cookiesByKey.set(cookieKey(cookie), cookie);
+  for (const cookie of incoming.storageState.cookies) cookiesByKey.set(cookieKey(cookie), cookie);
+
+  type OriginEntry = SerializedBrowserState['storageState']['origins'][number];
+  const originsByOrigin = new Map<string, OriginEntry>();
+  const applyOrigin = (originEntry: OriginEntry): void => {
+    const existing = originsByOrigin.get(originEntry.origin);
+    if (existing === undefined) {
+      originsByOrigin.set(originEntry.origin, {
+        origin: originEntry.origin,
+        ...(originEntry.localStorage === undefined
+          ? {}
+          : { localStorage: [...originEntry.localStorage] }),
+        ...(originEntry.indexedDB === undefined
+          ? {}
+          : { indexedDB: [...originEntry.indexedDB] }),
+      });
+      return;
+    }
+    let localStorage = existing.localStorage;
+    if (existing.localStorage !== undefined || originEntry.localStorage !== undefined) {
+      const merged = new Map<string, { name: string; value: string }>();
+      for (const item of existing.localStorage ?? []) merged.set(item.name, item);
+      for (const item of originEntry.localStorage ?? []) merged.set(item.name, item);
+      localStorage = [...merged.values()];
+    }
+    let indexedDB = existing.indexedDB;
+    if (existing.indexedDB !== undefined || originEntry.indexedDB !== undefined) {
+      const merged = new Map<string, { entry: Record<string, unknown>; json: string }>();
+      const databaseKey = (entry: Record<string, unknown>): string =>
+        typeof entry['name'] === 'string' && entry['name'] !== ''
+          ? `name:${entry['name']}`
+          : `json:${stableJson(entry)}`;
+      const addEntry = (entry: Record<string, unknown>): void => {
+        const key = databaseKey(entry);
+        const json = stableJson(entry);
+        const prior = merged.get(key);
+        if (prior !== undefined && prior.json !== json) {
+          // IndexedDB databases cannot be safely merged record-by-record without knowing the
+          // store/record schema, and replacing a same-named database would silently drop the
+          // other writer's records (Issue #158 R2 P0). Identical normalized content is a no-op;
+          // anything else is refused as a recoverable conflict by the caller.
+          throw new Error('indexeddb merge conflict');
+        }
+        if (prior === undefined) merged.set(key, { entry, json });
+      };
+      for (const entry of existing.indexedDB ?? []) addEntry(entry);
+      for (const entry of originEntry.indexedDB ?? []) addEntry(entry);
+      indexedDB = [...merged.values()].map((item) => item.entry);
+    }
+    originsByOrigin.set(originEntry.origin, {
+      origin: existing.origin,
+      ...(localStorage === undefined ? {} : { localStorage }),
+      ...(indexedDB === undefined ? {} : { indexedDB }),
+    });
+  };
+  for (const origin of latest.storageState.origins) applyOrigin(origin);
+  for (const origin of incoming.storageState.origins) applyOrigin(origin);
+
+  const sessionStorageByOrigin: Record<string, Record<string, string>> = {};
+  for (const source of [latest, incoming]) {
+    for (const [origin, entries] of Object.entries(source.sessionStorageByOrigin)) {
+      sessionStorageByOrigin[origin] = {
+        ...(sessionStorageByOrigin[origin] ?? {}),
+        ...entries,
+      };
+    }
+  }
+  return {
+    schemaVersion: incoming.schemaVersion,
+    storageState: {
+      cookies: [...cookiesByKey.values()],
+      origins: [...originsByOrigin.values()],
+    },
+    sessionStorageByOrigin,
+    capturedAt: incoming.capturedAt,
+  };
+}
+
 /**
  * Map a domain error onto an HTTP status instead of letting everything bubble as a 500.
  *
@@ -337,7 +483,15 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     sessionId: string,
     params: { checkpointId?: string; checkpointKind: BrowserCheckpointKind; decision: string },
   ): Promise<void> {
-    let session: { sessionId: string; runId: string; nodeId: string; attempt: number } | undefined;
+    let session:
+      | {
+          sessionId: string;
+          runId: string;
+          nodeId: string;
+          attempt: number;
+          itemKey?: string;
+        }
+      | undefined;
     try {
       const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
       session = list.find((entry) => entry.sessionId === sessionId);
@@ -345,10 +499,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       session = undefined;
     }
     if (session === undefined) return;
+    const itemKey = session.itemKey;
     const event = {
       runId: session.runId,
       nodeId: session.nodeId,
       attempt: session.attempt,
+      ...(itemKey === undefined ? {} : { itemKey }),
       seq: 0,
       ts: Date.now(),
       kind: 'checkpoint_resolved',
@@ -358,6 +514,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         decision: params.decision,
         nodeId: session.nodeId,
         attempt: session.attempt,
+        ...(itemKey === undefined ? {} : { itemKey }),
       },
     } as unknown as CanvasStreamEvent;
     try {
@@ -396,7 +553,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       const list = typeof gateway?.listSessions === 'function' ? gateway.listSessions() : [];
       const session = list.find((entry) => entry.sessionId === sessionId);
       if (session === undefined) return;
-      deps.sandbox.resumeJobClockByRun?.(session.runId, session.nodeId, session.attempt);
+      deps.sandbox.resumeJobClockByRun?.(
+        session.runId,
+        session.nodeId,
+        session.attempt,
+        session.itemKey,
+      );
     } catch {
       // Clock bookkeeping must never fail a decision that already resolved the wait.
     }
@@ -438,11 +600,26 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   ): Promise<void> {
     if (store === undefined || provider === undefined) return;
     try {
-      await persistLoginState(identity, sessionId, handle, requestedProfileKey);
+      const persisted = await persistLoginState(
+        identity,
+        sessionId,
+        handle,
+        requestedProfileKey,
+      );
+      if (!persisted.ok) {
+        // Non-throwing 409 (CAS conflict / profile vanished) must not be silently dropped;
+        // keep takeover unblocked and log only a redacted status + code (Issue #158 P2-10).
+        const code =
+          typeof persisted.body['code'] === 'string' ? persisted.body['code'] : 'unknown';
+        console.warn(
+          `[browser] operator takeover login persistence skipped (non-blocking): status=${String(persisted.status)} code=${code}`,
+        );
+      }
     } catch (error) {
       console.error(
-        '[browser] operator takeover login persistence failed (ignored)',
-        error instanceof Error ? error.message : String(error),
+        `[browser] operator takeover login persistence failed (ignored): ${
+          error instanceof Error ? error.name : 'unknown'
+        }`,
       );
     }
   }
@@ -460,6 +637,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         runId: location.runId,
         nodeId: location.nodeId,
         attempt: location.attempt,
+        ...(location.itemKey === undefined ? {} : { itemKey: location.itemKey }),
         seq: 0,
         ts: Date.now(),
         kind: 'checkpoint_resolved',
@@ -469,6 +647,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           decision,
           nodeId: location.nodeId,
           attempt: location.attempt,
+          ...(location.itemKey === undefined ? {} : { itemKey: location.itemKey }),
         },
       } as unknown as CanvasStreamEvent);
     } catch (error) {
@@ -657,13 +836,110 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       target.scopeDomains.length > 0
         ? filterBrowserStateForDomains(rawState, target.scopeDomains)
         : rawState;
-    const saved = await store.saveEncryptedState({
-      workspaceId: identity.workspaceId,
-      ownerActorId: identity.actorId,
-      profileKey: target.profileKey,
-      expectedVersion: target.profile.stateVersion,
-      state,
+    const saveAttempt = (expectedVersion: number, stateToSave: SerializedBrowserState) =>
+      store.saveEncryptedState({
+        workspaceId: identity.workspaceId,
+        ownerActorId: identity.actorId,
+        profileKey: target.profileKey,
+        expectedVersion,
+        state: stateToSave,
+      });
+    const conflict = (error: string): LoginPersistenceResult => ({
+      ok: false,
+      status: 409,
+      body: { error, code: 'login_state_conflict' },
     });
+    let saved: BrowserProfileSummary;
+    try {
+      saved = await saveAttempt(target.profile.stateVersion, state);
+    } catch (error) {
+      const message = describe(error);
+      if (!/save conflicted|stateVersion/iu.test(message)) throw error;
+      // Issue #158 P0: a concurrent login may have bumped stateVersion between our read and
+      // save. The store replaces the whole ciphertext on save, so retrying with a fresh version
+      // alone would erase cookies/storage unique to the concurrent writer. Re-read the
+      // decrypted latest state and its version, verify profile identity/scope, merge both
+      // snapshots (incoming keys win), then retry once; anything we cannot merge safely is a
+      // recoverable Chinese 409 that refuses to overwrite.
+      if (typeof store.loadDecryptedState !== 'function') {
+        return conflict(
+          '登录态保存冲突：无法安全读取并合并该账号的最新登录状态，请重新打开登录窗口完成登录后再试',
+        );
+      }
+      let loaded: Awaited<ReturnType<typeof store.loadDecryptedState>>;
+      try {
+        loaded = await store.loadDecryptedState(
+          identity.workspaceId,
+          identity.actorId,
+          target.profileKey,
+        );
+      } catch {
+        return conflict(
+          '登录态保存冲突：无法安全读取并合并该账号的最新登录状态，请重新打开登录窗口完成登录后再试',
+        );
+      }
+      if (loaded === null) {
+        return conflict('登录态保存冲突：目标账号配置已被删除或更新，请重新打开登录窗口后再试');
+      }
+      const latest = loaded.profile;
+      const sameIdentity =
+        latest.profileKey === target.profileKey &&
+        (target.profile.id === '' || latest.id === target.profile.id) &&
+        (typeof latest.workspaceId !== 'string' ||
+          typeof target.profile.workspaceId !== 'string' ||
+          latest.workspaceId === target.profile.workspaceId) &&
+        (typeof latest.ownerActorId !== 'string' ||
+          typeof target.profile.ownerActorId !== 'string' ||
+          latest.ownerActorId === target.profile.ownerActorId);
+      const scopeStillCovered = target.scopeDomains.every((scopeDomain) => {
+        const normalized = normalizeHostname(scopeDomain);
+        const clean = normalized.startsWith('*.') ? normalized.slice(2) : normalized;
+        return (
+          clean !== '' && profileCoversDomain(latest, clean, registrableDomain(clean))
+        );
+      });
+      if (
+        !sameIdentity ||
+        !scopeStillCovered ||
+        !browserStateWithinProfileScope(state, latest) ||
+        (loaded.state !== null && !browserStateWithinProfileScope(loaded.state, latest))
+      ) {
+        return conflict(
+          '登录态保存冲突：该账号的身份或域范围已发生变化，无法安全合并登录状态，请重新打开登录窗口完成登录后再试',
+        );
+      }
+      let mergedState: SerializedBrowserState;
+      try {
+        mergedState = loaded.state === null ? state : mergeBrowserStates(loaded.state, state);
+      } catch {
+        return conflict(
+          '登录态保存冲突：无法安全合并该账号的最新登录状态，请重新打开登录窗口完成登录后再试',
+        );
+      }
+      try {
+        saved = await saveAttempt(latest.stateVersion, mergedState);
+      } catch (retryError) {
+        const retryMessage = describe(retryError);
+        if (/save conflicted|stateVersion/iu.test(retryMessage)) {
+          return conflict(
+            '登录态保存冲突：该账号的登录状态刚被其他操作更新，请重新打开登录窗口完成登录后再试',
+          );
+        }
+        // Only a capacity/structural failure caused by merging two snapshots is turned into a
+        // recoverable Chinese 409 (Issue #158 R2 P1-2); infrastructure failures keep the normal
+        // error path instead of being mislabeled as a conflict.
+        if (
+          /over the .*byte cap|failed structural validation|refusing to save a browser state|not valid JSON/iu.test(
+            retryMessage,
+          )
+        ) {
+          return conflict(
+            '登录态保存冲突：合并后的登录状态超出容量限制或结构无效，无法安全保存，请清理该账号的登录数据后重试或重新打开登录窗口完成登录',
+          );
+        }
+        throw retryError;
+      }
+    }
     return {
       ok: true,
       profileKey: target.profileKey,
@@ -1246,10 +1522,30 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         entry.workspaceId === identity.workspaceId &&
         entry.ownerActorId === identity.actorId,
     );
+    const liveCount =
+      typeof (provider as { liveCount?: unknown }).liveCount === 'number'
+        ? (provider as { liveCount: number }).liveCount
+        : 0;
+    const maxConcurrency = provider.maxConcurrency;
+    const suspendedCount = sessions.length;
+    // `liveCount` counts held slots; a session parked in `awaiting_human_login` releases its
+    // slot immediately, so live and suspended sessions are disjoint. Compare the actual
+    // occupied high-water (held + suspended) against the ceiling (Issue #158 P1-4).
+    const occupiedCount = liveCount + suspendedCount;
+    const estimatedMemoryMbPerWindow = 2048;
+    const estimatedMemoryMbAtMaxConcurrency = maxConcurrency * estimatedMemoryMbPerWindow;
+    const memoryWarning = occupiedCount > maxConcurrency;
     return c.json({
       sessions,
-      count: sessions.length,
-      maxConcurrency: provider.maxConcurrency,
+      count: suspendedCount,
+      suspendedCount,
+      liveCount,
+      occupiedCount,
+      maxConcurrency,
+      estimatedMemoryMbPerWindow,
+      estimatedMemoryMbAtMaxConcurrency,
+      memoryWarning,
+      highWaterMemoryWarning: memoryWarning,
     });
   });
 
@@ -1615,7 +1911,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       .clearActiveJob?.(runId, nodeId, itemKey)
       .catch(() => undefined);
     // The wait is over (the operator gave up), so stop charging the step's paused clock.
-    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
+    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt, itemKey);
 
     // Clear the step card with a terminal `node_aborted`. Re-read the event log first: the
     // snapshot taken before releasing the session may already be stale (the tool can publish a
@@ -1641,6 +1937,165 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     return c.json({ ok: true });
   });
 
+  type CompleteLoginResult =
+    | {
+        ok: true;
+        persisted: { profileKey?: string; lastVerifiedAt?: string };
+        resumed: boolean;
+        checkpointId?: string;
+      }
+    | { ok: false; status: BrowserErrorStatus; body: Record<string, unknown> };
+
+  /**
+   * Shared login-completion flow for `/complete-login` and the `browser_login` branch of
+   * `/interruption-decision` (Issue #158 R2 P1-1): validate/match the real pending login
+   * checkpoint first, then persist the login state, then resolve by the real checkpointId and
+   * publish the event. A stale id, ambiguous no-id request, or a foreign-kind checkpoint id is
+   * rejected before any state is written or any other interruption can be consumed.
+   */
+  async function completeLoginFlow(params: {
+    identity: Identity;
+    sessionId: string;
+    handle: BrowserSessionHandle;
+    requestedCheckpointId?: string;
+    requestedProfileKey?: string;
+  }): Promise<CompleteLoginResult> {
+    const { identity, sessionId, handle, requestedCheckpointId, requestedProfileKey } = params;
+    const loginMatch = gateway?.matchPendingLogin?.(sessionId, requestedCheckpointId);
+    if (loginMatch !== undefined) {
+      if (loginMatch.status === 'mismatch') {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '登录断点已过期或与当前等待不匹配，请刷新页面后重试',
+            code: 'login_checkpoint_mismatch',
+          },
+        };
+      }
+      if (loginMatch.status === 'ambiguous') {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '当前有多个并发登录等待，请指定 checkpointId 后再提交',
+            code: 'login_checkpoint_ambiguous',
+          },
+        };
+      }
+      if (loginMatch.status === 'none') {
+        if (requestedCheckpointId !== undefined) {
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              error: '登录断点已过期或已处理，请刷新页面后重试',
+              code: 'login_checkpoint_expired',
+            },
+          };
+        }
+        // Only a settings pre-login session may be released when no waiter is parked; a
+        // duplicate complete-login on an automation session must not kill the resumed run.
+        if (handle.mode !== 'human_login') {
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              error: '当前没有等待中的登录断点，登录可能已完成，请勿重复提交',
+              code: 'no_pending_login',
+            },
+          };
+        }
+      }
+    }
+
+    const persisted = await persistLoginState(
+      identity,
+      sessionId,
+      handle,
+      requestedProfileKey,
+    );
+    if (!persisted.ok) return { ok: false, status: persisted.status, body: persisted.body };
+
+    // Path A (workflow run waiting on request_human_login): resume in place, keep the session.
+    // Path 1 (settings pre-login): there is no waiter, so release the container.
+    let resumed = false;
+    let resolvedCheckpointId: string | undefined;
+    if (gateway?.resolvePendingLogin !== undefined) {
+      const matchedCheckpointId =
+        loginMatch?.status === 'matched' ? loginMatch.checkpointId : requestedCheckpointId;
+      const resolvedLogin = gateway.resolvePendingLogin(
+        sessionId,
+        matchedCheckpointId === undefined ? undefined : { checkpointId: matchedCheckpointId },
+      );
+      if (resolvedLogin.status === 'resumed') {
+        resumed = true;
+        resolvedCheckpointId = resolvedLogin.checkpointId;
+      } else if (resolvedLogin.status === 'mismatch' || resolvedLogin.status === 'ambiguous') {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '登录断点状态已变化，请刷新页面后重试',
+            code: 'login_checkpoint_mismatch',
+          },
+        };
+      } else if (requestedCheckpointId === undefined && handle.mode === 'human_login') {
+        await provider?.releaseSession(sessionId, 'login_completed');
+      } else {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '当前没有等待中的登录断点，登录可能已完成，请勿重复提交',
+            code: 'no_pending_login',
+          },
+        };
+      }
+    } else {
+      resumed = gateway?.resumePendingLogin(sessionId) ?? false;
+      if (resumed) {
+        resolvedCheckpointId =
+          requestedCheckpointId ??
+          (loginMatch?.status === 'matched' ? loginMatch.checkpointId : undefined);
+      } else if (requestedCheckpointId !== undefined) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '登录断点已过期或已处理，请刷新页面后重试',
+            code: 'login_checkpoint_expired',
+          },
+        };
+      } else if (handle.mode === 'human_login') {
+        await provider?.releaseSession(sessionId, 'login_completed');
+      } else {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: '当前没有等待中的登录断点，登录可能已完成，请勿重复提交',
+            code: 'no_pending_login',
+          },
+        };
+      }
+    }
+    if (resumed) {
+      resumeStepClockForSession(sessionId);
+      await publishCheckpointResolved(sessionId, {
+        ...(resolvedCheckpointId === undefined ? {} : { checkpointId: resolvedCheckpointId }),
+        checkpointKind: 'browser_login',
+        decision: 'login_completed',
+      });
+    }
+    return {
+      ok: true,
+      persisted,
+      resumed,
+      ...(resolvedCheckpointId === undefined ? {} : { checkpointId: resolvedCheckpointId }),
+    };
+  }
+
   api.post('/sessions/:id/complete-login', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
@@ -1655,35 +2110,35 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       return c.json({ error: 'forbidden' }, 403);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { profileKey?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      profileKey?: unknown;
+      checkpointId?: unknown;
+    };
+    const requestedCheckpointId =
+      typeof body.checkpointId === 'string' && body.checkpointId !== ''
+        ? body.checkpointId
+        : undefined;
     try {
-      const persisted = await persistLoginState(
+      const result = await completeLoginFlow({
         identity,
         sessionId,
         handle,
-        typeof body.profileKey === 'string' && body.profileKey !== '' ? body.profileKey : undefined,
-      );
-      if (!persisted.ok) return c.json(persisted.body, persisted.status);
-
-      // Path A (workflow run waiting on request_human_login): resume in place, keep the
-      // session. Path 1 (settings pre-login): there is no waiter, so release the container.
-      const resumed = gateway?.resumePendingLogin(sessionId) ?? false;
-      if (resumed) {
-        resumeStepClockForSession(sessionId);
-        await publishCheckpointResolved(sessionId, {
-          checkpointKind: 'browser_login',
-          decision: 'login_completed',
-        });
-      } else {
-        await provider.releaseSession(sessionId, 'login_completed');
-      }
+        ...(requestedCheckpointId === undefined ? {} : { requestedCheckpointId }),
+        ...(typeof body.profileKey === 'string' && body.profileKey !== ''
+          ? { requestedProfileKey: body.profileKey }
+          : {}),
+      });
+      if (!result.ok) return c.json(result.body, result.status);
       return c.json({
         status: 'active',
-        ...(persisted.lastVerifiedAt === undefined
+        ...(result.persisted.lastVerifiedAt === undefined
           ? {}
-          : { lastVerifiedAt: persisted.lastVerifiedAt }),
-        resumed,
-        ...(persisted.profileKey === undefined ? {} : { profileKey: persisted.profileKey }),
+          : { lastVerifiedAt: result.persisted.lastVerifiedAt }),
+        resumed: result.resumed,
+        ...(result.checkpointId === undefined ? {} : { checkpointId: result.checkpointId }),
+        ...(result.persisted.profileKey === undefined
+          ? {}
+          : { profileKey: result.persisted.profileKey }),
       });
     } catch (error) {
       return fail(c, error);
@@ -1813,7 +2268,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
                 location.itemKey,
               )
               .catch(() => undefined);
-            deps.sandbox.resumeJobClockByRun?.(location.runId, location.nodeId, location.attempt);
+            deps.sandbox.resumeJobClockByRun?.(
+              location.runId,
+              location.nodeId,
+              location.attempt,
+              location.itemKey,
+            );
           }
           await publishOperatorTakeoverResolved(sessionId, checkpointId, 'stopped');
           return c.json({ ok: true, resolved: true, decision: 'stopped' });
@@ -1832,7 +2292,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           );
         }
         if (location !== undefined) {
-          deps.sandbox.resumeJobClockByRun?.(location.runId, location.nodeId, location.attempt);
+          deps.sandbox.resumeJobClockByRun?.(
+            location.runId,
+            location.nodeId,
+            location.attempt,
+            location.itemKey,
+          );
         }
         await publishOperatorTakeoverResolved(sessionId, checkpointId, 'resumed');
         return c.json({ ok: true, resolved: true, decision: 'resumed' });
@@ -1914,48 +2379,27 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           return c.json({ error: 'decision must be login_completed' }, 400);
         }
         if (store === undefined) return notConfigured(c);
-        const persisted = await persistLoginState(
+        const result = await completeLoginFlow({
           identity,
           sessionId,
           handle,
-          typeof body.profileKey === 'string' && body.profileKey !== ''
-            ? body.profileKey
-            : undefined,
-        );
-        if (!persisted.ok) return c.json(persisted.body, persisted.status);
-        const resolved = gateway?.resolveInterruption(sessionId, selector, 'resumed') ?? false;
-        if (!resolved) {
-          // A caller that named a specific checkpointId is answered with 409 rather than
-          // having a live container torn down while some other wait may still be parked on
-          // it. Without a checkpointId this is the complete-login fallback (a settings-style
-          // login with no waiter), so the container is released.
-          if (checkpointId !== undefined) {
-            return c.json(
-              {
-                error: 'no pending browser-login checkpoint for this session',
-                code: 'no_pending_interruption',
-              },
-              409,
-            );
-          }
-          await provider.releaseSession(sessionId, 'login_completed');
-        }
-        if (resolved) {
-          resumeStepClockForSession(sessionId);
-          await publishCheckpointResolved(sessionId, {
-            ...(checkpointId === undefined ? {} : { checkpointId }),
-            checkpointKind: 'browser_login',
-            decision: 'login_completed',
-          });
-        }
+          ...(checkpointId === undefined ? {} : { requestedCheckpointId: checkpointId }),
+          ...(typeof body.profileKey === 'string' && body.profileKey !== ''
+            ? { requestedProfileKey: body.profileKey }
+            : {}),
+        });
+        if (!result.ok) return c.json(result.body, result.status);
         return c.json({
           status: 'active',
-          ...(persisted.lastVerifiedAt === undefined
+          ...(result.persisted.lastVerifiedAt === undefined
             ? {}
-            : { lastVerifiedAt: persisted.lastVerifiedAt }),
-          resumed: resolved,
-          resolved,
-          ...(persisted.profileKey === undefined ? {} : { profileKey: persisted.profileKey }),
+            : { lastVerifiedAt: result.persisted.lastVerifiedAt }),
+          resumed: result.resumed,
+          resolved: result.resumed,
+          ...(result.checkpointId === undefined ? {} : { checkpointId: result.checkpointId }),
+          ...(result.persisted.profileKey === undefined
+            ? {}
+            : { profileKey: result.persisted.profileKey }),
         });
       }
 

@@ -232,6 +232,13 @@
 			"when": 1796318000000,
 			"tag": "0032_skill_lifecycle_origin",
 			"breakpoints": true
+		},
+		{
+			"idx": 33,
+			"version": "7",
+			"when": 1796321600000,
+			"tag": "0033_browser_max_concurrency",
+			"breakpoints": true
 		}
 	]
 }

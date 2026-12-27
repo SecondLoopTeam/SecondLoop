@@ -665,6 +665,7 @@ export interface BrowserMcpGatewayOptions {
     runId: string;
     nodeId: string;
     attempt: number;
+    itemKey?: string;
     browserSessionId: string;
     currentUrl?: string;
   }) => void | Promise<void>;
@@ -709,6 +710,18 @@ export interface BrowserMcpGatewayOptions {
   captureStepShotTimeoutMs?: number;
 }
 
+export type PendingLoginMatch =
+  | { status: 'matched'; checkpointId: string }
+  | { status: 'none' }
+  | { status: 'mismatch'; pendingCheckpointId?: string }
+  | { status: 'ambiguous'; pendingCount: number };
+
+export type ResolvePendingLoginResult =
+  | { status: 'resumed'; checkpointId: string }
+  | { status: 'none' }
+  | { status: 'mismatch'; pendingCheckpointId?: string }
+  | { status: 'ambiguous'; pendingCount: number };
+
 export interface BrowserMcpGateway {
   /** MCP Streamable HTTP entry point; mount at `POST /api/browser/mcp`. */
   handleHttpRequest(request: Request): Promise<Response>;
@@ -716,6 +729,17 @@ export interface BrowserMcpGateway {
   issueToken(params: IssueBrowserMcpTokenParams): { token: string; expiresAt: string };
   /** Wake a `request_human_login` waiting for this session; true when one was resumed. */
   resumePendingLogin(sessionId: string, currentUrl?: string): boolean;
+  /**
+   * Match a pending `browser_login` checkpoint without resolving it (Issue #158 P1-5). The HTTP
+   * boundary validates the caller's checkpointId before persisting login state; a missing id
+   * matches only when exactly one login wait is pending.
+   */
+  matchPendingLogin(sessionId: string, requestedCheckpointId?: string): PendingLoginMatch;
+  /** Resolve the matched `browser_login` checkpoint and return its real checkpointId. */
+  resolvePendingLogin(
+    sessionId: string,
+    options?: { checkpointId?: string; currentUrl?: string },
+  ): ResolvePendingLoginResult;
   /**
    * Flag a live session for an operator takeover (Issue #23 WP4). The next browser tool
    * boundary parks the tool on an `operator_takeover` wait. Returns `paused` when a wait is
@@ -2414,6 +2438,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (inFlight !== undefined) return inFlight;
 
     const creation = (async (): Promise<GatewaySession> => {
+      // Register the cancellation handle before any await (profile decrypt included), so a
+      // release/abort that lands while the session is still being created cannot miss it.
+      const abortController = new AbortController();
+      creatingClaims.set(identity, claims);
+      creatingAborts.set(identity, abortController);
+      try {
       let initialUrl: string | undefined;
       let state: SerializedBrowserState | undefined;
       let profileId: string | undefined;
@@ -2435,13 +2465,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           if (loaded.state !== null) state = loaded.state;
         }
       }
-      creatingClaims.set(identity, claims);
-      const abortController = new AbortController();
-      creatingAborts.set(identity, abortController);
+      if (abortController.signal.aborted) {
+        throw new Error('browser session creation aborted');
+      }
       // The profile's start URL (when there is one) already names the session's target site, so
       // the rule's associated-domain allowlist can travel with `createSession` itself.
       const initialTrustCookieDomains = trustCookieDomainsForUrl(claims, initialUrl);
-      try {
         const createSessionWithSignal = provider.createSession as (
           params: CreateBrowserSessionParams,
           options?: { signal?: AbortSignal },
@@ -2491,6 +2520,15 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           maxDurationSec: 31_536_000,
           idleTimeoutSec: 31_536_000,
         }, { signal: abortController.signal });
+        // The job may have been aborted/released while the container was being created: the
+        // provider handle is not in the gateway's `sessions` map yet, so release it here or the
+        // container and its concurrency slot would leak.
+        if (abortController.signal.aborted) {
+          await provider
+            .releaseSession(handle.sessionId, 'job_released_during_creation')
+            .catch(() => undefined);
+          throw new Error('browser session creation aborted');
+        }
         const session: GatewaySession = {
           sessionId: handle.sessionId,
           claims,
@@ -2520,6 +2558,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             runId: claims.runId,
             nodeId: claims.nodeId,
             attempt: claims.attempt,
+            ...checkpointItemKey(claims),
             browserSessionId: handle.sessionId,
             ...(createdUrl === undefined || createdUrl === '' ? {} : { currentUrl: createdUrl }),
           });
@@ -2712,6 +2751,43 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     // A release (operator abort or cleanup) may already have torn the session down.
     await provider.setSessionStatus(sessionId, 'active').catch(() => undefined);
     return result;
+  }
+
+  function pendingLoginEntries(sessionId: string): PendingInterruption[] {
+    return [...pendingInterruptions.values()].filter(
+      (entry) => entry.sessionId === sessionId && entry.kind === 'browser_login',
+    );
+  }
+
+  function matchPendingLoginImpl(
+    sessionId: string,
+    requestedCheckpointId?: string,
+  ): PendingLoginMatch {
+    const pending = pendingLoginEntries(sessionId);
+    if (requestedCheckpointId !== undefined && requestedCheckpointId !== '') {
+      const matched = pending.find((entry) => entry.checkpointId === requestedCheckpointId);
+      if (matched !== undefined) return { status: 'matched', checkpointId: matched.checkpointId };
+      return {
+        status: 'mismatch',
+        ...(pending.length === 1 ? { pendingCheckpointId: pending[0]!.checkpointId } : {}),
+      };
+    }
+    if (pending.length === 0) return { status: 'none' };
+    if (pending.length > 1) return { status: 'ambiguous', pendingCount: pending.length };
+    return { status: 'matched', checkpointId: pending[0]!.checkpointId };
+  }
+
+  function resolvePendingLoginImpl(
+    sessionId: string,
+    options?: { checkpointId?: string; currentUrl?: string },
+  ): ResolvePendingLoginResult {
+    const match = matchPendingLoginImpl(sessionId, options?.checkpointId);
+    if (match.status !== 'matched') return match;
+    const resolved = resolveInterruptionImpl(sessionId, match.checkpointId, 'resumed', {
+      ...(options?.currentUrl === undefined ? {} : { currentUrl: options.currentUrl }),
+    });
+    if (!resolved) return { status: 'none' };
+    return { status: 'resumed', checkpointId: match.checkpointId };
   }
 
   function resolveInterruptionImpl(
@@ -5821,9 +5897,18 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     },
 
     resumePendingLogin(sessionId: string, currentUrl?: string) {
-      return resolveInterruptionImpl(sessionId, 'browser_login', 'resumed', {
+      const result = resolvePendingLoginImpl(sessionId, {
         ...(currentUrl === undefined ? {} : { currentUrl }),
       });
+      return result.status === 'resumed';
+    },
+
+    matchPendingLogin(sessionId: string, requestedCheckpointId?: string) {
+      return matchPendingLoginImpl(sessionId, requestedCheckpointId);
+    },
+
+    resolvePendingLogin(sessionId, options) {
+      return resolvePendingLoginImpl(sessionId, options);
     },
 
     resolveInterruption(sessionId, checkpointIdOrKind, outcome, extra) {
