@@ -55,6 +55,7 @@ export async function redoDraft(
         graphId,
         beforeGraph: before.graph,
         afterGraph: redone.restored.graph,
+        summary: '恢复修改',
       });
     }
   } catch (versionError) {

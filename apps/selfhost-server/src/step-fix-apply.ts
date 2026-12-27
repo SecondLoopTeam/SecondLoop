@@ -39,6 +39,7 @@ import {
 } from './step-diagnosis.js';
 import { NodeRerunError, triggerNodeRerun } from './node-rerun.js';
 import { RevisionConflict, mutateDraft } from './workbench-routes.js';
+import { sanitizeSkillVersionSummary } from './skill-version-state.js';
 import {
   detectOutputContractChanges,
   evaluateSkillEvolutionGates,
@@ -165,7 +166,14 @@ export async function applySkillFix(
   if (before === undefined || after === undefined) {
     throw new SkillFixApplyError(422, 'no_op', '本次修改没有产生可应用的技能改动。');
   }
-  const reason = (task.prevDraftSummary?.summary ?? '按本次报错修复该步骤的技能规范').slice(0, 300);
+  // Issue #152: scrub raw failure text unconditionally (cross-run scrubber inside
+  // `sanitizeSkillVersionSummary`), sanitise each candidate and skip empty/whitespace values so a
+  // blank `prevDraftSummary` cannot mask the diagnosis rootCause. No UTF-16 .slice, so a 299-hanzi
+  // + emoji string never leaves a lone high surrogate.
+  const reason =
+    sanitizeSkillVersionSummary(task.prevDraftSummary?.summary ?? '') ??
+    sanitizeSkillVersionSummary(task.diagnosisPlan?.rootCause ?? '') ??
+    '按本次报错修复该步骤的技能规范';
 
   // --- Full gate chain (Gate1 incl. real parseSkillManifest, Gate2 sensitive, Gate3 self-test) ---
   const gateResult = await evaluateSkillEvolutionGates(
@@ -261,6 +269,8 @@ export async function applySkillFix(
       baseRevision: draft.revision,
       mutations: workingMutations,
       label: 'AI 按报错修复技能',
+      // Issue #152: persist the same human-readable reason as the version summary.
+      changeSummary: reason,
       // Issue #146: a failure-diagnosis fix registers a `step_fix` version, never polluting the
       // automatic-evolution surface.
       variantOrigin: 'step_fix',

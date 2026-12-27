@@ -42,6 +42,7 @@ import {
   restoreVersionSnapshots,
   retireVersion,
   rollbackToVersion,
+  sanitizeSkillVersionSummary,
   switchActiveVersionGuarded,
   syncPointersToDraft,
   toSkillVersionView,
@@ -54,7 +55,8 @@ import {
 } from './skill-evolve-guard.js';
 import { supersedePendingProposals } from './skill-evolve-runtime.js';
 import { resolveEvolutionRollbackContext } from './skill-degradation-monitor.js';
-import { RevisionConflict, mutateDraft } from './workbench-routes.js';
+import { RevisionConflict, mutateDraft, undoDraft } from './workbench-routes.js';
+import { redoDraft } from './redo-routes.js';
 
 const testDatabaseUrl = (): string =>
   process.env.SECONDLOOP_TEST_DATABASE_URL ??
@@ -173,6 +175,33 @@ async function withActiveIndex<T>(run: (db: PgDatabase<any>) => Promise<T>): Pro
     await client.unsafe(
       `CREATE UNIQUE INDEX "skill_versions_active_node_idx" ON "skill_versions" ("workspace_id","graph_id","node_id") WHERE "status" = 'active'`,
     );
+    return await run(drizzle(client) as unknown as PgDatabase<any>);
+  } finally {
+    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await client.end({ timeout: 5 });
+  }
+}
+
+/**
+ * Same schema as {@link withDb} but with a `max: 2` pooled client whose every connection pins
+ * `search_path` to the throwaway schema, so two `registerVersionCandidate` calls actually race on
+ * two backends instead of being interleaved on a single connection. `options=-c search_path=…` is
+ * a libpq startup parameter applied to every pooled connection.
+ */
+async function withConcurrentDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
+  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = postgres(testDatabaseUrl(), { max: 1 });
+  try {
+    await admin.unsafe(`CREATE SCHEMA "${schema}"`);
+  } finally {
+    await admin.end({ timeout: 5 });
+  }
+  const client = postgres(testDatabaseUrl(), {
+    max: 2,
+    connection: { options: `-c search_path=${schema}` },
+  });
+  try {
+    for (const statement of DDL) await client.unsafe(statement);
     return await run(drizzle(client) as unknown as PgDatabase<any>);
   } finally {
     await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
@@ -830,14 +859,17 @@ describe('Issue #110 A3: immutable skill version state machine', () => {
         graphId: GRAPH,
         nodeId: NODE,
       });
-      expect(list).toHaveLength(1);
-      expect(list[0]?.stats).toMatchObject({
+      expect(list.versions).toHaveLength(1);
+      expect(list.totalVersions).toBe(1);
+      expect(list.events).toEqual([]);
+      expect(list.versions[0]?.stats).toMatchObject({
         versionId: version.version.id,
         sampleCount: 1,
         successCount: 1,
         successRate: 1,
       });
-      expect(typeof list[0]?.createdAt).toBe('string');
+      expect(list.versions[0]?.versionNumber).toBe(1);
+      expect(typeof list.versions[0]?.createdAt).toBe('string');
       const view = toSkillVersionView(version.version);
       expect(view.createdAt).toBe(version.version.createdAt.toISOString());
       expect(view.status).toBe('candidate');
@@ -2142,6 +2174,596 @@ describe('Issue #146 R5: sync/heal origin restore on non-success exit', () => {
       expect(rows.filter((row) => row.status === 'active').map((row) => row.id)).toEqual([vAId]);
       const pointer = (await db.select().from(skillVersionPointers))[0]!;
       expect(pointer.activeVersionId).toBe(vAId);
+    });
+  });
+});
+
+describe('Issue #152: human summaries, stable version ordinals and restore events', () => {
+  const WRITER_SKILL_MD =
+    '---\nname: writer\ndescription: 写文案\nrole: business\nexecutionTier: agentic\ninputs: []\noutputs:\n  - slot: out\n    label: Out\n    required: true\n    dataType:\n      media: json\n      cardinality: single\nconfigSchema: []\n---\n\n# 写文案\n';
+
+  async function runMutateDraft(opts: {
+    origin: 'agent' | 'user';
+    variantOrigin?: 'step_edit' | 'step_fix' | 'auto_evolution' | 'manual_edit';
+    changeSummary?: string;
+  }): Promise<{ summary?: string | null; origin?: string }> {
+    const skillsRoot = await mkdtemp(join(tmpdir(), 'sl-152-mut-'));
+    try {
+      await mkdir(join(skillsRoot, 'writer'));
+      await writeFile(join(skillsRoot, 'writer', 'SKILL.md'), WRITER_SKILL_MD);
+      let out: { summary?: string | null; origin?: string } = {};
+      await withActiveIndex(async (db) => {
+        const workbench = createWorkbenchStore(db);
+        await seedDraft(db, workbench, pkg('base'));
+        const deps = {
+          config: { workspaceId: WORKSPACE, skillsRoot },
+          db,
+          workbench,
+          workflows: { latest: async () => ({ graphId: GRAPH }) },
+        } as unknown as Dependencies;
+        const draft = await workbench.load(WORKSPACE, GRAPH);
+        await mutateDraft(deps, {
+          graphId: GRAPH,
+          baseRevision: draft!.revision,
+          origin: opts.origin,
+          ...(opts.variantOrigin === undefined ? {} : { variantOrigin: opts.variantOrigin }),
+          ...(opts.changeSummary === undefined ? {} : { changeSummary: opts.changeSummary }),
+          mutations: [
+            {
+              kind: 'updateStep',
+              nodeId: NODE,
+              patch: { variant: variantOverride(NODE, pkg('edit')) },
+            },
+          ],
+        });
+        const rows = await db.select().from(skillVersions);
+        const active = rows.find((row) => row.status === 'active') ?? rows[0];
+        out = { summary: active?.summary, origin: active?.origin };
+      });
+      return out;
+    } finally {
+      await rm(skillsRoot, { recursive: true, force: true });
+    }
+  }
+
+  it('sanitizeSkillVersionSummary collapses whitespace/control chars and truncates to 300 code points', () => {
+    expect(sanitizeSkillVersionSummary(undefined)).toBeUndefined();
+    expect(sanitizeSkillVersionSummary(null)).toBeUndefined();
+    expect(sanitizeSkillVersionSummary('   \n\t  ')).toBeUndefined();
+    expect(sanitizeSkillVersionSummary('把  标题\n\n改成了\t第二版')).toBe('把 标题 改成了 第二版');
+    expect(sanitizeSkillVersionSummary('a\u0000b\u0007c')).toBe('a b c');
+    const long = '汉'.repeat(500);
+    const cut = sanitizeSkillVersionSummary(long)!;
+    expect(Array.from(cut)).toHaveLength(300);
+    // Surrogate pairs must not be split.
+    const emoji = '😀'.repeat(400);
+    const cutEmoji = sanitizeSkillVersionSummary(emoji)!;
+    expect(Array.from(cutEmoji)).toHaveLength(300);
+    expect(cutEmoji).toBe('😀'.repeat(300));
+  });
+
+  it('registerVersionCandidate persists a sanitised ≤300 summary and fills an empty reused row', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('base'));
+      const deps = makeDeps(db, workbench);
+      const longSummary = `AI 首行\n第二行 ${'详细'.repeat(200)}`;
+      const first = await register(deps, pkg('v1'), { summary: longSummary });
+      expect(first.inserted).toBe(true);
+      const stored = first.version.summary!;
+      expect(stored).not.toContain('\n');
+      expect(Array.from(stored).length).toBeLessThanOrEqual(300);
+      expect(stored.startsWith('AI 首行 第二行')).toBe(true);
+
+      // A bare reuse keeps the existing summary.
+      const reuseBare = await register(deps, pkg('v1'));
+      expect(reuseBare.inserted).toBe(false);
+      expect(reuseBare.version.summary).toBe(stored);
+
+      // A row first registered without a summary can adopt one on reuse (content-addressed).
+      const v2 = pkg('v2');
+      const noSummary = await register(deps, v2);
+      expect(noSummary.version.summary).toBeNull();
+      const filled = await register(deps, v2, { summary: '补上的人话摘要' });
+      expect(filled.inserted).toBe(false);
+      expect(filled.version.summary).toBe('补上的人话摘要');
+    });
+  });
+
+  it('mutateDraft writes changeSummary onto the registered version across step_edit/step_fix/auto_evolution and keeps null for a bare manual edit', async () => {
+    const res = await runMutateDraft({
+      origin: 'agent',
+      changeSummary: '把输出字段从摘要改成要点列表\n并补充了校验',
+    });
+    expect(res.origin).toBe('step_edit');
+    expect(res.summary).toBe('把输出字段从摘要改成要点列表 并补充了校验');
+
+    const fix = await runMutateDraft({
+      origin: 'user',
+      variantOrigin: 'step_fix',
+      changeSummary: '报错原因：空输入导致脚本崩溃；改为先校验',
+    });
+    expect(fix.origin).toBe('step_fix');
+    expect(fix.summary).toBe('报错原因：空输入导致脚本崩溃；改为先校验');
+
+    const evo = await runMutateDraft({
+      origin: 'user',
+      variantOrigin: 'auto_evolution',
+      changeSummary: '因上次运行取不到标题，自动补了兜底抓取',
+    });
+    expect(evo.origin).toBe('auto_evolution');
+    expect(evo.summary).toBe('因上次运行取不到标题，自动补了兜底抓取');
+
+    // A pure manual edit that passes no summary keeps the null fallback (undo label path).
+    const manual = await runMutateDraft({ origin: 'user' });
+    expect(manual.origin).toBe('manual_edit');
+    expect(manual.summary).toBeNull();
+
+    // Over-long input is truncated to ≤300 on the way in.
+    const huge = await runMutateDraft({
+      origin: 'user',
+      variantOrigin: 'manual_edit',
+      changeSummary: '长'.repeat(1000),
+    });
+    expect(Array.from(huge.summary ?? '').length).toBe(300);
+  });
+
+  it('nodes keep immutable versionNumber/totalVersions across >50 versions, limit truncation, origin filter and status changes', async () => {
+    await withDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('base'));
+      const deps = makeDeps(db, workbench);
+      const base = new Date('2026-05-01T00:00:00.000Z').getTime();
+      // 60 rows, several sharing the same millisecond created_at to exercise the id tiebreak.
+      for (let i = 0; i < 60; i += 1) {
+        await db.insert(skillVersions).values({
+          id: `skv-${String(i).padStart(3, '0')}`,
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash: `hash-${i}`,
+          status: i % 3 === 0 ? 'active' : i % 3 === 1 ? 'candidate' : 'retired',
+          origin: i % 2 === 0 ? 'step_edit' : 'auto_evolution',
+          variant: variantOverride(NODE, pkg(`v${i}`)) as never,
+          // Rows 10..19 deliberately share the exact same timestamp.
+          createdAt: new Date(base + (i >= 10 && i < 20 ? 5000 : i * 1000)),
+        });
+      }
+      // The expected full-history ordinal is 1-based by (created_at asc, id asc).
+      const all = await db.select().from(skillVersions);
+      const expectedOrdinal = new Map<string, number>();
+      [...all]
+        .sort((a, b) => {
+          const dt = a.createdAt.getTime() - b.createdAt.getTime();
+          return dt !== 0 ? dt : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        })
+        .forEach((row, index) => expectedOrdinal.set(row.id, index + 1));
+
+      // Default limit=50: return 50 rows but ordinals still reference the full 60.
+      const page = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+      });
+      expect(page.versions).toHaveLength(50);
+      expect(page.totalVersions).toBe(60);
+      for (const view of page.versions) {
+        expect(view.versionNumber).toBe(expectedOrdinal.get(view.id));
+      }
+
+      // origin filter: ordinals stay the full-history ones, totalVersions unchanged.
+      const filtered = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        origin: 'step_edit',
+        limit: 100,
+      });
+      expect(filtered.totalVersions).toBe(60);
+      expect(filtered.versions).toHaveLength(30);
+      for (const view of filtered.versions) {
+        expect(view.origin).toBe('step_edit');
+        expect(view.versionNumber).toBe(expectedOrdinal.get(view.id));
+      }
+
+      // An origin with no rows still reports the true node total.
+      const empty = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        origin: 'observed_unattributed',
+      });
+      expect(empty.versions).toHaveLength(0);
+      expect(empty.totalVersions).toBe(60);
+    });
+  });
+
+  it('versionNumber survives candidate → active → retired transitions', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('v1'));
+      const deps = makeDeps(db, workbench);
+      const v1 = await register(deps, pkg('v1'));
+      const v2 = await register(deps, pkg('v2'));
+      const v3 = await register(deps, pkg('v3'));
+
+      const ordinalOf = async (id: string): Promise<number | undefined> => {
+        const list = await listSkillVersionsWithStats(deps, {
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          limit: 100,
+        });
+        return list.versions.find((view) => view.id === id)?.versionNumber;
+      };
+      // created in order v1 < v2 < v3 within the same test tick — ordinals are stable 1/2/3.
+      expect(await ordinalOf(v1.version.id)).toBe(1);
+      expect(await ordinalOf(v2.version.id)).toBe(2);
+      expect(await ordinalOf(v3.version.id)).toBe(3);
+
+      await promoteVersion(deps, { versionId: v2.version.id });
+      expect(await ordinalOf(v2.version.id)).toBe(2);
+      await promoteVersion(deps, { versionId: v3.version.id });
+      expect(await ordinalOf(v2.version.id)).toBe(2);
+      expect(await ordinalOf(v3.version.id)).toBe(3);
+
+      await retireVersion(deps, { versionId: v3.version.id, graphId: GRAPH, nodeId: NODE, restoreBase: true, fallbackVersionId: v2.version.id });
+      const list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      expect(list.versions.find((view) => view.id === v3.version.id)?.status).toBe('retired');
+      expect(list.versions.find((view) => view.id === v3.version.id)?.versionNumber).toBe(3);
+    });
+  });
+
+  it('rollbackToVersion and retireVersion(restoreBase) stay reversible and surface rolled_back/restored_base events with ordinals', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      const first = await register(deps, v1);
+      await promoteVersion(deps, { versionId: first.version.id });
+      const second = await register(deps, v2);
+      await promoteVersion(deps, { versionId: second.version.id });
+
+      // Roll back to v1 (manual): content returns, v2 becomes rolled_back, event recorded.
+      const rolled = await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: first.version.id,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      expect(rolled.changed).toBe(true);
+      let draft = await workbench.load(WORKSPACE, GRAPH);
+      expect(draftNode(draft)?.skillRef?.variant?.skillMarkdown).toBe(v1.skillMarkdown);
+
+      let list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      const backEvent = list.events.find((event) => event.kind === 'rolled_back');
+      expect(backEvent).toBeDefined();
+      expect(backEvent?.targetVersionId).toBe(first.version.id);
+      expect(backEvent?.targetVersionNumber).toBe(1);
+      expect(backEvent?.sourceVersionId).toBe(second.version.id);
+      expect(backEvent?.sourceVersionNumber).toBe(2);
+      expect(backEvent?.actor).toBe('manual');
+      expect(backEvent?.reason).toBe('manual_rollback');
+      expect(typeof backEvent?.createdAt).toBe('string');
+
+      // v2's content is intact: rolling back to it again restores v2 verbatim.
+      const again = await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: second.version.id,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      expect(again.changed).toBe(true);
+      draft = await workbench.load(WORKSPACE, GRAPH);
+      expect(draftNode(draft)?.skillRef?.variant?.skillMarkdown).toBe(v2.skillMarkdown);
+
+      // restoreBase: retire the active v2 back to the initial default skill (zero-migration).
+      await retireVersion(deps, {
+        versionId: second.version.id,
+        graphId: GRAPH,
+        nodeId: NODE,
+        restoreBase: true,
+        reason: 'restore_default',
+      });
+      draft = await workbench.load(WORKSPACE, GRAPH);
+      expect(draftNode(draft)?.skillRef?.variant).toBeUndefined();
+
+      list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      const baseEvent = list.events.find((event) => event.kind === 'restored_base');
+      expect(baseEvent).toBeDefined();
+      expect(baseEvent?.sourceVersionId).toBe(second.version.id);
+      expect(baseEvent?.sourceVersionNumber).toBe(2);
+      expect(baseEvent?.actor).toBe('manual');
+      expect(baseEvent?.reason).toBe('restore_default');
+
+      // Reversibility: v2's row is retained (retired) so it can be restored yet again.
+      const restored = await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: second.version.id,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      expect(restored.changed).toBe(true);
+      draft = await workbench.load(WORKSPACE, GRAPH);
+      expect(draftNode(draft)?.skillRef?.variant?.skillMarkdown).toBe(v2.skillMarkdown);
+    });
+  });
+
+  it('undo/redo sync and heal writes explicit short summaries instead of null', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      await applyVariantsWithPointer(deps, {
+        graphId: GRAPH,
+        origin: 'manual_edit',
+        targets: [{ nodeId: NODE, variant: v1, node: draftNode(await workbench.load(WORKSPACE, GRAPH)) }],
+        saveDraft: async () => {},
+      });
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      await syncPointersToDraft(deps, {
+        graphId: GRAPH,
+        beforeGraph: graphWith(NODE, v1),
+        afterGraph: graphWith(NODE, v2),
+        summary: '撤销修改',
+      });
+      let row = (await db.select().from(skillVersions)).find((r) => r.id === v2Id)!;
+      expect(row.summary).toBe('撤销修改');
+
+      // healDivergedPointers defaults to the explicit sync summary, not null.
+      const v3 = pkg('v3');
+      const draft = await workbench.load(WORKSPACE, GRAPH);
+      await workbench.save({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        graph: graphWith(NODE, v3),
+        blackboard: BLACKBOARD,
+        positions: draft!.positions,
+        baseRevision: draft!.revision,
+        pushUndo: false,
+      });
+      const healed = await healDivergedPointers(deps, { graphId: GRAPH });
+      expect(healed.healedNodeIds).toContain(NODE);
+      const v3Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v3)));
+      row = (await db.select().from(skillVersions)).find((r) => r.id === v3Id)!;
+      expect(row.summary).toBe('同步草稿指令');
+    });
+  });
+
+  it('undo writes 撤销修改 and redo writes 恢复修改 to the registered version summary', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v1 = pkg('v1');
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v1);
+      const deps = makeDeps(db, workbench);
+      // A real edit that pushes an undo entry: v1 → v2 at revision 1.
+      await workbench.save({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        graph: graphWith(NODE, v2),
+        blackboard: BLACKBOARD,
+        positions: {},
+        baseRevision: 1,
+        pushUndo: true,
+        undoLabel: 'edit',
+      });
+      const undone = await undoDraft(deps, 2, GRAPH);
+      const v1Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v1)));
+      let row = (await db.select().from(skillVersions)).find((r) => r.id === v1Id)!;
+      expect(row.summary).toBe('撤销修改');
+      await redoDraft(deps, undone.revision, GRAPH);
+      const v2Id = computeSkillVersionId(GRAPH, NODE, skillVariantHash(variantOverride(NODE, v2)));
+      row = (await db.select().from(skillVersions)).find((r) => r.id === v2Id)!;
+      expect(row.summary).toBe('恢复修改');
+    });
+  });
+
+  it('restoring from the default skill does not emit a V2 → V2 rolled_back event', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v2);
+      const deps = makeDeps(db, workbench);
+      const second = await register(deps, v2);
+      await promoteVersion(deps, { versionId: second.version.id });
+      // Drop the draft back to the initial default (no variant): the pointer active becomes null.
+      await retireVersion(deps, {
+        versionId: second.version.id,
+        graphId: GRAPH,
+        nodeId: NODE,
+        restoreBase: true,
+      });
+      // Restore V2 from the default: there is no previous active version.
+      const restored = await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: second.version.id,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      expect(restored.changed).toBe(true);
+      const list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      const latest = list.events.find((event) => event.kind === 'rolled_back');
+      expect(latest).toBeDefined();
+      expect(latest?.targetVersionId).toBe(second.version.id);
+      expect(latest?.targetVersionNumber).toBe(1);
+      // No distinct source version → no misleading V2 → V2.
+      expect(latest?.sourceVersionId).toBeUndefined();
+      expect(latest?.sourceVersionNumber).toBeUndefined();
+    });
+  });
+
+  it('V2 → default → V2 → default keeps two distinct restored_base events and retries idempotently', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const v2 = pkg('v2');
+      await seedDraft(db, workbench, v2);
+      const deps = makeDeps(db, workbench);
+      const second = await register(deps, v2);
+      await promoteVersion(deps, { versionId: second.version.id });
+      const restoreBase = async () =>
+        retireVersion(deps, {
+          versionId: second.version.id,
+          graphId: GRAPH,
+          nodeId: NODE,
+          restoreBase: true,
+          reason: 'restore_default',
+        });
+      await restoreBase();
+      await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: second.version.id,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      await restoreBase();
+      let list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      const baseEvents = list.events.filter((event) => event.kind === 'restored_base');
+      expect(baseEvents).toHaveLength(2);
+      expect(baseEvents[0]?.id).not.toBe(baseEvents[1]?.id);
+      // Retrying the same retirement (already retired) must not add a third event.
+      await restoreBase();
+      list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 100,
+      });
+      expect(list.events.filter((event) => event.kind === 'restored_base')).toHaveLength(2);
+    });
+  });
+
+  it('contentHash reuse fills an empty summary atomically and never overwrites a non-empty one', async () => {
+    await withConcurrentDb(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      await seedDraft(db, workbench, pkg('base'));
+      const deps = makeDeps(db, workbench);
+      const v = pkg('atomic');
+      await register(deps, v);
+      const first = await register(deps, v, { summary: '第一个摘要' });
+      expect(first.version.summary).toBe('第一个摘要');
+      // A later reuse with a different summary must NOT overwrite the non-empty column.
+      const second = await register(deps, v, { summary: '第二个摘要' });
+      expect(second.version.summary).toBe('第一个摘要');
+      // Issue #152 R2: two *real concurrent* reuses of the same still-empty contentHash must
+      // converge on whichever summary landed first, never last-writer-wins.
+      const race = pkg('race');
+      await register(deps, race);
+      const [a, b] = await Promise.all([
+        register(deps, race, { summary: '并发摘要甲' }),
+        register(deps, race, { summary: '并发摘要乙' }),
+      ]);
+      const raced = (await db.select().from(skillVersions)).find((row) => row.id === a.version.id)!;
+      const landed = raced.summary;
+      expect(['并发摘要甲', '并发摘要乙']).toContain(landed);
+      // Both concurrent results and the stored row agree on the single winning value.
+      expect(a.version.summary).toBe(landed);
+      expect(b.version.summary).toBe(landed);
+      // A third, later reuse can never overwrite the now non-empty summary.
+      const later = await register(deps, race, { summary: '后面的摘要' });
+      expect(later.version.summary).toBe(landed);
+      expect(
+        (await db.select().from(skillVersions)).find((row) => row.id === a.version.id)!.summary,
+      ).toBe(landed);
+    });
+  });
+
+  it('restore-event ordinals resolve across a limit=50 page for a >50-version node', async () => {
+    await withActiveIndex(async (db) => {
+      const workbench = createWorkbenchStore(db);
+      const base = new Date('2026-05-01T00:00:00.000Z').getTime();
+      const variants = Array.from({ length: 55 }, (_, i) => pkg(`seq${i}`));
+      const ids: string[] = [];
+      for (let i = 0; i < variants.length; i += 1) {
+        const override = variantOverride(NODE, variants[i]!);
+        const contentHash = skillVariantHash(override);
+        const id = computeSkillVersionId(GRAPH, NODE, contentHash);
+        ids.push(id);
+        await db.insert(skillVersions).values({
+          id,
+          workspaceId: WORKSPACE,
+          graphId: GRAPH,
+          nodeId: NODE,
+          contentHash,
+          status: i === variants.length - 1 ? 'active' : 'retired',
+          origin: 'step_edit',
+          variant: override as never,
+          createdAt: new Date(base + i * 1000),
+        });
+      }
+      // Draft + pointer track the newest version (ordinal 55) so the rollback is valid.
+      await seedDraft(db, workbench, variants[54]!);
+      await db.insert(skillVersionPointers).values({
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        activeVersionId: ids[54]!,
+        epoch: 1,
+      });
+      const deps = makeDeps(db, workbench);
+      // Roll back to the oldest version (ordinal 1) — far outside a limit=50 page.
+      await rollbackToVersion(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        targetVersionId: ids[0]!,
+        actor: 'manual',
+        reasonCode: 'manual_rollback',
+      });
+      const list = await listSkillVersionsWithStats(deps, {
+        workspaceId: WORKSPACE,
+        graphId: GRAPH,
+        nodeId: NODE,
+        limit: 50,
+      });
+      expect(list.totalVersions).toBe(55);
+      // The rollback target is not on the page, yet its ordinal still resolves exactly.
+      expect(list.versions.some((view) => view.id === ids[0])).toBe(false);
+      const rolled = list.events.find((event) => event.kind === 'rolled_back');
+      expect(rolled).toBeDefined();
+      expect(rolled?.targetVersionId).toBe(ids[0]);
+      expect(rolled?.targetVersionNumber).toBe(1);
+      expect(rolled?.sourceVersionId).toBe(ids[54]);
+      expect(rolled?.sourceVersionNumber).toBe(55);
     });
   });
 });

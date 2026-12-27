@@ -20,8 +20,10 @@ import type {
 } from '@secondloop/core';
 import { INTERACTION_CARD_VERSION, validateInteractionCard } from '@secondloop/core';
 import {
+  clearRunSecrets,
   createSelfhostStepEditEventBus,
   createSelfhostStepEditTaskStore,
+  registerRunSecret,
   type SelfhostStepEditEventBus,
   type SelfhostStepEditTaskStore,
   type SkillSelfTestRunner,
@@ -39,6 +41,7 @@ import { FAILURE_DIAGNOSIS_INSTRUCTION } from './step-diagnosis.js';
 import { applySkillFix, respondStepEditInteraction } from './step-fix-apply.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
 import { insertSkillEvolutionProposal, latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
+import { listSkillVersionsWithStats } from './skill-version-state.js';
 import { restoreSkillEvolution } from './workbench-routes.js';
 
 /**
@@ -698,6 +701,217 @@ describe('applySkillFix', () => {
       // The draft was never written and the preview task is untouched.
       expect(workbench.saves).toHaveLength(0);
       expect((await store.load(task.id))?.status).toBe('ready');
+    });
+  });
+
+  it('uses the diagnosis rootCause when prev summary is blank and never splits a surrogate', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const task = await createReadyTask(store, 1, [FORK_V2]);
+      // 299 hanzi + one emoji: a UTF-16 .slice(0,300) would leave a lone high surrogate.
+      const rootCause = '汉'.repeat(299) + '😀';
+      await store.updateStatus(task.id, 'ready', {
+        lastValidDraft: [FORK_V2] as never,
+        prevDraftSummary: { round: 1, summary: '   ', instruction: FAILURE_DIAGNOSIS_INSTRUCTION },
+        diagnosisPlan: { rootCause } as never,
+      });
+      await applySkillFix(deps, {
+        workspaceId: 'ws-1', graphId: 'g-1', nodeId: NODE_ID, taskId: task.id, cardId: 'c', action: 'apply_only', sourceRunId: RUN_ID, selfTestRunner: okRunner,
+      });
+      const rows = await sql`select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'`;
+      const summary = String(rows[0]?.summary ?? '');
+      // Blank prev summary did not block rootCause; no lone surrogate and no UTF-16 truncation.
+      expect(summary).toBe(rootCause);
+      const hasLoneSurrogate = (value: string): boolean => {
+        for (let i = 0; i < value.length; i += 1) {
+          const code = value.charCodeAt(i);
+          if (code >= 0xd800 && code <= 0xdbff) {
+            const next = value.charCodeAt(i + 1);
+            if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+            i += 1;
+          } else if (code >= 0xdc00 && code <= 0xdfff) {
+            return true;
+          }
+        }
+        return false;
+      };
+      expect(hasLoneSurrogate(summary)).toBe(false);
+      expect(Array.from(summary)).toHaveLength(300);
+      expect(summary.endsWith('😀')).toBe(true);
+    });
+  });
+
+  it('scrubs credential-shaped text out of the persisted version summary', async () => {
+    // Verifies the applySkillFix real entry scrubs a credential-shaped (Bearer) token. The
+    // specific runId alignment is covered by the 301-code-point cross-run case below.
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+      const task = await createReadyTask(store, 1, [FORK_V2]);
+      const secretToken = 'tok_fix_secret_0987654321';
+      await store.updateStatus(task.id, 'ready', {
+        lastValidDraft: [FORK_V2] as never,
+        prevDraftSummary: {
+          round: 1,
+          summary: `修复失败：请求头带了 Bearer ${secretToken}`,
+          instruction: FAILURE_DIAGNOSIS_INSTRUCTION,
+        },
+      });
+      await applySkillFix(deps, {
+        workspaceId: 'ws-1', graphId: 'g-1', nodeId: NODE_ID, taskId: task.id, cardId: 'c', action: 'apply_only', sourceRunId: RUN_ID, selfTestRunner: okRunner,
+      });
+      const rows = await sql`select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'`;
+      const summary = String(rows[0]?.summary ?? '');
+      expect(summary).not.toContain(secretToken);
+      expect(summary).toContain('***');
+      expect(summary).toContain('修复失败');
+    });
+  });
+
+  it('redacts a known non-pattern run secret when params.sourceRunId is supplied', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const runId = 'run-known-secret';
+      const knownSecret = '{{SECRET_v6xrzx6s}}';
+      registerRunSecret(runId, knownSecret);
+      try {
+        const { deps, store } = makeDeps({ db, graph, gateway: makeGateway({}) });
+        const task = await createReadyTask(store, 1, [FORK_V2]);
+        await store.updateStatus(task.id, 'ready', {
+          lastValidDraft: [FORK_V2] as never,
+          prevDraftSummary: {
+            round: 1,
+            summary: `按诊断修复，凭证 ${knownSecret} 顺带泄露了`,
+            instruction: FAILURE_DIAGNOSIS_INSTRUCTION,
+          },
+        });
+        await applySkillFix(deps, {
+          workspaceId: 'ws-1', graphId: 'g-1', nodeId: NODE_ID, taskId: task.id, cardId: 'c', action: 'apply_only', sourceRunId: runId, selfTestRunner: okRunner,
+        });
+        const rows = await sql`select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'`;
+        const summary = String(rows[0]?.summary ?? '');
+        // The secret matches no credential pattern, so only the registered-secret scrub
+        // (cross-run `scrubAnyRunText`) can remove it — proving a known run secret is redacted at
+        // the applySkillFix real entry point.
+        expect(summary).not.toContain(knownSecret);
+        expect(summary).toContain('***');
+        expect(summary).toContain('按诊断修复');
+      } finally {
+        clearRunSecrets(runId);
+      }
+    });
+  });
+});
+
+describe('Issue #152 P0: step-edit auto-apply summary is scrubbed and falls back to the instruction', () => {
+  it('redacts credentials from the persisted version summary when the AI summary is blank', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      const secretToken = 'tok_edit_secret_1234567890';
+      const { deps, store } = makeDeps({
+        db,
+        graph,
+        gateway: makeGateway({ agent: [JSON.stringify({ summary: '   ', mutations: [FORK_V2] })] }),
+      });
+      const task = await store.create({
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+        instruction: `请修复这个步骤，请求时应使用 Authorization: Bearer ${secretToken} 访问上游`,
+        baseRevision: 1,
+        autoApply: true,
+      });
+      await runStepEditJob({ task, deps });
+      const applied = await waitFor(store, task.id, (t) => t.status === 'applied', 12000);
+      expect(applied.status).toBe('applied');
+
+      // Library: the stored summary is the scrubbed fallback instruction, never the raw secret.
+      const rows = await sql`select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'`;
+      const stored = String(rows[0]?.summary ?? '');
+      expect(stored).not.toContain(secretToken);
+      expect(stored).toContain('***');
+      expect(stored).toContain('请修复这个步骤');
+
+      // Response: the versions read model also surfaces the redacted summary only.
+      const response = await listSkillVersionsWithStats(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: NODE_ID,
+      });
+      const activeView = response.versions.find((view) => view.status === 'active');
+      expect(activeView?.summary).not.toContain(secretToken);
+      expect(activeView?.summary).toContain('***');
+    });
+  });
+
+  it('redacts a 20-char cross-run secret that straddles the 300-code-point truncation boundary', async () => {
+    await withMigratedDb(async (db, sql) => {
+      const graph = fixtureGraph();
+      await insertRun(sql, RUN_ID, graph);
+      // 20-char non-pattern plaintext registered under an unrelated *active* run. The task below
+      // has no sourceRunId, so a run-scoped scrub keyed by task.id would miss it and truncation
+      // would leave a 19-char prefix; only an unconditional cross-run scrub before truncation is
+      // safe. This is the exact regression R3 reproduced at the original function.
+      const activeRunId = 'other-active-run-id';
+      const crossRunSecret = 'WfCrossRunSecret1234';
+      registerRunSecret(activeRunId, crossRunSecret);
+      try {
+        const { deps, store } = makeDeps({
+          db,
+          graph,
+          gateway: makeGateway({ agent: [JSON.stringify({ summary: '   ', mutations: [FORK_V2] })] }),
+        });
+        // 281 hanzi + 20-char secret = 301 code points; the secret sits across the 300 boundary.
+        const instruction = `${'中'.repeat(281)}${crossRunSecret}`;
+        expect(Array.from(instruction)).toHaveLength(301);
+        const task = await store.create({
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+          instruction,
+          baseRevision: 1,
+          autoApply: true,
+        });
+        expect(task.sourceRunId ?? null).toBeNull();
+        await runStepEditJob({ task, deps });
+        const applied = await waitFor(store, task.id, (t) => t.status === 'applied', 12000);
+        expect(applied.status).toBe('applied');
+
+        const prefix19 = crossRunSecret.slice(0, 19);
+        const rows = await sql`select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'`;
+        const stored = String(rows[0]?.summary ?? '');
+        expect(stored).not.toContain(crossRunSecret);
+        expect(stored).not.toContain(prefix19);
+        expect(stored).toContain('***');
+        expect(stored.startsWith('中'.repeat(281))).toBe(true);
+
+        // The `registered` audit event payload carries the same scrubbed summary.
+        const eventRows = await sql`select detail from skill_version_events where node_id = ${NODE_ID}`;
+        const eventsSerialized = JSON.stringify(eventRows);
+        expect(eventsSerialized).not.toContain(crossRunSecret);
+        expect(eventsSerialized).not.toContain(prefix19);
+
+        // The versions read model surfaces only the redacted summary.
+        const response = await listSkillVersionsWithStats(deps, {
+          workspaceId: 'ws-1',
+          graphId: 'g-1',
+          nodeId: NODE_ID,
+        });
+        const activeView = response.versions.find((view) => view.status === 'active');
+        const responseSerialized = JSON.stringify(response);
+        expect(activeView?.summary).not.toContain(crossRunSecret);
+        expect(activeView?.summary).not.toContain(prefix19);
+        expect(activeView?.summary).toContain('***');
+        expect(responseSerialized).not.toContain(crossRunSecret);
+        expect(responseSerialized).not.toContain(prefix19);
+      } finally {
+        clearRunSecrets(activeRunId);
+      }
     });
   });
 });

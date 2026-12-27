@@ -92,6 +92,7 @@ import {
   registerVersionCandidate,
   retireVersion,
   rollbackToVersion,
+  sanitizeSkillVersionSummary,
   syncPointersToDraft,
 } from './skill-version-state.js';
 import {
@@ -302,12 +303,19 @@ async function assertScriptsPassStaticGates(
 function collectVariantApplyTargets(
   before: GraphIR,
   after: GraphIR,
-): Array<{ nodeId: string; variant: SkillVariantPackage; contentHash: string; node: StepNode }> {
+): Array<{
+  nodeId: string;
+  variant: SkillVariantPackage;
+  contentHash: string;
+  node: StepNode;
+  summary?: string;
+}> {
   const targets: Array<{
     nodeId: string;
     variant: SkillVariantPackage;
     contentHash: string;
     node: StepNode;
+    summary?: string;
   }> = [];
   for (const afterNode of after.nodes) {
     if (afterNode.nodeType !== 'step' || afterNode.skillRef?.variant === undefined) continue;
@@ -360,6 +368,13 @@ export async function mutateDraft(
      * rollback/restore) set this so `mutateDraft` does not run the unified apply service again.
      */
     skipVariantSync?: boolean;
+    /**
+     * Issue #152: optional human-readable summary of this batch's change. Sanitised and truncated
+     * to ≤ 300 code points, then written to `skill_versions.summary` for every variant this batch
+     * registers, so the manual `/workbench/mutations` apply records the same real summary as the
+     * automatic-apply path.
+     */
+    changeSummary?: string;
   },
 ): Promise<MutateWorkbenchResponse & { applySummary?: SkillVariantApplySummary }> {
   const graphId = await resolveGraphId(deps, params.graphId);
@@ -575,6 +590,11 @@ export async function mutateDraft(
     params.skipVariantSync === true || (deps as { db?: unknown }).db === undefined
       ? []
       : collectVariantApplyTargets(draft.graph, finalApply.graph);
+  // Issue #152: stamp the batch's human summary onto every registered variant version.
+  const changeSummary = sanitizeSkillVersionSummary(params.changeSummary);
+  if (changeSummary !== undefined) {
+    for (const target of variantTargets) target.summary = changeSummary;
+  }
   let saved!: Awaited<ReturnType<typeof doSave>>;
   let applySummary: SkillVariantApplySummary | undefined;
   if (variantTargets.length > 0) {
@@ -713,6 +733,7 @@ export async function undoDraft(
         graphId,
         beforeGraph: before.graph,
         afterGraph: undone.restored.graph,
+        summary: '撤销修改',
       });
     }
   } catch (versionError) {
@@ -1869,7 +1890,7 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
       } catch (backfillError) {
         if (!isOptionalVersionSchemaError(backfillError)) throw backfillError;
       }
-      const versions = await listSkillVersionsWithStats(deps, {
+      const versionsResult = await listSkillVersionsWithStats(deps, {
         workspaceId: deps.config.workspaceId,
         graphId,
         nodeId,
@@ -1877,7 +1898,7 @@ export function registerSkillEvolutionRoutes(api: Hono, deps: Dependencies): voi
           ? {}
           : { origin: originRaw as (typeof SKILL_VERSION_ORIGINS)[number] }),
       });
-      return c.json({ versions });
+      return c.json(versionsResult);
     } catch (error) {
       return errorResponse(c, error);
     }

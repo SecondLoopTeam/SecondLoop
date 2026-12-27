@@ -708,3 +708,97 @@ describe('Issue #95 interaction-card ⇄ step-fix apply seam over real HTTP', ()
     });
   });
 });
+
+describe('Issue #152: POST /workbench/mutations changeSummary lands sanitised version summaries', () => {
+  it('persists normal, over-long and non-string changeSummary correctly', async () => {
+    await withBootedDeps({}, async (ctx) => {
+      const graph = fixtureGraph();
+      await seedRunAndDraft(ctx, graph);
+      const headers = authHeaders(ctx.config);
+      const post = (changeSummary: unknown, baseRevision: number, markdown: string) =>
+        ctx.app.request('/api/workbench/mutations', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            graphId: 'g-1',
+            baseRevision,
+            origin: 'user',
+            changeSummary,
+            mutations: [{ kind: 'forkSkillVariant', nodeId: NODE_ID, skillMarkdown: markdown }],
+          }),
+        });
+
+      const first = await post('把提取字段从点赞扩展到点赞和分享', 1, SKILL_V2);
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as { revision: number };
+      const longSummary = `${'长'.repeat(320)}\n第二行`;
+      const second = await post(longSummary, firstBody.revision, `${SKILL_V2}\n# round 2\n`);
+      expect(second.status).toBe(200);
+      const secondBody = (await second.json()) as { revision: number };
+      const third = await post(12345, secondBody.revision, `${SKILL_V2}\n# round 3\n`);
+      expect(third.status).toBe(200);
+
+      const rows = (await ctx.sql`
+        select summary from skill_versions where node_id = ${NODE_ID} order by created_at asc
+      `) as Array<{ summary: string | null }>;
+      const summaries = rows.map((row) => row.summary);
+      expect(summaries).toHaveLength(3);
+      // 1) normal Chinese preserved.
+      expect(summaries).toContain('把提取字段从点赞扩展到点赞和分享');
+      // 2) over-long: whitespace collapsed + truncated to 300 code points.
+      const long = summaries.find((value) => typeof value === 'string' && value.startsWith('长'));
+      expect(long).toBeDefined();
+      expect(long).not.toContain('\n');
+      expect(Array.from(long ?? '')).toHaveLength(300);
+      // 3) a non-string changeSummary is ignored, so that version keeps the null fallback.
+      expect(summaries.some((value) => value === null)).toBe(true);
+    });
+  });
+});
+
+describe('Issue #152 R2: manual changeSummary is scrubbed end to end', () => {
+  it('redacts Bearer / api_key tokens in DB and the versions response', async () => {
+    await withBootedDeps({}, async (ctx) => {
+      const graph = fixtureGraph();
+      await seedRunAndDraft(ctx, graph);
+      const headers = authHeaders(ctx.config);
+      const changeSummary =
+        '手动改动：请求上游用 Bearer tok_manual_secret_9876543210，配置 api_key=manual_key_9876543210 即可';
+      const res = await ctx.app.request('/api/workbench/mutations', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          graphId: 'g-1',
+          baseRevision: 1,
+          origin: 'user',
+          changeSummary,
+          mutations: [{ kind: 'forkSkillVariant', nodeId: NODE_ID, skillMarkdown: SKILL_V2 }],
+        }),
+      });
+      expect(res.status).toBe(200);
+
+      const rows = (await ctx.sql`
+        select summary from skill_versions where node_id = ${NODE_ID} and status = 'active'
+      `) as Array<{ summary: string | null }>;
+      const stored = String(rows[0]?.summary ?? '');
+      expect(stored).not.toContain('tok_manual_secret_9876543210');
+      expect(stored).not.toContain('manual_key_9876543210');
+      expect(stored).toContain('***');
+      expect(stored).toContain('手动改动');
+
+      const versionsRes = await ctx.app.request(
+        `/api/workbench/evolution/versions?graphId=g-1&nodeId=${encodeURIComponent(NODE_ID)}`,
+        { method: 'GET', headers },
+      );
+      expect(versionsRes.status).toBe(200);
+      const body = (await versionsRes.json()) as {
+        versions: Array<{ status: string; summary: string | null }>;
+      };
+      const serialized = JSON.stringify(body);
+      expect(serialized).not.toContain('tok_manual_secret_9876543210');
+      expect(serialized).not.toContain('manual_key_9876543210');
+      const active = body.versions.find((view) => view.status === 'active');
+      expect(active?.summary).toContain('***');
+    });
+  });
+});
