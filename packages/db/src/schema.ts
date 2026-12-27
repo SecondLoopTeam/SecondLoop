@@ -1515,6 +1515,11 @@ export const browserAntibotSettings = pgTable('browser_antibot_settings', {
   /** Operator intent only; the effective desktop mode is still decided by `BROWSER_MODE`. */
   headfulModeAck: boolean('headful_mode_ack').notNull().default(false),
   humanizeDefault: boolean('humanize_default').notNull().default(false),
+  /**
+   * Workspace browser concurrency ceiling (Issue #158). NULL follows the deployment default
+   * (`SECONDLOOP_BROWSER_MAX_CONCURRENCY`, default 2); non-null is validated to 1..8.
+   */
+  browserMaxConcurrency: integer('browser_max_concurrency'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 });
 

@@ -565,6 +565,10 @@ export interface RunNodeItemView {
   variantHash?: string;
   error?: string;
   preview?: { kind: MediaKind; url?: string; text?: string };
+  /** True while this item is genuinely waiting in the shared browser queue (Issue #158). */
+  waitingForBrowser?: boolean;
+  /** How many items were ahead of it when it entered the browser queue. */
+  waitingAhead?: number;
 }
 
 export interface NodeItemsResponse {

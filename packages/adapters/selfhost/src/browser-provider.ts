@@ -664,7 +664,10 @@ export interface SelfhostBrowserProviderOptions {
   signingSecret: string;
   /** Global concurrent browser-session ceiling (1..8; default 2). Queues past it; never evicts. */
   maxConcurrency?: number;
-  /** How long a queued `createSession` waits for a slot before failing (default 120s). */
+  /**
+   * How long a queued `createSession` waits for a slot before failing (default 30min, safely
+   * below the 40min MCP client timeout so the caller gets a real queue error).
+   */
   queueTimeoutMs?: number;
   /** Docker network for the browser container (default: engine bridge). */
   network?: string;
@@ -755,6 +758,24 @@ export interface SelfhostBrowserProviderOptions {
     payload: BrowserPointerPayload,
     context?: BrowserPointerEventContext,
   ) => void | Promise<void>;
+  /**
+   * Browser queue telemetry (Issue #158). Only emitted for sessions that genuinely entered the
+   * shared queue (never on the fast path); callbacks are best-effort and must not delay slot
+   * acquisition or rejection.
+   */
+  onSessionQueued?: (info: BrowserQueueEventInfo) => void | Promise<void>;
+  onSessionAcquired?: (info: BrowserQueueEventInfo) => void | Promise<void>;
+  onSessionAbandoned?: (info: BrowserQueueEventInfo) => void | Promise<void>;
+}
+
+/** Identity carried by browser queue callbacks; absent when a session has no run context. */
+export interface BrowserQueueEventInfo {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+  itemKey?: string;
+  /** Set on `onSessionQueued`: how many items were ahead when this one joined the queue. */
+  waitingAhead?: number;
 }
 
 /** Optional per-call controls for `createSession` (slot queue cancellation/timeout). */
@@ -3325,6 +3346,13 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /** Remove containers with the browser-session label left behind by a prior crash. */
   reapOrphans(): Promise<number>;
   readonly maxConcurrency: number;
+  /** Number of browser sessions currently holding a concurrency slot. */
+  readonly liveCount: number;
+  /**
+   * Change the live ceiling (clamped to 1..8). Raising it wakes queued waiters immediately;
+   * lowering it only gates future acquisitions and never kills running sessions (Issue #158).
+   */
+  setMaxConcurrency(next: number): void;
 
   /** Inject the gateway's unified local-access handler (replaces any configured callback). */
   setLocalAccessHandler(
@@ -4061,6 +4089,7 @@ function extractContentFromRoot(root: any, extractMode: string): string {
 export function createSelfhostBrowserProvider(
   options: SelfhostBrowserProviderOptions,
 ): SelfhostBrowserProvider {
+  const isSignalAborted = (signal: AbortSignal | undefined): boolean => signal?.aborted === true;
   const sessions = new Map<string, SessionRecord>();
   /** In-flight container teardowns, so `cleanup`/`dispose` never return before removal. */
   const releasing = new Map<string, Promise<void>>();
@@ -4075,6 +4104,8 @@ export function createSelfhostBrowserProvider(
   interface SlotLease {
     id: string;
     released: boolean;
+    /** True when this lease was handed over from the FIFO wait queue (Issue #158). */
+    fromQueue?: boolean;
   }
   interface SlotWaiter {
     settled: boolean;
@@ -4084,6 +4115,8 @@ export function createSelfhostBrowserProvider(
     timer?: ReturnType<typeof setTimeout>;
     signal?: AbortSignal;
     onAbort?: () => void;
+    /** Present only when this waiter is a real run-context session entering the queue. */
+    queue?: BrowserQueueEventInfo;
   }
   const heldSlots = new Set<string>();
   const slotWaiters: SlotWaiter[] = [];
@@ -4097,6 +4130,21 @@ export function createSelfhostBrowserProvider(
     const lease: SlotLease = { id: `slot-${String(nextSlotId)}`, released: false };
     heldSlots.add(lease.id);
     return lease;
+  }
+
+  function notifyQueue(
+    listener: ((info: BrowserQueueEventInfo) => void | Promise<void>) | undefined,
+    info: BrowserQueueEventInfo,
+  ): void {
+    if (listener === undefined) return;
+    try {
+      const result = listener(info);
+      if (result !== undefined && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch(() => undefined);
+      }
+    } catch {
+      // Queue telemetry must never break slot acquisition/abandonment.
+    }
   }
 
   function cleanupWaiter(waiter: SlotWaiter): void {
@@ -4113,12 +4161,42 @@ export function createSelfhostBrowserProvider(
       if (waiter.settled) continue;
       waiter.settled = true;
       cleanupWaiter(waiter);
-      waiter.resolve(makeLease());
+      // Reserve the slot BEFORE notifying listeners (Issue #158 P1-3): a synchronous listener
+      // may re-enter acquire/setMaxConcurrency, and it must observe the slot as already held.
+      const lease = makeLease();
+      if (waiter.queue !== undefined) lease.fromQueue = true;
+      if (isSignalAborted(waiter.signal)) {
+        releaseLease(lease, false);
+        if (waiter.queue !== undefined) {
+          notifyQueue(options.onSessionAbandoned, waiter.queue);
+        }
+        waiter.reject(new Error('browser session slot wait aborted'));
+        continue;
+      }
+      if (waiter.queue !== undefined) {
+        notifyQueue(options.onSessionAcquired, waiter.queue);
+      }
+      // A synchronous listener may abort the signal during onSessionAcquired; hand the lease
+      // back instead of letting the aborted caller start a container.
+      if (isSignalAborted(waiter.signal)) {
+        releaseLease(lease, false);
+        if (waiter.queue !== undefined) {
+          notifyQueue(options.onSessionAbandoned, waiter.queue);
+        }
+        waiter.reject(new Error('browser session slot wait aborted'));
+        continue;
+      }
+      waiter.resolve(lease);
     }
   }
 
   function acquireSlot(
-    params: { priority?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+    params: {
+      priority?: boolean;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      queue?: BrowserQueueEventInfo;
+    } = {},
   ): Promise<SlotLease> {
     if (params.signal?.aborted === true) {
       return Promise.reject(new Error('browser session slot wait aborted'));
@@ -4133,6 +4211,7 @@ export function createSelfhostBrowserProvider(
         resolve,
         reject,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
+        ...(params.queue === undefined ? {} : { queue: params.queue }),
       };
       const timeoutMs = params.timeoutMs;
       if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
@@ -4142,6 +4221,9 @@ export function createSelfhostBrowserProvider(
           cleanupWaiter(waiter);
           const index = slotWaiters.indexOf(waiter);
           if (index >= 0) slotWaiters.splice(index, 1);
+          if (waiter.queue !== undefined) {
+            notifyQueue(options.onSessionAbandoned, waiter.queue);
+          }
           reject(
             new Error(
               `browser session concurrency limit reached (max ${String(maxConcurrency)}); queued ${String(timeoutMs)}ms without a free slot`,
@@ -4156,6 +4238,9 @@ export function createSelfhostBrowserProvider(
           cleanupWaiter(waiter);
           const index = slotWaiters.indexOf(waiter);
           if (index >= 0) slotWaiters.splice(index, 1);
+          if (waiter.queue !== undefined) {
+            notifyQueue(options.onSessionAbandoned, waiter.queue);
+          }
           reject(new Error('browser session slot wait aborted'));
         };
         params.signal.addEventListener('abort', waiter.onAbort, { once: true });
@@ -4167,17 +4252,24 @@ export function createSelfhostBrowserProvider(
       } else {
         slotWaiters.push(waiter);
       }
+      if (waiter.queue !== undefined) {
+        const waitingAhead = slotWaiters.filter((entry) => !entry.settled).indexOf(waiter);
+        notifyQueue(options.onSessionQueued, {
+          ...waiter.queue,
+          waitingAhead: Math.max(0, waitingAhead),
+        });
+      }
     });
   }
 
-  function releaseLease(lease: SlotLease): void {
+  function releaseLease(lease: SlotLease, pump = true): void {
     if (lease.released) return;
     lease.released = true;
     heldSlots.delete(lease.id);
     for (const [sessionId, current] of sessionLeases) {
       if (current === lease) sessionLeases.delete(sessionId);
     }
-    pumpSlotWaiters();
+    if (pump) pumpSlotWaiters();
   }
 
   function attachLease(sessionId: string, lease: SlotLease): void {
@@ -4196,6 +4288,9 @@ export function createSelfhostBrowserProvider(
       if (waiter.settled) continue;
       waiter.settled = true;
       cleanupWaiter(waiter);
+      if (waiter.queue !== undefined) {
+        notifyQueue(options.onSessionAbandoned, waiter.queue);
+      }
       waiter.reject(new Error(reason));
     }
   }
@@ -4226,8 +4321,27 @@ export function createSelfhostBrowserProvider(
       }
     }
   }
-  const maxConcurrency = Math.min(8, Math.max(1, Math.floor(options.maxConcurrency ?? 2)));
-  const queueTimeoutMs = Math.max(1, options.queueTimeoutMs ?? 120_000);
+  function normalizeMaxConcurrency(value: number, fallback: number): number {
+    if (!Number.isFinite(value)) return fallback;
+    return Math.min(8, Math.max(1, Math.floor(value)));
+  }
+  let maxConcurrency = normalizeMaxConcurrency(options.maxConcurrency ?? 2, 2);
+  const queueTimeoutMs = Math.max(1, options.queueTimeoutMs ?? 1_800_000);
+  // One stable capabilities object whose maxConcurrency getter reflects dynamic updates, so a
+  // caller that cached `provider.capabilities` never sees a stale ceiling (Issue #158 P2-9).
+  const capabilities: BrowserProviderCapabilities = {
+    screencast: true,
+    liveView: true,
+    persistentProfile: 'encryptedState',
+    proxy: true,
+    proxyRemoteDns: true,
+    captchaEvents: true,
+    hitlHandoff: true,
+    cdp: true,
+    get maxConcurrency() {
+      return maxConcurrency;
+    },
+  };
   const connectOverCDP =
     options.connectOverCDP ?? ((wsUrl: string) => chromium.connectOverCDP(wsUrl));
   const snapshotElementCap = Math.max(1, Math.floor(options.snapshotElementCap ?? 300));
@@ -5290,6 +5404,7 @@ export function createSelfhostBrowserProvider(
   async function createSessionInternal(
     params: CreateBrowserSessionParams,
     lease: SlotLease,
+    signal?: AbortSignal,
   ): Promise<BrowserSessionHandle> {
     const sessionId = randomUUID();
     const now = Date.now();
@@ -5309,6 +5424,9 @@ export function createSelfhostBrowserProvider(
     // Issue #57 UX R1 P1-3: resolve once per new session; the workspace setting (via the
     // injected resolver) must win over the deployment default without a process restart.
     const containerBrowserMode = await resolveBrowserRuntimeModeForSession(options.browserMode);
+    if (isSignalAborted(signal)) {
+      throw new Error('browser session creation aborted');
+    }
     const containerId = await options.docker.createContainer(containerName, {
       image: options.image,
       workspaceDir: '/opt/browser-image',
@@ -5434,6 +5552,12 @@ export function createSelfhostBrowserProvider(
         bootstrapInFlight: 0,
       };
       await installRouteGuard(record);
+      // Re-check immediately before registering (Issue #158 P1-3): an abort during container
+      // start/CDP/context setup must tear down the still-unregistered container and free the
+      // slot instead of leaving an orphan the gateway's session map cannot see.
+      if (isSignalAborted(signal)) {
+        throw new Error('browser session creation aborted');
+      }
       sessions.set(sessionId, record);
       attachLease(sessionId, lease);
       // Before the first navigation: Chromium already has its `--proxy-server`, so the token has
@@ -6214,7 +6338,18 @@ export function createSelfhostBrowserProvider(
   }
 
   return {
-    maxConcurrency,
+    get maxConcurrency() {
+      return maxConcurrency;
+    },
+
+    get liveCount() {
+      return heldSlots.size;
+    },
+
+    setMaxConcurrency(next) {
+      maxConcurrency = normalizeMaxConcurrency(next, maxConcurrency);
+      pumpSlotWaiters();
+    },
 
     setLocalAccessHandler(handler) {
       localAccess.setRequestHandler(handler);
@@ -6224,33 +6359,47 @@ export function createSelfhostBrowserProvider(
       params: CreateBrowserSessionParams,
       createOptions?: CreateBrowserSessionOptions,
     ): Promise<BrowserSessionHandle> {
+      const queue =
+        params.runContext === undefined
+          ? undefined
+          : {
+              runId: params.runContext.runId,
+              nodeId: params.runContext.nodeId,
+              attempt: params.runContext.attempt,
+              ...(params.runContext.itemKey === undefined
+                ? {}
+                : { itemKey: params.runContext.itemKey }),
+            };
       const lease = await acquireSlot({
         ...(createOptions?.signal === undefined ? {} : { signal: createOptions.signal }),
         timeoutMs: createOptions?.timeoutMs ?? queueTimeoutMs,
+        ...(queue === undefined ? {} : { queue }),
       });
+      let abandonedEmitted = false;
+      const emitAbandonedOnce = (): void => {
+        if (abandonedEmitted || lease.fromQueue !== true || queue === undefined) return;
+        abandonedEmitted = true;
+        notifyQueue(options.onSessionAbandoned, queue);
+      };
+      // The waiter may have been handed a lease by setMaxConcurrency, and the caller then
+      // aborted synchronously before this continuation resumed (Issue #158 P1-3). The abort
+      // listener was already removed during handover, so check here and return the lease.
+      if (isSignalAborted(createOptions?.signal)) {
+        emitAbandonedOnce();
+        releaseLease(lease);
+        throw new Error('browser session slot wait aborted');
+      }
       try {
-        return await createSessionInternal(params, lease);
+        return await createSessionInternal(params, lease, createOptions?.signal);
       } catch (error) {
         releaseLease(lease);
+        if (isSignalAborted(createOptions?.signal)) emitAbandonedOnce();
         throw error;
       }
     },
 
-    capabilities: {
-      // Honest flags for this runtime: challenge detection emits structured
-      // `challenge_detected` / `challenge_resolution` events since M5.
-      screencast: true,
-      liveView: true,
-      // Encrypted login state in the unified vault — never a host volume, never a明文 profile dir.
-      persistentProfile: 'encryptedState',
-      proxy: true,
-      // The relay can serve remote-DNS nodes (class R) and discloses that per node through the
-      // `remoteDns` flag; the local-IP check is then the proxy's responsibility.
-      proxyRemoteDns: true,
-      captchaEvents: true,
-      hitlHandoff: true,
-      cdp: true,
-      maxConcurrency,
+    get capabilities() {
+      return capabilities;
     },
 
     async getSession(sessionId: string): Promise<BrowserSessionHandle | null> {

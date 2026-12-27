@@ -1256,7 +1256,10 @@ export function createApiRoutes(deps: Dependencies): Hono {
     await deps.durableRunner.runner.sendHumanSignal(runId, nodeId, attempt, decision);
     // A human decision ends any pause this node was charging against its active wall-clock.
     // No-op when the node has no live job (the ordinary artifact checkpoint's usual case).
-    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt);
+    const rawItemKey = (body as { itemKey?: unknown }).itemKey;
+    const itemKey =
+      typeof rawItemKey === 'string' && rawItemKey !== '' ? rawItemKey : undefined;
+    deps.sandbox.resumeJobClockByRun?.(runId, nodeId, attempt, itemKey);
     return c.json({ ok: true });
   });
 
@@ -1775,9 +1778,83 @@ export function createApiRoutes(deps: Dependencies): Hono {
             (row.inputHash === null || row.inputHash === ''
               ? undefined
               : cachedByInputHash.get(row.inputHash));
-          const itemEvents = events.filter(
-            (event) => event.itemKey === row.itemKey || event.payload?.['itemKey'] === row.itemKey,
-          );
+          const eventItemKeyOf = (event: (typeof events)[number]): string | undefined => {
+            if (typeof event.itemKey === 'string' && event.itemKey !== '') return event.itemKey;
+            const payloadKey = event.payload?.['itemKey'];
+            return typeof payloadKey === 'string' && payloadKey !== '' ? payloadKey : undefined;
+          };
+          const itemEvents = events.filter((event) => eventItemKeyOf(event) === row.itemKey);
+          // Derive browser-queue waiting state from the event log (Issue #158): the item state
+          // enum stays closed, and replay works because the producer double-writes waitingAhead
+          // into payload (event-bus replay drops the top-level copy). Match this node, item,
+          // attempt and latest seq strictly, and never report waiting once the item/node ended.
+          const terminalItemStates = new Set([
+            'succeeded',
+            'failed',
+            'awaiting_approval',
+            'approved',
+            'rejected',
+            'excluded',
+            'aborted',
+          ]);
+          const runEnded =
+            runRow.status === 'succeeded' ||
+            runRow.status === 'failed' ||
+            runRow.status === 'aborted';
+          const eventMatchesItemAttempt = (event: (typeof events)[number]): boolean =>
+            typeof event.attempt !== 'number' || event.attempt === row.attempt;
+          const nodeEnded =
+            runEnded ||
+            events.some((event) => {
+              if (!eventMatchesItemAttempt(event)) return false;
+              const key = eventItemKeyOf(event);
+              if (key !== undefined && key !== row.itemKey) return false;
+              const eventKind = event.kind as string;
+              if (
+                event.nodeId === stepId &&
+                (eventKind === 'node_failed' ||
+                  eventKind === 'node_aborted' ||
+                  eventKind === 'node_skipped')
+              ) {
+                return true;
+              }
+              return (
+                outputArtifactId !== undefined &&
+                event.nodeId === outputArtifactId &&
+                eventKind === 'artifact_ready'
+              );
+            });
+          let waitingForBrowser = false;
+          let waitingAhead: number | undefined;
+          if (!nodeEnded && !terminalItemStates.has(row.state)) {
+            const queueEvents = events
+              .filter((event) => {
+                const eventKind = event.kind as string;
+                if (
+                  eventKind !== 'browser_queue_waiting' &&
+                  eventKind !== 'browser_queue_acquired' &&
+                  eventKind !== 'browser_queue_abandoned'
+                ) {
+                  return false;
+                }
+                if (event.nodeId !== stepId) return false;
+                if (eventItemKeyOf(event) !== row.itemKey) return false;
+                return eventMatchesItemAttempt(event);
+              })
+              .sort((left, right) => left.seq - right.seq);
+            const last = queueEvents.at(-1);
+            if (last !== undefined && (last.kind as string) === 'browser_queue_waiting') {
+              waitingForBrowser = true;
+              const payloadAhead = last.payload?.['waitingAhead'];
+              const envelopeAhead = (last as { waitingAhead?: unknown }).waitingAhead;
+              waitingAhead =
+                typeof payloadAhead === 'number' && Number.isFinite(payloadAhead)
+                  ? payloadAhead
+                  : typeof envelopeAhead === 'number' && Number.isFinite(envelopeAhead)
+                    ? envelopeAhead
+                    : undefined;
+            }
+          }
           const usage = usageFromEvents(
             itemEvents,
             stepId,
@@ -1800,6 +1877,12 @@ export function createApiRoutes(deps: Dependencies): Hono {
             ...(row.variantHash === null ? {} : { variantHash: row.variantHash }),
             ...(row.error === null ? {} : { error: row.error }),
             ...(preview === undefined ? {} : { preview }),
+            ...(waitingForBrowser
+              ? {
+                  waitingForBrowser: true,
+                  ...(waitingAhead === undefined ? {} : { waitingAhead }),
+                }
+              : {}),
           };
         }),
     );
@@ -4330,7 +4413,10 @@ async function finalizeAbortedNodeOnce(
   const startedTs =
     nodeEvents.filter((event) => event.kind === 'node_started').at(-1)?.ts ??
     params.startedAtMs;
-  const pausedMs = Math.max(0, deps.sandbox.pausedMsByRun?.(runId, nodeId, attempt) ?? 0);
+  const pausedMs = Math.max(
+    0,
+    deps.sandbox.pausedMsByRun?.(runId, nodeId, attempt, params.itemKey) ?? 0,
+  );
   const durationMs =
     typeof startedTs === 'number' && now >= startedTs
       ? Math.max(0, now - startedTs - pausedMs)

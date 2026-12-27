@@ -89,6 +89,8 @@ const MIGRATIONS = [
   // Issue #146 (Wave 1): proposal/version source isolation columns + single-active partial
   // unique index. Registered so every adapter suite bootstrapping this shared schema gets them.
   '0032_skill_lifecycle_origin.sql',
+  // Issue #158: workspace-configurable browser concurrency ceiling (nullable integer).
+  '0033_browser_max_concurrency.sql',
 ];
 
 export interface TestDatabase {
@@ -249,6 +251,12 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
     { table: 'skill_evolution_proposals', column: 'expired_reason' },
     { index: 'skill_versions_active_node_idx' },
   ],
+  // Issue #158: adds `browser_antibot_settings.browser_max_concurrency`; guard on the column so
+  // a re-run is a no-op and the shared suite database gets it.
+  '0033_browser_max_concurrency.sql': {
+    table: 'browser_antibot_settings',
+    column: 'browser_max_concurrency',
+  },
 };
 
 async function guardPresent(client: Sql, guard: GuardCheck): Promise<boolean> {

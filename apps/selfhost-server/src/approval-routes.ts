@@ -170,67 +170,101 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
         .from(approvals)
         .where(eq(approvals.runId, run.id));
 
-      // Per (node, attempt): a later attempt re-opens the same checkpoint, so a decision
-      // recorded against an earlier attempt must not clear the current one. Keep the latest
-      // `checkpoint_waiting` per key so a re-published (e.g. suspended) checkpoint wins.
+      // Per (node, item, attempt): a later attempt re-opens the same checkpoint, and sibling
+      // items of one node each keep their own pending mark (Issue #158 P1-1).
       const waiting = new Map<string, CheckpointMark>();
-      // The latest terminal seq seen for any node, so a browser-login checkpoint on a step
-      // can tell whether the artifact that step produces has already arrived.
-      const terminalSeqByNode = new Map<string, number>();
-      // In-place decisions publish `checkpoint_resolved`; remember the latest resolution per
-      // explicit checkpointId and per (node, attempt, kind) so a waiting mark older than the
-      // resolution is dropped immediately, even before the step produces any artifact.
-      const resolvedByCheckpointId = new Map<string, number>();
-      const resolvedByNodeAttemptKind = new Map<string, number>();
+      interface ResolvedCheckpointMark {
+        seq: number;
+        nodeId: string;
+        itemKey?: string;
+        attempt: number;
+        kind?: BrowserCheckpointKind;
+        checkpointId?: string;
+      }
+      interface TerminalMark {
+        seq: number;
+        nodeId: string;
+        itemKey?: string;
+        attempt: number;
+      }
+      const resolvedMarks: ResolvedCheckpointMark[] = [];
+      const terminalEvents: TerminalMark[] = [];
+      const eventItemKeyOf = (event: CanvasStreamEvent): string | undefined => {
+        if (typeof event.itemKey === 'string' && event.itemKey !== '') return event.itemKey;
+        const payloadKey = event.payload?.['itemKey'];
+        return typeof payloadKey === 'string' && payloadKey !== '' ? payloadKey : undefined;
+      };
       for (const event of events) {
-        // `checkpoint_resolved` is a new event kind; compare as string so this module also
-        // reads logs written before the union gained it.
         const eventKind = event.kind as string;
         if (eventKind === 'checkpoint_resolved') {
           const payload = event.payload ?? {};
-          const resolvedId = payload['checkpointId'];
-          if (typeof resolvedId === 'string' && resolvedId !== '') {
-            const previous = resolvedByCheckpointId.get(resolvedId) ?? 0;
-            if (event.seq > previous) resolvedByCheckpointId.set(resolvedId, event.seq);
-          }
+          const resolvedNodeId =
+            typeof payload['nodeId'] === 'string' && payload['nodeId'] !== ''
+              ? payload['nodeId']
+              : event.nodeId;
+          const resolvedAttempt =
+            typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt;
           const resolvedKind = payload['checkpointKind'];
-          if (typeof resolvedKind === 'string' && BROWSER_CHECKPOINT_KINDS.has(resolvedKind)) {
-            const resolvedNodeId =
-              typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId;
-            const resolvedAttempt =
-              typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt;
-            const resolvedKey = `${resolvedNodeId}#${resolvedAttempt}#${resolvedKind}`;
-            const previous = resolvedByNodeAttemptKind.get(resolvedKey) ?? 0;
-            if (event.seq > previous) resolvedByNodeAttemptKind.set(resolvedKey, event.seq);
-          }
+          const resolvedId = payload['checkpointId'];
+          resolvedMarks.push({
+            seq: event.seq,
+            nodeId: resolvedNodeId,
+            ...(eventItemKeyOf(event) === undefined ? {} : { itemKey: eventItemKeyOf(event) }),
+            attempt: resolvedAttempt,
+            ...(typeof resolvedKind === 'string' &&
+            BROWSER_CHECKPOINT_KINDS.has(resolvedKind)
+              ? { kind: resolvedKind as BrowserCheckpointKind }
+              : {}),
+            ...(typeof resolvedId === 'string' && resolvedId !== ''
+              ? { checkpointId: resolvedId }
+              : {}),
+          });
         } else if (event.kind === 'checkpoint_waiting') {
-          // Key by (node, item, attempt): one node can park several items at once, and a
-          // decision for one item must not mark a sibling as answered.
-          const key = `${event.nodeId}\u0000${event.itemKey ?? ''}\u0000${event.attempt}`;
+          const eventItemKey = eventItemKeyOf(event);
+          const key = `${event.nodeId}\u0000${eventItemKey ?? ''}\u0000${event.attempt}`;
           waiting.set(key, { attempt: event.attempt, seq: event.seq, payload: event.payload });
         } else if (TERMINAL_EVENT_KINDS.has(event.kind)) {
-          const current = terminalSeqByNode.get(event.nodeId) ?? 0;
-          if (event.seq > current) terminalSeqByNode.set(event.nodeId, event.seq);
+          const eventItemKey = eventItemKeyOf(event);
+          terminalEvents.push({
+            seq: event.seq,
+            nodeId: event.nodeId,
+            ...(eventItemKey === undefined ? {} : { itemKey: eventItemKey }),
+            attempt: event.attempt,
+          });
         }
       }
+      const waitingEntries = [...waiting.entries()].map(([key, mark]) => {
+        const parts = key.split('\u0000');
+        return {
+          key,
+          nodeId: parts[0] ?? key,
+          itemKey: parts[1] === undefined || parts[1] === '' ? undefined : parts[1],
+          attempt: mark.attempt,
+          mark,
+        };
+      });
+      const browserKindOfMark = (mark: CheckpointMark): BrowserCheckpointKind | undefined => {
+        const kind = mark.payload['checkpointKind'];
+        return typeof kind === 'string' && BROWSER_CHECKPOINT_KINDS.has(kind)
+          ? (kind as BrowserCheckpointKind)
+          : undefined;
+      };
+      const checkpointIdOfMark = (mark: CheckpointMark): string | undefined => {
+        const id = mark.payload['checkpointId'];
+        return typeof id === 'string' && id !== '' ? id : undefined;
+      };
       const decidedKeys = new Set(
         decided.map((row) => `${row.nodeId}\u0000${row.itemKey ?? ''}\u0000${row.attempt}`),
       );
 
       const graph = run.graphSnapshot as GraphIR;
-      for (const [key, mark] of waiting) {
-        const parts = key.split('\u0000');
-        const nodeId = parts[0] ?? key;
-        const waitingItemKey = parts[1] === undefined || parts[1] === '' ? undefined : parts[1];
+      for (const entry of waitingEntries) {
+        const { key, nodeId, itemKey: waitingItemKey, mark } = entry;
         const node = graph.nodes.find((candidate) => candidate.id === nodeId);
         if (node === undefined) continue;
         const answered = decidedKeys.has(key);
 
-        const checkpointKind = mark.payload['checkpointKind'];
-        const browserKind =
-          typeof checkpointKind === 'string' && BROWSER_CHECKPOINT_KINDS.has(checkpointKind)
-            ? (checkpointKind as BrowserCheckpointKind)
-            : undefined;
+        const browserKind = browserKindOfMark(mark);
         const suspended = mark.payload['suspended'] === true;
         // Only a suspended browser_login may outlive its run (path B: the container is gone
         // and the operator logs in later). A local-network or sensitive-action wait resolves
@@ -247,26 +281,76 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
         if (browserKind !== undefined) {
           // A browser checkpoint is parked on a *step* node (before the output exists), so it
           // is not filtered to artifact nodes. All three kinds share this derivation.
-          // An explicit in-place decision publishes `checkpoint_resolved`; that clears the
-          // pending entry immediately, without waiting for the step to fill its artifact.
-          const checkpointId =
-            typeof mark.payload['checkpointId'] === 'string' && mark.payload['checkpointId'] !== ''
-              ? mark.payload['checkpointId']
-              : undefined;
-          const resolvedByEvent =
-            (checkpointId !== undefined &&
-              (resolvedByCheckpointId.get(checkpointId) ?? 0) > mark.seq) ||
-            (resolvedByNodeAttemptKind.get(`${nodeId}#${mark.attempt}#${browserKind}`) ?? 0) >
-              mark.seq;
+          const checkpointId = checkpointIdOfMark(mark);
+          const matchingWaitingCount = (
+            predicate: (candidate: (typeof waitingEntries)[number]) => boolean,
+          ): number => waitingEntries.filter(predicate).length;
+          const resolvedByEvent = resolvedMarks.some((resolved) => {
+            if (resolved.seq <= mark.seq) return false;
+            if (resolved.nodeId !== nodeId || resolved.attempt !== mark.attempt) return false;
+            if (checkpointId !== undefined && resolved.checkpointId === checkpointId) {
+              if (resolved.itemKey !== undefined) {
+                return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
+              }
+              if (waitingItemKey === undefined) return true;
+              // A legacy resolution without itemKey only clears an item when it uniquely
+              // identifies one sibling; ambiguous siblings must stay pending.
+              return (
+                matchingWaitingCount(
+                  (candidate) =>
+                    candidate.nodeId === nodeId &&
+                    candidate.attempt === mark.attempt &&
+                    checkpointIdOfMark(candidate.mark) === checkpointId,
+                ) === 1
+              );
+            }
+            if (
+              resolved.kind === undefined ||
+              resolved.kind !== browserKind ||
+              (resolved.checkpointId !== undefined &&
+                checkpointId !== undefined &&
+                resolved.checkpointId !== checkpointId)
+            ) {
+              return false;
+            }
+            if (resolved.itemKey !== undefined) {
+              return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
+            }
+            if (waitingItemKey === undefined) return true;
+            return (
+              matchingWaitingCount(
+                (candidate) =>
+                  candidate.nodeId === nodeId &&
+                  candidate.attempt === mark.attempt &&
+                  browserKindOfMark(candidate.mark) === browserKind,
+              ) === 1
+            );
+          });
           if (resolvedByEvent) continue;
           // Path A fallback: the operator answered in place and the step went on to fill the
-          // artifact its `step_to_artifact` edge points at. That later terminal event is also
-          // a resolution; there is no approval row on the in-place path.
-          const producedIds = graph.edges
-            .filter((edge) => edge.source === nodeId && edge.direction === 'step_to_artifact')
-            .map((edge) => edge.target);
+          // artifact its `step_to_artifact` edge points at. Match the produced artifact node
+          // plus itemKey and attempt so one sibling's artifact never clears another's wait.
+          const producedIds = new Set(
+            graph.edges
+              .filter((edge) => edge.source === nodeId && edge.direction === 'step_to_artifact')
+              .map((edge) => edge.target),
+          );
           const resolvedInPlace =
-            !suspended && producedIds.some((id) => (terminalSeqByNode.get(id) ?? 0) > mark.seq);
+            !suspended &&
+            terminalEvents.some((terminal) => {
+              if (terminal.seq <= mark.seq || !producedIds.has(terminal.nodeId)) return false;
+              if (terminal.attempt > 0 && terminal.attempt !== mark.attempt) return false;
+              if (terminal.itemKey !== undefined) {
+                return waitingItemKey !== undefined && terminal.itemKey === waitingItemKey;
+              }
+              if (waitingItemKey === undefined) return true;
+              return (
+                matchingWaitingCount(
+                  (candidate) =>
+                    candidate.nodeId === nodeId && candidate.attempt === mark.attempt,
+                ) === 1
+              );
+            });
           if (answered || resolvedInPlace) continue;
           pending.push({
             runId: run.id,

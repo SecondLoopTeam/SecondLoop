@@ -177,4 +177,68 @@ describe('sandbox job clock', () => {
     expect(sandbox.resumeJobClockByRun('run-by', 'node-by', 99)).toBe(false);
     expect(sandbox.isJobClockPausedByRun('run-by', 'node-by', 99)).toBe(false);
   });
+
+
+  it('isolates clock operations between sibling items sharing run/node/attempt (Issue #158)', async () => {
+    const docker = clockDocker();
+    sandbox = createSelfhostSandbox({
+      docker,
+      workdirRoot,
+      image: 'secondloop-sandbox:test',
+      limits: { memoryMb: 128, cpus: 0.5, pidsLimit: 64 },
+      publicBaseUrl: 'http://control.test',
+      modelRef: 'test-model',
+      pollIntervalMs: 100,
+    });
+    const base = {
+      runId: 'run-item-clock',
+      nodeId: 'node-item-clock',
+      attempt: 1,
+      skillUri: 'skill://nonexistent',
+      upstream: [],
+      blackboardSnapshot: { version: 1, contentHash: 'hash', entries: {}, assetUris: {} },
+      budget: { maxTokens: 100 },
+      llmProxyToken: 'token',
+      callbackUrl: 'http://control.test/api/internal/sandbox-callback',
+      callbackSecret: 'secret',
+      lifecycleMode: 'ephemeral' as const,
+    };
+    await sandbox.dispatchSkillJob({ ...base, itemKey: 'item-a' });
+    await sandbox.dispatchSkillJob({ ...base, itemKey: 'item-b' });
+
+    // Without an itemKey the two sibling jobs are ambiguous: refuse instead of hitting A.
+    expect(sandbox.pauseJobClockByRun('run-item-clock', 'node-item-clock', 1)).toBe(false);
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      false,
+    );
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-b')).toBe(
+      false,
+    );
+    expect(sandbox.pausedMsByRun('run-item-clock', 'node-item-clock', 1)).toBe(0);
+
+    expect(sandbox.pauseJobClockByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      true,
+    );
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      true,
+    );
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-b')).toBe(
+      false,
+    );
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(sandbox.pausedMsByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(7_000);
+    expect(sandbox.pausedMsByRun('run-item-clock', 'node-item-clock', 1, 'item-b')).toBe(0);
+    expect(sandbox.resumeJobClockByRun('run-item-clock', 'node-item-clock', 1, 'item-b')).toBe(
+      true,
+    );
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      true,
+    );
+    expect(sandbox.resumeJobClockByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      true,
+    );
+    expect(sandbox.isJobClockPausedByRun('run-item-clock', 'node-item-clock', 1, 'item-a')).toBe(
+      false,
+    );
+  });
 });
