@@ -284,6 +284,17 @@ function pickModel(container: HTMLElement, slot: 'llm' | 'image', modelId: strin
   click(query(container, `[data-model-option="${modelId}"]`));
 }
 
+function chooseEffort(container: HTMLElement, effort: string): void {
+  const select = query(container, '[data-model-effort-select="true"]') as HTMLSelectElement | null;
+  if (select === null) throw new Error('effort select not found');
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    if (setter === undefined) select.value = effort;
+    else setter.call(select, effort);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 describe('使用模型 · language slot', () => {
   it('writes an explicit `user_selected` binding for a picked model', async () => {
     const onApplyDirect = vi.fn();
@@ -349,7 +360,7 @@ describe('使用模型 · language slot', () => {
     const pinned = stepNode({ models: { llm: { modelId: 'm1', source: 'user_selected' } } });
     const container = await openSection(pinned, { onApplyDirect });
 
-    click(query(container, '[data-model-effort="medium"]'));
+    chooseEffort(container, 'medium');
 
     expect(onApplyDirect).toHaveBeenCalledWith(
       [
@@ -375,7 +386,7 @@ describe('使用模型 · language slot', () => {
     expect(query(container, '[data-model-source-badge="agent_recommended"]')?.textContent).toBe(
       '主 Agent 推荐',
     );
-    click(query(container, '[data-model-effort="low"]'));
+    chooseEffort(container, 'low');
 
     const patch = onApplyDirect.mock.calls[0]?.[0]?.[0]?.patch;
     expect(patch).toEqual({
@@ -541,7 +552,7 @@ describe('使用模型 · legacy shadow removal', () => {
     const onApplyDirect = vi.fn();
     const container = await openSection(legacyStep(), { onApplyDirect });
 
-    click(query(container, '[data-model-effort="low"]'));
+    chooseEffort(container, 'low');
 
     expect(onApplyDirect).toHaveBeenCalledWith(
       [
@@ -612,7 +623,7 @@ describe('使用模型 · catalogue failure', () => {
     expect(query(container, '[data-model-select="image"]')).toBeNull();
 
     // The step's own thinking override needs no catalogue, so it stays usable.
-    const effort = query(container, '[data-model-effort="medium"]') as HTMLButtonElement | null;
+    const effort = query(container, '[data-model-effort-select="true"]') as HTMLSelectElement | null;
     expect(effort?.disabled).toBe(false);
 
     // The rest of the drawer keeps working: the instruction editor is still there.

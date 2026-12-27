@@ -20,7 +20,7 @@
     { "name": "s1-reset-default", "action": "click", "target": "button[data-model-reset=\"true\"]" },
     { "name": "s1-reset-settle", "action": "wait", "ms": 800 },
     { "name": "s1-follow-default", "action": "assert", "expect": { "visible": "跟随默认" } },
-    { "name": "s1-effort-medium", "action": "click", "target": "button[data-model-effort=\"medium\"]" },
+    { "name": "s1-effort-medium", "action": "select", "target": "select[data-model-effort-select=\"true\"]", "value": "medium" },
     { "name": "s1-effort-settle", "action": "wait", "ms": 800 },
     { "name": "s1-follow-medium-shot", "action": "assert", "expect": { "visible": "使用模型" }, "screenshot": "viewport" },
     { "name": "s1-reload", "action": "goto", "url": "{{baseUrl}}/" },
@@ -30,6 +30,7 @@
     { "name": "s1-reopen-tab", "action": "click", "target": "设置与指令" },
     { "name": "s1-reopen-tab-settle", "action": "wait", "ms": 700 },
     { "name": "s1-effort-persisted", "action": "assert", "expect": { "visible": "跟随默认" }, "screenshot": "viewport", "probe": ["contrast", "truncation"] },
+    { "name": "s1-effort-persisted-value", "action": "assert", "expect": { "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"medium\"]:checked)" } },
 
     { "name": "close-s1", "action": "press", "value": "Escape" },
     { "name": "close-s1-settle", "action": "wait", "ms": 500 },

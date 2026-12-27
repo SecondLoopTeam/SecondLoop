@@ -28,6 +28,7 @@ import {
   stepIsBuiltinTransform,
   stepLlmSource,
 } from './catalog.js';
+import { FIELD_CLASS } from '../model-center/primitives.js';
 import { ModelSelect } from './ModelSelect.js';
 import type { ModelSelectGroup, ModelSelectOption } from './ModelSelect.js';
 import { EFFORT_LABEL, MODEL_SOURCE_LABEL } from './types.js';
@@ -460,36 +461,34 @@ export function StepModelSection(props: StepModelSectionProps) {
             </p>
           ) : (
             <>
-              <div
-                role="group"
-                aria-label="单步思考强度"
-                data-model-effort-group="true"
-                className="flex flex-wrap gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
-              >
-                {effortOptions.map((effort) => (
-                  <button
-                    key={effort}
-                    type="button"
-                    aria-pressed={effectiveEffort === effort}
-                    data-model-effort={effort}
-                    disabled={props.readOnly}
-                    onClick={() => {
-                      setClampNotice(undefined);
-                      writeLlm(
-                        llmDraft,
-                        effort,
-                        effort === 'default' ? '继承模型默认思考强度' : '修改思考强度',
-                      );
-                    }}
-                    className={
-                      effectiveEffort === effort
-                        ? 'h-7 min-w-[40px] flex-1 basis-[44px] rounded-md border border-border/70 bg-surface-raised px-1 font-label-sm text-label-sm font-semibold whitespace-nowrap text-accent-ink shadow-sm'
-                        : 'h-7 min-w-[40px] flex-1 basis-[44px] rounded-md px-1 font-label-sm text-label-sm whitespace-nowrap text-text-secondary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50'
-                    }
-                  >
-                    {EFFORT_LABEL[effort]}
-                  </button>
-                ))}
+              <div className="relative">
+                <select
+                  aria-label="单步思考强度"
+                  data-model-effort-select="true"
+                  value={effectiveEffort}
+                  disabled={props.readOnly}
+                  onChange={(event) => {
+                    const effort = event.target.value as ReasoningEffort;
+                    setClampNotice(undefined);
+                    writeLlm(
+                      llmDraft,
+                      effort,
+                      effort === 'default' ? '继承模型默认思考强度' : '修改思考强度',
+                    );
+                  }}
+                  className={`${FIELD_CLASS} appearance-none pr-8 disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  {effortOptions.map((effort) => (
+                    <option key={effort} value={effort}>
+                      {EFFORT_LABEL[effort]}
+                    </option>
+                  ))}
+                </select>
+                <Icon
+                  name="expand_more"
+                  size={16}
+                  className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-secondary"
+                />
               </div>
               {effortClampNotice === undefined ? null : (
                 <p

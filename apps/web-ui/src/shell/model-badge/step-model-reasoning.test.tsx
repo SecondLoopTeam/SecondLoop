@@ -14,6 +14,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import { NodeDetailDrawer } from '../NodeDetailDrawer.js';
+import { StepModelSection } from './StepModelSection.js';
 import type { NodeDetailDrawerProps } from '../NodeDetailDrawer.js';
 import { buildModelCatalog } from './catalog.js';
 import type { ModelCatalog } from './types.js';
@@ -281,9 +282,29 @@ function pickModel(container: HTMLElement, modelId: string): void {
   click(container.querySelector(`[data-model-option="${modelId}"]`));
 }
 
+function effortSelect(container: HTMLElement): HTMLSelectElement {
+  const select = container.querySelector('[data-model-effort-select="true"]');
+  if (select === null) throw new Error('effort select not found');
+  return select as HTMLSelectElement;
+}
+
+function effortValue(container: HTMLElement): string {
+  return effortSelect(container).value;
+}
+
+function chooseEffort(container: HTMLElement, effort: ReasoningEffort): void {
+  const select = effortSelect(container);
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+    if (setter === undefined) select.value = effort;
+    else setter.call(select, effort);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 function effortLabels(container: HTMLElement): string[] {
-  return Array.from(container.querySelectorAll('[data-model-effort]')).map(
-    (button) => button.textContent?.trim() ?? '',
+  return Array.from(container.querySelectorAll('[data-model-effort-select="true"] option')).map(
+    (option) => option.textContent?.trim() ?? '',
   );
 }
 
@@ -322,7 +343,7 @@ describe('StepModelSection · dynamic reasoning tiers', () => {
     expect(opus56.querySelector('[data-model-effort-note="true"]')?.textContent).toContain(
       '该模型不支持完全关闭思考，最低为低',
     );
-    expect(opus56.querySelector('[data-model-effort="none"]')).toBeNull();
+    expect(opus56.querySelector('[data-model-effort-select="true"] option[value="none"]')).toBeNull();
 
     const opus45 = openSection(pinned('m-opus45'));
     expect(effortLabels(opus45)).toEqual(['继承模型默认', '关闭', '低', '中', '高']);
@@ -337,7 +358,7 @@ describe('StepModelSection · dynamic reasoning tiers', () => {
     expect(effortLabels(flash)).toEqual(['继承模型默认', '关闭', '低', '中', '高']);
 
     const classic = openSection(pinned('m-4o'));
-    expect(classic.querySelector('[data-model-effort-group="true"]')).toBeNull();
+    expect(classic.querySelector('[data-model-effort-select="true"]')).toBeNull();
     expect(classic.querySelector('[data-model-effort-note="true"]')?.textContent).toContain(
       '该模型不支持思考强度调节',
     );
@@ -345,7 +366,7 @@ describe('StepModelSection · dynamic reasoning tiers', () => {
 
   it('hides the selector and explains why for a classic non-reasoning model', () => {
     const container = openSection(pinned('m-4o'));
-    expect(container.querySelector('[data-model-effort-group="true"]')).toBeNull();
+    expect(container.querySelector('[data-model-effort-select="true"]')).toBeNull();
     expect(container.querySelector('[data-model-effort-note="true"]')?.textContent).toBe(
       '该模型不支持思考强度调节',
     );
@@ -386,9 +407,7 @@ describe('StepModelSection · clamping on model switch', () => {
     const onApplyDirect = vi.fn();
     const container = openSection(pinned('m-gpt56', 'max'), { onApplyDirect });
 
-    expect(
-      container.querySelector('[data-model-effort="max"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('max');
 
     pickModel(container, 'm-opus45');
 
@@ -410,9 +429,7 @@ describe('StepModelSection · clamping on model switch', () => {
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '所选模型不支持「极限」，已调整为「高」',
     );
-    expect(
-      container.querySelector('[data-model-effort="high"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('high');
   });
 
   it('keeps the inline notice visible after the clamped write lands in the graph', () => {
@@ -439,9 +456,7 @@ describe('StepModelSection · clamping on model switch', () => {
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '所选模型不支持「极限」，已调整为「高」',
     );
-    expect(
-      container.querySelector('[data-model-effort="high"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('high');
   });
 
   it('clamps an explicit 关闭 to the lowest thinking tier on a non-disable model', () => {
@@ -467,9 +482,7 @@ describe('StepModelSection · clamping on model switch', () => {
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '该模型不支持完全关闭思考，已调整为「低」',
     );
-    expect(
-      container.querySelector('[data-model-effort="low"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('low');
   });
 
   it('never clamps a non-none tier down to 关闭', () => {
@@ -538,7 +551,7 @@ describe('StepModelSection · clamping on model switch', () => {
       ],
       '指定本步模型',
     );
-    expect(container.querySelector('[data-model-effort-group="true"]')).toBeNull();
+    expect(container.querySelector('[data-model-effort-select="true"]')).toBeNull();
   });
 });
 
@@ -558,9 +571,9 @@ describe('StepModelSection · legacy off normalization', () => {
   it('displays 关闭 with no clamp notice on a closable model', () => {
     const container = openSection(legacyPinned('m-opus45', 'off'));
 
-    const none = container.querySelector('[data-model-effort="none"]');
-    expect(none?.textContent?.trim()).toBe('关闭');
-    expect(none?.getAttribute('aria-pressed')).toBe('true');
+    const select = effortSelect(container);
+    expect(select.value).toBe('none');
+    expect(select.querySelector('option[value="none"]')?.textContent?.trim()).toBe('关闭');
     expect(container.querySelector('[data-model-effort-clamp="true"]')).toBeNull();
     expect(container.textContent).not.toContain('undefined');
   });
@@ -568,9 +581,7 @@ describe('StepModelSection · legacy off normalization', () => {
   it('clamps legacy off to the lowest thinking tier with a Chinese notice on a non-disable model', () => {
     const container = openSection(legacyPinned('m-opus56', 'off'));
 
-    expect(
-      container.querySelector('[data-model-effort="low"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('low');
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '该模型不支持完全关闭思考，已调整为「低」',
     );
@@ -581,10 +592,10 @@ describe('StepModelSection · legacy off normalization', () => {
     const onApplyDirect = vi.fn();
     const container = openSection(legacyPinned('m-opus45', 'off'), { onApplyDirect });
 
-    click(container.querySelector('[data-model-effort="none"]'));
+    chooseEffort(container, 'none');
     expect(onApplyDirect).not.toHaveBeenCalled();
 
-    click(container.querySelector('[data-model-effort="low"]'));
+    chooseEffort(container, 'low');
     expect(onApplyDirect).toHaveBeenCalledWith(
       [
         {
@@ -612,16 +623,12 @@ describe('StepModelSection · legacy off normalization', () => {
     const container = mount(<Harness />);
 
     act(() => updateNode(legacyPinned('m-opus45', 'off')));
-    expect(
-      container.querySelector('[data-model-effort="none"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('none');
     expect(container.querySelector('[data-model-effort-clamp="true"]')).toBeNull();
     expect(container.textContent).not.toContain('undefined');
 
     act(() => updateNode(legacyPinned('m-opus56', 'off')));
-    expect(
-      container.querySelector('[data-model-effort="low"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('low');
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '该模型不支持完全关闭思考，已调整为「低」',
     );
@@ -645,9 +652,7 @@ describe('StepModelSection · external updates and default semantics', () => {
     expect(container.querySelector('[data-model-effort-clamp="true"]')?.textContent).toBe(
       '所选模型不支持「极限」，已调整为「高」',
     );
-    expect(
-      container.querySelector('[data-model-effort="high"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(effortValue(container)).toBe('high');
     expect(onApplyDirect).not.toHaveBeenCalled();
   });
 
@@ -655,7 +660,7 @@ describe('StepModelSection · external updates and default semantics', () => {
     const onApplyDirect = vi.fn();
     const container = openSection(pinned('m-opus45', 'high'), { onApplyDirect });
 
-    click(container.querySelector('[data-model-effort="default"]'));
+    chooseEffort(container, 'default');
 
     expect(onApplyDirect).toHaveBeenCalledWith(
       [
@@ -667,5 +672,37 @@ describe('StepModelSection · external updates and default semantics', () => {
       ],
       '继承模型默认思考强度',
     );
+  });
+});
+
+describe('StepModelSection · disabled states', () => {
+  it('disables the effort select when the section is read-only', () => {
+    const container = openSection(pinned('m-gpt56'), { readOnly: true });
+
+    expect(effortSelect(container).disabled).toBe(true);
+  });
+
+  it('inherits the disabled state from an enclosing disabled fieldset', () => {
+    const container = mount(
+      <fieldset disabled>
+        <StepModelSection
+          node={pinned('m-gpt56')}
+          skill={skill()}
+          catalog={catalog}
+          error={null}
+          skillListLoaded={true}
+          readOnly={false}
+          onReload={noop}
+          onApply={noop}
+        />
+      </fieldset>,
+    );
+
+    const select = effortSelect(container);
+    expect(select.tagName).toBe('SELECT');
+    expect(select.disabled).toBe(false);
+    // happy-dom does not implement <fieldset disabled> inheritance for :disabled, so assert
+    // the native select sits inside the disabled fieldset — browsers block interaction there.
+    expect(select.closest('fieldset[disabled]')).not.toBeNull();
   });
 });

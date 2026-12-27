@@ -16,10 +16,10 @@
     { "name": "select-settle-1", "action": "wait", "ms": 400 },
     { "name": "pick-max-model", "action": "click", "target": "button[data-model-option]:not([data-model-option=\"\"]):has-text(\"极限模型\")" },
     { "name": "pick-settle-1", "action": "wait", "ms": 700 },
-    { "name": "max-tier-visible", "action": "assert", "expect": { "visible": "[data-model-effort=\"max\"]" } },
-    { "name": "choose-max", "action": "click", "target": "[data-model-effort=\"max\"]" },
+    { "name": "max-tier-visible", "action": "assert", "expect": { "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"max\"])" } },
+    { "name": "choose-max", "action": "select", "target": "select[data-model-effort-select=\"true\"]", "value": "max" },
     { "name": "max-settle", "action": "wait", "ms": 500 },
-    { "name": "max-pressed", "action": "assert", "expect": { "visible": "[data-model-effort=\"max\"][aria-pressed=\"true\"]" } },
+    { "name": "max-pressed", "action": "assert", "expect": { "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"max\"]:checked)" } },
 
     { "name": "open-llm-select-2", "action": "click", "target": "button[data-model-select=\"llm\"]" },
     { "name": "select-settle-2", "action": "wait", "ms": 400 },
@@ -27,7 +27,7 @@
     { "name": "pick-settle-2", "action": "wait", "ms": 700 },
     { "name": "clamp-notice", "action": "assert", "expect": { "text": "所选模型不支持「极限」，已调整为「高」" } },
     { "name": "clamp-notice-visible", "action": "assert", "expect": { "visible": "[data-model-effort-clamp=\"true\"]" } },
-    { "name": "high-pressed", "action": "assert", "expect": { "visible": "[data-model-effort=\"high\"][aria-pressed=\"true\"]" } },
+    { "name": "high-pressed", "action": "assert", "expect": { "visible": "select[data-model-effort-select=\"true\"]:has(option[value=\"high\"]:checked)" } },
     { "name": "probe-light", "action": "assert", "probe": ["overlap"] },
 
     { "name": "switch-dark", "action": "colorScheme", "colorScheme": "dark" },
