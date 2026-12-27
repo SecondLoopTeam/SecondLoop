@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ArtifactPreviewResponse, MediaKind } from '@secondloop/core';
 import type { NodeItemsResponse, ItemApprovalBody, RunNodeItem } from '../api.js';
 import { getArtifactPreview } from '../api.js';
 import { describeRunError } from '@secondloop/ui-canvas';
-import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { isTerminalRunStatus } from '../run-refresh.js';
+import {
+  ArtifactContentPanel,
+  ReviewSurfaceShell,
+} from './artifact-review/index.js';
+import type { ArtifactContentModel } from './artifact-review/index.js';
 import {
   BATCH_REVIEW_ESCAPE_SCOPE,
   isTopEscapeScope,
@@ -11,6 +16,27 @@ import {
 } from './modal-escape-scope.js';
 
 type PropsResponse = NodeItemsResponse | undefined;
+
+/** Map a per-item preview `kind` (a loose server string) onto the shared `MediaKind`. */
+function mediaOfKind(kind: string | undefined): MediaKind {
+  switch (kind) {
+    case 'image':
+      return 'image';
+    case 'video':
+      return 'video';
+    case 'audio':
+      return 'audio';
+    case 'json':
+      return 'json';
+    case 'markdown':
+      return 'markdown';
+    case 'bundle':
+    case 'file':
+      return 'bundle';
+    default:
+      return 'text';
+  }
+}
 import {
   REVIEW_FILTERS,
   autoReleaseOf,
@@ -69,8 +95,6 @@ export interface BatchReviewConsoleProps {
   approvalPoint?: boolean;
 }
 
-type EditMode = 'readable' | 'raw';
-
 function stateToneClass(state: ReturnType<typeof itemUiState>): string {
   switch (state) {
     case 'approved':
@@ -121,8 +145,6 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
 }
 
 export function BatchReviewConsole(props: BatchReviewConsoleProps) {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocusTrap(dialogRef);
   const readOnly = props.readOnly === true;
   const responseMatchesRun =
     props.responseRunId === undefined ||
@@ -133,19 +155,26 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const [autoRelease, setAutoRelease] = useState<boolean>(() => autoReleaseOf(boundResponse));
   const [filter, setFilter] = useState<ReviewFilter>('all');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [editMode, setEditMode] = useState<EditMode>('readable');
   const [editedContent, setEditedContent] = useState('');
-  // Issue #167: full bodies fetched for truncated previews, cached by `itemKey + artifactId`
-  // so switching back and forth does not refetch. Loading/error gate the editor and submit.
-  const [fullTextByKey, setFullTextByKey] = useState<Record<string, string>>({});
-  const [fullTextLoading, setFullTextLoading] = useState(false);
-  const [fullTextError, setFullTextError] = useState<string | null>(null);
+  // Issue #167/#170: the full artifact preview (text + real media + metadata) fetched for the
+  // selected item and cached by `itemKey + artifactId`, so switching back and forth does not
+  // refetch. Its `text` is the完整正文 used by the truncated-locking guard; its `media` is the
+  // authoritative kind, because the per-item preview collapses JSON/Markdown to `text`.
+  const [previewByKey, setPreviewByKey] = useState<Record<string, ArtifactPreviewResponse>>({});
+  // loading/error are tagged with the identity that produced them, so a late response for a
+  // previously selected item can never leak a spinner or an error into the current item.
+  const [fullTextStatus, setFullTextStatus] = useState<{
+    identity: string;
+    loading: boolean;
+    error: string | null;
+  }>({ identity: '', loading: false, error: null });
   const [fullTextRetryNonce, setFullTextRetryNonce] = useState(0);
   const fullTextRequestRef = useRef<{ identity: string; seq: number } | null>(null);
   const fullTextSeqRef = useRef(0);
   // In-flight fetches keyed by `itemKey + artifactId`, so a fast A → B → A switch reuses the
-  // pending A request instead of firing a duplicate (Issue #167 P2).
-  const fullTextInFlightRef = useRef<Map<string, Promise<string>>>(new Map());
+  // pending A request instead of firing a duplicate (Issue #167 P2). They resolve to the full
+  // artifact preview so one request serves both the完整正文 and the media/metadata.
+  const fullTextInFlightRef = useRef<Map<string, Promise<ArtifactPreviewResponse>>>(new Map());
   const [rejectOpen, setRejectOpen] = useState(false);
   const [instruction, setInstruction] = useState('');
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -261,7 +290,12 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     selected === undefined
       ? null
       : `${props.runId ?? ''}\u0000${props.nodeId}\u0000${selected.itemKey}\u0000${String(selected.attempt)}\u0000${selectedArtifactId ?? ''}`;
-  const fullText = selectedFullKey === null ? undefined : fullTextByKey[selectedFullKey];
+  const selectedPreview = selectedFullKey === null ? undefined : previewByKey[selectedFullKey];
+  const fullText = selectedPreview?.text;
+  // loading/error only apply while the *current* identity matches the one that set them, so a
+  // late response from a previously selected item can never paint over this one (Issue #170 P1-4).
+  const fullTextStateMatches = fullTextStatus.identity === selectedIdentity;
+  const fullTextError = fullTextStateMatches ? fullTextStatus.error : null;
   // Any empty fetched body for a truncated item is a failed fetch (truncation implies the real
   // body is longer than the preview), so it is always rejected — never treated as the whole.
   const fullTextEmpty =
@@ -275,14 +309,37 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
       ? (fullText ?? '')
       : ''
     : (selected?.preview?.text ?? '');
-  const displayText =
-    selected === undefined
-      ? ''
-      : truncatedPreview
-        ? artifactIdPresent
-          ? (fullText ?? '')
-          : ''
-        : itemPreviewText(selected);
+
+  // The shared viewer is 100% of the right-hand body. The real media/kind comes from the full
+  // artifact preview when we have it, because the per-item preview reports every text-like
+  // artifact (JSON / Markdown / plain) as `text`. We also carry the metadata the shared bodies
+  // need (URL album, file name / MIME / size for the PDF-vs-download decision).
+  const contentMedia: MediaKind = selectedPreview?.media ?? mediaOfKind(selected?.preview?.kind);
+  const contentIsTextLike =
+    contentMedia === 'text' || contentMedia === 'markdown' || contentMedia === 'json';
+  const contentText = contentIsTextLike
+    ? truncatedPreview
+      ? (artifactIdPresent ? (selectedPreview?.text ?? '') : '')
+      : (selectedPreview?.text ?? selected?.preview?.text ?? '')
+    : undefined;
+  const contentUrl = selectedPreview?.url !== undefined && selectedPreview.url !== ''
+    ? selectedPreview.url
+    : selected?.preview?.url;
+  const primaryMediaItem = selectedPreview?.items?.[0];
+  const contentModel: ArtifactContentModel = {
+    media: contentMedia,
+    aiOriginal: null,
+    ...(contentText === undefined ? {} : { text: contentText }),
+    ...(contentMedia !== 'json' || selectedPreview?.json === undefined
+      ? {}
+      : { json: selectedPreview.json }),
+    ...(contentUrl === undefined || contentUrl === '' ? {} : { url: contentUrl }),
+    ...(selectedPreview?.mediaUrls === undefined ? {} : { mediaUrls: selectedPreview.mediaUrls }),
+    ...(selectedPreview?.items === undefined ? {} : { items: selectedPreview.items }),
+    ...(selectedPreview?.sizeBytes === undefined ? {} : { sizeBytes: selectedPreview.sizeBytes }),
+    ...(primaryMediaItem?.name === undefined ? {} : { fileName: primaryMediaItem.name }),
+    ...(primaryMediaItem?.mimeType === undefined ? {} : { mimeType: primaryMediaItem.mimeType }),
+  };
 
   // Issue #167: any truncated item whose full body is not already loaded must never be
   // released in bulk — that would adopt a clipped snippet as if it were the whole original.
@@ -291,54 +348,59 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     for (const item of items) {
       if (item.preview?.truncated !== true) continue;
       const key = item.artifactId ? `${item.itemKey}\u0000${item.artifactId}` : null;
-      const loaded = key === null ? undefined : fullTextByKey[key];
+      const loaded = key === null ? undefined : previewByKey[key]?.text;
       if (loaded === undefined || loaded === '') blocked.add(item.itemKey);
       else if (selected?.itemKey === item.itemKey && contentBlocked) blocked.add(item.itemKey);
     }
     return blocked;
-  }, [items, fullTextByKey, selected?.itemKey, contentBlocked]);
+  }, [items, previewByKey, selected?.itemKey, contentBlocked]);
   const releasableReadyCount = useMemo(
     () => readyItemKeys(items).filter((key) => !batchBlockedKeys.has(key)).length,
     [items, batchBlockedKeys],
   );
 
-  // Fetch the full body for a truncated preview, caching by itemKey + artifactId. A late
-  // response from a previous selection (its identity/seq no longer matches) is dropped, so
-  // switching rows or a background poll can never overwrite the current item. In-flight
-  // requests are shared by key so a fast A → B → A switch does not refetch A (Issue #167 P2).
+  // Fetch the full artifact preview (body + real media + metadata) for the selected item,
+  // caching by itemKey + artifactId. A late response from a previous selection is dropped via
+  // the identity/seq guard, and every identity switch — including switching to a non-truncated
+  // or already-cached item — invalidates the old request first, so its error/loading can never
+  // leak into the new selection (Issue #167 / #170 P1-4). In-flight requests are shared by key
+  // so a fast A → B → A switch does not refetch A, and one request serves body + metadata.
   useEffect(() => {
-    if (
-      selected === undefined ||
-      !selectedTruncated ||
-      selectedFullKey === null ||
-      !artifactIdPresent
-    ) {
-      setFullTextLoading(false);
-      setFullTextError(null);
+    if (selected === undefined || selectedFullKey === null || !artifactIdPresent) {
+      // No fetchable artifact: drop any stale request and clear this identity's status.
+      fullTextRequestRef.current = null;
+      setFullTextStatus({ identity: selectedIdentity ?? '', loading: false, error: null });
       return;
     }
     const key = selectedFullKey;
     const identity = selectedIdentity ?? '';
-    if (fullTextByKey[key] !== undefined) {
-      setFullTextLoading(false);
-      setFullTextError(null);
+    const cached = previewByKey[key];
+    if (cached !== undefined) {
+      // Already loaded: invalidate any older in-flight request and settle the status.
+      fullTextRequestRef.current = null;
+      setFullTextStatus({
+        identity,
+        loading: false,
+        error:
+          truncatedPreview && (cached.text === undefined || cached.text === '')
+            ? '返回的完整正文为空'
+            : null,
+      });
       return;
     }
+    // Invalidate the previous request *before* switching: a late A response can no longer match
+    // this new identity, which is the fix for the non-truncated / cached early-return leak.
     const seq = (fullTextSeqRef.current += 1);
     fullTextRequestRef.current = { identity, seq };
     const activeMatches = (): boolean => {
       const active = fullTextRequestRef.current;
       return active !== null && active.seq === seq && active.identity === identity;
     };
-    setFullTextLoading(true);
-    setFullTextError(null);
+    // Only a truncated item gates the editor / submit while its完整正文 is in flight.
+    if (truncatedPreview) setFullTextStatus({ identity, loading: true, error: null });
     let promise = fullTextInFlightRef.current.get(key);
     if (promise === undefined) {
-      const created = getArtifactPreview(selectedArtifactId as string).then(
-        (preview) =>
-          preview.text ??
-          (preview.json === undefined ? '' : JSON.stringify(preview.json, null, 2)),
-      );
+      const created = getArtifactPreview(selectedArtifactId as string);
       fullTextInFlightRef.current.set(key, created);
       void created
         .catch(() => undefined)
@@ -350,62 +412,108 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
       promise = created;
     }
     void promise
-      .then((text) => {
-        if (text === '') {
+      .then((preview) => {
+        // R2 P1-1: never cache an empty/missing body for a truncated item. If we did, the retry
+        // would hit the bad cache (the cached branch returns early) and never refetch, so
+        // 「重试加载全文」 would be permanently dead. Only cache once we know the body is valid.
+        const invalidTruncatedBody =
+          truncatedPreview && (preview.text === undefined || preview.text === '');
+        setPreviewByKey((current) => {
+          if (!invalidTruncatedBody) {
+            return current[key] === undefined ? { ...current, [key]: preview } : current;
+          }
+          if (current[key] === undefined) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+        if (!activeMatches()) return;
+        if (invalidTruncatedBody) {
           // A truncated item's real body is by definition non-empty; reject an empty fetch and
           // stay blocked so a clipped snippet is never submitted as the whole original.
-          if (activeMatches()) {
-            setFullTextError('返回的完整正文为空');
-            setFullTextLoading(false);
-          }
+          setFullTextStatus({ identity, loading: false, error: '返回的完整正文为空' });
           return;
         }
-        setFullTextByKey((current) =>
-          current[key] === undefined ? { ...current, [key]: text } : current,
-        );
-        if (activeMatches()) {
-          setFullTextLoading(false);
-          setFullTextError(null);
-        }
+        setFullTextStatus({ identity, loading: false, error: null });
       })
       .catch((cause) => {
-        if (activeMatches()) {
-          setFullTextError(cause instanceof Error ? cause.message : String(cause));
-          setFullTextLoading(false);
+        if (!activeMatches()) return;
+        // A non-truncated item still has its inline preview text, so a metadata-only failure
+        // never blocks it; only a truncated body's integrity depends on this request.
+        if (truncatedPreview) {
+          setFullTextStatus({
+            identity,
+            loading: false,
+            error: cause instanceof Error ? cause.message : String(cause),
+          });
         }
       });
     // fullTextRetryNonce forces a refetch from the retry button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     selectedIdentity,
     selectedArtifactId,
     artifactIdPresent,
-    selectedTruncated,
+    truncatedPreview,
     selectedFullKey,
     fullTextRetryNonce,
   ]);
 
   const retryFullText = useCallback(() => {
-    setFullTextError(null);
+    const key = selectedFullKey;
+    if (key !== null) {
+      // R2 P1-1: evict any invalid/old cache for this key and its in-flight promise so the
+      // retry genuinely calls getArtifactPreview again instead of returning the bad cache.
+      setPreviewByKey((current) => {
+        if (current[key] === undefined) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      fullTextInFlightRef.current.delete(key);
+    }
+    setFullTextStatus((current) => ({ ...current, error: null }));
     setFullTextRetryNonce((value) => value + 1);
-  }, []);
+  }, [selectedFullKey]);
 
-  // Reset the edit baseline on identity change and once the full body lands. Poll updates to
-  // the same item never clobber an in-progress draft because the identity does not change.
+  // Reset the per-item reject box and instruction whenever the selected item changes.
   useEffect(() => {
     setRejectOpen(false);
     setInstruction('');
   }, [selectedIdentity]);
+  // R2 P1-2: seed the edit baseline only on identity change, or when a *blocked* truncated item's
+  // full body first lands. A late metadata arrival for a non-truncated item must never overwrite
+  // the operator's draft — otherwise the panel keeps the dirty draft while `editedContent` is
+  // reset to the inline original, and adopt would silently send `adopt` and drop the edit.
+  const editSeedRef = useRef<{ identity: string | null; seeded: boolean }>({
+    identity: null,
+    seeded: false,
+  });
   useEffect(() => {
     if (selected === undefined) {
+      editSeedRef.current = { identity: null, seeded: false };
       setEditedContent('');
       return;
     }
-    if (truncatedPreview) {
-      // Never treat the truncated snippet as the original: wait for the full body (and show
-      // nothing when the artifact id is missing so the snippet is not mistaken for the whole).
-      setEditedContent(artifactIdPresent ? (fullText ?? '') : '');
-    } else {
-      setEditedContent(selected.preview?.text ?? '');
+    const identity = selectedIdentity ?? '';
+    // A truncated item is only ready to seed once its full body has landed (or it has no artifact
+    // id, where an empty editor is the intended fail-closed baseline).
+    const ready = !truncatedPreview || !artifactIdPresent || fullText !== undefined;
+    const initial = truncatedPreview
+      ? artifactIdPresent
+        ? (fullText ?? '')
+        : ''
+      : (selected.preview?.text ?? '');
+    const previous = editSeedRef.current;
+    if (previous.identity !== identity) {
+      editSeedRef.current = { identity, seeded: ready };
+      setEditedContent(ready ? initial : '');
+      return;
+    }
+    // Same identity: seed exactly once, when a previously-blocked truncated body first lands.
+    if (ready && !previous.seeded) {
+      editSeedRef.current = { identity, seeded: true };
+      setEditedContent(initial);
     }
   }, [selectedIdentity, truncatedPreview, artifactIdPresent, fullText]);
 
@@ -628,6 +736,36 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     [visible, selected],
   );
 
+  // Issue #170 P1-3 / R2 P1-4: a backdrop (mask) click closes the console — but never silently
+  // discards an inner layer. The matrix drawer / reject box close first; an in-flight save is
+  // ignored; and a focused inline editor is left alone so a stray mask click cannot lose a draft.
+  // `preBlurActiveElement` is captured by ReviewSurfaceShell at pointerdown/mousedown, before a
+  // real mouse press blurs the editor, so this guard works for genuine clicks too (not only
+  // synthetic click-only events where the editor is still focused).
+  const handleBackdropClick = useCallback(
+    (preBlurActiveElement: Element | null) => {
+      if (busy) return;
+      if (rejectOpen) {
+        setRejectOpen(false);
+        return;
+      }
+      if (matrixOpen) {
+        setMatrixOpen(false);
+        return;
+      }
+      const active =
+        preBlurActiveElement ?? (typeof document === 'undefined' ? null : document.activeElement);
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT' || active.isContentEditable)
+      ) {
+        return;
+      }
+      props.onClose();
+    },
+    [busy, rejectOpen, matrixOpen, props],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       // Escape is the topmost modal affordance: it must close the reject box even while the
@@ -635,9 +773,25 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
       if (event.key === 'Escape') {
         if (!isTopEscapeScope(BATCH_REVIEW_ESCAPE_SCOPE)) return;
         event.preventDefault();
-        if (rejectOpen) setRejectOpen(false);
-        else if (matrixOpen) setMatrixOpen(false);
-        else props.onClose();
+        if (rejectOpen) {
+          setRejectOpen(false);
+          return;
+        }
+        if (matrixOpen) {
+          setMatrixOpen(false);
+          return;
+        }
+        // Inline editing owns Escape before the console can close: blur the focused field so an
+        // Escape mid-rewrite exits the inner editor instead of tearing the whole surface down.
+        const target = event.target;
+        if (
+          target instanceof HTMLElement &&
+          (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.isContentEditable)
+        ) {
+          target.blur();
+          return;
+        }
+        props.onClose();
         return;
       }
       if (event.defaultPrevented) return;
@@ -666,71 +820,19 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   }, [readOnly, contentBlocked, moveSelection, adoptCurrent, openReject, excludeCurrent, matrixOpen, rejectOpen, props]);
 
   return (
-    <div
-      ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量审校台"
-      data-batch-review-console="true"
-      data-node-id={props.nodeId}
-      data-review-readonly={readOnly ? 'true' : 'false'}
-      className="fixed inset-0 z-[100] flex flex-col bg-surface text-text-primary"
-    >
-      {/* Top bar */}
-      <header className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-space-lg py-2">
-        <button
-          type="button"
-          aria-label="关闭批量审校台"
-          data-close-console="true"
-          onClick={props.onClose}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+    <ReviewSurfaceShell
+      icon="fact_check"
+      title={`${props.nodeLabel} · 批量审校`}
+      badges={
+        <span
+          data-review-aggregate="true"
+          className="truncate font-label-sm text-label-sm text-text-secondary"
         >
-          <Icon name="close" size={18} />
-        </button>
-        <div className="flex min-w-0 flex-1 flex-col">
-          <h1 className="truncate font-title-md text-title-md text-text-primary">
-            {props.nodeLabel} · 批量审校
-          </h1>
-          <p
-            data-review-aggregate="true"
-            className="truncate font-label-sm text-label-sm text-text-secondary"
-          >
-            {aggregate.text}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <div
-            role="group"
-            aria-label="预览编辑模式"
-            className="flex items-center gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
-          >
-            <button
-              type="button"
-              data-edit-mode="readable"
-              aria-pressed={editMode === 'readable'}
-              onClick={() => setEditMode('readable')}
-              className={`h-6 rounded px-2 font-label-sm text-label-sm ${
-                editMode === 'readable'
-                  ? 'bg-surface font-semibold text-selected-ink'
-                  : 'text-text-secondary hover:text-text-primary'
-              }`}
-            >
-              可读排版
-            </button>
-            <button
-              type="button"
-              data-edit-mode="raw"
-              aria-pressed={editMode === 'raw'}
-              onClick={() => setEditMode('raw')}
-              className={`h-6 rounded px-2 font-label-sm text-label-sm ${
-                editMode === 'raw'
-                  ? 'bg-surface font-semibold text-selected-ink'
-                  : 'text-text-secondary hover:text-text-primary'
-              }`}
-            >
-              原文编辑
-            </button>
-          </div>
+          {aggregate.text}
+        </span>
+      }
+      headerActions={
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
           <button
             type="button"
             data-open-agent="true"
@@ -766,581 +868,532 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
             进度矩阵
           </button>
         </div>
-      </header>
-
-      {readOnly ? (
-        <div
-          data-review-readonly-banner="true"
-          className="flex shrink-0 items-center gap-2 border-b border-warning/40 bg-warning-soft/50 px-space-lg py-1.5 font-body-sm text-body-sm text-warning-ink"
-        >
-          <Icon name="info" size={14} />
-          只读查看 · 历史运行快照不可修改
-        </div>
-      ) : null}
-      {props.error !== null && props.error !== undefined ? (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger-soft/40 px-space-lg py-1.5 font-body-sm text-body-sm text-danger-ink">
-          <span className="min-w-0 break-words">条目读取失败：{describeRunError(props.error)}</span>
-          <button type="button" onClick={() => props.onReload?.()} className="shrink-0 underline">
-            重试
-          </button>
-        </div>
-      ) : null}
-      {actionError === null ? null : (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger-soft/40 px-space-lg py-1.5 font-body-sm text-body-sm text-danger-ink">
-          <span className="min-w-0 break-words">操作失败：{actionError}</span>
-          <button type="button" onClick={() => setActionError(null)} className="shrink-0 underline">
-            关闭
-          </button>
-        </div>
-      )}
-
-      <div className="flex min-h-0 flex-1">
-        {/* Left: item list + filters */}
-        <aside className="flex w-[300px] shrink-0 flex-col border-r border-border bg-surface-sunken/40">
-          <div
-            data-review-filters="true"
-            className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5"
-          >
-            {REVIEW_FILTERS.map((def) => {
-              const active = filter === def.id;
-              return (
-                <button
-                  key={def.id}
-                  type="button"
-                  data-review-filter={def.id}
-                  aria-pressed={active}
-                  onClick={() => setFilter(def.id)}
-                  className={`h-6 rounded-full px-1.5 font-label-sm text-label-sm transition-colors ${
-                    active
-                      ? 'bg-selected-bg font-semibold text-selected-ink'
-                      : 'text-text-secondary hover:text-text-primary'
-                  }`}
-                >
-                  {filterLabel(def, counts[def.id])}
-                </button>
-              );
-            })}
+      }
+      dirty={false}
+      onRequestClose={props.onClose}
+      onBackdropClick={handleBackdropClick}
+      variant="wide-centered"
+      ariaLabel="批量审校台"
+      footer={
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-space-lg py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-release-all-ready="true"
+              disabled={readOnly || releasableReadyCount === 0 || busy || hasPendingRetry}
+              onClick={() => void releaseAllReady()}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              放行当前全部已就绪项（{releasableReadyCount} 条）
+            </button>
+            {readyCount - releasableReadyCount > 0 ? (
+              <span
+                data-batch-blocked-note="true"
+                className="font-label-sm text-label-sm text-warning-ink"
+              >
+                {readyCount - releasableReadyCount} 条截断正文未加载，已跳过批量放行
+              </span>
+            ) : null}
+            {(props.approvalPoint ?? !autoRelease) ? (
+              <label
+                className={`inline-flex select-none items-center gap-1.5 font-label-sm text-label-sm text-text-secondary ${
+                  readOnly ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  data-auto-release-toggle="true"
+                  aria-label="本节点后续新产出自动放行"
+                  checked={autoRelease}
+                  disabled={readOnly || busy || hasPendingRetry}
+                  onChange={(event) => {
+                    if (readOnly || busy || hasPendingRetry) return;
+                    void toggleAutoRelease(event.target.checked);
+                  }}
+                  className="h-3.5 w-3.5"
+                />
+                <span>本节点后续新产出自动放行</span>
+              </label>
+            ) : null}
           </div>
-          <ul className="min-h-0 flex-1 overflow-y-auto p-1.5" data-review-item-list="true">
-            {props.loading === true && items.length === 0 ? (
-              <li className="px-2 py-3 font-body-sm text-body-sm text-text-muted">
-                正在读取条目清单…
-              </li>
-            ) : retrying && items.length === 0 ? (
-              <li
-                data-review-retrying="true"
-                className="flex items-center gap-1.5 px-2 py-3 font-body-sm text-body-sm text-accent-ink"
-              >
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                正在重试失败项…
-              </li>
-            ) : visible.length === 0 ? (
-              <li
-                data-review-empty="true"
-                className="px-2 py-3 font-body-sm text-body-sm text-text-muted"
-              >
-                {items.length === 0 ? '这个节点还没有产出条目。' : '这个筛选下没有条目。'}
-              </li>
-            ) : (
-              visible.map((item) => {
-                const state = itemUiState(item);
-                const index = items.indexOf(item);
-                const active = selected?.itemKey === item.itemKey;
-                const meta = itemMetaLine(item);
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="hidden font-label-sm text-label-sm text-text-muted lg:inline">
+              {readOnly ? '只读查看' : '↑/↓ 切换 · Enter 放行并切下一条'}
+            </span>
+            <button
+              type="button"
+              data-exclude-item="true"
+              disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
+              onClick={() => void excludeCurrent()}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft/40 disabled:opacity-50"
+            >
+              剔除此条 (Del)
+            </button>
+            <button
+              type="button"
+              data-reject-item="true"
+              disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
+              onClick={openReject}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
+            >
+              驳回重跑此条 (R)
+            </button>
+            <button
+              type="button"
+              data-adjust-release="true"
+              disabled={
+                readOnly ||
+                !selectedApprovable ||
+                busy ||
+                hasPendingRetry ||
+                contentBlocked ||
+                editedContent === baselineText
+              }
+              onClick={() => void adoptCurrent()}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              单条微调放行
+            </button>
+            <button
+              type="button"
+              data-adopt-item="true"
+              disabled={readOnly || !selectedApprovable || busy || hasPendingRetry || contentBlocked}
+              onClick={() => void adoptCurrent()}
+              className="flex h-7 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Icon name="check" size={14} />
+              采纳并放行 (Enter)
+            </button>
+          </div>
+        </footer>
+      }
+    >
+      <div
+        data-batch-review-console="true"
+        data-node-id={props.nodeId}
+        data-review-readonly={readOnly ? 'true' : 'false'}
+        className="flex min-h-0 w-full flex-1 flex-col bg-surface text-text-primary"
+      >
+        {props.error !== null && props.error !== undefined ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger-soft/40 px-space-lg py-1.5 font-body-sm text-body-sm text-danger-ink">
+            <span className="min-w-0 break-words">条目读取失败：{describeRunError(props.error)}</span>
+            <button type="button" onClick={() => props.onReload?.()} className="shrink-0 underline">
+              重试
+            </button>
+          </div>
+        ) : null}
+        {actionError === null ? null : (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger-soft/40 px-space-lg py-1.5 font-body-sm text-body-sm text-danger-ink">
+            <span className="min-w-0 break-words">操作失败：{actionError}</span>
+            <button type="button" onClick={() => setActionError(null)} className="shrink-0 underline">
+              关闭
+            </button>
+          </div>
+        )}
+
+        <div className="flex min-h-0 flex-1">
+          {/* Left: item list + filters */}
+          <aside className="flex w-[300px] shrink-0 flex-col border-r border-border bg-surface-sunken/40">
+            <div
+              data-review-filters="true"
+              className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1.5"
+            >
+              {REVIEW_FILTERS.map((def) => {
+                const active = filter === def.id;
                 return (
-                  <li key={item.itemKey}>
-                    {/*
-                     * A row is a selectable surface, not a button: it contains its own retry
-                     * button, and a <button> inside a <button> is invalid HTML that React
-                     * reports as a hydration error on every open. `role="button"` with the
-                     * two keys a button answers keeps the row fully keyboard-operable.
-                     */}
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      data-review-row={item.itemKey}
-                      data-row-state={state}
-                      aria-current={active ? 'true' : undefined}
-                      onClick={() => setSelectedKey(item.itemKey)}
-                      onKeyDown={(event) => {
-                        if (event.target !== event.currentTarget) return;
-                        if (event.key !== 'Enter' && event.key !== ' ') return;
-                        event.preventDefault();
-                        setSelectedKey(item.itemKey);
-                      }}
-                      className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                        active ? 'bg-selected-bg' : 'hover:bg-surface-sunken'
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono-sm text-mono-sm ${
-                          active ? 'bg-surface text-selected-ink' : 'bg-surface text-text-secondary'
+                  <button
+                    key={def.id}
+                    type="button"
+                    data-review-filter={def.id}
+                    aria-pressed={active}
+                    onClick={() => setFilter(def.id)}
+                    className={`h-6 rounded-full px-1.5 font-label-sm text-label-sm transition-colors ${
+                      active
+                        ? 'bg-selected-bg font-semibold text-selected-ink'
+                        : 'text-text-secondary hover:text-text-primary'
+                    }`}
+                  >
+                    {filterLabel(def, counts[def.id])}
+                  </button>
+                );
+              })}
+            </div>
+            <ul className="min-h-0 flex-1 overflow-y-auto p-1.5" data-review-item-list="true">
+              {props.loading === true && items.length === 0 ? (
+                <li className="px-2 py-3 font-body-sm text-body-sm text-text-muted">
+                  正在读取条目清单…
+                </li>
+              ) : retrying && items.length === 0 ? (
+                <li
+                  data-review-retrying="true"
+                  className="flex items-center gap-1.5 px-2 py-3 font-body-sm text-body-sm text-accent-ink"
+                >
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                  正在重试失败项…
+                </li>
+              ) : visible.length === 0 ? (
+                <li
+                  data-review-empty="true"
+                  className="px-2 py-3 font-body-sm text-body-sm text-text-muted"
+                >
+                  {items.length === 0 ? '这个节点还没有产出条目。' : '这个筛选下没有条目。'}
+                </li>
+              ) : (
+                visible.map((item) => {
+                  const state = itemUiState(item);
+                  const index = items.indexOf(item);
+                  const active = selected?.itemKey === item.itemKey;
+                  const meta = itemMetaLine(item);
+                  return (
+                    <li key={item.itemKey}>
+                      {/*
+                       * A row is a selectable surface, not a button: it contains its own retry
+                       * button, and a <button> inside a <button> is invalid HTML that React
+                       * reports as a hydration error on every open. `role="button"` with the
+                       * two keys a button answers keeps the row fully keyboard-operable.
+                       */}
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        data-review-row={item.itemKey}
+                        data-row-state={state}
+                        aria-current={active ? 'true' : undefined}
+                        onClick={() => setSelectedKey(item.itemKey)}
+                        onKeyDown={(event) => {
+                          if (event.target !== event.currentTarget) return;
+                          if (event.key !== 'Enter' && event.key !== ' ') return;
+                          event.preventDefault();
+                          setSelectedKey(item.itemKey);
+                        }}
+                        className={`flex w-full cursor-pointer items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                          active ? 'bg-selected-bg' : 'hover:bg-surface-sunken'
                         }`}
                       >
-                        {index + 1}
-                      </span>
-                      <span className="min-w-0 flex-1">
                         <span
-                          className={`block truncate font-label-md text-label-md ${
-                            state === 'excluded'
-                              ? 'text-excluded-ink line-through'
-                              : 'text-text-primary'
+                          className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono-sm text-mono-sm ${
+                            active ? 'bg-surface text-selected-ink' : 'bg-surface text-text-secondary'
                           }`}
-                          title={itemTitle(item, index)}
                         >
-                          {itemTitle(item, index)}
+                          {index + 1}
                         </span>
-                        <span className="mt-0.5 flex items-center gap-1.5">
-                          {meta === '' ? null : (
-                            <span className="font-mono-sm text-[10px] leading-tight text-text-secondary">
-                              {meta}
-                            </span>
-                          )}
-                          {state === 'failed' ? (
-                            <button
-                              type="button"
-                              data-row-retry={item.itemKey}
-                              title="单条重试"
-                              disabled={
-                                readOnly ||
-                                busy ||
-                                retrying ||
-                                pendingRetryKeys.has(item.itemKey)
-                              }
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                if (
+                        <span className="min-w-0 flex-1">
+                          <span
+                            className={`block truncate font-label-md text-label-md ${
+                              state === 'excluded'
+                                ? 'text-excluded-ink line-through'
+                                : 'text-text-primary'
+                            }`}
+                            title={itemTitle(item, index)}
+                          >
+                            {itemTitle(item, index)}
+                          </span>
+                          <span className="mt-0.5 flex items-center gap-1.5">
+                            {meta === '' ? null : (
+                              <span className="font-mono-sm text-[10px] leading-tight text-text-secondary">
+                                {meta}
+                              </span>
+                            )}
+                            {state === 'failed' ? (
+                              <button
+                                type="button"
+                                data-row-retry={item.itemKey}
+                                title="单条重试"
+                                disabled={
                                   readOnly ||
                                   busy ||
                                   retrying ||
                                   pendingRetryKeys.has(item.itemKey)
-                                ) {
-                                  return;
                                 }
-                                void retryOne(item.itemKey);
-                              }}
-                              className="inline-flex h-4 w-4 items-center justify-center rounded text-danger-ink hover:bg-danger-soft disabled:opacity-40"
-                            >
-                              <Icon name="refresh" size={11} />
-                            </button>
-                          ) : null}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (
+                                    readOnly ||
+                                    busy ||
+                                    retrying ||
+                                    pendingRetryKeys.has(item.itemKey)
+                                  ) {
+                                    return;
+                                  }
+                                  void retryOne(item.itemKey);
+                                }}
+                                className="inline-flex h-4 w-4 items-center justify-center rounded text-danger-ink hover:bg-danger-soft disabled:opacity-40"
+                              >
+                                <Icon name="refresh" size={11} />
+                              </button>
+                            ) : null}
+                          </span>
                         </span>
-                      </span>
-                      <StatePill item={item} />
-                    </div>
-                  </li>
-                );
-              })
-            )}
-          </ul>
-        </aside>
+                        <StatePill item={item} />
+                      </div>
+                    </li>
+                  );
+                })
+              )}
+            </ul>
+          </aside>
 
-        {/* Right: preview + light edit */}
-        <section className="flex min-w-0 flex-1 flex-col bg-surface">
-          {selected === undefined ? (
-            <div className="flex flex-1 items-center justify-center px-space-xl text-center font-body-sm text-body-sm text-text-muted">
-              选择左侧任意条目查看预览
-            </div>
-          ) : (
-            <>
-              <div className="flex shrink-0 items-center gap-2 border-b border-border px-space-lg py-2">
-                <span className="min-w-0 truncate font-title-md text-title-md text-text-primary">
-                  #{selectedIndex >= 0 ? selectedIndex + 1 : 1} {itemTitle(selected, selectedIndex)}
-                </span>
-                <StatePill item={selected} />
-                {selected.preview?.url === undefined || selected.preview.url === '' ? null : (
-                  <a
-                    href={selected.preview.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="min-w-0 truncate font-mono-sm text-mono-sm text-accent-ink hover:underline"
-                  >
-                    {selected.preview.url}
-                  </a>
-                )}
-                <span className="ml-auto flex shrink-0 items-center gap-2 font-label-sm text-label-sm text-text-secondary">
-                  {selected.durationMs === undefined ? null : (
-                    <span>
-                      耗时 {(selected.durationMs / 1000).toFixed(1)}s
-                    </span>
+          {/* Right: the shared artifact body + light edit */}
+          <section className="flex min-w-0 flex-1 flex-col bg-surface">
+            {selected === undefined ? (
+              <div className="flex flex-1 items-center justify-center px-space-xl text-center font-body-sm text-body-sm text-text-muted">
+                选择左侧任意条目查看预览
+              </div>
+            ) : (
+              <>
+                <div className="flex shrink-0 items-center gap-2 border-b border-border px-space-lg py-2">
+                  <span className="min-w-0 truncate font-title-md text-title-md text-text-primary">
+                    #{selectedIndex >= 0 ? selectedIndex + 1 : 1} {itemTitle(selected, selectedIndex)}
+                  </span>
+                  <StatePill item={selected} />
+                  {selected.preview?.url === undefined || selected.preview.url === '' ? null : (
+                    <a
+                      href={selected.preview.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="min-w-0 truncate font-mono-sm text-mono-sm text-accent-ink hover:underline"
+                    >
+                      {selected.preview.url}
+                    </a>
+                  )}
+                  <span className="ml-auto flex shrink-0 items-center gap-2 font-label-sm text-label-sm text-text-secondary">
+                    {selected.durationMs === undefined ? null : (
+                      <span>耗时 {(selected.durationMs / 1000).toFixed(1)}s</span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex min-h-0 flex-1 flex-col gap-space-sm px-space-lg py-space-md">
+                  {contentBlocked ? (
+                    missingArtifactId ? (
+                      <div
+                        data-review-fulltext-blocked="true"
+                        className="shrink-0 rounded-lg border border-warning/40 bg-warning-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-warning-ink"
+                      >
+                        无法加载完整原文（缺少产物 ID），已锁定编辑与放行以防残缺覆盖
+                      </div>
+                    ) : fullTextFailed ? (
+                      <div
+                        data-review-fulltext-error="true"
+                        className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-danger-ink"
+                      >
+                        <span className="min-w-0 break-words">
+                          完整正文加载失败：{describeRunError(fullTextError ?? '返回的完整正文为空')}
+                        </span>
+                        <button
+                          type="button"
+                          data-review-fulltext-retry="true"
+                          onClick={retryFullText}
+                          className="shrink-0 underline"
+                        >
+                          重试加载全文
+                        </button>
+                      </div>
+                    ) : (
+                      <p
+                        data-review-fulltext-loading="true"
+                        className="flex shrink-0 items-center gap-1.5 rounded-lg border border-accent/30 bg-accent-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-accent-ink"
+                      >
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                        正在加载完整正文…
+                      </p>
+                    )
+                  ) : (
+                    // P2-1: while a truncated body loads / fails we render only the banner, so
+                    // the shared panel never shows an empty body or a spurious JSON parse error;
+                    // on failure there is exactly one clear error + retry, never a parent/panel
+                    // double render.
+                    <div className="flex min-h-0 flex-1 flex-col">
+                      <ArtifactContentPanel
+                        model={contentModel}
+                        readOnly={readOnly}
+                        onChange={(next) => setEditedContent(next)}
+                        resetKey={selectedIdentity ?? ''}
+                      />
+                    </div>
                   )}
 
-                </span>
-              </div>
-
-              <div className="min-h-0 flex-1 overflow-y-auto px-space-lg py-space-md">
-                {selected.preview?.kind === 'image' &&
-                selected.preview.url !== undefined &&
-                selected.preview.url !== '' ? (
-                  <img
-                    src={selected.preview.url}
-                    alt={itemTitle(selected, selectedIndex)}
-                    className="mb-3 max-h-72 rounded-lg border border-border object-contain"
-                  />
-                ) : null}
-                {selected.preview?.kind === 'video' &&
-                selected.preview.url !== undefined &&
-                selected.preview.url !== '' ? (
-                  <video
-                    src={selected.preview.url}
-                    controls
-                    className="mb-3 max-h-72 w-full rounded-lg border border-border bg-black"
-                  />
-                ) : null}
-                {contentBlocked ? (
-                  missingArtifactId ? (
-                    <div
-                      data-review-fulltext-blocked="true"
-                      className="mb-3 rounded-lg border border-warning/40 bg-warning-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-warning-ink"
-                    >
-                      无法加载完整原文（缺少产物 ID），已锁定编辑与放行以防残缺覆盖
-                    </div>
-                  ) : fullTextFailed ? (
-                    <div
-                      data-review-fulltext-error="true"
-                      className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-danger-ink"
-                    >
-                      <span className="min-w-0 break-words">
-                        完整正文加载失败：{describeRunError(fullTextError ?? '返回的完整正文为空')}
-                      </span>
-                      <button
-                        type="button"
-                        data-review-fulltext-retry="true"
-                        onClick={retryFullText}
-                        className="shrink-0 underline"
-                      >
-                        重试加载全文
-                      </button>
-                    </div>
-                  ) : (
-                    <p
-                      data-review-fulltext-loading="true"
-                      className="mb-3 flex items-center gap-1.5 rounded-lg border border-accent/30 bg-accent-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-accent-ink"
-                    >
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                      正在加载完整正文…
+                  {selected.error === undefined || selected.error === '' ? null : (
+                    <p className="shrink-0 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
+                      失败原因：{describeRunError(selected.error)}
                     </p>
-                  )
-                ) : null}
-                {editMode === 'readable' ? (
-                  <div
-                    data-review-preview="readable"
-                    className="space-y-2 font-body-md text-body-md leading-relaxed text-text-primary"
-                  >
-                    {contentBlocked ? null : displayText === '' ? (
-                      <p className="text-text-muted">这一条还没有可预览的正文。</p>
-                    ) : (
-                      displayText
-                        .split(/\n+/)
-                        .map((paragraph, index) => (
-                          <p
-                            key={`${String(index)}-${paragraph.slice(0, 12)}`}
-                            className="break-words"
-                          >
-                            {paragraph}
-                          </p>
-                        ))
-                    )}
-                    {readOnly || contentBlocked ? null : (
-                      <button
-                        type="button"
-                        data-switch-raw-edit="true"
-                        onClick={() => setEditMode('raw')}
-                        className="font-label-sm text-label-sm text-accent-ink hover:underline"
-                      >
-                        点击任意文本即可就地轻改
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <textarea
-                    data-review-editor="true"
-                    aria-label="条目原文编辑"
-                    rows={14}
-                    value={editedContent}
-                    readOnly={readOnly || contentBlocked}
-                    onChange={(event) => {
-                      if (readOnly || contentBlocked) return;
-                      setEditedContent(event.target.value);
-                    }}
-                    className="min-h-[280px] w-full resize-y rounded-lg border border-border bg-surface-raised px-3 py-2 font-body-md text-body-md leading-relaxed text-text-primary outline-none focus:border-accent focus:ring-2 focus:ring-accent/15"
-                  />
-                )}
+                  )}
 
-                {selected.error === undefined || selected.error === '' ? null : (
-                  <p className="mt-3 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
-                    失败原因：{describeRunError(selected.error)}
-                  </p>
-                )}
+                  <details className="shrink-0 rounded-lg border border-border bg-surface-sunken/50">
+                    <summary className="flex cursor-pointer list-none items-center justify-between px-2.5 py-1.5 font-label-md text-label-md text-text-secondary hover:text-text-primary">
+                      <span>上游条目信息</span>
+                      <Icon name="chevron_right" size={14} />
+                    </summary>
+                    <div className="border-t border-border/60 px-2.5 py-2 font-body-sm text-body-sm text-text-secondary">
+                      {selected.elementId === undefined
+                        ? '这一条没有可追溯的上游条目。'
+                        : '这一条来自上游列表，可在流程画布中查看来源。'}
+                    </div>
+                  </details>
+                </div>
+              </>
+            )}
 
-                <details className="mt-4 rounded-lg border border-border bg-surface-sunken/50">
-                  <summary className="flex cursor-pointer list-none items-center justify-between px-2.5 py-1.5 font-label-md text-label-md text-text-secondary hover:text-text-primary">
-                    <span>上游条目信息</span>
-                    <Icon name="chevron_right" size={14} />
-                  </summary>
-                  <div className="border-t border-border/60 px-2.5 py-2 font-body-sm text-body-sm text-text-secondary">
-                    {selected.elementId === undefined
-                      ? '这一条没有可追溯的上游条目。'
-                      : '这一条来自上游列表，可在流程画布中查看来源。'}
-                  </div>
-                </details>
-              </div>
-            </>
-          )}
-
-          {rejectOpen && !readOnly ? (
-            <div
-              data-reject-panel="true"
-              className="shrink-0 space-y-1.5 border-t border-border bg-warning-soft/30 px-space-lg py-2"
-            >
-              <label className="block font-label-md text-label-md text-text-primary">
-                驳回重跑此条（带纠偏指令）
-              </label>
-              <textarea
-                ref={rejectInputRef}
-                rows={2}
-                aria-label="纠偏指令"
-                data-reject-instruction="true"
-                value={instruction}
-                onChange={(event) => setInstruction(event.target.value)}
-                placeholder="告诉这一步这一条要怎么改，例如：忽略广告评论，只保留真实体验…"
-                className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 font-body-sm text-body-sm text-text-primary outline-none focus:border-accent"
-              />
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  data-confirm-reject="true"
-                  disabled={busy}
-                  onClick={() => void submitReject()}
-                  className="flex h-7 items-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-50"
-                >
-                  确认驳回重跑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRejectOpen(false)}
-                  className="flex h-7 items-center rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          ) : null}
-
-          {/* Bottom streaming action bar */}
-          <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-space-lg py-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                data-release-all-ready="true"
-                disabled={readOnly || releasableReadyCount === 0 || busy || hasPendingRetry}
-                onClick={() => void releaseAllReady()}
-                className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
+            {rejectOpen && !readOnly ? (
+              <div
+                data-reject-panel="true"
+                className="shrink-0 space-y-1.5 border-t border-border bg-warning-soft/30 px-space-lg py-2"
               >
-                放行当前全部已就绪项（{releasableReadyCount} 条）
-              </button>
-              {readyCount - releasableReadyCount > 0 ? (
-                <span
-                  data-batch-blocked-note="true"
-                  className="font-label-sm text-label-sm text-warning-ink"
-                >
-                  {readyCount - releasableReadyCount} 条截断正文未加载，已跳过批量放行
-                </span>
-              ) : null}
-              {(props.approvalPoint ?? !autoRelease) ? (
-                <label
-                  className={`inline-flex select-none items-center gap-1.5 font-label-sm text-label-sm text-text-secondary ${
-                    readOnly ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    data-auto-release-toggle="true"
-                    aria-label="本节点后续新产出自动放行"
-                    checked={autoRelease}
-                    disabled={readOnly || busy || hasPendingRetry}
-                    onChange={(event) => {
-                      if (readOnly || busy || hasPendingRetry) return;
-                      void toggleAutoRelease(event.target.checked);
-                    }}
-                    className="h-3.5 w-3.5"
-                  />
-                  <span>本节点后续新产出自动放行</span>
+                <label className="block font-label-md text-label-md text-text-primary">
+                  驳回重跑此条（带纠偏指令）
                 </label>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="hidden font-label-sm text-label-sm text-text-muted lg:inline">
-                {readOnly ? '只读查看' : '↑/↓ 切换 · Enter 放行并切下一条'}
-              </span>
-              <button
-                type="button"
-                data-exclude-item="true"
-                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
-                onClick={() => void excludeCurrent()}
-                className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft/40 disabled:opacity-50"
-              >
-                剔除此条 (Del)
-              </button>
-              <button
-                type="button"
-                data-reject-item="true"
-                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
-                onClick={openReject}
-                className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
-              >
-                驳回重跑此条 (R)
-              </button>
-              <button
-                type="button"
-                data-adjust-release="true"
-                disabled={
-                  readOnly ||
-                  !selectedApprovable ||
-                  busy ||
-                  hasPendingRetry ||
-                  contentBlocked ||
-                  editedContent === baselineText
-                }
-                onClick={() => void adoptCurrent()}
-                className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                单条微调放行
-              </button>
-              <button
-                type="button"
-                data-adopt-item="true"
-                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry || contentBlocked}
-                onClick={() => void adoptCurrent()}
-                className="flex h-7 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Icon name="check" size={14} />
-                采纳并放行 (Enter)
-              </button>
-            </div>
-          </footer>
-        </section>
-
-        {/* Progress matrix drawer */}
-        {matrixOpen ? (
-          <aside
-            data-progress-matrix="true"
-            aria-label="并发进度矩阵"
-            className="flex w-[400px] shrink-0 flex-col border-l border-border bg-surface"
-          >
-            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-space-lg py-2">
-              <span className="font-title-md text-title-md text-text-primary">并发进度矩阵</span>
-              <div className="flex items-center gap-1.5">
-                {failedCount > 0 ? (
+                <textarea
+                  ref={rejectInputRef}
+                  rows={2}
+                  aria-label="纠偏指令"
+                  data-reject-instruction="true"
+                  value={instruction}
+                  onChange={(event) => setInstruction(event.target.value)}
+                  placeholder="告诉这一步这一条要怎么改，例如：忽略广告评论，只保留真实体验…"
+                  className="w-full rounded-lg border border-border bg-surface px-2.5 py-1.5 font-body-sm text-body-sm text-text-primary outline-none focus:border-accent"
+                />
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    data-matrix-retry-failed="true"
-                    disabled={readOnly || retrying || busy || hasPendingRetry}
-                    onClick={() => void retryFailed()}
-                    className="flex h-6 items-center gap-1 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+                    data-confirm-reject="true"
+                    disabled={busy}
+                    onClick={() => void submitReject()}
+                    className="flex h-7 items-center rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-50"
                   >
-                    <Icon name="refresh" size={12} />
-                    {retrying ? '正在重试失败项…' : '一键仅重试失败项'}
+                    确认驳回重跑
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  aria-label="关闭进度矩阵"
-                  onClick={() => setMatrixOpen(false)}
-                  className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
-                >
-                  <Icon name="close" size={15} />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setRejectOpen(false)}
+                    className="flex h-7 items-center rounded-lg border border-border bg-surface px-2.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                  >
+                    取消
+                  </button>
+                </div>
               </div>
-            </header>
-            <div className="min-h-0 flex-1 overflow-y-auto p-2">
-              <table className="w-full border-collapse text-left">
-                <thead>
-                  <tr className="font-label-sm text-label-sm text-text-secondary">
-                    <th className="px-1.5 py-1">#</th>
-                    <th className="px-1.5 py-1">状态</th>
-                    <th className="px-1.5 py-1">耗时</th>
-                    <th className="px-1.5 py-1">费用/tokens</th>
-                    <th className="px-1.5 py-1">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {items.map((item, index) => {
-                    const state = itemUiState(item);
-                    return (
-                      <tr
-                        key={item.itemKey}
-                        data-matrix-row={item.itemKey}
-                        data-row-state={state}
-                        className="border-t border-border/60 align-top"
-                      >
-                        <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
-                          {index + 1}
-                        </td>
-                        <td className="px-1.5 py-1.5">
-                          <div className="flex flex-col gap-0.5">
-                            <StatePill item={item} />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedKey(item.itemKey);
-                                setMatrixOpen(false);
-                              }}
-                              className="max-w-[120px] truncate text-left font-label-sm text-label-sm text-text-primary hover:underline"
-                              title={itemTitle(item, index)}
-                            >
-                              {itemTitle(item, index)}
-                            </button>
-                            <span className="max-w-[120px] truncate font-label-sm text-label-sm text-text-muted">
-                              {itemPreviewText(item) || '（无预览）'}
-                            </span>
-                          </div>
-                        </td>
-                        <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
-                          {item.durationMs === undefined
-                            ? '—'
-                            : `${(item.durationMs / 1000).toFixed(1)}s`}
-                        </td>
-                        <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
-                          {item.tokens === undefined ? '—' : `${item.tokens.toLocaleString()} tok`}
-                        </td>
-                        <td className="px-1.5 py-1.5">
-                          {state === 'failed' ? (
-                            <button
-                              type="button"
-                              data-matrix-retry={item.itemKey}
-                              title="单条重试"
-                              disabled={
-                                readOnly ||
-                                busy ||
-                                retrying ||
-                                pendingRetryKeys.has(item.itemKey)
-                              }
-                              onClick={() => void retryOne(item.itemKey)}
-                              className="inline-flex h-6 items-center gap-1 rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
-                            >
-                              <Icon name="refresh" size={12} />
-                              重试
-                            </button>
-                          ) : null}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-              {items.length === 0 ? (
-                <p
-                  {...(retrying ? { 'data-review-retrying': 'true' } : {})}
-                  className={`px-2 py-3 font-body-sm text-body-sm ${retrying ? 'text-accent-ink' : 'text-text-muted'}`}
-                >
-                  {retrying ? '正在重试失败项…' : '还没有可展示的进度条目。'}
-                </p>
-              ) : null}
-            </div>
-          </aside>
-        ) : null}
+            ) : null}
+          </section>
+
+          {/* Progress matrix drawer */}
+          {matrixOpen ? (
+            <aside
+              data-progress-matrix="true"
+              aria-label="并发进度矩阵"
+              className="flex w-[400px] shrink-0 flex-col border-l border-border bg-surface"
+            >
+              <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-space-lg py-2">
+                <span className="font-title-md text-title-md text-text-primary">并发进度矩阵</span>
+                <div className="flex items-center gap-1.5">
+                  {failedCount > 0 ? (
+                    <button
+                      type="button"
+                      data-matrix-retry-failed="true"
+                      disabled={readOnly || retrying || busy || hasPendingRetry}
+                      onClick={() => void retryFailed()}
+                      className="flex h-6 items-center gap-1 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+                    >
+                      <Icon name="refresh" size={12} />
+                      {retrying ? '正在重试失败项…' : '一键仅重试失败项'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label="关闭进度矩阵"
+                    onClick={() => setMatrixOpen(false)}
+                    className="flex h-6 w-6 items-center justify-center rounded text-text-secondary hover:bg-surface-sunken"
+                  >
+                    <Icon name="close" size={15} />
+                  </button>
+                </div>
+              </header>
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="font-label-sm text-label-sm text-text-secondary">
+                      <th className="px-1.5 py-1">#</th>
+                      <th className="px-1.5 py-1">状态</th>
+                      <th className="px-1.5 py-1">耗时</th>
+                      <th className="px-1.5 py-1">费用/tokens</th>
+                      <th className="px-1.5 py-1">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item, index) => {
+                      const state = itemUiState(item);
+                      return (
+                        <tr
+                          key={item.itemKey}
+                          data-matrix-row={item.itemKey}
+                          data-row-state={state}
+                          className="border-t border-border/60 align-top"
+                        >
+                          <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
+                            {index + 1}
+                          </td>
+                          <td className="px-1.5 py-1.5">
+                            <div className="flex flex-col gap-0.5">
+                              <StatePill item={item} />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedKey(item.itemKey);
+                                  setMatrixOpen(false);
+                                }}
+                                className="max-w-[120px] truncate text-left font-label-sm text-label-sm text-text-primary hover:underline"
+                                title={itemTitle(item, index)}
+                              >
+                                {itemTitle(item, index)}
+                              </button>
+                              <span className="max-w-[120px] truncate font-label-sm text-label-sm text-text-muted">
+                                {itemPreviewText(item) || '（无预览）'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
+                            {item.durationMs === undefined
+                              ? '—'
+                              : `${(item.durationMs / 1000).toFixed(1)}s`}
+                          </td>
+                          <td className="px-1.5 py-1.5 font-mono-sm text-mono-sm text-text-secondary">
+                            {item.tokens === undefined ? '—' : `${item.tokens.toLocaleString()} tok`}
+                          </td>
+                          <td className="px-1.5 py-1.5">
+                            {state === 'failed' ? (
+                              <button
+                                type="button"
+                                data-matrix-retry={item.itemKey}
+                                title="单条重试"
+                                disabled={
+                                  readOnly ||
+                                  busy ||
+                                  retrying ||
+                                  pendingRetryKeys.has(item.itemKey)
+                                }
+                                onClick={() => void retryOne(item.itemKey)}
+                                className="inline-flex h-6 items-center gap-1 rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+                              >
+                                <Icon name="refresh" size={12} />
+                                重试
+                              </button>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                {items.length === 0 ? (
+                  <p
+                    {...(retrying ? { 'data-review-retrying': 'true' } : {})}
+                    className={`px-2 py-3 font-body-sm text-body-sm ${retrying ? 'text-accent-ink' : 'text-text-muted'}`}
+                  >
+                    {retrying ? '正在重试失败项…' : '还没有可展示的进度条目。'}
+                  </p>
+                ) : null}
+              </div>
+            </aside>
+          ) : null}
+        </div>
       </div>
-    </div>
+    </ReviewSurfaceShell>
   );
 }

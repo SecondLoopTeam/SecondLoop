@@ -2,6 +2,7 @@
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NodeItemsResponse, RunNodeItem } from '../api.js';
 import { getArtifactPreview } from '../api.js';
@@ -312,7 +313,7 @@ describe('BatchReviewConsole interactions', () => {
 
   it('does not treat Enter on interactive controls as adopt, and ignores defaultPrevented shortcuts', async () => {
     const { container, handlers } = mount();
-    const close = container.querySelector('[data-close-console="true"]') as HTMLButtonElement;
+    const close = container.querySelector('[aria-label="关闭"]') as HTMLButtonElement;
     await act(async () => {
       close.focus();
       close.dispatchEvent(
@@ -437,7 +438,7 @@ describe('BatchReviewConsole interactions', () => {
     const { container, handlers } = mount({ readOnly: true });
     expect(container.querySelector('[data-review-readonly="true"]')).not.toBeNull();
     expect(container.textContent).toContain('只读查看');
-    expect(container.querySelector('[data-review-readonly-banner="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-read-only-notice="true"]')).not.toBeNull();
     for (const selector of [
       '[data-adopt-item="true"]',
       '[data-exclude-item="true"]',
@@ -457,9 +458,9 @@ describe('BatchReviewConsole interactions', () => {
     expect(handlers.onItemApproval).not.toHaveBeenCalled();
     expect(handlers.onRetryFailed).not.toHaveBeenCalled();
     // The raw editor is read-only too.
-    click(container, '[data-edit-mode="raw"]');
+    click(container, '[data-artifact-tab="raw"]');
     expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).readOnly,
     ).toBe(true);
   });
 
@@ -573,9 +574,9 @@ describe('BatchReviewConsole interactions', () => {
 
   it('toggles readable layout vs raw editor', () => {
     const { container } = mount();
-    expect(container.querySelector('[data-review-preview="readable"]')).not.toBeNull();
-    click(container, '[data-edit-mode="raw"]');
-    expect(container.querySelector('[data-review-editor="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    click(container, '[data-artifact-tab="raw"]');
+    expect(container.querySelector('[data-artifact-raw-editor="true"]')).not.toBeNull();
   });
   it('locks single-row and matrix retries while batch retry is in flight', async () => {
     let resolveRetry: ((value: { runId: string }) => void) | undefined;
@@ -776,9 +777,9 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     const { container } = mount({ response: truncatedResponse() });
     await flush();
     expect(getArtifactPreviewMock).toHaveBeenCalledWith('art-k1');
-    click(container, '[data-edit-mode="raw"]');
+    click(container, '[data-artifact-tab="raw"]');
     expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).value,
     ).toBe('完整正文甲');
     // Switch away and back: the cached body must not refetch.
     click(container, '[data-review-row="k3"]');
@@ -799,10 +800,10 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     const adjust = container.querySelector('[data-adjust-release="true"]') as HTMLButtonElement;
     expect(adopt.disabled).toBe(true);
     expect(adjust.disabled).toBe(true);
-    click(container, '[data-edit-mode="raw"]');
-    expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
-    ).toBe(true);
+    // P2-1: while the body loads, only the loading banner shows — the shared panel (and its
+    // editable raw tab) is not mounted, so no empty body / empty-string JSON parse error flashes.
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
@@ -811,6 +812,7 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
       resolveBody({ artifactId: 'art-k1', media: 'text', text: '完整正文甲', url: '', sizeBytes: 1 });
       await Promise.resolve();
     });
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
     expect(
       (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -835,9 +837,9 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     click(container, '[data-review-fulltext-retry="true"]');
     await flush();
     expect(container.querySelector('[data-review-fulltext-error="true"]')).toBeNull();
-    click(container, '[data-edit-mode="raw"]');
+    click(container, '[data-artifact-tab="raw"]');
     expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).value,
     ).toBe('完整正文甲');
   });
 
@@ -862,9 +864,9 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
       resolvers['art-k1']?.({ artifactId: 'art-k1', media: 'text', text: '完整正文甲', url: '', sizeBytes: 1 });
       await Promise.resolve();
     });
-    click(container, '[data-edit-mode="raw"]');
+    click(container, '[data-artifact-tab="raw"]');
     expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).value,
     ).toBe('完整正文乙');
   });
 
@@ -878,9 +880,9 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     } as never);
     const { container, root, allProps } = mount({ response: truncatedResponse() });
     await flush();
-    click(container, '[data-edit-mode="raw"]');
+    click(container, '[data-artifact-tab="raw"]');
     const editor = () =>
-      container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement;
+      container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement;
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     await act(async () => {
       setter?.call(editor(), '我的草稿');
@@ -917,10 +919,8 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     expect(
       (container.querySelector('[data-adjust-release="true"]') as HTMLButtonElement).disabled,
     ).toBe(true);
-    click(container, '[data-edit-mode="raw"]');
-    expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
-    ).toBe(true);
+    // P2-1: the blocked state mounts no panel, so there is no raw editor to edit.
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
@@ -941,10 +941,8 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     expect(
       (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
     ).toBe(true);
-    click(container, '[data-edit-mode="raw"]');
-    expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
-    ).toBe(true);
+    // P2-1: no panel is mounted while blocked, so there is no editable surface.
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
   });
 
   it('reuses the in-flight fetch when switching A to B back to A', async () => {
@@ -997,10 +995,8 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     expect(
       (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
     ).toBe(true);
-    click(container, '[data-edit-mode="raw"]');
-    expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
-    ).toBe(true);
+    // P2-1: no panel is mounted while blocked, so there is no editable surface.
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
   });
 
   it('excludes a truncated item whose body is not loaded from batch release', async () => {
@@ -1046,10 +1042,508 @@ describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)
     };
     const { container } = mount({ response });
     await flush();
-    click(container, '[data-edit-mode="raw"]');
-    expect(
-      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
-    ).toBe('');
+    // No panel (hence no raw editor) is mounted while blocked, so a truncated snippet can
+    // never be typed into or submitted.
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
     expect(container.textContent).toContain('缺少产物 ID');
+  });
+});
+
+function singleItemResponse(
+  preview: RunNodeItem['preview'],
+  artifactId?: string,
+): NodeItemsResponse {
+  return {
+    nodeId: 's-comments',
+    autoRelease: false,
+    items: [
+      item({
+        itemKey: 'k1',
+        state: 'awaiting_approval',
+        title: '样本',
+        preview,
+        ...(artifactId === undefined ? {} : { artifactId }),
+      }),
+    ],
+  };
+}
+
+describe('BatchReviewConsole real artifact media + metadata (issue #170 P1-1/P1-2)', () => {
+  afterEach(() => {
+    getArtifactPreviewMock.mockReset();
+  });
+
+  it('renders a real JSON artifact reported as kind:text as a structured table', async () => {
+    // The per-item preview reports every text-like artifact as `kind: 'text'` (routes.ts
+    // itemPreviewOf); the real media only comes from the artifact preview endpoint.
+    const text = '{"items":[{"title":"甲"},{"title":"乙"}]}';
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-json',
+      media: 'json',
+      text,
+      json: JSON.parse(text) as unknown,
+      url: '',
+      sizeBytes: text.length,
+    } as never);
+    const { container } = mount({
+      response: singleItemResponse({ kind: 'text', text }, 'art-json'),
+    });
+    await flush();
+    expect(getArtifactPreviewMock).toHaveBeenCalledWith('art-json');
+    expect(container.querySelector('[data-artifact-content-panel="json"]')).not.toBeNull();
+    expect(container.querySelector('[data-json-table="true"]')).not.toBeNull();
+    expect(container.querySelectorAll('[data-json-table-row]')).toHaveLength(2);
+  });
+
+  it('renders a real Markdown artifact reported as kind:text as rich typesetting', async () => {
+    const text = '# 标题\n\n段落正文';
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-md',
+      media: 'markdown',
+      text,
+      url: '',
+      sizeBytes: text.length,
+    } as never);
+    const { container } = mount({
+      response: singleItemResponse({ kind: 'text', text }, 'art-md'),
+    });
+    await flush();
+    expect(container.querySelector('[data-artifact-content-panel="markdown"]')).not.toBeNull();
+    expect(
+      container.querySelector('[data-artifact-content-panel="markdown"]')?.textContent,
+    ).toContain('标题');
+  });
+
+  it('renders plain text literally', () => {
+    const { container } = mount({
+      response: singleItemResponse({ kind: 'text', text: '第一行\n\n第二行' }),
+    });
+    expect(container.querySelector('[data-plain-text="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('第一行');
+  });
+
+  it('maps mediaUrls/items so a multi-image artifact enters album mode', async () => {
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-img',
+      media: 'image',
+      url: '/storage/a.png',
+      mediaUrls: ['/storage/a.png', '/storage/b.png'],
+      items: [
+        { url: '/storage/a.png', name: 'a.png', mimeType: 'image/png', sizeBytes: 10 },
+        { url: '/storage/b.png', name: 'b.png', mimeType: 'image/png', sizeBytes: 12 },
+      ],
+      sizeBytes: 10,
+    } as never);
+    const { container } = mount({
+      response: singleItemResponse({ kind: 'image', url: '/storage/a.png' }, 'art-img'),
+    });
+    await flush();
+    expect(container.querySelector('[data-artifact-body="image"]')).not.toBeNull();
+    expect(container.querySelector('[data-image-album="true"]')).not.toBeNull();
+    expect(container.querySelectorAll('[data-image-album="true"] button')).toHaveLength(2);
+    expect(buttonByTextLocal(container, '下载')).toBeDefined();
+  });
+
+  it('renders native video and audio players', () => {
+    const video = mount({
+      response: singleItemResponse({ kind: 'video', url: 'https://cdn.test/clip.mp4' }),
+    });
+    expect(video.container.querySelector('video')).not.toBeNull();
+    const audio = mount({
+      response: singleItemResponse({ kind: 'audio', url: 'https://cdn.test/song.mp3' }),
+    });
+    expect(audio.container.querySelector('audio')).not.toBeNull();
+  });
+
+  it('uses mimeType/fileName metadata to inline a same-origin PDF, else a download card', async () => {
+    getArtifactPreviewMock.mockResolvedValueOnce({
+      artifactId: 'art-pdf',
+      media: 'bundle',
+      url: '/files/report.pdf',
+      items: [{ url: '/files/report.pdf', name: 'report.pdf', mimeType: 'application/pdf', sizeBytes: 100 }],
+      sizeBytes: 100,
+    } as never);
+    const pdf = mount({
+      response: singleItemResponse({ kind: 'bundle', url: '/files/report.pdf' }, 'art-pdf'),
+    });
+    await flush();
+    expect(pdf.container.querySelector('[data-artifact-body="file"] iframe')).not.toBeNull();
+
+    getArtifactPreviewMock.mockResolvedValueOnce({
+      artifactId: 'art-zip',
+      media: 'bundle',
+      url: '/files/archive.zip',
+      items: [{ url: '/files/archive.zip', name: 'archive.zip', mimeType: 'application/zip', sizeBytes: 200 }],
+      sizeBytes: 200,
+    } as never);
+    const zip = mount({
+      response: singleItemResponse({ kind: 'bundle', url: '/files/archive.zip' }, 'art-zip'),
+    });
+    await flush();
+    expect(zip.container.querySelector('[data-artifact-body="file"]')).not.toBeNull();
+    expect(zip.container.textContent).toContain('下载文件');
+  });
+
+  it('never re-splits text into paragraphs with split(/\\n+/) in the source', () => {
+    const source = readFileSync('src/shell/BatchReviewConsole.tsx', 'utf8');
+    expect(source).not.toContain('split(/\\n+/)');
+    // The old bespoke <img>/<video> branches are gone too: media is 100% ArtifactContentPanel.
+    expect(source).not.toContain('<img\n');
+    expect(source).not.toContain('<video\n');
+    expect(source).not.toContain('<audio\n');
+    expect(source).toContain('ArtifactContentPanel');
+  });
+});
+
+function buttonByTextLocal(container: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return Array.from(container.querySelectorAll('button')).find(
+    (button) => (button.textContent ?? '').trim() === text,
+  ) as HTMLButtonElement | undefined;
+}
+
+describe('BatchReviewConsole Escape arbitration (issue #170)', () => {
+  it('closes the progress matrix first without closing the console', async () => {
+    const { container, handlers } = mount();
+    click(container, '[data-toggle-matrix="true"]');
+    expect(container.querySelector('[data-progress-matrix="true"]')).not.toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-progress-matrix="true"]')).toBeNull();
+    expect(container.querySelector('[data-batch-review-console="true"]')).not.toBeNull();
+    expect(handlers.onClose).not.toHaveBeenCalled();
+  });
+
+  it('leaves an inline editor on Escape without closing the console', async () => {
+    const { container, handlers } = mount();
+    click(container, '[data-artifact-tab="raw"]');
+    const editor = container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement;
+    expect(editor).not.toBeNull();
+    await act(async () => {
+      editor.focus();
+      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-batch-review-console="true"]')).not.toBeNull();
+    expect(handlers.onClose).not.toHaveBeenCalled();
+  });
+
+  it('closes the console on Escape when no inner layer is open', async () => {
+    const { handlers } = mount();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(handlers.onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BatchReviewConsole per-item loading/error isolation (issue #170 P1-4)', () => {
+  afterEach(() => {
+    getArtifactPreviewMock.mockReset();
+  });
+
+  it('does not leak a previous truncated error/loading into a non-truncated next item', async () => {
+    const resolvers: Record<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }> = {};
+    getArtifactPreviewMock.mockImplementation(
+      (artifactId: string) =>
+        new Promise((resolve, reject) => {
+          resolvers[artifactId] = { resolve, reject };
+        }) as never,
+    );
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({ itemKey: 'k1', state: 'awaiting_approval', title: '甲', artifactId: 'art-k1', preview: { kind: 'text', text: '截断甲', truncated: true } }),
+        item({ itemKey: 'k2', state: 'awaiting_approval', title: '乙', preview: { kind: 'text', text: '完整乙' } }),
+      ],
+    };
+    const { container } = mount({ response });
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).not.toBeNull();
+    click(container, '[data-review-row="k2"]');
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    // A (k1) rejects after we already moved to B: it must not paint over B.
+    await act(async () => {
+      resolvers['art-k1']?.reject(new Error('A failed late'));
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).toBeNull();
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it('does not leak into an already-cached selection either', async () => {
+    const resolvers: Record<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }> = {};
+    getArtifactPreviewMock.mockImplementation(
+      (artifactId: string) =>
+        new Promise((resolve, reject) => {
+          resolvers[artifactId] = { resolve, reject };
+        }) as never,
+    );
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({ itemKey: 'k1', state: 'awaiting_approval', title: '甲', artifactId: 'art-k1', preview: { kind: 'text', text: '截断甲', truncated: true } }),
+        item({ itemKey: 'k2', state: 'awaiting_approval', title: '乙', artifactId: 'art-k2', preview: { kind: 'text', text: '截断乙', truncated: true } }),
+      ],
+    };
+    const { container } = mount({ response });
+    // Visit B (k2) and cache its body so a later visit takes the cached branch.
+    click(container, '[data-review-row="k2"]');
+    await act(async () => {
+      resolvers['art-k2']?.resolve({ artifactId: 'art-k2', media: 'text', text: '完整正文乙', url: '', sizeBytes: 5 });
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    // Back to A (k1) starts its request; then return to the cached B, which invalidates A.
+    click(container, '[data-review-row="k1"]');
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).not.toBeNull();
+    click(container, '[data-review-row="k2"]');
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).toBeNull();
+    await act(async () => {
+      resolvers['art-k1']?.reject(new Error('A failed late'));
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).toBeNull();
+    expect(container.querySelector('[data-review-fulltext-loading="true"]')).toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+});
+
+describe('BatchReviewConsole backdrop-click close (issue #170 P1-3)', () => {
+  function mask(container: HTMLElement): HTMLElement {
+    const shell = container.querySelector('[data-review-surface-shell="true"]') as HTMLElement;
+    return shell.parentElement as HTMLElement;
+  }
+
+  it('closes the console when the mask itself is clicked', () => {
+    const { container, handlers } = mount();
+    act(() => {
+      mask(container).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not close when the dialog content is clicked', () => {
+    const { container, handlers } = mount();
+    const shell = container.querySelector('[data-review-surface-shell="true"]') as HTMLElement;
+    act(() => {
+      shell.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).not.toHaveBeenCalled();
+  });
+
+  it('closes the progress matrix first instead of the console', () => {
+    const { container, handlers } = mount();
+    click(container, '[data-toggle-matrix="true"]');
+    act(() => {
+      mask(container).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-progress-matrix="true"]')).toBeNull();
+    expect(container.querySelector('[data-batch-review-console="true"]')).not.toBeNull();
+    expect(handlers.onClose).not.toHaveBeenCalled();
+  });
+
+  it('protects an inline edit from a stray mask click', () => {
+    const { container, handlers } = mount();
+    click(container, '[data-artifact-tab="raw"]');
+    const editor = container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement;
+    act(() => {
+      editor.focus();
+    });
+    act(() => {
+      mask(container).dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe('BatchReviewConsole retries after an empty truncated body (R2 P1-1)', () => {
+  afterEach(() => {
+    getArtifactPreviewMock.mockReset();
+  });
+
+  it('does not cache an empty truncated body, so retry refetches and recovers to a JSON table', async () => {
+    getArtifactPreviewMock
+      .mockResolvedValueOnce({
+        artifactId: 'art-k1',
+        media: 'json',
+        text: '',
+        url: '',
+        sizeBytes: 0,
+      } as never)
+      .mockResolvedValueOnce({
+        artifactId: 'art-k1',
+        media: 'json',
+        text: '{"items":[{"title":"甲"}]}',
+        json: { items: [{ title: '甲' }] },
+        url: '',
+        sizeBytes: 30,
+      } as never);
+    const { container } = mount({ response: truncatedResponse() });
+    await flush();
+    // The empty body is a failure: error + retry shown, edit/release locked, no panel mounted.
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-review-fulltext-retry="true"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector('[data-adjust-release="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(container.querySelector('[data-artifact-content-panel]')).toBeNull();
+    // Retry must hit the network again — an empty body must never be cached.
+    click(container, '[data-review-fulltext-retry="true"]');
+    await flush();
+    expect(getArtifactPreviewMock).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).toBeNull();
+    expect(container.querySelector('[data-artifact-content-panel="json"]')).not.toBeNull();
+    expect(container.querySelector('[data-json-table="true"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it('retries when the first attempt omits text entirely', async () => {
+    getArtifactPreviewMock
+      .mockResolvedValueOnce({ artifactId: 'art-k1', media: 'json', url: '', sizeBytes: 0 } as never)
+      .mockResolvedValueOnce({
+        artifactId: 'art-k1',
+        media: 'json',
+        text: '{"items":[{"title":"甲"}]}',
+        json: { items: [{ title: '甲' }] },
+        url: '',
+        sizeBytes: 30,
+      } as never);
+    const { container } = mount({ response: truncatedResponse() });
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).not.toBeNull();
+    click(container, '[data-review-fulltext-retry="true"]');
+    await flush();
+    expect(getArtifactPreviewMock).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('[data-json-table="true"]')).not.toBeNull();
+  });
+});
+
+describe('BatchReviewConsole keeps an edit made before metadata arrives (R2 P1-2)', () => {
+  afterEach(() => {
+    getArtifactPreviewMock.mockReset();
+  });
+
+  it('submits adjust with the edited content when metadata lands after the user typed', async () => {
+    let resolveBody: (value: unknown) => void = () => undefined;
+    getArtifactPreviewMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveBody = resolve;
+      }) as never,
+    );
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({
+          itemKey: 'k1',
+          state: 'awaiting_approval',
+          title: '甲',
+          artifactId: 'art-k1',
+          // Non-truncated: the inline text is editable while the metadata request is pending.
+          preview: { kind: 'text', text: '原文' },
+        }),
+      ],
+    };
+    const { container, handlers } = mount({ response });
+    await flush();
+    expect(container.querySelector('[data-artifact-content-panel="text"]')).not.toBeNull();
+    // User edits the raw body before metadata returns.
+    click(container, '[data-artifact-tab="raw"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    await act(async () => {
+      const editor = container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement;
+      setter?.call(editor, '用户改写的正文');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    // Metadata now arrives with the full text — it must NOT reset the draft or editedContent.
+    await act(async () => {
+      resolveBody({
+        artifactId: 'art-k1',
+        media: 'text',
+        text: '完整原文更长的正文',
+        url: '',
+        sizeBytes: 30,
+      });
+      await Promise.resolve();
+    });
+    await flush();
+    expect(
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('用户改写的正文');
+    // Adopting must send adjust with the edit, never a silent adopt that drops it.
+    click(container, '[data-adopt-item="true"]');
+    await flush();
+    expect(handlers.onItemApproval).toHaveBeenCalledWith('k1', {
+      action: 'adjust',
+      editedContent: '用户改写的正文',
+    });
+  });
+});
+
+describe('BatchReviewConsole real mouse-press backdrop sequence (R2 P1-4)', () => {
+  function mask(container: HTMLElement): HTMLElement {
+    const shell = container.querySelector('[data-review-surface-shell="true"]') as HTMLElement;
+    return shell.parentElement as HTMLElement;
+  }
+
+  it('keeps an inline edit when pointerdown/mousedown blurs the editor before the mask click', () => {
+    const { container, handlers } = mount();
+    click(container, '[data-artifact-tab="raw"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const editor = container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement;
+    act(() => {
+      setter?.call(editor, '用户改写草稿');
+      editor.dispatchEvent(new Event('input', { bubbles: true }));
+      editor.focus();
+    });
+    const overlay = mask(container);
+    act(() => {
+      // Real sequence: pointerdown/mousedown arrive while the editor is still focused...
+      overlay.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      overlay.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      // ...the default mousedown action then blurs the editor...
+      editor.blur();
+      // ...and the click arrives with document.activeElement no longer the editor.
+      overlay.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).not.toHaveBeenCalled();
+    expect(
+      (container.querySelector('[data-artifact-raw-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('用户改写草稿');
+  });
+
+  it('still closes on a real mask press when no editor is focused', () => {
+    const { container, handlers } = mount();
+    const overlay = mask(container);
+    act(() => {
+      overlay.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      overlay.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      overlay.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not close when the dialog content is pressed/clicked', () => {
+    const { container, handlers } = mount();
+    const shell = container.querySelector('[data-review-surface-shell="true"]') as HTMLElement;
+    act(() => {
+      shell.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      shell.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onClose).not.toHaveBeenCalled();
   });
 });

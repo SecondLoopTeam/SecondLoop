@@ -1533,11 +1533,14 @@ describe('artifact drawer preview body (WP-B)', () => {
     expect(img?.getAttribute('alt')).toBe('小红书首图文案');
   });
 
-  it('shows exactly one review entry point and never a second full-screen button', () => {
-    const html = render(artifact());
+  it('shows exactly one review entry point and never a second full-screen button', async () => {
+    const container = await mount(<NodeDetailDrawer {...baseProps(artifact())} />);
     // One bottom "展开审校 / 编辑" primary button, and no added top "全屏审校" control.
-    expect(html.split('展开审校 / 编辑').length - 1).toBe(1);
-    expect(html).not.toContain('全屏审校');
+    const entries = Array.from(container.querySelectorAll('button')).filter(
+      (button) => (button.textContent ?? '').trim() === '展开审校 / 编辑',
+    );
+    expect(entries).toHaveLength(1);
+    expect(container.textContent).not.toContain('全屏审校');
   });
 });
 
@@ -1759,5 +1762,35 @@ describe('drawer alignment and interruption entries (Issue #136)', () => {
       />,
     );
     expect(html).toContain('break-words font-body-sm text-body-sm leading-relaxed text-danger-ink');
+  });
+});
+
+describe('artifact 展开查看 / 展开审校 entry (Issue #170)', () => {
+  it('keeps the bottom expand button enabled and clickable in read-only with 展开查看 copy', async () => {
+    const onOpenReview = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(artifact())} readOnly onOpenReview={onOpenReview} />,
+    );
+    const button = buttonByText(container, '展开查看');
+    expect(button).toBeDefined();
+    expect(button?.disabled).toBe(false);
+    expect(button?.getAttribute('title')).toBe('展开查看');
+    act(() => button!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onOpenReview).toHaveBeenCalledWith('art-1');
+    // Every other write control stays disabled in a read-only snapshot.
+    expect(buttonByText(container, '替换文件')?.disabled).toBe(true);
+  });
+
+  it('keeps the 展开审校 / 编辑 copy and fires the callback when editable', async () => {
+    const onOpenReview = vi.fn();
+    const container = await mount(
+      <NodeDetailDrawer {...baseProps(artifact())} onOpenReview={onOpenReview} />,
+    );
+    const button = buttonByText(container, '展开审校 / 编辑');
+    expect(button).toBeDefined();
+    expect(button?.disabled).toBe(false);
+    expect(button?.getAttribute('title')).toBe('展开审校 / 编辑');
+    act(() => button!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onOpenReview).toHaveBeenCalledWith('art-1');
   });
 });

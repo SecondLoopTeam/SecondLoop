@@ -270,8 +270,8 @@ describe('full-screen batch review console + progress matrix', () => {
     expect(console_).toContain('本节点后续新产出自动放行');
     expect(console_).toContain('一键仅重试失败的');
     expect(console_).toContain('查看此条 Agent 实时过程 / 网页接管');
-    expect(console_).toContain('可读排版');
-    expect(console_).toContain('原文编辑');
+    expect(console_).toContain('ArtifactContentPanel');
+    expect(console_).toContain('ArtifactContentModel');
   });
 
   it('handles keyboard shortcuts and guards interactive targets', () => {
