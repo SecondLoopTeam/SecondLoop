@@ -113,10 +113,22 @@ function buttonByText(container: ParentNode, text: string): HTMLButtonElement {
   return match;
 }
 
+function reasoningSelect(container: HTMLElement): HTMLSelectElement {
+  const select = container.querySelector(
+    '[data-reasoning-select="true"]',
+  ) as HTMLSelectElement | null;
+  if (select === null) throw new Error('reasoning select not found');
+  return select;
+}
+
 function tierLabels(container: HTMLElement): string[] {
-  return Array.from(container.querySelectorAll('[data-reasoning-tier]')).map(
-    (button) => button.textContent?.trim() ?? '',
+  return Array.from(reasoningSelect(container).options).map(
+    (option) => option.textContent?.trim() ?? '',
   );
+}
+
+function chooseReasoning(container: HTMLElement, tier: string): void {
+  act(() => setSelectValue(reasoningSelect(container), tier));
 }
 
 function overrideProtocol(container: HTMLElement, protocol: 'openai' | 'anthropic' | 'gemini'): void {
@@ -187,8 +199,7 @@ describe('ModelDrawer · dynamic reasoning tiers', () => {
 
     overrideProtocol(container, 'openai');
     typeModelKey(container, 'gpt-4o');
-    expect(tierLabels(container)).toEqual([]);
-    expect(container.querySelector('[data-reasoning-tiers="true"]')).toBeNull();
+    expect(container.querySelector('[data-reasoning-select="true"]')).toBeNull();
     expect(container.querySelector('[data-reasoning-note="true"]')?.textContent).toContain(
       '该模型不支持思考强度调节',
     );
@@ -233,19 +244,15 @@ describe('ModelDrawer · clamping and submission', () => {
     const { container, onSubmit } = renderDrawer();
     overrideProtocol(container, 'openai');
     typeModelKey(container, 'gpt-5.6-sol');
-    click(container.querySelector('[data-reasoning-tier="max"]'));
-    expect(
-      container.querySelector('[data-reasoning-tier="max"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    chooseReasoning(container, 'max');
+    expect(reasoningSelect(container).value).toBe('max');
 
     overrideProtocol(container, 'anthropic');
     typeModelKey(container, 'claude-opus-4-5');
     expect(container.querySelector('[data-reasoning-clamp-notice="true"]')?.textContent).toBe(
       '所选模型不支持「极限」，已调整为「高」',
     );
-    expect(
-      container.querySelector('[data-reasoning-tier="high"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(reasoningSelect(container).value).toBe('high');
 
     act(() =>
       setInputValue(
@@ -268,18 +275,14 @@ describe('ModelDrawer · clamping and submission', () => {
     const { container, onSubmit } = renderDrawer();
     overrideProtocol(container, 'anthropic');
     typeModelKey(container, 'claude-opus-4-5');
-    click(container.querySelector('[data-reasoning-tier="none"]'));
-    expect(
-      container.querySelector('[data-reasoning-tier="none"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    chooseReasoning(container, 'none');
+    expect(reasoningSelect(container).value).toBe('none');
 
     typeModelKey(container, 'claude-opus-5-6');
     expect(container.querySelector('[data-reasoning-clamp-notice="true"]')?.textContent).toBe(
       '该模型不支持完全关闭思考，已调整为「低」',
     );
-    expect(
-      container.querySelector('[data-reasoning-tier="low"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    expect(reasoningSelect(container).value).toBe('low');
 
     act(() =>
       setInputValue(
@@ -300,7 +303,7 @@ describe('ModelDrawer · clamping and submission', () => {
     const { container, onSubmit } = renderDrawer();
     overrideProtocol(container, 'openai');
     typeModelKey(container, 'gpt-5.6-sol');
-    click(container.querySelector('[data-reasoning-tier="high"]'));
+    chooseReasoning(container, 'high');
     typeModelKey(container, 'gpt-4o');
     act(() =>
       setInputValue(
@@ -324,7 +327,7 @@ describe('ModelDrawer · temperature hint', () => {
     expect(container.textContent).toContain('当前思考档位下将自动省略温度参数');
     expect(container.querySelector('#model-temperature')).not.toBeNull();
 
-    click(container.querySelector('[data-reasoning-tier="none"]'));
+    chooseReasoning(container, 'none');
     expect(container.textContent).toContain('当前思考档位下将自动省略温度参数');
   });
 
@@ -334,10 +337,10 @@ describe('ModelDrawer · temperature hint', () => {
     typeModelKey(container, 'claude-opus-4-5');
     expect(container.textContent).not.toContain('当前思考档位下将自动省略温度参数');
 
-    click(container.querySelector('[data-reasoning-tier="low"]'));
+    chooseReasoning(container, 'low');
     expect(container.textContent).toContain('当前思考档位下将自动省略温度参数');
 
-    click(container.querySelector('[data-reasoning-tier="none"]'));
+    chooseReasoning(container, 'none');
     expect(container.textContent).not.toContain('当前思考档位下将自动省略温度参数');
   });
 
@@ -347,10 +350,56 @@ describe('ModelDrawer · temperature hint', () => {
     typeModelKey(container, 'gpt-5.6-sol');
     expect(container.textContent).not.toContain('当前思考档位下将自动省略温度参数');
 
-    click(container.querySelector('[data-reasoning-tier="high"]'));
+    chooseReasoning(container, 'high');
     expect(container.textContent).toContain('当前思考档位下将自动省略温度参数');
 
-    click(container.querySelector('[data-reasoning-tier="none"]'));
+    chooseReasoning(container, 'none');
     expect(container.textContent).not.toContain('当前思考档位下将自动省略温度参数');
+  });
+});
+
+describe('ModelDrawer · reasoning select semantics', () => {
+  it('associates the 默认思考强度 label with the select and keeps 模型默认 first', () => {
+    const { container } = renderDrawer();
+    const select = reasoningSelect(container);
+    expect(select.id).toBe('model-reasoning');
+    expect(container.querySelector('label[for="model-reasoning"]')?.textContent?.trim()).toBe(
+      '默认思考强度',
+    );
+    expect(Array.from(select.options).map((option) => [option.value, option.textContent?.trim()])).toEqual([
+      ['default', '模型默认'],
+      ['none', '关闭'],
+      ['minimal', '极低'],
+      ['low', '低'],
+      ['medium', '中'],
+      ['high', '高'],
+      ['xhigh', '超高'],
+      ['max', '极限'],
+    ]);
+  });
+
+  it('disables the reasoning select while a submit is in flight', () => {
+    const { container } = renderDrawer({ busy: true });
+    expect(reasoningSelect(container).disabled).toBe(true);
+  });
+
+  it('echoes an existing default and clears it when switched back to 模型默认', () => {
+    const { container, onSubmit } = renderDrawer({
+      mode: 'edit',
+      model: model({
+        modelKey: 'gpt-5.2',
+        displayName: 'GPT-5.2',
+        defaults: { reasoningEffort: 'medium' },
+      }),
+    });
+    expect(reasoningSelect(container).value).toBe('medium');
+
+    chooseReasoning(container, 'default');
+    expect(reasoningSelect(container).value).toBe('default');
+    click(buttonByText(container, '保存修改'));
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    const payload = onSubmit.mock.calls[0]?.[0] as Record<string, any>;
+    expect(payload.defaults).toEqual({});
   });
 });

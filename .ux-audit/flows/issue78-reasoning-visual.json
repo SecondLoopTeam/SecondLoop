@@ -94,55 +94,56 @@
       "name": "gpt56-default",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"default\"]"
+        "visible": "select#model-reasoning:has(option[value=\"default\"])"
       }
     },
     {
       "name": "gpt56-none",
       "action": "assert",
       "expect": {
-        "text": "关闭"
+        "visible": "select#model-reasoning:has(option[value=\"none\"])"
       }
     },
     {
       "name": "gpt56-low",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"low\"]"
+        "visible": "select#model-reasoning:has(option[value=\"low\"])"
       }
     },
     {
       "name": "gpt56-medium",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"medium\"]"
+        "visible": "select#model-reasoning:has(option[value=\"medium\"])"
       }
     },
     {
       "name": "gpt56-high",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"high\"]"
+        "visible": "select#model-reasoning:has(option[value=\"high\"])"
       }
     },
     {
       "name": "gpt56-xhigh",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"xhigh\"]"
+        "visible": "select#model-reasoning:has(option[value=\"xhigh\"])"
       }
     },
     {
       "name": "gpt56-max",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"max\"]"
+        "visible": "select#model-reasoning:has(option[value=\"max\"])"
       }
     },
     {
       "name": "gpt56-select-max",
-      "action": "click",
-      "target": "[data-reasoning-tier=\"max\"]"
+      "action": "select",
+      "target": "select#model-reasoning",
+      "value": "max"
     },
     {
       "name": "gpt56-temp-hint",
@@ -282,13 +283,14 @@
       "name": "opus56-max",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"max\"]"
+        "visible": "select#model-reasoning:has(option[value=\"max\"])"
       }
     },
     {
       "name": "opus56-select-max",
-      "action": "click",
-      "target": "[data-reasoning-tier=\"max\"]"
+      "action": "select",
+      "target": "select#model-reasoning",
+      "value": "max"
     },
     {
       "name": "opus56-temp-always",
@@ -396,14 +398,14 @@
       "name": "opus45-high-pressed",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"high\"][aria-pressed=\"true\"]"
+        "visible": "select#model-reasoning[data-reasoning-select=\"true\"]:has(option[value=\"high\"]:checked)"
       }
     },
     {
       "name": "opus45-none",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"none\"]"
+        "visible": "select#model-reasoning:has(option[value=\"none\"])"
       }
     },
     {
@@ -438,13 +440,14 @@
       "name": "flash-none",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"none\"]"
+        "visible": "select#model-reasoning:has(option[value=\"none\"])"
       }
     },
     {
       "name": "flash-select-none",
-      "action": "click",
-      "target": "[data-reasoning-tier=\"none\"]"
+      "action": "select",
+      "target": "select#model-reasoning",
+      "value": "none"
     },
     {
       "name": "fill-gemini4",
@@ -475,14 +478,14 @@
       "name": "gemini4-low-pressed",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"low\"][aria-pressed=\"true\"]"
+        "visible": "select#model-reasoning[data-reasoning-select=\"true\"]:has(option[value=\"low\"]:checked)"
       }
     },
     {
       "name": "gemini4-xhigh",
       "action": "assert",
       "expect": {
-        "visible": "[data-reasoning-tier=\"xhigh\"]"
+        "visible": "select#model-reasoning:has(option[value=\"xhigh\"])"
       }
     },
     {
