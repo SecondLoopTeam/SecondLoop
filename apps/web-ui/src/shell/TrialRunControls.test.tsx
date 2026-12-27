@@ -88,6 +88,76 @@ describe('TrialRunControls', () => {
     expect(handlers.onChange).toHaveBeenCalledWith({ mode: 'all', n: 5, itemKeys: [] });
   });
 
+  it('closes the hand-pick panel when the selected tier is clicked again', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    function Harness() {
+      const [state, setState] = React.useState<TrialState>(DEFAULT_TRIAL_STATE);
+      return <TrialRunControls state={state} onChange={setState} />;
+    }
+    act(() => root.render(<Harness />));
+    mounted.push({ root, container });
+    click(container, '[data-trial-mode="selected"]');
+    expect(container.querySelector('[data-trial-item-picker="true"]')).not.toBeNull();
+    click(container, '[data-trial-mode="selected"]');
+    expect(container.querySelector('[data-trial-item-picker="true"]')).toBeNull();
+  });
+
+  it('collapses the hand-pick panel when the workflow resets state or enters read-only', () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    const selected: TrialState = { ...DEFAULT_TRIAL_STATE, mode: 'selected', itemKeys: [] };
+    const onChange = vi.fn();
+    act(() => {
+      root.render(
+        <TrialRunControls
+          state={selected}
+          onChange={onChange}
+          itemCandidates={[{ key: 'k1', label: '办公室咖啡推荐' }]}
+        />,
+      );
+    });
+    click(container, '[data-trial-mode="selected"]');
+    expect(container.querySelector('[data-trial-item-picker="true"]')).not.toBeNull();
+    act(() => {
+      root.render(
+        <TrialRunControls
+          state={DEFAULT_TRIAL_STATE}
+          onChange={onChange}
+          itemCandidates={[{ key: 'k1', label: '办公室咖啡推荐' }]}
+        />,
+      );
+    });
+    expect(container.querySelector('[data-trial-item-picker="true"]')).toBeNull();
+
+    act(() => {
+      root.render(
+        <TrialRunControls
+          state={selected}
+          onChange={onChange}
+          itemCandidates={[{ key: 'k1', label: '办公室咖啡推荐' }]}
+        />,
+      );
+    });
+    click(container, '[data-trial-mode="selected"]');
+    expect(container.querySelector('[data-trial-item-picker="true"]')).not.toBeNull();
+    act(() => {
+      root.render(
+        <TrialRunControls
+          state={selected}
+          onChange={onChange}
+          disabled
+          itemCandidates={[{ key: 'k1', label: '办公室咖啡推荐' }]}
+        />,
+      );
+    });
+    expect(container.querySelector('[data-trial-item-picker="true"]')).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('opens the hand-pick list and toggles an item key', () => {
     const { container, handlers } = mount();
     click(container, '[data-trial-mode="selected"]');

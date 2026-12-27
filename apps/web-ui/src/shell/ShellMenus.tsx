@@ -262,9 +262,9 @@ const STATUS_LABEL: Record<string, string> = {
   succeeded: '已完成',
   failed: '失败',
   running: '运行中',
-  queued: '排队中',
+  queued: '等待中',
   aborted: '已中止',
-  waiting_approval: '待拍板',
+  waiting_approval: '待确认',
 };
 
 let runMenuScopeSeq = 0;
@@ -369,7 +369,7 @@ export function RunHistoryMenu(props: RunHistoryMenuProps) {
                   {run.pendingApprovals > 0 &&
                   (run.status === 'waiting_approval' || run.status === 'running' || run.status === 'queued') ? (
                     <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
-                      {run.pendingApprovals} 处待拍板
+                      {run.pendingApprovals} 处待确认
                     </span>
                   ) : null}
                 </div>

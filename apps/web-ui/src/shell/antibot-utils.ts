@@ -468,6 +468,9 @@ export function describeProxyError(error: unknown): string {
       return '该代理已被其他操作修改，请刷新后重试';
     }
     if (error.status === 400 || error.status === 422) {
+      if (error.message.includes('browserMaxConcurrency')) {
+        return '浏览器同时运行上限需要是 1–8 之间的整数；留空或点击「使用部署默认」可跟随部署默认';
+      }
       return error.message === '' ? '提交的代理配置不合法，请检查后重试' : error.message;
     }
     if (error.status === 401 || error.status === 403) {

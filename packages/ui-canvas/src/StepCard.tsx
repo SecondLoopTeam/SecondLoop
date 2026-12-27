@@ -12,8 +12,8 @@ import { fieldGapMessage } from './field-focus-copy.js';
 import { describeRunError, errorLooksLikeModelConfig } from './error-text.js';
 import { stopControlClick } from './card-events.js';
 import {
-  aggregateItemProgress,
   compactProgressSummary,
+  mergeItemProgress,
   progressSegments,
   progressSummary,
 } from './concurrency.js';
@@ -451,9 +451,13 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    * 190px+ bar across the gap into the artifact card next to it; contained here, the card
    * grows and the layout's measured/estimated size grows with it.
    */
-  const itemProgress = aggregateItemProgress(runtime.nodeItems?.[id]);
-  const showItemProgress = itemProgress.total > 0;
-  const compactProgress = showItemProgress ? compactProgressSummary(itemProgress) : undefined;
+  const mergedProgress = mergeItemProgress(runtime.nodeItems?.[id], stream);
+  const itemProgress = mergedProgress.progress;
+  const browserQueueWaiting = mergedProgress.browserQueueWaiting;
+  const showItemProgress = itemProgress.total > 0 || itemProgress.waitingBrowser > 0;
+  const compactProgress = showItemProgress
+    ? compactProgressSummary(itemProgress, mergedProgress.totalKnown)
+    : undefined;
   const concurrency = useNodeConcurrencyBadge(id, runtime.graph, runtime.nodeItems, runtime.readOnly);
   const concurrencyBadge = data.ghost ? null : concurrency.badge;
   // Issue #83 regression: a field-gap warning is a full-width row under the head, so an
@@ -482,18 +486,22 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
             : '待确认';
   const baseStatusLabel =
     status === 'bad'
-      ? '执行失败'
+      ? '失败'
       : status === 'aborted'
         ? '已中止'
         : status === 'busy'
-          ? '运行中'
+          ? browserQueueWaiting
+            ? '排队等浏览器'
+            : '运行中'
           : status === 'waiting'
             ? checkpointLabel
             : status === 'ok'
               ? '已完成'
-              : skillUnavailable
-                ? '技能不可用 · 就绪'
-                : '就绪';
+              : state === 'skipped'
+                ? '已跳过'
+                : skillUnavailable
+                  ? '技能不可用 · 等待中'
+                  : '等待中';
   const visibleStatusLabel =
     status === 'ok' && durationPart !== undefined
       ? `已完成 · ${durationPart}`
@@ -595,6 +603,7 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
     evolutionUnread,
     fieldGap,
     showItemProgress,
+    browserQueueWaiting,
     hasMountedMcp,
     mountedMcpNames.join('|'),
   ]);
@@ -1199,7 +1208,11 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           >
             <p
               data-concurrency-summary="true"
-              title={progressSummary(itemProgress)}
+              title={
+                mergedProgress.totalKnown
+                  ? progressSummary(itemProgress)
+                  : `排队等浏览器 ${String(itemProgress.waitingBrowser)}`
+              }
               className="shrink-0 whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary"
             >
               {compactProgress?.summary}

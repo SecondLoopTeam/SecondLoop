@@ -36,6 +36,7 @@ import type {
   SourceAttachment,
   SourceInput,
   StepEditAppliedPayload,
+  StepNode,
   WorkbenchState,
   WorkflowSummary,
   WorkflowTemplate,
@@ -125,7 +126,6 @@ import {
   exportWorkflow,
   freezeList,
   getArtifactPreview,
-  getNodeEvolutionStatus,
   getNodeItems,
   getProxyOverview,
   getSettings,
@@ -187,7 +187,6 @@ import type {
   ItemApprovalBody,
   NodeItemsResponse,
   RetryFailedItemsResponse,
-  RunNodeEvolutionStatusResponse,
   RunNodeItem,
   SampleTrialResponse,
   RetireSkillVersionClientRequest,
@@ -207,7 +206,7 @@ import {
   trialToFullCacheHint,
 } from './lib/trialScope.js';
 import type { TrialState } from './lib/trialScope.js';
-import { pendingReviewEntry, itemsOf } from './lib/reviewItems.js';
+import { isAwaitingApproval, pendingReviewEntry, itemsOf, sampleLabel } from './lib/reviewItems.js';
 import { frozenListIdsOf } from './lib/frozenLists.js';
 import {
   SAMPLE_TRIAL_MAX_POLLS,
@@ -216,7 +215,6 @@ import {
 } from './lib/sampleTrial.js';
 import { TrialRunControls } from './shell/TrialRunControls.js';
 import { BatchReviewConsole } from './shell/BatchReviewConsole.js';
-import type { HotInheritView } from './shell/NodeConcurrencyPanel.js';
 import { TopBar } from './shell/TopBar.js';
 import { EdgeWarningPanel } from './shell/EdgeWarningPanel.js';
 import { CanvasTopRail } from './shell/CanvasTopRail.js';
@@ -256,6 +254,7 @@ import {
 } from './shell/proposal-status.js';
 import { NodeDetailDrawer } from './shell/NodeDetailDrawer.js';
 import type { DrawerTab } from './shell/NodeDetailDrawer.js';
+import { isApprovalPoint } from './shell/node-detail-helpers.js';
 import { buildStepModelBadges } from './shell/model-badge/catalog.js';
 import { loadModelCatalogAndPreflight } from './shell/model-replace-dialog/loader.js';
 import type { RunModelPreflightSource } from './shell/model-replace-dialog/model-preflight.js';
@@ -431,9 +430,9 @@ const RUN_STATUS_LABELS: Record<string, string> = {
   succeeded: '已完成',
   failed: '失败',
   running: '运行中',
-  queued: '排队中',
+  queued: '等待中',
   aborted: '已中止',
-  waiting_approval: '待拍板',
+  waiting_approval: '待确认',
 };
 
 /** Long enough to swallow a burst of keystrokes, short enough to feel saved. */
@@ -1359,12 +1358,9 @@ export function App() {
   /** Runs started with a narrowing trial scope, so their artifacts carry 「试跑预览」. */
   const [trialRunIds, setTrialRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [itemsByNode, setItemsByNode] = useState<Record<string, NodeItemsResponse>>({});
+  const [itemsResponseRunId, setItemsResponseRunId] = useState<string | null>(null);
   const [itemsLoading, setItemsLoading] = useState<Record<string, boolean>>({});
   const [itemsError, setItemsError] = useState<Record<string, string | null>>({});
-  /** WP-B4 hot-inheritance status per concurrent step; null/absent simply hides the bar. */
-  const [evolutionStatusByNode, setEvolutionStatusByNode] = useState<
-    Record<string, RunNodeEvolutionStatusResponse | null>
-  >({});
   const [reviewConsoleNodeId, setReviewConsoleNodeId] = useState<string | null>(null);
   /** Per-card freeze in flight, keyed by artifact node id, so only that card shows 冻结中. */
   const [freezingNodeId, setFreezingNodeId] = useState<string | null>(null);
@@ -1711,6 +1707,7 @@ export function App() {
       );
     }
     if (switching) setRuns([]);
+    if (switching || leavingNewDraft) setTrialState(DEFAULT_TRIAL_STATE);
     activeGraphIdRef.current = graphId;
     setActiveGraphId(graphId);
     if (switching || leavingNewDraft) {
@@ -3154,6 +3151,7 @@ export function App() {
               if (selectedRunIdRef.current !== runIdForRequest) return;
               if (itemsLatestRequestRef.current[key] !== seq) return;
               setItemsByNode((current) => ({ ...current, [id]: result }));
+              setItemsResponseRunId(runIdForRequest);
               setItemsError((current) => ({ ...current, [id]: null }));
             } catch (cause) {
               if (itemsSelectionGenRef.current !== requestGeneration) return;
@@ -3230,7 +3228,10 @@ export function App() {
         event.kind === 'checkpoint_resolved' ||
         event.kind === 'node_failed' ||
         event.kind === 'node_aborted' ||
-        event.kind === 'node_skipped'
+        event.kind === 'node_skipped' ||
+        event.kind === 'browser_queue_waiting' ||
+        event.kind === 'browser_queue_acquired' ||
+        event.kind === 'browser_queue_abandoned'
       ) {
         counts.structural += 1;
       }
@@ -3260,6 +3261,7 @@ export function App() {
         itemsDelayedRefreshTimerRef.current = null;
       }
       setItemsByNode({});
+      setItemsResponseRunId(null);
       setItemsError({});
     }
     if (lastItemsSelectionKeyRef.current !== itemsSelectionKey) {
@@ -3315,38 +3317,6 @@ export function App() {
     [],
   );
 
-  const reloadEvolutionStatus = useCallback(async (): Promise<void> => {
-    const targetRunId = selectedRunIdRef.current;
-    if (targetRunId === null) return;
-    const ids = laneStepIds;
-    if (ids.length === 0) return;
-    await Promise.all(
-      ids.map(async (id) => {
-        try {
-          const status = await getNodeEvolutionStatus(targetRunId, id);
-          if (selectedRunIdRef.current !== targetRunId) return;
-          setEvolutionStatusByNode((current) => ({ ...current, [id]: status }));
-        } catch {
-          // Failure-tolerant: a 404 (no guarantees for this run) or transient error just
-          // hides the hot-inheritance bar; it must never block the drawer.
-          if (selectedRunIdRef.current !== targetRunId) return;
-          setEvolutionStatusByNode((current) => ({ ...current, [id]: null }));
-        }
-      }),
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [laneStepKey]);
-
-  useEffect(() => {
-    setEvolutionStatusByNode({});
-    if (selectedRunId === null || laneStepKey === '') return;
-    void reloadEvolutionStatus();
-    // B4's status line moves while a run is on: queued items absorb a new variant and the
-    // single-writer claim flips, so re-read on the same gentle cadence as the runs poll.
-    const timer = setInterval(() => void reloadEvolutionStatus(), RUNS_POLL_MS);
-    return () => clearInterval(timer);
-  }, [selectedRunId, laneStepKey, run?.status, reloadEvolutionStatus]);
-
   /** The aggregate 「1 处待拍板（待审 12/20）」 entry, across every concurrent step. */
   const reviewItems = useMemo(() => {
     const all = laneStepIds.flatMap((id) => itemsOf(itemsByNode[id]));
@@ -3354,59 +3324,14 @@ export function App() {
   }, [itemsByNode, laneStepIds]);
   const pendingReview = useMemo(() => pendingReviewEntry(reviewItems), [reviewItems]);
   const defaultReviewNodeId = useMemo(() => {
-    const withPending = laneStepIds.find((id) => {
-      const items = itemsOf(itemsByNode[id]);
-      return items.some((item) => {
-        const state = item.state.toLowerCase();
-        return (
-          state === 'pending' ||
-          state === 'reviewing' ||
-          state === 'takeover' ||
-          state === 'pending_takeover' ||
-          state === 'waiting_takeover' ||
-          state === 'needs_takeover' ||
-          state === 'failed'
-        );
-      });
-    });
-    return withPending ?? laneStepIds[0] ?? null;
+    const withAwaiting = laneStepIds.find((id) =>
+      itemsOf(itemsByNode[id]).some(isAwaitingApproval),
+    );
+    const withFailed = laneStepIds.find((id) =>
+      itemsOf(itemsByNode[id]).some((item) => item.state.toLowerCase() === 'failed'),
+    );
+    return withAwaiting ?? withFailed ?? laneStepIds[0] ?? null;
   }, [itemsByNode, laneStepIds]);
-
-  /**
-   * Hot-inheritance status per concurrent step, from B4's `evolution-status` endpoint.
-   *
-   * `applied.variantHash` is an opaque hash, while the drawer prints a short version label;
-   * a hash already shaped like `v2` is used verbatim, otherwise the applied revision gives
-   * the operator a stable `vN`. Absent/zero status hides the bar.
-   */
-  const hotInheritByNode = useMemo<Record<string, HotInheritView>>(() => {
-    const out: Record<string, HotInheritView> = {};
-    for (const stepId of laneStepIds) {
-      const status = evolutionStatusByNode[stepId];
-      if (status === null || status === undefined) continue;
-      if (status.applied === null && status.pendingAbsorbCount === 0 && !status.running) continue;
-      const items = itemsOf(itemsByNode[stepId]);
-      const hash = status.applied?.variantHash;
-      const version =
-        hash === undefined
-          ? undefined
-          : /^v\d+$/u.test(hash)
-            ? hash
-            : (status.applied?.appliedRevision ?? 0) > 0
-              ? `v${String(status.applied?.appliedRevision)}`
-              : `v${hash.slice(0, 4)}`;
-      out[stepId] = {
-        ...(version === undefined ? {} : { appliedVersion: version }),
-        pendingCount: status.pendingAbsorbCount,
-        running: status.running,
-        runningOldCount: items.filter((item) => item.state.toLowerCase() === 'running').length,
-        queuedCount: items.filter(
-          (item) => item.state.toLowerCase() === 'pending' || item.state.toLowerCase() === 'queued',
-        ).length,
-      };
-    }
-    return out;
-  }, [evolutionStatusByNode, itemsByNode, laneStepIds]);
 
   /**
    * The list artifacts a freeze action can target, with their labels.
@@ -3454,7 +3379,7 @@ export function App() {
     () =>
       reviewItems.map((item, index) => ({
         key: item.itemKey,
-        label: item.title ?? `#${String(item.elementId ?? index + 1)}`,
+        label: sampleLabel(item, index),
       })),
     [reviewItems],
   );
@@ -4383,6 +4308,7 @@ export function App() {
 
   const handleItemApproval = useCallback(
     async (nodeId: string, itemKey: string, body: ItemApprovalBody): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
       await submitItemApproval(targetRunId, nodeId, itemKey, body);
@@ -4396,6 +4322,7 @@ export function App() {
       nodeId: string,
       body: { action: 'adopt' | 'exclude'; itemKeys?: string[] },
     ): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
       await submitBatchApproval(targetRunId, nodeId, body);
@@ -4406,6 +4333,7 @@ export function App() {
 
   const handleSetAutoRelease = useCallback(
     async (nodeId: string, enabled: boolean): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
       await putAutoRelease(targetRunId, nodeId, enabled);
@@ -4422,21 +4350,31 @@ export function App() {
       if (viewingSnapshotRef.current) return null;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return null;
+      const scope = captureDraftScope();
       const result = await retryFailedItems(targetRunId, nodeId, itemKeys);
+      // Re-check after the await: switching workflow, switching runs or entering a history
+      // snapshot must not jump back to a stale child run (Issue #159 R1).
+      if (viewingSnapshotRef.current) return null;
+      if (selectedRunIdRef.current !== targetRunId) return null;
+      if (scope !== null && !isDraftScopeCurrent(scope)) return null;
       // B3 starts a fresh child run for the retried items; follow it so the operator sees
       // the retry progress. Its item effect re-reads the child's list on the new run id.
-      if (result.runId !== '') setSelectedRunId(result.runId);
+      // Validate the child run id before switching: an empty or whitespace id must not clear the
+      // current selection (Issue #159 R2 P2-5).
+      const childRunId = typeof result.runId === 'string' ? result.runId.trim() : '';
+      if (childRunId !== '') setSelectedRunId(childRunId);
       else await reloadNodeItems(nodeId);
       return result;
     },
-    [reloadNodeItems],
+    [captureDraftScope, isDraftScopeCurrent, reloadNodeItems],
   );
 
   const handleSampleTrial = useCallback(
     async (
       nodeId: string,
-      body: { itemKey?: string; elementId?: string },
+      body: { itemKey?: string; elementId?: string; patch?: Partial<StepNode> },
     ): Promise<SampleTrialResponse | null> => {
+      if (viewingSnapshotRef.current) return null;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null || body.itemKey === undefined) return null;
       const itemKey = body.itemKey;
@@ -4445,7 +4383,10 @@ export function App() {
       // runs, and shows the step's own error or the produced preview when it settles. There is
       // no "it was created, therefore it worked" shortcut and no fixed timeout that could
       // turn a still-running trial into a success.
-      const started = await sampleTrial(targetRunId, nodeId, { itemKey });
+      const started = await sampleTrial(targetRunId, nodeId, {
+        itemKey,
+        ...(body.patch === undefined ? {} : { patch: body.patch }),
+      });
       if (started.after !== undefined || started.preview !== undefined) return started;
       if (started.runId === undefined) return started;
       const childRunId = started.runId;
@@ -4525,6 +4466,7 @@ export function App() {
 
   const handleFreezeList = useCallback(
     async (nodeId: string): Promise<void> => {
+      if (viewingSnapshotRef.current) return;
       const targetRunId = selectedRunIdRef.current;
       if (targetRunId === null) return;
       const scope = captureDraftScope();
@@ -6851,9 +6793,9 @@ export function App() {
     setSnapshotVersion(null);
     setFrozenLists({});
     setItemsByNode({});
+    setItemsResponseRunId(null);
     setItemsLoading({});
     setItemsError({});
-    setEvolutionStatusByNode({});
     setCompletionToast(null);
     setPreflight(null);
     setAccountPreflight(null);
@@ -8140,6 +8082,12 @@ export function App() {
             typeof payload['checkpointKind'] === 'string' ? payload['checkpointKind'] : undefined,
           nodeId: typeof payload['nodeId'] === 'string' ? payload['nodeId'] : event.nodeId,
           attempt: typeof payload['attempt'] === 'number' ? payload['attempt'] : event.attempt,
+          itemKey:
+            typeof event.itemKey === 'string' && event.itemKey !== ''
+              ? event.itemKey
+              : typeof payload['itemKey'] === 'string' && payload['itemKey'] !== ''
+                ? payload['itemKey']
+                : undefined,
         };
       });
 
@@ -8149,6 +8097,7 @@ export function App() {
     const matchesResolved = (entry: PendingApproval): boolean =>
       resolutions.some((resolution) => approvalMatchesResolution(entry, resolution));
     for (const resolution of resolutions) {
+      if (resolution.itemKey !== undefined) continue;
       if (resolution.checkpointId !== undefined) {
         resolvedCheckpointsRef.current.add(resolution.checkpointId);
       }
@@ -9594,6 +9543,7 @@ export function App() {
               onChange={setTrialState}
               onSwitchToFull={handleTrialToFull}
               itemCandidates={trialItemCandidates}
+              disabled={viewingSnapshot}
             />
           )
         }
@@ -10385,7 +10335,6 @@ export function App() {
             itemsByNode={itemsByNode}
             itemsLoading={itemsLoading}
             itemsError={itemsError}
-            hotInheritByNode={hotInheritByNode}
             onItemApproval={handleItemApproval}
             onSampleTrial={handleSampleTrial}
             onSetLineage={handleSetLineage}
@@ -10552,18 +10501,30 @@ export function App() {
       {reviewConsoleNodeId === null
         ? null
         : (() => {
-            const consoleNode = (displayGraph ?? graph)?.nodes.find(
+            const consoleGraph = displayGraph ?? graph;
+            const consoleNode = consoleGraph?.nodes.find(
               (candidate) => candidate.id === reviewConsoleNodeId,
             );
+            const consoleApprovalPoint =
+              consoleGraph === null || consoleGraph === undefined
+                ? false
+                : isApprovalPoint(consoleGraph, reviewConsoleNodeId);
             return (
               <BatchReviewConsole
                 nodeId={reviewConsoleNodeId}
                 nodeLabel={consoleNode?.label ?? '并发步骤'}
                 runId={selectedRunId}
-                response={itemsByNode[reviewConsoleNodeId]}
+                response={
+                  itemsResponseRunId === selectedRunId
+                    ? itemsByNode[reviewConsoleNodeId]
+                    : undefined
+                }
+                responseRunId={itemsResponseRunId}
                 loading={itemsLoading[reviewConsoleNodeId] === true}
                 error={itemsError[reviewConsoleNodeId] ?? null}
                 runStatus={run?.status ?? null}
+                readOnly={viewingSnapshot}
+                approvalPoint={consoleApprovalPoint}
                 onClose={() => setReviewConsoleNodeId(null)}
                 onReload={() => void reloadNodeItems(reviewConsoleNodeId)}
                 onItemApproval={(itemKey, body) =>
@@ -11128,12 +11089,16 @@ interface CheckpointResolution {
   checkpointKind?: string;
   nodeId: string;
   attempt: number;
+  itemKey?: string;
 }
 
 function approvalMatchesResolution(
   entry: PendingApproval,
   resolution: CheckpointResolution,
 ): boolean {
+  // An item-scoped resolve belongs to one concurrent item and must never close the parent
+  // step-level approval dialog (Issue #159).
+  if (resolution.itemKey !== undefined) return false;
   if (resolution.checkpointId !== undefined && entry.checkpointId !== undefined) {
     return entry.checkpointId === resolution.checkpointId;
   }

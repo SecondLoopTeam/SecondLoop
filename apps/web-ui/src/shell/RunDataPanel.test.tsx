@@ -300,7 +300,7 @@ describe('RunDataPanel expanded', () => {
     expect(container.textContent).toContain('本次还没有运行数据');
   });
 
-  it('paints the 缓存 and 待拍板 pills with the accessible ink tokens', async () => {
+  it('paints the 缓存 and 待确认 pills with the accessible ink tokens', async () => {
     // Both pills are 10px on a soft ground. `text-accent` measured 3.99:1 and
     // `text-warning` 4.02:1 there in the light theme, so each moved onto its `-ink` twin.
     const container = await mount(
@@ -326,7 +326,7 @@ describe('RunDataPanel expanded', () => {
     expect(cache?.className).toContain('text-accent-ink');
     expect(cache?.className).not.toMatch(/text-accent(?!-ink)/);
 
-    const waiting = pill('s-publish', '待拍板');
+    const waiting = pill('s-publish', '待确认');
     expect(waiting?.className).toContain('text-warning-ink');
     expect(waiting?.className).not.toMatch(/text-warning(?!-ink)/);
   });

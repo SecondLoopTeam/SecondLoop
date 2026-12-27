@@ -7,6 +7,7 @@ import type {
   ProxyPoolView,
   ProxyRuleView,
 } from '@secondloop/core';
+import { ApiRequestError } from '@secondloop/ui-canvas';
 import type { ProxyOverviewResponse } from '../api.js';
 
 /**
@@ -43,7 +44,7 @@ vi.mock('../api.js', async (importOriginal) => {
 
 import { AntiBotSettings } from './AntiBotSettings.js';
 import { SettingsCenter } from './SettingsCenter.js';
-import { describeTestFailure, toPreflightProxyInput } from './antibot-utils.js';
+import { describeProxyError, describeTestFailure, toPreflightProxyInput } from './antibot-utils.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -310,6 +311,139 @@ describe('网络代理与反爬 · 全局策略栏', () => {
     expect(h.putProxySettings).toHaveBeenCalledWith({ headfulModeAck: true });
     expect(badge()).toBe('on');
     expect(container.textContent).toContain('已开启');
+  });
+
+  it('saves the global browser concurrency limit 1-8 and rejects out-of-range input', async () => {
+    h.putProxySettings.mockResolvedValueOnce({
+      ...overviewFixture().settings,
+      browserMaxConcurrency: 5,
+      effectiveBrowserMaxConcurrency: 5,
+      browserMaxConcurrencyMin: 1,
+      browserMaxConcurrencyMax: 8,
+      estimatedMemoryMbPerWindow: 320,
+    });
+    const container = await mountSection();
+    expect(container.textContent).toContain('浏览器同时运行上限');
+    expect(container.textContent).toContain('当前生效：2 个并发窗口');
+    const input = container.querySelector(
+      '[data-browser-max-concurrency-input="true"]',
+    ) as HTMLInputElement;
+    expect(input).not.toBeNull();
+    setValue(input, '5');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledWith({ browserMaxConcurrency: 5 });
+
+    setValue(input, '9');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('1–8');
+  });
+
+  it('rolls back the concurrency draft and maps backend validation errors to plain Chinese', async () => {
+    const initial = {
+      ...overviewFixture().settings,
+      browserMaxConcurrency: 4,
+      effectiveBrowserMaxConcurrency: 4,
+      browserMaxConcurrencyMin: 1,
+      browserMaxConcurrencyMax: 8,
+    };
+    h.getProxyOverview.mockResolvedValue(overviewFixture({ settings: initial }));
+    h.putProxySettings.mockRejectedValueOnce(
+      new ApiRequestError(400, { error: 'browserMaxConcurrency 必须是 1-8 的整数或 null' }),
+    );
+    const container = await mountSection();
+    const input = container.querySelector(
+      '[data-browser-max-concurrency-input="true"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('4');
+    setValue(input, '5');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledWith({ browserMaxConcurrency: 5 });
+    expect(input.value).toBe('4');
+    expect(container.textContent).toContain('浏览器同时运行上限需要是 1–8 之间的整数');
+    expect(container.textContent).not.toContain('browserMaxConcurrency');
+    expect(container.textContent).not.toContain('null');
+  });
+
+  it('restores the deployment default with null and shows the dynamic effective value', async () => {
+    const initial = {
+      ...overviewFixture().settings,
+      browserMaxConcurrency: 5,
+      effectiveBrowserMaxConcurrency: 5,
+      browserMaxConcurrencyMin: 1,
+      browserMaxConcurrencyMax: 8,
+      estimatedMemoryMbPerWindow: 320,
+    };
+    h.getProxyOverview.mockResolvedValue(overviewFixture({ settings: initial }));
+    h.putProxySettings.mockResolvedValueOnce({
+      ...initial,
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 6,
+    });
+    const container = await mountSection();
+    expect(container.textContent).toContain('当前生效：5 个并发窗口');
+    expect(container.textContent).not.toContain('默认 2 个');
+    const reset = container.querySelector(
+      '[data-browser-max-concurrency-reset="true"]',
+    ) as HTMLButtonElement;
+    expect(reset).not.toBeNull();
+    await act(async () => {
+      reset.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledWith({ browserMaxConcurrency: null });
+    const input = container.querySelector(
+      '[data-browser-max-concurrency-input="true"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(container.textContent).toContain('部署默认');
+    expect(container.textContent).toContain('当前生效：6 个并发窗口');
+    expect(container.textContent).not.toContain('默认 2 个');
+    const message = describeProxyError(
+      new ApiRequestError(400, { error: 'browserMaxConcurrency 必须是 1-8 的整数或 null' }),
+    );
+    expect(message).toContain('浏览器同时运行上限');
+    expect(message).not.toContain('browserMaxConcurrency');
+    expect(message).not.toContain('null');
+  });
+
+  it('persists null when an existing override is cleared and blurred', async () => {
+    const initial = {
+      ...overviewFixture().settings,
+      browserMaxConcurrency: 5,
+      effectiveBrowserMaxConcurrency: 5,
+      browserMaxConcurrencyMin: 1,
+      browserMaxConcurrencyMax: 8,
+    };
+    h.getProxyOverview.mockResolvedValue(overviewFixture({ settings: initial }));
+    h.putProxySettings.mockResolvedValueOnce({
+      ...initial,
+      browserMaxConcurrency: null,
+      effectiveBrowserMaxConcurrency: 3,
+    });
+    const container = await mountSection();
+    const input = container.querySelector(
+      '[data-browser-max-concurrency-input="true"]',
+    ) as HTMLInputElement;
+    expect(input.value).toBe('5');
+    setValue(input, '');
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledWith({ browserMaxConcurrency: null });
+    expect(input.value).toBe('');
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('当前生效：3 个并发窗口');
   });
 
   it('rolls the stealth switch back with a Chinese error when the PUT fails', async () => {

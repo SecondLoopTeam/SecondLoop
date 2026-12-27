@@ -169,8 +169,8 @@ describe('run data panel pill classes', () => {
         expect(line, name).not.toMatch(/text-warning(?!-ink)/);
       }
     }
-    expect(panel).toContain('待拍板');
-    expect(shellMenus).toContain('处待拍板');
+    expect(panel).toContain('待确认');
+    expect(shellMenus).toContain('处待确认');
   });
 
   it.each([

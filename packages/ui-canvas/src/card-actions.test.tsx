@@ -459,7 +459,7 @@ describe('artifact busy state', () => {
       }),
     );
     expect(running).toContain('data-busy="true"');
-    expect(running).toContain('生成中…');
+    expect(running).toContain('运行中…');
     expect(running).toContain('animate-spin');
 
     const queued = render(
@@ -476,7 +476,7 @@ describe('artifact busy state', () => {
   it('stays idle when there is no run at all', () => {
     const idle = render(React.createElement(ArtifactCard, props(artifactData())), runtime('detail'));
     expect(idle).not.toContain('data-busy="true"');
-    expect(idle).not.toContain('生成中…');
+    expect(idle).not.toContain('运行中…');
   });
 });
 

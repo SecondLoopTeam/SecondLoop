@@ -207,13 +207,13 @@ describe('StepCard in-card concurrency progress', () => {
     // The visible row is a compact single-line summary; the full five-count breakdown lives
     // in its hover title.
     expect(html).toContain('data-concurrency-summary="true"');
-    expect(html).toContain('>进行中 4/20<');
-    expect(html).toContain('title="共20 · 进行中4 · 成功13 · 失败2 · 待接管1"');
+    expect(html).toContain('>运行中 4/20<');
+    expect(html).toContain('title="共20 · 等待中0 · 排队等浏览器0 · 运行中4 · 待确认1 · 已完成13 · 失败2 · 已跳过0"');
     // Exception chips appear only when there is something to act on.
     expect(html).toContain('data-concurrency-alert="failed"');
     expect(html).toContain('>失败 2<');
     expect(html).toContain('data-concurrency-alert="takeover"');
-    expect(html).toContain('>待接管 1<');
+    expect(html).toContain('>待确认 1<');
     // Segments are percentages of the total, drawn inside the card.
     expect(html).toContain('width:65%');
     // The ×<count> badge now rides the progress summary row, with failure/takeover dots.
@@ -241,7 +241,7 @@ describe('StepCard in-card concurrency progress', () => {
     expect(summaryTag).toContain('shrink-0');
     expect(summaryTag).toContain('whitespace-nowrap');
     expect(summaryTag).not.toContain('truncate');
-    expect(html).toContain('>进行中 4/20<');
+    expect(html).toContain('>运行中 4/20<');
 
     // Summary + ×20 stay together in the primary row; the two exception chips occupy their
     // own row so they can never squeeze the summary below readability.
@@ -255,7 +255,7 @@ describe('StepCard in-card concurrency progress', () => {
     const alertsRow =
       /data-concurrency-alerts="true"[\s\S]*?<\/div>/u.exec(html)?.[0] ?? '';
     expect(alertsRow).toContain('>失败 2<');
-    expect(alertsRow).toContain('>待接管 1<');
+    expect(alertsRow).toContain('>待确认 1<');
   });
 
   it('shows a completed compact summary and zero failure/takeover noise when all items passed', () => {
@@ -266,10 +266,10 @@ describe('StepCard in-card concurrency progress', () => {
       }),
     );
     expect(html).toContain('>已完成 1/1<');
-    expect(html).toContain('title="共1 · 进行中0 · 成功1 · 失败0 · 待接管0"');
+    expect(html).toContain('title="共1 · 等待中0 · 排队等浏览器0 · 运行中0 · 待确认0 · 已完成1 · 失败0 · 已跳过0"');
     expect(html).not.toContain('data-concurrency-alert');
     expect(html).not.toContain('>失败 0<');
-    expect(html).not.toContain('>待接管 0<');
+    expect(html).not.toContain('>待确认 0<');
   });
 
   it('renders no progress line for a step without items', () => {
@@ -385,5 +385,97 @@ describe('node size reserves the in-card progress line', () => {
     const running = estimateNodeSize(node, { state: 'running' });
     const runningWithProgress = estimateNodeSize(node, { state: 'running', itemProgress: true });
     expect(runningWithProgress.height - running.height).toBeGreaterThan(0);
+  });
+});
+
+
+describe('StepCard browser queue merge by itemKey (Issue #159 R1)', () => {
+  it('merges SSE waiting over GET running without double-counting, and acquired clears stale GET wait', () => {
+    const base = runtime({
+      graph: concurrencyGraph(),
+      nodeItems: {
+        n1: [
+          { itemKey: 'e1', state: 'running' },
+          { itemKey: 'e2', state: 'queued' },
+        ],
+      } as never,
+    });
+    const rt = {
+      ...base,
+      runtimes: { n1: { state: 'running', attempt: 1, branchCandidates: [] } },
+      streams: {
+        n1: {
+          attempt: 1,
+          text: '',
+          tools: [],
+          waiting: false,
+          lastSeq: 0,
+          fromCache: false,
+          edited: false,
+          itemBrowserQueue: { e1: { waiting: true, waitingAhead: 1 }, e2: { waiting: false } },
+        },
+      },
+    } as unknown as CanvasRuntimeValue;
+    const html = render(rt);
+    expect(html).toContain('data-concurrency-summary="true"');
+    expect(html).toContain('>排队等浏览器 1/2<');
+    expect(html).not.toContain('>运行中 1/2<');
+
+    const acquired = {
+      ...rt,
+      streams: {
+        n1: {
+          ...rt.streams.n1!,
+          itemBrowserQueue: { e1: { waiting: false }, e2: { waiting: false } },
+        },
+      },
+    } as unknown as CanvasRuntimeValue;
+    const acquiredHtml = render(acquired);
+    expect(acquiredHtml).toContain('>运行中 1/2<');
+    expect(acquiredHtml).toContain('title="共2 · 等待中1 · 排队等浏览器0 · 运行中1 · 待确认0 · 已完成0 · 失败0 · 已跳过0"');
+  });
+
+  it('shows node-level queue as status only and never renders a 1/0 fraction when total is unknown', () => {
+    const base = runtime({ graph: concurrencyGraph(), nodeItems: {} });
+    const nodeOnly = {
+      ...base,
+      runtimes: { n1: { state: 'running', attempt: 1, branchCandidates: [] } },
+      streams: {
+        n1: {
+          attempt: 1,
+          text: '',
+          tools: [],
+          waiting: false,
+          lastSeq: 0,
+          fromCache: false,
+          edited: false,
+          browserWaiting: true,
+        },
+      },
+    } as unknown as CanvasRuntimeValue;
+    const nodeHtml = render(nodeOnly);
+    expect(nodeHtml).not.toContain('1/0');
+    expect(nodeHtml).not.toContain('data-concurrency-progress="n1"');
+    expect(nodeHtml).toContain('排队等浏览器');
+
+    const itemOnly = {
+      ...base,
+      runtimes: { n1: { state: 'running', attempt: 1, branchCandidates: [] } },
+      streams: {
+        n1: {
+          attempt: 1,
+          text: '',
+          tools: [],
+          waiting: false,
+          lastSeq: 0,
+          fromCache: false,
+          edited: false,
+          itemBrowserQueue: { e1: { waiting: true } },
+        },
+      },
+    } as unknown as CanvasRuntimeValue;
+    const itemHtml = render(itemOnly);
+    expect(itemHtml).not.toContain('1/0');
+    expect(itemHtml).toContain('>排队等浏览器<');
   });
 });

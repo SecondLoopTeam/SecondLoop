@@ -138,6 +138,8 @@ export function AntiBotSettings(): JSX.Element {
   const [poolForm, setPoolForm] = useState<PoolFormState | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [maxConcurrencyDraft, setMaxConcurrencyDraft] = useState('');
+  const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -154,6 +156,16 @@ export function AntiBotSettings(): JSX.Element {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const persistedMaxConcurrency = overview?.settings.browserMaxConcurrency;
+  useEffect(() => {
+    setMaxConcurrencyDraft(
+      persistedMaxConcurrency === undefined || persistedMaxConcurrency === null
+        ? ''
+        : String(persistedMaxConcurrency),
+    );
+    setMaxConcurrencyError(null);
+  }, [overview?.settings.workspaceId, persistedMaxConcurrency]);
 
   /** Run one mutation, then re-read the snapshot it changed. Errors stay in the banner. */
   const run = useCallback(
@@ -393,6 +405,43 @@ export function AntiBotSettings(): JSX.Element {
   const defaultEgress = settings.defaultEgress;
   const defaultOption = egressOptionValue(defaultEgress);
   const danglingDefault = danglingEgressFor(defaultOption, overview.nodes, overview.pools);
+  const concurrencyMin = settings.browserMaxConcurrencyMin ?? 1;
+  const concurrencyMax = settings.browserMaxConcurrencyMax ?? 8;
+  const effectiveConcurrency =
+    settings.effectiveBrowserMaxConcurrency ?? settings.browserMaxConcurrency ?? 2;
+  const memoryPerWindow = settings.estimatedMemoryMbPerWindow;
+  const persistedConcurrencyText =
+    settings.browserMaxConcurrency === undefined || settings.browserMaxConcurrency === null
+      ? ''
+      : String(settings.browserMaxConcurrency);
+  const commitMaxConcurrency = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      setMaxConcurrencyError(null);
+      // Empty means "follow the deployment default", matching the hint below the input.
+      // When an override was stored, clearing + blurring must persist null instead of
+      // rejecting the empty value (Issue 159 R2 P2-9).
+      if (persistedConcurrencyText !== '') {
+        void saveGlobalSettings({ browserMaxConcurrency: null });
+      }
+      return;
+    }
+    if (trimmed === persistedConcurrencyText) {
+      setMaxConcurrencyError(null);
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (
+      !Number.isInteger(parsed) ||
+      parsed < concurrencyMin ||
+      parsed > concurrencyMax
+    ) {
+      setMaxConcurrencyError(`请输入 ${String(concurrencyMin)}–${String(concurrencyMax)} 的整数`);
+      return;
+    }
+    setMaxConcurrencyError(null);
+    void saveGlobalSettings({ browserMaxConcurrency: parsed });
+  };
 
   const visibleNodes = filter === 'pool' ? [] : overview.nodes;
   const visiblePools = filter === 'single' ? [] : overview.pools;
@@ -506,6 +555,75 @@ export function AntiBotSettings(): JSX.Element {
           <p className="font-label-sm text-label-sm text-text-secondary">
             开启后新建浏览器会话将使用真实桌面模式以降低风控；轻度拟人默认关闭，开启后对未单独配置的站点生效。
           </p>
+          <div
+            data-browser-max-concurrency="true"
+            className="flex flex-col gap-1.5 border-t border-border/60 pt-space-md"
+          >
+            <div className="flex flex-wrap items-center gap-space-md">
+              <label
+                htmlFor="antibot-browser-max-concurrency"
+                className="shrink-0 font-label-md text-label-md text-text-primary"
+              >
+                浏览器同时运行上限
+              </label>
+              <input
+                id="antibot-browser-max-concurrency"
+                data-browser-max-concurrency-input="true"
+                type="number"
+                min={concurrencyMin}
+                max={concurrencyMax}
+                step={1}
+                inputMode="numeric"
+                disabled={busy}
+                value={maxConcurrencyDraft}
+                placeholder={`部署默认（${String(effectiveConcurrency)}）`}
+                onChange={(event) => {
+                  setMaxConcurrencyDraft(event.target.value);
+                  setMaxConcurrencyError(null);
+                }}
+                onBlur={(event) => commitMaxConcurrency(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    commitMaxConcurrency(event.currentTarget.value);
+                  }
+                }}
+                className="h-[30px] w-20 rounded-lg border border-border bg-surface px-2.5 text-center font-mono-sm text-mono-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15 disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <span className="font-label-sm text-label-sm text-text-secondary">个窗口</span>
+              {settings.browserMaxConcurrency === undefined ||
+              settings.browserMaxConcurrency === null ? null : (
+                <button
+                  type="button"
+                  data-browser-max-concurrency-reset="true"
+                  disabled={busy}
+                  onClick={() => {
+                    setMaxConcurrencyError(null);
+                    setMaxConcurrencyDraft('');
+                    void saveGlobalSettings({ browserMaxConcurrency: null });
+                  }}
+                  className="font-label-sm text-label-sm text-accent-ink hover:underline disabled:opacity-50"
+                >
+                  使用部署默认
+                </button>
+              )}
+              <span className="font-label-sm text-label-sm text-text-secondary">
+                当前生效：{String(effectiveConcurrency)} 个并发窗口
+                {memoryPerWindow === undefined
+                  ? ''
+                  : ` · 每个窗口约占用 ${String(memoryPerWindow)} MB 内存`}
+              </span>
+            </div>
+            <p className="font-label-sm text-label-sm leading-relaxed text-text-secondary">
+              每多 1 个窗口约占 2GB 内存；留空时跟随部署默认（当前生效{' '}
+              {String(effectiveConcurrency)} 个并发窗口），电脑内存充裕时调高可加快批量网页采集速度。
+            </p>
+            {maxConcurrencyError === null ? null : (
+              <p role="alert" className="font-label-sm text-label-sm text-danger-ink">
+                {maxConcurrencyError}
+              </p>
+            )}
+          </div>
         </div>
       </section>
 

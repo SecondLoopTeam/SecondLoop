@@ -101,6 +101,9 @@ function describeNodeChanges(before: GraphNode, after: GraphNode): string[] {
         parts.push('执行内容已调整');
       }
     }
+    if (changed(before.itemExecutionMode, after.itemExecutionMode)) {
+      parts.push('执行节奏已调整');
+    }
     if (changed(before.config, after.config)) parts.push('步骤配置已调整');
     // Issue #89: a deterministic MCP step's binding lives on the top-level `mcp` field, so a
     // tool switch or an argument edit must show up as a real change here.

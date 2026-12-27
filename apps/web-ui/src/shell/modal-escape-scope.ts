@@ -50,3 +50,5 @@ export const REVIEW_MODAL_ESCAPE_SCOPE = 'review-modal';
 export const LOCAL_ACCESS_ESCAPE_SCOPE = 'local-access-dialog';
 /** The high-risk action confirmation dialog opened for a `sensitive_action` checkpoint. */
 export const SENSITIVE_ACTION_ESCAPE_SCOPE = 'sensitive-action-dialog';
+/** The full-screen batch review console (Issue #159 R1). */
+export const BATCH_REVIEW_ESCAPE_SCOPE = 'batch-review-console';

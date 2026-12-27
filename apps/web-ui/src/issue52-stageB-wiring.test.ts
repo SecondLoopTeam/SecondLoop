@@ -73,21 +73,20 @@ describe('stage B API contract', () => {
 });
 
 describe('B4 hot-inheritance evolution status', () => {
-  it('calls the workspace-scoped evolution-status route and tolerates failure', () => {
+  it('keeps the workspace-scoped evolution-status client but drops the dead drawer poll', () => {
     expect(api).toContain('export function getNodeEvolutionStatus(');
     expect(api).toMatch(/nodes\/\$\{encodeURIComponent\(nodeId\)\}\/evolution-status`/u);
-    expect(app).toContain('getNodeEvolutionStatus(targetRunId, id)');
-    expect(app).toContain('evolutionStatusByNode');
-    expect(app).toContain('pendingAbsorbCount');
-    expect(app).toContain('running');
+    expect(app).not.toContain('getNodeEvolutionStatus');
+    expect(app).not.toContain('evolutionStatusByNode');
+    expect(app).not.toContain('hotInheritByNode');
   });
 
-  it('feeds the drawer bar from the endpoint rather than item guesses', () => {
-    // The bar's data now comes from B4's applied/pendingAbsorbCount/running fields.
-    expect(app).toContain('status.applied?.variantHash');
-    expect(app).toContain('pendingCount: status.pendingAbsorbCount');
-    expect(app).toContain('hotInheritByNode');
-    expect(drawer).toContain('hotInheritByNode');
+  it('removes the deprecated hot-inherit pass-through while keeping the AI auto-optimized line', () => {
+    expect(drawer).not.toContain('hotInheritByNode');
+    expect(drawer).not.toContain('hotInherit=');
+    expect(panel).not.toContain('hotInherit');
+    expect(panel).not.toContain('HotInheritView');
+    expect(panel).toContain('已自动优化');
   });
 });
 
@@ -231,22 +230,31 @@ describe('right-hand step drawer concurrency section', () => {
     expect(drawer).toContain('onSetLineage');
   });
 
-  it('restores the dual-mode switch, lineage switch, sample trial and hot-inherit bar', () => {
-    expect(panel).toContain('修改全体模板');
-    expect(panel).toContain('仅调单条');
-    expect(panel).toContain('当前修改将同步作用于全部');
-    expect(panel).toContain('独立新列表');
-    expect(panel).toContain('逐条对应（沿用原 ID）');
-    expect(panel).toContain('单条失败或剔除不发生错位');
-    expect(panel).toContain('挑 1 条样本单步试跑');
+  it('keeps the slimmed Issue #159 overview and drops the old developer controls', () => {
+    expect(drawer).toContain('data-concurrency-intro');
+    expect(panel).not.toContain('data-concurrency-intro');
+    expect(panel).not.toContain('concurrencyIntro');
+    expect(panel).toContain('data-batch-execution-summary');
+    expect(panel).toContain('data-execution-mode');
+    expect(panel).toContain('同时运行（更快）');
+    expect(panel).toContain('依次逐条（更稳、防风控）');
+    expect(panel).toContain('查看全部条目');
+    expect(panel).toContain('仅重跑失败的');
+    expect(panel).toContain('挑 1 条试跑这一步');
     expect(panel).toContain('用此条试跑这一步');
     expect(panel).toContain('改前（');
     expect(panel).toContain('改后（');
-    expect(panel).toContain('串行合并队列');
-    expect(panel).toContain('查看版本');
-    expect(panel).toContain('保存模板');
-    expect(panel).toContain('保存并仅重跑失败的');
-    expect(panel).toContain('单条微调放行');
+    expect(panel).toContain('已自动优化');
+    expect(panel).toContain('查看改动');
+    expect(panel).not.toContain('修改全体模板');
+    expect(panel).not.toContain('仅调单条');
+    expect(panel).not.toContain('并发血统对齐');
+    expect(panel).not.toContain('独立新列表');
+    expect(panel).not.toContain('逐条对应（沿用原 ID）');
+    expect(panel).not.toContain('串行合并队列');
+    expect(panel).not.toContain('保存模板');
+    expect(panel).not.toContain('保存并仅重跑失败的');
+    expect(panel).not.toContain('单条微调放行');
   });
 });
 
@@ -264,11 +272,13 @@ describe('full-screen batch review console + progress matrix', () => {
     expect(console_).toContain('原文编辑');
   });
 
-  it('handles keyboard shortcuts and guards editable targets', () => {
+  it('handles keyboard shortcuts and guards interactive targets', () => {
     expect(console_).toContain("event.key === 'Enter'");
     expect(console_).toContain("event.key === 'Delete'");
     expect(console_).toContain("event.key === 'r' || event.key === 'R'");
-    expect(console_).toContain('isEditableTarget(event.target)');
+    expect(console_).toContain('isInteractiveTarget(event.target)');
+    expect(console_).toContain('if (event.defaultPrevented) return;');
+    expect(console_).toContain("if (event.key === 'Escape')");
     expect(console_).toContain('advanceFrom(key)');
   });
 

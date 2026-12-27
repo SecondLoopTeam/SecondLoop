@@ -40,6 +40,12 @@ export function describeRunError(message: string): string {
   if (/^node \S+ timed out/.test(message)) {
     return '这个节点运行超时，请重试';
   }
+  if (message.includes('item is not awaiting approval')) {
+    return '这一条已经不在待确认状态，请刷新后查看最新结果';
+  }
+  if (message.includes('browser session concurrency limit reached')) {
+    return '同时运行的浏览器窗口已达上限，请稍后重试，或在设置里调高「浏览器同时运行上限」';
+  }
   const browser = describeBrowserError(message);
   if (browser !== null) return browser;
   // A manifest media-type rejection names the slot and the kind that failed. It used to
@@ -195,6 +201,8 @@ const BROWSER_ERROR_PATTERNS: readonly RegExp[] = [
   // never a model-configuration problem even when the message also says `timeout`.
   /\blocator\([^)]*\)/i,
   /ERR_CONNECTION_/i,
+  /browser session concurrency limit reached/i,
+  /item is not awaiting approval/i,
 ];
 
 function isBrowserErrorMessage(message: string): boolean {

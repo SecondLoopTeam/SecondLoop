@@ -42,7 +42,7 @@ import {
 } from '@secondloop/ui-canvas';
 import type { NodeRuntime, NodeStream, SkillAvailability, SkillOption } from '@secondloop/ui-canvas';
 import { getNodeTrace, getSkill, operatorToken, parseFailure } from '../api.js';
-import type { ItemApprovalBody, NodeItemsResponse, SampleTrialResponse } from '../api.js';
+import type { ItemApprovalBody, NodeItemsResponse, RunNodeItem, SampleTrialResponse } from '../api.js';
 import { nodeLogs, nodeScreenshotUrl, nodeToolResultSummary } from '../run-extras.js';
 import { StepModelSection } from './model-badge/StepModelSection.js';
 import { stepConfig } from './model-badge/catalog.js';
@@ -55,7 +55,6 @@ import { openSafeUrl } from './safe-url.js';
 import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import { FailureRelayPanel } from './FailureRelayPanel.js';
 import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
-import type { HotInheritView } from './NodeConcurrencyPanel.js';
 import { StepModifyHistoryPanel } from './StepModifyHistoryPanel.js';
 import { alignmentItemSentence, buildAlignmentItems } from './step-edit-alignment.js';
 import { PortFieldsEditor } from './PortFieldsEditor.js';
@@ -73,6 +72,7 @@ import {
   attachmentName,
   buildMcpToolCalls,
   buildTraceTimeline,
+  filterTraceEventsForItem,
   consumerStepsOf,
   downstreamArtifactsOf,
   formatDurationZh,
@@ -205,14 +205,13 @@ export interface NodeDetailDrawerProps {
   itemsByNode?: Readonly<Record<string, NodeItemsResponse>>;
   itemsLoading?: Readonly<Record<string, boolean>>;
   itemsError?: Readonly<Record<string, string | null>>;
-  hotInheritByNode?: Readonly<Record<string, HotInheritView>>;
   onItemApproval?: (nodeId: string, itemKey: string, body: ItemApprovalBody) => Promise<void> | void;
   onSampleTrial?: (
     nodeId: string,
-    body: { itemKey?: string; elementId?: string },
+    body: { itemKey?: string; elementId?: string; patch?: Partial<StepNode> },
   ) => Promise<SampleTrialResponse | null> | void;
   onSetLineage?: (nodeId: string, edgeId: string, lineageInherit: boolean) => Promise<void> | void;
-  onRetryFailedItems?: (nodeId: string) => Promise<unknown> | void;
+  onRetryFailedItems?: (nodeId: string, itemKeys?: string[]) => Promise<unknown> | void;
   onOpenBatchReview?: (nodeId: string) => void;
   onReloadItems?: (nodeId: string) => void;
   /** Drops back to the editable draft from the read-only historical snapshot banner. */
@@ -523,6 +522,7 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
   const skillUnavailable = source === 'unavailable';
 
   const convertToLight = (): void => {
+    if (props.readOnly === true) return;
     const mutations: GraphMutation[] = [
       {
         kind: 'updateStep',
@@ -557,7 +557,12 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
           <p className="mt-1 break-words font-body-sm text-body-sm leading-snug text-danger-ink">
             技能不可用：步骤引用的技能已不存在或被删除
           </p>
-          <button type="button" className={`${SECONDARY_BTN} mt-2 w-full`} onClick={convertToLight}>
+          <button
+            type="button"
+            className={`${SECONDARY_BTN} mt-2 w-full`}
+            disabled={props.readOnly === true}
+            onClick={convertToLight}
+          >
             转为轻量步骤
           </button>
         </div>
@@ -606,7 +611,13 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
               readOnly={props.readOnly === true}
             />
           ) : (
-            <StepHistory node={node} graph={graph} run={run} liveEvents={props.events} />
+            <StepHistory
+              node={node}
+              graph={graph}
+              run={run}
+              liveEvents={props.events}
+              items={props.itemsByNode?.[node.id]?.items ?? []}
+            />
           )}
         </div>
         {tab === 'history' && historyFollow.showJumpToBottom ? (
@@ -671,8 +682,18 @@ function StepHeader(props: {
             aria-label="步骤名称"
             rows={2}
             value={name}
-            onChange={(event) => setName(event.target.value)}
-            onBlur={commit}
+            readOnly={props.readOnly === true}
+            onChange={(event) => {
+              if (props.readOnly === true) return;
+              setName(event.target.value);
+            }}
+            onBlur={() => {
+              if (props.readOnly === true) {
+                setName(node.label);
+                return;
+              }
+              commit();
+            }}
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault();
@@ -800,10 +821,15 @@ function StepOverview(
 
   return (
     <div className="space-y-space-lg">
-      <p className="font-body-md text-body-md leading-relaxed text-text-secondary">
+      <p
+        data-concurrency-intro="true"
+        className="font-body-md text-body-md leading-relaxed text-text-secondary"
+      >
         {stepPurpose(node, skill)}
       </p>
-      <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
+      {runNode?.modelSnapshot == null ? null : (
+        <RunStepModelUsage snapshot={runNode.modelSnapshot} />
+      )}
 
       <AlignmentEntryCard
         graph={graph}
@@ -814,6 +840,51 @@ function StepOverview(
           : { onOpenAlignment: props.onOpenAlignment })}
       />
 
+      <div className="space-y-space-sm">
+        <div className="flex items-start gap-2">
+          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">输入</span>
+          <div className="flex flex-wrap gap-1.5">
+            {inputs.length === 0 ? (
+              <span className="font-body-sm text-body-sm text-text-muted">无上游输入</span>
+            ) : (
+              inputs.map((artifact) => (
+                <button
+                  key={artifact.id}
+                  type="button"
+                  data-jump-node={artifact.id}
+                  onClick={() => props.onSelectNode(artifact.id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-1 font-label-sm text-label-sm text-text-primary transition-colors hover:border-accent hover:text-accent"
+                >
+                  <Icon name="description" size={13} className="text-text-secondary" />
+                  <span className="max-w-[160px] truncate">{artifact.label}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+        <div className="flex items-start gap-2">
+          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">产出</span>
+          <div className="flex flex-wrap gap-1.5">
+            {outputs.length === 0 ? (
+              <span className="font-body-sm text-body-sm text-text-muted">未声明产出</span>
+            ) : (
+              outputs.map((artifact) => (
+                <button
+                  key={artifact.id}
+                  type="button"
+                  data-jump-node={artifact.id}
+                  onClick={() => props.onSelectNode(artifact.id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-warning/40 bg-warning-soft px-2.5 py-1 font-label-sm text-label-sm text-warning-ink transition-colors hover:border-warning"
+                >
+                  <Icon name="description" size={13} />
+                  <span className="max-w-[160px] truncate">{artifact.label}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
       {concurrencyLane === undefined ? null : (
         <ConcurrencyStepPanel
           graph={graph}
@@ -821,27 +892,25 @@ function StepOverview(
           lane={concurrencyLane}
           runId={props.run?.runId ?? null}
           items={itemsResponse?.items ?? []}
-          autoRelease={itemsResponse?.autoRelease === true}
+          autoRelease={itemsResponse?.autoRelease}
           loading={props.itemsLoading?.[node.id] === true}
           error={props.itemsError?.[node.id] ?? null}
           readOnly={props.readOnly === true}
           {...(props.evolutionState === undefined ? {} : { evolutionState: props.evolutionState })}
-          {...(props.hotInheritByNode?.[node.id] === undefined
-            ? {}
-            : { hotInherit: props.hotInheritByNode[node.id] })}
           onPropose={props.onPropose}
+          {...(props.onApplyDirect === undefined ? {} : { onApplyDirect: props.onApplyDirect })}
           {...(props.onItemApproval === undefined
             ? {}
             : { onItemApproval: (itemKey: string, body: ItemApprovalBody) => props.onItemApproval?.(node.id, itemKey, body) })}
           {...(props.onSampleTrial === undefined
             ? {}
-            : { onSampleTrial: (body: { itemKey?: string; elementId?: string }) => props.onSampleTrial?.(node.id, body) })}
+            : { onSampleTrial: (body: { itemKey?: string; elementId?: string; patch?: Partial<StepNode> }) => props.onSampleTrial?.(node.id, body) })}
           {...(props.onSetLineage === undefined
             ? {}
             : { onSetLineage: (edgeId: string, lineageInherit: boolean) => props.onSetLineage?.(node.id, edgeId, lineageInherit) })}
           {...(props.onRetryFailedItems === undefined
             ? {}
-            : { onRetryFailed: () => props.onRetryFailedItems?.(node.id) })}
+            : { onRetryFailed: (itemKeys?: string[]) => props.onRetryFailedItems?.(node.id, itemKeys) })}
           {...(props.onOpenBatchReview === undefined
             ? {}
             : { onOpenBatchReview: () => props.onOpenBatchReview?.(node.id) })}
@@ -959,51 +1028,6 @@ function StepOverview(
           );
         })()
       ) : null}
-
-      <div className="space-y-space-sm">
-        <div className="flex items-start gap-2">
-          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">输入</span>
-          <div className="flex flex-wrap gap-1.5">
-            {inputs.length === 0 ? (
-              <span className="font-body-sm text-body-sm text-text-muted">无上游输入</span>
-            ) : (
-              inputs.map((artifact) => (
-                <button
-                  key={artifact.id}
-                  type="button"
-                  data-jump-node={artifact.id}
-                  onClick={() => props.onSelectNode(artifact.id)}
-                  className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-sunken px-2.5 py-1 font-label-sm text-label-sm text-text-primary transition-colors hover:border-accent hover:text-accent"
-                >
-                  <Icon name="description" size={13} className="text-text-secondary" />
-                  <span className="max-w-[160px] truncate">{artifact.label}</span>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-        <div className="flex items-start gap-2">
-          <span className="w-8 shrink-0 pt-1 font-label-sm text-label-sm text-text-muted">产出</span>
-          <div className="flex flex-wrap gap-1.5">
-            {outputs.length === 0 ? (
-              <span className="font-body-sm text-body-sm text-text-muted">未声明产出</span>
-            ) : (
-              outputs.map((artifact) => (
-                <button
-                  key={artifact.id}
-                  type="button"
-                  data-jump-node={artifact.id}
-                  onClick={() => props.onSelectNode(artifact.id)}
-                  className="inline-flex items-center gap-1 rounded-full border border-warning/40 bg-warning-soft px-2.5 py-1 font-label-sm text-label-sm text-warning-ink transition-colors hover:border-warning"
-                >
-                  <Icon name="description" size={13} />
-                  <span className="max-w-[160px] truncate">{artifact.label}</span>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      </div>
 
       {status === 'running' ? (
         <div className="overflow-hidden rounded-xl border border-border bg-surface-sunken">
@@ -1285,6 +1309,7 @@ function McpMountCard(props: {
             (tool.description ?? '').toLowerCase().includes(query),
         );
   const patchMount = (nextMount: McpServerMount, label: string): void => {
+    if (readOnly) return;
     onPatch(
       {
         mcpServers: props.mounts.map((candidate) =>
@@ -1579,6 +1604,7 @@ function SkillMcpMounts(props: NodeDetailDrawerProps & { node: StepNode }) {
   );
   const allowCache = node.allowCache === true;
   const patch = (fields: SkillMcpPatchFields, label: string): void => {
+    if (props.readOnly === true) return;
     applySkillMcpPatch(props, node.id, fields, label);
   };
 
@@ -1917,6 +1943,7 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
   const builtinTransform = node.kind === 'light' && node.lightSpec?.mode === 'builtin_transform';
   const noModelSection = builtinTransform || node.kind === 'mcp';
   const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (props.readOnly === true) return;
     if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
     else props.onPropose(mutations, label);
   };
@@ -2024,14 +2051,20 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
       : <SkillSettings {...props} node={node} />;
   if (noModelSection) {
     return (
-      <div className="space-y-space-lg">
+      <fieldset
+        disabled={props.readOnly === true}
+        className="m-0 min-w-0 space-y-space-lg border-0 p-0"
+      >
         {portFields}
         {settings}
-      </div>
+      </fieldset>
     );
   }
   return (
-    <div className="space-y-space-lg">
+    <fieldset
+      disabled={props.readOnly === true}
+      className="m-0 min-w-0 space-y-space-lg border-0 p-0"
+    >
       <StepModelSection
         node={node}
         skill={props.skill}
@@ -2048,7 +2081,7 @@ function StepSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: Sk
       <div className="h-px bg-border/60" aria-hidden="true" />
       {portFields}
       {settings}
-    </div>
+    </fieldset>
   );
 }
 
@@ -2321,12 +2354,13 @@ function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
   };
 
   const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (props.readOnly === true) return;
     if (props.onApplyDirect !== undefined) props.onApplyDirect(mutations, label);
     else props.onPropose(mutations, label);
   };
 
   const save = (): void => {
-    if (!canSave) return;
+    if (!canSave || props.readOnly === true) return;
     const args: Record<string, unknown> = {};
     for (const field of fields) {
       const raw = argDrafts[field.name] ?? '';
@@ -2382,7 +2416,11 @@ function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
               aria-label="MCP 服务器"
               data-mcp-server-select="true"
               value={serverId}
-              onChange={(event) => changeServer(event.target.value)}
+              disabled={props.readOnly === true}
+              onChange={(event) => {
+                if (props.readOnly === true) return;
+                changeServer(event.target.value);
+              }}
               className={`${INPUT_CLASS} pl-7`}
             >
               <option value="">选择 MCP 服务器…</option>
@@ -2413,7 +2451,11 @@ function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
               aria-label="调用工具"
               data-mcp-tool-select="true"
               value={toolName}
-              onChange={(event) => changeTool(event.target.value)}
+              disabled={props.readOnly === true}
+              onChange={(event) => {
+                if (props.readOnly === true) return;
+                changeTool(event.target.value);
+              }}
               className={`${INPUT_CLASS} flex-1 font-mono-sm text-mono-sm`}
             >
               <option value="">选择工具…</option>
@@ -2472,7 +2514,9 @@ function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
                 aria-label={`参数 ${field.name}`}
                 data-mcp-arg={field.name}
                 value={value}
+                disabled={props.readOnly === true}
                 onChange={(event) => {
+                  if (props.readOnly === true) return;
                   const next = event.target.value;
                   setArgDrafts((current) => ({ ...current, [field.name]: next }));
                   setSavedNotice(null);
@@ -2533,7 +2577,9 @@ function McpStepSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
           aria-checked={noCache}
           aria-label="跳过缓存"
           data-mcp-nocache-toggle="true"
+          disabled={props.readOnly === true}
           onClick={() => {
+            if (props.readOnly === true) return;
             setNoCache((current) => !current);
             setSavedNotice(null);
           }}
@@ -2587,14 +2633,16 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
             <button
               key={value}
               type="button"
-              onClick={() =>
+              disabled={props.readOnly === true}
+              onClick={() => {
+                if (props.readOnly === true) return;
                 onPropose(
                   value === 'inline_prompt'
                     ? [{ kind: 'updateStep', nodeId: node.id, patch: { lightPrompt: prompt } }]
                     : [{ kind: 'updateStep', nodeId: node.id, patch: { transformOp: op } }],
                   '切换处理方式',
-                )
-              }
+                );
+              }}
               className={
                 mode === value
                   ? 'h-7 rounded-md bg-surface font-label-md text-label-md text-accent shadow-sm'
@@ -2616,7 +2664,9 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
           <select
             className={INPUT_CLASS}
             value={TRANSFORM_OP_LABEL[op]}
+            disabled={props.readOnly === true}
             onChange={(event) => {
+              if (props.readOnly === true) return;
               const next =
                 TRANSFORM_OPS.find((value) => TRANSFORM_OP_LABEL[value] === event.target.value) ??
                 DEFAULT_TRANSFORM_OP;
@@ -2639,8 +2689,13 @@ function LightSettings(props: NodeDetailDrawerProps & { node: StepNode }) {
           <textarea
             rows={5}
             value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
+            readOnly={props.readOnly === true}
+            onChange={(event) => {
+              if (props.readOnly === true) return;
+              setPrompt(event.target.value);
+            }}
             onBlur={() => {
+              if (props.readOnly === true) return;
               if (prompt === (node.lightSpec?.prompt ?? '')) return;
               onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { lightPrompt: prompt } }], '编辑执行提示词');
             }}
@@ -2718,6 +2773,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   const scriptNames = Object.keys(scripts).sort();
 
   const addScript = (): void => {
+    if (props.readOnly === true) return;
     const name = newScriptName.trim();
     if (name === '') {
       setScriptError('请输入脚本文件名');
@@ -2735,6 +2791,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
   };
 
   const removeScript = (name: string): void => {
+    if (props.readOnly === true) return;
     const remaining = Object.keys(scripts).filter((item) => item !== name).sort();
     setScripts((current) => {
       const next = { ...current };
@@ -2756,6 +2813,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
    * A public-skill step forks a private variant carrying the same complete package.
    */
   const saveVariant = (): void => {
+    if (props.readOnly === true) return;
     if (variant !== undefined) {
       onPropose(
         [
@@ -2835,11 +2893,13 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
 
   /** 「设置与指令」 manual controls write directly when the shell offers it, else preview. */
   const applySetting = (mutations: GraphMutation[], label: string): void => {
+    if (props.readOnly === true) return;
     if (onApplyDirect !== undefined) onApplyDirect(mutations, label);
     else onPropose(mutations, label);
   };
 
   const commitField = (key: string, type: 'string' | 'number' | 'boolean' | 'array' | 'object'): void => {
+    if (props.readOnly === true) return;
     // Only a field the operator actually edited may produce a write. A plain focus/blur must
     // never fire a no-op update that appends a spurious「修改技能参数」history entry.
     if (!dirtyFieldsRef.current.has(key)) return;
@@ -2898,7 +2958,11 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           data-skill-markdown-editor="true"
           aria-label="Skill 规范正文"
           value={body}
-          onChange={(event) => setBody(event.target.value)}
+          readOnly={props.readOnly === true}
+          onChange={(event) => {
+            if (props.readOnly === true) return;
+            setBody(event.target.value);
+          }}
           placeholder="这一步的指令 / 提示词…"
           className={TEXTAREA_CLASS}
         />
@@ -2947,6 +3011,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
                     type="button"
                     aria-label={`删除脚本 ${name}`}
                     data-script-delete={name}
+                    disabled={props.readOnly === true}
                     onClick={() => removeScript(name)}
                     className="flex h-7 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft/50"
                   >
@@ -2960,7 +3025,11 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             <input
               aria-label="新脚本文件名"
               value={newScriptName}
-              onChange={(event) => setNewScriptName(event.target.value)}
+              disabled={props.readOnly === true}
+              onChange={(event) => {
+                if (props.readOnly === true) return;
+                setNewScriptName(event.target.value);
+              }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') {
                   event.preventDefault();
@@ -2973,6 +3042,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             <button
               type="button"
               data-script-add="true"
+              disabled={props.readOnly === true}
               onClick={addScript}
               className={SECONDARY_BTN}
             >
@@ -2993,12 +3063,14 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
                 rows={8}
                 aria-label={`脚本正文 ${selectedScript}`}
                 value={scripts[selectedScript] ?? ''}
-                onChange={(event) =>
+                readOnly={props.readOnly === true}
+                onChange={(event) => {
+                  if (props.readOnly === true) return;
                   setScripts((current) => ({
                     ...current,
                     [selectedScript]: event.target.value,
-                  }))
-                }
+                  }));
+                }}
                 placeholder="脚本内容…"
                 className={`${TEXTAREA_CLASS} font-mono-sm text-mono-sm`}
               />
@@ -3010,6 +3082,7 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           <button
             type="button"
             className={PRIMARY_BTN}
+            disabled={props.readOnly === true}
             onClick={saveVariant}
           >
             保存为本图定制指令
@@ -3018,9 +3091,11 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             <button
               type="button"
               className={SECONDARY_BTN}
-              onClick={() =>
-                onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { variant: null } }], '恢复使用公共原版')
-              }
+              disabled={props.readOnly === true}
+              onClick={() => {
+                if (props.readOnly === true) return;
+                onPropose([{ kind: 'updateStep', nodeId: node.id, patch: { variant: null } }], '恢复使用公共原版');
+              }}
             >
               恢复使用公共原版
             </button>
@@ -3029,12 +3104,14 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             <button
               type="button"
               className={SECONDARY_BTN}
-              onClick={() =>
+              disabled={props.readOnly === true}
+              onClick={() => {
+                if (props.readOnly === true) return;
                 onPropose(
                   [{ kind: 'promoteVariantToSkill', nodeId: node.id, targetSkillId: skillId ?? node.id }],
                   '发布为公共技能',
-                )
-              }
+                );
+              }}
             >
               发布为公共技能
             </button>
@@ -3050,12 +3127,14 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
         <select
           className={INPUT_CLASS}
           value={skillId ?? ''}
-          onChange={(event) =>
+          disabled={props.readOnly === true}
+          onChange={(event) => {
+            if (props.readOnly === true) return;
             onPropose(
               [{ kind: 'updateStep', nodeId: node.id, patch: { skillId: event.target.value } }],
               '更换技能',
-            )
-          }
+            );
+          }}
         >
           {skillId !== undefined &&
           !switchableSkillOptions.some((option) => option.skillId === skillId) ? (
@@ -3068,7 +3147,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           {switchableSkillOptions.map((option) => (
             <option key={option.skillId} value={option.skillId}>
               {option.name}
-              {option.description === undefined ? '' : ` · ${option.description}`}
+              {option.description !== undefined && /[\u4e00-\u9fff]/u.test(option.description)
+                ? ` · ${option.description}`
+                : ''}
             </option>
           ))}
         </select>
@@ -3087,7 +3168,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
                 <input
                   className={INPUT_CLASS}
                   value={drafts[field.key] ?? ''}
+                  disabled={props.readOnly === true}
                   onChange={(event) => {
+                    if (props.readOnly === true) return;
                     dirtyFieldsRef.current.add(field.key);
                     setDrafts((current) => ({ ...current, [field.key]: event.target.value }));
                   }}
@@ -3111,8 +3194,12 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
             <label className="block font-label-md text-label-md text-text-primary">指定登录会话（可选）</label>
             <button
               type="button"
-              onClick={props.onCreateProfile}
-              className="font-label-sm text-label-sm text-accent hover:underline"
+              disabled={props.readOnly === true}
+              onClick={() => {
+                if (props.readOnly === true) return;
+                props.onCreateProfile?.();
+              }}
+              className="font-label-sm text-label-sm text-accent hover:underline disabled:opacity-50"
             >
               + 新建网站会话
             </button>
@@ -3123,7 +3210,9 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
           <select
             className={INPUT_CLASS}
             value={profileMissing ? '' : selectedProfile}
+            disabled={props.readOnly === true}
             onChange={(event) => {
+              if (props.readOnly === true) return;
               const nextConfig = { ...stepConfig(node) };
               if (event.target.value === '') delete nextConfig['browserProfileKey'];
               else nextConfig['browserProfileKey'] = event.target.value;
@@ -3181,28 +3270,43 @@ function StepHistory(props: {
   graph: GraphIR;
   run: RunView | null;
   liveEvents: readonly CanvasStreamEvent[];
+  items?: readonly RunNodeItem[];
 }) {
   const { node, graph, run } = props;
   const runId = run?.runId ?? null;
-  const [fetched, setFetched] = useState<CanvasStreamEvent[]>([]);
+  // Bind the fetched trace to the run it came from. Clearing it immediately on a run switch
+  // and filtering by runId prevents a failed new fetch from leaving the previous run's MCP
+  // calls on screen (Issue #159 R2 P2-8).
+  const [fetched, setFetched] = useState<{
+    runId: string;
+    events: CanvasStreamEvent[];
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [traceItemKey, setTraceItemKey] = useState('');
   const runNode = run?.nodes.find((entry) => entry.nodeId === node.id);
+
+  // A new run (or node) must not keep a filter key from the previous run, or every new
+  // item's events would be hidden (Issue #159 R1).
+  useEffect(() => {
+    setTraceItemKey('');
+  }, [runId, node.id]);
 
   const producedIds = useMemo(() => producedArtifactIdsOf(graph, node.id), [graph, node.id]);
   const relevantIds = useMemo(() => new Set([node.id, ...producedIds]), [node.id, producedIds]);
 
   useEffect(() => {
+    setFetched(null);
+    setError(null);
     if (runId === null) {
-      setFetched([]);
+      setLoading(false);
       return;
     }
     let active = true;
     setLoading(true);
-    setError(null);
     getNodeTrace(runId, node.id)
       .then((trace) => {
-        if (active) setFetched(trace.events);
+        if (active) setFetched({ runId, events: trace.events });
       })
       .catch((cause: unknown) => {
         if (active) setError(cause instanceof Error ? cause.message : String(cause));
@@ -3215,23 +3319,74 @@ function StepHistory(props: {
     };
   }, [runId, node.id]);
 
+  const fetchedEvents = useMemo(
+    () => (fetched !== null && fetched.runId === runId ? fetched.events : []),
+    [fetched, runId],
+  );
   const mergedEvents = useMemo(() => {
     const bySeq = new Map<number, CanvasStreamEvent>();
-    for (const event of fetched) bySeq.set(event.seq, event);
+    for (const event of fetchedEvents) bySeq.set(event.seq, event);
     for (const event of props.liveEvents) {
+      if (runId !== null && event.runId !== runId) continue;
       if (relevantIds.has(event.nodeId)) bySeq.set(event.seq, event);
     }
     return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-  }, [fetched, props.liveEvents, relevantIds]);
-  const timeline = useMemo(() => buildTraceTimeline(mergedEvents), [mergedEvents]);
+  }, [fetchedEvents, props.liveEvents, relevantIds, runId]);
+  const itemKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const event of mergedEvents) {
+      const payloadKey = event.payload?.['itemKey'];
+      const key =
+        typeof event.itemKey === 'string' && event.itemKey !== ''
+          ? event.itemKey
+          : typeof payloadKey === 'string' && payloadKey !== ''
+            ? payloadKey
+            : undefined;
+      if (key !== undefined && !keys.includes(key)) keys.push(key);
+    }
+    return keys;
+  }, [mergedEvents]);
+  useEffect(() => {
+    if (traceItemKey !== '' && !itemKeys.includes(traceItemKey)) setTraceItemKey('');
+  }, [itemKeys, traceItemKey]);
+  const scopedEvents = useMemo(
+    () => filterTraceEventsForItem(mergedEvents, traceItemKey),
+    [mergedEvents, traceItemKey],
+  );
+  const timeline = useMemo(() => buildTraceTimeline(scopedEvents), [scopedEvents]);
   const mcpCalls = useMemo(
-    () => buildMcpToolCalls(mergedEvents.filter((event) => event.nodeId === node.id)),
-    [mergedEvents, node.id],
+    () => buildMcpToolCalls(scopedEvents.filter((event) => event.nodeId === node.id)),
+    [scopedEvents, node.id],
   );
 
   return (
     <div className="flex flex-col gap-3" data-step-process="true">
-      <RunStepModelUsage snapshot={runNode?.modelSnapshot ?? null} />
+      {runNode?.modelSnapshot == null ? null : (
+        <RunStepModelUsage snapshot={runNode.modelSnapshot} />
+      )}
+      {itemKeys.length === 0 ? null : (
+        <label className="flex items-center gap-2 font-label-sm text-label-sm text-text-secondary">
+          <span className="shrink-0">按条目查看</span>
+          <select
+            data-trace-item-filter="true"
+            aria-label="按并发条目过滤执行记录"
+            value={traceItemKey}
+            onChange={(event) => setTraceItemKey(event.target.value)}
+            className="h-7 min-w-0 flex-1 rounded-lg border border-border bg-surface px-2 font-body-sm text-body-sm text-text-primary outline-none focus:border-accent"
+          >
+            <option value="">全部条目</option>
+            {itemKeys.map((key, index) => {
+              const itemIndex = props.items?.findIndex((item) => item.itemKey === key) ?? -1;
+              const ordinal = itemIndex >= 0 ? itemIndex + 1 : index + 1;
+              return (
+                <option key={key} value={key}>
+                  第 {String(ordinal)} 条
+                </option>
+              );
+            })}
+          </select>
+        </label>
+      )}
       <McpToolCallsSection calls={mcpCalls} />
       <TimelineView loading={loading} error={error} entries={timeline} hasRun={runId !== null} />
       <ProcessLogs
@@ -3490,13 +3645,13 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           {runNode?.state === 'failed' ? (
             <Badge tone="danger">
               <span className="h-1.5 w-1.5 rounded-full bg-danger" aria-hidden="true" />
-              运行失败
+              失败
             </Badge>
           ) : null}
           {node.requiresApproval === true ? (
             <Badge tone="warning">
               <span className="h-1.5 w-1.5 rounded-full bg-warning" aria-hidden="true" />
-              待拍板
+              待确认
             </Badge>
           ) : null}
           {node.deliverable === true ? <Badge tone="accent">最终交付物</Badge> : null}
@@ -3587,7 +3742,9 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           <ApprovalToggle
             label="设成审批点（跑完先让我确认）"
             checked={node.requiresApproval === true}
-            onChange={() =>
+            disabled={props.readOnly === true}
+            onChange={() => {
+              if (props.readOnly === true) return;
               props.onPropose(
                 [
                   {
@@ -3597,13 +3754,15 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
                   },
                 ],
                 node.requiresApproval === true ? '取消审批点' : '设为审批点',
-              )
-            }
+              );
+            }}
           />
           <ApprovalToggle
             label="标成最终交付物"
             checked={node.deliverable === true}
-            onChange={() =>
+            disabled={props.readOnly === true}
+            onChange={() => {
+              if (props.readOnly === true) return;
               props.onPropose(
                 [
                   {
@@ -3614,8 +3773,8 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
                   },
                 ],
                 node.deliverable === true ? '取消交付物' : '标成最终交付物',
-              )
-            }
+              );
+            }}
           />
         </div>
       </div>
@@ -3624,7 +3783,12 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         <button
           type="button"
           className={`${PRIMARY_BTN} w-full`}
-          onClick={() => props.onOpenReview(node.id)}
+          disabled={props.readOnly === true}
+          title={props.readOnly === true ? '历史回看为只读' : undefined}
+          onClick={() => {
+            if (props.readOnly === true) return;
+            props.onOpenReview(node.id);
+          }}
         >
           <Icon name="fact_check" size={16} />
           展开审校 / 编辑
@@ -3663,8 +3827,11 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         </button>
         <button
           type="button"
-          disabled={runNode?.artifact === undefined}
-          onClick={() => fileInput.current?.click()}
+          disabled={runNode?.artifact === undefined || props.readOnly === true}
+          onClick={() => {
+            if (props.readOnly === true) return;
+            fileInput.current?.click();
+          }}
           className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
         >
           替换文件
@@ -3672,8 +3839,11 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         {showRestore ? (
           <button
             type="button"
-            disabled={!manual}
-            onClick={() => props.onRestoreArtifact(node.id)}
+            disabled={!manual || props.readOnly === true}
+            onClick={() => {
+              if (props.readOnly === true) return;
+              props.onRestoreArtifact(node.id);
+            }}
             className="flex h-7 items-center justify-center rounded-lg border border-border bg-surface-raised font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
           >
             恢复 AI 原稿
@@ -3696,14 +3866,23 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
 }
 
 /** A labelled on/off switch for an artifact's role flags; `setApproval` writes it live. */
-function ApprovalToggle(props: { label: string; checked: boolean; onChange(): void }) {
+function ApprovalToggle(props: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange(): void;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={props.checked}
-      onClick={props.onChange}
-      className="flex w-full items-center justify-between px-space-md py-2.5 text-left hover:bg-surface-sunken"
+      disabled={props.disabled === true}
+      onClick={() => {
+        if (props.disabled === true) return;
+        props.onChange();
+      }}
+      className="flex w-full items-center justify-between px-space-md py-2.5 text-left hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
     >
       <span className="font-body-md text-body-md text-text-primary">{props.label}</span>
       <span
@@ -3735,12 +3914,14 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const commitText = (next: string): void => {
+    if (props.readOnly === true) return;
     if (next === storedText) return;
     // A value-only patch keeps the attachment list: the mutation is a merge, not an overwrite.
     onPropose([{ kind: 'setSourceInput', nodeId: node.id, value: next }], `编辑入口 ${node.label}`);
   };
 
   const removeAttachment = (target: SourceAttachment): void => {
+    if (props.readOnly === true) return;
     const remaining = attachments.filter((attachment) => attachment.assetUri !== target.assetUri);
     // Sending the remaining list (without a value) removes exactly that file and leaves the
     // text untouched — the two halves of an entry are independent.
@@ -3751,7 +3932,7 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
   };
 
   const upload = (files: FileList | null): void => {
-    if (files === null) return;
+    if (props.readOnly === true || files === null) return;
     const list = Array.from(files);
     if (list.length > 0) void props.onUploadSourceAsset(node.id, list);
   };
@@ -3769,8 +3950,12 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={() => setEditorOpen(true)}
-              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+              disabled={props.readOnly === true}
+              onClick={() => {
+                if (props.readOnly === true) return;
+                setEditorOpen(true);
+              }}
+              className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface-raised px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
             >
               <Icon name="edit_document" size={14} />
               放大编辑
@@ -3791,7 +3976,11 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
           <textarea
             rows={6}
             value={text}
-            onChange={(event) => setText(event.target.value)}
+            readOnly={props.readOnly === true}
+            onChange={(event) => {
+              if (props.readOnly === true) return;
+              setText(event.target.value);
+            }}
             onBlur={() => commitText(text)}
             placeholder="写一句话，描述你希望产出什么…"
             data-entry-textarea="true"
@@ -3822,8 +4011,9 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
                     type="button"
                     aria-label={`删除附件 ${attachmentName(attachment)}`}
                     data-remove-attachment={attachment.assetUri}
+                    disabled={props.readOnly === true}
                     onClick={() => removeAttachment(attachment)}
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger-ink"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-text-secondary hover:bg-danger-soft hover:text-danger-ink disabled:opacity-40"
                   >
                     <Icon name="delete" size={13} />
                   </button>
@@ -3841,7 +4031,7 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
             onDrop={(event) => {
               event.preventDefault();
               setDragging(false);
-              upload(event.dataTransfer.files);
+              if (props.readOnly !== true) upload(event.dataTransfer.files);
             }}
             className={`flex flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed px-3 py-4 text-center ${
               dragging ? 'border-accent bg-accent-soft' : 'border-border'
@@ -3850,7 +4040,15 @@ function EntryDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
             <Icon name="upload_file" size={18} className="text-text-muted" />
             <p className="font-body-sm text-body-sm text-text-muted">
               拖拽文件到这里，或
-              <button type="button" onClick={() => fileInput.current?.click()} className="ml-1 text-accent hover:underline">
+              <button
+                type="button"
+                disabled={props.readOnly === true}
+                onClick={() => {
+                  if (props.readOnly === true) return;
+                  fileInput.current?.click();
+                }}
+                className="ml-1 text-accent hover:underline disabled:opacity-50"
+              >
                 点击选择
               </button>
             </p>

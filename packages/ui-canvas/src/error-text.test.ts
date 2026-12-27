@@ -129,6 +129,17 @@ describe('describeRunError', () => {
     expect(described).toContain('600');
   });
 
+  it('translates the server 409 approval race and browser concurrency limit errors', () => {
+    expect(describeRunError('409 item is not awaiting approval')).toBe(
+      '这一条已经不在待确认状态，请刷新后查看最新结果',
+    );
+    expect(describeRunError('browser session concurrency limit reached')).toContain(
+      '同时运行的浏览器窗口已达上限',
+    );
+    expect(errorLooksLikeModelConfig('item is not awaiting approval')).toBe(false);
+    expect(errorLooksLikeModelConfig('browser session concurrency limit reached')).toBe(false);
+  });
+
   it('returns an empty message unchanged', () => {
     expect(describeRunError('')).toBe('');
   });

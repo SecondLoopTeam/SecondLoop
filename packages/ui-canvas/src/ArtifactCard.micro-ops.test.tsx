@@ -536,8 +536,8 @@ describe('entry card never renders the busy banner', () => {
         withState(state),
       );
       expect(html).not.toContain('data-busy="true"');
-      expect(html).not.toContain('等待生成…');
-      expect(html).not.toContain('生成中…');
+      expect(html).not.toContain('等待中…');
+      expect(html).not.toContain('运行中…');
       expect(html).not.toContain('animate-spin');
     }
   });
@@ -557,7 +557,7 @@ describe('entry card never renders the busy banner', () => {
       withState('queued'),
     );
     expect(html).toContain('data-busy="true"');
-    expect(html).toContain('等待生成…');
+    expect(html).toContain('等待中…');
   });
 });
 

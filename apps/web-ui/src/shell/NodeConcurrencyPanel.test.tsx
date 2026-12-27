@@ -75,10 +75,13 @@ function mount(overrides: Partial<React.ComponentProps<typeof ConcurrencyStepPan
   const root = createRoot(container);
   const handlers = {
     onPropose: vi.fn(),
+    onApplyDirect: vi.fn(),
     onItemApproval: vi.fn(async () => undefined),
-    onSampleTrial: vi.fn(async () => ({
-      after: { kind: 'text', text: '已抓取 48 条高赞评论' },
-    })),
+    onSampleTrial: vi.fn(
+      async (_body: { itemKey?: string; elementId?: string; patch?: Partial<StepNode> }) => ({
+        after: { kind: 'text' as const, text: '已抓取 48 条高赞评论' },
+      }),
+    ),
     onSetLineage: vi.fn(async () => undefined),
     onRetryFailed: vi.fn(async () => undefined),
     onOpenBatchReview: vi.fn(),
@@ -94,8 +97,8 @@ function mount(overrides: Partial<React.ComponentProps<typeof ConcurrencyStepPan
         runId="run-1"
         items={items}
         evolutionState={{ applied: { proposalId: 'p1', variantId: 'v2', summary: 's', previousVariant: {} as never, createdAt: '' } }}
-        hotInherit={{ appliedVersion: 'v2', pendingCount: 1, runningOldCount: 3, queuedCount: 12 }}
         onPropose={handlers.onPropose}
+        onApplyDirect={handlers.onApplyDirect}
         onItemApproval={handlers.onItemApproval}
         onSampleTrial={handlers.onSampleTrial}
         onSetLineage={handlers.onSetLineage}
@@ -120,7 +123,7 @@ function click(container: HTMLElement, selector: string): void {
 }
 
 describe('ConcurrencyStepPanel static markup', () => {
-  it('renders the dual-mode switch, lineage switch, trial picker and hot-inherit bar', () => {
+  it('renders only the slimmed overview: source + summary, pace, approval note and sample trial', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyStepPanel
         graph={graph}
@@ -128,33 +131,75 @@ describe('ConcurrencyStepPanel static markup', () => {
         lane={lane}
         runId="run-1"
         items={items}
-        evolutionState={{ applied: { proposalId: 'p1', variantId: 'v2', summary: 's', previousVariant: {} as never, createdAt: '' } }}
-        hotInherit={{ appliedVersion: 'v2', pendingCount: 1, runningOldCount: 3, queuedCount: 12 }}
+        onOpenBatchReview={() => undefined}
+        onViewVersions={() => undefined}
       />,
     );
-    expect(html).toContain('修改全体模板 (×2)');
-    expect(html).toContain('仅调单条 (#2 本次)');
-    expect(html).toContain('当前修改将同步作用于全部 ×2 并发线');
-    expect(html).toContain('并发血统对齐');
-    expect(html).toContain('独立新列表');
-    expect(html).toContain('与上游「20个视频」逐条对应（沿用原 ID）');
-    expect(html).toContain('单条失败或剔除不发生错位');
-    expect(html).toContain('挑 1 条样本单步试跑');
+    expect(html).not.toContain('data-concurrency-intro');
+    expect(html).toContain('按上游列表「20个视频」逐条处理');
+    expect(html).toContain('data-batch-progress-summary="true"');
+    expect(html).toContain('查看全部条目');
+    expect(html).toContain('仅重跑失败的 1 条');
+    expect(html).toContain('同时运行（更快）');
+    expect(html).toContain('依次逐条（更稳、防风控）');
+    expect(html).toContain('每条跑完自动继续');
+    expect(html).toContain('挑 1 条试跑这一步');
     expect(html).toContain('用此条试跑这一步');
-    expect(html).toContain('热继承进化：已应用 v2');
-    expect(html).toContain('串行合并队列 1 条待吸收');
-    expect(html).toContain('查看版本');
-    expect(html).toContain('保存并仅重跑失败的 1 条');
-    // The failed item is the preferred sample and the picker label marks it.
-    expect(html).toContain('优先推荐：⚠ 视频 #7 · 冰拿铁测评（上次超时失败）');
+    expect(html).toContain('第 2 条 · 冰拿铁测评');
+    expect(html).toContain('优先推荐：第 2 条 · 冰拿铁测评');
+    // The removed developer controls must stay gone.
+    for (const removed of [
+      '修改全体模板',
+      '仅调单条',
+      '并发血统对齐',
+      '独立新列表',
+      '与上游「20个视频」逐条对应',
+      '热继承进化',
+      '串行合并队列',
+      '保存模板',
+      '保存并仅重跑失败的',
+      '单条微调放行',
+    ]) {
+      expect(html).not.toContain(removed);
+    }
+    expect(html).not.toContain('data-hot-inherit-bar');
   });
 
-  it('uses ×N in design mode when no items exist yet', () => {
+  it('shows the restrained auto-optimized line only after a real AI auto evolution', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyStepPanel
+        graph={graph}
+        node={node}
+        lane={lane}
+        runId="run-1"
+        items={items}
+        evolutionState={{
+          applied: {
+            proposalId: 'p1',
+            variantId: 'v2',
+            summary: 's',
+            origin: 'auto_evolution',
+            previousVariant: {} as never,
+            createdAt: '',
+          },
+        }}
+        onViewVersions={() => undefined}
+      />,
+    );
+    expect(html).toContain('data-hot-inherit-bar="true"');
+    expect(html).toContain('已自动优化');
+    expect(html).toContain('查看改动');
+    expect(html).not.toContain('热继承进化');
+    expect(html).not.toContain('串行合并队列');
+  });
+
+  it('uses ×N in design mode and explains which upstream list will be processed', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyStepPanel graph={graph} node={node} lane={lane} runId={null} items={[]} />,
     );
-    expect(html).toContain('修改全体模板 (×N)');
-    expect(html).toContain('这个并发步骤还没有产出条目');
+    expect(html).toContain('×N');
+    expect(html).toContain('按上游列表「20个视频」逐条处理');
+    expect(html).not.toContain('data-sample-trial="true"');
   });
 
   it('never leaks a raw lineage id or itemKey into the visible copy', () => {
@@ -164,28 +209,53 @@ describe('ConcurrencyStepPanel static markup', () => {
     expect(html).not.toContain('edge-raw-id-xyz');
     expect(html).not.toContain('lineageId');
   });
+
+  it('derives the default approval note from graph config when no response exists yet', () => {
+    const approvalGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((entry) =>
+        entry.id === 'out-comments' && entry.nodeType === 'artifact'
+          ? { ...entry, requiresApproval: true }
+          : entry,
+      ),
+    };
+    const approvalLane = deriveConcurrencyLanes(approvalGraph)[0]!;
+    const html = renderToStaticMarkup(
+      <ConcurrencyStepPanel
+        graph={approvalGraph}
+        node={node}
+        lane={approvalLane}
+        runId={null}
+        items={[]}
+      />,
+    );
+    expect(html).toContain('每条跑完需我确认');
+    const responseHtml = renderToStaticMarkup(
+      <ConcurrencyStepPanel
+        graph={approvalGraph}
+        node={node}
+        lane={approvalLane}
+        runId="run-1"
+        items={items}
+        autoRelease
+      />,
+    );
+    expect(responseHtml).toContain('每条跑完自动继续');
+  });
 });
 
 describe('ConcurrencyStepPanel interactions', () => {
-  it('switches to single-item mode and saves an adjusted item', async () => {
+  it('writes the execution pace through onApplyDirect or onPropose', () => {
     const { container, handlers } = mount();
-    click(container, '[data-edit-scope="single"]');
-    expect(container.querySelector('[data-single-editor="true"]')).not.toBeNull();
-    expect(container.textContent).toContain('单条微调放行');
-    click(container, '[data-adjust-single="true"]');
-    expect(handlers.onItemApproval).toHaveBeenCalledWith('k7', {
-      action: 'adjust',
-      editedContent: '',
-    });
+    click(container, '[data-execution-mode="serial"]');
+    expect(handlers.onApplyDirect).toHaveBeenCalledWith(
+      [{ kind: 'updateStep', nodeId: 's-comments', patch: { itemExecutionMode: 'serial' } }],
+      '调整执行节奏',
+    );
+    expect(handlers.onPropose).not.toHaveBeenCalled();
   });
 
-  it('switches the lineage option through the callback', () => {
-    const { container, handlers } = mount();
-    click(container, '[data-lineage-option="independent"]');
-    expect(handlers.onSetLineage).toHaveBeenCalledWith('edge-raw-id-xyz', false);
-  });
-
-  it('runs the sample trial and shows the before/after compare card', async () => {
+  it('runs the sample trial with the latest draft patch and shows the before/after card', async () => {
     const { container, handlers } = mount();
     await act(async () => {
       container
@@ -195,25 +265,200 @@ describe('ConcurrencyStepPanel interactions', () => {
     expect(handlers.onSampleTrial).toHaveBeenCalledWith({
       itemKey: 'k7',
       elementId: '7',
+      patch: expect.objectContaining({
+        kind: 'light',
+        lightSpec: { mode: 'inline_prompt', prompt: '进入详情页抓评论' },
+      }),
     });
+    const patch = handlers.onSampleTrial.mock.calls[0]?.[0]?.patch as Record<string, unknown>;
+    expect(patch).not.toHaveProperty('lightPrompt');
+    expect(patch).not.toHaveProperty('variant');
     expect(container.querySelector('[data-trial-compare="true"]')).not.toBeNull();
     expect(container.textContent).toContain('改前（失败）');
     expect(container.textContent).toContain('改后（本次试跑 · 成功）');
     expect(container.textContent).toContain('已抓取 48 条高赞评论');
   });
 
-  it('saves the template and calls retry-failed from the drawer', async () => {
-    const { container, handlers } = mount();
-    click(container, '[data-save-template="true"]');
-    expect(handlers.onPropose).toHaveBeenCalledWith(
-      [{ kind: 'updateStep', nodeId: 's-comments', patch: { lightPrompt: '进入详情页抓评论' } }],
-      '保存并发步骤模板',
-    );
+  it('sends the complete skillRef variant and can restore the public skill version', async () => {
+    const variant = {
+      baseSkillId: 'browser',
+      baseSkillVersion: '1',
+      variantId: 'v2',
+      skillMarkdown: '改后指令',
+      scripts: { 'run.sh': 'echo hi' },
+      inputs: node.inputs,
+      outputs: node.outputs,
+    };
+    const skillNode = {
+      ...node,
+      kind: 'skill',
+      lightSpec: undefined,
+      skillRef: { skillId: 'browser', skillVersion: '1', variant },
+    } as StepNode;
+    const first = mount({ node: skillNode });
     await act(async () => {
-      container
-        .querySelector('[data-save-retry-failed="true"]')
+      first.container
+        .querySelector('[data-run-sample-trial="true"]')
         ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(handlers.onRetryFailed).toHaveBeenCalled();
+    const variantPatch = first.handlers.onSampleTrial.mock.calls[0]?.[0]?.patch as Partial<StepNode>;
+    expect(variantPatch.skillRef).toEqual({
+      skillId: 'browser',
+      skillVersion: '1',
+      variant,
+    });
+
+    const publicNode = {
+      ...node,
+      kind: 'skill',
+      lightSpec: undefined,
+      skillRef: { skillId: 'browser', skillVersion: '1' },
+    } as StepNode;
+    const second = mount({ node: publicNode });
+    await act(async () => {
+      second.container
+        .querySelector('[data-run-sample-trial="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const publicPatch = second.handlers.onSampleTrial.mock.calls[0]?.[0]?.patch as Partial<StepNode>;
+    expect(publicPatch.skillRef).toEqual({ skillId: 'browser', skillVersion: '1' });
+    expect(publicPatch.skillRef).not.toHaveProperty('variant');
+  });
+
+  it('sends explicit clearing values for browserProfileKey and models in the trial patch', async () => {
+    const configured = {
+      ...node,
+      config: { browserProfileKey: 'acct-main', objective: '抓评论', model: 'legacy-model' },
+      models: { llm: { modelId: 'model-1', source: 'user_selected' as const } },
+    } as StepNode;
+    const configuredMount = mount({ node: configured });
+    await act(async () => {
+      configuredMount.container
+        .querySelector('[data-run-sample-trial="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const configuredPatch = configuredMount.handlers.onSampleTrial.mock.calls[0]?.[0]
+      ?.patch as Partial<StepNode>;
+    expect(configuredPatch.config).toEqual({
+      browserProfileKey: 'acct-main',
+      objective: '抓评论',
+      model: 'legacy-model',
+    });
+    expect(configuredPatch.models).toEqual({
+      llm: { modelId: 'model-1', source: 'user_selected' },
+    });
+
+    // Draft cleared back to auto-match / workspace default: shallow merge in applyStepPatch
+    // needs an explicit empty string / empty binding to overwrite the frozen snapshot's old
+    // account and model pins.
+    const cleared = {
+      ...node,
+      config: { objective: '抓评论' },
+      models: undefined,
+    } as StepNode;
+    const clearedMount = mount({ node: cleared });
+    await act(async () => {
+      clearedMount.container
+        .querySelector('[data-run-sample-trial="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const clearedPatch = clearedMount.handlers.onSampleTrial.mock.calls[0]?.[0]
+      ?.patch as Partial<StepNode>;
+    expect(clearedPatch.config).toEqual({
+      browserProfileKey: '',
+      objective: '抓评论',
+      model: '',
+    });
+    expect(clearedPatch.models).toEqual({});
+
+    // A blank legacy model string is normalized to the explicit clearing value too.
+    const blankModel = {
+      ...node,
+      config: { objective: '抓评论', model: '   ' },
+    } as StepNode;
+    const blankMount = mount({ node: blankModel });
+    await act(async () => {
+      blankMount.container
+        .querySelector('[data-run-sample-trial="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const blankPatch = blankMount.handlers.onSampleTrial.mock.calls[0]?.[0]
+      ?.patch as Partial<StepNode>;
+    expect(blankPatch.config).toMatchObject({ model: '' });
+  });
+
+  it('derives approval state only from the first data output, not extra outputs or non-data edges', () => {
+    const multiGraph: GraphIR = {
+      ...graph,
+      nodes: [
+        ...graph.nodes,
+        { id: 'out-secondary', nodeType: 'artifact', label: '附加输出', dataType: { media: 'text', cardinality: 'single' }, requiresApproval: true },
+        { id: 'out-branch', nodeType: 'artifact', label: '分支输出', dataType: { media: 'text', cardinality: 'single' }, requiresApproval: true },
+      ],
+      edges: [
+        ...graph.edges,
+        { id: 'e-out-2', source: 's-comments', target: 'out-secondary', direction: 'step_to_artifact', slot: 'out2', kind: 'data' },
+        { id: 'e-branch', source: 's-comments', target: 'out-branch', direction: 'step_to_artifact', slot: 'branch', kind: 'branch' },
+      ],
+    };
+    const multiLane = deriveConcurrencyLanes(multiGraph)[0]!;
+    const html = renderToStaticMarkup(
+      <ConcurrencyStepPanel graph={multiGraph} node={node} lane={multiLane} runId={null} items={[]} />,
+    );
+    expect(html).toContain('每条跑完自动继续');
+    expect(html).not.toContain('每条跑完需我确认');
+  });
+
+  it('calls retry-failed with explicit failed keys and never stays stuck in the busy label', async () => {
+    const withRejected = [
+      ...items,
+      item({ itemKey: 'k8', state: 'rejected', title: '被剔除的条目' }),
+    ];
+    const { container, handlers } = mount({ items: withRejected });
+    expect(container.textContent).toContain('仅重跑失败的 1 条');
+    await act(async () => {
+      container
+        .querySelector('[data-retry-failed-items="true"]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(handlers.onRetryFailed).toHaveBeenCalledWith(['k7']);
+    expect(container.textContent).toContain('仅重跑失败的 1 条');
+    expect(container.textContent).not.toContain('重试中…');
+  });
+
+  it('opens the batch review console and modify history through their callbacks', () => {
+    const { container, handlers } = mount();
+    click(container, '[data-open-batch-review="true"]');
+    expect(handlers.onOpenBatchReview).toHaveBeenCalled();
+    const auto = mount({
+      evolutionState: {
+        applied: {
+          proposalId: 'p1',
+          variantId: 'v2',
+          summary: 's',
+          origin: 'auto_evolution',
+          previousVariant: {} as never,
+          createdAt: '',
+        },
+      },
+    });
+    click(auto.container, '[data-view-versions="true"]');
+    expect(auto.handlers.onViewVersions).toHaveBeenCalled();
+  });
+
+  it('disables pace, retry and sample trial controls in a read-only snapshot', () => {
+    const { container, handlers } = mount({ readOnly: true });
+    const pace = container.querySelector('[data-execution-mode="serial"]') as HTMLButtonElement;
+    const retry = container.querySelector('[data-retry-failed-items="true"]') as HTMLButtonElement;
+    const trial = container.querySelector('[data-run-sample-trial="true"]') as HTMLButtonElement;
+    const picker = container.querySelector('[data-sample-picker="true"]') as HTMLSelectElement;
+    expect(pace.disabled).toBe(true);
+    expect(retry.disabled).toBe(true);
+    expect(trial.disabled).toBe(true);
+    expect(picker.disabled).toBe(true);
+    click(container, '[data-execution-mode="serial"]');
+    click(container, '[data-retry-failed-items="true"]');
+    expect(handlers.onApplyDirect).not.toHaveBeenCalled();
+    expect(handlers.onRetryFailed).not.toHaveBeenCalled();
   });
 });

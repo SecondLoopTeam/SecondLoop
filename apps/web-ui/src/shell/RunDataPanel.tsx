@@ -59,9 +59,9 @@ export interface RunDataPanelProps {
 }
 
 const STATE_LABEL: Record<RunNodeView['state'], string> = {
-  queued: '排队中',
+  queued: '等待中',
   running: '运行中',
-  waiting_approval: '待拍板',
+  waiting_approval: '待确认',
   succeeded: '已完成',
   failed: '失败',
   aborted: '已中止',
@@ -561,7 +561,7 @@ export function RunDataPanel(props: RunDataPanelProps) {
                   ) : null}
                   {node.state === 'waiting_approval' ? (
                     <span className="shrink-0 rounded bg-warning-soft px-1 font-label-sm text-[10px] text-warning-ink">
-                      待拍板
+                      待确认
                     </span>
                   ) : null}
                   {node.state === 'failed' ? (

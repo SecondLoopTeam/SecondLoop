@@ -209,7 +209,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
           {props.waitingApproval ? (
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-warning-soft px-2 py-0.5 font-label-sm text-label-sm text-warning-ink">
               <span className="h-1.5 w-1.5 rounded-full bg-warning" />
-              待拍板
+              待确认
             </span>
           ) : null}
           {props.manual ? (

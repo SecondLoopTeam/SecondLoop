@@ -264,7 +264,7 @@ export function ConcurrencyBadge(props: {
     badge.mode === 'runtime' && badge.hasFailure
       ? '存在失败项'
       : badge.mode === 'runtime' && badge.hasTakeover
-        ? '存在待接管项'
+        ? '存在待确认项'
         : null,
     readOnly ? '只读查看' : null,
     '打开批量审校台',

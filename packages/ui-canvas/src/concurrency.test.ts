@@ -1,11 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import type { ArtifactNode, BipartiteEdge, GraphIR, PortSpec, StepNode } from '@secondloop/core';
 import {
+  ITEM_STATUS_LABEL,
   STACK_LAYERS,
   aggregateItemProgress,
+  canonicalItemStatus,
+  canonicalItemStatusLabel,
   compactProgressSummary,
   deriveConcurrencyLanes,
+  isAwaitingApprovalState,
   isRuntimeCount,
+  mergeItemProgress,
   itemCountBadge,
   laneBadgeLabel,
   laneConvergenceLabel,
@@ -165,7 +170,7 @@ describe('item state normalisation + aggregate progress', () => {
     ];
     const progress = aggregateItemProgress(items);
     expect(progress.total).toBe(20);
-    expect(progressSummary(progress)).toBe('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
+    expect(progressSummary(progress)).toBe('共20 · 等待中0 · 排队等浏览器0 · 运行中4 · 待确认1 · 已完成13 · 失败2 · 已跳过0');
     const segments = progressSegments(progress);
     expect(segments.approved).toBeCloseTo(65);
     expect(segments.running).toBeCloseTo(20);
@@ -187,19 +192,23 @@ describe('item state normalisation + aggregate progress', () => {
       { state: 'takeover' },
     ]);
     const compact = compactProgressSummary(active);
-    expect(compact.summary).toBe('进行中 4/20');
+    expect(compact.summary).toBe('运行中 4/20');
     expect(compact.alerts).toEqual([
       { kind: 'failed', label: '失败 2', count: 2 },
-      { kind: 'takeover', label: '待接管 1', count: 1 },
+      { kind: 'takeover', label: '待确认 1', count: 1 },
     ]);
-    expect(compact.detail).toBe('共20 · 进行中4 · 成功13 · 失败2 · 待接管1');
+    expect(compact.detail).toBe('共20 · 等待中0 · 排队等浏览器0 · 运行中4 · 待确认1 · 已完成13 · 失败2 · 已跳过0');
 
     const done = compactProgressSummary(
       aggregateItemProgress([{ state: 'approved' }, { state: 'approved' }]),
     );
     expect(done.summary).toBe('已完成 2/2');
+    const queued = compactProgressSummary(
+      aggregateItemProgress([{ state: 'queued' }, { state: 'queued' }]),
+    );
+    expect(queued.summary).toBe('等待中 2/2');
     expect(done.alerts).toEqual([]);
-    expect(done.detail).toBe('共2 · 进行中0 · 成功2 · 失败0 · 待接管0');
+    expect(done.detail).toBe('共2 · 等待中0 · 排队等浏览器0 · 运行中0 · 待确认0 · 已完成2 · 失败0 · 已跳过0');
   });
 
   it('shows ×N in design mode and the true count at runtime', () => {
@@ -361,5 +370,153 @@ describe('lineage families by runtime lineage and graph fallback', () => {
   it('keeps the plain helper coherent when no graph/run context is supplied', () => {
     const lane = deriveConcurrencyLanes(lineageGraphV5())[0]!;
     expect(lineageFamilyKey(lane)).toBe('same-source:art-main1');
+  });
+});
+
+
+describe('canonical status words and browser queue (Issue #159)', () => {
+  it('maps every raw item state to one of the seven operator-facing words', () => {
+    expect(ITEM_STATUS_LABEL).toEqual({
+      waiting: '等待中',
+      browser_queue: '排队等浏览器',
+      running: '运行中',
+      awaiting_approval: '待确认',
+      succeeded: '已完成',
+      failed: '失败',
+      skipped: '已跳过',
+    });
+    expect(canonicalItemStatus('queued')).toBe('waiting');
+    expect(canonicalItemStatus('running')).toBe('running');
+    expect(canonicalItemStatus('awaiting_approval')).toBe('awaiting_approval');
+    expect(canonicalItemStatus('approved')).toBe('succeeded');
+    expect(canonicalItemStatus('rejected')).toBe('skipped');
+    expect(canonicalItemStatus('aborted')).toBe('failed');
+    expect(canonicalItemStatusLabel('awaiting_approval')).toBe('待确认');
+  });
+
+  it('reports an item waiting for a browser slot as 排队等浏览器 instead of double-counting it', () => {
+    expect(canonicalItemStatus('queued', true)).toBe('browser_queue');
+    expect(canonicalItemStatus('running', true)).toBe('browser_queue');
+    expect(canonicalItemStatusLabel('queued', true)).toBe('排队等浏览器');
+    // Terminal rows never resurrect a queue state after replay.
+    expect(canonicalItemStatus('failed', true)).toBe('failed');
+    // A human checkpoint outranks a stale browser queue flag.
+    expect(canonicalItemStatus('awaiting_approval', true)).toBe('awaiting_approval');
+    expect(canonicalItemStatusLabel('awaiting_approval', true)).toBe('待确认');
+
+    const progress = aggregateItemProgress([
+      { state: 'queued', waitingForBrowser: true },
+      { state: 'queued' },
+      { state: 'awaiting_approval' },
+      { state: 'running' },
+      { state: 'succeeded' },
+      { state: 'failed' },
+      { state: 'excluded' },
+    ]);
+    expect(progress).toEqual({
+      total: 7,
+      pending: 1,
+      running: 1,
+      approved: 1,
+      excluded: 1,
+      failed: 1,
+      takeover: 1,
+      waitingBrowser: 1,
+    });
+    expect(progressSummary(progress)).toBe(
+      '共7 · 等待中1 · 排队等浏览器1 · 运行中1 · 待确认1 · 已完成1 · 失败1 · 已跳过1',
+    );
+    expect(compactProgressSummary(progress).summary).toBe('排队等浏览器 1/7');
+  });
+
+  it('only treats the real awaiting_approval wire state as approvable', () => {
+    expect(isAwaitingApprovalState('awaiting_approval')).toBe(true);
+    expect(isAwaitingApprovalState(' Awaiting_Approval ')).toBe(true);
+    expect(isAwaitingApprovalState('queued')).toBe(false);
+    expect(isAwaitingApprovalState('pending')).toBe(false);
+    expect(isAwaitingApprovalState('takeover')).toBe(false);
+  });
+
+  it('merges SSE item queue state over GET rows by itemKey before aggregating', () => {
+    const merged = mergeItemProgress(
+      [
+        { itemKey: 'e1', state: 'running' },
+        { itemKey: 'e2', state: 'queued', waitingForBrowser: false },
+      ],
+      { itemBrowserQueue: { e1: { waiting: true, waitingAhead: 1 }, e2: { waiting: false } } },
+    );
+    // e1 is counted once as waitingBrowser (not also running); e2 stays queued.
+    expect(merged.progress).toMatchObject({
+      total: 2,
+      waitingBrowser: 1,
+      running: 0,
+      pending: 1,
+    });
+    expect(merged.totalKnown).toBe(true);
+    expect(merged.browserQueueWaiting).toBe(true);
+    expect(compactProgressSummary(merged.progress, merged.totalKnown).summary).toBe(
+      '排队等浏览器 1/2',
+    );
+  });
+
+  it('clears a stale GET waiting flag after an acquired event and keeps node-level status out of counts', () => {
+    const merged = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'queued', waitingForBrowser: true }],
+      { itemBrowserQueue: { e1: { waiting: false } }, browserWaiting: true },
+    );
+    expect(merged.progress.waitingBrowser).toBe(0);
+    expect(merged.progress.pending).toBe(1);
+    expect(merged.totalKnown).toBe(true);
+    expect(merged.browserQueueWaiting).toBe(true);
+
+    const nodeOnly = mergeItemProgress(undefined, { browserWaiting: true });
+    expect(nodeOnly.progress.total).toBe(0);
+    expect(nodeOnly.progress.waitingBrowser).toBe(0);
+    expect(nodeOnly.browserQueueWaiting).toBe(true);
+    expect(nodeOnly.totalKnown).toBe(false);
+  });
+
+  it('matches attempts so an old waiting event cannot override a newer row or awaiting_approval', () => {
+    const stale = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'running', attempt: 2 }],
+      { itemBrowserQueue: { e1: { waiting: true, attempt: 1 } } },
+    );
+    expect(stale.progress).toMatchObject({ running: 1, waitingBrowser: 0 });
+
+    const fresh = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'running', attempt: 2 }],
+      { itemBrowserQueue: { e1: { waiting: true, attempt: 2 } } },
+    );
+    expect(fresh.progress).toMatchObject({ running: 0, waitingBrowser: 1 });
+
+    const approval = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'awaiting_approval', attempt: 1, waitingForBrowser: true }],
+      { itemBrowserQueue: { e1: { waiting: true, attempt: 1 } } },
+    );
+    expect(approval.progress).toMatchObject({
+      takeover: 1,
+      waitingBrowser: 0,
+      pending: 0,
+    });
+    expect(approval.browserQueueWaiting).toBe(false);
+  });
+
+  it('never renders a fraction when the total is unknown', () => {
+    const sseOnly = mergeItemProgress([], {
+      itemBrowserQueue: { e1: { waiting: true }, e2: { waiting: true } },
+    });
+    expect(sseOnly.totalKnown).toBe(false);
+    expect(sseOnly.progress.waitingBrowser).toBe(2);
+    expect(compactProgressSummary(sseOnly.progress, sseOnly.totalKnown).summary).toBe(
+      '排队等浏览器',
+    );
+
+    const unmatched = mergeItemProgress([{ itemKey: 'e1', state: 'running' }], {
+      itemBrowserQueue: { e2: { waiting: true } },
+    });
+    expect(unmatched.totalKnown).toBe(false);
+    expect(compactProgressSummary(unmatched.progress, unmatched.totalKnown).summary).not.toContain(
+      '/',
+    );
   });
 });

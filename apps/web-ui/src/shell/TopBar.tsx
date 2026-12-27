@@ -25,7 +25,7 @@ export interface TopBarProps {
   warnings: number;
   errors: number;
   pendingApprovals: number;
-  /** browser_login checkpoints awaiting a human login (distinct from 待拍板 decisions). */
+  /** browser_login checkpoints awaiting a human login (distinct from 待确认 decisions). */
   pendingLogins: number;
   /** local_network_access checkpoints awaiting an allow/deny decision. */
   pendingLocalAccess?: number;
@@ -42,8 +42,8 @@ export interface TopBarProps {
   /** Compact trial-run sampling controls beside the run button (Issue #52 stage B). */
   trialSlot?: ReactNode;
   /**
-   * The batch-review aggregate (`待审 n/total`), merged with the step approvals into *one*
-   * 「N 处待拍板」 entry. Two badges both saying 待拍板 is what pushed the bar into overflow
+   * The batch-review aggregate (`待确认 n/total`), merged with the step approvals into *one*
+   * 「N 处待确认」 entry. Two badges both saying 待确认 is what pushed the bar into overflow
    * and told the operator there were two unrelated kinds of decision to make.
    */
   pendingReview?: { pending: number; total: number } | null;
@@ -131,32 +131,32 @@ function BarButton(props: {
 }
 
 /**
- * Every pending item as one sentence, with exactly one 待拍板 token.
+ * Every pending item as one sentence, with exactly one 待确认 token.
  *
  * The batch-review aggregate and the plain step approvals are two views of the same
- * 「待拍板」 queue, and the bar used to print both (`3 处待拍板` beside `1 处待拍板（待审
+ * 「待确认」 queue, and the bar used to print both (`3 处待确认` beside `1 处待确认（待审
  * 3/20）`). One entry wins: when a batch review is waiting, it carries the decision with its
- * 待审 n/total detail; otherwise the step approvals count stands alone. Logins, grants and
+ * 待确认 n/total detail; otherwise the step approvals count stands alone. Logins, grants and
  * confirmations keep their own phrases because they are different actions.
  */
 function primaryPendingLabel(props: TopBarProps): string {
   const review = props.pendingReview ?? null;
-  if (review !== null) return '1 处待拍板';
-  if (props.pendingApprovals > 0) return `${String(props.pendingApprovals)} 处待拍板`;
+  if (review !== null) return '1 处待确认';
+  if (props.pendingApprovals > 0) return `${String(props.pendingApprovals)} 处待确认`;
   return '';
 }
 
 /**
- * The detail that follows the primary 待拍板 phrase: the 待审 n/total counts of a batch
+ * The detail that follows the primary 待确认 phrase: the 待确认 n/total counts of a batch
  * review, then any other kind of pending action.
  *
- * Rendered behind `min-[1440px]:inline` so a 1280 bar keeps a compact `1 处待拍板` badge
+ * Rendered behind `min-[1440px]:inline` so a 1280 bar keeps a compact `1 处待确认` badge
  * and its controls fit, while the full sentence still appears where there is room.
  */
 function pendingLabelDetail(props: TopBarProps): string {
   const review = props.pendingReview ?? null;
   const parts: string[] = [];
-  if (review !== null) parts.push(`（待审 ${String(review.pending)}/${String(review.total)}）`);
+  if (review !== null) parts.push(`（待确认 ${String(review.pending)}/${String(review.total)}）`);
   if (props.pendingLogins > 0) parts.push(`${String(props.pendingLogins)} 处待登录`);
   if ((props.pendingLocalAccess ?? 0) > 0) parts.push(`${String(props.pendingLocalAccess)} 处待授权`);
   if ((props.pendingSensitiveActions ?? 0) > 0) {
