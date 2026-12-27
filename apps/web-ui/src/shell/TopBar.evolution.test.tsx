@@ -48,16 +48,16 @@ describe('TopBar 技能优化 entry (Issue #68 C)', () => {
   it('always shows the entry and hides the unread badge at zero', () => {
     const html = renderToStaticMarkup(<TopBar {...props()} />);
     expect(html).toContain('data-evolution-entry="true"');
-    expect(html).toContain('技能优化动态');
-    expect(html).not.toContain('data-evolution-unread-badge');
+    expect(html).toContain('优化建议');
+    expect(html).not.toContain('data-evolution-pending-badge');
     expect(html).not.toContain('data-evolution-running');
   });
 
   it('shows a solid accent unread badge and a running pulse dot', () => {
     const html = renderToStaticMarkup(
-      <TopBar {...props({ evolutionUnreadCount: 2, evolutionRunning: true })} />,
+      <TopBar {...props({ evolutionPendingCount: 2, evolutionRunning: true })} />,
     );
-    const badge = /<[^>]*data-evolution-unread-badge[^>]*>/u.exec(html)?.[0] ?? '';
+    const badge = /<[^>]*data-evolution-pending-badge[^>]*>/u.exec(html)?.[0] ?? '';
     expect(badge).toContain('bg-accent-solid');
     expect(badge).toContain('text-white');
     expect(html.replace(/<[^>]+>/g, '')).toContain('2');
@@ -79,7 +79,7 @@ describe('TopBar 技能优化 entry (Issue #68 C)', () => {
     const root = createRoot(container);
     await act(async () => {
       root.render(
-        <TopBar {...props({ evolutionUnreadCount: 1, onOpenEvolutionRecords })} />,
+        <TopBar {...props({ evolutionPendingCount: 1, onOpenEvolutionRecords })} />,
       );
     });
     const entry = container.querySelector<HTMLButtonElement>('[data-evolution-entry="true"]');

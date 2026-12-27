@@ -73,8 +73,8 @@ export interface TopBarProps {
   onOpenDeliverables(): void;
   onToggleTheme(): void;
   onOpenSettings(): void;
-  /** Evolution records entry (Issue #68): unread badge count, running pulse and drawer state. */
-  evolutionUnreadCount?: number;
+  /** Evolution suggestions entry (Issue #153): the count of pending auto suggestions only. */
+  evolutionPendingCount?: number;
   evolutionRunning?: boolean;
   evolutionDrawerOpen?: boolean;
   onOpenEvolutionRecords?(): void;
@@ -286,11 +286,11 @@ export function TopBar(props: TopBarProps) {
           data-evolution-entry="true"
           data-evolution-active={props.evolutionDrawerOpen === true ? 'true' : 'false'}
           aria-label={
-            (props.evolutionUnreadCount ?? 0) > 0
-              ? `技能优化动态，${String(props.evolutionUnreadCount)} 条未读`
-              : '技能优化动态'
+            (props.evolutionPendingCount ?? 0) > 0
+              ? `优化建议，${String(props.evolutionPendingCount)} 条待采纳`
+              : '优化建议'
           }
-          title="打开技能优化记录"
+          title="打开优化建议"
           onClick={() => props.onOpenEvolutionRecords?.()}
           className={`flex h-11 min-w-11 items-center justify-center gap-1 rounded-lg px-2 text-xs font-label-md whitespace-nowrap transition-all duration-150 active:scale-95 md:h-7 md:min-w-0 md:justify-start ${
             props.evolutionDrawerOpen === true
@@ -306,13 +306,13 @@ export function TopBar(props: TopBarProps) {
               className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-solid"
             />
           ) : null}
-          <span className="hidden min-[1440px]:inline">技能优化动态</span>
-          {(props.evolutionUnreadCount ?? 0) > 0 ? (
+          <span className="hidden min-[1440px]:inline">优化建议</span>
+          {(props.evolutionPendingCount ?? 0) > 0 ? (
             <span
-              data-evolution-unread-badge="true"
+              data-evolution-pending-badge="true"
               className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-accent-solid px-1 font-label-sm text-label-sm font-semibold text-white"
             >
-              {props.evolutionUnreadCount}
+              {props.evolutionPendingCount}
             </span>
           ) : null}
         </button>

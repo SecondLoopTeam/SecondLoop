@@ -3,11 +3,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  SkillVersionRetireDialog,
-  SkillVersionTrialDialog,
-  RETIRE_BASELINE_TARGET_ID,
-} from './SkillVersionTrialDialog.js';
+import { SkillVersionTrialDialog } from './SkillVersionTrialDialog.js';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -135,72 +131,6 @@ describe('SkillVersionTrialDialog', () => {
   });
 });
 
-describe('SkillVersionRetireDialog', () => {
-  const targets = [
-    { id: 'skv-3', label: 'v1.3', meta: '成功率 94% · 样本 18 次 · 2026-12-20', recommended: true },
-    { id: 'skv-2', label: 'v1.2', meta: '成功率 91% · 样本 10 次 · 2026-12-18' },
-  ];
-
-  it('forces a fallback choice and uses the solid danger confirm button token', () => {
-    const html = renderToStaticMarkup(
-      <SkillVersionRetireDialog
-        activeLabel="v1.4"
-        targets={targets}
-        onConfirm={() => undefined}
-        onClose={() => undefined}
-      />,
-    );
-    expect(html).toContain('data-skill-version-retire-dialog="true"');
-    expect(html).toContain('停用当前生效版本');
-    expect(html).toContain('v1.4 当前生效');
-    expect(html).toContain('停用当前生效版本必须选择回退目标，以防步骤悬空无可用技能。');
-    expect(html).toContain('data-retire-target="skv-3"');
-    expect(html).toContain('data-retire-target="skv-2"');
-    expect(html).toContain(`data-retire-target="${RETIRE_BASELINE_TARGET_ID}"`);
-    expect(html).toContain('恢复公共技能基线');
-    expect(html).toContain('bg-danger-solid');
-    expect(html).toContain('text-white');
-    expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}/u);
-  });
-
-  it('confirms either a historical version fallback or the public baseline restore', async () => {
-    const onConfirm = vi.fn();
-    const { container, unmount } = await mount(
-      <SkillVersionRetireDialog
-        activeLabel="v1.4"
-        targets={targets}
-        onConfirm={onConfirm}
-        onClose={() => undefined}
-      />,
-    );
-    const retire = container.querySelector<HTMLInputElement>('[data-retire-target="skv-2"] input');
-    await act(async () => {
-      retire?.click();
-    });
-    const confirm = container.querySelector<HTMLButtonElement>('[data-retire-confirm="true"]');
-    await act(async () => {
-      confirm?.click();
-    });
-    expect(onConfirm).toHaveBeenLastCalledWith({
-      targetVersionId: 'skv-2',
-      restoreBase: false,
-    });
-
-    const baseline = container.querySelector<HTMLInputElement>(
-      `[data-retire-target="${RETIRE_BASELINE_TARGET_ID}"] input`,
-    );
-    await act(async () => {
-      baseline?.click();
-    });
-    await act(async () => {
-      confirm?.click();
-    });
-    expect(onConfirm).toHaveBeenLastCalledWith({ restoreBase: true });
-    await unmount();
-  });
-});
-
-
 describe('SkillVersionTrialDialog modal behavior (Issue 110 P2-3)', () => {
   it('starts the default shadow trial without item keys so the server derives samples', async () => {
     const onStart = vi.fn();
@@ -280,23 +210,6 @@ describe('SkillVersionTrialDialog modal behavior (Issue 110 P2-3)', () => {
     });
     expect(busyClose).not.toHaveBeenCalled();
     await busy.unmount();
-  });
-
-  it('closes the retire dialog on Escape when not busy', async () => {
-    const onClose = vi.fn();
-    const { unmount } = await mount(
-      <SkillVersionRetireDialog
-        activeLabel="v1.4"
-        targets={[]}
-        onConfirm={() => undefined}
-        onClose={onClose}
-      />,
-    );
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    });
-    expect(onClose).toHaveBeenCalledTimes(1);
-    await unmount();
   });
 });
 

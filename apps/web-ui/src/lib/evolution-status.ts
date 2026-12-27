@@ -1,4 +1,5 @@
 import type {
+  GraphIR,
   SkillEvolutionNodeState,
   SkillEvolutionRecordView,
   SkillVersionEventKind,
@@ -106,17 +107,67 @@ export const SKILL_VERSION_STATUS_TONE: Record<SkillVersionStatus, string> = {
 };
 
 /**
- * Issue #147: the five source origins, in the operator-facing wording the version timeline
- * shows. Both the step drawer's version block and the records drawer read this one table so
- * the label cannot drift between surfaces.
+ * Issue #147/#153: the five source origins in plain operator wording. Kept here as the single
+ * mapping source so the step drawer's 修改历史 timeline cannot drift.
  */
 export const SKILL_VERSION_ORIGIN_LABEL: Record<SkillVersionOrigin, string> = {
-  auto_evolution: '系统自动优化',
-  step_edit: 'AI 指令修改',
-  step_fix: '按报错修复',
+  auto_evolution: '自动优化',
+  step_edit: 'AI 修改',
+  step_fix: '报错修复',
   manual_edit: '手动编辑',
-  observed_unattributed: '未归因历史',
+  observed_unattributed: '早期版本',
 };
+
+/** A plain, source-aware fallback summary used when a version carries no `summary`. */
+export function skillVersionSummaryFallback(origin: SkillVersionOrigin | undefined): string {
+  switch (origin) {
+    case 'auto_evolution':
+      return '系统自动优化了这一步';
+    case 'step_edit':
+      return 'AI 修改了这一步';
+    case 'step_fix':
+      return '按报错自动修复了这一步';
+    case 'manual_edit':
+      return '手动编辑了这一步';
+    case 'observed_unattributed':
+      return '早期版本，未记录修改来源';
+    default:
+      return '记录了这一步的一个版本';
+  }
+}
+
+/**
+ * Issue #153: strip only the leading YAML frontmatter block from a SKILL.md body so a rule
+ * diff shows prose rules rather than config headers.
+ *
+ * Parsed line-by-line: only a `---` line at the very start begins a frontmatter block, and the
+ * first following `---` line closes it. This avoids the old regex swallowing body content when
+ * the header is empty (`---\n---\n正文\n---`) and leaves an unclosed leading `---` untouched.
+ * A `---` separator later in the body survives, CRLF/no-trailing-newline input is handled, and
+ * a file without leading frontmatter is left unchanged.
+ */
+export function stripSkillFrontmatter(markdown: string): string {
+  const withoutBom = markdown.replace(/^\uFEFF/u, '');
+  const lines = withoutBom.split('\n');
+  const first = lines[0]?.replace(/\r$/u, '').trim();
+  if (first !== '---') return withoutBom;
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index]?.replace(/\r$/u, '').trim();
+    if (line === '---') return lines.slice(index + 1).join('\n');
+  }
+  return withoutBom;
+}
+
+/**
+ * Remove standard unified-diff hunk headers (`@@ -a,b +c,d @@`) so a rule diff has no
+ * line-number noise, while leaving prose that happens to contain `@@` untouched.
+ */
+export function stripHunkHeaders(text: string): string {
+  return text
+    .split('\n')
+    .filter((line) => !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u.test(line))
+    .join('\n');
+}
 
 /**
  * Source badge tones, all drawn from existing semantic tokens (Issue #147 D): AI-driven edits
@@ -134,6 +185,36 @@ export const SKILL_VERSION_ORIGIN_TONE: Record<SkillVersionOrigin, string> = {
 /** A version belongs to the human-edit group unless it is the system's own optimisation. */
 export function skillVersionOriginGroup(origin: SkillVersionOrigin): 'human' | 'auto' {
   return origin === 'auto_evolution' ? 'auto' : 'human';
+}
+
+/**
+ * Issue #153 UX bug 3: the canvas card's green 「已自动优化 · 查看变动」 badge must only show
+ * while the step still carries a custom variant package AND its live version is an
+ * `auto_evolution` version. After the operator restores the public default skill
+ * (`skillRef.variant` cleared) or rolls back to a manual/step_edit/step_fix/observed version,
+ * the backend may still report `state.applied` from the proposal audit row; strip it in the
+ * shell's presentation mapping so the canvas card cannot contradict the drawer.
+ */
+export function effectiveEvolutionNodes(
+  states: Readonly<Record<string, SkillEvolutionNodeState>>,
+  graph: GraphIR | null | undefined,
+): Record<string, SkillEvolutionNodeState> {
+  const nodeById = new Map((graph?.nodes ?? []).map((node) => [node.id, node]));
+  const next: Record<string, SkillEvolutionNodeState> = {};
+  for (const [nodeId, state] of Object.entries(states)) {
+    const graphNode = nodeById.get(nodeId);
+    const hasCustomVariant =
+      graphNode?.nodeType === 'step' && graphNode.skillRef?.variant !== undefined;
+    const activeOrigin = state.activeVersion?.origin;
+    const nonAutoActive = activeOrigin !== undefined && activeOrigin !== 'auto_evolution';
+    if (state.applied !== undefined && (!hasCustomVariant || nonAutoActive)) {
+      const { applied: _applied, ...rest } = state;
+      next[nodeId] = rest;
+    } else {
+      next[nodeId] = state;
+    }
+  }
+  return next;
 }
 
 /** The records/version source filter. `human` covers every non-auto origin. */
@@ -184,26 +265,22 @@ export interface TrialBlockedReason {
 }
 
 
-/** Stable short label (v1.4 / v1a2b3c) for a version row in both themes. */
 /**
- * Issue 110 P2-1: the rollback actor the version row carries from the server
- * (`SkillVersionView.rollbackActor`). Absent means the version was not rolled back, so the
- * timeline must NOT fall back to a node-level lastRollback event.
+ * Issue #153 P2-5: plain version label for rollback notices and trial dialogs. Uses the
+ * backend's stable node-local `versionNumber` (`第 N 版`) and falls back to a neutral name
+ * when the state page has not loaded the numbered detail yet — never fabricates `v1` from
+ * `baseSkillVersion`.
  */
-export function skillVersionRollbackActor(version: object): 'auto' | 'manual' | undefined {
-  const actor = (version as { rollbackActor?: unknown }).rollbackActor;
-  return actor === 'auto' || actor === 'manual' ? actor : undefined;
-}
-
 export function formatSkillVersionLabel(version: {
+  versionNumber?: number;
   baseSkillVersion?: string;
   contentHash?: string;
   id: string;
 }): string {
-  const base = version.baseSkillVersion?.trim();
-  if (base !== undefined && base !== '') return base.startsWith('v') ? base : `v${base}`;
-  const digest = version.contentHash ?? version.id;
-  return `v${digest.slice(0, 6)}`;
+  if (typeof version.versionNumber === 'number' && Number.isFinite(version.versionNumber)) {
+    return `第 ${String(version.versionNumber)} 版`;
+  }
+  return '该版本';
 }
 
 const KNOWN_PROPOSAL_STATUSES: readonly string[] = [

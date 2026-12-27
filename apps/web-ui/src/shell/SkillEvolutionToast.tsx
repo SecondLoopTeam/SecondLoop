@@ -19,12 +19,12 @@ export const EVOLUTION_TOAST_AUTO_DISMISS_MS = 6000;
 
 export interface SkillEvolutionToastProps {
   stepName: string;
-  variant: 'applied' | 'failed' | 'rolled_back';
+  variant: 'applied' | 'failed' | 'rolled_back' | 'restored';
   /** Opens the diff for the step in the records drawer. */
   onViewDiff(): void;
   /** One-click restore of the step's previous variant (applied toast only). */
   onRestore?(): void;
-  /** Opens the failure reason in the records drawer (failed/rolled_back toast). */
+  /** Opens the failure reason in the records drawer (failed toast). */
   onViewReason?(): void;
   /** Concise degradation reason, kept as tooltip context for the rollback alert. */
   rollbackReason?: string;
@@ -32,7 +32,7 @@ export interface SkillEvolutionToastProps {
   restoredVersionLabel?: string;
   /** Kept for callers that still pass the baseline shortcut. */
   onViewBaseline?(): void;
-  /** Kept for callers that still pass the version-timeline shortcut. */
+  /** Opens the step's 修改历史 tab (rolled_back toast; Issue #153). */
   onViewVersionRecords?(): void;
   onClose(): void;
   /** History snapshot replay is inspect-only: restore disables with an explanation. */
@@ -49,11 +49,22 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
   });
 
   const applied = props.variant === 'applied';
+  const restored = props.variant === 'restored';
+  const success = applied || restored;
+  const restoredLabel = props.restoredVersionLabel?.trim() ?? '';
+  const restoredText =
+    restoredLabel === ''
+      ? '已恢复完成'
+      : restoredLabel === '初始默认技能'
+        ? '已恢复为初始默认技能'
+        : `已恢复至${restoredLabel}`;
   const text = applied
     ? EVOLUTION_TOAST_TEXT.applied(props.stepName)
     : rolledBack
       ? EVOLUTION_TOAST_TEXT.rolled_back(props.stepName)
-      : EVOLUTION_TOAST_TEXT.failed(props.stepName);
+      : restored
+        ? restoredText
+        : EVOLUTION_TOAST_TEXT.failed(props.stepName);
 
   if (rolledBack) {
     const restored = props.restoredVersionLabel?.trim() ?? '';
@@ -61,8 +72,10 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
       restored === ''
         ? `已自动回滚：步骤「${props.stepName}」已恢复至稳定版`
         : `已自动回滚：步骤「${props.stepName}」已恢复至稳定版 ${restored}`;
+    // Issue #153: a rollback alert opens the step's 修改历史 (where the restored version and
+    // restore events live), never the empty-focus suggestions inbox.
     const viewReason =
-      props.onViewReason ?? props.onViewVersionRecords ?? props.onViewBaseline ?? props.onViewDiff;
+      props.onViewVersionRecords ?? props.onViewReason ?? props.onViewBaseline ?? props.onViewDiff;
     return (
       <div
         className="pointer-events-none max-w-full"
@@ -120,15 +133,15 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
     >
       <div
         className={`pointer-events-auto flex max-w-[min(520px,calc(100vw-2rem))] items-center gap-2 rounded-lg border bg-surface px-3 py-2 shadow-[0_4px_12px_rgba(15,23,42,0.06)] ${
-          applied ? 'border-success/40' : 'border-danger/40'
+          success ? 'border-success/40' : 'border-danger/40'
         }`}
         onMouseEnter={timer.onMouseEnter}
         onMouseLeave={timer.onMouseLeave}
       >
         <Icon
-          name={applied ? 'check_circle' : 'error'}
+          name={success ? 'check_circle' : 'error'}
           size={16}
-          className={`shrink-0 ${applied ? 'text-success' : 'text-danger-ink'}`}
+          className={`shrink-0 ${success ? 'text-success' : 'text-danger-ink'}`}
         />
         <span
           className="min-w-0 break-words font-body-sm text-body-sm text-text-primary"
@@ -136,7 +149,7 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
         >
           {text}
         </span>
-        {applied ? (
+        {restored ? null : applied ? (
           <>
             <button
               type="button"
