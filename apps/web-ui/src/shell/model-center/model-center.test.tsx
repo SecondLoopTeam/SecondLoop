@@ -574,7 +574,7 @@ describe('S1B 模型抽屉', () => {
       setInputValue(temperature, '0.5');
     });
     await act(async () => {
-      buttonByText(container, '高').click();
+      setSelectValue(container.querySelector('#model-reasoning') as HTMLSelectElement, 'high');
     });
     await act(async () => {
       buttonByText(container, '创建模型').click();
@@ -676,7 +676,7 @@ describe('S1B 模型抽屉', () => {
       edit.click();
     });
     expect(container.textContent).toContain('该模型不支持思考强度调节');
-    expect(container.querySelector('[data-reasoning-tiers="true"]')).toBeNull();
+    expect(container.querySelector('[data-reasoning-select="true"]')).toBeNull();
   });
 });
 
@@ -966,9 +966,9 @@ describe('R2 fixes', () => {
     });
     const drawer = drawerOf(container);
     expect(drawer.textContent).toContain('该模型不支持完全关闭思考，最低为低');
-    const labels = Array.from(drawer.querySelectorAll('[data-reasoning-tier]')).map((button) =>
-      button.textContent?.trim(),
-    );
+    const select = drawer.querySelector('#model-reasoning') as HTMLSelectElement;
+    expect(select.value).toBe('medium');
+    const labels = Array.from(select.options).map((option) => option.textContent?.trim());
     expect(labels).toEqual(['模型默认', '低', '中', '高', '超高', '极限']);
     expect(labels).not.toContain('关闭');
   });

@@ -431,38 +431,44 @@ export function ModelDrawer(props: ModelDrawerProps) {
           </div>
 
           <div className="flex flex-col gap-1.5 border-t border-border/50 pt-1">
-            <span className="font-label-md text-label-md text-text-primary">默认思考强度</span>
             {reasoningSpec.tiers.length === 0 ? (
-              <p
-                data-reasoning-note="true"
-                className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
-              >
-                {reasoningNote ?? '该模型不支持思考强度调节'}
-              </p>
+              <>
+                <span className="font-label-md text-label-md text-text-primary">默认思考强度</span>
+                <p
+                  data-reasoning-note="true"
+                  className="rounded-lg bg-warning-soft/40 px-2 py-1 font-body-sm text-body-sm text-warning-ink"
+                >
+                  {reasoningNote ?? '该模型不支持思考强度调节'}
+                </p>
+              </>
             ) : (
               <>
-                <div
-                  role="group"
-                  aria-label="默认思考强度"
-                  data-reasoning-tiers="true"
-                  className="flex flex-wrap gap-0.5 rounded-lg border border-border bg-surface-sunken p-0.5"
+                <label
+                  htmlFor="model-reasoning"
+                  className="font-label-md text-label-md text-text-primary"
                 >
-                  {reasoningOptions.map((tier) => (
-                    <button
-                      key={tier}
-                      type="button"
-                      data-reasoning-tier={tier}
-                      aria-pressed={effectiveReasoning === tier}
-                      onClick={() => setReasoning(tier)}
-                      className={
-                        effectiveReasoning === tier
-                          ? 'h-7 min-w-[44px] flex-1 basis-[48px] rounded-md bg-surface px-1 font-label-md text-label-md whitespace-nowrap text-accent shadow-sm'
-                          : 'h-7 min-w-[44px] flex-1 basis-[48px] rounded-md px-1 font-label-md text-label-md whitespace-nowrap text-text-secondary hover:text-text-primary'
-                      }
-                    >
-                      {REASONING_LABEL[tier]}
-                    </button>
-                  ))}
+                  默认思考强度
+                </label>
+                <div className="relative">
+                  <select
+                    id="model-reasoning"
+                    data-reasoning-select="true"
+                    value={effectiveReasoning}
+                    disabled={props.busy}
+                    onChange={(event) => setReasoning(event.target.value as ReasoningEffort)}
+                    className={`${FIELD_CLASS} appearance-none pr-8 disabled:cursor-not-allowed disabled:opacity-60`}
+                  >
+                    {reasoningOptions.map((tier) => (
+                      <option key={tier} value={tier}>
+                        {REASONING_LABEL[tier]}
+                      </option>
+                    ))}
+                  </select>
+                  <Icon
+                    name="expand_more"
+                    size={16}
+                    className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-text-secondary"
+                  />
                 </div>
                 <p className="font-body-sm text-body-sm text-text-muted">
                   单步未指定思考强度时采用此默认值
