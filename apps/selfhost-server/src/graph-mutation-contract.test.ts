@@ -1,13 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { GraphMutation } from '@secondloop/core';
+import type { GraphMutation, StepNode } from '@secondloop/core';
+import { computeInputHash, effectiveNodeConfig, stepSourceIdentity } from '@secondloop/core';
 import {
   GRAPH_MUTATION_HARD_RULES,
   GRAPH_MUTATION_SHAPES,
+  ITEM_EXECUTION_GUIDANCE,
   STEP_PROVENANCE_RULES,
   validateEnvBindingKinds,
+  validateItemExecutionModeShape,
   validateMcpMountsShape,
   validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
+import { computeStepDefinitionFingerprint } from './skill-evolution-fingerprint.js';
 import { SKILL_AUTHORING_RULES } from './skill-authoring.js';
 
 /**
@@ -167,5 +171,72 @@ describe('MCP step selection contract (Issue #93)', () => {
     expect(validateMcpMountsShape([{ serverId: 's', allowedTools: [1] }], undefined, 'node')).toContain(
       'allowedTools',
     );
+  });
+});
+
+
+describe('itemExecutionMode contract (Issue #157)', () => {
+  it('documents itemExecutionMode on addStep and updateStep shapes', () => {
+    const shapes = GRAPH_MUTATION_SHAPES.join('\n');
+    expect(shapes).toContain('itemExecutionMode');
+    const updateShape = GRAPH_MUTATION_SHAPES.find((shape) => shape.includes('"kind":"updateStep"'));
+    expect(updateShape).toContain('itemExecutionMode');
+  });
+
+  it('validateItemExecutionModeShape accepts parallel/serial and rejects illegal values or config double-writes', () => {
+    expect(validateItemExecutionModeShape('parallel', {}, 'node')).toBeNull();
+    expect(validateItemExecutionModeShape('serial', {}, 'node')).toBeNull();
+    expect(validateItemExecutionModeShape(undefined, {}, 'node')).toBeNull();
+    expect(validateItemExecutionModeShape('queued', {}, 'node')).toContain('itemExecutionMode');
+    expect(
+      validateItemExecutionModeShape(undefined, { itemExecutionMode: 'serial' }, 'node'),
+    ).toContain('config.itemExecutionMode');
+  });
+
+  it('ITEM_EXECUTION_GUIDANCE states both decision layers, serial explanation and positive/negative examples', () => {
+    const guidance = ITEM_EXECUTION_GUIDANCE.join('\n');
+    expect(guidance).toContain('何时拆成逐条步骤');
+    expect(guidance).toContain('留作单步整体');
+    expect(guidance).toContain('同时运行');
+    expect(guidance).toContain('依次逐条');
+    expect(guidance).toContain('fanout: "element"');
+    expect(guidance).toContain('itemExecutionMode');
+    expect(guidance).toContain('list → single');
+    expect(guidance).toContain('whole');
+    expect(guidance).toContain('建图说明');
+    expect(guidance).toContain('发评论');
+    expect(guidance).toContain('验证码');
+    expect(guidance).toContain('config.itemExecutionMode');
+  });
+
+  it('keeps input hash and step-definition fingerprint unchanged across parallel/serial', () => {
+    const base: StepNode = {
+      id: 's1',
+      nodeType: 'step',
+      label: 'S',
+      kind: 'skill',
+      executionTier: 'fast',
+      skillRef: { skillId: 'writer', skillVersion: '1.0.0' },
+      inputs: [],
+      outputs: [],
+      config: { tone: 'warm' },
+    };
+    const hashOf = (node: StepNode): string =>
+      computeInputHash({
+        upstreamArtifactHashes: ['up'],
+        sourceIdentity: stepSourceIdentity(node),
+        nodeConfig: effectiveNodeConfig(node),
+        blackboardContentHash: 'bb',
+        humanRevisionInstructions: [],
+        loopIteration: 0,
+      });
+    const parallel: StepNode = { ...base, itemExecutionMode: 'parallel' };
+    const serial: StepNode = { ...base, itemExecutionMode: 'serial' };
+    expect(hashOf(serial)).toBe(hashOf(parallel));
+    expect(hashOf(serial)).toBe(hashOf(base));
+    expect(computeStepDefinitionFingerprint(serial)).toBe(
+      computeStepDefinitionFingerprint(parallel),
+    );
+    expect(computeStepDefinitionFingerprint(serial)).toBe(computeStepDefinitionFingerprint(base));
   });
 });

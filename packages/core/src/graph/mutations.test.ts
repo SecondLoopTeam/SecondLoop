@@ -19,6 +19,7 @@ import {
   newLightStep,
   newStepNode,
 } from './mutations.js';
+import { projectStepFieldDiff } from './step-field-diff.js';
 import { validateGraph, validateTypes } from './topology.js';
 
 /**
@@ -1057,5 +1058,140 @@ describe('variant scripts (Issue #42)', () => {
         },
       },
     ]);
+  });
+});
+
+
+describe('itemExecutionMode (Issue #157)', () => {
+  it('writes itemExecutionMode on the top-level node field and keeps it out of config', () => {
+    const applied = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'serial' } },
+    ]);
+    const node = nodeOf<StepNode>(applied.graph, 's-draft');
+    expect(node.itemExecutionMode).toBe('serial');
+    expect(node.config).toEqual({ tone: 'warm' });
+    expect('itemExecutionMode' in node.config).toBe(false);
+  });
+
+  it('rejects config.itemExecutionMode on both updateStep and addStep', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        {
+          kind: 'updateStep',
+          nodeId: 's-draft',
+          patch: { config: { itemExecutionMode: 'serial' } },
+        },
+      ]),
+    ).toThrow(/config\.itemExecutionMode/);
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        {
+          kind: 'addStep',
+          node: newStepNode({
+            id: 's-new',
+            label: 'New',
+            skillId: 'new-skill',
+            config: { itemExecutionMode: 'serial' },
+          }),
+        },
+      ]),
+    ).toThrow(MutationError);
+  });
+
+  it('rejects an illegal itemExecutionMode on both updateStep and addStep', () => {
+    expect(() =>
+      applyMutations(pipelineGraph(), [
+        {
+          kind: 'updateStep',
+          nodeId: 's-draft',
+          patch: { itemExecutionMode: 'queued' as unknown as 'serial' },
+        },
+      ]),
+    ).toThrow(MutationError);
+    const badNode = {
+      ...newStepNode({ id: 's-bad', label: 'Bad', skillId: 'skill' }),
+      itemExecutionMode: 'concurrent',
+    } as unknown as StepNode;
+    expect(() =>
+      applyMutations(pipelineGraph(), [{ kind: 'addStep', node: badNode }]),
+    ).toThrow(MutationError);
+  });
+
+  it('keeps input hash and source identity byte-identical across parallel/serial toggles', () => {
+    const parallel = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'parallel' } },
+    ]);
+    const serial = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'serial' } },
+    ]);
+    const legacy = pipelineGraph();
+    const parallelNode = nodeOf<StepNode>(parallel.graph, 's-draft');
+    const serialNode = nodeOf<StepNode>(serial.graph, 's-draft');
+    const legacyNode = nodeOf<StepNode>(legacy, 's-draft');
+
+    expect(identityOf(serialNode)).toBe(identityOf(parallelNode));
+    expect(identityOf(serialNode)).toBe(identityOf(legacyNode));
+    expect(stepSourceIdentity(serialNode)).toBe(stepSourceIdentity(parallelNode));
+  });
+
+  it('restores parallel <-> serial and the legacy undefined default through snapshot undo/redo', () => {
+    const snapshots: GraphIR[] = [pipelineGraph()];
+    let cursor = 0;
+    const commit = (mutations: Parameters<typeof applyMutations>[1]): GraphIR => {
+      const next = applyMutations(snapshots[cursor]!, mutations).graph;
+      snapshots.splice(cursor + 1);
+      snapshots.push(next);
+      cursor += 1;
+      return next;
+    };
+    const undo = (): GraphIR => {
+      cursor -= 1;
+      return snapshots[cursor]!;
+    };
+    const redo = (): GraphIR => {
+      cursor += 1;
+      return snapshots[cursor]!;
+    };
+
+    commit([{ kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'serial' } }]);
+    expect(nodeOf<StepNode>(snapshots[cursor]!, 's-draft').itemExecutionMode).toBe('serial');
+
+    // Undo the very first write: the optional field must disappear again, not stick at serial.
+    const backToDefault = undo();
+    expect(nodeOf<StepNode>(backToDefault, 's-draft').itemExecutionMode).toBeUndefined();
+    expect(Object.hasOwn(nodeOf<StepNode>(backToDefault, 's-draft'), 'itemExecutionMode')).toBe(
+      false,
+    );
+    expect(nodeOf<StepNode>(redo(), 's-draft').itemExecutionMode).toBe('serial');
+
+    commit([{ kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'parallel' } }]);
+    expect(nodeOf<StepNode>(undo(), 's-draft').itemExecutionMode).toBe('serial');
+    expect(nodeOf<StepNode>(undo(), 's-draft').itemExecutionMode).toBeUndefined();
+    expect(nodeOf<StepNode>(redo(), 's-draft').itemExecutionMode).toBe('serial');
+    expect(nodeOf<StepNode>(redo(), 's-draft').itemExecutionMode).toBe('parallel');
+  });
+
+  it('round-trips serial -> parallel like undo/redo and projects the field change', () => {
+    const serial = applyMutations(pipelineGraph(), [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'serial' } },
+    ]);
+    expect(serial.graph.version).toBe(4);
+    const restored = applyMutations(serial.graph, [
+      { kind: 'updateStep', nodeId: 's-draft', patch: { itemExecutionMode: 'parallel' } },
+    ]);
+    expect(nodeOf<StepNode>(restored.graph, 's-draft').itemExecutionMode).toBe('parallel');
+    expect(nodeOf<StepNode>(pipelineGraph(), 's-draft').itemExecutionMode).toBeUndefined();
+
+    const changes = projectStepFieldDiff(
+      nodeOf<StepNode>(pipelineGraph(), 's-draft'),
+      nodeOf<StepNode>(serial.graph, 's-draft'),
+    );
+    expect(changes).toContainEqual({
+      scope: 'config',
+      kind: 'add',
+      before: null,
+      after: 'serial',
+      label: '参数 itemExecutionMode',
+    });
   });
 });

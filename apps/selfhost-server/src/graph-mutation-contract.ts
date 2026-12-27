@@ -136,11 +136,11 @@ export const SUBTREE_MUTATION_KINDS: ReadonlySet<string> = new Set<string>([
  */
 export const GRAPH_MUTATION_SHAPES: readonly string[] = [
   '- {"kind":"addArtifact","node":{"id","nodeType":"artifact","label","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"mcpServers"?:[{"serverId","allowedTools"?}],"allowCache"?:false,"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"。kind:"skill" 挂载外部 MCP 时用顶层 node.mcpServers=[{serverId,allowedTools?}]（serverId 来自 list_mcp_servers，allowedTools 留空即开放该服务器已启用全部工具），allowCache 默认 false（实时不复用缓存；显式允许复用才设 true）；挂载外部 MCP 与顶层 mcp 互斥',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"inputs":[],"outputs":[],"config":{}}}',
-  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"mcp","executionTier":"fast","mcp":{"serverId","toolName","arguments":{},"noCache"?},"inputs":[],"outputs":[],"config":{}}} // 确定性 MCP 步骤：绑定只能写在顶层 mcp（serverId 来自 list_mcp_servers，参数结构先 get_mcp_tool_schema）；严禁写 config.mcp，参数值可用 {{param:key}}/{{asset:name}}/{{env:KEY}} 插值',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"skill","executionTier","skillRef":{"skillId","skillVersion","variant"?},"itemExecutionMode"?:"parallel"|"serial","mcpServers"?:[{"serverId","allowedTools"?}],"allowCache"?:false,"inputs":[],"outputs":[],"config":{}}} // kind:"skill" 为公共技能直用（无 variant 即公共）；需微调公共步骤或使用 role=base 底板时，必须在同一批 mutations 中紧随其后追加 forkSkillVariant；自定义/无匹配步骤也可用 kind:"light"。kind:"skill" 挂载外部 MCP 时用顶层 node.mcpServers=[{serverId,allowedTools?}]（serverId 来自 list_mcp_servers，allowedTools 留空即开放该服务器已启用全部工具），allowCache 默认 false（实时不复用缓存；显式允许复用才设 true）；挂载外部 MCP 与顶层 mcp 互斥。逐条步骤的执行节奏写在顶层 node.itemExecutionMode（"parallel" 缺省=同时运行，"serial"=依次逐条），严禁写进 node.config.itemExecutionMode',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"light","executionTier":"fast","lightSpec":{"mode":"inline_prompt","prompt":"..."},"itemExecutionMode"?:"parallel"|"serial","inputs":[],"outputs":[],"config":{}}}',
+  '- {"kind":"addStep","node":{"id","nodeType":"step","label","kind":"mcp","executionTier":"fast","mcp":{"serverId","toolName","arguments":{},"noCache"?},"itemExecutionMode"?:"parallel"|"serial","inputs":[],"outputs":[],"config":{}}} // 确定性 MCP 步骤：绑定只能写在顶层 mcp（serverId 来自 list_mcp_servers，参数结构先 get_mcp_tool_schema）；严禁写 config.mcp，参数值可用 {{param:key}}/{{asset:name}}/{{env:KEY}} 插值',
   '- {"kind":"connect","edge":{"source","target","slot","kind"?,"fanout"?:"element"|"whole","lineageInherit"?}}',
-  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?,"mcp"?,"mcpServers"?,"allowCache"?}}',
+  '- {"kind":"updateStep","nodeId":"...","patch":{"label"?,"skillId"?,"variant"?,"config"?,"inputs"?,"outputs"?,"lightPrompt"?,"mcp"?,"mcpServers"?,"allowCache"?,"itemExecutionMode"?:"parallel"|"serial"}}',
   '- {"kind":"updateArtifactType","nodeId":"...","dataType":{"media","cardinality","semanticTag"?,"requiredFields"?,"mediaConstraints"?}} // 必须传完整 dataType；可用 requiredFields 给产物补齐/新增字段声明',
   '- {"kind":"setApproval","nodeId":"...","requiresApproval":true,"deliverable":false}',
   '- {"kind":"setSourceInput","nodeId":"...","value":...}',
@@ -186,6 +186,7 @@ export const GRAPH_MUTATION_HARD_RULES: readonly string[] = [
   '- Every step must declare at least one output port; a step that produces nothing fails validation.',
   '- `connect.edge.fanout` 仅是意图：源为 list、目标端口为 single 且需逐项处理时传 `"element"`，服务端据此推导；否则按 `whole`（整份列表作为一个输入），不传即 `whole`（旧图语义不变）。',
   '- `connect.edge.lineageInherit` 为布尔意图：为 `true` 时下游产物按源条目同源派生并沿用源条目的稳定标识（仅在 fanout=element 时有意义，缺省 false）。运行时的具体标识由系统推导，不会出现在连接或 mutation 中。',
+  '- 逐条步骤的执行节奏只能写在步骤顶层 `itemExecutionMode`（`"parallel"` 缺省=同时运行，`"serial"`=依次逐条），严禁写进 `config.itemExecutionMode`；选 `serial` 时必须在建图说明里用大白话解释原因。',
 ];
 
 /**
@@ -283,6 +284,21 @@ export function describeMcpDirectoryForAgent(
 }
 
 /**
+ * Issue #157: two-layer decision guidance for per-item step scheduling (fan-out vs whole,
+ * parallel vs serial) plus concrete positive/negative examples. Shared verbatim by the
+ * one-shot builder (`agent.ts`) and the streaming chat prompt (`agent-chat.ts`).
+ */
+export const ITEM_EXECUTION_GUIDANCE: readonly string[] = [
+  '逐条步骤与串并行决策准则（Issue #157，先判是否拆条，再判同时运行还是依次逐条）：',
+  '- 第一层 · 何时拆成逐条步骤 vs 留作单步整体：条目互相独立、单条耗时较重或容易个别失败 → 拆成逐条步骤（上游 list → 目标 single 端口，connect 传 `fanout: "element"`）；前后强依赖（翻页/续写等必须按上一条结果继续）或极轻量批量处理（筛选/排序/汇总/短标题翻译）→ 留作单步整体（`fanout: "whole"` 或不拆）。',
+  '- 第二层 · 拆成逐条后，何时选「同时运行（`parallel`）」vs「依次逐条（`serial`）」：纯文本分析、脚本、独立接口、公开无风控网页 → 默认 `itemExecutionMode: "parallel"`（缺省即 parallel）；共用同一登录账号的写操作（发评论/发私信/点赞/下单）或强风控易触发验证码/登录墙的站点 → 默认 `itemExecutionMode: "serial"`。',
+  '- 选 `serial` 时，必须在建图说明（summary）里用大白话解释原因（例如「这些评论要用同一个登录账号发送，同时发容易触发平台风控和验证码，所以改成一条一条依次执行」），不能只写「按顺序执行」。',
+  '- 逐条执行节奏只能写在步骤顶层 `node.itemExecutionMode` / `patch.itemExecutionMode`，严禁写进 `config.itemExecutionMode`；`"parallel"` 与 `"serial"` 可随时切换，不影响已有缓存与步骤定义。',
+  '- 正例（list → single 逐项并发）：上游产物是 list，逐条步骤声明 single 输入端口，connect 写 { source, target, slot, fanout: "element" }；步骤节点写 `itemExecutionMode: "parallel"`（或省略使用缺省值），让互相独立的条目同时处理。',
+  '- 反例（whole 整列表整体处理）：需要把整个列表一起排序/汇总/筛选，或翻页抓取必须基于上一页结果继续时，不要拆成逐条步骤；connect 用 `fanout: "whole"`（或不传 fanout），步骤直接接收整份列表作为一个输入整体处理。',
+];
+
+/**
  * Issue #93: how a model should choose between the two MCP-backed step kinds. Shared verbatim
  * by the streaming chat prompt (and available to the one-shot builder) so the selection guidance
  * has a single definition and cannot drift.
@@ -346,6 +362,30 @@ export function validateMcpMountsShape(
         return `${field}.mcpServers[${String(index)}].allowedTools 若提供必须是非空字符串数组。`;
       }
     }
+  }
+  return null;
+}
+
+/**
+ * Issue #157: structural check for a step's `itemExecutionMode` and its forbidden
+ * `config.itemExecutionMode` double-write. Returns an actionable Chinese message or `null`.
+ * The scheduling mode lives only on the top-level node/patch field so toggling it never
+ * changes the cache key or the step-definition fingerprint.
+ */
+export function validateItemExecutionModeShape(
+  itemExecutionMode: unknown,
+  config: unknown,
+  field: string,
+): string | null {
+  if (isPlainObject(config) && Object.prototype.hasOwnProperty.call(config, 'itemExecutionMode')) {
+    return `${field} 禁止把执行节奏写进 config（禁止 config.itemExecutionMode），请改用顶层 itemExecutionMode。`;
+  }
+  if (
+    itemExecutionMode !== undefined &&
+    itemExecutionMode !== 'parallel' &&
+    itemExecutionMode !== 'serial'
+  ) {
+    return `${field}.itemExecutionMode 只能是 "parallel" 或 "serial"（当前为 ${JSON.stringify(itemExecutionMode ?? null)}）。`;
   }
   return null;
 }
@@ -859,6 +899,9 @@ export function validateStepConfigForAgent(config: unknown): string | null {
   const forbidden = findForbiddenAgentPayload(config, { actionIntent: false });
   if (forbidden !== null) return forbidden.reason;
   const record = config as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(record, 'itemExecutionMode')) {
+    return 'config.itemExecutionMode 不合法：逐条执行节奏只能写在步骤顶层的 itemExecutionMode 字段，禁止写入 config.itemExecutionMode。';
+  }
   const bindings = record['envBindings'];
   if (bindings !== undefined) {
     if (typeof bindings !== 'object' || bindings === null || Array.isArray(bindings)) {

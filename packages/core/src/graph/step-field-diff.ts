@@ -131,6 +131,11 @@ function configView(node: StepNode | undefined): Record<string, unknown> {
   if (node?.allowCache === true) {
     base['allowCache'] = true;
   }
+  // Issue #157: per-item scheduling mode is an execution-time switch; project it when set so
+  // a parallel ↔ serial toggle shows up as a field change without touching cache identity.
+  if (node?.itemExecutionMode !== undefined) {
+    base['itemExecutionMode'] = node.itemExecutionMode;
+  }
   return base;
 }
 
