@@ -1035,3 +1035,129 @@ describe('card toolbar portal placement and viewport guards (review fix)', () =>
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
   });
 });
+
+/**
+ * Issue #169: a type switch must not silently drop the constraints the flow data cannot
+ * carry (mediaConstraints / elementType). `applyType` reads the real ArtifactNode.dataType
+ * off the graph, merges the patch, then keeps each optional field only while it still
+ * applies: media-fixed only while the media is unchanged, element type only while a list.
+ */
+describe('artifact type switch preserves applicable constraints (Issue #169)', () => {
+  function graphWithArtifactType(dataType: Record<string, unknown>): GraphIR {
+    return {
+      graphId: 'g',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'p1',
+          nodeType: 'step',
+          label: '生图步骤',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: { skillId: 'image', skillVersion: '1.0.0' },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+        { id: 'n1', nodeType: 'artifact', label: '配图', dataType },
+      ],
+      edges: [
+        {
+          id: 'e1',
+          source: 'p1',
+          target: 'n1',
+          slot: 'card',
+          kind: 'data',
+          direction: 'step_to_artifact',
+        },
+      ],
+    } as unknown as GraphIR;
+  }
+
+  async function applyTypeOption(container: HTMLElement, optionLabel: string): Promise<void> {
+    const trigger = container.querySelector<HTMLButtonElement>('[data-type-switcher-trigger]');
+    await act(async () => {
+      trigger?.click();
+    });
+    const option = buttonByText(container, optionLabel);
+    expect(option, optionLabel).not.toBeUndefined();
+    await act(async () => {
+      option?.click();
+    });
+  }
+
+  it('keeps mediaConstraints when only the cardinality changes (single → list)', async () => {
+    const onEditArtifactType = vi.fn();
+    const graph = graphWithArtifactType({
+      media: 'image',
+      cardinality: 'single',
+      mediaConstraints: { aspectRatio: '4:3', mimeTypes: ['image/png'] },
+    });
+    const container = await mount(
+      React.createElement(
+        ArtifactCard,
+        props(artifactData({ media: 'image', cardinality: 'single' })),
+      ),
+      runtime('detail', { graph, onEditArtifactType }),
+    );
+
+    await applyTypeOption(container, '多张');
+
+    expect(onEditArtifactType).toHaveBeenCalledTimes(1);
+    expect(onEditArtifactType.mock.calls[0]?.[1]).toEqual({
+      media: 'image',
+      cardinality: 'list',
+      mediaConstraints: { aspectRatio: '4:3', mimeTypes: ['image/png'] },
+    });
+  });
+
+  it('drops elementType when a list becomes single, keeping mediaConstraints', async () => {
+    const onEditArtifactType = vi.fn();
+    const graph = graphWithArtifactType({
+      media: 'image',
+      cardinality: 'list',
+      mediaConstraints: { aspectRatio: '1:1' },
+      elementType: { media: 'image', cardinality: 'single' },
+    });
+    const container = await mount(
+      React.createElement(
+        ArtifactCard,
+        props(artifactData({ media: 'image', cardinality: 'list' })),
+      ),
+      runtime('detail', { graph, onEditArtifactType }),
+    );
+
+    await applyTypeOption(container, '单份');
+
+    const next = onEditArtifactType.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(next).toEqual({ media: 'image', cardinality: 'single', mediaConstraints: { aspectRatio: '1:1' } });
+    expect('elementType' in next).toBe(false);
+  });
+
+  it('drops mediaConstraints when the media changes, and keeps elementType while still a list', async () => {
+    const onEditArtifactType = vi.fn();
+    const graph = graphWithArtifactType({
+      media: 'image',
+      cardinality: 'list',
+      mediaConstraints: { aspectRatio: '1:1' },
+      elementType: { media: 'image', cardinality: 'single' },
+    });
+    const container = await mount(
+      React.createElement(
+        ArtifactCard,
+        props(artifactData({ media: 'image', cardinality: 'list' })),
+      ),
+      runtime('detail', { graph, onEditArtifactType }),
+    );
+
+    await applyTypeOption(container, '视频');
+
+    const next = onEditArtifactType.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(next['media']).toBe('video');
+    expect(next['cardinality']).toBe('list');
+    expect('mediaConstraints' in next).toBe(false);
+    expect(next['elementType']).toEqual({ media: 'image', cardinality: 'single' });
+  });
+});

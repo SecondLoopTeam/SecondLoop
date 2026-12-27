@@ -329,6 +329,27 @@ describe('runtimesFromRunView', () => {
     expect(runtimes['step-fresh']?.fromCache).toBe(false);
     expect(runtimes['step-fresh']?.cacheSourceRunId).toBeUndefined();
   });
+
+  it('carries the produced media files so the card can count a real list (Issue #169)', () => {
+    const runtimes = runtimesFromRunView({
+      nodes: [
+        {
+          nodeId: 'img-list',
+          state: 'succeeded',
+          attempt: 1,
+          mediaUrls: ['/a.png', '/b.png'],
+          items: [{ url: '/a.png' }, { url: '/b.png' }],
+        },
+        { nodeId: 'img-empty', state: 'succeeded', attempt: 1 },
+      ],
+    } as never);
+
+    expect(runtimes['img-list']?.mediaUrls).toEqual(['/a.png', '/b.png']);
+    expect(runtimes['img-list']?.items).toHaveLength(2);
+    // Absent stays absent (not an empty array), so the card's `?.length` fallbacks work.
+    expect(runtimes['img-empty']?.mediaUrls).toBeUndefined();
+    expect(runtimes['img-empty']?.items).toBeUndefined();
+  });
 });
 
 describe('deriveNodeStreams cache source run id (P2-1)', () => {

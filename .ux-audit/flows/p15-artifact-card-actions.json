@@ -17,7 +17,7 @@
     { "name": "hover-note-card", "action": "hover", "target": "[data-node-id=\"p15m-note\"]" },
     { "name": "hover-settle", "action": "wait", "ms": 400 },
     { "name": "action-copy", "action": "assert", "expect": { "text": "复制文案" } },
-    { "name": "open-review", "action": "click", "target": "全屏审校" },
+    { "name": "open-review", "action": "click", "target": "全屏查看" },
     { "name": "review-settle", "action": "wait", "ms": 600 },
     { "name": "action-compare", "action": "assert", "expect": { "text": "对比 AI 原稿" } },
     { "name": "action-restore", "action": "assert", "expect": { "text": "恢复 AI 原稿" } },

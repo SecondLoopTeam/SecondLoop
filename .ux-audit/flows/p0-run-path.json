@@ -9,7 +9,7 @@
     { "name": "canvas", "action": "assert", "expect": { "text": "共享设定" } },
     { "name": "pending-badge", "action": "assert", "expect": { "text": "2 处待拍板" } },
     { "name": "cache-pill", "action": "assert", "expect": { "text": "缓存" } },
-    { "name": "image-pill", "action": "assert", "expect": { "text": "图片 · 多份" } },
+    { "name": "image-pill", "action": "assert", "expect": { "text": "图片 · 3 张" } },
     { "name": "failed-error", "action": "assert", "expect": { "text": "生图服务返回 500，请稍后重试或检查设置里的生图通道" } },
     { "name": "failed-step-copy", "action": "assert", "expect": { "text": "这一步没有跑成功，可以重试" } },
     { "name": "zoom-in", "action": "click", "target": "放大" },

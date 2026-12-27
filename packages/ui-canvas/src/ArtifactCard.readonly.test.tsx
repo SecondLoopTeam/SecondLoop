@@ -536,3 +536,37 @@ describe('ArtifactCard embedded concurrency badge (Issue #126)', () => {
     expect(onRerun).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * Issue #169: a read-only snapshot's floating tool bar must read 全屏查看 (inspect it), not
+ * 全屏审校 (which implies the editable review flow). The editable card keeps 全屏审校.
+ */
+describe('ArtifactCard floating review label (Issue #169)', () => {
+  function reviewActionText(container: HTMLElement): string {
+    return (
+      container.querySelector<HTMLButtonElement>('[data-toolbar-action="review"]')?.textContent ?? ''
+    );
+  }
+
+  it('says 全屏查看 when read-only and 全屏审校 when editable', async () => {
+    const readOnlyCard = await mount(
+      React.createElement(
+        ArtifactCard,
+        { id: 'n1', data: artifactData({ entry: false }), selected: false } as never,
+      ),
+      runtime({ readOnly: true }),
+    );
+    expect(reviewActionText(readOnlyCard)).toContain('全屏查看');
+    expect(reviewActionText(readOnlyCard)).not.toContain('全屏审校');
+
+    const editableCard = await mount(
+      React.createElement(
+        ArtifactCard,
+        { id: 'n1', data: artifactData({ entry: false }), selected: false } as never,
+      ),
+      runtime({}),
+    );
+    expect(reviewActionText(editableCard)).toContain('全屏审校');
+    expect(reviewActionText(editableCard)).not.toContain('全屏查看');
+  });
+});

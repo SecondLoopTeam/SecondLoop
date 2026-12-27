@@ -117,6 +117,17 @@ export interface NodeRuntime {
   attempt: number;
   artifact?: ArtifactEnvelope;
   artifactUrl?: string;
+  /**
+   * Every media URL of this node's artifact (Issue #169), so a list/bundle product can show
+   * its true produced count instead of trusting the declared cardinality. A single-media
+   * artifact has exactly one entry; absent when the node produced nothing.
+   */
+  mediaUrls?: string[];
+  /**
+   * Named media items when the artifact is a multi-file/list product (Issue #169). Mirrors
+   * `RunNodeView.items` so the card can read the real file count off the run view.
+   */
+  items?: { url: string; name?: string; mimeType?: string; sizeBytes?: number }[];
   /** Signed attachment URL for the primary artifact of any media kind (Issue #67 AC-4). */
   downloadUrl?: string;
   error?: string;
@@ -184,6 +195,8 @@ export function runtimesFromRunView(view: RunView): Record<string, NodeRuntime> 
       attempt: node.attempt,
       ...(node.artifact === undefined ? {} : { artifact: node.artifact }),
       ...(node.artifactUrl === undefined ? {} : { artifactUrl: node.artifactUrl }),
+      ...(node.mediaUrls === undefined ? {} : { mediaUrls: node.mediaUrls }),
+      ...(node.items === undefined ? {} : { items: node.items }),
       ...(node.downloadUrl === undefined ? {} : { downloadUrl: node.downloadUrl }),
       ...(node.error === undefined ? {} : { error: node.error }),
       ...(node.skipReason === undefined ? {} : { skipReason: node.skipReason }),

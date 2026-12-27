@@ -131,10 +131,22 @@ describe('humanize labels', () => {
     });
   });
 
-  it('appends the multi-copy suffix for list cardinality', () => {
+  it('appends the list suffix for list cardinality, worded per media kind', () => {
+    // Structured and text collections are a 「列表」; media/file collections name the unit.
     expect(formatLabel({ media: 'markdown', cardinality: 'single' })).toBe('文案');
-    expect(formatLabel({ media: 'image', cardinality: 'list' })).toBe('图片（多份）');
-    expect(formatLabel({ media: 'json', cardinality: 'list' })).toBe('结构化文案（多份）');
+    expect(formatLabel({ media: 'text', cardinality: 'list' })).toBe('纯文本（列表）');
+    expect(formatLabel({ media: 'markdown', cardinality: 'list' })).toBe('文案（列表）');
+    expect(formatLabel({ media: 'json', cardinality: 'list' })).toBe('结构化文案（列表）');
+    expect(formatLabel({ media: 'image', cardinality: 'list' })).toBe('图片（多张）');
+    expect(formatLabel({ media: 'video', cardinality: 'list' })).toBe('视频（多段）');
+    expect(formatLabel({ media: 'audio', cardinality: 'list' })).toBe('音频（多段）');
+    expect(formatLabel({ media: 'bundle', cardinality: 'list' })).toBe('文件包（多份）');
+  });
+
+  it('never suffixes a single-cardinality label', () => {
+    for (const media of ['text', 'markdown', 'json', 'image', 'video', 'audio', 'bundle'] as const) {
+      expect(formatLabel({ media, cardinality: 'single' }), media).toBe(MEDIA_LABEL_ZH[media]);
+    }
   });
 });
 
