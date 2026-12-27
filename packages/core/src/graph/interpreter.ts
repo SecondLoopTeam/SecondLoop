@@ -1383,7 +1383,7 @@ export class GraphInterpreter {
       return withForcedRerunToken(rehashed, overridden, revisionForItem, attempt);
     };
 
-    async function runItemTask(plannedIn: PlannedStep, attempt: number): Promise<void> {
+    async function runItemTask(plannedIn: PlannedStep, attempt: number, liveRetry = false): Promise<void> {
       let planned = plannedIn;
       const itemKey = planned.itemKey ?? '';
       const taskKey = `${planned.node.id}#${itemKey}`;
@@ -1592,10 +1592,9 @@ export class GraphInterpreter {
             : { sourceElementIds: planned.sourceElementIds }),
         });
       } catch (error) {
-        // P1-2/P2: both live reject retries and persisted rejected replays run through this
-        // same attempt scope. Settle the NEW attempt as failed with the metadata of this
-        // actual execution (not the previous attempt's stale inputHash), and never let the
-        // exception escape the scheduler's Promise.race.
+        // Ordinary executions must propagate durable wait signals to the replay driver.
+        // Only a live or persisted rejection retry settles a thrown error on its new attempt.
+        if (!liveRetry && persisted?.state !== 'rejected') throw error;
         const message = error instanceof Error ? error.message : String(error);
         try {
           await recordItem({
@@ -1712,7 +1711,7 @@ export class GraphInterpreter {
       await trackItemTask(
         stepId,
         itemKey,
-        () => runItemTask(planned, attempt),
+        () => runItemTask(planned, attempt, true),
         serial,
         serial ? sourceOrderOfItem(planned) : 0,
       );
