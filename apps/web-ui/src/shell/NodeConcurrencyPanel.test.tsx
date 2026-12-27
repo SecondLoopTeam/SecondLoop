@@ -202,6 +202,19 @@ describe('ConcurrencyStepPanel static markup', () => {
     expect(html).not.toContain('data-sample-trial="true"');
   });
 
+  it('shows absolute counts and ×N, never a 共 denominator, when the plan is unknown', () => {
+    const html = renderToStaticMarkup(
+      <ConcurrencyStepPanel graph={graph} node={node} lane={lane} runId="run-1" items={items} />,
+    );
+    expect(html).toContain('data-batch-progress-summary="true"');
+    expect(html).toMatch(/已产出1条/);
+    expect(html).toMatch(/失败1条/);
+    // No `共 N` / `N/M` denominator inferred from the two known rows.
+    expect(html).not.toMatch(/共\s*\d/);
+    expect(html).not.toMatch(/\d+\/\d+/);
+    expect(html).toContain('×N');
+  });
+
   it('never leaks a raw lineage id or itemKey into the visible copy', () => {
     const html = renderToStaticMarkup(
       <ConcurrencyStepPanel graph={graph} node={node} lane={lane} runId="run-1" items={items} />,
@@ -460,5 +473,18 @@ describe('ConcurrencyStepPanel interactions', () => {
     click(container, '[data-retry-failed-items="true"]');
     expect(handlers.onApplyDirect).not.toHaveBeenCalled();
     expect(handlers.onRetryFailed).not.toHaveBeenCalled();
+  });
+});
+
+describe('ConcurrencyStepPanel plannedTotal (issue #167)', () => {
+  it('shows the planned denominator and ×N badge when rows lag behind the plan', () => {
+    const { container } = mount({
+      items: [item({ itemKey: 'k1', state: 'approved' }), item({ itemKey: 'k2', state: 'running' })],
+      plannedTotal: 5,
+    });
+    expect(container.querySelector('[data-concurrency-count]')?.textContent).toBe('×5');
+    expect(container.querySelector('[data-batch-progress-summary]')?.textContent).toBe(
+      '共5 · 等待中3 · 排队等浏览器0 · 运行中1 · 待确认0 · 已完成1 · 失败0 · 已跳过0',
+    );
   });
 });

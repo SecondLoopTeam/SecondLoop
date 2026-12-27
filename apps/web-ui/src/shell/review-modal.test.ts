@@ -33,6 +33,13 @@ describe('review modal preview loading', () => {
     expect(modal).toContain('onRetryPreview');
   });
 
+  it('treats only a real runtime awaitingApproval as the approval state', () => {
+    // Issue #167: the footer must key on the authoritative runtime flag, not the loose
+    // `state === 'waiting_approval'` fallback that lit the buttons on non-approval rows.
+    expect(modal).toContain('runtime?.awaitingApproval !== undefined');
+    expect(modal).not.toContain("=== 'waiting_approval'");
+  });
+
   // The upstream body travelling whole (no 240-character cut before the reference column)
   // is asserted through rendered DOM in `review-readability.test.tsx` rather than by
   // matching implementation source text here.

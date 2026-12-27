@@ -451,14 +451,24 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
    * 190px+ bar across the gap into the artifact card next to it; contained here, the card
    * grows and the layout's measured/estimated size grows with it.
    */
-  const mergedProgress = mergeItemProgress(runtime.nodeItems?.[id], stream);
+  const mergedProgress = mergeItemProgress(
+    runtime.nodeItems?.[id],
+    stream,
+    runtime.plannedTotalsByNode?.[id],
+  );
   const itemProgress = mergedProgress.progress;
   const browserQueueWaiting = mergedProgress.browserQueueWaiting;
   const showItemProgress = itemProgress.total > 0 || itemProgress.waitingBrowser > 0;
   const compactProgress = showItemProgress
     ? compactProgressSummary(itemProgress, mergedProgress.totalKnown)
     : undefined;
-  const concurrency = useNodeConcurrencyBadge(id, runtime.graph, runtime.nodeItems, runtime.readOnly);
+  const concurrency = useNodeConcurrencyBadge(
+    id,
+    runtime.graph,
+    runtime.nodeItems,
+    runtime.readOnly,
+    runtime.plannedTotalsByNode,
+  );
   const concurrencyBadge = data.ghost ? null : concurrency.badge;
   // Issue #83 regression: a field-gap warning is a full-width row under the head, so an
   // otherwise-idle/completed step must switch to the vertical card layout. Left in the
@@ -1184,35 +1194,39 @@ export function StepCard(props: NodeProps<StepFlowNode>) {
           data-concurrency-progress-total={itemProgress.total}
           className="nodrag nopan w-full min-w-0 rounded-[8px] border border-border-step bg-card-artifact px-2 py-1.5"
         >
-          <div className="mb-1 flex h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken">
+          {mergedProgress.totalKnown ? (
+            <div className="mb-1 flex h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken">
+              <div
+                className="h-full bg-success"
+                style={{ width: `${String(progressSegments(itemProgress).approved)}%` }}
+              />
+              <div
+                className="h-full bg-accent-solid"
+                style={{ width: `${String(progressSegments(itemProgress).running)}%` }}
+              />
+              <div
+                className="h-full bg-danger"
+                style={{ width: `${String(progressSegments(itemProgress).failed)}%` }}
+              />
+              <div
+                className="h-full bg-warning"
+                style={{ width: `${String(progressSegments(itemProgress).takeover)}%` }}
+              />
+            </div>
+          ) : (
+            // Unknown plan: never fake percentages from the rows we happen to have.
             <div
-              className="h-full bg-success"
-              style={{ width: `${String(progressSegments(itemProgress).approved)}%` }}
+              data-concurrency-progress-uncertain="true"
+              className="mb-1 h-1.5 w-full rounded-full bg-surface-sunken"
             />
-            <div
-              className="h-full bg-accent-solid"
-              style={{ width: `${String(progressSegments(itemProgress).running)}%` }}
-            />
-            <div
-              className="h-full bg-danger"
-              style={{ width: `${String(progressSegments(itemProgress).failed)}%` }}
-            />
-            <div
-              className="h-full bg-warning"
-              style={{ width: `${String(progressSegments(itemProgress).takeover)}%` }}
-            />
-          </div>
+          )}
           <div
             data-concurrency-summary-row="true"
             className="flex min-w-0 items-center justify-between gap-1.5 whitespace-nowrap"
           >
             <p
               data-concurrency-summary="true"
-              title={
-                mergedProgress.totalKnown
-                  ? progressSummary(itemProgress)
-                  : `排队等浏览器 ${String(itemProgress.waitingBrowser)}`
-              }
+              title={progressSummary(itemProgress, mergedProgress.totalKnown)}
               className="shrink-0 whitespace-nowrap font-mono-sm text-[10px] leading-tight text-text-secondary"
             >
               {compactProgress?.summary}

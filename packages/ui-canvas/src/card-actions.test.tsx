@@ -238,6 +238,26 @@ describe('detail tier action buttons', () => {
     expect(labels(waiting, '采纳放行')).toBe(1);
     expect(labels(waiting, '驳回')).toBe(1);
   });
+
+  it('hides 采纳放行/驳回 for a mere waiting_approval state without a real awaitingApproval', () => {
+    const waitingStateOnly = render(
+      React.createElement(
+        ArtifactCard,
+        props(artifactData({ requiresApproval: true, label: '主视觉封面候选图' })),
+      ),
+      runtime('detail', {
+        runtimes: {
+          n1: { state: 'waiting_approval', attempt: 0, awaitingApproval: false, branchCandidates: [] },
+        },
+      }),
+    );
+    // Inherited waiting visuals stay, but the adopt/reject action area collapses.
+    expect(labels(waitingStateOnly, '采纳放行')).toBe(0);
+    expect(labels(waitingStateOnly, '驳回')).toBe(0);
+    expect(labels(waitingStateOnly, '审校')).toBe(0);
+    // The independent review entry remains reachable from the floating bar.
+    expect(labels(waitingStateOnly, '全屏审校')).toBe(1);
+  });
 });
 
 describe('branch handles across zoom tiers', () => {

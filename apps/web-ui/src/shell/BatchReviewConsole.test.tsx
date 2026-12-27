@@ -4,8 +4,16 @@ import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NodeItemsResponse, RunNodeItem } from '../api.js';
+import { getArtifactPreview } from '../api.js';
 import { BatchReviewConsole } from './BatchReviewConsole.js';
 import { escapeScopeDepth, pushEscapeScope } from './modal-escape-scope.js';
+
+vi.mock('../api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api.js')>();
+  return { ...actual, getArtifactPreview: vi.fn() };
+});
+
+const getArtifactPreviewMock = vi.mocked(getArtifactPreview);
 
 const mounted: Array<{ root: ReturnType<typeof createRoot>; container: HTMLDivElement }> = [];
 
@@ -24,6 +32,7 @@ function response(): NodeItemsResponse {
   return {
     nodeId: 's-comments',
     autoRelease: false,
+    plannedTotal: 5,
     items: [
       item({ itemKey: 'k1', state: 'awaiting_approval', title: '办公室咖啡推荐', elementId: '3', durationMs: 3800, variantHash: 'v2', preview: { kind: 'text', text: '待审正文一' } }),
       item({ itemKey: 'k2', state: 'awaiting_approval', title: '冷萃液横评', preview: { kind: 'text', text: '待审正文二' } }),
@@ -99,7 +108,7 @@ describe('BatchReviewConsole static markup', () => {
       />,
     );
     expect(html).toContain('20份评论 · 批量审校');
-    expect(html).toContain('已产出 4/5 · 等待中 1 · 排队等浏览器 0 · 运行中 0 · 待确认 2 · 已完成 0 · 已跳过 1 · 失败 1');
+    expect(html).toContain('共 5 · 等待中 1 · 排队等浏览器 0 · 运行中 0 · 待确认 2 · 已完成 0 · 失败 1 · 已跳过 1');
     for (const label of ['全部(5)', '等待中(1)', '已完成(0)', '已跳过(1)', '失败(1)', '待确认(2)']) {
       expect(html).toContain(label);
     }
@@ -737,4 +746,310 @@ describe('BatchReviewConsole interactions', () => {
     expect(container.querySelector('[data-review-retrying="true"]')).toBeNull();
   });
 
+});
+
+function truncatedResponse(): NodeItemsResponse {
+  return {
+    nodeId: 's-comments',
+    autoRelease: false,
+    items: [
+      item({ itemKey: 'k1', state: 'awaiting_approval', title: '甲', artifactId: 'art-k1', preview: { kind: 'text', text: '截断甲', truncated: true } }),
+      item({ itemKey: 'k2', state: 'awaiting_approval', title: '乙', artifactId: 'art-k2', preview: { kind: 'text', text: '截断乙', truncated: true } }),
+      item({ itemKey: 'k3', state: 'awaiting_approval', title: '丙', preview: { kind: 'text', text: '完整丙' } }),
+    ],
+  };
+}
+
+describe('BatchReviewConsole full-body fetch for truncated previews (issue #167)', () => {
+  afterEach(() => {
+    getArtifactPreviewMock.mockReset();
+  });
+
+  it('auto-fetches the full body and caches it by itemKey + artifactId', async () => {
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-k1',
+      media: 'text',
+      text: '完整正文甲',
+      url: '',
+      sizeBytes: 1,
+    } as never);
+    const { container } = mount({ response: truncatedResponse() });
+    await flush();
+    expect(getArtifactPreviewMock).toHaveBeenCalledWith('art-k1');
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('完整正文甲');
+    // Switch away and back: the cached body must not refetch.
+    click(container, '[data-review-row="k3"]');
+    click(container, '[data-review-row="k1"]');
+    await flush();
+    expect(getArtifactPreviewMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables the editor and every release path while the full body is loading', async () => {
+    let resolveBody: (value: unknown) => void = () => undefined;
+    getArtifactPreviewMock.mockReturnValue(
+      new Promise((resolve) => {
+        resolveBody = resolve;
+      }) as never,
+    );
+    const { container, handlers } = mount({ response: truncatedResponse() });
+    const adopt = container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement;
+    const adjust = container.querySelector('[data-adjust-release="true"]') as HTMLButtonElement;
+    expect(adopt.disabled).toBe(true);
+    expect(adjust.disabled).toBe(true);
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(handlers.onItemApproval).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveBody({ artifactId: 'art-k1', media: 'text', text: '完整正文甲', url: '', sizeBytes: 1 });
+      await Promise.resolve();
+    });
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it('surfaces a retryable error on load failure and recovers on retry', async () => {
+    getArtifactPreviewMock.mockRejectedValueOnce(new Error('network down'));
+    const { container } = mount({ response: truncatedResponse() });
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('重试加载全文');
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    getArtifactPreviewMock.mockResolvedValueOnce({
+      artifactId: 'art-k1',
+      media: 'text',
+      text: '完整正文甲',
+      url: '',
+      sizeBytes: 1,
+    } as never);
+    click(container, '[data-review-fulltext-retry="true"]');
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).toBeNull();
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('完整正文甲');
+  });
+
+  it('drops a late full-body response for a previously selected item', async () => {
+    const resolvers: Record<string, (value: unknown) => void> = {};
+    getArtifactPreviewMock.mockImplementation(
+      (artifactId: string) =>
+        new Promise((resolve) => {
+          resolvers[artifactId] = resolve;
+        }) as never,
+    );
+    const { container } = mount({ response: truncatedResponse() });
+    expect(getArtifactPreviewMock).toHaveBeenCalledWith('art-k1');
+    click(container, '[data-review-row="k2"]');
+    expect(getArtifactPreviewMock).toHaveBeenCalledWith('art-k2');
+    await act(async () => {
+      resolvers['art-k2']?.({ artifactId: 'art-k2', media: 'text', text: '完整正文乙', url: '', sizeBytes: 1 });
+      await Promise.resolve();
+    });
+    // A late response for the earlier selection must not overwrite the current item.
+    await act(async () => {
+      resolvers['art-k1']?.({ artifactId: 'art-k1', media: 'text', text: '完整正文甲', url: '', sizeBytes: 1 });
+      await Promise.resolve();
+    });
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('完整正文乙');
+  });
+
+  it('does not let a background poll overwrite the current edit draft', async () => {
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-k1',
+      media: 'text',
+      text: '完整正文甲',
+      url: '',
+      sizeBytes: 1,
+    } as never);
+    const { container, root, allProps } = mount({ response: truncatedResponse() });
+    await flush();
+    click(container, '[data-edit-mode="raw"]');
+    const editor = () =>
+      container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement;
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(editor(), '我的草稿');
+      editor().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(editor().value).toBe('我的草稿');
+    act(() => {
+      root.render(<BatchReviewConsole {...allProps} response={truncatedResponse()} />);
+    });
+    expect(editor().value).toBe('我的草稿');
+  });
+
+  it('fails closed when a truncated preview carries no artifact id', async () => {
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({
+          itemKey: 'k1',
+          state: 'awaiting_approval',
+          title: '甲',
+          preview: { kind: 'text', text: '截断甲', truncated: true },
+        }),
+      ],
+    };
+    const { container, handlers } = mount({ response });
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-blocked="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('缺少产物 ID');
+    expect(getArtifactPreviewMock).not.toHaveBeenCalled();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (container.querySelector('[data-adjust-release="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(handlers.onItemApproval).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the fetched body is empty for a non-empty preview', async () => {
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-k1',
+      media: 'text',
+      text: '',
+      url: '',
+      sizeBytes: 0,
+    } as never);
+    const { container } = mount({ response: truncatedResponse() });
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+  });
+
+  it('reuses the in-flight fetch when switching A to B back to A', async () => {
+    const resolvers: Record<string, (value: unknown) => void> = {};
+    getArtifactPreviewMock.mockImplementation(
+      (artifactId: string) =>
+        new Promise((resolve) => {
+          resolvers[artifactId] = resolve;
+        }) as never,
+    );
+    const callsFor = (id: string): number =>
+      getArtifactPreviewMock.mock.calls.filter((call) => call[0] === id).length;
+    const { container } = mount({ response: truncatedResponse() });
+    expect(callsFor('art-k1')).toBe(1);
+    click(container, '[data-review-row="k2"]');
+    expect(callsFor('art-k2')).toBe(1);
+    click(container, '[data-review-row="k1"]');
+    // Coming back to A must reuse the pending A request, not fire a duplicate.
+    expect(callsFor('art-k1')).toBe(1);
+    await act(async () => {
+      resolvers['art-k1']?.({ artifactId: 'art-k1', media: 'text', text: '完整正文甲', url: '', sizeBytes: 1 });
+      resolvers['art-k2']?.({ artifactId: 'art-k2', media: 'text', text: '完整正文乙', url: '', sizeBytes: 1 });
+      await Promise.resolve();
+    });
+  });
+
+  it('rejects an empty fetched body even when the preview itself was empty', async () => {
+    getArtifactPreviewMock.mockResolvedValue({
+      artifactId: 'art-k1',
+      media: 'text',
+      text: '',
+      url: '',
+      sizeBytes: 0,
+    } as never);
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({
+          itemKey: 'k1',
+          state: 'awaiting_approval',
+          artifactId: 'art-k1',
+          preview: { kind: 'text', text: '', truncated: true },
+        }),
+      ],
+    };
+    const { container } = mount({ response });
+    await flush();
+    expect(container.querySelector('[data-review-fulltext-error="true"]')).not.toBeNull();
+    expect(
+      (container.querySelector('[data-adopt-item="true"]') as HTMLButtonElement).disabled,
+    ).toBe(true);
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).readOnly,
+    ).toBe(true);
+  });
+
+  it('excludes a truncated item whose body is not loaded from batch release', async () => {
+    getArtifactPreviewMock.mockReturnValue(new Promise(() => undefined) as never);
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({
+          itemKey: 'k1',
+          state: 'awaiting_approval',
+          artifactId: 'art-k1',
+          preview: { kind: 'text', text: '截断甲', truncated: true },
+        }),
+        item({
+          itemKey: 'k2',
+          state: 'awaiting_approval',
+          title: '乙',
+          preview: { kind: 'text', text: '完整乙' },
+        }),
+      ],
+    };
+    const { container, handlers } = mount({ response });
+    await flush();
+    expect(container.querySelector('[data-batch-blocked-note="true"]')).not.toBeNull();
+    expect(container.textContent).toContain('已跳过批量放行');
+    click(container, '[data-release-all-ready="true"]');
+    await flush();
+    expect(handlers.onBatchApproval).toHaveBeenCalledWith({ action: 'adopt', itemKeys: ['k2'] });
+  });
+
+  it('does not show a truncated snippet in raw edit mode when the artifact id is missing', async () => {
+    const response: NodeItemsResponse = {
+      nodeId: 's-comments',
+      autoRelease: false,
+      items: [
+        item({
+          itemKey: 'k1',
+          state: 'awaiting_approval',
+          preview: { kind: 'text', text: '截断甲', truncated: true },
+        }),
+      ],
+    };
+    const { container } = mount({ response });
+    await flush();
+    click(container, '[data-edit-mode="raw"]');
+    expect(
+      (container.querySelector('[data-review-editor="true"]') as HTMLTextAreaElement).value,
+    ).toBe('');
+    expect(container.textContent).toContain('缺少产物 ID');
+  });
 });

@@ -90,13 +90,17 @@ import {
   MEDIA_EXTENSIONS,
   MEDIA_MIME_TYPES,
   applyModelOverridesToSteps,
+  applyItemSeed,
+  applyTrialScope,
   canRun,
   computeBlackboardContentHash,
   evaluateAgenticMcpAvailability,
   evaluateModelPreflight,
   evaluateMcpPreflight,
+  elementSourceEdge,
   mcpToolSchemaSignature,
   isArtifactNode,
+  lineageRootArtifactNode,
   mergeSourceInput,
   normalizeBlackboard,
   manualInputHash,
@@ -1877,6 +1881,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
             ...(row.variantHash === null ? {} : { variantHash: row.variantHash }),
             ...(row.error === null ? {} : { error: row.error }),
             ...(preview === undefined ? {} : { preview }),
+            ...(artifact === undefined ? {} : { artifactId: artifact.artifactId }),
             ...(waitingForBrowser
               ? {
                   waitingForBrowser: true,
@@ -1887,7 +1892,20 @@ export function createApiRoutes(deps: Dependencies): Hono {
         }),
     );
 
-    return c.json({ nodeId: stepId, autoRelease, items } satisfies NodeItemsResponse);
+    const plannedTotal = await resolvePlannedItemTotal(deps, {
+      runId,
+      runRow,
+      graph,
+      stepId,
+      events,
+    });
+
+    return c.json({
+      nodeId: stepId,
+      autoRelease,
+      items,
+      ...(plannedTotal === undefined ? {} : { plannedTotal }),
+    } satisfies NodeItemsResponse);
   });
 
   /**
@@ -5982,6 +6000,23 @@ function applyStepPatch(
 const ITEM_PREVIEW_TEXT_LIMIT = 4000;
 
 /**
+ * Whether the preview we are about to return is shorter than the real stored body (Issue #167).
+ *
+ * `executors.ts` persists `previewMeta.text` as `params.text.slice(0, 4000)`, so a preview that
+ * is itself exactly 4000 code units may already be a clipped body — its own length cannot prove
+ * completeness. The envelope's `sizeBytes` is the UTF-8 byte length of the full stored body, so
+ * compare it against the bytes of the preview slice: any surplus means the real body is longer.
+ * When `sizeBytes` is missing we fail safe and treat an at-or-over-limit preview as truncated.
+ */
+function isPreviewTruncated(sizeBytes: number | undefined, previewText: string): boolean {
+  const previewBytes = Buffer.byteLength(previewText, 'utf8');
+  if (typeof sizeBytes === 'number' && Number.isFinite(sizeBytes)) {
+    return sizeBytes > previewBytes;
+  }
+  return previewText.length >= ITEM_PREVIEW_TEXT_LIMIT;
+}
+
+/**
  * Build the small preview pointer for one item row (Issue #52 stage B).
  *
  * A text-like artifact carries its preview in `previewMeta.text` (fast/builtin/manual rows);
@@ -5997,7 +6032,15 @@ async function itemPreviewOf(
   if (kind === 'markdown' || kind === 'text' || kind === 'json') {
     const metaText = (artifact.previewMeta as Record<string, unknown> | undefined)?.['text'];
     if (typeof metaText === 'string' && metaText !== '') {
-      return { kind: 'text', text: metaText.slice(0, ITEM_PREVIEW_TEXT_LIMIT) };
+      // Issue #167: judge truncation from the *real* body size, not the preview string, because
+      // `executors.ts` already capped `previewMeta.text` at 4000 code units. `sizeBytes` covers
+      // the whole body, so a surplus over the preview slice's bytes means it was clipped.
+      const text = metaText.slice(0, ITEM_PREVIEW_TEXT_LIMIT);
+      return {
+        kind: 'text',
+        text,
+        ...(isPreviewTruncated(artifact.sizeBytes, text) ? { truncated: true } : {}),
+      };
     }
     let text: string | undefined;
     if (artifact.storageUri.startsWith('sl://local/')) {
@@ -6006,10 +6049,14 @@ async function itemPreviewOf(
         .catch(() => null);
       if (bytes !== null) text = Buffer.from(bytes).toString('utf8');
     }
+    // When storage cannot be read we fall back to the short summary; `sizeBytes` still proves
+    // the full body was longer, so the caller is told the preview is incomplete.
     if (text === undefined || text === '') text = artifact.summary;
+    const previewText = text.slice(0, ITEM_PREVIEW_TEXT_LIMIT);
     return {
       kind: 'text',
-      ...(text === '' ? {} : { text: text.slice(0, ITEM_PREVIEW_TEXT_LIMIT) }),
+      ...(previewText === '' ? {} : { text: previewText }),
+      ...(isPreviewTruncated(artifact.sizeBytes, previewText) ? { truncated: true } : {}),
     };
   }
   const url = await deps.storage
@@ -6017,6 +6064,294 @@ async function itemPreviewOf(
     .then((signed) => new URL(signed).pathname + new URL(signed).search)
     .catch(() => undefined);
   return { kind, ...(url === undefined ? {} : { url }) };
+}
+
+/**
+ * The authoritative planned item count for a step, or `undefined` when it cannot be stated.
+ *
+ * Primary source (Issue #167): the interpreter stamps the deduped planned total onto every
+ * per-item `node_queued` payload, so the latest such event on this step is the truth across a
+ * replay. Only when a historical run predates that payload do we fall back to a back-computed
+ * count, and only when the source list and activation scope are unambiguous.
+ */
+async function resolvePlannedItemTotal(
+  deps: Dependencies,
+  params: {
+    runId: string;
+    runRow: typeof runs.$inferSelect;
+    graph: GraphIR;
+    stepId: string;
+    events: readonly CanvasStreamEvent[];
+  },
+): Promise<number | undefined> {
+  let best: { seq: number; value: number } | undefined;
+  for (const event of params.events) {
+    if ((event.kind as string) !== 'node_queued') continue;
+    if (event.nodeId !== params.stepId) continue;
+    const value = event.payload?.['plannedTotal'];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+    if (best === undefined || event.seq > best.seq) best = { seq: event.seq, value };
+  }
+  if (best !== undefined) return best.value;
+  return backfillPlannedItemTotal(deps, params);
+}
+
+/**
+ * Back-compute a step's planned item total for a run whose events predate the payload.
+ *
+ * Only an element fan-out step with an unambiguous, already-produced source list qualifies:
+ * source items come from a frozen list, an ancestor base run, or this run's own artifact,
+ * then the run's trial scope and retry seed narrow them exactly as the planner would. A
+ * non-fan-out step, a missing/unready source, or a source whose items cannot be derived all
+ * return `undefined` — never the number of rows that happen to exist.
+ */
+async function backfillPlannedItemTotal(
+  deps: Dependencies,
+  params: {
+    runId: string;
+    runRow: typeof runs.$inferSelect;
+    graph: GraphIR;
+    stepId: string;
+    events: readonly CanvasStreamEvent[];
+  },
+): Promise<number | undefined> {
+  const elementEdge = elementSourceEdge(params.graph, params.stepId);
+  if (elementEdge === undefined) return undefined;
+  const sourceNodeId = elementEdge.source;
+  const sourceNode = params.graph.nodes.find((node) => node.id === sourceNodeId);
+
+  const sourceItems = await resolvePlannedSourceItems(deps, {
+    runId: params.runId,
+    runRow: params.runRow,
+    graph: params.graph,
+    sourceNode,
+    sourceNodeId,
+    events: params.events,
+  });
+  if (sourceItems === undefined) return undefined;
+
+  const scoped = applyTrialScope(sourceItems, params.runRow.trialScope ?? undefined).items;
+  const startNodeIds = params.runRow.startNodeIds ?? null;
+  const appliesAtStep =
+    startNodeIds === null || startNodeIds.length === 0 || startNodeIds.includes(params.stepId);
+  const seeded = appliesAtStep
+    ? applyItemSeed(scoped, params.runRow.retryItemKeys ?? undefined)
+    : scoped;
+  // A genuinely empty array is a known zero; anything still in scope is counted.
+  return seeded.length;
+}
+
+/**
+ * Resolve the element items feeding a fan-out step, using only an authoritative *whole* list.
+ *
+ * Candidates: the direct source node, then its lineage root (matching
+ * `resolveElementSourceArtifact` in item-dimension.ts:223-232 — an element step's aggregate may
+ * not exist yet, so we walk back to the already-available root list). For each node we accept,
+ * in order: a frozen list ref, an aggregate (`!itemKey`) cache-ready `artifact_ready` reference,
+ * or an already-produced whole-list row. Per-item events/rows, several versions, or rows under a
+ * different workspace never qualify — an ambiguous source yields `undefined`.
+ */
+async function resolvePlannedSourceItems(
+  deps: Dependencies,
+  params: {
+    runId: string;
+    runRow: typeof runs.$inferSelect;
+    graph: GraphIR;
+    sourceNode: GraphIR['nodes'][number] | undefined;
+    sourceNodeId: string;
+    events: readonly CanvasStreamEvent[];
+  },
+): Promise<ArtifactItem[] | undefined> {
+  const workspaceId = deps.config.workspaceId;
+  const candidateNodeIds: string[] = [];
+  for (const id of [
+    params.sourceNodeId,
+    lineageRootArtifactNode(params.graph, params.sourceNodeId),
+  ]) {
+    if (typeof id === 'string' && id !== '' && !candidateNodeIds.includes(id)) {
+      candidateNodeIds.push(id);
+    }
+  }
+  const runIds = await plannedSourceRunIds(deps, params.runId, params.runRow);
+
+  for (const nodeId of candidateNodeIds) {
+    const hydrateNode =
+      params.graph.nodes.find((node) => node.id === nodeId) ?? params.sourceNode;
+
+    // (1) A frozen list bound to this node id is the most explicit whole-list source.
+    const frozenRef = params.runRow.frozenLists?.[nodeId];
+    if (typeof frozenRef === 'string' && frozenRef !== '') {
+      const frozenRows = await deps.db
+        .select()
+        .from(frozenLists)
+        .where(
+          and(
+            eq(frozenLists.id, frozenRef),
+            eq(frozenLists.workspaceId, workspaceId),
+          ),
+        )
+        .limit(1);
+      const frozenItems = (frozenRows[0]?.artifact as ArtifactEnvelope | null)?.items;
+      if (Array.isArray(frozenItems)) return frozenItems as ArtifactItem[];
+    }
+
+    // (2) Cache-ready aggregate reference (interpreter.ts cache-hit path). ONLY a whole-list
+    // event (no `itemKey`) may seed a whole-list count — a per-item artifact_ready must not be
+    // mistaken for the aggregate (interpreter.ts:1548-1557 emits those for fanned-out outputs).
+    const readyEvent = [...params.events]
+      .reverse()
+      .find(
+        (event) =>
+          (event.kind as string) === 'artifact_ready' &&
+          event.nodeId === nodeId &&
+          (event.itemKey === undefined || event.itemKey === '') &&
+          (typeof event.payload?.['itemKey'] !== 'string' || event.payload['itemKey'] === '') &&
+          typeof event.payload?.['artifactId'] === 'string' &&
+          (event.payload['artifactId'] as string) !== '',
+      );
+    if (readyEvent !== undefined) {
+      const referenced = await listItemsOfArtifactId(
+        deps,
+        hydrateNode,
+        readyEvent.payload?.['artifactId'] as string,
+        nodeId,
+      );
+      if (referenced !== undefined) return referenced;
+    }
+
+    // (3) Stored rows for this node, newest whole-list version only.
+    for (const candidateRunId of runIds) {
+      const rawRows = await deps.db
+        .select()
+        .from(artifactsTable)
+        .where(
+          and(
+            eq(artifactsTable.workspaceId, workspaceId),
+            eq(artifactsTable.runId, candidateRunId),
+            eq(artifactsTable.nodeId, nodeId),
+          ),
+        );
+      if (rawRows.length === 0) continue;
+      const rows = await hydrateArtifactRows(deps, hydrateNode, rawRows);
+      const answer = authoritativeListItemsOfRows(rows, nodeId);
+      if (answer.kind === 'ok') return answer.items;
+      if (answer.kind === 'conflict') {
+        // A direct aggregate for this node/attempt exists but disagrees (e.g. 2 vs 3 rows):
+        // the count is genuinely ambiguous. Never fall back to the lineage root, which would
+        // mask the conflict as a confident whole-list total.
+        return undefined;
+      }
+      // `missing`: this run has no whole-list aggregate (only per-item rows, if any). Keep
+      // walking the legal ancestor runs — a parent/grandparent may hold the aggregate or a
+      // conflict. Only if every run is `missing` do we fall through to the lineage root list.
+      continue;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Load one whole-list artifact row by id (workspace-scoped) and return its items.
+ *
+ * Strictly validates that the referenced row is the aggregate for the expected source node in
+ * this workspace and carries no `itemKey`, so a per-item or cross-workspace artifact can never
+ * be read as the whole list.
+ */
+async function listItemsOfArtifactId(
+  deps: Dependencies,
+  graphNode: GraphIR['nodes'][number] | undefined,
+  artifactId: string,
+  expectedNodeId: string,
+): Promise<ArtifactItem[] | undefined> {
+  const rows = await deps.db
+    .select()
+    .from(artifactsTable)
+    .where(
+      and(
+        eq(artifactsTable.id, artifactId),
+        eq(artifactsTable.workspaceId, deps.config.workspaceId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (row === undefined) return undefined;
+  if (row.nodeId !== expectedNodeId) return undefined;
+  if ((row.itemKey ?? '') !== '') return undefined;
+  const hydrated = await hydrateArtifactRows(deps, graphNode, [row]);
+  const hydratedRow = hydrated[0];
+  return Array.isArray(hydratedRow?.items) ? (hydratedRow.items as ArtifactItem[]) : undefined;
+}
+
+/**
+ * The one authoritative whole-list item set for `expectedNodeId` among a node's rows.
+ *
+ * Distinguishes two very different non-answers so the caller never guesses:
+ * - `missing`: no aggregate row (`itemKey` empty) exists for this node — the source list may not
+ *   have been produced here yet, so the caller may legitimately walk back to the lineage root.
+ * - `conflict`: an aggregate row does exist at the latest attempt but the rows disagree (or no
+ *   latest row carries usable items), so the count cannot be uniquely determined. The caller
+ *   must omit `plannedTotal` rather than fall back to the root.
+ * Retries only ever supersede earlier attempts (versions are never unioned).
+ */
+type WholeListResult =
+  | { kind: 'missing' }
+  | { kind: 'conflict' }
+  | { kind: 'ok'; items: ArtifactItem[] };
+
+function authoritativeListItemsOfRows(
+  rows: ReadonlyArray<typeof artifactsTable.$inferSelect>,
+  expectedNodeId: string,
+): WholeListResult {
+  const wholeRows = rows.filter(
+    (row) => row.nodeId === expectedNodeId && (row.itemKey ?? '') === '',
+  );
+  if (wholeRows.length === 0) return { kind: 'missing' };
+  const maxAttempt = wholeRows.reduce((max, row) => Math.max(max, row.attempt), -1);
+  const latest = wholeRows.filter((row) => row.attempt === maxAttempt);
+  const withItems = latest.filter((row) => Array.isArray(row.items));
+  const first = withItems[0];
+  if (first === undefined || withItems.length !== latest.length) return { kind: 'conflict' };
+  const firstItems = JSON.stringify(first.items);
+  if (!withItems.every((row) => JSON.stringify(row.items) === firstItems)) {
+    return { kind: 'conflict' };
+  }
+  return { kind: 'ok', items: first.items as ArtifactItem[] };
+}
+
+/**
+ * The run ids to inspect for a fan-out step's source list: this run first, then each
+ * `baseRunId` ancestor up its chain. An ancestor is only followed after it is confirmed to live
+ * in the same workspace and graph (never a cross-workspace / cross-graph link), and the walk is
+ * visited-set guarded so a cyclic base link cannot loop.
+ */
+async function plannedSourceRunIds(
+  deps: Dependencies,
+  runId: string,
+  runRow: typeof runs.$inferSelect,
+): Promise<string[]> {
+  const ids: string[] = [runId];
+  const visited = new Set<string>([runId]);
+  let nextBase: string | null = runRow.baseRunId;
+  while (typeof nextBase === 'string' && nextBase !== '' && !visited.has(nextBase)) {
+    const parents = await deps.db
+      .select({ baseRunId: runs.baseRunId, graphId: runs.graphId })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.id, nextBase),
+          eq(runs.workspaceId, deps.config.workspaceId),
+        ),
+      )
+      .limit(1);
+    const parent = parents[0];
+    if (parent === undefined) break;
+    // Reject an ancestor from a different graph: its source list is not this run's lineage.
+    if (parent.graphId !== runRow.graphId) break;
+    visited.add(nextBase);
+    ids.push(nextBase);
+    nextBase = parent.baseRunId;
+  }
+  return ids;
 }
 
 /**

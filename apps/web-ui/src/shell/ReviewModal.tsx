@@ -68,8 +68,7 @@ export function ReviewModal(props: ReviewModalProps) {
   const isImageArtifact = node?.nodeType === 'artifact' && media === 'image';
   const currentArtifactId = runtime?.artifact?.artifactId;
 
-  const waitingApproval =
-    runtime?.state === 'waiting_approval' || runtime?.awaitingApproval !== undefined;
+  const waitingApproval = runtime?.awaitingApproval !== undefined;
 
   /*
    * The reference column reads two hops upstream: the target artifact is written by a step,

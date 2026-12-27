@@ -10,6 +10,7 @@ import {
   lineageFamilyLaneIds,
   lineageFamilySourceIds,
   lineageIdsOfItems,
+  withPlannedTotal,
 } from './concurrency.js';
 import type { ConcurrencyLane, ConcurrencyLaneKind } from './concurrency.js';
 
@@ -134,6 +135,7 @@ export function deriveNodeConcurrencyBadges(
   graph: GraphIR,
   nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>,
   ghostNodeIds?: ReadonlySet<string>,
+  plannedTotals?: Readonly<Record<string, number>>,
 ): Record<string, ConcurrencyCardBadge> {
   const lineageIds = lineageIdsOfItems(nodeItems);
   const lanes = deriveConcurrencyLanes(graph, lineageIds);
@@ -141,13 +143,14 @@ export function deriveNodeConcurrencyBadges(
   for (const lane of lanes) {
     if (ghostNodeIds?.has(lane.stepId) === true) continue;
     const items = nodeItems?.[lane.stepId];
-    const progress = aggregateItemProgress(items);
+    const planned = plannedTotals?.[lane.stepId];
+    const progress = withPlannedTotal(aggregateItemProgress(items), planned);
     const badge: ConcurrencyCardBadge = {
       laneId: lane.id,
       stepId: lane.stepId,
       kind: lane.kind,
-      mode: isRuntimeCount(items) ? 'runtime' : 'design',
-      text: itemCountBadge(items),
+      mode: isRuntimeCount(items, planned) ? 'runtime' : 'design',
+      text: itemCountBadge(items, planned),
       count: progress.total,
       hasFailure: progress.failed > 0,
       hasTakeover: progress.takeover > 0,
@@ -184,11 +187,15 @@ export function useNodeConcurrencyBadge(
   graph?: GraphIR,
   nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>,
   readOnly?: boolean,
+  plannedTotals?: Readonly<Record<string, number>>,
 ): ResolvedNodeConcurrencyBadge {
   const ctx = useContext(ConcurrencyBadgeContext);
   const fallback = useMemo(
-    () => (ctx === null && graph !== undefined ? deriveNodeConcurrencyBadges(graph, nodeItems) : null),
-    [ctx, graph, nodeItems],
+    () =>
+      ctx === null && graph !== undefined
+        ? deriveNodeConcurrencyBadges(graph, nodeItems, undefined, plannedTotals)
+        : null,
+    [ctx, graph, nodeItems, plannedTotals],
   );
   if (ctx !== null) {
     return {

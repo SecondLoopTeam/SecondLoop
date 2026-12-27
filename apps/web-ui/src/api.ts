@@ -1071,7 +1071,9 @@ export interface RunNodeItem {
   tokens?: number;
   variantHash?: string;
   error?: string;
-  preview?: { kind: string; url?: string; text?: string };
+  preview?: { kind: string; url?: string; text?: string; truncated?: boolean };
+  /** The artifact row this item produced, for fetching the full body when truncated. */
+  artifactId?: string;
   /** True while this item is queued waiting for a free browser window (Issue #156/#159). */
   waitingForBrowser?: boolean;
   /** How many queued items are ahead of this one in the browser queue. */
@@ -1082,6 +1084,8 @@ export interface NodeItemsResponse {
   nodeId: string;
   autoRelease: boolean;
   items: RunNodeItem[];
+  /** Authoritative planned item count for the step (Issue #167); absent means unknown. */
+  plannedTotal?: number;
 }
 
 export type ItemApprovalAction = 'adopt' | 'adjust' | 'reject' | 'exclude';

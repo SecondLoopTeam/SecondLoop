@@ -3390,6 +3390,13 @@ export function App() {
     }
     return out;
   }, [itemsByNode]);
+  const canvasPlannedTotals = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const [nodeId, response] of Object.entries(itemsByNode)) {
+      if (typeof response.plannedTotal === 'number') out[nodeId] = response.plannedTotal;
+    }
+    return out;
+  }, [itemsByNode]);
 
   /*
    * Reconcile the selected run's persisted bookmark/lock from its `RunView` (Issue #52).
@@ -10010,6 +10017,7 @@ export function App() {
                 readOnly={viewingSnapshot}
                 trialRun={trialRun}
                 nodeItems={canvasNodeItems}
+                plannedTotalsByNode={canvasPlannedTotals}
                 onOpenConcurrency={(nodeId) => setReviewConsoleNodeId(nodeId)}
                 onFreezeList={(nodeId) => {
                   void handleFreezeList(nodeId);

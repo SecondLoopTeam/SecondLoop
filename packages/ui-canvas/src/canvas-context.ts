@@ -222,6 +222,12 @@ export interface CanvasRuntimeValue extends CanvasActions {
    * progress line instead of having a separate floating box straddle the neighbouring card.
    */
   nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
+  /**
+   * Authoritative planned item count per step node id (Issue #167). When known, the step
+   * card's progress line, `×N` badge and waiting count use it as the denominator instead of
+   * the number of `run_items` rows already built.
+   */
+  plannedTotalsByNode?: Readonly<Record<string, number>>;
   /** Frozen list ids by artifact node id, for the 「已冻结」 card badge. */
   frozenListIds?: Readonly<Record<string, string>>;
   /**

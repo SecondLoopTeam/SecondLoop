@@ -437,6 +437,35 @@ export function aggregateItemProgress(
 }
 
 /**
+ * Fold the authoritative planned total into an aggregate (Issue #167).
+ *
+ * The `run_items` rows only cover items that have actually been enqueued, so a five-item plan
+ * with two rows built so far must still read `共 5` with the remaining three counted as
+ * `等待中`. The denominator is the planned total, never the number of rows on hand. When the
+ * planned total is absent the aggregate stays as-is — the caller then treats the
+ * total as unknown rather than inventing one from `items.length`.
+ */
+export function withPlannedTotal(
+  progress: ItemProgress,
+  plannedTotal: number | undefined,
+): ItemProgress {
+  if (
+    plannedTotal === undefined ||
+    !Number.isFinite(plannedTotal) ||
+    plannedTotal < 0
+  ) {
+    return progress;
+  }
+  const target = Math.max(Math.floor(plannedTotal), progress.total);
+  const notYetQueued = target - progress.total;
+  return {
+    ...progress,
+    total: target,
+    pending: progress.pending + Math.max(0, notYetQueued),
+  };
+}
+
+/**
  * Merge the latest per-item SSE queue state over the GET items snapshot, keyed by `itemKey`,
  * before aggregating counts (Issue #159 R1). An SSE `{waiting:false}` entry overrides a stale
  * GET `waitingForBrowser:true`; an SSE `{waiting:true}` entry overrides a GET `running` row so
@@ -448,6 +477,7 @@ export function mergeItemProgress(
     | readonly { itemKey?: string; state: string; waitingForBrowser?: boolean; attempt?: number }[]
     | undefined,
   stream?: BrowserQueueStreamSnapshot,
+  plannedTotal?: number,
 ): MergedItemProgress {
   const queue = stream?.itemBrowserQueue ?? {};
   const list = items ?? [];
@@ -476,23 +506,62 @@ export function mergeItemProgress(
       })
     : [];
   const progress = aggregateItemProgress(merged);
-  if (!hasItems) {
-    progress.waitingBrowser = Object.values(queue).filter((entry) => entry.waiting).length;
-  } else if (unmatchedWaiting > 0) {
-    progress.waitingBrowser += unmatchedWaiting;
+  const sseWaiting = Object.values(queue).filter((entry) => entry.waiting).length;
+  const plannedKnown =
+    plannedTotal !== undefined && Number.isFinite(plannedTotal) && plannedTotal >= 0;
+  // SSE waiters without a matching row occupy planned-but-not-yet-built slots. Count each one
+  // once, as 排队等浏览器, and never again as a `等待中` slot filled by `plannedTotal - rows`
+  // (Issue #167 P2): the gap covers exactly those slots, so subtract them from the pending fill.
+  const rowsWaitingBrowser = hasItems ? progress.waitingBrowser : 0;
+  const outsideWaiters = hasItems ? unmatchedWaiting : sseWaiting;
+  let withTotal: ItemProgress;
+  let totalKnown: boolean;
+  if (plannedKnown) {
+    const target = Math.max(Math.floor(plannedTotal as number), progress.total);
+    const gap = target - progress.total;
+    // Clamp the waiters to the gap so buckets can never sum past the authoritative total when
+    // an excess burst of SSE waiting events arrives (Issue #167 P2 boundary guard).
+    const browserInGap = Math.min(outsideWaiters, Math.max(0, gap));
+    withTotal = {
+      ...progress,
+      total: target,
+      waitingBrowser: rowsWaitingBrowser + browserInGap,
+      pending: progress.pending + Math.max(0, gap - browserInGap),
+    };
+    totalKnown = true;
+  } else {
+    // Rows alone never establish an authoritative plan: without `plannedTotal` the total is
+    // unknown, so callers must render absolute counts rather than a `/rows` denominator.
+    withTotal = {
+      ...progress,
+      waitingBrowser: rowsWaitingBrowser + outsideWaiters,
+    };
+    totalKnown = false;
   }
-  const totalKnown = hasItems && unmatchedWaiting === 0;
   return {
-    progress,
+    progress: withTotal,
     totalKnown,
-    browserQueueWaiting: progress.waitingBrowser > 0 || stream?.browserWaiting === true,
+    browserQueueWaiting: withTotal.waitingBrowser > 0 || stream?.browserWaiting === true,
   };
 }
 
 /**
  * The aggregate line under a running concurrency card, in canonical status words (Issue #159).
  */
-export function progressSummary(progress: ItemProgress): string {
+export function progressSummary(progress: ItemProgress, totalKnown = true): string {
+  if (!totalKnown) {
+    // Unknown plan: absolute counts only, never a `共 N` / `N/M` that implies the row count is
+    // the total planned count (Issue #167 P1).
+    return [
+      `已产出${String(progress.approved + progress.excluded + progress.takeover)}条`,
+      `等待中${String(progress.pending)}条`,
+      `排队等浏览器${String(progress.waitingBrowser)}条`,
+      `运行中${String(progress.running)}条`,
+      `待确认${String(progress.takeover)}条`,
+      `失败${String(progress.failed)}条`,
+      `已跳过${String(progress.excluded)}条`,
+    ].join(' · ');
+  }
   return [
     `共${progress.total}`,
     `等待中${progress.pending}`,
@@ -521,19 +590,15 @@ export interface CompactProgress {
 }
 
 /**
- * The compact, single-line concurrency progress the canvas card shows (Issue #134/#159).
+ * The compact, single-line concurrency progress the canvas card shows (Issue #134/#159/#167).
+ *
+ * When the planned total is known and both completed and running work exist, the card shows
+ * `完成 1/5 · 运行 1` so the operator reads the true denominator plus the in-flight count in
+ * one short line (safe inside the 232px step card). When the total is unknown it must never
+ * masquerade as a denominator: it reports absolute counts only (`运行中 1 条`).
  */
 export function compactProgressSummary(progress: ItemProgress, totalKnown = true): CompactProgress {
-  const fraction = (count: number): string =>
-    totalKnown && progress.total > 0 ? ` ${String(count)}/${String(progress.total)}` : '';
-  const summary =
-    progress.waitingBrowser > 0
-      ? `排队等浏览器${fraction(progress.waitingBrowser)}`
-      : progress.running > 0
-        ? `运行中${fraction(progress.running)}`
-        : progress.pending > 0
-          ? `等待中${fraction(progress.pending)}`
-          : `已完成${fraction(progress.approved)}`;
+  const summary = compactStatusLine(progress, totalKnown);
   const alerts: CompactProgressAlert[] = [];
   if (progress.failed > 0) {
     alerts.push({ kind: 'failed', label: `失败 ${String(progress.failed)}`, count: progress.failed });
@@ -545,7 +610,22 @@ export function compactProgressSummary(progress: ItemProgress, totalKnown = true
       count: progress.takeover,
     });
   }
-  return { summary, alerts, detail: progressSummary(progress) };
+  return { summary, alerts, detail: progressSummary(progress, totalKnown) };
+}
+
+function compactStatusLine(progress: ItemProgress, totalKnown: boolean): string {
+  const known = totalKnown && progress.total > 0;
+  const fragment = (label: string, count: number): string =>
+    known ? `${label} ${String(count)}/${String(progress.total)}` : `${label} ${String(count)} 条`;
+  // Both completed and in-flight with a known denominator: show the completion fraction and
+  // the running count together, e.g. `完成 1/5 · 运行 1`.
+  if (known && progress.waitingBrowser === 0 && progress.approved > 0 && progress.running > 0) {
+    return `完成 ${String(progress.approved)}/${String(progress.total)} · 运行 ${String(progress.running)}`;
+  }
+  if (progress.waitingBrowser > 0) return fragment('排队等浏览器', progress.waitingBrowser);
+  if (progress.running > 0) return fragment('运行中', progress.running);
+  if (progress.pending > 0) return fragment('等待中', progress.pending);
+  return fragment('已完成', progress.approved);
 }
 
 /** The four progress-bar segments as percentages (approved/running/failed/takeover). */
@@ -565,15 +645,27 @@ export function progressSegments(progress: ItemProgress): {
 }
 
 /**
- * The `×N` corner badge. Design mode (no items yet) shows `×N`; a run with real items
- * shows the true item count. An empty runtime list also falls back to `×N`.
+ * The `×N` corner badge. The authoritative planned total wins when it is known (Issue #167),
+ * so a five-item step with only two rows built so far still shows `×5`. When the plan is
+ * unknown the badge stays `×N` — the row count is a lower bound, so passing it off as the
+ * planned total would mislead (Issue #167 P1).
  */
-export function itemCountBadge(items: readonly unknown[] | undefined): string {
-  return items !== undefined && items.length > 0 ? `×${items.length}` : '×N';
+export function itemCountBadge(
+  items: readonly unknown[] | undefined,
+  plannedTotal?: number,
+): string {
+  if (plannedTotal !== undefined && Number.isFinite(plannedTotal) && plannedTotal >= 0) {
+    return `×${String(Math.floor(plannedTotal))}`;
+  }
+  return '×N';
 }
 
 /** Whether a lane's `×N` badge is in runtime mode (real count) rather than design mode. */
-export function isRuntimeCount(items: readonly unknown[] | undefined): boolean {
+export function isRuntimeCount(
+  items: readonly unknown[] | undefined,
+  plannedTotal?: number,
+): boolean {
+  if (plannedTotal !== undefined && Number.isFinite(plannedTotal) && plannedTotal >= 0) return true;
   return items !== undefined && items.length > 0;
 }
 

@@ -70,9 +70,26 @@ describe('review filters + counts', () => {
 
   it('builds the aggregate line', () => {
     const aggregate = reviewAggregate(items);
-    expect(aggregate.text).toBe('已产出 5/6 · 等待中 1 · 排队等浏览器 0 · 运行中 0 · 待确认 2 · 已完成 1 · 已跳过 1 · 失败 1');
+    // No plannedTotal: absolute counts only, never `共 rows` masquerading as the denominator.
+    expect(aggregate.text).toBe('已产出 4 条 · 等待中 1 条 · 排队等浏览器 0 条 · 运行中 0 条 · 待确认 2 条 · 已完成 1 条 · 失败 1 条 · 已跳过 1 条');
     expect(aggregate.total).toBe(6);
     expect(aggregate.pending).toBe(1);
+  });
+
+  it('uses plannedTotal as the denominator and never counts un-enqueued queued rows as produced', () => {
+    const rows: RunNodeItem[] = [
+      item({ itemKey: 'a', state: 'approved' }),
+      item({ itemKey: 'b', state: 'running' }),
+      item({ itemKey: 'c', state: 'queued' }),
+    ];
+    const aggregate = reviewAggregate(rows, 5);
+    expect(aggregate.text).toBe(
+      '共 5 · 等待中 3 · 排队等浏览器 0 · 运行中 1 · 待确认 0 · 已完成 1 · 失败 0 · 已跳过 0',
+    );
+    expect(aggregate.total).toBe(5);
+    expect(aggregate.pending).toBe(3);
+    // Only the one really produced item counts; the queued row and the 2 not-yet-built must not.
+    expect(aggregate.produced).toBe(1);
   });
 
   it('builds the top-bar pending entry only when something is really awaiting approval', () => {

@@ -965,7 +965,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     await flushTasks();
     await flushTasks();
 
-    expect(container.textContent).toContain('运行中 2/2');
+    expect(container.textContent).toContain('运行中 2 条');
     const stopButton = buttonByTitle(container, '停止正在进行的运行');
     expect(stopButton).toBeTruthy();
     expect(stopButton?.disabled).toBe(false);
@@ -989,7 +989,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     await flushTasks();
 
     expect(h.getNodeItems.mock.calls.length).toBeGreaterThan(1);
-    expect(container.textContent).toContain('运行中 3/3');
+    expect(container.textContent).toContain('运行中 3 条');
     expect(buttonByTitle(container, '停止正在进行的运行')?.disabled).toBe(false);
   });
 
@@ -1094,7 +1094,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     const container = await mountApp();
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 2/2');
+    expect(container.textContent).toContain('运行中 2 条');
 
     const source = FakeEventSource.instances.at(-1)!;
     itemTotal = 3;
@@ -1112,7 +1112,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 3/3');
+    expect(container.textContent).toContain('运行中 3 条');
 
     itemTotal = 4;
     await act(async () => {
@@ -1129,7 +1129,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 4/4');
+    expect(container.textContent).toContain('运行中 4 条');
   });
 
   it('coalesces continuous item events into one trailing items refresh', async () => {
@@ -1193,7 +1193,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 3/3');
+    expect(container.textContent).toContain('运行中 3 条');
   });
 
   it('starts the new run items refresh immediately while the old run request is still hanging', async () => {
@@ -1257,7 +1257,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     await flushTasks();
     await flushTasks();
     expect(h.getNodeItems.mock.calls.some((call) => call[0] === 'r2')).toBe(true);
-    expect(container.textContent).toContain('运行中 2/2');
+    expect(container.textContent).toContain('运行中 2 条');
 
     r1Pending[0]!.resolve({
       nodeId: 's-elem',
@@ -1266,7 +1266,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 2/2');
+    expect(container.textContent).toContain('运行中 2 条');
   });
 
   it('self-heals an item success event that read the pre-write row via one short delayed refresh', async () => {
@@ -1288,7 +1288,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     const container = await mountApp();
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('运行中 2/3');
+    expect(container.textContent).toContain('运行中 2 条');
 
     const callsBeforeEvent = h.getNodeItems.mock.calls.length;
     const source = FakeEventSource.instances.at(-1)!;
@@ -1322,7 +1322,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
       const callsAfterEvent = h.getNodeItems.mock.calls.length;
       expect(callsAfterEvent).toBeGreaterThan(callsBeforeEvent);
       // The first read still sees the pre-write row: total is unchanged and e2 is running.
-      expect(container.textContent).toContain('运行中 2/3');
+      expect(container.textContent).toContain('运行中 2 条');
 
       fresh = true;
       await act(async () => {
@@ -1330,14 +1330,14 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
       });
       await flushFake();
       expect(h.getNodeItems.mock.calls.length).toBe(callsAfterEvent);
-      expect(container.textContent).toContain('运行中 2/3');
+      expect(container.textContent).toContain('运行中 2 条');
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(1);
       });
       await flushFake();
       expect(h.getNodeItems.mock.calls.length).toBe(callsAfterEvent + 1);
-      expect(container.textContent).toContain('运行中 1/3');
+      expect(container.textContent).toContain('运行中 1 条');
 
       // Consecutive completion events share one debounced tail refresh.
       await act(async () => {
@@ -1423,7 +1423,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     await flushTasks();
     await flushTasks();
     expect(container.querySelector('[data-snapshot-banner]')).toBeNull();
-    expect(container.textContent).toContain('已完成 0/3');
+    expect(container.textContent).toContain('已完成 0 条');
 
     const flowNode = container.querySelector('.react-flow__node[data-id="s-elem"]');
     expect(flowNode).not.toBeNull();
@@ -1479,7 +1479,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('已完成 1/2');
+    expect(container.textContent).toContain('已完成 1 条');
     expect(container.textContent).toContain('待确认 1');
 
     pendingResponses[0]!.resolve({
@@ -1489,7 +1489,7 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     });
     await flushTasks();
     await flushTasks();
-    expect(container.textContent).toContain('已完成 1/2');
+    expect(container.textContent).toContain('已完成 1 条');
   });
 });
 

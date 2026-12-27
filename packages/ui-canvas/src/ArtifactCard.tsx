@@ -209,7 +209,13 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
   // A frozen history snapshot is inspect-only: every inline control that would write the
   // draft is disabled here so a click cannot reach the (also no-op'd) mutation path.
   const readOnly = runtime.readOnly === true;
-  const concurrency = useNodeConcurrencyBadge(id, graph, runtime.nodeItems, readOnly);
+  const concurrency = useNodeConcurrencyBadge(
+    id,
+    graph,
+    runtime.nodeItems,
+    readOnly,
+    runtime.plannedTotalsByNode,
+  );
   const concurrencyBadge = data.ghost ? null : concurrency.badge;
 
   const state = node?.state ?? 'queued';
@@ -872,7 +878,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
           </div>
         ) : null}
 
-        {isWaiting && lod !== 'overview' ? (
+        {node?.awaitingApproval === true && lod !== 'overview' && !readOnly ? (
           <div className="nodrag nopan mt-2 space-y-1.5">
             {node?.branchCandidates !== undefined && node.branchCandidates.length > 0 ? (
               <div className="flex flex-wrap gap-1">
