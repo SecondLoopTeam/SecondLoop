@@ -63,3 +63,17 @@ describe('Wave 2B modal layering', () => {
     expect((app.match(/z-\[60\]/gu) ?? []).length).toBeGreaterThanOrEqual(2);
   });
 });
+
+describe('shared review surface geometry (Issue #168 T1b)', () => {
+  it('exposes ReviewSurfaceShell with centered and wide-centered variants', () => {
+    const shell = read('./ReviewModalShell.tsx');
+    expect(shell).toContain('ReviewSurfaceShell');
+    // Both variant geometries are present, and the surface still out-ranks the top-bar menus.
+    expect(shell).toContain("'wide-centered'");
+    expect(shell).toContain('max-w-[1240px]');
+    expect(shell).toContain('w-[94vw]');
+    expect(shell).toContain('max-w-[1480px]');
+    expect(shell).toContain('h-[90vh]');
+    expect(shell).toContain('z-[65]');
+  });
+});

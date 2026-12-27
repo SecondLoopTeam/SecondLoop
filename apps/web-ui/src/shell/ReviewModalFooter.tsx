@@ -48,12 +48,38 @@ export interface ReviewModalFooterProps {
   onSaveOnly?(): void;
   onRestore?(): void;
   onClose(): void;
+  /**
+   * View-only mode. When `true`, every write / review action (reject, save-and-approve,
+   * approve, save, restore) is dropped and the footer keeps only a read-only hint and
+   * 「关闭」 — none of the decision callbacks can fire. `undefined` / `false` leaves the
+   * footer byte-for-byte identical to the editable behaviour.
+   */
+  readOnly?: boolean;
 }
 
 const DEFAULT_REJECT = '请按上面的修改意见调整后重做这一版';
 
 export function ReviewModalFooter(props: ReviewModalFooterProps) {
   const [revision, setRevision] = useState('');
+
+  // Read-only is checked before either decision branch: a viewer must never be offered a
+  // reject / save / approve / restore control, whatever the waiting state.
+  if (props.readOnly === true) {
+    return (
+      <footer className="flex h-16 shrink-0 items-center justify-end gap-2.5 border-t border-border bg-surface px-space-xl">
+        <span data-readonly-footer="true" className="mr-auto font-body-sm text-body-sm text-text-muted">
+          只读查看：当前产物不可编辑或审校。
+        </span>
+        <button
+          type="button"
+          onClick={props.onClose}
+          className="h-8 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+        >
+          关闭
+        </button>
+      </footer>
+    );
+  }
 
   if (props.waitingApproval) {
     return (
@@ -73,7 +99,7 @@ export function ReviewModalFooter(props: ReviewModalFooterProps) {
             type="button"
             disabled={props.busy}
             onClick={() => props.onReject(revision.trim() === '' ? DEFAULT_REJECT : revision.trim())}
-            className="h-9 rounded-lg border border-danger/40 bg-surface px-3.5 font-label-md text-label-md text-danger transition-colors hover:bg-danger-soft/40 disabled:opacity-40"
+            className="h-9 rounded-lg border border-danger/40 bg-surface px-3.5 font-label-md text-label-md text-danger-ink transition-colors hover:bg-danger-soft/40 disabled:opacity-40"
           >
             打回重做
           </button>

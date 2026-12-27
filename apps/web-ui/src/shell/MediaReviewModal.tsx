@@ -2,6 +2,8 @@ import { useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
+import { ReadOnlyNoticeBanner } from './artifact-review/ReadOnlyNoticeBanner.js';
+import { MediaBody } from './artifact-review/bodies.js';
 
 /**
  * The centered audio / video review.
@@ -30,9 +32,12 @@ export interface MediaReviewModalProps {
   onReplace?(file: File): void;
   onRestore?(): void;
   onClose(): void;
+  /** 只读查看：展示只读横幅，并禁用替换 / 恢复 / 采纳放行 / 驳回。 */
+  readOnly?: boolean;
 }
 
 export function MediaReviewModal(props: MediaReviewModalProps) {
+  const readOnly = props.readOnly === true;
   const fileInput = useRef<HTMLInputElement | null>(null);
   const isVideo = props.media === 'video';
   const accept = isVideo ? 'video/*' : 'audio/*';
@@ -77,7 +82,7 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
               下载
             </button>
           )}
-          {props.onReplace === undefined ? null : (
+          {props.onReplace === undefined || readOnly ? null : (
             <>
               <input
                 ref={fileInput}
@@ -104,6 +109,7 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
       }
       footer={
         <ReviewModalFooter
+          readOnly={readOnly}
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
@@ -125,6 +131,7 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
       }
     >
       <div className="flex h-full w-full flex-col overflow-y-auto bg-surface-sunken/40 p-space-xl">
+        {readOnly ? <ReadOnlyNoticeBanner /> : null}
         <div className="mx-auto flex w-full max-w-[860px] flex-col gap-space-md">
           <div className="flex items-center gap-2.5 rounded-xl border border-border/80 bg-surface px-3.5 py-2.5">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent-soft/60 text-accent">
@@ -140,26 +147,11 @@ export function MediaReviewModal(props: MediaReviewModalProps) {
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-xl border border-border bg-black">
-            {props.url === undefined ? (
-              <div className="flex h-40 items-center justify-center font-body-md text-body-md text-text-secondary">
-                尚未读取{isVideo ? '视频' : '音频'}正文
-              </div>
-            ) : isVideo ? (
-              <video
-                className="max-h-[52vh] w-full bg-black object-contain"
-                src={props.url}
-                controls
-                preload="metadata"
-              />
-            ) : (
-              <div className="flex items-center justify-center bg-surface p-6">
-                <audio className="w-full" src={props.url} controls preload="metadata" />
-              </div>
-            )}
+          <div className="h-[56vh] overflow-hidden rounded-xl">
+            <MediaBody media={isVideo ? 'video' : 'audio'} url={props.url} />
           </div>
 
-          {props.onRestore === undefined || !props.manual || props.hasAiOriginal !== true ? null : (
+          {props.onRestore === undefined || !props.manual || props.hasAiOriginal !== true || readOnly ? null : (
             <button
               type="button"
               onClick={props.onRestore}

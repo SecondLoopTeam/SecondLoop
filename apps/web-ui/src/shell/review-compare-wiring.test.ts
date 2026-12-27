@@ -16,9 +16,10 @@ const mediaModal = source('./MediaReviewModal.tsx');
 const fileModal = source('./FileReviewModal.tsx');
 
 describe('P0-4 仅在对比页签计算差异', () => {
-  it('文本对比用 useMemo 并以 tab==compare 为门', () => {
+  it('文本对比用 useMemo 并以 tab==compare 与有效基线为门', () => {
     expect(textModal).toContain('useMemo(');
-    expect(textModal).toContain("tab === 'compare' && typeof aiText === 'string'");
+    // 对比只在激活 compare 页签且有有效基线时计算；无基线不算差异。
+    expect(textModal).toContain("tab === 'compare' && hasBaseline && typeof aiText === 'string'");
   });
 
   it('JSON 对比用 useMemo 并提前在非对比页签返回 null', () => {
@@ -160,5 +161,12 @@ describe('P1-3 / P2-3 分支对比采纳/替换接线与 Escape', () => {
     expect(app).not.toContain("event.key === 'Escape'");
     const modal = source('../../../../packages/ui-canvas/src/BranchCompareModal.tsx');
     expect(modal).toContain("event.key === 'Escape'");
+  });
+});
+
+describe('P2-3 加载态不闪现对比页签', () => {
+  it('文本 / JSON 弹窗的 hasBaseline 排除 aiOriginalLoading', () => {
+    expect(textModal).toContain('props.aiOriginalLoading !== true');
+    expect(jsonModal).toContain('props.aiOriginalLoading !== true');
   });
 });

@@ -266,3 +266,12 @@ describe('describeBrowserError', () => {
     expect(describeBrowserError(new Error('network down'))).toBe('network down');
   });
 });
+
+describe('review surface keeps Escape arbitration across variants (Issue #168 T1b)', () => {
+  it('ReviewSurfaceShell still owns REVIEW_MODAL_ESCAPE_SCOPE', () => {
+    const shell = source('./ReviewModalShell.tsx');
+    expect(shell).toContain('REVIEW_MODAL_ESCAPE_SCOPE');
+    expect(shell).toContain('useModalFocusTrap');
+    expect(shell).toContain('有未保存的修改，确定放弃并关闭吗？');
+  });
+});

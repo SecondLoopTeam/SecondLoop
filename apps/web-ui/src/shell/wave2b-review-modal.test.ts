@@ -16,6 +16,7 @@ const fileModal = source('./FileReviewModal.tsx');
 const mediaModal = source('./MediaReviewModal.tsx');
 const footer = source('./ReviewModalFooter.tsx');
 const shell = source('./ReviewModalShell.tsx');
+const bodies = source('./artifact-review/bodies.tsx');
 const app = source('../App.tsx');
 
 describe('text review reads two hops upstream', () => {
@@ -86,8 +87,12 @@ describe('image review album', () => {
   });
 
   it('renders the album thumbnail strip with an X of N counter', () => {
-    expect(imageModal).toContain('第 {index + 1} / {album.length} 张');
+    // 相册缩略 / 计数器现在由共享 ImageBody 绘制，单份子模态复用它。
+    expect(imageModal).toContain('ImageBody');
     expect(imageModal).toContain('mediaUrls');
+    expect(bodies).toContain('第 {safeIndex + 1} / {album.length} 张');
+    // P2-4：等长切分支靠 resetKey / 相册签名复位，而不是只看 length。
+    expect(bodies).toContain('props.resetKey');
   });
 });
 
@@ -110,8 +115,10 @@ describe('audio and video review no longer return null', () => {
   });
 
   it('renders native players for both media kinds', () => {
-    expect(mediaModal).toContain('<video');
-    expect(mediaModal).toContain('<audio');
+    // 原生播放器由共享 MediaBody 绘制，单份子模态复用它。
+    expect(mediaModal).toContain('MediaBody');
+    expect(bodies).toContain('<video');
+    expect(bodies).toContain('<audio');
   });
 });
 

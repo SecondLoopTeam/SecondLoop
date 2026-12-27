@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ArtifactEnvelope, ArtifactPreviewResponse } from '@secondloop/core';
 import { Icon } from '../icons/Icon.js';
 import { formatBytes } from '@secondloop/ui-canvas';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
+import { ReadOnlyNoticeBanner } from './artifact-review/ReadOnlyNoticeBanner.js';
+import { ImageBody } from './artifact-review/bodies.js';
 
 /**
  * The centered image review.
@@ -36,6 +38,8 @@ export interface ImageReviewModalProps {
   onRestore(nodeId: string): void;
   onClose(): void;
   busy: boolean;
+  /** 只读查看：展示只读横幅，并禁用选分支 / 替换 / 恢复 / 采纳放行 / 驳回。 */
+  readOnly?: boolean;
 }
 
 /** Every picture in an image artifact, from the album fields when present else the single URL. */
@@ -46,18 +50,17 @@ export function albumUrls(preview: ArtifactPreviewResponse | null | undefined): 
 }
 
 export function ImageReviewModal(props: ImageReviewModalProps) {
-  const [zoom, setZoom] = useState(100);
-  const [index, setIndex] = useState(0);
+  const readOnly = props.readOnly === true;
   const fileInput = useRef<HTMLInputElement | null>(null);
 
   const active = props.candidates.find((candidate) => candidate.nodeId === props.activeNodeId);
   const album = albumUrls(active?.preview ?? null);
-
-  useEffect(() => {
-    setIndex(0);
-  }, [props.activeNodeId]);
-
-  const currentImage = album[Math.min(index, album.length - 1)];
+  // Mirror the album's currently selected URL so the footer download follows the same picture
+  // as the body download. `ImageBody` is the single source of truth: it reports the first
+  // picture on mount (and on every album/branch change) via `onActiveUrlChange`, so there is
+  // no parent effect to race it. Only when the album is genuinely empty do we fall back to the
+  // preview's primary URL.
+  const [activeUrl, setActiveUrl] = useState<string | undefined>(undefined);
 
   return (
     <ReviewModalShell
@@ -84,13 +87,14 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
       sourceLabel={props.sourceLabel}
       footer={
         <ReviewModalFooter
+          readOnly={readOnly}
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
           hasAiOriginal={props.hasAiOriginal === true}
           canSave={false}
           changed={false}
-          downloadUrl={active?.preview?.url}
+          downloadUrl={activeUrl ?? (album.length === 0 ? active?.preview?.url : undefined)}
           onApprove={() => {
             props.onApprove(props.activeNodeId);
             props.onClose();
@@ -108,6 +112,11 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
       }
     >
       <main className="flex h-full w-[68%] min-w-0 flex-col overflow-hidden bg-surface-sunken/40">
+        {readOnly ? (
+          <div className="shrink-0 px-4 pt-3">
+            <ReadOnlyNoticeBanner />
+          </div>
+        ) : null}
         {props.candidates.length > 1 ? (
           <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-border px-4 py-2">
             {props.candidates.map((candidate) => {
@@ -116,8 +125,9 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
                 <button
                   key={candidate.nodeId}
                   type="button"
+                  disabled={readOnly}
                   onClick={() => props.onSelect(candidate.nodeId)}
-                  className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                  className={`flex shrink-0 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors disabled:opacity-50 ${
                     isActive ? 'border-accent bg-surface' : 'border-border bg-surface hover:border-text-muted'
                   }`}
                 >
@@ -135,71 +145,28 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
           </div>
         ) : null}
 
-        <div className="flex flex-1 items-center justify-center overflow-auto p-3">
-          {currentImage === undefined ? (
-            <span className="font-body-sm text-body-sm text-text-muted">预览未就绪</span>
-          ) : (
-            <img
-              alt={active?.label ?? props.label}
-              src={currentImage}
-              style={{ transform: `scale(${String(zoom / 100)})`, transformOrigin: 'center' }}
-              className="max-h-[52vh] max-w-full object-contain transition-transform"
-            />
-          )}
+        <div className="min-h-0 flex-1 p-3">
+          <ImageBody
+            urls={album}
+            label={active?.label ?? props.label}
+            showCounter
+            resetKey={props.activeNodeId}
+            onActiveUrlChange={setActiveUrl}
+          />
         </div>
-
-        {album.length > 1 ? (
-          <div className="shrink-0 border-t border-border bg-surface px-3 py-2">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="font-label-sm text-label-sm text-text-secondary">
-                第 {index + 1} / {album.length} 张
-              </span>
-            </div>
-            <div className="flex gap-1.5 overflow-x-auto">
-              {album.map((url, thumbIndex) => (
-                <button
-                  key={`${url}-${String(thumbIndex)}`}
-                  type="button"
-                  aria-label={`查看第 ${thumbIndex + 1} 张`}
-                  onClick={() => setIndex(thumbIndex)}
-                  className={`h-12 w-12 shrink-0 overflow-hidden rounded-md border ${
-                    thumbIndex === index ? 'border-2 border-accent' : 'border-border'
-                  }`}
-                >
-                  <img alt="" src={url} className="h-full w-full object-cover" />
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : null}
       </main>
 
       <aside className="flex w-[32%] shrink-0 flex-col gap-space-lg overflow-y-auto border-l border-border bg-surface-sunken/60 p-space-xl">
         <section>
-          <h3 className="mb-space-sm font-label-sm text-label-sm text-text-secondary">缩放检查</h3>
-          <div className="flex items-center gap-2">
-            <input
-              type="range"
-              min={50}
-              max={300}
-              value={zoom}
-              onChange={(event) => setZoom(Number(event.target.value))}
-              className="flex-1"
-            />
-            <span className="w-10 shrink-0 text-right font-mono-sm text-mono-sm text-text-primary">
-              {zoom}%
-            </span>
-          </div>
-        </section>
-
-        <section className="border-t border-border/60 pt-space-md">
           <h3 className="mb-space-sm font-label-sm text-label-sm text-text-secondary">替换与恢复</h3>
           <input
             ref={fileInput}
             type="file"
             accept="image/*"
+            disabled={readOnly}
             className="hidden"
             onChange={(event) => {
+              if (readOnly) return;
               const file = event.target.files?.[0];
               if (file !== undefined) props.onReplace(props.activeNodeId, file);
               event.target.value = '';
@@ -207,13 +174,14 @@ export function ImageReviewModal(props: ImageReviewModalProps) {
           />
           <button
             type="button"
+            disabled={readOnly}
             onClick={() => fileInput.current?.click()}
-            className="flex h-8 w-full items-center justify-center gap-1 rounded-lg border border-border bg-surface font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+            className="flex h-8 w-full items-center justify-center gap-1 rounded-lg border border-border bg-surface font-label-md text-label-md text-text-primary hover:bg-surface-sunken disabled:opacity-40"
           >
             <Icon name="upload_file" size={14} className="text-text-secondary" />
             <span>上传本地图片替换</span>
           </button>
-          {props.hasAiOriginal === true && props.manual ? (
+          {props.hasAiOriginal === true && props.manual && !readOnly ? (
             <button
               type="button"
               onClick={() => props.onRestore(props.activeNodeId)}

@@ -2,7 +2,9 @@ import { useRef } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
-import { isInlineRenderableFile, isSafeArtifactUrl, openSafeUrl } from './safe-url.js';
+import { ReadOnlyNoticeBanner } from './artifact-review/ReadOnlyNoticeBanner.js';
+import { FileBundleBody } from './artifact-review/bodies.js';
+import { isSafeArtifactUrl, openSafeUrl } from './safe-url.js';
 
 /**
  * The centered document review for a file artifact (a PDF today).
@@ -32,12 +34,14 @@ export interface FileReviewModalProps {
   onReplace?(file: File): void;
   onRestore?(): void;
   onClose(): void;
+  /** 只读查看：展示只读横幅，并禁用替换 / 恢复 / 采纳放行 / 驳回。 */
+  readOnly?: boolean;
 }
 
 export function FileReviewModal(props: FileReviewModalProps) {
+  const readOnly = props.readOnly === true;
   const fileInput = useRef<HTMLInputElement | null>(null);
   const safeUrl = isSafeArtifactUrl(props.url) ? props.url : undefined;
-  const inline = safeUrl !== undefined && isInlineRenderableFile(props.mimeType, props.fileName);
   return (
     <ReviewModalShell
       icon="description"
@@ -77,7 +81,7 @@ export function FileReviewModal(props: FileReviewModalProps) {
               下载
             </button>
           )}
-          {props.onReplace === undefined ? null : (
+          {props.onReplace === undefined || readOnly ? null : (
             <>
               <input
                 ref={fileInput}
@@ -103,6 +107,7 @@ export function FileReviewModal(props: FileReviewModalProps) {
       }
       footer={
         <ReviewModalFooter
+          readOnly={readOnly}
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
@@ -124,41 +129,16 @@ export function FileReviewModal(props: FileReviewModalProps) {
         />
       }
     >
-      <div className="h-full w-full overflow-hidden bg-surface-sunken/40 p-space-lg">
-        {inline && safeUrl !== undefined ? (
-          <iframe
-            title={props.label}
-            src={safeUrl}
-            className="h-full w-full rounded-xl border border-border bg-surface"
+      <div className="flex h-full w-full flex-col gap-space-md overflow-hidden bg-surface-sunken/40 p-space-lg">
+        {readOnly ? <ReadOnlyNoticeBanner /> : null}
+        <div className="min-h-0 flex-1">
+          <FileBundleBody
+            {...(props.url === undefined ? {} : { url: props.url })}
+            fileName={props.fileName}
+            {...(props.mimeType === undefined ? {} : { mimeType: props.mimeType })}
+            {...(props.sizeLabel === undefined ? {} : { sizeLabel: props.sizeLabel })}
           />
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-space-md rounded-xl border border-dashed border-border p-space-lg text-center">
-            <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-surface-sunken text-text-secondary">
-              <Icon name="description" size={28} />
-            </span>
-            <div className="min-w-0">
-              <p className="truncate font-title-md text-title-md text-text-primary">{props.fileName}</p>
-              <p className="mt-1 font-body-sm text-body-sm text-text-secondary">
-                {props.sizeLabel === undefined ? '此文件不支持在应用内预览' : props.sizeLabel}
-              </p>
-              {inline ? null : (
-                <p className="mt-1 font-body-sm text-body-sm text-text-muted">
-                  出于安全考虑，非 PDF 文件仅供下载查看。
-                </p>
-              )}
-            </div>
-            {safeUrl === undefined ? null : (
-              <button
-                type="button"
-                onClick={() => openSafeUrl(safeUrl)}
-                className="flex h-9 items-center gap-1.5 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white hover:bg-accent-solid-hover"
-              >
-                <Icon name="download" size={16} />
-                下载文件
-              </button>
-            )}
-          </div>
-        )}
+        </div>
       </div>
     </ReviewModalShell>
   );

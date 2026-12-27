@@ -88,7 +88,9 @@ function textModalProps(over: Partial<React.ComponentProps<typeof TextReviewModa
 
 describe('TextReviewModal 可读排版 typesets the markdown source', () => {
   it('renders a real GFM table and keeps the three tabs', () => {
-    const markup = renderToStaticMarkup(<TextReviewModal {...textModalProps()} />);
+    const markup = renderToStaticMarkup(
+      <TextReviewModal {...textModalProps({ aiOriginal: { text: '原稿示例' } })} />,
+    );
 
     expect(markup).toContain('data-markdown-prose="drawer"');
     expect(markup).toContain('<table');
