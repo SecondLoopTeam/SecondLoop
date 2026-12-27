@@ -8,6 +8,7 @@ import {
   itemMetaLine,
   itemPreviewText,
   itemStateLabel,
+  itemStatusLabel,
   itemTitle,
   itemsOf,
   pendingReviewEntryText,
@@ -34,81 +35,177 @@ function item(over: Partial<RunNodeItem> & Pick<RunNodeItem, 'itemKey' | 'state'
 
 const items: RunNodeItem[] = [
   item({ itemKey: 'k1', state: 'approved', title: '早八冰拿铁实测', variantHash: 'v2', durationMs: 4100 }),
-  item({ itemKey: 'k2', state: 'pending', title: '冷萃液横评' }),
-  item({ itemKey: 'k3', state: 'takeover', title: '宿舍党速溶测评' }),
+  item({ itemKey: 'k2', state: 'awaiting_approval', title: '冷萃液横评' }),
+  item({ itemKey: 'k3', state: 'queued', title: '宿舍党速溶测评' }),
   item({ itemKey: 'k4', state: 'excluded', title: '0糖冷萃液开箱' }),
   item({ itemKey: 'k5', state: 'failed', title: '低卡拿铁测评', error: '抓取超时 (15s)' }),
-  item({ itemKey: 'k6', state: 'pending', title: '挂耳咖啡冲泡指南' }),
+  item({ itemKey: 'k6', state: 'awaiting_approval', title: '挂耳咖啡冲泡指南' }),
 ];
 
 describe('review filters + counts', () => {
   it('exposes the six design filters in order', () => {
     expect(REVIEW_FILTERS.map((def) => def.label)).toEqual([
       '全部',
-      '待审',
-      '已放行',
-      '已剔除',
+      '等待中',
+      '已完成',
+      '已跳过',
       '失败',
-      '待接管',
+      '待确认',
     ]);
   });
 
   it('counts each state and filters the list', () => {
     expect(reviewFilterCounts(items)).toEqual({
       all: 6,
-      pending: 2,
+      pending: 1,
       approved: 1,
       excluded: 1,
       failed: 1,
-      takeover: 1,
+      takeover: 2,
     });
-    expect(filterReviewItems(items, 'pending').map((row) => row.itemKey)).toEqual(['k2', 'k6']);
+    expect(filterReviewItems(items, 'pending').map((row) => row.itemKey)).toEqual(['k3']);
     expect(filterReviewItems(items, 'all')).toHaveLength(6);
     expect(filterLabel({ id: 'all', label: '全部' }, 6)).toBe('全部(6)');
   });
 
   it('builds the aggregate line', () => {
     const aggregate = reviewAggregate(items);
-    expect(aggregate.text).toBe('已产出 5/6 · 待审 2 · 已放行 1 · 剔除 1 · 失败 1 · 待接管 1');
+    expect(aggregate.text).toBe('已产出 5/6 · 等待中 1 · 排队等浏览器 0 · 运行中 0 · 待确认 2 · 已完成 1 · 已跳过 1 · 失败 1');
     expect(aggregate.total).toBe(6);
-    expect(aggregate.pending).toBe(2);
+    expect(aggregate.pending).toBe(1);
   });
 
-  it('builds the top-bar pending entry only when something is pending', () => {
-    expect(pendingReviewEntryText(items)).toBe('1 处待拍板（待审 2/6）');
+  it('builds the top-bar pending entry only when something is really awaiting approval', () => {
+    expect(pendingReviewEntryText(items)).toBe('1 处待确认（待确认 2/6）');
     expect(pendingReviewEntryText([item({ itemKey: 'a', state: 'approved' })])).toBeNull();
+    // Pure queued rows are not approvable on the backend, so they must not open the entry.
+    expect(pendingReviewEntryText([item({ itemKey: 'q', state: 'queued' })])).toBeNull();
+    expect(pendingReviewEntryText([item({ itemKey: 'a', state: 'awaiting_approval' })])).toBe(
+      '1 处待确认（待确认 1/1）',
+    );
   });
 });
 
 describe('item labels + helpers', () => {
+  it('labels real backend item states with the canonical words', () => {
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'queued' }))).toBe('等待中');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'queued', waitingForBrowser: true }))).toBe('排队等浏览器');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'running' }))).toBe('运行中');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'awaiting_approval' }))).toBe('待确认');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'approved' }))).toBe('已完成');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'failed' }))).toBe('失败');
+    expect(itemStatusLabel(item({ itemKey: 'a', state: 'rejected' }))).toBe('已跳过');
+    const aggregate = reviewAggregate([
+      item({ itemKey: 'a', state: 'queued', waitingForBrowser: true }),
+      item({ itemKey: 'b', state: 'awaiting_approval' }),
+    ]);
+    expect(aggregate.text).toContain('排队等浏览器 1');
+    expect(aggregate.text).toContain('待确认 1');
+    expect(aggregate.waitingBrowser).toBe(1);
+  });
+
   it('labels rows, titles and meta lines', () => {
-    expect(itemStateLabel('takeover')).toBe('待接管');
+    expect(itemStateLabel('takeover')).toBe('待确认');
     expect(itemTitle(items[0]!, 0)).toBe('早八冰拿铁实测');
-    expect(itemTitle(item({ itemKey: 'x', state: 'pending', elementId: 'e7' }), 2)).toBe('#e7');
+    expect(itemTitle(item({ itemKey: 'x', state: 'pending', elementId: 'e7' }), 2)).toBe('第 3 条');
     expect(itemMetaLine(items[0]!)).toBe('v2 · 4.1s');
     expect(itemPreviewText(items[4]!)).toBe('抓取超时 (15s)');
   });
 
   it('prefers the failed item for the drawer sample trial', () => {
     expect(pickTrialSample(items)?.itemKey).toBe('k5');
-    expect(sampleLabel(items[4]!, 4)).toContain('⚠');
-    expect(sampleLabel(items[4]!, 4)).toContain('上次超时失败');
+    expect(sampleLabel(items[4]!, 4)).toBe('第 5 条 · 低卡拿铁测评');
+    expect(sampleLabel(items[4]!, 4)).not.toContain('上次超时失败');
   });
 
   it('does not repeat the item id when it is also the whole title', () => {
     const untitled = item({ itemKey: 'v17', elementId: 'v17', title: '#v17', state: 'failed' });
     const label = sampleLabel(untitled, 0);
-    expect(label).toBe('⚠ 视频 #v17（上次超时失败）');
-    expect(label).not.toContain('#v17 · #v17');
+    expect(label).toBe('第 1 条 · #v17');
+    expect(label).not.toContain('视频');
   });
 
   it('keeps a real title after the id', () => {
-    expect(sampleLabel(items[0]!, 0)).toBe('视频 #1 · 早八冰拿铁实测（已成功）');
+    expect(sampleLabel(items[0]!, 0)).toBe('第 1 条 · 早八冰拿铁实测');
   });
 
-  it('lists ready and failed keys', () => {
+  it('clips a long content summary instead of leaking a hash or filename', () => {
+    const long = item({
+      itemKey: 'abcdef0123456789',
+      state: 'failed',
+      elementId: 'abcdef0123456789',
+      title: '这是一个特别特别特别特别特别特别特别特别长的内容摘要用来验证截断逻辑',
+    });
+    const label = sampleLabel(long, 0);
+    expect(label.startsWith('第 1 条 · ')).toBe(true);
+    expect(label.endsWith('…')).toBe(true);
+    expect(label.length).toBeLessThanOrEqual(35);
+    expect(label).not.toContain('abcdef0123456789');
+  });
+
+  it('lists only really awaiting-approval and failed keys', () => {
     expect(readyItemKeys(items)).toEqual(['k2', 'k6']);
     expect(failedItemKeys(items)).toEqual(['k5']);
+    // queued and rejected rows are never part of the release / retry-failed sets.
+    expect(readyItemKeys([item({ itemKey: 'q', state: 'queued' })])).toEqual([]);
+    expect(failedItemKeys([item({ itemKey: 'r', state: 'rejected' })])).toEqual([]);
+  });
+
+  it('hides machine identifiers, filenames and raw English errors from titles and previews', () => {
+    const machine = item({
+      itemKey: 'abcdef0123456789',
+      state: 'failed',
+      title: 'clip_abcdef0123456789.mp4',
+      error: 'item is not awaiting approval',
+    });
+    expect(itemTitle(machine, 2)).toBe('第 3 条');
+    expect(itemPreviewText(machine)).toBe('这一条已经不在待确认状态，请刷新后查看最新结果');
+    expect(sampleLabel(machine, 2)).toBe(
+      '第 3 条 · 这一条已经不在待确认状态，请刷新后查看最新结果',
+    );
+    expect(sampleLabel(machine, 2)).not.toContain('abcdef0123456789');
+    expect(sampleLabel(machine, 2)).not.toContain('.mp4');
+    const withFilename = item({
+      itemKey: 'x',
+      state: 'failed',
+      title: 'report_abcdef0123456789.json',
+      preview: { kind: 'text', text: '结果见 clip_abcdef0123456789.mp4' },
+    });
+    expect(itemTitle(withFilename, 0)).toBe('第 1 条');
+    // Previews are operator prose: never rewritten just because a filename appears in them.
+    expect(itemPreviewText(withFilename)).toBe('结果见 clip_abcdef0123456789.mp4');
+    const noSummary = item({ itemKey: 'y', state: 'failed', title: 'abcdef0123456789' });
+    expect(sampleLabel(noSummary, 0)).toBe('第 1 条 · 失败');
+  });
+
+  it('strips whole Chinese filenames from titles without damaging Chinese prose', () => {
+    for (const filename of ['年度报告.pdf', '报告2025.pdf', 'report.v2.pdf']) {
+      const filenameItem = item({
+        itemKey: 'cn-file',
+        state: 'failed',
+        title: filename,
+      });
+      expect(itemTitle(filenameItem, 0), filename).toBe('第 1 条');
+    }
+
+    const prose = '第2期：活动总结，附件report.pdf 请查阅';
+    const withProse = item({
+      itemKey: 'cn-prose',
+      state: 'failed',
+      title: '第2期：活动总结，附件report.pdf 请查阅',
+      preview: { kind: 'text', text: prose },
+    });
+    expect(itemTitle(withProse, 0)).toBe(prose);
+    expect(itemPreviewText(withProse)).toBe(prose);
+    const summary = sampleLabel(withProse, 0);
+    expect(summary).toContain('附件report.pdf');
+    expect(summary).not.toBe('第 1 条 · 第 请查阅');
+
+    const compare = trialCompare(withProse, {
+      after: { kind: 'text', text: prose },
+    });
+    expect(compare?.beforeText).toBe(prose);
+    expect(compare?.afterText).toBe(prose);
   });
 
   it('defensively reads responses', () => {

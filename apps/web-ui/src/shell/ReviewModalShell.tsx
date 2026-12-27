@@ -26,7 +26,7 @@ export interface ReviewModalShellProps {
   /** The glyph in the header's document tile. */
   icon: IconName;
   title: string;
-  /** Status badges (待拍板 / 已手动改稿) shown after the title. */
+  /** Status badges (待确认 / 已手动改稿) shown after the title. */
   badges?: ReactNode;
   /** The "由「…」生成" hairlines after the title cluster. */
   sourceLabel?: string;

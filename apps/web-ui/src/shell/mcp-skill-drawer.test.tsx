@@ -480,6 +480,75 @@ describe('NodeDetailDrawer — 执行记录 · MCP 工具调用明细', () => {
     expect(errorBox?.innerHTML).not.toContain('break-all');
   });
 
+  it('clears the previous run MCP calls immediately when switching runs even if the new trace fails', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/runs/run-1/nodes/skill-1/trace')) {
+        return json({
+          nodeId: 'skill-1',
+          events: [
+            mcpEvent(1, 'mcp_tool_started', {
+              serverName: 'Notion 官方 MCP',
+              toolName: 'query_database',
+              readOnly: true,
+            }),
+            mcpEvent(2, 'mcp_tool_finished', {
+              serverName: 'Notion 官方 MCP',
+              toolName: 'query_database',
+              readOnly: true,
+              durationMs: 120,
+              isError: false,
+            }),
+          ],
+        });
+      }
+      if (url.includes('/api/runs/run-2/nodes/skill-1/trace')) {
+        return json({ error: 'trace read failed' }, 500);
+      }
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const node = skillStep({ mcpServers: [{ serverId: 'srv-notion' }] });
+    const run = (runId: string) => ({
+      runId,
+      workspaceId: 'ws',
+      graphId: 'g-1',
+      graphVersion: 1,
+      runNumber: 1,
+      status: 'succeeded' as const,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      lastSeq: 2,
+      nodes: [],
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({
+      unmount: () => {
+        act(() => root.unmount());
+        container.remove();
+      },
+    });
+    await act(async () => {
+      root.render(
+        <NodeDetailDrawer {...baseProps(node, { initialTab: 'history', run: run('run-1') })} />,
+      );
+    });
+    await flush();
+    expect(container.querySelector('[data-mcp-call="query_database"]')).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        <NodeDetailDrawer {...baseProps(node, { initialTab: 'history', run: run('run-2') })} />,
+      );
+    });
+    await flush();
+    expect(container.querySelector('[data-mcp-call="query_database"]')).toBeNull();
+    expect(container.querySelector('[data-mcp-tool-calls="true"]')).toBeNull();
+    expect(container.textContent).not.toContain('query_database');
+  });
+
   it('wraps long server names and risk badges without squeezing the tool name out of view', async () => {
     const longServer = '示例·文档读写服务（华东生产集群）';
     const longTool = 'write_document_with_approval_workflow';

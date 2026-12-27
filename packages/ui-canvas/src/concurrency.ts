@@ -249,6 +249,15 @@ export const STACK_LAYERS = 2;
  */
 export type ItemUiState = 'pending' | 'running' | 'approved' | 'excluded' | 'failed' | 'takeover';
 
+/**
+ * Whether a raw items-API state is the real approvable state the backend accepts for
+ * adopt / exclude / reject / release (Issue #159 R1). `queued` is *not* approvable and
+ * `takeover` is only a legacy/UI grouping; the wire state is `awaiting_approval`.
+ */
+export function isAwaitingApprovalState(rawState: string): boolean {
+  return rawState.trim().toLowerCase() === 'awaiting_approval';
+}
+
 /** Normalise a raw `state` string from the items API to the UI state. */
 export function normalizeItemState(raw: string): ItemUiState {
   const state = raw.trim().toLowerCase();
@@ -284,9 +293,9 @@ export function normalizeItemState(raw: string): ItemUiState {
     case 'waiting_takeover':
     case 'needs_takeover':
     case 'operator_takeover':
-      return 'takeover';
     case 'awaiting_approval':
     case 'reviewing':
+      return 'takeover';
     default:
       return 'pending';
   }
@@ -300,11 +309,111 @@ export interface ItemProgress {
   excluded: number;
   failed: number;
   takeover: number;
+  /** Items waiting for a free browser slot (`waitingForBrowser` on the items API). */
+  waitingBrowser: number;
+}
+
+/** Per-item browser queue telemetry carried by the live run stream (Issue #159). */
+export interface BrowserQueueItemState {
+  waiting: boolean;
+  waitingAhead?: number;
+  /** Attempt that produced this queue marker; older attempts must not override newer rows. */
+  attempt?: number;
+}
+
+export interface BrowserQueueStreamSnapshot {
+  itemBrowserQueue?: Record<string, BrowserQueueItemState>;
+  browserWaiting?: boolean;
+}
+
+export interface MergedItemProgress {
+  progress: ItemProgress;
+  /** False when the GET item list is absent or an SSE item has no matching GET row. */
+  totalKnown: boolean;
+  browserQueueWaiting: boolean;
+}
+
+/** Canonical operator-facing status words shared by canvas, drawer and console. */
+export type CanonicalItemStatus =
+  | 'waiting'
+  | 'browser_queue'
+  | 'running'
+  | 'awaiting_approval'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped';
+
+export const ITEM_STATUS_LABEL: Record<CanonicalItemStatus, string> = {
+  waiting: '等待中',
+  browser_queue: '排队等浏览器',
+  running: '运行中',
+  awaiting_approval: '待确认',
+  succeeded: '已完成',
+  failed: '失败',
+  skipped: '已跳过',
+};
+
+/** Map a raw item row to one canonical status word (Issue #159). */
+export function canonicalItemStatus(
+  rawState: string,
+  waitingForBrowser = false,
+): CanonicalItemStatus {
+  const state = rawState.trim().toLowerCase();
+  // A persisted awaiting_approval row is already a human checkpoint; a stale queue flag from
+  // before the item parked must never downgrade it back to 排队等浏览器 (Issue #159 R2 P2-4).
+  if (state === 'awaiting_approval' || state === 'reviewing') return 'awaiting_approval';
+  const terminal =
+    state === 'failed' ||
+    state === 'error' ||
+    state === 'failure' ||
+    state === 'aborted' ||
+    state === 'excluded' ||
+    state === 'rejected' ||
+    state === 'removed' ||
+    state === 'skipped' ||
+    state === 'approved' ||
+    state === 'adopted' ||
+    state === 'auto_approved' ||
+    state === 'auto_released' ||
+    state === 'released' ||
+    state === 'succeeded' ||
+    state === 'success' ||
+    state === 'done';
+  if (waitingForBrowser && !terminal) {
+    return 'browser_queue';
+  }
+  if (state === 'queued' || state === 'pending' || state === 'waiting') return 'waiting';
+  if (state === 'running' || state === 'in_progress' || state === 'processing' || state === 'generating') {
+    return 'running';
+  }
+  if (state === 'failed' || state === 'error' || state === 'failure' || state === 'aborted') {
+    return 'failed';
+  }
+  if (state === 'excluded' || state === 'rejected' || state === 'removed' || state === 'skipped') {
+    return 'skipped';
+  }
+  if (
+    state === 'approved' ||
+    state === 'adopted' ||
+    state === 'auto_approved' ||
+    state === 'auto_released' ||
+    state === 'released' ||
+    state === 'succeeded' ||
+    state === 'success' ||
+    state === 'done'
+  ) {
+    return 'succeeded';
+  }
+  return 'awaiting_approval';
+}
+
+export function canonicalItemStatusLabel(rawState: string, waitingForBrowser = false): string {
+  return ITEM_STATUS_LABEL[canonicalItemStatus(rawState, waitingForBrowser)];
 }
 
 /** Aggregate counts for one node's item list. */
 export function aggregateItemProgress(
-  items: readonly { state: string }[] | undefined,
+  items: readonly { state: string; waitingForBrowser?: boolean }[] | undefined,
 ): ItemProgress {
   const progress: ItemProgress = {
     total: 0,
@@ -314,28 +423,85 @@ export function aggregateItemProgress(
     excluded: 0,
     failed: 0,
     takeover: 0,
+    waitingBrowser: 0,
   };
   for (const item of items ?? []) {
     progress.total += 1;
-    progress[normalizeItemState(item.state)] += 1;
+    if (canonicalItemStatus(item.state, item.waitingForBrowser === true) === 'browser_queue') {
+      progress.waitingBrowser += 1;
+    } else {
+      progress[normalizeItemState(item.state)] += 1;
+    }
   }
   return progress;
 }
 
 /**
- * The aggregate line under a running concurrency card, in the design's exact order:
- * `共20 · 进行中4 · 成功13 · 失败2 · 待接管1`.
- *
- * Kept as the full detail string for hover titles (and Sub-3 compatibility); the card
- * surface itself uses `compactProgressSummary` below.
+ * Merge the latest per-item SSE queue state over the GET items snapshot, keyed by `itemKey`,
+ * before aggregating counts (Issue #159 R1). An SSE `{waiting:false}` entry overrides a stale
+ * GET `waitingForBrowser:true`; an SSE `{waiting:true}` entry overrides a GET `running` row so
+ * it is counted once as `排队等浏览器` rather than both queue and running. Node-level
+ * `browserWaiting` only marks the step busy and is never counted as an item.
+ */
+export function mergeItemProgress(
+  items:
+    | readonly { itemKey?: string; state: string; waitingForBrowser?: boolean; attempt?: number }[]
+    | undefined,
+  stream?: BrowserQueueStreamSnapshot,
+): MergedItemProgress {
+  const queue = stream?.itemBrowserQueue ?? {};
+  const list = items ?? [];
+  const hasItems = list.length > 0;
+  const knownKeys = new Set<string>();
+  for (const item of list) {
+    if (typeof item.itemKey === 'string' && item.itemKey !== '') knownKeys.add(item.itemKey);
+  }
+  let unmatchedWaiting = 0;
+  for (const [key, entry] of Object.entries(queue)) {
+    if (entry.waiting && !knownKeys.has(key)) unmatchedWaiting += 1;
+  }
+  const merged = hasItems
+    ? list.map((item) => {
+        const key = item.itemKey;
+        const sse = key !== undefined && key !== '' ? queue[key] : undefined;
+        const sseApplies =
+          sse !== undefined &&
+          (sse.attempt === undefined ||
+            typeof item.attempt !== 'number' ||
+            sse.attempt >= item.attempt);
+        return {
+          state: item.state,
+          waitingForBrowser: sseApplies ? sse.waiting : item.waitingForBrowser === true,
+        };
+      })
+    : [];
+  const progress = aggregateItemProgress(merged);
+  if (!hasItems) {
+    progress.waitingBrowser = Object.values(queue).filter((entry) => entry.waiting).length;
+  } else if (unmatchedWaiting > 0) {
+    progress.waitingBrowser += unmatchedWaiting;
+  }
+  const totalKnown = hasItems && unmatchedWaiting === 0;
+  return {
+    progress,
+    totalKnown,
+    browserQueueWaiting: progress.waitingBrowser > 0 || stream?.browserWaiting === true,
+  };
+}
+
+/**
+ * The aggregate line under a running concurrency card, in canonical status words (Issue #159).
  */
 export function progressSummary(progress: ItemProgress): string {
   return [
     `共${progress.total}`,
-    `进行中${progress.running}`,
-    `成功${progress.approved}`,
+    `等待中${progress.pending}`,
+    `排队等浏览器${progress.waitingBrowser}`,
+    `运行中${progress.running}`,
+    `待确认${progress.takeover}`,
+    `已完成${progress.approved}`,
     `失败${progress.failed}`,
-    `待接管${progress.takeover}`,
+    `已跳过${progress.excluded}`,
   ].join(' · ');
 }
 
@@ -346,27 +512,28 @@ export interface CompactProgressAlert {
 }
 
 export interface CompactProgress {
-  /** Single-line summary for the card surface, e.g. `进行中 6/7` or `已完成 1/1`. */
+  /** Single-line summary for the card surface, e.g. `运行中 6/7` or `已完成 1/1`. */
   summary: string;
   /** Exception chips only when there is a failure or a takeover waiting for the operator. */
   alerts: readonly CompactProgressAlert[];
-  /** Full five-count breakdown, kept for the hover title. */
+  /** Full canonical breakdown, kept for the hover title. */
   detail: string;
 }
 
 /**
- * The compact, single-line concurrency progress the canvas card shows (Issue #134).
- *
- * The old five-count line wrapped onto two lines and clipped inside a 232px card. The card
- * now shows one short line and only surfaces failure / takeover chips when their count is
- * non-zero, while the full breakdown stays available through `progressSummary` on hover.
+ * The compact, single-line concurrency progress the canvas card shows (Issue #134/#159).
  */
-export function compactProgressSummary(progress: ItemProgress): CompactProgress {
-  const active = progress.running + progress.pending;
+export function compactProgressSummary(progress: ItemProgress, totalKnown = true): CompactProgress {
+  const fraction = (count: number): string =>
+    totalKnown && progress.total > 0 ? ` ${String(count)}/${String(progress.total)}` : '';
   const summary =
-    active > 0
-      ? `进行中 ${String(progress.running)}/${String(progress.total)}`
-      : `已完成 ${String(progress.approved)}/${String(progress.total)}`;
+    progress.waitingBrowser > 0
+      ? `排队等浏览器${fraction(progress.waitingBrowser)}`
+      : progress.running > 0
+        ? `运行中${fraction(progress.running)}`
+        : progress.pending > 0
+          ? `等待中${fraction(progress.pending)}`
+          : `已完成${fraction(progress.approved)}`;
   const alerts: CompactProgressAlert[] = [];
   if (progress.failed > 0) {
     alerts.push({ kind: 'failed', label: `失败 ${String(progress.failed)}`, count: progress.failed });
@@ -374,7 +541,7 @@ export function compactProgressSummary(progress: ItemProgress): CompactProgress 
   if (progress.takeover > 0) {
     alerts.push({
       kind: 'takeover',
-      label: `待接管 ${String(progress.takeover)}`,
+      label: `待确认 ${String(progress.takeover)}`,
       count: progress.takeover,
     });
   }

@@ -610,3 +610,197 @@ describe('deriveNodeStreams item-scoped event isolation (Issue #133)', () => {
     expect(streams['art-1']?.checkpoint).toBeUndefined();
   });
 });
+
+
+describe('browser queue telemetry (Issue #159)', () => {
+  const graph = {
+    graphId: 'g',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      { id: 'step-1', nodeType: 'step', label: '并发步骤' },
+      { id: 'art-1', nodeType: 'artifact', label: '结果' },
+    ],
+    edges: [
+      {
+        id: 'e-out',
+        source: 'step-1',
+        target: 'art-1',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  } as never;
+
+  it('tracks a node-level browser queue wait and clears it on acquire', () => {
+    const waiting = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_queue_waiting',
+          payload: { waitingAhead: 2 },
+        },
+      ],
+      graph,
+    );
+    expect(waiting['step-1']?.browserWaiting).toBe(true);
+    expect(waiting['step-1']?.browserWaitingAhead).toBe(2);
+
+    const acquired = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_queue_waiting',
+          payload: { waitingAhead: 2 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'browser_queue_acquired',
+          payload: {},
+        },
+      ],
+      graph,
+    );
+    expect(acquired['step-1']?.browserWaiting).toBe(false);
+  });
+
+  it('isolates item queue waits by itemKey and never pollutes the parent stream', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_queue_waiting',
+          payload: { waitingAhead: 3 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'browser_queue_waiting',
+          payload: { waitingAhead: 1 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e2',
+          attempt: 1,
+          seq: 3,
+          ts: 3,
+          kind: 'browser_queue_waiting',
+          payload: { waitingAhead: 2 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 1,
+          seq: 4,
+          ts: 4,
+          kind: 'browser_queue_acquired',
+          payload: { itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['step-1']?.browserWaiting).toBe(true);
+    expect(streams['step-1']?.text).toBe('');
+    expect(streams['step-1']?.itemBrowserQueue).toEqual({
+      e1: { waiting: false, attempt: 1 },
+      e2: { waiting: true, waitingAhead: 2, attempt: 1 },
+    });
+  });
+
+  it('clears the producer step queue when the real output artifact reports artifact_ready', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 1,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_queue_waiting',
+          payload: { itemKey: 'e1' },
+        },
+        {
+          runId: 'r',
+          nodeId: 'art-1',
+          itemKey: 'e1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'artifact_ready',
+          payload: { itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['step-1']?.itemBrowserQueue).toEqual({
+      e1: { waiting: false, attempt: 1 },
+    });
+    expect(streams['art-1']?.itemBrowserQueue).toBeUndefined();
+    expect(streams['step-1']?.fromCache ?? false).toBe(false);
+  });
+
+  it('ignores a late waiting event from an older attempt and accepts the newer attempt', () => {
+    const streams = deriveNodeStreams(
+      [
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 2,
+          seq: 1,
+          ts: 1,
+          kind: 'browser_queue_waiting',
+          payload: { itemKey: 'e1', waitingAhead: 1 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 1,
+          seq: 2,
+          ts: 2,
+          kind: 'browser_queue_waiting',
+          payload: { itemKey: 'e1', waitingAhead: 9 },
+        },
+        {
+          runId: 'r',
+          nodeId: 'step-1',
+          itemKey: 'e1',
+          attempt: 2,
+          seq: 3,
+          ts: 3,
+          kind: 'browser_queue_acquired',
+          payload: { itemKey: 'e1' },
+        },
+      ],
+      graph,
+    );
+    expect(streams['step-1']?.itemBrowserQueue).toEqual({
+      e1: { waiting: false, attempt: 2 },
+    });
+  });
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CanvasStreamEvent, GraphIR, RunView } from '@secondloop/core';
+import type { CanvasStreamEvent, GraphIR, RunView, SkillSummary, StepNode } from '@secondloop/core';
 import {
   DEFAULT_TRANSFORM_OP,
   STEP_STATUS_LABEL,
@@ -11,7 +11,9 @@ import {
   mcpMountStatusView,
   consumerStepsOf,
   downstreamArtifactsOf,
+  filterTraceEventsForItem,
   formatDurationZh,
+  isApprovalPoint,
   producerStepOf,
   stepPurpose,
   stepStatusKey,
@@ -89,6 +91,36 @@ describe('graph links', () => {
     expect(producerStepOf(g, 'art-1')?.id).toBe('step-1');
     expect(consumerStepsOf(g, 'art-1').map((n) => n.id)).toEqual(['step-2']);
   });
+
+  it('checks only the first data output for approval-point status', () => {
+    const g = graph();
+    expect(isApprovalPoint(g, 'step-1')).toBe(false);
+    expect(isApprovalPoint(g, 'art-1')).toBe(false);
+    const multi: GraphIR = {
+      ...g,
+      nodes: [
+        ...g.nodes,
+        { id: 'art-2', nodeType: 'artifact', label: '第二输出', dataType: { media: 'text', cardinality: 'single' }, requiresApproval: true },
+        { id: 'art-branch', nodeType: 'artifact', label: '分支', dataType: { media: 'text', cardinality: 'single' }, requiresApproval: true },
+      ],
+      edges: [
+        ...g.edges,
+        { id: 'e-extra-data', source: 'step-1', target: 'art-2', direction: 'step_to_artifact', slot: 'out2', kind: 'data' },
+        { id: 'e-extra-branch', source: 'step-1', target: 'art-branch', direction: 'step_to_artifact', slot: 'branch', kind: 'branch' },
+      ],
+    };
+    expect(isApprovalPoint(multi, 'step-1')).toBe(false);
+    expect(isApprovalPoint(multi, 'art-2')).toBe(true);
+    const firstApproval: GraphIR = {
+      ...multi,
+      nodes: multi.nodes.map((node) =>
+        node.id === 'art-1' && node.nodeType === 'artifact'
+          ? { ...node, requiresApproval: true }
+          : node,
+      ),
+    };
+    expect(isApprovalPoint(firstApproval, 'step-1')).toBe(true);
+  });
 });
 
 describe('stepPurpose', () => {
@@ -162,6 +194,40 @@ describe('stepPurpose', () => {
   });
 });
 
+describe('stepPurpose — plain Chinese intro (Issue #159)', () => {
+  const skillWith = (description: string): SkillSummary => ({
+    uri: 'skill://browser',
+    name: '浏览器操作',
+    description,
+    role: 'business',
+    allowedTools: [],
+    executionTier: 'fast',
+    inputs: [],
+    outputs: [],
+    configSchema: [],
+  });
+
+  it('prefers a Chinese skill description and strips workspace paths', () => {
+    const node = graph().nodes.find((candidate) => candidate.id === 'step-1') as StepNode;
+    expect(stepPurpose(node, skillWith('抓取评论并写入 /workspace/output/comments.json'))).toBe(
+      '抓取评论并写入',
+    );
+  });
+
+  it('ignores the default English browser-agent objective and uses a Chinese one', () => {
+    const node = {
+      ...(graph().nodes.find((candidate) => candidate.id === 'step-1') as StepNode),
+      config: { objective: '打开每个视频的详情页并整理高赞评论' },
+    };
+    expect(stepPurpose(node, skillWith(''))).toBe('打开每个视频的详情页并整理高赞评论');
+    const defaultEnglish = {
+      ...node,
+      config: { objective: "Complete the operator's web task and organize the results." },
+    };
+    expect(stepPurpose(defaultEnglish, skillWith(''))).toBe('这一步使用技能包处理上游输入并产出结果。');
+  });
+});
+
 describe('status and formatting', () => {
   it('maps a failed step to failed but keeps an aborted step as its own key', () => {
     // An operator stop must not read as a crash: it maps to 已中止, not 失败.
@@ -232,7 +298,7 @@ describe('buildTraceTimeline', () => {
     expect(titles).toContain('开始执行');
     expect(titles).toContain('打开网页');
     expect(titles).toContain('保存产出');
-    expect(titles).toContain('执行失败');
+    expect(titles).toContain('失败');
     // No raw English event kind or tool name survives.
     const joined = JSON.stringify(timeline);
     for (const raw of ['assistant_delta', 'tool_update', 'node_skipped', 'browser_navigate', 'artifact_ready']) {
@@ -264,9 +330,29 @@ describe('buildTraceTimeline', () => {
 
   it('translates a node_failed error through describeRunError instead of leaking it raw', () => {
     const timeline = buildTraceTimeline([event(1, 'node_failed', { message: 'fetch failed' })]);
-    expect(timeline[0]?.title).toBe('执行失败');
+    expect(timeline[0]?.title).toBe('失败');
     expect(timeline[0]?.detail).toBe('连不上模型服务，请检查设置里的 Base URL 与网络');
     expect(timeline[0]?.detail).not.toBe('fetch failed');
+  });
+
+  it('filters timeline entries by itemKey and shows browser queue events in Chinese', () => {
+    const itemEvent = (seq: number, itemKey: string, kind: CanvasStreamEvent['kind'], payload: Record<string, unknown> = {}) =>
+      ({ ...event(seq, kind, payload), itemKey }) as CanvasStreamEvent;
+    const timeline = buildTraceTimeline(
+      [
+        event(1, 'node_started'),
+        itemEvent(2, 'e1', 'browser_queue_waiting', { waitingAhead: 2 }),
+        itemEvent(3, 'e2', 'browser_queue_waiting', { waitingAhead: 1 }),
+        itemEvent(4, 'e1', 'browser_queue_acquired'),
+      ],
+      { itemKey: 'e1' },
+    );
+    expect(timeline.map((entry) => entry.title)).toEqual([
+      '开始执行',
+      '排队等浏览器',
+      '已拿到浏览器窗口',
+    ]);
+    expect(timeline[1]?.detail).toBe('前面还有 2 条');
   });
 
   it('renders an abort as a neutral 已中止 line, not a red error', () => {
@@ -629,7 +715,7 @@ describe('buildTraceTimeline — Issue #23 full-action Chinese log', () => {
       '读取输入内容',
       '读取输入内容完成',
       '正在调用工具',
-      '执行失败',
+      '失败',
     ]);
     const failed = timeline.at(-1);
     expect(failed?.tone).toBe('error');
@@ -766,5 +852,42 @@ describe('buildTraceTimeline — browser_scroll result summary', () => {
       event(1, 'tool_end', { toolName: 'browser_wait', detail: '向下滚动页面（实际位移 9px）' }),
     ]);
     expect(timeline[0]?.detail).toBeUndefined();
+  });
+});
+
+
+describe('filterTraceEventsForItem — shared timeline + MCP scope (Issue #159 R1)', () => {
+  it('keeps node-level events and only the selected item across both views', () => {
+    const events: CanvasStreamEvent[] = [
+      { ...event(1, 'node_started', {}, 'step-1') },
+      {
+        ...event(2, 'mcp_tool_started' as CanvasStreamEvent['kind'], {
+          serverName: 'Notion',
+          toolName: 'query_e1',
+          toolCallId: 'call-e1',
+        }, 'step-1'),
+        itemKey: 'e1',
+      },
+      {
+        ...event(3, 'mcp_tool_started' as CanvasStreamEvent['kind'], {
+          serverName: 'Notion',
+          toolName: 'query_e2',
+          toolCallId: 'call-e2',
+        }, 'step-1'),
+        itemKey: 'e2',
+      },
+      {
+        ...event(4, 'browser_queue_waiting' as CanvasStreamEvent['kind'], { waitingAhead: 1 }, 'step-1'),
+        itemKey: 'e1',
+      },
+    ];
+    const scoped = filterTraceEventsForItem(events, 'e1');
+    expect(scoped.map((entry) => entry.seq)).toEqual([1, 2, 4]);
+    expect(buildMcpToolCalls(scoped).map((call) => call.toolName)).toEqual(['query_e1']);
+    expect(buildTraceTimeline(scoped).map((entry) => entry.title)).toEqual([
+      '开始执行',
+      '排队等浏览器',
+    ]);
+    expect(filterTraceEventsForItem(events, '')).toHaveLength(4);
   });
 });

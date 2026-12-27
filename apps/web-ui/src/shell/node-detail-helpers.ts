@@ -47,10 +47,10 @@ export type StepStatusKey =
 
 /** The Chinese pill the step drawer's header and overview print. */
 export const STEP_STATUS_LABEL: Record<StepStatusKey, string> = {
-  ready: '就绪',
+  ready: '等待中',
   running: '运行中',
-  waiting_approval: '等待确认',
-  needs_login: '需要登录',
+  waiting_approval: '待确认',
+  needs_login: '待确认',
   succeeded: '已完成',
   failed: '失败',
   aborted: '已中止',
@@ -143,6 +143,27 @@ export function consumerStepsOf(graph: GraphIR, artifactId: string): StepNode[] 
 }
 
 /** Artifact ids a step produces; the trace of a step also lands on these ids. */
+/**
+ * Whether the backend treats this node as an approval point. Mirrors routes.ts:1677-1699:
+ * for a step it checks only the artifact of the first `data` step_to_artifact edge; for an
+ * artifact node it checks that artifact itself. Multiple outputs and non-data edges must not
+ * turn a step into an approval point (Issue #159 R2 P2-7).
+ */
+export function isApprovalPoint(graph: GraphIR, nodeId: string): boolean {
+  const addressed = graph.nodes.find((node) => node.id === nodeId);
+  if (addressed === undefined) return false;
+  if (addressed.nodeType === 'artifact') return addressed.requiresApproval === true;
+  const outputEdge = graph.edges.find(
+    (edge) =>
+      edge.source === nodeId &&
+      edge.direction === 'step_to_artifact' &&
+      edge.kind === 'data',
+  );
+  if (outputEdge === undefined) return false;
+  const output = graph.nodes.find((node) => node.id === outputEdge.target);
+  return output?.nodeType === 'artifact' && output.requiresApproval === true;
+}
+
 export function producedArtifactIdsOf(graph: GraphIR, stepId: string): string[] {
   return graph.edges
     .filter((edge) => edge.direction === 'step_to_artifact' && edge.source === stepId)
@@ -169,35 +190,53 @@ export const TRANSFORM_OPS: readonly LightTransformOp[] = [
 /** The safe default op when a light step switches to builtin without a valid one. */
 export const DEFAULT_TRANSFORM_OP: LightTransformOp = 'format_transform';
 
+const DEFAULT_SKILL_OBJECTIVE = "Complete the operator's web task and organize the results.";
+
+function plainChineseCopy(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const cleaned = value
+    .replace(/\/workspace\/[^\s，。；：、]*/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (cleaned === '' || !/[\u4e00-\u9fff]/u.test(cleaned)) return undefined;
+  return cleaned;
+}
+
 /**
  * One sentence describing what a step is for.
  *
- * The skill's own description when there is one, then the light prompt, else a friendly
- * Chinese fallback — never a raw enum or an empty box.
+ * Chinese skill description first, then a non-default Chinese objective, else a friendly
+ * Chinese fallback — never the raw English `browser-agent` prompt or a `/workspace/...` path.
  */
 export function stepPurpose(node: StepNode, skill: SkillSummary | undefined): string {
   if (node.kind === 'mcp') {
     return '这一步会直接调用所选 MCP 服务器的工具并输出结果，不消耗大模型 Token。';
   }
   if (node.kind === 'light') {
-    const prompt = node.lightSpec?.prompt?.trim();
-    if (prompt !== undefined && prompt !== '') return prompt;
+    const prompt = plainChineseCopy(node.lightSpec?.prompt?.trim());
+    if (prompt !== undefined) return prompt;
     if (node.lightSpec?.mode === 'builtin_transform') {
       const op = node.lightSpec.transformOp ?? DEFAULT_TRANSFORM_OP;
       return `按内置变换「${TRANSFORM_OP_LABEL[op]}」直接处理上游输入，无需模型。`;
     }
     return '这一步用一条轻量提示词处理上游输入。';
   }
-  const description = skill?.description?.trim();
+  const description = plainChineseCopy(skill?.description?.trim());
+  const objectiveRaw = node.config?.['objective'];
+  const objective =
+    typeof objectiveRaw === 'string' && objectiveRaw.trim() !== DEFAULT_SKILL_OBJECTIVE
+      ? plainChineseCopy(objectiveRaw.trim())
+      : undefined;
+  const summary = description ?? objective;
   const mountCount = node.mcpServers?.length ?? 0;
   if (node.kind === 'skill' && mountCount > 0) {
     const mcpNote = `已挂载 ${String(mountCount)} 个 MCP 服务器，运行时按需组合调用这些服务器的工具`;
-    if (description !== undefined && description !== '') {
-      return `${description}（自主技能步骤，${mcpNote}）`;
+    if (summary !== undefined) {
+      return `${summary}（自主技能步骤，${mcpNote}）`;
     }
     return `这一步是自主技能步骤，${mcpNote}完成任务。`;
   }
-  if (description !== undefined && description !== '') return description;
+  if (summary !== undefined) return summary;
   return '这一步使用技能包处理上游输入并产出结果。';
 }
 
@@ -392,14 +431,59 @@ const SKIP_REASON_ZH: Record<string, string> = {
  * `node_skipped`, …) never reach the screen. Consecutive model deltas collapse into one
  * "模型正在生成内容…" line so a 300-token turn is one row, not three hundred.
  */
-export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): TimelineEntry[] {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+export function eventItemKeyOf(event: CanvasStreamEvent): string | undefined {
+  if (typeof event.itemKey === 'string' && event.itemKey !== '') return event.itemKey;
+  const payloadItemKey = event.payload?.['itemKey'];
+  return typeof payloadItemKey === 'string' && payloadItemKey !== '' ? payloadItemKey : undefined;
+}
+
+/**
+ * Events visible under one item filter: node-level events (no `itemKey`) stay visible and
+ * other items' events are dropped. Shared by the timeline and MCP call list so both views
+ * always describe the same subset (Issue #159 R1).
+ */
+export function filterTraceEventsForItem(
+  events: readonly CanvasStreamEvent[],
+  itemKey: string,
+): CanvasStreamEvent[] {
+  if (itemKey === '') return [...events];
+  return events.filter((event) => {
+    const key = eventItemKeyOf(event);
+    return key === undefined || key === itemKey;
+  });
+}
+
+export function buildTraceTimeline(
+  events: readonly CanvasStreamEvent[],
+  options: { itemKey?: string } = {},
+): TimelineEntry[] {
+  const scoped =
+    options.itemKey === undefined ? events : filterTraceEventsForItem(events, options.itemKey);
+  const sorted = [...scoped].sort((a, b) => a.seq - b.seq);
   const entries: TimelineEntry[] = [];
   for (const event of sorted) {
     const payload = event.payload ?? {};
     switch (event.kind) {
       case 'node_queued':
-        entries.push({ seq: event.seq, title: '排队等待执行', tone: 'info' });
+        entries.push({ seq: event.seq, title: '等待中', tone: 'info' });
+        break;
+      case 'browser_queue_waiting': {
+        const ahead = event.waitingAhead ?? payload['waitingAhead'];
+        entries.push({
+          seq: event.seq,
+          title: '排队等浏览器',
+          ...(typeof ahead === 'number' && Number.isFinite(ahead)
+            ? { detail: `前面还有 ${String(ahead)} 条` }
+            : {}),
+          tone: 'wait',
+        });
+        break;
+      }
+      case 'browser_queue_acquired':
+        entries.push({ seq: event.seq, title: '已拿到浏览器窗口', tone: 'info' });
+        break;
+      case 'browser_queue_abandoned':
+        entries.push({ seq: event.seq, title: '已离开浏览器队列', tone: 'wait' });
         break;
       case 'node_started':
         entries.push({ seq: event.seq, title: '开始执行', tone: 'info' });
@@ -556,7 +640,7 @@ export function buildTraceTimeline(events: readonly CanvasStreamEvent[]): Timeli
         const reason = readString(payload, ['message', 'error', 'reason']);
         entries.push({
           seq: event.seq,
-          title: '执行失败',
+          title: '失败',
           ...(reason === undefined ? {} : { detail: describeRunError(reason) }),
           tone: 'error',
         });

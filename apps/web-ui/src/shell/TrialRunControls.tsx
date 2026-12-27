@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { TrialMode, TrialState } from '../lib/trialScope.js';
 import { normalizeTrialN, trialScopeSummary } from '../lib/trialScope.js';
 import { Icon } from '../icons/Icon.js';
@@ -40,10 +40,26 @@ const TIER_BUTTONS: readonly { id: TrialMode; label: string }[] = [
 export function TrialRunControls(props: TrialRunControlsProps) {
   const { state, onChange, disabled = false } = props;
   const [picking, setPicking] = useState(false);
+  const prevModeRef = useRef(state.mode);
   const items = props.itemCandidates ?? [];
   const scopeSummary = trialScopeSummary(state);
 
+  // External resets (workflow switch, snapshot read-only) must close a panel that was left
+  // open; otherwise its checkboxes stay clickable against the new context (Issue #159 R1).
+  // Only close when the mode actually changes away from selected, not on the render before
+  // the parent applies the selected-mode change triggered by this very click.
+  useEffect(() => {
+    const previous = prevModeRef.current;
+    prevModeRef.current = state.mode;
+    if (disabled) {
+      setPicking(false);
+      return;
+    }
+    if (state.mode !== 'selected' && previous === 'selected') setPicking(false);
+  }, [disabled, state.mode]);
+
   const chooseMode = (mode: TrialState['mode']): void => {
+    if (disabled) return;
     setPicking(false);
     if (mode === state.mode) return;
     if (mode === 'all' && state.mode !== 'all') props.onSwitchToFull?.();
@@ -51,6 +67,7 @@ export function TrialRunControls(props: TrialRunControlsProps) {
   };
 
   const toggleItem = (key: string): void => {
+    if (disabled) return;
     const has = state.itemKeys.includes(key);
     onChange({
       ...state,
@@ -98,8 +115,13 @@ export function TrialRunControls(props: TrialRunControlsProps) {
           title={`手选指定条目${state.itemKeys.length > 0 ? `（已选 ${String(state.itemKeys.length)} 条）` : ''}`}
           disabled={disabled}
           onClick={() => {
-            chooseMode('selected');
-            setPicking((open) => !open);
+            if (disabled) return;
+            if (state.mode === 'selected') {
+              setPicking((open) => !open);
+              return;
+            }
+            onChange({ ...state, mode: 'selected' });
+            setPicking(true);
           }}
           className={`${SEGMENT_BASE} flex items-center gap-0.5 ${
             state.mode === 'selected'
@@ -130,7 +152,7 @@ export function TrialRunControls(props: TrialRunControlsProps) {
         </label>
       ) : null}
 
-      {picking ? (
+      {picking && !disabled ? (
         <div
           data-trial-item-picker="true"
           className="fixed left-3 top-14 z-[70] max-h-64 w-64 overflow-y-auto rounded-xl border border-border bg-surface p-2 shadow-lg"
@@ -150,8 +172,9 @@ export function TrialRunControls(props: TrialRunControlsProps) {
                     <input
                       type="checkbox"
                       checked={state.itemKeys.includes(item.key)}
+                      disabled={disabled}
                       onChange={() => toggleItem(item.key)}
-                      className="h-3.5 w-3.5"
+                      className="h-3.5 w-3.5 disabled:cursor-not-allowed disabled:opacity-50"
                     />
                     <span className="min-w-0 truncate">{item.label}</span>
                   </label>

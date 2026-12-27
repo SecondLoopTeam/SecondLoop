@@ -266,10 +266,15 @@ export type {
 } from './ArtifactDiffView.js';
 export { StepCard } from './StepCard.js';
 export {
+  ITEM_STATUS_LABEL,
   STACK_LAYERS,
   aggregateItemProgress,
+  canonicalItemStatus,
+  canonicalItemStatusLabel,
   deriveConcurrencyLanes,
+  isAwaitingApprovalState,
   isRuntimeCount,
+  mergeItemProgress,
   isWholeListEdge,
   itemCountBadge,
   laneBadgeLabel,
@@ -287,11 +292,15 @@ export {
   progressSummary,
 } from './concurrency.js';
 export type {
+  BrowserQueueItemState,
+  BrowserQueueStreamSnapshot,
+  CanonicalItemStatus,
   ConcurrencyLane,
   ConcurrencyLaneKind,
   ItemProgress,
   ItemUiState,
   LineageIdMap,
+  MergedItemProgress,
 } from './concurrency.js';
 export {
   ARTIFACT_CARD_RADIUS,

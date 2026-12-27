@@ -105,6 +105,11 @@ export interface NodeStream {
   browserSessionId?: string;
   /** The page the browser first landed on when its session was created (for Live Watch). */
   browserCurrentUrl?: string;
+  /** Node-level browser slot queue telemetry (Issue #156/#159). */
+  browserWaiting?: boolean;
+  browserWaitingAhead?: number;
+  /** Per-item browser queue state, keyed by itemKey, isolated from the parent stream. */
+  itemBrowserQueue?: Record<string, { waiting: boolean; waitingAhead?: number; attempt?: number }>;
 }
 
 export interface NodeRuntime {
@@ -230,7 +235,62 @@ export function deriveNodeStreams(
         : typeof payloadItemKey === 'string' && payloadItemKey !== ''
           ? payloadItemKey
           : undefined;
-    if (itemKey !== undefined) continue;
+    if (itemKey !== undefined) {
+      // Browser queue telemetry is item-scoped and must reach the card live (Issue #159).
+      // Everything else stays out of the parent stream so a cached child cannot clear the
+      // producer's checkpoint or overwrite the parent's transcript.
+      //
+      // `artifact_ready` (and item-scoped terminal events) are emitted against the artifact
+      // node, while browser_queue_* events carry the step's nodeId. Resolve the real producer
+      // so a finished item clears the step's queue marker instead of writing an orphan one on
+      // the artifact stream (Issue #159 R2 P2-4).
+      const targetNodeId = producerByArtifact.get(event.nodeId) ?? event.nodeId;
+      const current = streams[targetNodeId] ?? {
+        attempt: event.attempt,
+        text: '',
+        tools: [],
+        waiting: false,
+        lastSeq: 0,
+        fromCache: false,
+        edited: false,
+      };
+      const queue = current.itemBrowserQueue ?? {};
+      const previous = queue[itemKey];
+      // A late event from an older attempt must not overwrite the newer attempt's queue state.
+      if (previous?.attempt !== undefined && event.attempt < previous.attempt) continue;
+      if (event.kind === 'browser_queue_waiting') {
+        const ahead = event.waitingAhead ?? event.payload?.['waitingAhead'];
+        streams[targetNodeId] = {
+          ...current,
+          itemBrowserQueue: {
+            ...queue,
+            [itemKey]: {
+              waiting: true,
+              attempt: event.attempt,
+              ...(typeof ahead === 'number' && Number.isFinite(ahead) ? { waitingAhead: ahead } : {}),
+            },
+          },
+        };
+      } else if (
+        event.kind === 'browser_queue_acquired' ||
+        event.kind === 'browser_queue_abandoned' ||
+        event.kind === 'artifact_ready' ||
+        event.kind === 'node_failed' ||
+        event.kind === 'node_aborted' ||
+        event.kind === 'node_skipped'
+      ) {
+        // Keep the latest item state as an explicit `{waiting:false}` marker so the card can
+        // override a stale GET row that still says `waitingForBrowser:true` (Issue #159 R1).
+        streams[targetNodeId] = {
+          ...current,
+          itemBrowserQueue: {
+            ...queue,
+            [itemKey]: { waiting: false, attempt: event.attempt },
+          },
+        };
+      }
+      continue;
+    }
 
     const seen = lastSeqByNode[event.nodeId];
     if (seen !== undefined && event.seq <= seen) continue;
@@ -382,7 +442,14 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     }
 
     case 'checkpoint_waiting':
-      return { ...stream, lastSeq: event.seq, waiting: true, checkpoint: readCheckpoint(event.payload) };
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        waiting: true,
+        checkpoint: readCheckpoint(event.payload),
+        browserWaiting: false,
+        browserWaitingAhead: undefined,
+      };
 
     // A running step's browser session was created (Issue #23 WP3). Record the session id so
     // the card can open a read-only Live Watch without waiting for a checkpoint.
@@ -428,6 +495,8 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
         checkpoint: undefined,
         fromCache,
         cacheSourceRunId: fromCache ? sourceRunId : undefined,
+        browserWaiting: false,
+        browserWaitingAhead: undefined,
         ...(readUsage(event.payload) === undefined ? {} : { usage: readUsage(event.payload) }),
       };
     }
@@ -447,6 +516,8 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
         lastSeq: event.seq,
         waiting: false,
         checkpoint: undefined,
+        browserWaiting: false,
+        browserWaitingAhead: undefined,
         ...(usage === undefined ? {} : { usage }),
       };
     }
@@ -456,7 +527,14 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'steering_applied':
     case 'node_failed':
     case 'node_skipped':
-      return { ...stream, lastSeq: event.seq, waiting: false, checkpoint: undefined };
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        waiting: false,
+        checkpoint: undefined,
+        browserWaiting: false,
+        browserWaitingAhead: undefined,
+      };
 
     // Issue #57 M5 / M3a: challenge + proxy-identity telemetry events do not change the
     // stream's rendered state; keep the exhaustive switch total so a new kind can never
@@ -472,12 +550,26 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'mcp_tool_finished':
       return { ...stream, lastSeq: event.seq };
 
-    // Issue #156: browser queue telemetry does not change the card stream's rendered state;
-    // keep the exhaustive switch total so the new event kinds compile.
-    case 'browser_queue_waiting':
+    // Issue #156/#159: browser slot queue telemetry drives the 「排队等浏览器」 state.
+    case 'browser_queue_waiting': {
+      const ahead = event.waitingAhead ?? event.payload['waitingAhead'];
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        browserWaiting: true,
+        ...(typeof ahead === 'number' && Number.isFinite(ahead)
+          ? { browserWaitingAhead: ahead }
+          : {}),
+      };
+    }
     case 'browser_queue_acquired':
     case 'browser_queue_abandoned':
-      return { ...stream, lastSeq: event.seq };
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        browserWaiting: false,
+        browserWaitingAhead: undefined,
+      };
   }
 }
 

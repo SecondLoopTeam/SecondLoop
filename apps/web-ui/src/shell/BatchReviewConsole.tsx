@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NodeItemsResponse, ItemApprovalBody, RunNodeItem } from '../api.js';
+import { describeRunError } from '@secondloop/ui-canvas';
+import { useModalFocusTrap } from './useModalFocusTrap.js';
+import { isTerminalRunStatus } from '../run-refresh.js';
+import {
+  BATCH_REVIEW_ESCAPE_SCOPE,
+  isTopEscapeScope,
+  pushEscapeScope,
+} from './modal-escape-scope.js';
 
 type PropsResponse = NodeItemsResponse | undefined;
 import {
@@ -8,9 +16,11 @@ import {
   failedItemKeys,
   filterLabel,
   filterReviewItems,
+  isAwaitingApproval,
+  itemDisplayState,
   itemMetaLine,
   itemPreviewText,
-  itemStateLabel,
+  itemStatusLabel,
   itemTitle,
   itemUiState,
   itemsOf,
@@ -39,6 +49,8 @@ export interface BatchReviewConsoleProps {
   nodeLabel: string;
   runId: string | null;
   response: NodeItemsResponse | undefined;
+  /** The run id the response was fetched for; a mismatch means it is not the current run's list. */
+  responseRunId?: string | null;
   loading?: boolean;
   error?: string | null;
   /** The selected run's status, so a retry that started a fresh child run reads as loading. */
@@ -50,6 +62,10 @@ export interface BatchReviewConsoleProps {
   onSetAutoRelease(enabled: boolean): Promise<void> | void;
   onRetryFailed(itemKeys?: string[]): Promise<unknown> | void;
   onOpenAgent?(itemKey: string): void;
+  /** Issue #159: historical run snapshots open the console read-only. */
+  readOnly?: boolean;
+  /** Whether the node is an approval point (controls whether auto-release is configurable). */
+  approvalPoint?: boolean;
 }
 
 type EditMode = 'readable' | 'raw';
@@ -73,37 +89,47 @@ function stateToneClass(state: ReturnType<typeof itemUiState>): string {
 
 function StatePill(props: { item: RunNodeItem }) {
   const state = itemUiState(props.item);
-  if (state === 'takeover') {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-1.5 py-0.5 font-label-sm text-label-sm text-warning-ink">
-        去接管
-      </span>
-    );
-  }
   return (
     <span
       data-item-state={state}
+      data-item-status={itemDisplayState(props.item)}
       className={`inline-flex items-center rounded-full px-1.5 py-0.5 font-label-sm text-label-sm ${stateToneClass(state)}`}
     >
-      {itemStateLabel(state)}
+      {itemStatusLabel(props.item)}
     </span>
   );
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
+/** Extract a non-empty child run id from an `onRetryFailed` result (Issue #159 R1). */
+function retryChildRunIdOf(result: unknown): string | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const runId = (result as { runId?: unknown }).runId;
+  return typeof runId === 'string' && runId.trim() !== '' ? runId.trim() : null;
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (
+    target.closest(
+      'button, a[href], input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="combobox"], [contenteditable="true"]',
+    ) !== null
+  ) {
+    return true;
+  }
+  return target instanceof HTMLElement && target.isContentEditable;
 }
 
 export function BatchReviewConsole(props: BatchReviewConsoleProps) {
-  const [items, setItems] = useState<RunNodeItem[]>(() => itemsOf(props.response));
-  const [autoRelease, setAutoRelease] = useState<boolean>(() => autoReleaseOf(props.response));
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(dialogRef);
+  const readOnly = props.readOnly === true;
+  const responseMatchesRun =
+    props.responseRunId === undefined ||
+    props.responseRunId === null ||
+    props.responseRunId === props.runId;
+  const boundResponse = responseMatchesRun ? props.response : undefined;
+  const [items, setItems] = useState<RunNodeItem[]>(() => itemsOf(boundResponse));
+  const [autoRelease, setAutoRelease] = useState<boolean>(() => autoReleaseOf(boundResponse));
   const [filter, setFilter] = useState<ReviewFilter>('all');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [editMode, setEditMode] = useState<EditMode>('readable');
@@ -112,6 +138,8 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const [instruction, setInstruction] = useState('');
   const [matrixOpen, setMatrixOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pendingRetryKeys, setPendingRetryKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const hasPendingRetry = pendingRetryKeys.size > 0;
   const [actionError, setActionError] = useState<string | null>(null);
   /*
    * 「一键仅重试失败项」starts a fresh child run and the shell follows it, so for a moment the
@@ -120,39 +148,74 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
    * the loading copy up until the child run either writes items or settles.
    */
   const [retrying, setRetrying] = useState(false);
-  const sawActiveRunRef = useRef(false);
+  const [retryChildRunId, setRetryChildRunId] = useState<string | null>(null);
   /** The response the retry was started against, so its own list cannot clear the state. */
   const retryResponseRef = useRef<PropsResponse>(undefined);
   const rejectInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const staleParentResponse =
+    boundResponse !== undefined && boundResponse === retryResponseRef.current;
+  // Once the shell follows the retry child run, the parent response object left in props is
+  // not the child's data: hide it until the child's own response arrives (Issue #159 R2 P2-5).
+  // A response bound to another run id is never displayed for the current run (Issue #159 R3 P2-4).
+  const responseForDisplay =
+    retryChildRunId !== null && props.runId === retryChildRunId && staleParentResponse
+      ? undefined
+      : boundResponse;
 
   // Sync from the server response whenever it changes; optimistic local updates are
   // overwritten by the fresh read after each action, which is the truth.
   useEffect(() => {
-    setItems(itemsOf(props.response));
-    setAutoRelease(autoReleaseOf(props.response));
-  }, [props.response]);
+    setItems(itemsOf(responseForDisplay));
+    setAutoRelease(autoReleaseOf(responseForDisplay));
+  }, [responseForDisplay]);
 
-  const runActive =
-    props.runStatus === 'queued' ||
-    props.runStatus === 'running' ||
-    props.runStatus === 'waiting_approval';
-  const liveItemCount = itemsOf(props.response).length;
   useEffect(() => {
-    if (!retrying) {
-      sawActiveRunRef.current = false;
-      return;
-    }
-    // The run switch has not happened yet: this is still the list the retry was started from.
-    if (props.response === retryResponseRef.current) return;
-    if (runActive) sawActiveRunRef.current = true;
-    if (liveItemCount > 0 || (props.error !== null && props.error !== undefined)) {
+    const release = pushEscapeScope(BATCH_REVIEW_ESCAPE_SCOPE);
+    return release;
+  }, []);
+
+  useEffect(() => {
+    if (!readOnly) return;
+    setRejectOpen(false);
+    setInstruction('');
+  }, [readOnly]);
+
+  const childResponse =
+    retryChildRunId !== null &&
+    props.runId === retryChildRunId &&
+    !staleParentResponse
+      ? boundResponse
+      : undefined;
+  const childItemCount = childResponse?.items.length ?? 0;
+  useEffect(() => {
+    if (!retrying) return;
+    // Wait for the shell to follow the validated child run id; an unrelated refresh of the
+    // old list must not clear the spinner (Issue #159 R1).
+    if (retryChildRunId === null) return;
+    if (props.runId !== retryChildRunId) return;
+    // A response object captured before the retry belongs to the parent run. Even after the
+    // selected run id flips to the child, that stale object must not be read as the child's
+    // result (Issue #159 R2 P2-5).
+    if (staleParentResponse) return;
+    if (childItemCount > 0 || (props.error !== null && props.error !== undefined)) {
       setRetrying(false);
       return;
     }
-    // The child run finished without producing a single item: the honest answer is the real
-    // empty state, not a retry spinner that never ends.
-    if (sawActiveRunRef.current && props.loading !== true && !runActive) setRetrying(false);
-  }, [retrying, props.response, liveItemCount, runActive, props.loading, props.error]);
+    // Only an explicit terminal child status ends the spinner for an empty list. `null` means
+    // the shell has not read the child run view yet and is not evidence of completion.
+    if (props.loading !== true && isTerminalRunStatus(props.runStatus)) setRetrying(false);
+  }, [
+    retrying,
+    retryChildRunId,
+    props.runId,
+    props.response,
+    boundResponse,
+    staleParentResponse,
+    childItemCount,
+    props.loading,
+    props.error,
+    props.runStatus,
+  ]);
 
   const counts = useMemo(() => reviewFilterCounts(items), [items]);
   const visible = useMemo(() => filterReviewItems(items, filter), [items, filter]);
@@ -164,6 +227,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const aggregate = useMemo(() => reviewAggregate(items), [items]);
   const readyCount = useMemo(() => readyItemKeys(items).length, [items]);
   const failedCount = useMemo(() => failedItemKeys(items).length, [items]);
+  const selectedApprovable = selected !== undefined && isAwaitingApproval(selected);
 
   useEffect(() => {
     setEditedContent(selected?.preview?.text ?? '');
@@ -188,11 +252,12 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   );
 
   const report = useCallback((cause: unknown) => {
-    setActionError(cause instanceof Error ? cause.message : String(cause));
+    const raw = cause instanceof Error ? cause.message : String(cause);
+    setActionError(describeRunError(raw));
   }, []);
 
   const adoptCurrent = useCallback(async () => {
-    if (selected === undefined || busy) return;
+    if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
     const original = selected.preview?.text ?? '';
     const edited = editedContent !== original && editedContent.trim() !== '';
     const body: ItemApprovalBody = edited
@@ -211,10 +276,10 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } finally {
       setBusy(false);
     }
-  }, [selected, editedContent, busy, patchItem, props, advanceFrom, report]);
+  }, [readOnly, selected, editedContent, busy, hasPendingRetry, patchItem, props, advanceFrom, report]);
 
   const excludeCurrent = useCallback(async () => {
-    if (selected === undefined || busy) return;
+    if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
     const key = selected.itemKey;
     const previous = selected.state;
     patchItem(key, { state: 'excluded' });
@@ -229,15 +294,18 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } finally {
       setBusy(false);
     }
-  }, [selected, busy, patchItem, props, advanceFrom, report]);
+  }, [readOnly, selected, busy, hasPendingRetry, patchItem, props, advanceFrom, report]);
 
   const submitReject = useCallback(async () => {
-    if (selected === undefined || busy) return;
+    if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
     const key = selected.itemKey;
     const previous = selected.state;
-    patchItem(key, { state: 'failed', error: instruction.trim() || undefined });
+    // The server persists a rejected item as `rejected` (shown as 已跳过), never `failed`.
+    // Marking it failed optimistically would make it look retryable while the approval request
+    // is still in flight (Issue #159 R2 P1-3).
     setBusy(true);
     setActionError(null);
+    patchItem(key, { state: 'rejected' });
     try {
       await props.onItemApproval(key, {
         action: 'reject',
@@ -252,42 +320,78 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } finally {
       setBusy(false);
     }
-  }, [selected, busy, patchItem, instruction, props, advanceFrom, report]);
+  }, [readOnly, selected, busy, hasPendingRetry, patchItem, instruction, props, advanceFrom, report]);
 
   const openReject = useCallback(() => {
-    if (selected === undefined) return;
+    if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
     setRejectOpen(true);
     // Focus after the textarea mounts.
     setTimeout(() => rejectInputRef.current?.focus(), 0);
-  }, [selected]);
+  }, [readOnly, selected, busy, hasPendingRetry]);
 
   const retryOne = useCallback(
     async (itemKey: string) => {
+      const target = items.find((item) => item.itemKey === itemKey);
+      if (
+        readOnly ||
+        busy ||
+        retrying ||
+        pendingRetryKeys.has(itemKey) ||
+        target === undefined ||
+        itemUiState(target) !== 'failed'
+      ) {
+        return;
+      }
+      const previous = target.state;
+      // Lock this row while its retry request is in flight (double-click protection) without
+      // blocking a different failed row — Issue #133 relies on two rows retrying concurrently.
+      setPendingRetryKeys((current) => new Set(current).add(itemKey));
       patchItem(itemKey, { state: 'running' });
       setActionError(null);
       try {
-        await props.onRetryFailed([itemKey]);
+        const result = await props.onRetryFailed([itemKey]);
+        // A null result (e.g. read-only guard raced) must not leave the row optimistically
+        // stuck on 运行中; roll it back to its previous state (Issue #159 R1).
+        if (retryChildRunIdOf(result) === null) patchItem(itemKey, { state: previous });
       } catch (cause) {
+        patchItem(itemKey, { state: previous });
         report(cause);
+      } finally {
+        setPendingRetryKeys((current) => {
+          const next = new Set(current);
+          next.delete(itemKey);
+          return next;
+        });
       }
     },
-    [patchItem, props, report],
+    [readOnly, busy, retrying, pendingRetryKeys, items, patchItem, props, report],
   );
 
   const retryFailed = useCallback(async () => {
-    if (failedCount === 0) return;
+    const keys = failedItemKeys(items);
+    if (readOnly || busy || hasPendingRetry || retrying || keys.length === 0) return;
     setActionError(null);
-    retryResponseRef.current = props.response;
+    retryResponseRef.current = boundResponse;
+    setRetryChildRunId(null);
     setRetrying(true);
     try {
-      await props.onRetryFailed();
+      const result = await props.onRetryFailed(keys);
+      const childRunId = retryChildRunIdOf(result);
+      if (childRunId === null) {
+        setRetrying(false);
+        setRetryChildRunId(null);
+        return;
+      }
+      setRetryChildRunId(childRunId);
     } catch (cause) {
       setRetrying(false);
+      setRetryChildRunId(null);
       report(cause);
     }
-  }, [failedCount, props, report]);
+  }, [readOnly, busy, hasPendingRetry, retrying, items, props, report, boundResponse]);
 
   const releaseAllReady = useCallback(async () => {
+    if (readOnly || busy || hasPendingRetry) return;
     const keys = readyItemKeys(items);
     if (keys.length === 0) return;
     setItems((current) =>
@@ -299,10 +403,11 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } catch (cause) {
       report(cause);
     }
-  }, [items, props, report]);
+  }, [readOnly, busy, hasPendingRetry, items, props, report]);
 
   const toggleAutoRelease = useCallback(
     async (enabled: boolean) => {
+      if (readOnly || busy || hasPendingRetry) return;
       setAutoRelease(enabled);
       setActionError(null);
       try {
@@ -312,7 +417,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
         report(cause);
       }
     },
-    [props, report],
+    [readOnly, busy, hasPendingRetry, props, report],
   );
 
   const moveSelection = useCallback(
@@ -328,41 +433,50 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isEditableTarget(event.target)) return;
+      // Escape is the topmost modal affordance: it must close the reject box even while the
+      // correction textarea has focus, and only the top scope may close the console.
+      if (event.key === 'Escape') {
+        if (!isTopEscapeScope(BATCH_REVIEW_ESCAPE_SCOPE)) return;
+        event.preventDefault();
+        if (rejectOpen) setRejectOpen(false);
+        else if (matrixOpen) setMatrixOpen(false);
+        else props.onClose();
+        return;
+      }
+      if (event.defaultPrevented) return;
+      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (!isTopEscapeScope(BATCH_REVIEW_ESCAPE_SCOPE)) return;
+      if (isInteractiveTarget(event.target)) return;
       if (event.key === 'ArrowDown') {
         event.preventDefault();
         moveSelection(1);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         moveSelection(-1);
-      } else if (event.key === 'Enter') {
+      } else if (!readOnly && event.key === 'Enter') {
         event.preventDefault();
         void adoptCurrent();
-      } else if (event.key === 'r' || event.key === 'R') {
+      } else if (!readOnly && (event.key === 'r' || event.key === 'R')) {
         event.preventDefault();
         openReject();
-      } else if (event.key === 'Delete') {
+      } else if (!readOnly && event.key === 'Delete') {
         event.preventDefault();
         void excludeCurrent();
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        if (matrixOpen) setMatrixOpen(false);
-        else if (rejectOpen) setRejectOpen(false);
-        else props.onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [moveSelection, adoptCurrent, openReject, excludeCurrent, matrixOpen, rejectOpen, props]);
+  }, [readOnly, moveSelection, adoptCurrent, openReject, excludeCurrent, matrixOpen, rejectOpen, props]);
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="批量审校台"
       data-batch-review-console="true"
       data-node-id={props.nodeId}
+      data-review-readonly={readOnly ? 'true' : 'false'}
       className="fixed inset-0 z-[100] flex flex-col bg-surface text-text-primary"
     >
       {/* Top bar */}
@@ -437,7 +551,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               type="button"
               data-retry-failed="true"
               onClick={() => void retryFailed()}
-              disabled={retrying}
+              disabled={readOnly || retrying || busy || hasPendingRetry}
               className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
             >
               <Icon name="refresh" size={14} />
@@ -457,9 +571,18 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
         </div>
       </header>
 
+      {readOnly ? (
+        <div
+          data-review-readonly-banner="true"
+          className="flex shrink-0 items-center gap-2 border-b border-warning/40 bg-warning-soft/50 px-space-lg py-1.5 font-body-sm text-body-sm text-warning-ink"
+        >
+          <Icon name="info" size={14} />
+          只读查看 · 历史运行快照不可修改
+        </div>
+      ) : null}
       {props.error !== null && props.error !== undefined ? (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-danger/30 bg-danger-soft/40 px-space-lg py-1.5 font-body-sm text-body-sm text-danger-ink">
-          <span className="min-w-0 break-words">条目读取失败：{props.error}</span>
+          <span className="min-w-0 break-words">条目读取失败：{describeRunError(props.error)}</span>
           <button type="button" onClick={() => props.onReload?.()} className="shrink-0 underline">
             重试
           </button>
@@ -543,6 +666,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                       aria-current={active ? 'true' : undefined}
                       onClick={() => setSelectedKey(item.itemKey)}
                       onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
                         if (event.key !== 'Enter' && event.key !== ' ') return;
                         event.preventDefault();
                         setSelectedKey(item.itemKey);
@@ -580,11 +704,25 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                               type="button"
                               data-row-retry={item.itemKey}
                               title="单条重试"
+                              disabled={
+                                readOnly ||
+                                busy ||
+                                retrying ||
+                                pendingRetryKeys.has(item.itemKey)
+                              }
                               onClick={(event) => {
                                 event.stopPropagation();
+                                if (
+                                  readOnly ||
+                                  busy ||
+                                  retrying ||
+                                  pendingRetryKeys.has(item.itemKey)
+                                ) {
+                                  return;
+                                }
                                 void retryOne(item.itemKey);
                               }}
-                              className="inline-flex h-4 w-4 items-center justify-center rounded text-danger-ink hover:bg-danger-soft"
+                              className="inline-flex h-4 w-4 items-center justify-center rounded text-danger-ink hover:bg-danger-soft disabled:opacity-40"
                             >
                               <Icon name="refresh" size={11} />
                             </button>
@@ -629,9 +767,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                       耗时 {(selected.durationMs / 1000).toFixed(1)}s
                     </span>
                   )}
-                  {selected.variantHash === undefined ? null : (
-                    <span>Skill: {selected.variantHash}（热继承）</span>
-                  )}
+
                 </span>
               </div>
 
@@ -673,14 +809,16 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                           </p>
                         ))
                     )}
-                    <button
-                      type="button"
-                      data-switch-raw-edit="true"
-                      onClick={() => setEditMode('raw')}
-                      className="font-label-sm text-label-sm text-accent-ink hover:underline"
-                    >
-                      点击任意文本即可就地轻改
-                    </button>
+                    {readOnly ? null : (
+                      <button
+                        type="button"
+                        data-switch-raw-edit="true"
+                        onClick={() => setEditMode('raw')}
+                        className="font-label-sm text-label-sm text-accent-ink hover:underline"
+                      >
+                        点击任意文本即可就地轻改
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <textarea
@@ -688,33 +826,37 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                     aria-label="条目原文编辑"
                     rows={14}
                     value={editedContent}
-                    onChange={(event) => setEditedContent(event.target.value)}
+                    readOnly={readOnly}
+                    onChange={(event) => {
+                      if (readOnly) return;
+                      setEditedContent(event.target.value);
+                    }}
                     className="min-h-[280px] w-full resize-y rounded-lg border border-border bg-surface-raised px-3 py-2 font-body-md text-body-md leading-relaxed text-text-primary outline-none focus:border-accent focus:ring-2 focus:ring-accent/15"
                   />
                 )}
 
                 {selected.error === undefined || selected.error === '' ? null : (
                   <p className="mt-3 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink">
-                    失败原因：{selected.error}
+                    失败原因：{describeRunError(selected.error)}
                   </p>
                 )}
 
                 <details className="mt-4 rounded-lg border border-border bg-surface-sunken/50">
                   <summary className="flex cursor-pointer list-none items-center justify-between px-2.5 py-1.5 font-label-md text-label-md text-text-secondary hover:text-text-primary">
-                    <span>上游源视频信息</span>
+                    <span>上游条目信息</span>
                     <Icon name="chevron_right" size={14} />
                   </summary>
                   <div className="border-t border-border/60 px-2.5 py-2 font-body-sm text-body-sm text-text-secondary">
                     {selected.elementId === undefined
                       ? '这一条没有可追溯的上游条目。'
-                      : `源自上游条目：${selected.elementId}`}
+                      : '这一条来自上游列表，可在流程画布中查看来源。'}
                   </div>
                 </details>
               </div>
             </>
           )}
 
-          {rejectOpen ? (
+          {rejectOpen && !readOnly ? (
             <div
               data-reject-panel="true"
               className="shrink-0 space-y-1.5 border-t border-border bg-warning-soft/30 px-space-lg py-2"
@@ -759,32 +901,42 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               <button
                 type="button"
                 data-release-all-ready="true"
-                disabled={readyCount === 0 || busy}
+                disabled={readOnly || readyCount === 0 || busy || hasPendingRetry}
                 onClick={() => void releaseAllReady()}
                 className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
               >
                 放行当前全部已就绪项（{readyCount} 条）
               </button>
-              <label className="inline-flex cursor-pointer select-none items-center gap-1.5 font-label-sm text-label-sm text-text-secondary">
-                <input
-                  type="checkbox"
-                  data-auto-release-toggle="true"
-                  aria-label="本节点后续新产出自动放行"
-                  checked={autoRelease}
-                  onChange={(event) => void toggleAutoRelease(event.target.checked)}
-                  className="h-3.5 w-3.5"
-                />
-                <span>本节点后续新产出自动放行</span>
-              </label>
+              {(props.approvalPoint ?? !autoRelease) ? (
+                <label
+                  className={`inline-flex select-none items-center gap-1.5 font-label-sm text-label-sm text-text-secondary ${
+                    readOnly ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    data-auto-release-toggle="true"
+                    aria-label="本节点后续新产出自动放行"
+                    checked={autoRelease}
+                    disabled={readOnly || busy || hasPendingRetry}
+                    onChange={(event) => {
+                      if (readOnly || busy || hasPendingRetry) return;
+                      void toggleAutoRelease(event.target.checked);
+                    }}
+                    className="h-3.5 w-3.5"
+                  />
+                  <span>本节点后续新产出自动放行</span>
+                </label>
+              ) : null}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="hidden font-label-sm text-label-sm text-text-muted lg:inline">
-                ↑/↓ 切换 · Enter 放行并切下一条
+                {readOnly ? '只读查看' : '↑/↓ 切换 · Enter 放行并切下一条'}
               </span>
               <button
                 type="button"
                 data-exclude-item="true"
-                disabled={selected === undefined || busy}
+                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
                 onClick={() => void excludeCurrent()}
                 className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft/40 disabled:opacity-50"
               >
@@ -793,7 +945,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               <button
                 type="button"
                 data-reject-item="true"
-                disabled={selected === undefined || busy}
+                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
                 onClick={openReject}
                 className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-50"
               >
@@ -803,8 +955,10 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                 type="button"
                 data-adjust-release="true"
                 disabled={
-                  selected === undefined ||
+                  readOnly ||
+                  !selectedApprovable ||
                   busy ||
+                  hasPendingRetry ||
                   editedContent === (selected.preview?.text ?? '')
                 }
                 onClick={() => void adoptCurrent()}
@@ -815,7 +969,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               <button
                 type="button"
                 data-adopt-item="true"
-                disabled={selected === undefined || busy}
+                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
                 onClick={() => void adoptCurrent()}
                 className="flex h-7 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
@@ -840,7 +994,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                   <button
                     type="button"
                     data-matrix-retry-failed="true"
-                    disabled={retrying}
+                    disabled={readOnly || retrying || busy || hasPendingRetry}
                     onClick={() => void retryFailed()}
                     className="flex h-6 items-center gap-1 rounded-lg border border-border bg-surface px-2 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
                   >
@@ -910,16 +1064,24 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                           {item.tokens === undefined ? '—' : `${item.tokens.toLocaleString()} tok`}
                         </td>
                         <td className="px-1.5 py-1.5">
-                          <button
-                            type="button"
-                            data-matrix-retry={item.itemKey}
-                            title="单条重试"
-                            onClick={() => void retryOne(item.itemKey)}
-                            className="inline-flex h-6 items-center gap-1 rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
-                          >
-                            <Icon name="refresh" size={12} />
-                            重试
-                          </button>
+                          {state === 'failed' ? (
+                            <button
+                              type="button"
+                              data-matrix-retry={item.itemKey}
+                              title="单条重试"
+                              disabled={
+                                readOnly ||
+                                busy ||
+                                retrying ||
+                                pendingRetryKeys.has(item.itemKey)
+                              }
+                              onClick={() => void retryOne(item.itemKey)}
+                              className="inline-flex h-6 items-center gap-1 rounded border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+                            >
+                              <Icon name="refresh" size={12} />
+                              重试
+                            </button>
+                          ) : null}
                         </td>
                       </tr>
                     );

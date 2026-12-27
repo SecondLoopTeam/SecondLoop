@@ -1072,6 +1072,10 @@ export interface RunNodeItem {
   variantHash?: string;
   error?: string;
   preview?: { kind: string; url?: string; text?: string };
+  /** True while this item is queued waiting for a free browser window (Issue #156/#159). */
+  waitingForBrowser?: boolean;
+  /** How many queued items are ahead of this one in the browser queue. */
+  waitingAhead?: number;
 }
 
 export interface NodeItemsResponse {
@@ -2105,6 +2109,9 @@ export function putProxySettings(
   }
   if (request.headfulModeAck !== undefined) body['headfulModeAck'] = request.headfulModeAck;
   if (request.humanizeDefault !== undefined) body['humanizeDefault'] = request.humanizeDefault;
+  if (request.browserMaxConcurrency !== undefined) {
+    body['browserMaxConcurrency'] = request.browserMaxConcurrency;
+  }
   return sendJson<ProxyGlobalSettingsView | Record<string, ProxyGlobalSettingsView | undefined>>(
     '/proxy/settings',
     'PUT',

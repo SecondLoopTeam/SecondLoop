@@ -94,8 +94,8 @@ export function buildCommands(ctx: CommandContext): PaletteCommand[] {
     {
       id: 'action:next-pending',
       group: 'action',
-      title: '跳到下一个待拍板',
-      keywords: ['pending', '待拍板', '审批'],
+      title: '跳到下一个待确认',
+      keywords: ['pending', '待确认', '审批'],
       hint: '⌘J',
     },
     {

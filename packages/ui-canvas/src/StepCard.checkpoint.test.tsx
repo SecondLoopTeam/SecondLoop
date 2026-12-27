@@ -319,8 +319,8 @@ describe('StepCard aborted terminal state (Issue #25 UX R1)', () => {
     expect(html).toContain('8.0 s');
   });
 
-  it('still renders a true failure as 执行失败', () => {
+  it('still renders a true failure as 失败', () => {
     const html = renderRuntime(runtime(undefined, { state: 'failed' }));
-    expect(html).toContain('执行失败');
+    expect(html).toContain('>失败<');
   });
 });

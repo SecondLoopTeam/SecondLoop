@@ -396,7 +396,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
     : data.deliverable
       ? '交付物'
       : data.requiresApproval
-        ? '待拍板'
+        ? '待确认'
         : null;
   const isWaiting = node?.awaitingApproval === true || state === 'waiting_approval';
   const manual = isManualArtifact(node?.artifact);
@@ -456,7 +456,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
    */
   const topAccent = selected
     ? ''
-    : isWaiting || role === '待拍板' || data.typeState === 'warning'
+    : isWaiting || role === '待确认' || data.typeState === 'warning'
       ? 'border-t-2 border-t-warning'
       : status === 'aborted'
         ? 'border-t-2 border-t-warning'
@@ -824,7 +824,7 @@ export function ArtifactCard(props: NodeProps<ArtifactFlowNode>) {
               size={14}
               className="animate-spin motion-reduce:animate-none"
             />
-            <span>{state === 'queued' ? '等待生成…' : '生成中…'}</span>
+            <span>{state === 'queued' ? '等待中…' : '运行中…'}</span>
           </div>
         ) : null}
 
@@ -1135,7 +1135,7 @@ function rolePillClass(role: string): string {
 function roleIcon(role: string): CardIconName | null {
   if (role === '入口') return 'login';
   if (role === '交付物') return 'inventory_2';
-  // 待拍板 is a state, not a kind of artifact: a dot says "look here" without naming a
+  // 待确认 is a state, not a kind of artifact: a dot says "look here" without naming a
   // category the card does not have.
   return null;
 }

@@ -314,3 +314,33 @@ describe('describeDiffDetail issues, conflicts and diagnostics', () => {
     expect(empty.diagnostics).toEqual([]);
   });
 });
+
+describe('describeDiffDetail — itemExecutionMode (Issue #159)', () => {
+  it('explains a rhythm change in plain Chinese', () => {
+    const before = skillStep('node-step', '写作步骤', { itemExecutionMode: 'parallel' });
+    const after = skillStep('node-step', '写作步骤', { itemExecutionMode: 'serial' });
+    const detail = describeDiffDetail(
+      {
+        addedNodes: [],
+        removedNodeIds: [],
+        addedEdges: [],
+        removedEdgeIds: [],
+        modifiedNodes: [{ nodeId: 'node-step', before, after }],
+        modifiedEdges: [],
+        variants: [],
+        promotedSkillIds: [],
+        blackboardChanged: false,
+      },
+      {
+        graphId: 'graph-diff',
+        version: 2,
+        blackboardSchemaVersion: 1,
+        nodes: [after],
+        edges: [],
+      },
+    );
+    expect(detail.items.map((item) => item.text)).toEqual([
+      '修改步骤「写作步骤」：执行节奏已调整',
+    ]);
+  });
+});

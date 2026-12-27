@@ -439,7 +439,7 @@ describe('skill step settings', () => {
 describe('artifact drawer', () => {
   it('shows role badges, cache hit and the producing step’s “查看过程” link', () => {
     const html = render(artifact());
-    expect(html).toContain('待拍板');
+    expect(html).toContain('待确认');
     expect(html).toContain('最终交付物');
     expect(html).toContain('已复用缓存结果（未重跑）');
     expect(html).toContain('由「小红书爆款图文改写」生成');
@@ -659,7 +659,7 @@ describe('artifact drawer failure state', () => {
     const html = renderToStaticMarkup(
       <NodeDetailDrawer {...baseProps(artifact())} run={failedRun} />,
     );
-    expect(html).toContain('运行失败');
+    expect(html).toContain('失败');
     expect(html).toContain('连不上模型服务，请检查设置里的 Base URL 与网络');
     expect(html).toContain('仅重试此步');
     expect(html).toContain('重跑下游');
@@ -1565,6 +1565,24 @@ describe('底栏重跑下游 entry (Issue #83 UX R1 P1)', () => {
 });
 
 describe('read-only history replay (Issue #122 review P0-1)', () => {
+  it('disables every settings control and artifact approval switch in a snapshot', async () => {
+    const settings = await mount(
+      <NodeDetailDrawer {...baseProps(step(), 'settings')} readOnly />,
+    );
+    expect(settings.querySelector('fieldset')?.disabled).toBe(true);
+    expect(settings.querySelector('select')?.disabled).toBe(true);
+    expect(buttonByText(settings, '保存为本图定制指令')?.disabled).toBe(true);
+    const artifactView = await mount(<NodeDetailDrawer {...baseProps(artifact())} readOnly />);
+    const switches = Array.from(artifactView.querySelectorAll<HTMLButtonElement>('[role="switch"]'));
+    expect(switches.length).toBeGreaterThan(0);
+    expect(switches.every((control) => control.disabled)).toBe(true);
+  });
+
+  it('hides the empty 本次使用 line when the step has no model usage snapshot', () => {
+    const html = render(step());
+    expect(html).not.toContain('本次使用：—');
+  });
+
   it('hides the AI diagnosis and revision-retry controls and disables retry in the step drawer', async () => {
     const failedRun = runWithNodes([
       { nodeId: 'step-1', state: 'failed', attempt: 1, error: 'fetch failed' },

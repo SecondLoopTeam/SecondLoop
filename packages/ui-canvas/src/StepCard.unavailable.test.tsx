@@ -82,7 +82,7 @@ function classOf(html: string, attribute: string): string {
 describe('StepCard skill unavailable state (Issue #51)', () => {
   it('shows 技能不可用 once in the subtitle instead of 公共 for a deleted public skill', () => {
     const html = render({ skillId: 'deleted-skill', skillUnavailable: true });
-    expect(html).toContain('技能不可用 · 就绪');
+    expect(html).toContain('技能不可用 · 等待中');
     expect(html).toContain('data-skill-unavailable="true"');
     expect(html).not.toContain('data-skill-unavailable-badge');
     // One anomaly label in the subtitle, not a second standalone badge (P2-3).
@@ -90,18 +90,18 @@ describe('StepCard skill unavailable state (Issue #51)', () => {
     expect(html).not.toContain('公共');
   });
 
-  it('keeps a healthy public skill on the concise 就绪 status without a 公共 prefix', () => {
+  it('keeps a healthy public skill on the concise 等待中 status without a 公共 prefix', () => {
     const html = render({ skillId: 'note-writer' });
-    expect(html).toContain('>就绪<');
-    expect(html).not.toContain('公共 · 就绪');
+    expect(html).toContain('>等待中<');
+    expect(html).not.toContain('公共 · 等待中');
     expect(html).not.toContain('技能不可用');
     expect(html).not.toContain('data-skill-unavailable');
   });
 
   it('drops the daily 定制 prefix from a draft-private variant status line', () => {
     const html = render({ variantBase: 'note-writer', variantId: 'n1-variant' });
-    expect(html).toContain('>就绪<');
-    expect(html).not.toContain('定制 · 就绪');
+    expect(html).toContain('>等待中<');
+    expect(html).not.toContain('定制 · 等待中');
     expect(html).not.toContain('定制');
     expect(html).not.toContain('技能不可用');
   });
@@ -112,7 +112,7 @@ describe('StepCard skill unavailable state (Issue #51)', () => {
     expect(card).toContain('border-danger/40');
     // The subtitle keeps the danger ink on the step card ground, which theme-contrast pins.
     expect(html).toMatch(
-      /<span[^>]*class="[^"]*text-danger-ink[^"]*"[^>]*title="技能不可用 · 就绪"/u,
+      /<span[^>]*class="[^"]*text-danger-ink[^"]*"[^>]*title="技能不可用 · 等待中"/u,
     );
     // No hardcoded colour literals: the danger tokens resolve per theme (light + dark).
     expect(html).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);

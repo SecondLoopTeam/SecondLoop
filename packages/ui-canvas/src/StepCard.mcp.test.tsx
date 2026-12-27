@@ -101,8 +101,8 @@ describe('StepCard — MCP step', () => {
 
   it('shows the concise ready status without a source prefix', () => {
     const html = render();
-    expect(html).toContain('>就绪<');
-    expect(html).not.toContain('MCP · 就绪');
+    expect(html).toContain('>等待中<');
+    expect(html).not.toContain('MCP · 等待中');
   });
 
   it('draws no binding line for a non-MCP step', () => {
