@@ -90,6 +90,7 @@ describe('Issue #68 明暗双主题对比度', () => {
       new URL('../shell/ShellMenus.tsx', import.meta.url),
       new URL('../shell/SkillEvolutionToast.tsx', import.meta.url),
       new URL('../shell/SkillEvolutionRecordsDrawer.tsx', import.meta.url),
+      new URL('../shell/StepModifyHistoryPanel.tsx', import.meta.url),
       new URL('../shell/SkillEvolutionPanel.tsx', import.meta.url),
       new URL('../shell/SkillVersionScoreTable.tsx', import.meta.url),
       new URL('../shell/SkillVersionTrialDialog.tsx', import.meta.url),

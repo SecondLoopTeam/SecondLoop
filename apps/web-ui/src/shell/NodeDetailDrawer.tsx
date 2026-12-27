@@ -13,6 +13,8 @@ import type {
   RerunScope,
   RunView,
   SkillEvolutionNodeState,
+  SkillVersionRestoreEvent,
+  SkillVersionView,
   SkillSummary,
   SourceAttachment,
   StepNode,
@@ -54,7 +56,7 @@ import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScro
 import { FailureRelayPanel } from './FailureRelayPanel.js';
 import { ConcurrencyStepPanel } from './NodeConcurrencyPanel.js';
 import type { HotInheritView } from './NodeConcurrencyPanel.js';
-import { SkillEvolutionPanel } from './SkillEvolutionPanel.js';
+import { StepModifyHistoryPanel } from './StepModifyHistoryPanel.js';
 import { alignmentItemSentence, buildAlignmentItems } from './step-edit-alignment.js';
 import { PortFieldsEditor } from './PortFieldsEditor.js';
 import {
@@ -102,7 +104,7 @@ import {
  * an old node's value into a new node's drawer.
  */
 
-export type DrawerTab = 'overview' | 'settings' | 'history';
+export type DrawerTab = 'overview' | 'settings' | 'history' | 'versions';
 
 export interface NodeDetailDrawerProps {
   node: GraphNode;
@@ -176,6 +178,10 @@ export interface NodeDetailDrawerProps {
   onRestoreArtifact(nodeId: string): void;
   /** Per-node Skill evolution state for the open draft (Issue #42). */
   evolutionState?: SkillEvolutionNodeState;
+  /** Issue #153: the node's version timeline for the 修改历史 tab (ascending ordinals + restore events). */
+  skillVersions?: readonly SkillVersionView[];
+  skillVersionEvents?: readonly SkillVersionRestoreEvent[];
+  skillVersionTotal?: number;
   /** Accept a pending evolution suggestion; the shell refreshes canvas + evolution state. */
   onAcceptEvolution?(proposalId: string): Promise<void> | void;
   /** Ignore a pending evolution suggestion. */
@@ -347,6 +353,7 @@ function Tabs(props: { active: DrawerTab; onChange(tab: DrawerTab): void }) {
     { key: 'overview', label: '概览与运行' },
     { key: 'settings', label: '设置与指令' },
     { key: 'history', label: '执行记录' },
+    { key: 'versions', label: '修改历史' },
   ];
   return (
     <nav
@@ -581,6 +588,23 @@ function StepDrawer(props: NodeDetailDrawerProps & { node: StepNode }) {
             />
           ) : tab === 'settings' ? (
             <StepSettings {...props} node={node} skill={skill} />
+          ) : tab === 'versions' ? (
+            <StepModifyHistoryPanel
+              nodeId={node.id}
+              nodeLabel={node.label}
+              {...(props.skillVersions === undefined ? {} : { versions: props.skillVersions })}
+              {...(props.skillVersionEvents === undefined
+                ? {}
+                : { events: props.skillVersionEvents })}
+              {...(props.skillVersionTotal === undefined
+                ? {}
+                : { totalVersions: props.skillVersionTotal })}
+              {...(props.evolutionState?.activeVersion === undefined
+                ? {}
+                : { activeVersion: props.evolutionState.activeVersion })}
+              hasCustomVariant={Boolean(node.skillRef?.variant)}
+              readOnly={props.readOnly === true}
+            />
           ) : (
             <StepHistory node={node} graph={graph} run={run} liveEvents={props.events} />
           )}
@@ -824,7 +848,7 @@ function StepOverview(
           {...(props.onReloadItems === undefined
             ? {}
             : { onReload: () => props.onReloadItems?.(node.id) })}
-          onViewVersions={() => props.onSelectNode(node.id, 'settings')}
+          onViewVersions={() => props.onSelectNode(node.id, 'versions')}
         />
       )}
 
@@ -2853,15 +2877,6 @@ function SkillSettings(props: NodeDetailDrawerProps & { node: StepNode; skill: S
 
   return (
     <div className="space-y-space-lg">
-      <SkillEvolutionPanel
-        nodeId={node.id}
-        state={props.evolutionState}
-        currentVariant={variant ?? { skillMarkdown: body, scripts }}
-        readOnly={props.readOnly === true}
-        onAccept={props.onAcceptEvolution}
-        onReject={props.onRejectEvolution}
-        onRestore={props.onRestoreEvolution}
-      />
       {!unavailable ? (
       <section className="space-y-1.5">
         <div className="flex items-center justify-between">

@@ -1,19 +1,24 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type {
+  GraphIR,
   SkillEvolutionNodeState,
   SkillEvolutionProposalView,
   SkillEvolutionRecordView,
 } from '@secondloop/core';
 import {
+  effectiveEvolutionNodes,
   EVOLUTION_STATUS_LABEL,
   SKILL_VERSION_ORIGIN_LABEL,
   SKILL_VERSION_ORIGIN_TONE,
   evolutionRecordStatus,
   evolutionRecordSummary,
   evolutionRecordUnread,
+  formatSkillVersionLabel,
   skillVersionMatchesOriginFilter,
   skillVersionOriginGroup,
+  stripHunkHeaders,
+  stripSkillFrontmatter,
 } from '../lib/evolution-status.js';
 
 function proposal(over: Partial<SkillEvolutionProposalView> = {}): SkillEvolutionRecordView {
@@ -153,11 +158,11 @@ describe('Issue #147 version origin labels, tones and filter', () => {
   ] as const;
 
   it('labels every origin and tones them with semantic tokens only (no hex)', () => {
-    expect(SKILL_VERSION_ORIGIN_LABEL.step_edit).toBe('AI 指令修改');
-    expect(SKILL_VERSION_ORIGIN_LABEL.step_fix).toBe('按报错修复');
-    expect(SKILL_VERSION_ORIGIN_LABEL.auto_evolution).toBe('系统自动优化');
+    expect(SKILL_VERSION_ORIGIN_LABEL.step_edit).toBe('AI 修改');
+    expect(SKILL_VERSION_ORIGIN_LABEL.step_fix).toBe('报错修复');
+    expect(SKILL_VERSION_ORIGIN_LABEL.auto_evolution).toBe('自动优化');
     expect(SKILL_VERSION_ORIGIN_LABEL.manual_edit).toBe('手动编辑');
-    expect(SKILL_VERSION_ORIGIN_LABEL.observed_unattributed).toBe('未归因历史');
+    expect(SKILL_VERSION_ORIGIN_LABEL.observed_unattributed).toBe('早期版本');
     for (const origin of ALL_ORIGINS) {
       expect(SKILL_VERSION_ORIGIN_LABEL[origin].length).toBeGreaterThan(0);
       expect(SKILL_VERSION_ORIGIN_TONE[origin]).not.toMatch(/#[0-9a-fA-F]{3,8}/u);
@@ -180,5 +185,131 @@ describe('Issue #147 version origin labels, tones and filter', () => {
     expect(skillVersionMatchesOriginFilter('step_edit', 'auto')).toBe(false);
     expect(skillVersionMatchesOriginFilter('step_fix', 'human')).toBe(true);
     expect(skillVersionMatchesOriginFilter('auto_evolution', 'human')).toBe(false);
+  });
+});
+
+describe('Issue #153 clean rule diff helpers', () => {
+  it('strips only the leading YAML frontmatter block', () => {
+    expect(stripSkillFrontmatter('---\nname: x\n---\n正文\n---\n附录')).toBe('正文\n---\n附录');
+    // CRLF, no trailing newline, BOM.
+    expect(stripSkillFrontmatter('\uFEFF---\r\nname: x\r\n---\r\n正文')).toBe('正文');
+    // No leading frontmatter → unchanged (a body --- is preserved).
+    expect(stripSkillFrontmatter('正文\n---\n更多')).toBe('正文\n---\n更多');
+  });
+
+  it('P2-4: keeps body content after an empty frontmatter header and body --- separators', () => {
+    // An empty header must close on its own --- line instead of swallowing body text.
+    expect(stripSkillFrontmatter('---\n---\n正文\n---\n更多')).toBe('正文\n---\n更多');
+    // Only frontmatter → empty body.
+    expect(stripSkillFrontmatter('---\nname: x\n---')).toBe('');
+    // Unclosed leading --- is not treated as frontmatter.
+    expect(stripSkillFrontmatter('---\nname: x\n正文')).toBe('---\nname: x\n正文');
+    // CRLF empty header.
+    expect(stripSkillFrontmatter('---\r\n---\r\n正文')).toBe('正文');
+  });
+
+  it('P2-4: removes only standard unified-diff hunk headers, keeping prose @@ lines', () => {
+    expect(stripHunkHeaders('@@ -1,2 +1,2 @@ fn()\nkeep')).toBe('keep');
+    expect(stripHunkHeaders('@@ -1 +1 @@\nkeep')).toBe('keep');
+    // Prose that merely contains @@ is preserved.
+    expect(stripHunkHeaders('@@ 保留 @@\nkeep')).toBe('@@ 保留 @@\nkeep');
+  });
+
+  it('P2-5: labels versions by versionNumber or a neutral name, never v1 from baseSkillVersion', () => {
+    expect(formatSkillVersionLabel({ id: 'skv-1', versionNumber: 4 })).toBe('第 4 版');
+    expect(
+      formatSkillVersionLabel({ id: 'skv-1', baseSkillVersion: '1', contentHash: 'abcdef' }),
+    ).toBe('该版本');
+  });
+});
+
+describe('Issue #153 UX bug 3: effectiveEvolutionNodes', () => {
+  function graph(withVariant: boolean): GraphIR {
+    return {
+      graphId: 'g1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 's1',
+          nodeType: 'step',
+          label: '商品摘要整理',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: {
+            skillId: 'digest',
+            skillVersion: '1',
+            ...(withVariant
+              ? {
+                  variant: {
+                    baseSkillId: 'digest',
+                    baseSkillVersion: '1',
+                    variantId: 's1-v',
+                    skillMarkdown: '# 规则',
+                    scripts: {},
+                  },
+                }
+              : {}),
+          },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+      ],
+      edges: [],
+    } as unknown as GraphIR;
+  }
+
+  const applied: SkillEvolutionNodeState = {
+    applied: {
+      proposalId: 'prop-1',
+      variantId: 's1-v',
+      summary: '已自动优化',
+      previousVariant: { skillMarkdown: '', scripts: {} },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      origin: 'auto_evolution',
+    },
+  };
+
+  it('strips applied when the step restored the public default (no custom variant)', () => {
+    const result = effectiveEvolutionNodes({ s1: applied }, graph(false));
+    expect(result['s1']?.applied).toBeUndefined();
+  });
+
+  it('strips applied when the live version is not auto_evolution', () => {
+    const manualActive: SkillEvolutionNodeState = {
+      ...applied,
+      activeVersion: {
+        id: 'skv-2',
+        workspaceId: 'ws',
+        graphId: 'g1',
+        nodeId: 's1',
+        contentHash: 'h',
+        status: 'active',
+        origin: 'manual_edit',
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+    };
+    const result = effectiveEvolutionNodes({ s1: manualActive }, graph(true));
+    expect(result['s1']?.applied).toBeUndefined();
+  });
+
+  it('keeps applied when a custom variant is live on an auto_evolution version', () => {
+    const autoActive: SkillEvolutionNodeState = {
+      ...applied,
+      activeVersion: {
+        id: 'skv-3',
+        workspaceId: 'ws',
+        graphId: 'g1',
+        nodeId: 's1',
+        contentHash: 'h',
+        status: 'active',
+        origin: 'auto_evolution',
+        createdAt: '2026-01-03T00:00:00.000Z',
+      },
+    };
+    const result = effectiveEvolutionNodes({ s1: autoActive }, graph(true));
+    expect(result['s1']?.applied?.proposalId).toBe('prop-1');
   });
 });

@@ -23,6 +23,7 @@ import type {
   SkillVersionTrialMode,
   SkillVersionTrialView,
   SkillVersionView,
+  ListSkillVersionsResponse,
   GetSkillEvolutionStateResponse,
   GetSkillEvolutionRecordRequest,
   GetSkillEvolutionRecordResponse,
@@ -439,13 +440,6 @@ function unwrapSkillVersion(
   return value as SkillVersionView;
 }
 
-function unwrapSkillVersionList(
-  value: SkillVersionView[] | { versions?: SkillVersionView[] },
-): SkillVersionView[] {
-  if (Array.isArray(value)) return value;
-  return Array.isArray(value?.versions) ? value.versions : [];
-}
-
 function unwrapSkillVersionTrial(
   value: SkillVersionTrialView | { trial?: SkillVersionTrialView },
 ): SkillVersionTrialView {
@@ -462,16 +456,26 @@ function unwrapSkillVersionTrialList(
   return Array.isArray(value?.trials) ? value.trials : [];
 }
 
-/** List a node's immutable versions, newest first (`GET /workbench/evolution/versions`). */
+/** List a node's immutable versions, newest first (`GET /workbench/evolution/versions`).
+ *
+ * Issue #153: returns the full {@link ListSkillVersionsResponse} — `versions` plus the
+ * node-local `totalVersions` (independent of the limit) and the bounded `events[]` restore
+ * audit trail — so the 修改历史 timeline can show true numbers and restore history.
+ */
 export async function listSkillVersions(
   graphId: string,
   nodeId: string,
-): Promise<SkillVersionView[]> {
+): Promise<ListSkillVersionsResponse> {
   const query = new URLSearchParams({ graphId, nodeId });
   const result = await sendJson<
-    SkillVersionView[] | { versions?: SkillVersionView[] }
+    SkillVersionView[] | ListSkillVersionsResponse
   >(`${SKILL_EVOLUTION_ROUTES.versions}?${query.toString()}`, 'GET');
-  return unwrapSkillVersionList(result);
+  if (Array.isArray(result)) return { versions: result };
+  return {
+    versions: Array.isArray(result?.versions) ? result.versions : [],
+    ...(typeof result.totalVersions === 'number' ? { totalVersions: result.totalVersions } : {}),
+    ...(Array.isArray(result.events) ? { events: result.events } : {}),
+  };
 }
 
 /** Promote one immutable version to be the node's active version (`POST .../versions/:id/promote`). */

@@ -174,9 +174,9 @@ describe('Skill version API client (Issue 110)', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const versions = await listSkillVersions('g 1', 'n/1');
+    const versionsResponse = await listSkillVersions('g 1', 'n/1');
     const trials = await listSkillVersionTrials('g1', 'n1');
-    expect(versions.map((item) => item.id)).toEqual(['skv-1']);
+    expect(versionsResponse.versions.map((item) => item.id)).toEqual(['skv-1']);
     expect(trials.map((item) => item.id)).toEqual(['tr-1']);
     const calls = fetchMock.mock.calls as Array<[string, RequestInit]>;
     expect(calls.map(([url]) => url)).toEqual([
@@ -184,6 +184,24 @@ describe('Skill version API client (Issue 110)', () => {
       '/api/workbench/evolution/trials?graphId=g1&nodeId=n1',
     ]);
     expect(calls.map(([, init]) => init.method)).toEqual(['GET', 'GET']);
+  });
+
+  it('unwraps versions with totalVersions and restore events (Issue #152/#153)', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          versions: [{ id: 'skv-1', versionNumber: 3 }],
+          totalVersions: 50,
+          events: [{ id: 'evt-1', kind: 'rolled_back', createdAt: '2026-01-01T00:00:00.000Z', targetVersionNumber: 2 }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await listSkillVersions('g1', 'n1');
+    expect(result.versions.map((item) => item.id)).toEqual(['skv-1']);
+    expect(result.totalVersions).toBe(50);
+    expect(result.events?.[0]?.kind).toBe('rolled_back');
   });
 
   it('posts promote, retire, rollback and trial start to the locked routes', async () => {

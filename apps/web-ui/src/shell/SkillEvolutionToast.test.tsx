@@ -312,3 +312,46 @@ describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
     await unmount();
   });
 });
+
+describe('SkillEvolutionToast restored variant (Issue #153 UX bug 1)', () => {
+  it('shows a normal auto-dismissing success toast for a manual version restore', async () => {
+    vi.useFakeTimers();
+    const onClose = vi.fn();
+    const { container, unmount } = await mount(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="restored"
+        restoredVersionLabel="第 2 版"
+        onViewDiff={() => undefined}
+        onClose={onClose}
+      />,
+    );
+    expect(container.querySelector('[data-evolution-toast-variant="restored"]')).not.toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('已恢复至第 2 版');
+    expect(container.textContent).not.toContain('自动回滚');
+    expect(container.textContent).not.toContain('需确认');
+    expect(container.querySelector('[data-evolution-toast-action]')).toBeNull();
+
+    await act(async () => {
+      vi.advanceTimersByTime(EVOLUTION_TOAST_AUTO_DISMISS_MS);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await unmount();
+  });
+
+  it('names the shared default skill when restoring the base skill', () => {
+    const html = renderToStaticMarkup(
+      <SkillEvolutionToast
+        stepName="清洗商品数据"
+        variant="restored"
+        restoredVersionLabel="初始默认技能"
+        onViewDiff={() => undefined}
+        onClose={() => undefined}
+      />,
+    );
+    expect(html).toContain('已恢复为初始默认技能');
+    expect(html).not.toContain('自动回滚');
+    expect(html).not.toContain('需确认');
+  });
+});

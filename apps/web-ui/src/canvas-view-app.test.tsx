@@ -224,6 +224,19 @@ const h = vi.hoisted(() => {
     pendingAbsorbCount: 0,
     running: false,
   }));
+  const getSkillEvolutionState = vi.fn(async (_graphId: string) => ({
+    nodes: {} as Record<string, unknown>,
+  }));
+  const listSkillEvolutionRecords = vi.fn(async () => ({
+    records: [] as Array<Record<string, unknown>>,
+  }));
+  const listSkillVersions = vi.fn(async (_graphId: string, _nodeId: string) => ({
+    versions: [] as Array<Record<string, unknown>>,
+    totalVersions: 0,
+    events: [] as Array<Record<string, unknown>>,
+  }));
+  const rollbackSkillVersion = vi.fn(async (_request: Record<string, unknown>) => ({}));
+  const retireSkillVersion = vi.fn(async (_versionId: string, _request: Record<string, unknown>) => ({}));
   const submitItemApproval = vi.fn(async () => ({ ok: true }));
   const getRunGraph = vi.fn(async (_runId: string): Promise<unknown> => {
     throw new Error('no run graph in test');
@@ -276,6 +289,11 @@ const h = vi.hoisted(() => {
     getRunGraph,
     getNodeItems,
     getNodeEvolutionStatus,
+    getSkillEvolutionState,
+    listSkillEvolutionRecords,
+    listSkillVersions,
+    rollbackSkillVersion,
+    retireSkillVersion,
     submitItemApproval,
     issueBrowserLiveViewTicket,
     submitInterruptionDecision,
@@ -307,6 +325,11 @@ vi.mock('./api.js', async (importOriginal) => {
     getRunGraph: h.getRunGraph,
     getNodeItems: h.getNodeItems,
     getNodeEvolutionStatus: h.getNodeEvolutionStatus,
+    getSkillEvolutionState: h.getSkillEvolutionState,
+    listSkillEvolutionRecords: h.listSkillEvolutionRecords,
+    listSkillVersions: h.listSkillVersions,
+    rollbackSkillVersion: h.rollbackSkillVersion,
+    retireSkillVersion: h.retireSkillVersion,
     submitItemApproval: h.submitItemApproval,
     issueBrowserLiveViewTicket: h.issueBrowserLiveViewTicket,
     submitInterruptionDecision: h.submitInterruptionDecision,
@@ -316,7 +339,6 @@ vi.mock('./api.js', async (importOriginal) => {
     listBrowserProfiles: vi.fn(async () => ({ profiles: [] })),
     listDeliverables: vi.fn(async () => ({ deliverables: [] })),
     listActiveBuildJobs: vi.fn(async () => []),
-    getSkillEvolutionState: vi.fn(async () => ({ nodes: {} })),
     getWorkflowFrozenLists: vi.fn(async () => ({ lists: [] })),
     listBrowserAccounts: vi.fn(async () => ({ accounts: [] })),
     listEnvironmentVariables: vi.fn(async () => ({ variables: [] })),
@@ -530,6 +552,13 @@ beforeEach(() => {
       pendingAbsorbCount: 0,
       running: false,
     }));
+  h.getSkillEvolutionState.mockReset().mockResolvedValue({ nodes: {} });
+  h.listSkillEvolutionRecords.mockReset().mockResolvedValue({ records: [] });
+  h.listSkillVersions
+    .mockReset()
+    .mockResolvedValue({ versions: [], totalVersions: 0, events: [] });
+  h.rollbackSkillVersion.mockReset().mockResolvedValue({});
+  h.retireSkillVersion.mockReset().mockResolvedValue({});
   h.submitItemApproval.mockReset().mockResolvedValue({ ok: true });
   h.revision.value = 1;
   h.flags.canUndo = false;
@@ -1458,5 +1487,251 @@ describe('Issue #133 — concurrent item events refresh progress while the run s
     await flushTasks();
     await flushTasks();
     expect(container.textContent).toContain('进行中 0/2');
+  });
+});
+
+describe('Issue #153 restore UX — manual restore toast, drawer tab and card badge', () => {
+  const variantPackage = {
+    baseSkillId: 'digest',
+    baseSkillVersion: '1',
+    variantId: 's1-v',
+    skillMarkdown: '# 清洗规则\n\n过滤空标题商品。',
+    scripts: {},
+  };
+
+  function versionedStepGraph(withVariant: boolean): GraphIR {
+    return {
+      graphId: 'g1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 's1',
+          nodeType: 'step',
+          label: '清洗商品数据',
+          kind: 'skill',
+          executionTier: 'fast',
+          skillRef: {
+            skillId: 'digest',
+            skillVersion: '1',
+            ...(withVariant ? { variant: variantPackage } : {}),
+          },
+          inputs: [],
+          outputs: [],
+          config: {},
+          budget: { maxTokens: 1 },
+        },
+      ],
+      edges: [],
+    } as unknown as GraphIR;
+  }
+
+  function versionView(
+    id: string,
+    versionNumber: number,
+    status: 'active' | 'retired',
+  ): Record<string, unknown> {
+    return {
+      id,
+      workspaceId: 'ws',
+      graphId: 'g1',
+      nodeId: 's1',
+      contentHash: `hash-${id}`,
+      status,
+      origin: 'auto_evolution',
+      versionNumber,
+      summary: versionNumber === 2 ? '优化空标题过滤' : '合并重复商品条目',
+      createdAt: `2026-01-0${String(versionNumber)}T00:00:00.000Z`,
+      variant: {
+        ...variantPackage,
+        variantId: `${id}-variant`,
+        skillMarkdown: `# 第 ${String(versionNumber)} 版规则`,
+      },
+    };
+  }
+
+  function manualRollbackEvent(baselineVersionId?: string): Record<string, unknown> {
+    return {
+      id: 'evt-manual-rollback',
+      workspaceId: 'ws',
+      graphId: 'g1',
+      nodeId: 's1',
+      kind: 'rolled_back',
+      actor: 'manual',
+      versionId: 'skv-5',
+      ...(baselineVersionId === undefined ? {} : { baselineVersionId }),
+      detail: { reason: 'manual_rollback' },
+      createdAt: '2026-01-05T00:00:00.000Z',
+    };
+  }
+
+  function delayNextWorkbenchReload(graph: GraphIR): void {
+    h.getWorkbench.mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        graph,
+        blackboard: h.emptyBoard(),
+        positions: {},
+        revision: h.revision.value,
+        canUndo: false,
+        canRedo: false,
+      };
+    });
+  }
+
+  async function openHistoryTab(container: HTMLElement): Promise<void> {
+    const flowNode = container.querySelector('.react-flow__node[data-id="s1"]');
+    expect(flowNode).not.toBeNull();
+    await act(async () => {
+      flowNode!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushTasks();
+    const tab = container.querySelector<HTMLButtonElement>('[role="tab"][data-tab="versions"]');
+    expect(tab).not.toBeNull();
+    await click(tab!);
+    await flushTasks();
+    expect(container.querySelector('[data-step-modify-history]')).not.toBeNull();
+  }
+
+  it('keeps the 修改历史 tab and shows a light restored toast after 恢复到此版本', async () => {
+    const v2 = versionView('skv-2', 2, 'retired');
+    const v5 = versionView('skv-5', 5, 'active');
+    let rolledBack = false;
+    h.graphs.set('g1', versionedStepGraph(true));
+    h.getSkillEvolutionState.mockImplementation(async () => ({
+      nodes: {
+        s1: {
+          activeVersion: rolledBack ? v2 : v5,
+          versions: [v2, v5],
+          ...(rolledBack ? { lastRollback: manualRollbackEvent('skv-2') } : {}),
+        },
+      },
+    }));
+    h.listSkillVersions.mockImplementation(async () => ({
+      versions: [v2, v5],
+      totalVersions: 2,
+      events: rolledBack ? [manualRollbackEvent('skv-2')] : [],
+    }));
+    h.rollbackSkillVersion.mockImplementation(async () => {
+      rolledBack = true;
+      return v2;
+    });
+
+    const container = await mountApp();
+    await flushTasks();
+    await openHistoryTab(container);
+
+    await click(
+      container.querySelector<HTMLButtonElement>('[data-version-row-toggle="skv-2"]') ?? undefined,
+    );
+    await flushTasks();
+    await click(
+      container.querySelector<HTMLButtonElement>(
+        '[data-version-row="skv-2"] [data-version-action="rollback"]',
+      ) ?? undefined,
+    );
+    await flushTasks();
+
+    const dialog = container.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    const confirm = Array.from(dialog!.querySelectorAll('button')).find(
+      (candidate) => candidate.textContent?.trim() === '恢复到此版本',
+    );
+    expect(confirm).toBeDefined();
+    delayNextWorkbenchReload(h.graphs.get('g1')!);
+    await click(confirm);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    await flushTasks();
+
+    expect(h.rollbackSkillVersion).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector('[role="tab"][data-tab="versions"]')?.getAttribute('aria-selected'),
+    ).toBe('true');
+    expect(container.querySelector('[data-step-modify-history]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-toast-variant="rolled_back"]')).toBeNull();
+    const toast = container.querySelector('[data-evolution-toast-variant="restored"]');
+    expect(toast?.textContent).toContain('已恢复至第 2 版');
+  });
+
+  it('keeps the 修改历史 tab and shows 已恢复为初始默认技能 after 恢复为初始默认技能', async () => {
+    const v2 = versionView('skv-2', 2, 'retired');
+    const v5 = versionView('skv-5', 5, 'active');
+    let restoredBase = false;
+    h.graphs.set('g1', versionedStepGraph(true));
+    h.getSkillEvolutionState.mockImplementation(async () => ({
+      nodes: {
+        s1: {
+          ...(restoredBase ? {} : { activeVersion: v5 }),
+          versions: [v2, v5],
+          ...(restoredBase ? { lastRollback: manualRollbackEvent() } : {}),
+        },
+      },
+    }));
+    h.listSkillVersions.mockImplementation(async () => ({
+      versions: [v2, v5],
+      totalVersions: 2,
+      events: restoredBase ? [manualRollbackEvent()] : [],
+    }));
+    h.retireSkillVersion.mockImplementation(async () => {
+      restoredBase = true;
+      return v5;
+    });
+
+    const container = await mountApp();
+    await flushTasks();
+    await openHistoryTab(container);
+
+    await click(
+      container.querySelector<HTMLButtonElement>('[data-version-action="restore-base"]') ??
+        undefined,
+    );
+    await flushTasks();
+    const dialog = container.querySelector<HTMLElement>('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    const confirm = Array.from(dialog!.querySelectorAll('button')).find(
+      (candidate) => candidate.textContent?.trim() === '恢复',
+    );
+    expect(confirm).toBeDefined();
+    delayNextWorkbenchReload(versionedStepGraph(false));
+    await click(confirm);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    await flushTasks();
+
+    expect(h.retireSkillVersion).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector('[role="tab"][data-tab="versions"]')?.getAttribute('aria-selected'),
+    ).toBe('true');
+    expect(container.querySelector('[data-step-modify-history]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-toast-variant="rolled_back"]')).toBeNull();
+    const toast = container.querySelector('[data-evolution-toast-variant="restored"]');
+    expect(toast?.textContent).toContain('已恢复为初始默认技能');
+  });
+
+  it('hides the canvas applied badge when the step restored the public default skill', async () => {
+    h.graphs.set('g1', versionedStepGraph(false));
+    h.getSkillEvolutionState.mockResolvedValue({
+      nodes: {
+        s1: {
+          applied: {
+            proposalId: 'prop-1',
+            variantId: 's1-v',
+            summary: '自动优化摘要',
+            previousVariant: { skillMarkdown: '', scripts: {} },
+            createdAt: '2026-01-05T00:00:00.000Z',
+            origin: 'auto_evolution',
+          },
+        },
+      },
+    });
+
+    const container = await mountApp();
+    await flushTasks();
+
+    expect(container.querySelector('.react-flow__node[data-id="s1"]')).not.toBeNull();
+    expect(container.querySelector('[data-evolution-badge="applied"]')).toBeNull();
   });
 });

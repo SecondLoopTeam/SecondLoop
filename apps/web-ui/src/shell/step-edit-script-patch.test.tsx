@@ -66,20 +66,25 @@ function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 }
 
-const taskSummary = {
-  id: 't1',
-  graphId: 'g',
-  nodeId: NODE_ID,
-  status: 'ready',
-  round: 1,
-  baseRevision: TASK_BASE,
-  instruction: '要求输出每个视频的链接',
-  errorCode: null,
-  createdAt: 1000,
-  updatedAt: 2000,
-};
+let taskInstruction = '要求输出每个视频的链接';
+
+function taskSummary() {
+  return {
+    id: 't1',
+    graphId: 'g',
+    nodeId: NODE_ID,
+    status: 'ready',
+    round: 1,
+    baseRevision: TASK_BASE,
+    instruction: taskInstruction,
+    errorCode: null,
+    createdAt: 1000,
+    updatedAt: 2000,
+  };
+}
 
 beforeEach(() => {
+  taskInstruction = '要求输出每个视频的链接';
   FakeEventSource.instances = [];
   (globalThis as { EventSource?: unknown }).EventSource = FakeEventSource;
   mocks.mutateWorkbench.mockReset();
@@ -98,7 +103,7 @@ beforeEach(() => {
   const fetchMock = vi.fn(async (input: unknown, init?: { method?: string }) => {
     const url = typeof input === 'string' ? input : String((input as { url?: string }).url ?? input);
     const method = (init?.method ?? 'GET').toUpperCase();
-    if (method === 'GET' && url.includes('/step-edit-tasks?graphId=')) return jsonResponse([taskSummary]);
+    if (method === 'GET' && url.includes('/step-edit-tasks?graphId=')) return jsonResponse([taskSummary()]);
     if (method === 'POST' && /\/step-edit-tasks\/[^/]+\/finalize$/.test(url)) return jsonResponse({ ok: true });
     throw new Error(`unexpected fetch ${method} ${url}`);
   });
@@ -191,4 +196,69 @@ describe('useStepEditTaskStream — scriptsPatches pass-through (R2a P1-2)', () 
     expect(applyArgs.mutations).toEqual([]);
     expect(onApplied).toHaveBeenCalledTimes(1);
   });
+  async function applyWithDraftSummary(summary: string): Promise<unknown> {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <StepEditDrawer
+          graphId="g"
+          nodeId={NODE_ID}
+          nodeLabel="抓取主页视频点赞数"
+          open
+          baseRevision={TASK_BASE}
+          onClose={() => undefined}
+          onOpenNodeDetail={() => undefined}
+          onApplied={() => undefined}
+        />,
+      );
+    });
+    await settle();
+    const source = FakeEventSource.instances.at(-1);
+    await act(async () => {
+      source?.onopen?.();
+      source?.emit({
+        seq: 5,
+        ts: 1500,
+        taskId: 't1',
+        kind: 'draft_ready',
+        phase: 'ready',
+        payload: { mutations: [], summary, scriptsPatches: [SCRIPTS_PATCH] },
+      });
+    });
+    await settle();
+    const applyButton = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === '应用本次修改',
+    ) as HTMLButtonElement | undefined;
+    expect(applyButton).toBeDefined();
+    await act(async () => {
+      applyButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await settle();
+    const applyCall = mocks.mutateWorkbench.mock.calls.find(
+      (call) => (call[0] as { dryRun?: boolean }).dryRun === false,
+    );
+    expect(applyCall).toBeDefined();
+    return applyCall?.[0];
+  }
+
+  it('P1-6: prefers the AI summary as changeSummary when present', async () => {
+    const args = (await applyWithDraftSummary('调整了翻页兜底')) as { changeSummary?: string };
+    expect(args.changeSummary).toBe('调整了翻页兜底');
+  });
+
+  it('P1-6: falls back to the operator instructionText when the draft has no summary', async () => {
+    taskInstruction = '改用翻页兜底策略再试一次';
+    const args = (await applyWithDraftSummary('')) as { changeSummary?: string };
+    expect(args.changeSummary).toBe('改用翻页兜底策略再试一次');
+  });
+
+  it('P1-6: omits changeSummary when both summary and instructionText are empty', async () => {
+    taskInstruction = '';
+    const args = (await applyWithDraftSummary('')) as Record<string, unknown>;
+    expect('changeSummary' in args).toBe(false);
+  });
+
 });

@@ -116,14 +116,11 @@ function Harness(props: { onMarkRecordRead(recordId: string): Promise<void> }) {
         <SkillEvolutionRecordsDrawer
           records={[failedAttempt]}
           nodeStates={{ n1: nodeState }}
-          unreadCount={1}
           nodeLabel={() => '抓取视频点赞'}
           focusRecordId={focusRecordId}
-          onMarkAllRead={() => undefined}
           onMarkRecordRead={props.onMarkRecordRead}
           onAccept={() => undefined}
           onReject={() => undefined}
-          onRestore={() => undefined}
           onClose={() => setOpen(false)}
         />
       ) : null}
@@ -149,11 +146,12 @@ describe('Failed step card footer → records drawer (Issue #68 F2c P1-2)', () =
       viewReason?.click();
     });
     expect(container.querySelector('[data-skill-evolution-records-drawer="true"]')).not.toBeNull();
-    const row = container.querySelector('[data-evolution-record="sea:run-1:n1::1"]');
-    expect(row?.getAttribute('aria-current')).toBe('true');
+    // Failed attempts are not archived; the focused record renders independently in detail.
+    expect(container.querySelector('[data-evolution-record="sea:run-1:n1::1"]')).toBeNull();
     expect(container.querySelector('[data-evolution-detail-summary="true"]')?.textContent).toContain(
       '连续自动修复未解决，请人工介入检查',
     );
+    expect(container.querySelector('[data-evolution-attempt-detail="true"]')).not.toBeNull();
     expect(onMarkRecordRead).toHaveBeenCalledTimes(1);
     expect(onMarkRecordRead).toHaveBeenCalledWith('sea:run-1:n1::1');
     await act(async () => root.unmount());

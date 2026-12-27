@@ -56,7 +56,7 @@ describe('Issue #136 canvas chrome wiring', () => {
     expect(topBar).not.toContain('lg:overflow-hidden');
     expect(topBar).toContain('md:ml-auto md:w-auto md:flex-nowrap md:shrink');
     expect(topBar).toContain('min-w-0 flex-wrap items-center justify-end gap-1.5 overflow-x-auto');
-    expect(topBar).toMatch(/hidden min-\[1440px\]:inline">技能优化动态/u);
+    expect(topBar).toMatch(/hidden min-\[1440px\]:inline">优化建议/u);
     expect(topBar).toMatch(/hidden min-\[1440px\]:inline">\{props\.tidyLabel \?\? '整理画布'\}/u);
     expect(topBar).toContain('ariaLabel={`交付物清单，共 ${String(props.deliverableCount)} 个`}');
   });

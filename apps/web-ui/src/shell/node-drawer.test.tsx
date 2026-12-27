@@ -264,13 +264,22 @@ const artifact = (): ArtifactNode => graph().nodes.find((n) => n.id === 'art-1')
 const entry = (): ArtifactNode => graph().nodes.find((n) => n.id === 'entry') as ArtifactNode;
 
 describe('unified 400px drawer', () => {
-  it('renders a single 400px column with the three step tabs', () => {
+  it('renders a single 400px column with the four step tabs', () => {
     const html = render(step());
     expect(html).toContain('w-[400px]');
     expect(html).toContain('概览与运行');
     expect(html).toContain('设置与指令');
     expect(html).toContain('执行记录');
+    expect(html).toContain('修改历史');
     expect(html).toContain('data-node-drawer="true"');
+  });
+
+  it('keeps the version list out of the 设置与指令 tab and on 修改历史', () => {
+    const settingsHtml = render(step(), 'settings');
+    expect(settingsHtml).not.toContain('data-step-modify-history="true"');
+    expect(settingsHtml).not.toContain('停用当前生效版本');
+    const versionsHtml = render(step(), 'versions');
+    expect(versionsHtml).toContain('data-step-modify-history="true"');
   });
 
   it('shows no run-budget inputs anywhere in the step drawer', () => {

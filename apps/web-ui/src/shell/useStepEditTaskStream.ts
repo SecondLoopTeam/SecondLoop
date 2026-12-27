@@ -785,6 +785,12 @@ export function useStepEditTaskStream(
       setFinalizeError(null);
       setFinalizeTaskId(null);
       try {
+        // Issue #153: forward this AI change's summary (or the operator's original instruction)
+        // so the manual 「应用本次修改」 path records a real `skill_versions.summary`.
+        // `instructionText` is the drawer's live input; `baseView.instruction` starts from an
+        // empty seed and only echoes events, so it is empty for a fresh manual instruction.
+        const changeSummary =
+          baseView.summary.trim() !== '' ? baseView.summary.trim() : instructionText.trim();
         const response = (await mutateWorkbench({
           mutations,
           baseRevision: baseRevisionRef.current,
@@ -792,6 +798,7 @@ export function useStepEditTaskStream(
           dryRun: false,
           origin: 'agent',
           label: 'AI 修改步骤',
+          ...(changeSummary === '' ? {} : { changeSummary }),
           ...(scriptsPatches.length === 0 ? {} : { scriptsPatches }),
         })) as { applySummary?: SkillVariantApplySummary };
         const applySummary = response.applySummary;
@@ -834,7 +841,7 @@ export function useStepEditTaskStream(
         setBusy(false);
       }
     },
-    [taskId, baseView.mutations, baseView.scriptsPatches, graphId, basePath, token, notifyTaskStateChange, releaseLayoutHold],
+    [taskId, baseView.mutations, baseView.scriptsPatches, baseView.summary, instructionText, graphId, basePath, token, notifyTaskStateChange, releaseLayoutHold],
   );
 
   /** Issue #147 A4: retry settling a task whose draft is already applied. */
