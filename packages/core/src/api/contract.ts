@@ -344,6 +344,15 @@ export interface MutateWorkbenchRequest {
    * Kept alongside `mutations` (not inside them) so a script edit is not a graph mutation.
    */
   scriptsPatches?: ScriptsPatch[];
+  /**
+   * Issue #152: an optional human-readable summary of what this batch changes.
+   *
+   * When present it is sanitised (whitespace/control chars collapsed) and truncated to ≤ 300
+   * chars, then written to `skill_versions.summary` for every skill variant this batch registers
+   * — so the manual 「应用本次修改」 path (`auto_apply=false` via `/workbench/mutations`) records
+   * the same real AI summary as the automatic-apply path. Optional and backward compatible.
+   */
+  changeSummary?: string;
 }
 
 export interface MutateWorkbenchResponse {

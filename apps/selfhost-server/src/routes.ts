@@ -535,6 +535,7 @@ export function createApiRoutes(deps: Dependencies): Hono {
         ...(body.graphId === undefined ? {} : { graphId: body.graphId }),
         ...(body.origin === undefined ? {} : { origin: body.origin }),
         ...(body.scriptsPatches === undefined ? {} : { scriptsPatches: body.scriptsPatches }),
+        ...(body.changeSummary === undefined ? {} : { changeSummary: body.changeSummary }),
       });
       return c.json(result);
     } catch (error) {

@@ -808,6 +808,54 @@ export interface SkillVersionView {
   createdAt: string;
   activatedAt?: string;
   retiredAt?: string;
+  /**
+   * Issue #152: the immutable node-local ordinal of this version (1-based), computed over the
+   * whole node history in `(created_at asc, id asc)` order BEFORE any `limit`/`origin` filtering
+   * and independent of the mutable `status`, so it never drifts as a version is
+   * `candidate → active → retired`. Optional for backward compatibility with older fixtures.
+   */
+  versionNumber?: number;
+}
+
+/**
+ * Issue #152: one lightweight restore event surfaced on the node's version timeline.
+ *
+ * `rolled_back` means the node was restored to a historical version; `restored_base` means it
+ * fell back to the initial default public skill (`retireVersion(restoreBase: true)`). Both are
+ * zero-migration reuses of the append-only `skill_version_events` audit rows.
+ */
+export type SkillVersionRestoreEventKind = 'rolled_back' | 'restored_base';
+
+export interface SkillVersionRestoreEvent {
+  /** The underlying `skill_version_events.id` (stable, idempotent). */
+  id: string;
+  kind: SkillVersionRestoreEventKind;
+  /** When the restore was recorded (ISO timestamp). */
+  createdAt: string;
+  /** The version the node was restored TO (a historical version); absent for `restored_base`. */
+  targetVersionId?: string;
+  /** The full-history `(created_at asc, id asc)` ordinal of `targetVersionId`. */
+  targetVersionNumber?: number;
+  /** The version that was active before the restore (rolled back from / retired). */
+  sourceVersionId?: string;
+  /** The full-history ordinal of `sourceVersionId`. */
+  sourceVersionNumber?: number;
+  /** Who performed the restore, when recorded. */
+  actor?: 'auto' | 'manual';
+  /** The reason code recorded on the underlying event, when present. */
+  reason?: string;
+}
+
+/** `GET /workbench/evolution/versions?graphId=...&nodeId=...` response (Issue #152 additions). */
+export interface ListSkillVersionsResponse {
+  versions: SkillVersionView[];
+  /**
+   * The node's true total version count across its whole history, independent of `limit` and the
+   * optional `origin` filter. Accurate even when `origin` filtering leaves `versions` empty.
+   */
+  totalVersions?: number;
+  /** Bounded recent restore events (`rolled_back` / `restored_base`), newest first. */
+  events?: SkillVersionRestoreEvent[];
 }
 
 /**

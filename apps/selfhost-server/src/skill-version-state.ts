@@ -1,4 +1,5 @@
-import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, getTableColumns, inArray, ne, or, sql } from 'drizzle-orm';
+import { scrubAnyRunText } from '@secondloop/adapters-selfhost';
 import type { RepositoryDb } from '@secondloop/db';
 import {
   skillEvolutionProposals,
@@ -19,6 +20,7 @@ import {
   type SkillVersionEvent,
   type SkillVersionOrigin,
   type SkillVersionPointer,
+  type SkillVersionRestoreEvent,
   type SkillVersionScoreSummary,
   type SkillVersionStatus,
   type SkillVersionTrialView,
@@ -190,6 +192,48 @@ export function isOptionalVersionSchemaError(error: unknown): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #152: human-readable version summaries
+// ---------------------------------------------------------------------------
+
+/** Hard cap on a stored `skill_versions.summary`, in Unicode code points. */
+export const SKILL_VERSION_SUMMARY_MAX_CHARS = 300;
+
+/**
+ * Clean and safely truncate an operator/model-supplied change summary for
+ * `skill_versions.summary` (Issue #152).
+ *
+ * - Scrubs credentials first with the cross-run scrubber `scrubAnyRunText` (credential-shaped
+ *   patterns plus every active run's registered plaintext secrets). Scrubbing unconditionally
+ *   *before* truncation is load-bearing: a 20-char non-pattern secret sitting near the 300-char
+ *   boundary must be redacted whole, otherwise truncation would leave a 19-char prefix that no
+ *   later scrub can match. This is the single choke point that also covers the manual
+ *   `POST /workbench/mutations` `changeSummary` path, so no un-scrubbed text ever reaches the DB.
+ * - Collapses every run of whitespace (newlines, tabs, NBSP, ...) to one space and drops C0/C1
+ *   control characters, so a multi-line AI blurb becomes a single readable line.
+ * - Truncates to ≤ {@link SKILL_VERSION_SUMMARY_MAX_CHARS} code points (never splitting a
+ *   surrogate pair, unlike `String#slice`) instead of bytes, matching the ≤ 300 「字」 budget.
+ * - Returns `undefined` for an empty/whitespace-only input so the column keeps its `null`
+ *   fallback rather than storing an empty string.
+ */
+export function sanitizeSkillVersionSummary(
+  input: string | null | undefined,
+): string | undefined {
+  if (input === null || input === undefined) return undefined;
+  if (typeof input !== 'string') return undefined;
+  // Scrub first, then normalise whitespace / truncate, so the redaction marker cannot be split.
+  const scrubbed = scrubAnyRunText(input);
+  const cleaned = scrubbed
+    .replace(/[\u0000-\u001F\u007F-\u009F]/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (cleaned === '') return undefined;
+  const codePoints = Array.from(cleaned);
+  return codePoints.length > SKILL_VERSION_SUMMARY_MAX_CHARS
+    ? codePoints.slice(0, SKILL_VERSION_SUMMARY_MAX_CHARS).join('')
+    : cleaned;
+}
+
+// ---------------------------------------------------------------------------
 // View converters
 // ---------------------------------------------------------------------------
 
@@ -290,6 +334,13 @@ export async function loadSkillVersionRow(
   return rows[0] ?? null;
 }
 
+export type SkillVersionRowWithSeq = SkillVersionRow & {
+  /** Node-local, immutable 1-based ordinal in `(created_at asc, id asc)` order. */
+  versionNumber: number;
+  /** The node's true total version count, independent of `limit`/`origin`. */
+  totalVersions: number;
+};
+
 export async function listSkillVersionRows(
   db: RepositoryDb,
   params: {
@@ -300,18 +351,39 @@ export async function listSkillVersionRows(
     /** Issue #146: optional source filter for `GET /workbench/evolution/versions`. */
     origin?: SkillVersionOrigin;
   },
-): Promise<SkillVersionRow[]> {
-  const scope = [
-    eq(skillVersions.workspaceId, params.workspaceId),
-    eq(skillVersions.graphId, params.graphId),
-    eq(skillVersions.nodeId, params.nodeId),
-  ];
-  if (params.origin !== undefined) scope.push(eq(skillVersions.origin, params.origin));
-  return await db
-    .select()
+): Promise<SkillVersionRowWithSeq[]> {
+  // Issue #152: compute the immutable node-local ordinal `versionNumber` and the node total
+  // `totalVersions` with a window function OVER THE WHOLE NODE HISTORY — before `limit` and the
+  // `origin` filter are applied — and never keyed on the mutable `status`, so a version keeps its
+  // ordinal forever as it moves candidate → active → retired. Same-millisecond rows are broken
+  // deterministically by `id asc`. The outer query then applies the `origin` filter and `limit`.
+  const ranked = db
+    .select({
+      ...getTableColumns(skillVersions),
+      versionNumber: sql<number>`(row_number() over (partition by ${skillVersions.nodeId} order by ${skillVersions.createdAt} asc, ${skillVersions.id} asc))::int`.as(
+        'version_number',
+      ),
+      totalVersions: sql<number>`(count(*) over (partition by ${skillVersions.nodeId}))::int`.as(
+        'total_versions',
+      ),
+    })
     .from(skillVersions)
-    .where(and(...scope))
-    .orderBy(desc(skillVersions.createdAt), desc(skillVersions.id))
+    .where(
+      and(
+        eq(skillVersions.workspaceId, params.workspaceId),
+        eq(skillVersions.graphId, params.graphId),
+        eq(skillVersions.nodeId, params.nodeId),
+      ),
+    )
+    .as('ranked_skill_versions');
+
+  const filtered =
+    params.origin === undefined
+      ? db.select().from(ranked)
+      : db.select().from(ranked).where(eq(ranked.origin, params.origin));
+
+  return await filtered
+    .orderBy(desc(ranked.createdAt), desc(ranked.id))
     .limit(params.limit ?? 50);
 }
 
@@ -332,6 +404,146 @@ export type SkillVersionViewWithStats = SkillVersionView & {
   rollbackActor: 'auto' | 'manual' | null;
 };
 
+export interface SkillVersionsWithStatsResult {
+  versions: SkillVersionViewWithStats[];
+  /** The node's true total version count, independent of `limit`/`origin`. */
+  totalVersions: number;
+  /** Bounded recent restore events, newest first (Issue #152). */
+  events: SkillVersionRestoreEvent[];
+}
+
+/** Bound on the restore-event timeline returned with the versions list (Issue #152). */
+const SKILL_VERSION_RESTORE_EVENT_LIMIT = 20;
+
+async function countNodeVersions(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+): Promise<number> {
+  const rows = await db
+    .select({ count: sql<number>`(count(*))::int` })
+    .from(skillVersions)
+    .where(
+      and(
+        eq(skillVersions.workspaceId, params.workspaceId),
+        eq(skillVersions.graphId, params.graphId),
+        eq(skillVersions.nodeId, params.nodeId),
+      ),
+    );
+  return rows[0]?.count ?? 0;
+}
+
+/**
+ * Map the requested versions of a node to their immutable `(created_at asc, id asc)` ordinal.
+ *
+ * The window function still computes over the WHOLE node history (so an ordinal never depends on
+ * which rows we look up), but the outer `WHERE id = ANY(...)` only returns the handful of versions
+ * the restore timeline actually references instead of every version on the node (Issue #152).
+ */
+async function loadNodeVersionOrdinals(
+  db: RepositoryDb,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+  versionIds: readonly string[],
+): Promise<Map<string, number>> {
+  if (versionIds.length === 0) return new Map();
+  const ranked = db
+    .select({
+      id: skillVersions.id,
+      versionNumber:
+        sql<number>`(row_number() over (partition by ${skillVersions.nodeId} order by ${skillVersions.createdAt} asc, ${skillVersions.id} asc))::int`.as(
+          'version_number',
+        ),
+    })
+    .from(skillVersions)
+    .where(
+      and(
+        eq(skillVersions.workspaceId, params.workspaceId),
+        eq(skillVersions.graphId, params.graphId),
+        eq(skillVersions.nodeId, params.nodeId),
+      ),
+    )
+    .as('ranked_node_versions');
+  const rows = await db
+    .select()
+    .from(ranked)
+    .where(inArray(ranked.id, [...versionIds]));
+  return new Map(rows.map((row) => [row.id, row.versionNumber]));
+}
+
+/**
+ * Build the node's bounded restore timeline (Issue #152) from the append-only
+ * `skill_version_events`: `rolled_back` events map to `rolled_back`, and `retired` events whose
+ * `detail.restoreBase === true` map to `restored_base`. Newest first, capped at
+ * {@link SKILL_VERSION_RESTORE_EVENT_LIMIT}.
+ */
+async function listSkillVersionRestoreEvents(
+  deps: Dependencies,
+  params: { workspaceId: string; graphId: string; nodeId: string },
+): Promise<SkillVersionRestoreEvent[]> {
+  const eventRows = await deps.db
+    .select()
+    .from(skillVersionEvents)
+    .where(
+      and(
+        eq(skillVersionEvents.workspaceId, params.workspaceId),
+        eq(skillVersionEvents.graphId, params.graphId),
+        eq(skillVersionEvents.nodeId, params.nodeId),
+        or(
+          eq(skillVersionEvents.kind, 'rolled_back'),
+          and(
+            eq(skillVersionEvents.kind, 'retired'),
+            sql`${skillVersionEvents.detail} ->> 'restoreBase' = 'true'`,
+          ),
+        ),
+      ),
+    )
+    .orderBy(desc(skillVersionEvents.createdAt), desc(skillVersionEvents.id))
+    .limit(SKILL_VERSION_RESTORE_EVENT_LIMIT);
+  if (eventRows.length === 0) return [];
+  // Collect only the version ids the timeline references, then map their full-history ordinals.
+  const referencedIds = new Set<string>();
+  for (const event of eventRows) {
+    if (event.versionId !== null && event.versionId !== undefined) referencedIds.add(event.versionId);
+    if (event.kind !== 'retired' && event.baselineVersionId !== null && event.baselineVersionId !== undefined) {
+      referencedIds.add(event.baselineVersionId);
+    }
+  }
+  const ordinalById = await loadNodeVersionOrdinals(deps.db, params, [...referencedIds]);
+  return eventRows.map((event) => {
+    const detail = (event.detail ?? {}) as Record<string, unknown>;
+    const reason = typeof detail['reason'] === 'string' ? detail['reason'] : undefined;
+    const restoreBase = event.kind === 'retired';
+    const targetVersionId = restoreBase ? undefined : (event.baselineVersionId ?? undefined);
+    let sourceVersionId = event.versionId ?? undefined;
+    // Issue #152 review: restoring from the initial default (no previous active version) records
+    // the target as the event's `versionId`, which would surface as a misleading V2 → V2. When the
+    // source equals the target there is no distinct source, so omit both source fields.
+    if (
+      sourceVersionId !== undefined &&
+      targetVersionId !== undefined &&
+      sourceVersionId === targetVersionId
+    ) {
+      sourceVersionId = undefined;
+    }
+    const targetVersionNumber =
+      targetVersionId === undefined ? undefined : ordinalById.get(targetVersionId);
+    const sourceVersionNumber =
+      sourceVersionId === undefined ? undefined : ordinalById.get(sourceVersionId);
+    return {
+      id: event.id,
+      kind: restoreBase ? 'restored_base' : 'rolled_back',
+      createdAt: isoString(event.createdAt),
+      ...(targetVersionId === undefined ? {} : { targetVersionId }),
+      ...(targetVersionNumber === undefined ? {} : { targetVersionNumber }),
+      ...(sourceVersionId === undefined ? {} : { sourceVersionId }),
+      ...(sourceVersionNumber === undefined ? {} : { sourceVersionNumber }),
+      ...(event.actor === null || event.actor === undefined
+        ? {}
+        : { actor: event.actor === 'auto' ? ('auto' as const) : ('manual' as const) }),
+      ...(reason === undefined ? {} : { reason }),
+    };
+  });
+}
+
 export async function listSkillVersionsWithStats(
   deps: Dependencies,
   params: {
@@ -342,7 +554,7 @@ export async function listSkillVersionsWithStats(
     /** Issue #146: filter by source origin. */
     origin?: SkillVersionOrigin;
   },
-): Promise<SkillVersionViewWithStats[]> {
+): Promise<SkillVersionsWithStatsResult> {
   const workspaceId = params.workspaceId ?? deps.config.workspaceId;
   const rows = await listSkillVersionRows(deps.db, {
     workspaceId,
@@ -351,6 +563,16 @@ export async function listSkillVersionsWithStats(
     ...(params.limit === undefined ? {} : { limit: params.limit }),
     ...(params.origin === undefined ? {} : { origin: params.origin }),
   });
+  // The window count on each row already reflects the whole node; fall back to a count query when
+  // `origin` filtering left the page empty so `totalVersions` stays accurate.
+  const totalVersions =
+    rows.length > 0
+      ? rows[0]!.totalVersions
+      : await countNodeVersions(deps.db, {
+          workspaceId,
+          graphId: params.graphId,
+          nodeId: params.nodeId,
+        });
   const versionIds = rows.map((row) => row.id);
   const rollbackActorByVersion = new Map<string, 'auto' | 'manual'>();
   if (versionIds.length > 0) {
@@ -387,6 +609,7 @@ export async function listSkillVersionsWithStats(
     });
     out.push({
       ...toSkillVersionView(row),
+      versionNumber: row.versionNumber,
       rollbackActor:
         row.status === 'rolled_back' ? (rollbackActorByVersion.get(row.id) ?? null) : null,
       stats: {
@@ -412,7 +635,12 @@ export async function listSkillVersionsWithStats(
       },
     });
   }
-  return out;
+  const events = await listSkillVersionRestoreEvents(deps, {
+    workspaceId,
+    graphId: params.graphId,
+    nodeId: params.nodeId,
+  });
+  return { versions: out, totalVersions, events };
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,6 +1273,8 @@ export async function registerVersionCandidate(
   }
   const versionId = computeSkillVersionId(input.graphId, input.nodeId, contentHash);
   const now = input.now ?? new Date();
+  // Issue #152: always store a cleaned, ≤ 300 code point human summary (credentials scrubbed).
+  const summary = sanitizeSkillVersionSummary(input.summary);
   const inserted = await deps.db
     .insert(skillVersions)
     .values({
@@ -1058,7 +1288,7 @@ export async function registerVersionCandidate(
       skillId: input.skillId ?? node?.skillRef?.skillId ?? null,
       baseSkillVersion: input.baseSkillVersion ?? node?.skillRef?.skillVersion ?? null,
       variant,
-      summary: input.summary ?? null,
+      summary: summary ?? null,
       sourceProposalId: input.sourceProposalId ?? null,
       parentVersionId: input.parentVersionId ?? null,
       createdAt: now,
@@ -1079,7 +1309,7 @@ export async function registerVersionCandidate(
       kind: 'registered',
       detail: {
         contentHash,
-        ...(input.summary === undefined ? {} : { summary: input.summary }),
+        ...(summary === undefined ? {} : { summary }),
         ...(input.sourceProposalId === undefined
           ? {}
           : { sourceProposalId: input.sourceProposalId }),
@@ -1114,13 +1344,26 @@ export async function registerVersionCandidate(
     'manual_edit',
   ]);
   let finalRow = row;
-  if (
-    USER_ORIGINS.has(requestedOrigin) &&
+  const setOrigin = USER_ORIGINS.has(requestedOrigin) &&
     (row.origin === 'auto_evolution' || row.origin === 'observed_unattributed')
-  ) {
+    ? requestedOrigin
+    : undefined;
+  // Issue #152: a content-addressed reuse of a row whose summary is still empty adopts the newly
+  // supplied human summary (same content hash ⇒ the description still holds). The fill is done
+  // with an atomic SQL CASE so two concurrent reuses cannot race: only the request that finds the
+  // column still NULL/blank writes it, and a row that already carries a real summary keeps it. The
+  // origin reconcile stays an independent `set` field so the summary condition never gates it.
+  if (setOrigin !== undefined || summary !== undefined) {
     const updated = await deps.db
       .update(skillVersions)
-      .set({ origin: requestedOrigin })
+      .set({
+        ...(setOrigin === undefined ? {} : { origin: setOrigin }),
+        ...(summary === undefined
+          ? {}
+          : {
+              summary: sql`CASE WHEN ${skillVersions.summary} IS NULL OR btrim(${skillVersions.summary}) = '' THEN ${summary} ELSE ${skillVersions.summary} END`,
+            }),
+      })
       .where(eq(skillVersions.id, row.id))
       .returning();
     finalRow = updated[0] ?? row;
@@ -1925,7 +2168,10 @@ export async function retireVersion(
       );
   }
   await recordSkillVersionEventIdempotent(deps.db, {
-    id: `sve:retired:${row.graphId}:${row.nodeId}:${row.id}:${fallbackRow?.id ?? 'base'}`,
+    // Issue #152 review: include the pointer CAS epoch so a later `V2 → 默认 → V2 → 默认` writes a
+    // distinct `restored_base` event each time, while a retry of the SAME retire (same epoch, same
+    // resulting pointer) stays idempotent via `onConflictDoNothing`.
+    id: `sve:retired:${row.graphId}:${row.nodeId}:${row.id}:${fallbackRow?.id ?? 'base'}:epoch${cas.row.epoch}`,
     workspaceId,
     graphId: row.graphId,
     nodeId: row.nodeId,
@@ -2827,11 +3073,14 @@ export async function syncPointersToDraft(
     afterGraph: GraphIR;
     origin?: SkillVersionOrigin;
     now?: Date;
+    /** Issue #152: short human summary for any version this sync registers (undo/redo). */
+    summary?: string;
   },
 ): Promise<SkillVariantApplySummary[]> {
   const workspaceId = params.workspaceId ?? deps.config.workspaceId;
   const origin = params.origin ?? 'manual_edit';
   const now = params.now ?? new Date();
+  const summary = params.summary ?? '同步草稿指令';
   const summaries: SkillVariantApplySummary[] = [];
   const targets: Array<{ nodeId: string; contentHash: string; variant: SkillVariantPackage; node: StepNode }> = [];
   for (const afterNode of params.afterGraph.nodes) {
@@ -2874,6 +3123,7 @@ export async function syncPointersToDraft(
       node: target.node,
       origin,
       status: 'candidate',
+      summary,
       ...(prevActiveId === null ? {} : { parentVersionId: prevActiveId }),
       now,
     });
@@ -3153,6 +3403,7 @@ export async function healDivergedPointers(
       node,
       origin: 'manual_edit',
       status: 'candidate',
+      summary: '同步草稿指令',
       parentVersionId: pointer.activeVersionId,
       now,
     });

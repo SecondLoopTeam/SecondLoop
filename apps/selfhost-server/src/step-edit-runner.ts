@@ -56,6 +56,7 @@ import {
   readBrowserProfiles,
 } from './workbench-routes.js';
 import type { SkillEvolutionGateFailure } from './skill-evolve-guard.js';
+import { sanitizeSkillVersionSummary } from './skill-version-state.js';
 import type { Dependencies } from './deps.js';
 
 /**
@@ -1217,6 +1218,12 @@ export async function runStepEditJob(params: RunStepEditJobParams): Promise<void
             mutations: safeMutations,
             origin: 'agent',
             label: AUTO_APPLY_UNDO_LABEL,
+            // Issue #152: both the AI summary and the raw instruction can carry credentials, so
+            // scrub BOTH before sanitising; a blank/whitespace AI summary must fall back to the
+            // (also scrubbed) instruction rather than persisting an empty or sensitive blurb.
+            changeSummary:
+              sanitizeSkillVersionSummary(safeSummary) ??
+              sanitizeSkillVersionSummary(task.instruction),
             ...(safeScriptsPatches.length === 0 ? {} : { scriptsPatches: safeScriptsPatches }),
           });
         } catch (error: unknown) {

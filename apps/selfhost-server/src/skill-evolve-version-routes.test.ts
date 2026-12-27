@@ -625,11 +625,39 @@ describe('Issue #110 A3: version / trial routes', () => {
       );
       expect(versionsRes.status).toBe(200);
       const versionsBody = (await versionsRes.json()) as {
-        versions: Array<{ id: string; rollbackActor: 'auto' | 'manual' | null }>;
+        versions: Array<{
+          id: string;
+          rollbackActor: 'auto' | 'manual' | null;
+          versionNumber?: number;
+        }>;
+        totalVersions?: number;
+        events?: Array<{
+          kind: string;
+          targetVersionId?: string;
+          targetVersionNumber?: number;
+          sourceVersionId?: string;
+          sourceVersionNumber?: number;
+          actor?: string;
+          reason?: string;
+          createdAt?: string;
+        }>;
       };
       expect(versionsBody.versions.find((entry) => entry.id === v2Version.id)?.rollbackActor).toBe(
         'manual',
       );
+      // Issue #152: the response carries the node's true total, per-row immutable ordinals and
+      // the lightweight restore timeline.
+      expect(versionsBody.totalVersions).toBe(3);
+      expect(versionsBody.versions.find((entry) => entry.id === v1.id)?.versionNumber).toBe(1);
+      expect(versionsBody.versions.find((entry) => entry.id === v2Version.id)?.versionNumber).toBe(2);
+      const rolledBackEvent = versionsBody.events?.find((event) => event.kind === 'rolled_back');
+      expect(rolledBackEvent).toBeDefined();
+      expect(rolledBackEvent?.targetVersionId).toBe(v1.id);
+      expect(rolledBackEvent?.targetVersionNumber).toBe(1);
+      expect(rolledBackEvent?.sourceVersionId).toBe(v2Version.id);
+      expect(rolledBackEvent?.sourceVersionNumber).toBe(2);
+      expect(rolledBackEvent?.actor).toBe('manual');
+      expect(typeof rolledBackEvent?.createdAt).toBe('string');
 
       const staleEpoch = await h.app.request(
         request('POST', '/workbench/evolution/versions/rollback-to', {

@@ -2682,6 +2682,7 @@ export async function applyOrStageSkillEvolution(
       mutations: [mutation],
       label: 'skill evolution apply',
       variantOrigin: 'auto_evolution',
+      changeSummary: candidate.summary,
     });
     appliedRevision = applied.revision;
     const appliedNode = applied.graph.nodes.find(
