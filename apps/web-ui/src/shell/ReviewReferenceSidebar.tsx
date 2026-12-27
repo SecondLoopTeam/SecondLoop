@@ -18,6 +18,7 @@
  * `sharedSettings` (a secret shows `••••••••（敏感已隐藏）`), and this component renders the
  * string it is given verbatim.
  */
+import { useState } from 'react';
 import type { MediaKind } from '@secondloop/core';
 import { ArtifactPreview, describeNode } from '@secondloop/ui-canvas';
 import type { ArtifactPreviewView } from '@secondloop/ui-canvas';
@@ -66,6 +67,36 @@ function assetMetaLine(asset: SharedAssetView): string {
     (part) => part !== '',
   );
   return parts.join(' · ');
+}
+
+/**
+ * A one-press copy of a shared-setting value.
+ *
+ * The shared blackboard carries opaque tokens (`douyinAccount`, an external open id) that an
+ * operator needs to paste elsewhere; the copy affordance is the whole reason the long value
+ * may wrap instead of being clamped. Clipboard refusal is the browser's call and is a silent
+ * no-op, so the button never throws.
+ */
+function SharedSettingCopyButton({ value }: { value: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      data-copy-shared-setting="true"
+      aria-label={`复制 ${value}`}
+      onClick={() => {
+        if (typeof navigator === 'undefined') return;
+        const clipboard = navigator.clipboard;
+        if (clipboard === undefined) return;
+        void clipboard.writeText(value).catch(() => undefined);
+        setCopied(true);
+        globalThis.setTimeout(() => setCopied(false), 1200);
+      }}
+      className="shrink-0 rounded-[3px] bg-surface px-1 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken hover:text-text-primary"
+    >
+      {copied ? '已复制' : '复制'}
+    </button>
+  );
 }
 
 /**
@@ -146,9 +177,15 @@ export function ReviewReferenceSidebar(props: ReviewReferenceSidebarProps) {
                 <span className="shrink-0 font-body-sm text-body-sm text-text-secondary">
                   {entry.key}
                 </span>
-                <span className="text-right font-body-sm text-body-sm text-text-primary">
-                  {entry.value}
-                </span>
+                <div className="flex min-w-0 flex-1 items-start justify-end gap-2">
+                  <span
+                    data-shared-setting-value="true"
+                    className="min-w-0 break-all text-left font-body-sm text-body-sm text-text-primary"
+                  >
+                    {entry.value}
+                  </span>
+                  <SharedSettingCopyButton value={entry.value} />
+                </div>
               </div>
             ))
           )}

@@ -1,41 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
 import { Icon } from '../icons/Icon.js';
-import { ReviewModalShell } from './ReviewModalShell.js';
+import { ReviewSurfaceShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
-import {
-  ArtifactDiffView,
-  describeNode,
-  isObjectArray,
-  listBadge,
-  objectArrayCell,
-  objectArrayColumns,
-  objectBadge,
-  prettyJson,
-  setAtPath,
-  summarizeScalar,
-  validateJson,
-} from '@secondloop/ui-canvas';
-import type { ScalarType } from '@secondloop/ui-canvas';
+import { ArtifactDiffView, prettyJson, validateJson } from '@secondloop/ui-canvas';
+import { JsonContentPanel } from './artifact-review/JsonContentPanel.js';
+import { ReadOnlyNoticeBanner } from './artifact-review/ReadOnlyNoticeBanner.js';
+import { aiBaselineForMedia } from './artifact-review/ArtifactContentPanel.js';
 import { diffJsonText } from '../lib/textDiff.js';
+
+export { JSON_TABLE_PAGE_SIZE } from './artifact-review/JsonContentPanel.js';
 
 /**
  * The structured-JSON review.
  *
  * JSON is not "text that happens to have braces": the operator judges it field by field, so
- * the default body is a structure editor. Three shapes, each at its own surface:
+ * the default body is a structure editor. The field UI itself now lives in the shared
+ * `artifact-review/JsonContentPanel` (so Wave 2's multi-copy review reuses the exact same
+ * cells, tree and table); this modal keeps the tab state machine, the raw-text editor and the
+ * compare view around it.
  *
- * - top-level scalars are a card each with the input its type deserves;
- * - a uniform object array is a data table — every row drawn, columns from the ordered key
- *   union, a literal `null` italic and a missing field a weakened `—`, and no cell truncated;
- * - nested objects and non-uniform arrays are a collapsible tree with type/count badges,
- *   syntax colouring and editable leaves.
+ * The raw tab starts from `prettyJson` and refuses to save a body that does not parse; the
+ * compare tab pretty-prints both sides before diffing so a change is a readable line.
  *
- * Every edit goes through `setAtPath`, so the whole document is merged back together and the
- * save writes one JSON string through the same draft channel as text. The raw tab starts from
- * `prettyJson` and refuses to save a body that does not parse; the compare tab pretty-prints
- * both sides before diffing so a change is a readable line, not a single unreadable one-liner.
+ * `readOnly` turns the whole surface into a viewer: a read-only banner, the structure view
+ * without edit affordances, a read-only raw editor, and a footer with only 「关闭」. Leaving
+ * `readOnly` undefined keeps the previous editable behaviour exactly.
  */
 export interface JsonReviewModalProps {
   label: string;
@@ -68,6 +58,8 @@ export interface JsonReviewModalProps {
    * 「对比 / 恢复 AI 原稿」一律以此为守卫，不能只凭 `manual`。
    */
   hasAiOriginal?: boolean;
+  /** 只读查看：禁用所有编辑 / 保存 / 替换 / 恢复 / 采纳放行 / 驳回，仅允许查看与复制。 */
+  readOnly?: boolean;
 }
 
 type JsonTab = 'form' | 'raw' | 'compare';
@@ -78,36 +70,6 @@ const JSON_TABS: ReadonlyArray<{ id: JsonTab; label: string }> = [
   { id: 'raw', label: '原始文本' },
   { id: 'compare', label: '对比 AI 原稿' },
 ];
-
-/**
- * 结构化表格一次画出的行数。
- *
- * 200 行以内只有纵向滚动，全部行都在 DOM 里；超过就按这个常量分批展开——把 5000 行对象
- * 一次性铺成表格，滚动会卡到没法审。它同时是「全量行」与「分批」的唯一边界，不再散落在
- * 各处写成魔法数字。
- */
-export const JSON_TABLE_PAGE_SIZE = 200;
-
-const INPUT_CLASS =
-  'h-9 w-full rounded-lg border border-border bg-surface px-2.5 font-body-sm text-body-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
-
-/** 雨露均沾的小按钮（树/表格里的次级操作）。 */
-const QUIET_BUTTON_CLASS =
-  'h-6 shrink-0 rounded-[4px] border border-border bg-surface px-1.5 font-label-sm text-label-sm text-text-secondary hover:bg-surface-sunken';
-
-const SCALAR_INK: Record<ScalarType, string> = {
-  string: 'text-json-string',
-  number: 'text-json-number',
-  boolean: 'text-json-boolean',
-  null: 'text-json-null',
-};
-
-const TYPE_LABEL: Record<ScalarType, string> = {
-  string: '字符串',
-  number: '数字',
-  boolean: '布尔',
-  null: 'null',
-};
 
 /** 把 `aiOriginal` 归一成 JSON 值；优先用已解析的 json，否则尝试解析原稿文本。 */
 function resolveAiJson(original: { text?: string; json?: unknown } | null | undefined): {
@@ -126,9 +88,7 @@ function resolveAiJson(original: { text?: string; json?: unknown } | null | unde
   return { present: false, value: undefined };
 }
 
-type ParseResult =
-  | { ok: true; value: unknown }
-  | { ok: false; error: string };
+type ParseResult = { ok: true; value: unknown } | { ok: false; error: string };
 
 export function parseDraft(draft: string): ParseResult {
   try {
@@ -144,582 +104,16 @@ function formatDraft(text: string): string {
   return parsed.ok ? prettyJson(parsed.value) : text;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function scalarType(value: unknown): ScalarType {
-  if (typeof value === 'string') return 'string';
-  if (typeof value === 'number') return 'number';
-  if (typeof value === 'boolean') return 'boolean';
-  return 'null';
-}
-
-/** 树/展开状态用的稳定路径键。 */
-function pathKey(path: readonly (string | number)[]): string {
-  return JSON.stringify(path);
-}
-
-/** 收集全部容器路径（对象与数组），供「全部展开」使用。 */
-function collectContainerKeys(value: unknown, path: readonly (string | number)[]): string[] {
-  if (Array.isArray(value)) {
-    const keys = [pathKey(path)];
-    value.forEach((entry, index) => keys.push(...collectContainerKeys(entry, [...path, index])));
-    return keys;
-  }
-  if (isPlainObject(value)) {
-    const keys = [pathKey(path)];
-    for (const [key, entry] of Object.entries(value)) {
-      keys.push(...collectContainerKeys(entry, [...path, key]));
-    }
-    return keys;
-  }
-  return [];
-}
-
-/** 默认只展开顶层容器：深层节点留给操作者点开，避免一屏铺满。 */
-function defaultExpandedKeys(value: unknown): string[] {
-  if (isPlainObject(value)) {
-    const keys: string[] = [];
-    for (const [key, entry] of Object.entries(value)) {
-      if (isPlainObject(entry) || Array.isArray(entry)) keys.push(pathKey([key]));
-    }
-    return keys;
-  }
-  if (Array.isArray(value)) return [pathKey([])];
-  return [];
-}
-
-/** 类型角标，颜色走 `--sl-json-pill-*`。 */
-function TypePill({ children }: { children: string }) {
-  return (
-    <span className="shrink-0 rounded-[4px] border border-json-pill-border bg-json-pill-bg px-1 font-label-sm text-label-sm text-json-pill-ink">
-      {children}
-    </span>
-  );
-}
-
-interface ScalarEditorProps {
-  value: unknown;
-  onCommit(value: unknown): void;
-  onCancel(): void;
-}
-
-/**
- * 一个标量叶子的就地编辑器。
- *
- * 编辑器按值类型分派：字符串、数字与布尔各用自己的控件，`null` / 对象 / 数组用一个 JSON
- * 文本框（`null` 也只是一段合法 JSON）。长字符串与结构值用多行框，这样「查看完整内容」与
- * 「编辑」是同一个动作，不会像旧版那样把值截到 80 字。
- */
-function ScalarEditor(props: ScalarEditorProps) {
-  const value = props.value;
-  const type = scalarType(value);
-  const [text, setText] = useState(() =>
-    type === 'string'
-      ? (value as string)
-      : type === 'number' || type === 'boolean'
-        ? String(value)
-        : prettyJson(value),
-  );
-  const [error, setError] = useState<string | null>(null);
-
-  if (type === 'boolean') {
-    return (
-      <select
-        aria-label="编辑布尔值"
-        data-scalar-editor="boolean"
-        value={text}
-        onChange={(event) => {
-          setText(event.target.value);
-          props.onCommit(event.target.value === 'true');
-        }}
-        className="h-8 rounded-lg border border-border bg-surface px-2 font-body-sm text-body-sm text-text-primary"
-      >
-        <option value="true">是</option>
-        <option value="false">否</option>
-      </select>
-    );
-  }
-
-  const commit = (): void => {
-    if (type === 'string') {
-      props.onCommit(text);
-      return;
-    }
-    if (type === 'number') {
-      const next = Number(text);
-      if (text.trim() === '' || Number.isNaN(next)) {
-        setError('请输入数字');
-        return;
-      }
-      props.onCommit(next);
-      return;
-    }
-    // null / 对象 / 数组：按 JSON 字面量解析，非法就地把错误留在格子里。
-    const check = validateJson(text);
-    if (!check.ok) {
-      setError(check.error);
-      return;
-    }
-    props.onCommit(JSON.parse(text) as unknown);
-  };
-
-  const multiline =
-    type === 'null' || (type === 'string' && (value as string).length > 40);
-  const editorClass =
-    'w-full rounded-lg border border-border bg-surface px-2 py-1 font-mono-sm text-mono-sm text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15';
-
-  return (
-    <div className="flex min-w-0 flex-col gap-1" data-scalar-editor={type}>
-      {multiline ? (
-        <textarea
-          aria-label="编辑 JSON 值"
-          autoFocus
-          rows={2}
-          value={text}
-          onChange={(event) => {
-            setText(event.target.value);
-            setError(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.preventDefault();
-              props.onCancel();
-            } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-              event.preventDefault();
-              commit();
-            }
-          }}
-          className={editorClass}
-        />
-      ) : (
-        <input
-          aria-label="编辑值"
-          autoFocus
-          type={type === 'number' ? 'number' : 'text'}
-          value={text}
-          onChange={(event) => {
-            setText(event.target.value);
-            setError(null);
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              event.preventDefault();
-              commit();
-            } else if (event.key === 'Escape') {
-              event.preventDefault();
-              props.onCancel();
-            }
-          }}
-          className={editorClass}
-        />
-      )}
-      {error === null ? null : (
-        <span className="font-label-sm text-label-sm text-danger">{error}</span>
-      )}
-      <span className="flex items-center gap-1">
-        <button type="button" onClick={commit} className={QUIET_BUTTON_CLASS}>
-          确定
-        </button>
-        <button type="button" onClick={props.onCancel} className={QUIET_BUTTON_CLASS}>
-          取消
-        </button>
-      </span>
-    </div>
-  );
-}
-
-/** 树里的标量叶子：默认按类型着色显示，点一下就地编辑。 */
-function LeafScalar(props: { value: unknown; onCommit(value: unknown): void }) {
-  const [editing, setEditing] = useState(false);
-  if (editing) {
-    return (
-      <ScalarEditor
-        value={props.value}
-        onCommit={(next) => {
-          props.onCommit(next);
-          setEditing(false);
-        }}
-        onCancel={() => setEditing(false)}
-      />
-    );
-  }
-  const summary = summarizeScalar(props.value);
-  return (
-    <button
-      type="button"
-      data-json-edit-leaf="true"
-      data-scalar-type={summary.type}
-      onClick={() => setEditing(true)}
-      title="点击编辑"
-      className={`min-w-0 break-all text-left hover:underline ${SCALAR_INK[summary.type]} ${
-        summary.type === 'null' ? 'italic' : ''
-      }`}
-    >
-      {summary.text}
-    </button>
-  );
-}
-
-interface PathTreeProps {
-  name: string;
-  value: unknown;
-  path: readonly (string | number)[];
-  expanded: ReadonlySet<string>;
-  onToggle(path: readonly (string | number)[]): void;
-  onEdit(path: readonly (string | number)[], value: unknown): void;
-}
-
-/**
- * 嵌套对象 / 非均质数组的可折叠树。
- *
- * 结构与 `ui-canvas` 的 `JsonTreeView` 同一套规则（角标文案、标量着色、缺列 `—`），但这里
- * 多两件事：叶子可直接编辑，以及一次「全部展开 / 全部折叠」——审校要改值，而展示组件不该
- * 长编辑能力。
- */
-function PathTree(props: PathTreeProps) {
-  const shape = describeNode(props.value);
-  const key = pathKey(props.path);
-
-  if (shape.kind === 'scalar') {
-    return (
-      <div
-        className="flex items-baseline gap-1.5 py-0.5"
-        data-json-node="scalar"
-        data-json-path={key}
-      >
-        <span className="w-4 shrink-0" aria-hidden="true" />
-        <span className="shrink-0 text-json-key">{props.name}</span>
-        <TypePill>{TYPE_LABEL[shape.type]}</TypePill>
-        <LeafScalar value={props.value} onCommit={(next) => props.onEdit(props.path, next)} />
-      </div>
-    );
-  }
-
-  const open = props.expanded.has(key);
-  let children: ReactNode = null;
-  if (open) {
-    if (shape.kind === 'object') {
-      const entries = Object.entries(props.value as Record<string, unknown>);
-      children =
-        entries.length === 0 ? (
-          <p className="py-0.5 font-label-sm text-label-sm text-text-muted">空对象</p>
-        ) : (
-          entries.map(([childKey, child]) => (
-            <PathTree
-              key={childKey}
-              name={childKey}
-              value={child}
-              path={[...props.path, childKey]}
-              expanded={props.expanded}
-              onToggle={props.onToggle}
-              onEdit={props.onEdit}
-            />
-          ))
-        );
-    } else if (shape.entryCount === 0) {
-      children = <p className="py-0.5 font-label-sm text-label-sm text-text-muted">空列表</p>;
-    } else {
-      children = (props.value as unknown[]).map((child, index) => (
-        <PathTree
-          key={String(index)}
-          name={String(index)}
-          value={child}
-          path={[...props.path, index]}
-          expanded={props.expanded}
-          onToggle={props.onToggle}
-          onEdit={props.onEdit}
-        />
-      ));
-    }
-  }
-
-  return (
-    <div className="py-0.5" data-json-node={shape.kind} data-json-path={key}>
-      <div className="flex items-baseline gap-1.5">
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-label={`${open ? '折叠' : '展开'} ${props.name}`}
-          onClick={() => props.onToggle(props.path)}
-          className="w-4 shrink-0 rounded-[3px] text-center font-label-sm text-label-sm text-text-muted hover:bg-surface-sunken hover:text-text-primary"
-        >
-          {open ? '▾' : '▸'}
-        </button>
-        <span className="shrink-0 text-json-key">{props.name}</span>
-        <TypePill>
-          {shape.kind === 'object' ? objectBadge(shape.fieldCount) : listBadge(shape.entryCount)}
-        </TypePill>
-      </div>
-      {open && children !== null ? (
-        <div className="ml-2 border-l border-json-guide pl-3">{children}</div>
-      ) : null}
-    </div>
-  );
-}
-
-interface TableCellProps {
-  cell: unknown;
-  path: readonly (string | number)[];
-  onEdit(path: readonly (string | number)[], value: unknown): void;
-}
-
-/**
- * 一个表格单元格。
- *
- * 三种事实必须一眼可分：字段缺失（`objectArrayCell` 返回 `undefined`）画成弱化 `—`；字面
- * `null` 画成斜体 `null`；其余按标量类型着色。单元格只显示一行，完整内容放在 `title` 里，
- * 点开编辑器则直接看到全文——宽列不会被截成 80 字的谜语。缺列的 `—` 现在也可点击补上
- * 字段（P2-5），击入的键经 `setAtPath` 写回整份 JSON，不再是一个不可改的占位符。
- */
-function TableCell(props: TableCellProps) {
-  const [editing, setEditing] = useState(false);
-  const { cell } = props;
-
-  if (editing) {
-    return (
-      <ScalarEditor
-        value={cell}
-        onCommit={(next) => {
-          props.onEdit(props.path, next);
-          setEditing(false);
-        }}
-        onCancel={() => setEditing(false)}
-      />
-    );
-  }
-
-  if (cell === undefined) {
-    return (
-      <button
-        type="button"
-        data-json-missing="true"
-        data-json-cell-edit="true"
-        onClick={() => setEditing(true)}
-        title="字段缺失（点击补上）"
-        className="block w-full truncate text-left text-text-muted hover:underline"
-      >
-        —
-      </button>
-    );
-  }
-
-  if (cell === null) {
-    return (
-      <button
-        type="button"
-        data-json-null="true"
-        data-json-cell-edit="true"
-        onClick={() => setEditing(true)}
-        title="null（点击编辑）"
-        className="block w-full truncate text-left italic text-json-null"
-      >
-        null
-      </button>
-    );
-  }
-
-  if (typeof cell !== 'string' && typeof cell !== 'number' && typeof cell !== 'boolean') {
-    const full = prettyJson(cell);
-    return (
-      <button
-        type="button"
-        data-json-cell-edit="true"
-        onClick={() => setEditing(true)}
-        title={full}
-        className="block w-full truncate text-left text-json-key"
-      >
-        {full}
-      </button>
-    );
-  }
-
-  const summary = summarizeScalar(cell);
-  return (
-    <button
-      type="button"
-      data-json-cell-edit="true"
-      data-scalar-type={summary.type}
-      onClick={() => setEditing(true)}
-      title={summary.text}
-      className={`block w-full truncate text-left ${SCALAR_INK[summary.type]}`}
-    >
-      {summary.text}
-    </button>
-  );
-}
-
-interface ObjectArrayTableProps {
-  rows: readonly unknown[];
-  path: readonly (string | number)[];
-  onEdit(path: readonly (string | number)[], value: unknown): void;
-}
-
-/** 对象数组的结构化表格：列头取有序并集，纵向滚动 + 宽列横向滚动，超 200 行分批。 */
-function ObjectArrayTable(props: ObjectArrayTableProps) {
-  const columns = useMemo(() => objectArrayColumns(props.rows), [props.rows]);
-  const [visible, setVisible] = useState(JSON_TABLE_PAGE_SIZE);
-  const shown = props.rows.length <= visible ? props.rows : props.rows.slice(0, visible);
-  const remaining = props.rows.length - shown.length;
-
-  return (
-    <div data-json-table="true" data-json-row-count={props.rows.length} className="min-w-0">
-      <div className="max-h-[52vh] overflow-auto rounded-lg border border-table-border">
-        <table className="min-w-max border-collapse">
-          <thead className="sticky top-0 bg-table-header-bg">
-            <tr>
-              <th
-                scope="col"
-                className="border-b border-table-border px-2 py-1 text-left font-label-sm text-label-sm text-text-muted"
-              >
-                #
-              </th>
-              {columns.map((column) => (
-                <th
-                  key={column}
-                  scope="col"
-                  data-json-column={column}
-                  className="whitespace-nowrap border-b border-table-border px-2 py-1 text-left font-label-sm text-label-sm text-json-key"
-                >
-                  {column}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((row, index) => (
-              <tr
-                key={String(index)}
-                data-json-table-row={String(index)}
-                className="odd:bg-table-stripe hover:bg-table-row-hover"
-              >
-                <td className="border-b border-table-border px-2 py-1 align-top font-mono-sm text-mono-sm text-text-muted">
-                  {index}
-                </td>
-                {columns.map((column) => (
-                  <td
-                    key={column}
-                    className="max-w-[320px] border-b border-table-border px-2 py-1 align-top font-mono-sm text-mono-sm"
-                  >
-                    <TableCell
-                      cell={objectArrayCell(row, column)}
-                      path={[...props.path, index, column]}
-                      onEdit={props.onEdit}
-                    />
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {remaining > 0 ? (
-        <button
-          type="button"
-          data-json-load-more="true"
-          onClick={() => setVisible((previous) => previous + JSON_TABLE_PAGE_SIZE)}
-          className="mt-1 rounded-[4px] border border-border bg-surface px-1.5 py-0.5 font-label-sm text-label-sm text-accent hover:bg-surface-sunken"
-        >
-          加载更多（还有 {remaining} 行，共 {props.rows.length} 行）
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-/** 顶层标量字段：字段名 + 按类型分派的输入控件（保留旧的 string / number / boolean 分派）。 */
-function ScalarFieldCard(props: {
-  name: string;
-  value: string | number | boolean;
-  onChange(next: unknown): void;
-}) {
-  const { name, value } = props;
-  return (
-    <div className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3">
-      <div className="mb-1 font-label-sm text-label-sm text-text-secondary">{name}</div>
-      {typeof value === 'string' ? (
-        <input
-          type="text"
-          value={value}
-          data-json-field={name}
-          onChange={(event) => props.onChange(event.target.value)}
-          className={INPUT_CLASS}
-        />
-      ) : typeof value === 'number' ? (
-        <input
-          type="number"
-          value={value}
-          data-json-field={name}
-          onChange={(event) =>
-            props.onChange(event.target.value === '' ? 0 : Number(event.target.value))
-          }
-          className={INPUT_CLASS}
-        />
-      ) : (
-        <label className="inline-flex items-center gap-2 font-body-sm text-body-sm text-text-primary">
-          <input
-            type="checkbox"
-            checked={value}
-            data-json-field={name}
-            onChange={(event) => props.onChange(event.target.checked)}
-            className="h-4 w-4 rounded border-border text-accent focus:ring-accent/30"
-          />
-          {value ? '是' : '否'}
-        </label>
-      )}
-    </div>
-  );
-}
-
-/** 容器卡片：对象数组直接成表，其余容器成树。 */
-function ContainerSection(props: {
-  name: string;
-  value: unknown;
-  path: readonly (string | number)[];
-  expanded: ReadonlySet<string>;
-  onToggle(path: readonly (string | number)[]): void;
-  onEdit(path: readonly (string | number)[], value: unknown): void;
-}) {
-  if (isObjectArray(props.value)) {
-    const rows = props.value as unknown[];
-    return (
-      <div
-        className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3"
-        data-json-field-table={props.name}
-      >
-        <div className="mb-2 flex items-center gap-2">
-          <span className="font-label-sm text-label-sm text-text-secondary">{props.name}</span>
-          <TypePill>{listBadge(rows.length)}</TypePill>
-        </div>
-        <ObjectArrayTable rows={rows} path={props.path} onEdit={props.onEdit} />
-      </div>
-    );
-  }
-  return (
-    <div className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3">
-      <PathTree
-        name={props.name}
-        value={props.value}
-        path={props.path}
-        expanded={props.expanded}
-        onToggle={props.onToggle}
-        onEdit={props.onEdit}
-      />
-    </div>
-  );
-}
-
 export function JsonReviewModal(props: JsonReviewModalProps) {
+  const readOnly = props.readOnly === true;
+  // 只有拿到可成功解析的 JSON 原稿才算有效基线；未传/非法文本一律不出空壳对比页签。
+  // 有效旧原稿与 `aiOriginalLoading` 同传时不闪现加载态页签。
+  const hasBaseline = aiBaselineForMedia('json', props.aiOriginal) && props.aiOriginalLoading !== true;
   const [mode, setMode] = useState<'form' | 'raw'>('form');
   const [comparing, setComparing] = useState<boolean>(
-    () => props.initialTab === 'compare' && parseDraft(props.text).ok,
+    () => props.initialTab === 'compare' && hasBaseline && parseDraft(props.text).ok,
   );
   const [draft, setDraft] = useState(() => formatDraft(props.text));
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
-    const initial = parseDraft(props.text);
-    return new Set(initial.ok ? defaultExpandedKeys(initial.value) : []);
-  });
   const parsed = parseDraft(draft);
   // 效应里要读到「当前草稿是否合法」，但不能把它写进依赖（否则每次击键都会重放页签同步）。
   const draftValidRef = useRef(parsed.ok);
@@ -745,7 +139,12 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
       return;
     }
     if (props.initialTab === 'compare') {
-      setComparing(true);
+      if (hasBaseline) {
+        setComparing(true);
+      } else {
+        setComparing(false);
+        setMode('form');
+      }
     } else if (props.initialTab === 'readable') {
       setComparing(false);
       setMode('form');
@@ -753,18 +152,19 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
       setComparing(false);
       setMode('raw');
     }
-  }, [props.initialTab]);
+  }, [props.initialTab, hasBaseline]);
 
-  // 换了产物内容就重置展开状态：上一份 JSON 的路径与这一份无关。
+  // compare 请求但无有效基线：回退到字段表单，绝不摆空壳页签。
   useEffect(() => {
-    const next = parseDraft(props.text);
-    setExpanded(new Set(next.ok ? defaultExpandedKeys(next.value) : []));
-  }, [props.text, props.label]);
+    if (comparing && !hasBaseline) {
+      setComparing(false);
+      setMode('form');
+    }
+  }, [comparing, hasBaseline]);
 
   // 正文无法解析时唯一的可信界面是原始文本：字段表单页签不可能画出不存在的结构，
   // 所以降级时把状态机本身同步到「原始文本」（不只是由 parsed.ok 推导高亮），这样
-  // 操作者把非法原文改回合法时页签仍停在原文编辑，textarea 不会被卸载、焦点不丢
-  // （P2-9 / P2-10）。
+  // 操作者把非法原文改回合法时页签仍停在原文编辑，textarea 不会被卸载、焦点不丢。
   useEffect(() => {
     if (parsed.ok) return;
     setMode('raw');
@@ -806,9 +206,6 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
   const showForm = tab === 'form' && parsed.ok;
 
   const aiJson = resolveAiJson(props.aiOriginal);
-  // 是否展示「对比 AI 原稿」：显式非 human_relay（hasAiOriginal=false 且无基线）时隐藏。
-  const canCompare =
-    props.aiOriginalLoading === true || props.aiOriginal !== null && props.aiOriginal !== undefined || props.hasAiOriginal !== false;
   // 仅激活「对比」页签才计算差异；否则每次击键/复制都会全量重跑。
   const compareDiff = useMemo(() => {
     if (tab !== 'compare') return null;
@@ -818,28 +215,6 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
     // 双方先格式化再逐行 diff：嵌套字段的改动才读得出是哪一行变了。
     return diffJsonText(original.value, current.value);
   }, [tab, props.aiOriginal, draft]);
-
-  const editAt = (path: readonly (string | number)[], value: unknown): void => {
-    if (!parsed.ok) return;
-    setDraft(prettyJson(setAtPath(parsed.value, path, value)));
-  };
-
-  const togglePath = (path: readonly (string | number)[]): void => {
-    const key = pathKey(path);
-    setExpanded((previous) => {
-      const next = new Set(previous);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const rootValue = parsed.ok ? parsed.value : undefined;
-  const rootHasContainers =
-    parsed.ok &&
-    (Array.isArray(rootValue) ||
-      (isPlainObject(rootValue) &&
-        Object.values(rootValue).some((entry) => isPlainObject(entry) || Array.isArray(entry))));
 
   const commit = (): void => {
     if (!parsed.ok || !changed) return;
@@ -873,16 +248,11 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
     setDraft(formatDraft(props.text));
   };
 
-  const expandAll = (): void => {
-    setExpanded(new Set(parsed.ok ? collectContainerKeys(parsed.value, []) : []));
-  };
-  const collapseAll = (): void => setExpanded(new Set());
-
   return (
-    <ReviewModalShell
+    <ReviewSurfaceShell
       icon="data_object"
       title={props.label}
-      dirty={changed}
+      dirty={readOnly ? false : changed}
       onRequestClose={props.onClose}
       badges={
         <>
@@ -897,13 +267,21 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
               已手动改稿
             </span>
           ) : null}
+          {readOnly ? (
+            <span
+              data-json-readonly-badge="true"
+              className="inline-flex shrink-0 items-center rounded-lg bg-surface-sunken px-2 py-0.5 font-label-sm text-label-sm text-text-secondary"
+            >
+              只读
+            </span>
+          ) : null}
         </>
       }
       sourceLabel={props.sourceLabel}
       headerActions={
         <>
           <div className="inline-flex items-center rounded-lg border border-border/60 bg-surface-sunken p-0.5">
-            {(canCompare ? JSON_TABS : JSON_TABS.filter((item) => item.id !== 'compare')).map((item) => (
+            {(hasBaseline ? JSON_TABS : JSON_TABS.filter((item) => item.id !== 'compare')).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -920,7 +298,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
               </button>
             ))}
           </div>
-          {props.hasAiOriginal === true && (props.manual || changed) ? (
+          {!readOnly && props.hasAiOriginal === true && (props.manual || changed) ? (
             <button
               type="button"
               onClick={handleRestore}
@@ -934,6 +312,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
       }
       footer={
         <ReviewModalFooter
+          readOnly={readOnly}
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
@@ -953,16 +332,17 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
         />
       }
     >
-      <main data-json-active-tab={tab} className="flex h-full w-[65%] min-w-0 flex-col overflow-y-auto bg-surface px-12 py-9 select-text">
+      <main data-json-active-tab={tab} className="flex h-full w-[65%] min-w-0 flex-col overflow-y-auto bg-surface px-6 py-6 select-text">
+        {readOnly ? <ReadOnlyNoticeBanner /> : null}
         {props.previewError === undefined ? null : (
-          <div className="mb-space-md rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger">
+          <div className="mb-space-md rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger-ink">
             <p className="font-label-sm text-label-sm">预览读取失败</p>
             <p className="mt-0.5 leading-snug">{props.previewError}</p>
             {props.onRetryPreview === undefined ? null : (
               <button
                 type="button"
                 onClick={props.onRetryPreview}
-                className="mt-1.5 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+                className="mt-1.5 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
               >
                 重试
               </button>
@@ -980,7 +360,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
           </div>
         )}
 
-        {tab === 'compare' && canCompare ? (
+        {tab === 'compare' && hasBaseline ? (
           <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col">
             {props.aiOriginalLoading === true ? (
               <div
@@ -1017,112 +397,37 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
             ) : null}
           </div>
         ) : showForm ? (
-          <div className="mx-auto w-full max-w-[720px] space-y-space-sm">
-            {rootHasContainers ? (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="font-label-sm text-label-sm text-text-secondary">
-                  直接改字段与表格单元格，保存时写回整份 JSON。
-                </p>
-                <div className="inline-flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-json-expand-all="true"
-                    onClick={expandAll}
-                    className={QUIET_BUTTON_CLASS}
-                  >
-                    全部展开
-                  </button>
-                  <button
-                    type="button"
-                    data-json-collapse-all="true"
-                    onClick={collapseAll}
-                    className={QUIET_BUTTON_CLASS}
-                  >
-                    全部折叠
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            {isPlainObject(rootValue) ? (
-              Object.entries(rootValue).length === 0 ? (
-                <p className="font-body-sm text-body-sm text-text-muted">这个 JSON 没有字段。</p>
-              ) : (
-                Object.entries(rootValue).map(([key, field]) => {
-                  if (
-                    typeof field === 'string' ||
-                    typeof field === 'number' ||
-                    typeof field === 'boolean'
-                  ) {
-                    return (
-                      <ScalarFieldCard
-                        key={key}
-                        name={key}
-                        value={field}
-                        onChange={(next) => editAt([key], next)}
-                      />
-                    );
-                  }
-                  return (
-                    <ContainerSection
-                      key={key}
-                      name={key}
-                      value={field}
-                      path={[key]}
-                      expanded={expanded}
-                      onToggle={togglePath}
-                      onEdit={editAt}
-                    />
-                  );
-                })
-              )
-            ) : Array.isArray(rootValue) ? (
-              isObjectArray(rootValue) ? (
-                <div className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3">
-                  <ObjectArrayTable rows={rootValue} path={[]} onEdit={editAt} />
-                </div>
-              ) : (
-                <div className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3">
-                  <PathTree
-                    name="根节点"
-                    value={rootValue}
-                    path={[]}
-                    expanded={expanded}
-                    onToggle={togglePath}
-                    onEdit={editAt}
-                  />
-                </div>
-              )
-            ) : (
-              <div className="rounded-xl border border-border/80 bg-surface-sunken/50 p-3">
-                <div className="mb-1 font-label-sm text-label-sm text-text-secondary">根节点</div>
-                <LeafScalar value={rootValue} onCommit={(next) => editAt([], next)} />
-              </div>
-            )}
-          </div>
+          <JsonContentPanel
+            value={parsed.ok ? parsed.value : undefined}
+            readOnly={readOnly}
+            resetKey={`${props.label}\u0000${props.text}`}
+            onChange={(next) => setDraft(prettyJson(next))}
+          />
         ) : (
           <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="font-label-sm text-label-sm text-text-secondary">
                 原始文本按 2 空格缩进显示；非法 JSON 会就地报错并禁止保存。
               </p>
-              <button
-                type="button"
-                data-json-format="true"
-                disabled={!parsed.ok}
-                onClick={() => {
-                  const current = parseDraft(draft);
-                  if (current.ok) setDraft(prettyJson(current.value));
-                }}
-                className="h-7 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
-              >
-                格式化
-              </button>
+              {readOnly ? null : (
+                <button
+                  type="button"
+                  data-json-format="true"
+                  disabled={!parsed.ok}
+                  onClick={() => {
+                    const current = parseDraft(draft);
+                    if (current.ok) setDraft(prettyJson(current.value));
+                  }}
+                  className="h-7 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
+                >
+                  格式化
+                </button>
+              )}
             </div>
             {validation.ok ? null : (
               <p
                 data-json-raw-error="true"
-                className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger"
+                className="rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
               >
                 {validation.error}
               </p>
@@ -1130,6 +435,7 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
             <textarea
               aria-label="原始 JSON 文本"
               data-json-raw-editor="true"
+              readOnly={readOnly}
               value={draft}
               spellCheck={false}
               onChange={(event) => setDraft(event.target.value)}
@@ -1144,6 +450,6 @@ export function JsonReviewModal(props: JsonReviewModalProps) {
         sharedSettings={props.sharedSettings}
         {...(props.sharedAssets === undefined ? {} : { sharedAssets: props.sharedAssets })}
       />
-    </ReviewModalShell>
+    </ReviewSurfaceShell>
   );
 }

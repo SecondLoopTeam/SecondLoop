@@ -392,3 +392,47 @@ describe('对比 AI 原稿页签', () => {
     expect(container.textContent).toContain('暂无改动');
   });
 });
+describe('只读审校（readOnly，Issue #168）', () => {
+  it('readOnly={true} 展示统一只读横幅，并禁用编辑与全部写/审控件', () => {
+    const { container, handlers } = mount({
+      text: JSON.stringify({ items: [{ title: 'a' }] }),
+      readOnly: true,
+      waitingApproval: true,
+    });
+    // 统一只读横幅 + 头部只读徽标。
+    expect(container.querySelector('[data-read-only-notice="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-json-readonly-badge="true"]')).not.toBeNull();
+    // 结构视图不再有可编辑单元格。
+    expect(container.querySelector('[data-json-cell-edit]')).toBeNull();
+    // 底栏只剩「关闭」：没有采纳放行 / 保存修改并放行 / 打回重做。
+    expect(buttonByText(container, '采纳放行')).toBeUndefined();
+    expect(buttonByText(container, '保存修改并放行')).toBeUndefined();
+    expect(buttonByText(container, '打回重做')).toBeUndefined();
+    expect(buttonByText(container, '关闭')).toBeDefined();
+    expect(handlers.onApprove).not.toHaveBeenCalled();
+    expect(handlers.onSaveOnly).not.toHaveBeenCalled();
+  });
+
+  it('readOnly={true} 时原始文本编辑器不可改、且没有格式化按钮', () => {
+    const { container } = mount({
+      text: JSON.stringify({ a: 1 }),
+      initialTab: 'raw',
+      readOnly: true,
+    });
+    const editor = container.querySelector('[data-json-raw-editor]') as HTMLTextAreaElement;
+    expect(editor.readOnly).toBe(true);
+    expect(container.querySelector('[data-json-format]')).toBeNull();
+  });
+
+  it('readOnly={undefined} 与既有可编辑行为 100% 等价', () => {
+    const { container } = mount({
+      text: JSON.stringify({ items: [{ title: 'a' }] }),
+      waitingApproval: true,
+    });
+    expect(container.querySelector('[data-read-only-notice="true"]')).toBeNull();
+    expect(container.querySelector('[data-json-readonly-badge="true"]')).toBeNull();
+    expect(container.querySelector('[data-json-cell-edit]')).not.toBeNull();
+    expect(buttonByText(container, '采纳放行')).toBeDefined();
+    expect(buttonByText(container, '打回重做')).toBeDefined();
+  });
+});

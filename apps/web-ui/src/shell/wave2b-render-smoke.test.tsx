@@ -226,7 +226,7 @@ describe('Wave 2B browser login renders', () => {
 describe('FileReviewModal frames only safe PDFs (F-01)', () => {
   const base = {
     label: '报告',
-    url: 'https://x/storage/object',
+    url: '/storage/object',
     fileName: 'report.pdf',
     sizeLabel: '1.0 MB',
     manual: false,
@@ -260,6 +260,28 @@ describe('FileReviewModal frames only safe PDFs (F-01)', () => {
     );
     expect(markup).not.toContain('<iframe');
     expect(markup).not.toContain('javascript:alert(1)');
+  });
+
+  it('never frames a cross-origin PDF, nor a text/html upload named a.pdf', () => {
+    const offsite = renderToStaticMarkup(
+      <FileReviewModal {...base} url="https://evil.example.com/a.pdf" mimeType="application/pdf" />,
+    );
+    expect(offsite).not.toContain('<iframe');
+    expect(offsite).toContain('下载文件');
+
+    const htmlNamedPdf = renderToStaticMarkup(
+      <FileReviewModal {...base} fileName="a.pdf" mimeType="text/html" />,
+    );
+    expect(htmlNamedPdf).not.toContain('<iframe');
+  });
+
+  it('rejects a tab-straddled protocol-relative and a plain protocol-relative URL', () => {
+    for (const url of ['/\t/evil.example/a.pdf', '//evil.example/a.pdf', '/\\evil.example/a.pdf']) {
+      const markup = renderToStaticMarkup(
+        <FileReviewModal {...base} url={url} mimeType="application/pdf" />,
+      );
+      expect(markup).not.toContain('<iframe');
+    }
   });
 });
 

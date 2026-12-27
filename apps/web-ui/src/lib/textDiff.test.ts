@@ -191,9 +191,12 @@ function jsonModalProps(over: Record<string, unknown> = {}): Record<string, unkn
 }
 
 describe('文本审校弹窗的三个页签', () => {
-  it('默认渲染可读排版 / 原文编辑 / 对比 AI 原稿三个页签', () => {
+  it('有有效 AI 原稿基线时渲染可读排版 / 原文编辑 / 对比 AI 原稿三个页签', () => {
     const markup = renderToStaticMarkup(
-      React.createElement(TextReviewModal, textModalProps() as never),
+      React.createElement(
+        TextReviewModal,
+        textModalProps({ aiOriginal: { text: 'AI 原稿内容' } }) as never,
+      ),
     );
     expect(markup).toContain('可读排版');
     expect(markup).toContain('原文编辑');
@@ -212,18 +215,24 @@ describe('文本审校弹窗的三个页签', () => {
     expect(markup).toContain('AI 原稿内容');
   });
 
-  it('无 AI 原稿时对比页签显示中文空态', () => {
+  it('无 AI 原稿时不渲染对比页签，并回退展示正常正文', () => {
     const markup = renderToStaticMarkup(
       React.createElement(TextReviewModal, textModalProps({ initialTab: 'compare', aiOriginal: null }) as never),
     );
-    expect(markup).toContain('该产物无 AI 原稿，暂无对比内容');
+    // Spec #168：无基线绝不摆空壳对比页签，而是回退到可读正文。
+    expect(markup).not.toContain('对比 AI 原稿');
+    expect(markup).not.toContain('该产物无 AI 原稿，暂无对比内容');
+    expect(markup).toContain('我的修改内容');
   });
 });
 
 describe('JSON 审校弹窗的三个页签', () => {
-  it('默认渲染字段表单 / 原始文本 / 对比 AI 原稿三个页签', () => {
+  it('有有效 AI 原稿基线时渲染字段表单 / 原始文本 / 对比 AI 原稿三个页签', () => {
     const markup = renderToStaticMarkup(
-      React.createElement(JsonReviewModal, jsonModalProps() as never),
+      React.createElement(
+        JsonReviewModal,
+        jsonModalProps({ aiOriginal: { json: { a: 1 } } }) as never,
+      ),
     );
     expect(markup).toContain('字段表单');
     expect(markup).toContain('原始文本');
@@ -240,11 +249,13 @@ describe('JSON 审校弹窗的三个页签', () => {
     expect(markup).toContain('共修改 1 处');
   });
 
-  it('无 AI 原稿时对比页签显示中文空态', () => {
+  it('无 AI 原稿时不渲染对比页签，并回退到字段表单', () => {
     const markup = renderToStaticMarkup(
       React.createElement(JsonReviewModal, jsonModalProps({ initialTab: 'compare', aiOriginal: null }) as never),
     );
-    expect(markup).toContain('该产物无 AI 原稿，暂无对比内容');
+    expect(markup).not.toContain('对比 AI 原稿');
+    expect(markup).not.toContain('该产物无 AI 原稿，暂无对比内容');
+    expect(markup).toContain('字段表单');
   });
 });
 

@@ -136,3 +136,22 @@ describe('ReviewReferenceSidebar upstream bodies (WP-C2)', () => {
     expect(source).not.toContain('function UpstreamBody');
   });
 });
+
+describe('共享设定长值折行可复制（Issue #168）', () => {
+  it('douyinAccount 等长参数完整折行（min-w-0 break-all）并提供复制按钮', () => {
+    const longAccount = `MS4wLjABAAAA_${'x'.repeat(120)}`;
+    const html = renderToStaticMarkup(
+      <ReviewReferenceSidebar
+        upstream={[]}
+        sharedSettings={[{ key: 'douyinAccount', value: longAccount }]}
+      />,
+    );
+    // 完整值没有被 overflow-hidden 静默裁切：整串都出现在 HTML 中。
+    expect(html).toContain(longAccount);
+    // 长值折行而不溢出：min-w-0 + break-all 加在值容器上。
+    expect(html).toContain('break-all');
+    expect(html).toContain('min-w-0');
+    // 一键复制按钮存在。
+    expect(html).toContain('data-copy-shared-setting="true"');
+  });
+});

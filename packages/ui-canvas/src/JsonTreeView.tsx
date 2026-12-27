@@ -81,6 +81,69 @@ function ScalarValue({ value }: { value: unknown }) {
   );
 }
 
+/**
+ * Roughly how much scalar text fits in three lines of the tree's monospace label.
+ *
+ * The tree wraps long values instead of clipping them, but a value spanning a screenful still
+ * needs a way to stay out of the way; three lines is the preview height the product settles on.
+ * jsdom cannot measure line height, so the fold is driven by a character/newline count — enough
+ * to assert the expand/collapse toggle deterministically without a layout pass.
+ */
+const LONG_SCALAR_CHARS = 120;
+const LONG_SCALAR_LINES = 3;
+
+/** Whether a scalar should render a 展开 / 收起 toggle instead of a bare wrapped value. */
+function isLongScalarText(text: string): boolean {
+  return text.length > LONG_SCALAR_CHARS || text.split('\n').length > LONG_SCALAR_LINES;
+}
+
+/** A URL has no spaces to wrap on, so it needs `break-all` rather than `break-words`. */
+function looksLikeUrl(value: unknown): boolean {
+  return typeof value === 'string' && /^(?:https?:\/\/|www\.)/i.test(value);
+}
+
+/**
+ * A scalar leaf: the JSON text wrapped naturally (never clipped with `truncate`), with a
+ * line-clamped preview and a 展开 / 收起 toggle once it runs past roughly three lines.
+ *
+ * The full, untruncated text is always in the DOM — the clamp is purely visual — so the copy
+ * button keeps handing over the original value no matter which state the leaf is in.
+ */
+function ScalarLeaf(props: { value: unknown; path: string }) {
+  const { value, path } = props;
+  const text = summarizeScalar(value).text;
+  const long = isLongScalarText(text);
+  const [expanded, setExpanded] = useState(false);
+  const wrapClass = looksLikeUrl(value) ? 'break-all' : 'break-words';
+  return (
+    <span className="flex min-w-0 flex-1 flex-col">
+      <span
+        className={`min-w-0 ${wrapClass} ${long && !expanded ? 'line-clamp-3' : ''}`.trim()}
+        data-json-value="true"
+        data-json-overflow={long ? (expanded ? 'expanded' : 'collapsed') : undefined}
+        title={text}
+      >
+        <ScalarValue value={value} />
+      </span>
+      {long ? (
+        <button
+          type="button"
+          aria-label={`${expanded ? '收起' : '展开'} ${path}`}
+          aria-expanded={expanded}
+          data-json-scalar-toggle="true"
+          className="mt-0.5 self-start rounded-[3px] px-1 font-label-sm text-label-sm text-accent hover:bg-surface-sunken"
+          onClick={(event) => {
+            event.stopPropagation();
+            setExpanded((previous) => !previous);
+          }}
+        >
+          {expanded ? '收起' : '展开'}
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 /** The per-node copy button, pinned to the right so it never splits a value. */
 function CopyButton(props: {
   label: string;
@@ -126,7 +189,14 @@ function JsonBranch(props: BranchProps) {
   const container = shape.kind === 'object' || shape.kind === 'array';
   const [open, setOpen] = useState(defaultOpen);
   const [visible, setVisible] = useState(ARRAY_PAGE_SIZE);
-  const copyText = shape.kind === 'scalar' ? summarizeScalar(value).text : prettyJson(value);
+  // Copy the raw value: a string leaf hands over its unquoted text (matching the modal tree and
+  // the issue's 「一键复制原文」), while numbers/booleans/null keep their JSON representation.
+  const copyText =
+    shape.kind === 'scalar'
+      ? typeof value === 'string'
+        ? value
+        : summarizeScalar(value).text
+      : prettyJson(value);
 
   const toggle = container ? (
     <button
@@ -198,15 +268,7 @@ function JsonBranch(props: BranchProps) {
         {toggle}
         <span className={nameClass}>{name}</span>
         <TypePill>{nodePill(shape)}</TypePill>
-        {shape.kind === 'scalar' ? (
-          <span
-            className="min-w-0 flex-1 truncate"
-            data-json-value="true"
-            title={summarizeScalar(value).text}
-          >
-            <ScalarValue value={value} />
-          </span>
-        ) : null}
+        {shape.kind === 'scalar' ? <ScalarLeaf value={value} path={path} /> : null}
         <CopyButton
           label={path}
           text={copyText}

@@ -4,7 +4,10 @@ import { Icon } from '../icons/Icon.js';
 import { ReviewModalShell } from './ReviewModalShell.js';
 import { ReviewModalFooter } from './ReviewModalFooter.js';
 import { ReviewReferenceSidebar } from './ReviewReferenceSidebar.js';
-import { ArtifactDiffView, MarkdownProse } from '@secondloop/ui-canvas';
+import { ReadOnlyNoticeBanner } from './artifact-review/ReadOnlyNoticeBanner.js';
+import { aiBaselineForMedia } from './artifact-review/ArtifactContentPanel.js';
+import { MarkdownTextBody } from './artifact-review/bodies.js';
+import { ArtifactDiffView } from '@secondloop/ui-canvas';
 import { diffText } from '../lib/textDiff.js';
 import { clearLocalDraft, loadLocalDraft, saveLocalDraft } from '../local-draft.js';
 
@@ -73,6 +76,8 @@ export interface TextReviewModalProps {
    * so older callers and tests are unaffected.
    */
   draftKey?: string;
+  /** 只读查看：禁用所有编辑 / 保存 / 恢复 / 采纳放行 / 驳回，仅允许阅读与复制。 */
+  readOnly?: boolean;
 }
 
 /** 顶部三页签：可读排版 / 原文编辑 / 对比 AI 原稿。 */
@@ -85,7 +90,13 @@ const TEXT_TABS: ReadonlyArray<{ id: TextReviewTab; label: string }> = [
 export type TextReviewTab = 'readable' | 'raw' | 'compare';
 
 export function TextReviewModal(props: TextReviewModalProps) {
-  const [tab, setTab] = useState<TextReviewTab>(props.initialTab ?? 'readable');
+  const readOnly = props.readOnly === true;
+  // A stale-but-valid old baseline plus `aiOriginalLoading` must not flash the loading tab.
+  const hasBaseline =
+    aiBaselineForMedia(props.media ?? 'markdown', props.aiOriginal) && props.aiOriginalLoading !== true;
+  const [tab, setTab] = useState<TextReviewTab>(() =>
+    props.initialTab === 'compare' && !hasBaseline ? 'readable' : props.initialTab ?? 'readable',
+  );
   const [draft, setDraft] = useState(props.text);
   const [copied, setCopied] = useState(false);
   const [restoredDraft, setRestoredDraft] = useState(false);
@@ -95,15 +106,24 @@ export function TextReviewModal(props: TextReviewModalProps) {
     setDraft(props.text);
   }, [props.text]);
 
+  // Read-only is a pure viewer: never restore a local draft, never auto-save one, and always
+  // show the server body. A live switch to readOnly wipes any restored-draft state.
+  useEffect(() => {
+    if (readOnly) {
+      setDraft(props.text);
+      setRestoredDraft(false);
+    }
+  }, [readOnly, props.text]);
+
   /*
    * Local draft protection: restore any uncommitted rewrite saved before a refresh/crash,
    * then keep saving the current draft as the operator types. The write is debounced so a
    * burst of keystrokes is one IndexedDB put, and it stays a safety net only — an
-   * unavailable store is a silent no-op.
+   * unavailable store is a silent no-op. Disabled entirely under readOnly.
    */
   const draftKey = props.draftKey;
   useEffect(() => {
-    if (draftKey === undefined) return;
+    if (draftKey === undefined || readOnly) return;
     let active = true;
     void loadLocalDraft(draftKey).then((saved) => {
       if (!active || saved === null) return;
@@ -119,15 +139,15 @@ export function TextReviewModal(props: TextReviewModalProps) {
     };
     // Only re-run when the key changes (a different node/run), not on every text update.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey]);
+  }, [draftKey, readOnly]);
 
   useEffect(() => {
-    if (draftKey === undefined) return;
+    if (draftKey === undefined || readOnly) return;
     const timer = setTimeout(() => {
       void saveLocalDraft(draftKey, draft);
     }, 400);
     return () => clearTimeout(timer);
-  }, [draft, draftKey]);
+  }, [draft, draftKey, readOnly]);
 
   // 卸载时清掉「已复制」的回位定时器，避免在死组件上 setState。
   useEffect(
@@ -137,19 +157,23 @@ export function TextReviewModal(props: TextReviewModalProps) {
     [],
   );
 
-  // 外部再次要求定位到某个页签时（例如从画布打开「对比 AI 原稿」）同步过去。
+  // 外部再次要求定位到某个页签时（例如从画布打开「对比 AI 原稿」）同步过去；
+  // 无有效基线时 compare 回退到正常阅读页。
   useEffect(() => {
-    if (props.initialTab !== undefined) setTab(props.initialTab);
-  }, [props.initialTab]);
+    if (props.initialTab !== undefined) {
+      setTab(props.initialTab === 'compare' && !hasBaseline ? 'readable' : props.initialTab);
+    }
+  }, [props.initialTab, hasBaseline]);
+
+  useEffect(() => {
+    if (tab === 'compare' && !hasBaseline) setTab('readable');
+  }, [tab, hasBaseline]);
 
   const aiText = props.aiOriginal?.text;
-  // 是否展示「对比 AI 原稿」：显式非 human_relay（hasAiOriginal=false 且无基线）时隐藏。
-  const canCompare =
-    props.aiOriginalLoading === true || props.aiOriginal !== null && props.aiOriginal !== undefined || props.hasAiOriginal !== false;
   // 仅激活「对比」页签才计算差异；否则每次击键/复制都会全量重跑。
   const compareDiff = useMemo(
-    () => (tab === 'compare' && typeof aiText === 'string' ? diffText(aiText, draft) : null),
-    [tab, aiText, draft],
+    () => (tab === 'compare' && hasBaseline && typeof aiText === 'string' ? diffText(aiText, draft) : null),
+    [tab, hasBaseline, aiText, draft],
   );
 
   const changed = draft !== props.text;
@@ -167,27 +191,32 @@ export function TextReviewModal(props: TextReviewModalProps) {
 
   const commit = useCallback(() => props.onChange(draft), [draft, props]);
   const dropLocalDraft = useCallback(() => {
+    if (readOnly) return;
     if (draftKey !== undefined) void clearLocalDraft(draftKey);
-  }, [draftKey]);
+  }, [draftKey, readOnly]);
   const handleApprove = useCallback(() => {
+    if (readOnly) return;
     commit();
     dropLocalDraft();
     if (changed) props.onSaveOnly();
     props.onApprove();
     props.onClose();
-  }, [changed, commit, dropLocalDraft, props]);
+  }, [changed, commit, dropLocalDraft, props, readOnly]);
   const handleSaveOnly = useCallback(() => {
+    if (readOnly) return;
     commit();
     dropLocalDraft();
     props.onSaveOnly();
-  }, [commit, dropLocalDraft, props]);
+  }, [commit, dropLocalDraft, props, readOnly]);
   /*
    * Two different "undo" intents share this affordance:
    * - already a manual version → delete it on the server (`onRestore`) and close;
    * - only a local unsaved edit → reset the draft in place. Deleting a server row here would
    *   wipe a saved manual version the operator still wanted, and closing would hide the text.
+   * Read-only never restores: it is a viewer, not an editor.
    */
   const handleRestore = useCallback(() => {
+    if (readOnly) return;
     dropLocalDraft();
     if (props.manual) {
       props.onRestore();
@@ -196,13 +225,13 @@ export function TextReviewModal(props: TextReviewModalProps) {
     }
     setDraft(props.text);
     setRestoredDraft(false);
-  }, [dropLocalDraft, props]);
+  }, [dropLocalDraft, props, readOnly]);
 
   return (
     <ReviewModalShell
       icon="description"
       title={props.label}
-      dirty={changed}
+      dirty={readOnly ? false : changed}
       onRequestClose={props.onClose}
       badges={
         <>
@@ -223,7 +252,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
       headerActions={
         <>
           <div className="inline-flex items-center rounded-lg border border-border/60 bg-surface-sunken p-0.5">
-            {(canCompare ? TEXT_TABS : TEXT_TABS.filter((item) => item.id !== 'compare')).map((item) => (
+            {(hasBaseline ? TEXT_TABS : TEXT_TABS.filter((item) => item.id !== 'compare')).map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -246,7 +275,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
             <Icon name="content_copy" size={14} />
             <span>{copied ? '已复制' : '一键复制'}</span>
           </button>
-          {props.hasAiOriginal === true && (props.manual || changed) ? (
+          {props.hasAiOriginal === true && (props.manual || changed) && !readOnly ? (
             <button
               type="button"
               onClick={handleRestore}
@@ -260,6 +289,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
       }
       footer={
         <ReviewModalFooter
+          readOnly={readOnly}
           waitingApproval={props.waitingApproval}
           busy={props.busy}
           manual={props.manual}
@@ -279,7 +309,8 @@ export function TextReviewModal(props: TextReviewModalProps) {
       }
     >
       <main className="flex h-full w-[65%] min-w-0 flex-col overflow-y-auto bg-surface px-12 py-9 select-text">
-        {restoredDraft ? (
+        {readOnly ? <ReadOnlyNoticeBanner /> : null}
+        {!readOnly && restoredDraft ? (
           <div
             data-draft-restored="true"
             className="mb-space-md flex items-start gap-2 rounded-lg border border-accent/40 bg-accent-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-accent-ink"
@@ -296,21 +327,21 @@ export function TextReviewModal(props: TextReviewModalProps) {
           </div>
         ) : null}
         {props.previewError === undefined ? null : (
-          <div className="mb-space-md rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger">
+          <div className="mb-space-md rounded-lg border border-danger/40 bg-danger-soft/50 px-2.5 py-2 font-body-sm text-body-sm text-danger-ink">
             <p className="font-label-sm text-label-sm">预览读取失败</p>
             <p className="mt-0.5 leading-snug">{props.previewError}</p>
             {props.onRetryPreview === undefined ? null : (
               <button
                 type="button"
                 onClick={props.onRetryPreview}
-                className="mt-1.5 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger hover:bg-danger-soft"
+                className="mt-1.5 h-6 rounded border border-danger/40 bg-surface px-2 font-label-sm text-label-sm text-danger-ink hover:bg-danger-soft"
               >
                 重试
               </button>
             )}
           </div>
         )}
-        {tab === 'compare' && canCompare ? (
+        {tab === 'compare' && hasBaseline ? (
           <div className="mx-auto flex w-full max-w-[720px] flex-1 flex-col">
             {props.aiOriginalLoading === true ? (
               <div
@@ -340,6 +371,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
         ) : tab === 'raw' ? (
           <textarea
             value={draft}
+            readOnly={readOnly}
             onChange={(event) => setDraft(event.target.value)}
             className="mx-auto min-h-[320px] w-full max-w-[600px] flex-1 resize-none rounded-xl border border-border bg-surface p-4 font-body-md text-[14px] leading-[24px] text-text-primary focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/15"
           />
@@ -351,18 +383,7 @@ export function TextReviewModal(props: TextReviewModalProps) {
            * real break, so it is drawn as pre-wrapped text instead of through GFM.
            */
           <div className="mx-auto w-full max-w-[600px]">
-            {draft.trim() === '' ? (
-              <p className="font-body-sm text-body-sm text-text-muted">这个产物还没有正文。</p>
-            ) : props.media === 'text' ? (
-              <div
-                data-plain-text="true"
-                className="whitespace-pre-wrap break-words font-body-md text-body-md leading-relaxed text-text-primary"
-              >
-                {draft}
-              </div>
-            ) : (
-              <MarkdownProse content={draft} density="drawer" />
-            )}
+            <MarkdownTextBody media={props.media} text={draft} />
           </div>
         )}
       </main>
