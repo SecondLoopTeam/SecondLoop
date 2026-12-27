@@ -6088,6 +6088,9 @@ export function App() {
 
   const sendDecision = useCallback(
     async (submission: ApprovalSubmission) => {
+      // Issue #170: a history snapshot is inspect-only. Refuse to post any decision even if a
+      // stale live control (card / modal) somehow fires while the snapshot is on screen.
+      if (viewingSnapshotRef.current) return;
       if (runId === null) return;
       setDecisionPending(true);
       setDecisionError(null);
@@ -6121,6 +6124,8 @@ export function App() {
 
   const handleCardDecision = useCallback(
     (nodeId: string, decision: ApprovalDecision, options: DecisionOptions) => {
+      // Issue #170: never act on a card while a read-only history snapshot is shown.
+      if (viewingSnapshotRef.current) return;
       const attempt = run?.nodes.find((node) => node.nodeId === nodeId)?.attempt ?? 0;
       // Approval releases the node to its downstream consumer, so it must not overtake a
       // manual version still being written for that same node.
@@ -10846,6 +10851,7 @@ export function App() {
           busy={decisionPending}
           sharedSettings={reviewSharedSettings}
           sharedAssets={reviewSharedAssets}
+          readOnly={viewingSnapshot}
         />
       )}
 

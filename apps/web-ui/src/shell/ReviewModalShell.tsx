@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { Icon, type IconName } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import {
@@ -55,6 +63,21 @@ export interface ReviewSurfaceShellProps {
    * taller surface for multi-copy review. Both share every other visual and keyboard rule.
    */
   variant?: 'centered' | 'wide-centered';
+  /**
+   * Issue #170 P1-3: opt in to closing when the *backdrop* (the translucent mask) itself is
+   * clicked. Defaults to `false` so every existing single-artifact review is unchanged. Only a
+   * click whose target is the mask — never a click inside the dialog — can trigger it.
+   */
+  closeOnBackdropClick?: boolean;
+  /**
+   * A backdrop-click handler that takes precedence over `closeOnBackdropClick`, so a surface
+   * with inner layers (e.g. the batch review console's matrix / inline editor) can decide not
+   * to tear the whole modal down. Called only when the mask itself is clicked. It receives the
+   * element that held focus *before* the mask's pointerdown/mousedown, because a real mouse press
+   * blurs a focused editor before `click` fires — reading document.activeElement at click time is
+   * already too late (R2 P1-4).
+   */
+  onBackdropClick?: (preBlurActiveElement: Element | null) => void;
 }
 
 /** The rounded, shadowed geometry each variant applies to the dialog box. */
@@ -110,8 +133,40 @@ export function ReviewSurfaceShell(props: ReviewSurfaceShellProps) {
     closeRef.current();
   }, []);
 
+  // R2 P1-4: a real mouse press blurs a focused editor on the default mousedown action, *before*
+  // the click event, so a click-time `document.activeElement` read misses the editor and would
+  // close + drop the draft. Capture the focused element at pointerdown/mousedown (mask only) and
+  // hand it to the click handler; reset it after use so it can never leak into a later click.
+  const backdropFocusRef = useRef<Element | null>(null);
+  const recordBackdropFocus = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement> | ReactMouseEvent<HTMLDivElement>) => {
+      if (event.target !== event.currentTarget) return;
+      backdropFocusRef.current = document.activeElement;
+    },
+    [],
+  );
+
   return (
-    <div className="fixed inset-0 z-[65] flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[3px]">
+    <div
+      className="fixed inset-0 z-[65] flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[3px]"
+      onPointerDown={recordBackdropFocus}
+      onMouseDown={recordBackdropFocus}
+      onClick={(event) => {
+        // Only a click on the mask itself closes — a click on the dialog bubbles up with a
+        // different target and must never dismiss the surface mid-edit.
+        if (event.target !== event.currentTarget) {
+          backdropFocusRef.current = null;
+          return;
+        }
+        const preBlur = backdropFocusRef.current;
+        backdropFocusRef.current = null;
+        if (props.onBackdropClick !== undefined) {
+          props.onBackdropClick(preBlur);
+          return;
+        }
+        if (props.closeOnBackdropClick === true) requestClose();
+      }}
+    >
       <div
         ref={dialogRef}
         role="dialog"

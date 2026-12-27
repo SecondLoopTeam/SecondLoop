@@ -33,7 +33,9 @@ import { emptyPreviewCache, previewCacheReducer } from '../preview-cache.js';
 
 const noop = (): void => undefined;
 
-function artifactNode(media: 'json' | 'text' | 'markdown'): ArtifactNode {
+type HarnessMedia = 'json' | 'text' | 'markdown' | 'image' | 'video' | 'audio' | 'bundle';
+
+function artifactNode(media: HarnessMedia): ArtifactNode {
   return {
     id: 'art-1',
     nodeType: 'artifact',
@@ -43,7 +45,7 @@ function artifactNode(media: 'json' | 'text' | 'markdown'): ArtifactNode {
   };
 }
 
-function graphFor(media: 'json' | 'text' | 'markdown'): GraphIR {
+function graphFor(media: HarnessMedia): GraphIR {
   return {
     graphId: 'g-1',
     version: 1,
@@ -97,7 +99,7 @@ function graphFor(media: 'json' | 'text' | 'markdown'): GraphIR {
   };
 }
 
-function runView(media: 'json' | 'text' | 'markdown'): RunView {
+function runView(media: HarnessMedia): RunView {
   return {
     runId: 'run-1',
     workspaceId: 'ws',
@@ -322,7 +324,7 @@ describe('review modal / drawer preview loop regression', () => {
 });
 
 function reviewModalProps(
-  media: 'json' | 'text',
+  media: HarnessMedia,
   state: 'body' | 'empty' | 'error',
 ): React.ComponentProps<typeof ReviewModal> {
   const preview =
@@ -334,7 +336,9 @@ function reviewModalProps(
           sizeBytes: 10,
           ...(media === 'json'
             ? { json: { 标题: '冷萃' }, text: '{"标题":"冷萃"}' }
-            : { text: '正文第一段\n\n正文第二段' }),
+            : media === 'text' || media === 'markdown'
+              ? { text: '正文第一段\n\n正文第二段' }
+              : {}),
         }
       : undefined;
   return {
@@ -404,6 +408,43 @@ describe('review modal renders stably in every state', () => {
         expect(maxDepthErrors).toEqual([]);
       });
     }
+  }
+});
+
+describe('review modal read-only snapshot (Issue #170)', () => {
+  // Every sub-modal (JSON / Text / Image / Video+Audio / File+Bundle) must open read-only:
+  // a banner, no approval/save buttons, and no hidden file input to replace the artifact.
+  for (const media of ['json', 'text', 'image', 'video', 'audio', 'bundle'] as const) {
+    it(`renders ${media} as a read-only viewer even with a historical awaitingApproval`, async () => {
+      const base = reviewModalProps(media, 'body');
+      const run = base.run as RunView;
+      const withApproval = {
+        ...base,
+        run: {
+          ...run,
+          nodes: run.nodes.map((node) =>
+            node.nodeId === 'art-1'
+              ? { ...node, awaitingApproval: { attempt: 1, branchCandidates: [] } }
+              : node,
+          ),
+        },
+      } as React.ComponentProps<typeof ReviewModal>;
+      const el = await mount(<ReviewModal {...withApproval} readOnly />);
+      expect(el.querySelector('[data-read-only-notice="true"]')).not.toBeNull();
+      const hasButton = (text: string): boolean =>
+        Array.from(el.querySelectorAll('button')).some(
+          (button) => (button.textContent ?? '').trim() === text,
+        );
+      for (const label of ['采纳放行', '打回重做', '保存修改', '保存修改并放行']) {
+        expect(hasButton(label), label).toBe(false);
+      }
+      // No write affordance: every file picker that still exists is disabled, so a read-only
+      // viewer can never replace the artifact.
+      for (const input of Array.from(el.querySelectorAll('input[type="file"]'))) {
+        expect((input as HTMLInputElement).disabled, input.outerHTML).toBe(true);
+      }
+      expect(maxDepthErrors).toEqual([]);
+    });
   }
 });
 

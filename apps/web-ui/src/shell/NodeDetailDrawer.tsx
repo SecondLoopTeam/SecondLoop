@@ -3786,15 +3786,11 @@ function ArtifactDrawer(props: NodeDetailDrawerProps & { node: ArtifactNode }) {
         <button
           type="button"
           className={`${PRIMARY_BTN} w-full`}
-          disabled={props.readOnly === true}
-          title={props.readOnly === true ? '历史回看为只读' : undefined}
-          onClick={() => {
-            if (props.readOnly === true) return;
-            props.onOpenReview(node.id);
-          }}
+          title={props.readOnly === true ? '展开查看' : '展开审校 / 编辑'}
+          onClick={() => props.onOpenReview(node.id)}
         >
           <Icon name="fact_check" size={16} />
-          展开审校 / 编辑
+          {props.readOnly === true ? '展开查看' : '展开审校 / 编辑'}
         </button>
       </div>
       <div className={`grid shrink-0 ${showRestore ? 'grid-cols-4' : 'grid-cols-3'} gap-1.5 border-t border-border px-space-lg py-space-md`} data-artifact-actions="true">

@@ -51,6 +51,12 @@ export interface ReviewModalProps {
   hasAiOriginal?: boolean;
   /** Local IndexedDB draft key for unsaved review edits (Issue #52 §2). */
   draftKey?: string;
+  /**
+   * Issue #170: render the whole review as a read-only viewer even when the runtime snapshot
+   * still carries a historical `awaitingApproval`. Every child modal then drops its write /
+   * save / replace / restore / adopt / reject controls and shows the shared read-only banner.
+   */
+  readOnly?: boolean;
 }
 
 /** Media whose body is fetched as text and reviewed by reading / editing. */
@@ -245,6 +251,7 @@ export function ReviewModal(props: ReviewModalProps) {
         manual={manual}
         waitingApproval={waitingApproval}
         hasAiOriginal={props.hasAiOriginal === true}
+        readOnly={props.readOnly === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         onSelect={(id) => {
           if (id !== nodeId) {
@@ -281,6 +288,7 @@ export function ReviewModal(props: ReviewModalProps) {
         manual={manual}
         waitingApproval={waitingApproval}
         hasAiOriginal={props.hasAiOriginal === true}
+        readOnly={props.readOnly === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         busy={props.busy}
         onApprove={() => approve(nodeId)}
@@ -310,6 +318,7 @@ export function ReviewModal(props: ReviewModalProps) {
         manual={manual}
         waitingApproval={waitingApproval}
         hasAiOriginal={props.hasAiOriginal === true}
+        readOnly={props.readOnly === true}
         {...(sourceLabel === undefined ? {} : { sourceLabel })}
         busy={props.busy}
         onApprove={() => approve(nodeId)}
@@ -328,6 +337,7 @@ export function ReviewModal(props: ReviewModalProps) {
         text={preview?.text ?? (preview?.json === undefined ? '' : JSON.stringify(preview.json, null, 2))}
         manual={manual}
         waitingApproval={waitingApproval}
+        readOnly={props.readOnly === true}
         {...(previewError === undefined ? {} : { previewError })}
         onRetryPreview={() => {
           if (currentArtifactId !== undefined) {
@@ -364,6 +374,7 @@ export function ReviewModal(props: ReviewModalProps) {
         media={media}
         manual={manual}
         waitingApproval={waitingApproval}
+        readOnly={props.readOnly === true}
         {...(previewError === undefined ? {} : { previewError })}
         onRetryPreview={() => {
           if (currentArtifactId !== undefined) {

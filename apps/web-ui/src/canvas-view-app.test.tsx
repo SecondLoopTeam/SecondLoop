@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   BlackboardSnapshot,
@@ -434,6 +435,22 @@ function buttonContaining(container: HTMLElement, text: string): HTMLButtonEleme
 
 function buttonByTitle(container: HTMLElement, title: string): HTMLButtonElement | undefined {
   return container.querySelector(`button[title="${title}"]`) as HTMLButtonElement | undefined;
+}
+
+/**
+ * Pull the React `onClick` prop off a rendered element. Used to keep a reference to a live
+ * control's handler across a re-render, so a *stale* callback firing during a read-only
+ * history snapshot can be exercised the way a late event would.
+ */
+function reactOnClick(node: Element): ((event: unknown) => void) | undefined {
+  for (const key of Object.keys(node)) {
+    if (!key.startsWith('__reactProps$')) continue;
+    const props = (node as unknown as Record<string, { onClick?: unknown }>)[key];
+    if (typeof props?.onClick === 'function') {
+      return props.onClick as (event: unknown) => void;
+    }
+  }
+  return undefined;
 }
 
 async function click(el: HTMLElement | undefined): Promise<void> {
@@ -1736,5 +1753,135 @@ describe('Issue #153 restore UX — manual restore toast, drawer tab and card ba
 
     expect(container.querySelector('.react-flow__node[data-id="s1"]')).not.toBeNull();
     expect(container.querySelector('[data-evolution-badge="applied"]')).toBeNull();
+  });
+});
+
+describe('Issue #170 — a history snapshot never posts a decision', () => {
+  const app = readFileSync('src/App.tsx', 'utf8');
+
+  function guardOpensBeforeBody(name: string): boolean {
+    const start = app.indexOf(`const ${name} = useCallback(`);
+    if (start < 0) return false;
+    const guard = app.indexOf('if (viewingSnapshotRef.current) return;', start);
+    return guard > start && guard - start < 400;
+  }
+
+  it('passes readOnly={viewingSnapshot} to the review modal', () => {
+    const modal = app.indexOf('<ReviewModal');
+    expect(modal).toBeGreaterThan(-1);
+    const readonly = app.indexOf('readOnly={viewingSnapshot}', modal);
+    // The flag lands inside the ReviewModal element, before its closing `/>`.
+    expect(readonly).toBeGreaterThan(modal);
+    expect(readonly - modal).toBeLessThan(2000);
+  });
+
+  it('guards sendDecision and handleCardDecision before any approval request', () => {
+    // The early return sits at the top of both handlers, so a stale control firing while a
+    // read-only snapshot is shown can never reach `submitApproval` / the network.
+    expect(guardOpensBeforeBody('sendDecision')).toBe(true);
+    expect(guardOpensBeforeBody('handleCardDecision')).toBe(true);
+    const submit = app.indexOf('submitApproval({');
+    const sendStart = app.indexOf('const sendDecision = useCallback(');
+    const guard = app.indexOf('if (viewingSnapshotRef.current) return;', sendStart);
+    expect(submit).toBeGreaterThan(guard);
+  });
+
+  it('a stale card approve fired after entering a history snapshot makes zero approval requests', async () => {
+    // A real live run whose single artifact node is awaiting approval, so the card shows 采纳放行.
+    const artifactGraph = {
+      graphId: 'g1',
+      version: 1,
+      blackboardSchemaVersion: 1,
+      nodes: [
+        {
+          id: 'a1',
+          nodeType: 'artifact',
+          label: '产物',
+          dataType: { media: 'text', cardinality: 'single' },
+          requiresApproval: true,
+        },
+      ],
+      edges: [],
+    } as unknown as GraphIR;
+    h.graphs.set('g1', artifactGraph);
+    h.listRuns.mockResolvedValue({
+      runs: [runSummary({ runId: 'r1', status: 'running', statusLabel: '运行中' })],
+    });
+    h.getRun.mockResolvedValue(
+      makeRun({
+        runId: 'r1',
+        status: 'running',
+        graphVersion: 1,
+        nodes: [
+          {
+            nodeId: 'a1',
+            state: 'waiting_approval',
+            attempt: 1,
+            awaitingApproval: { attempt: 1, branchCandidates: [] },
+            artifact: {
+              artifactId: 'a1',
+              runId: 'r1',
+              nodeId: 'a1',
+              attempt: 1,
+              inputHash: 'h',
+              type: 'text',
+              summary: 's',
+              storageUri: 'sl://x',
+              sizeBytes: 10,
+              origin: 'run',
+            },
+          },
+        ],
+      }),
+    );
+    // The real `send`/step-edit-task code paths go through global fetch. Answer the task-list
+    // poll with an empty array and everything else (approvals) with an empty object.
+    const jsonOk = (body: string): Response =>
+      new Response(body, { status: 200, headers: { 'content-type': 'application/json' } });
+    const fetchSpy = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/step-edit-tasks')) return jsonOk('[]');
+      return jsonOk('{}');
+    });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    const approvalCalls = (): number =>
+      fetchSpy.mock.calls.filter(([input]) => String(input).includes('/approvals')).length;
+    try {
+      const container = await mountApp();
+      await flushTasks();
+      const card = container.querySelector('.react-flow__node[data-id="a1"]');
+      expect(card).not.toBeNull();
+      const approve = buttonByText(card as HTMLElement, '采纳放行');
+      expect(approve).toBeDefined();
+      const staleOnClick = reactOnClick(approve as HTMLElement);
+      expect(staleOnClick).toBeDefined();
+
+      // While live, the control posts a real approval decision (the network is reachable).
+      await act(async () => {
+        staleOnClick?.({});
+      });
+      await flushTasks();
+      expect(approvalCalls()).toBe(1);
+
+      // Enter a read-only history snapshot (?run= a frozen run).
+      h.getRunGraph.mockResolvedValue({ graph: artifactGraph, graphVersion: 1, graphId: 'g1', runId: 'r2' });
+      h.getRun.mockResolvedValue(makeRun({ runId: 'r2', status: 'succeeded', graphVersion: 1, nodes: [] }));
+      window.history.replaceState(null, '', '/?graph=g1&run=r2');
+      await act(async () => {
+        window.dispatchEvent(new window.PopStateEvent('popstate'));
+      });
+      await flushTasks();
+      expect(container.querySelector('[data-snapshot-banner]')).not.toBeNull();
+
+      // The same (now stale) control fires again: the guard keeps it entirely off the network.
+      await act(async () => {
+        staleOnClick?.({});
+      });
+      await flushTasks();
+      expect(approvalCalls()).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

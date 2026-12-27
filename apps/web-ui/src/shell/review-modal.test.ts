@@ -44,3 +44,14 @@ describe('review modal preview loading', () => {
   // is asserted through rendered DOM in `review-readability.test.tsx` rather than by
   // matching implementation source text here.
 });
+
+describe('review modal read-only snapshot (Issue #170)', () => {
+  const modal = source('./ReviewModal.tsx');
+
+  it('accepts an optional readOnly flag and threads it to all five sub-modals', () => {
+    expect(modal).toContain('readOnly?: boolean;');
+    const threaded = (modal.match(/readOnly=\{props\.readOnly === true\}/gu) ?? []).length;
+    // Text / JSON / Image / Media / File — every branch forwards the flag.
+    expect(threaded).toBe(5);
+  });
+});
