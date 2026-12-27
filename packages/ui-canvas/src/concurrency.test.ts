@@ -25,6 +25,7 @@ import {
   normalizeItemState,
   progressSegments,
   progressSummary,
+  withPlannedTotal,
 } from './concurrency.js';
 
 function artifact(id: string, label: string, cardinality: 'single' | 'list' = 'list'): ArtifactNode {
@@ -192,7 +193,7 @@ describe('item state normalisation + aggregate progress', () => {
       { state: 'takeover' },
     ]);
     const compact = compactProgressSummary(active);
-    expect(compact.summary).toBe('运行中 4/20');
+    expect(compact.summary).toBe('完成 13/20 · 运行 4');
     expect(compact.alerts).toEqual([
       { kind: 'failed', label: '失败 2', count: 2 },
       { kind: 'takeover', label: '待确认 1', count: 1 },
@@ -211,12 +212,14 @@ describe('item state normalisation + aggregate progress', () => {
     expect(done.detail).toBe('共2 · 等待中0 · 排队等浏览器0 · 运行中0 · 待确认0 · 已完成2 · 失败0 · 已跳过0');
   });
 
-  it('shows ×N in design mode and the true count at runtime', () => {
+  it('shows ×N until the plan is known, then the planned total', () => {
     expect(itemCountBadge(undefined)).toBe('×N');
     expect(itemCountBadge([])).toBe('×N');
     expect(isRuntimeCount(undefined)).toBe(false);
-    expect(itemCountBadge([{ state: 'pending' }, { state: 'pending' }])).toBe('×2');
+    // Rows alone are a lower bound, never an authoritative total.
+    expect(itemCountBadge([{ state: 'pending' }, { state: 'pending' }])).toBe('×N');
     expect(isRuntimeCount([{ state: 'pending' }])).toBe(true);
+    expect(itemCountBadge([{ state: 'pending' }, { state: 'pending' }], 2)).toBe('×2');
   });
 });
 
@@ -452,10 +455,10 @@ describe('canonical status words and browser queue (Issue #159)', () => {
       running: 0,
       pending: 1,
     });
-    expect(merged.totalKnown).toBe(true);
+    expect(merged.totalKnown).toBe(false);
     expect(merged.browserQueueWaiting).toBe(true);
     expect(compactProgressSummary(merged.progress, merged.totalKnown).summary).toBe(
-      '排队等浏览器 1/2',
+      '排队等浏览器 1 条',
     );
   });
 
@@ -466,7 +469,7 @@ describe('canonical status words and browser queue (Issue #159)', () => {
     );
     expect(merged.progress.waitingBrowser).toBe(0);
     expect(merged.progress.pending).toBe(1);
-    expect(merged.totalKnown).toBe(true);
+    expect(merged.totalKnown).toBe(false);
     expect(merged.browserQueueWaiting).toBe(true);
 
     const nodeOnly = mergeItemProgress(undefined, { browserWaiting: true });
@@ -508,7 +511,7 @@ describe('canonical status words and browser queue (Issue #159)', () => {
     expect(sseOnly.totalKnown).toBe(false);
     expect(sseOnly.progress.waitingBrowser).toBe(2);
     expect(compactProgressSummary(sseOnly.progress, sseOnly.totalKnown).summary).toBe(
-      '排队等浏览器',
+      '排队等浏览器 2 条',
     );
 
     const unmatched = mergeItemProgress([{ itemKey: 'e1', state: 'running' }], {
@@ -518,5 +521,102 @@ describe('canonical status words and browser queue (Issue #159)', () => {
     expect(compactProgressSummary(unmatched.progress, unmatched.totalKnown).summary).not.toContain(
       '/',
     );
+  });
+});
+
+
+describe('plannedTotal (issue #167)', () => {
+  const twoRunningRows = [
+    { itemKey: 'e1', state: 'approved' },
+    { itemKey: 'e2', state: 'running' },
+  ];
+
+  it('counts the not-yet-built remainder as waiting and uses plannedTotal as the denominator', () => {
+    const merged = mergeItemProgress(twoRunningRows, undefined, 5);
+    expect(merged.totalKnown).toBe(true);
+    expect(merged.progress).toMatchObject({
+      total: 5,
+      approved: 1,
+      running: 1,
+      pending: 3,
+    });
+    const compact = compactProgressSummary(merged.progress, merged.totalKnown);
+    expect(compact.summary).toBe('完成 1/5 · 运行 1');
+    expect(compact.detail).toBe('共5 · 等待中3 · 排队等浏览器0 · 运行中1 · 待确认0 · 已完成1 · 失败0 · 已跳过0');
+  });
+
+  it('never invents a denominator when plannedTotal is unknown', () => {
+    const merged = mergeItemProgress(twoRunningRows);
+    // Two real rows but no planned total: totalKnown stays false — rows are a lower bound.
+    expect(merged.totalKnown).toBe(false);
+    expect(merged.progress.total).toBe(2);
+    const unknownOnly = mergeItemProgress([], undefined);
+    expect(unknownOnly.totalKnown).toBe(false);
+    expect(compactProgressSummary(unknownOnly.progress, unknownOnly.totalKnown).summary).not.toContain('/');
+  });
+
+  it('withPlannedTotal grows the total without touching settled counts', () => {
+    const base = aggregateItemProgress([{ state: 'approved' }, { state: 'running' }]);
+    const grown = withPlannedTotal(base, 7);
+    expect(grown.total).toBe(7);
+    expect(grown.pending).toBe(5);
+    expect(grown.approved).toBe(1);
+    expect(grown.running).toBe(1);
+    // An unknown/absent planned total leaves the aggregate as-is.
+    expect(withPlannedTotal(base, undefined)).toBe(base);
+    expect(withPlannedTotal(base, Number.NaN)).toBe(base);
+  });
+
+  it('counts SSE-only waiters once, not also as pending, when plannedTotal is known', () => {
+    const merged = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'approved' }],
+      { itemBrowserQueue: { e2: { waiting: true }, e3: { waiting: true } } },
+      5,
+    );
+    expect(merged.totalKnown).toBe(true);
+    expect(merged.progress.total).toBe(5);
+    // e1 approved; e2/e3 are browser waiters; the remaining two planned slots are pending.
+    expect(merged.progress.approved).toBe(1);
+    expect(merged.progress.waitingBrowser).toBe(2);
+    expect(merged.progress.pending).toBe(2);
+  });
+
+  it('clamps excess SSE waiters so buckets never exceed the authoritative planned total', () => {
+    const queue = Object.fromEntries(
+      Array.from({ length: 10 }, (_, i) => [`w${String(i)}`, { waiting: true }]),
+    );
+    const merged = mergeItemProgress(
+      [{ itemKey: 'e1', state: 'approved' }],
+      { itemBrowserQueue: queue },
+      3,
+    );
+    expect(merged.totalKnown).toBe(true);
+    const p = merged.progress;
+    expect(p.total).toBe(3);
+    const sum =
+      p.approved + p.pending + p.running + p.failed + p.takeover + p.excluded + p.waitingBrowser;
+    expect(sum).toBeLessThanOrEqual(3);
+    // gap = 3 - 1 = 2, so only two waiters fit; the rest are clamped away.
+    expect(p.waitingBrowser).toBe(2);
+    expect(p.pending).toBe(0);
+  });
+
+  it('reports an absolute detail line (no 共) when the total is unknown', () => {
+    const merged = mergeItemProgress([
+      { itemKey: 'e1', state: 'approved' },
+      { itemKey: 'e2', state: 'failed' },
+    ]);
+    expect(merged.totalKnown).toBe(false);
+    const compact = compactProgressSummary(merged.progress, merged.totalKnown);
+    expect(compact.detail).not.toContain('共');
+    expect(compact.detail).toContain('已产出');
+  });
+
+  it('badges the planned total, not the row count', () => {
+    expect(itemCountBadge([{ state: 'approved' }, { state: 'running' }], 5)).toBe('×5');
+    expect(isRuntimeCount([{ state: 'approved' }], 5)).toBe(true);
+    expect(itemCountBadge([{ state: 'approved' }], undefined)).toBe('×N');
+    expect(itemCountBadge(undefined, undefined)).toBe('×N');
+    expect(itemCountBadge(undefined, 0)).toBe('×0');
   });
 });

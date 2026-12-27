@@ -412,7 +412,7 @@ describe('artifact footer single-line contract', () => {
       },
     });
     const badgeContext: ConcurrencyBadgeContextValue = {
-      badgesByNode: deriveNodeConcurrencyBadges(graph, rt.nodeItems),
+      badgesByNode: deriveNodeConcurrencyBadges(graph, rt.nodeItems, undefined, { s1: 7 }),
       readOnly: false,
     };
     const container = await mount(

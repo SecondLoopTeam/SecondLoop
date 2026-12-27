@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NodeItemsResponse, ItemApprovalBody, RunNodeItem } from '../api.js';
+import { getArtifactPreview } from '../api.js';
 import { describeRunError } from '@secondloop/ui-canvas';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { isTerminalRunStatus } from '../run-refresh.js';
@@ -134,6 +135,17 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [editMode, setEditMode] = useState<EditMode>('readable');
   const [editedContent, setEditedContent] = useState('');
+  // Issue #167: full bodies fetched for truncated previews, cached by `itemKey + artifactId`
+  // so switching back and forth does not refetch. Loading/error gate the editor and submit.
+  const [fullTextByKey, setFullTextByKey] = useState<Record<string, string>>({});
+  const [fullTextLoading, setFullTextLoading] = useState(false);
+  const [fullTextError, setFullTextError] = useState<string | null>(null);
+  const [fullTextRetryNonce, setFullTextRetryNonce] = useState(0);
+  const fullTextRequestRef = useRef<{ identity: string; seq: number } | null>(null);
+  const fullTextSeqRef = useRef(0);
+  // In-flight fetches keyed by `itemKey + artifactId`, so a fast A → B → A switch reuses the
+  // pending A request instead of firing a duplicate (Issue #167 P2).
+  const fullTextInFlightRef = useRef<Map<string, Promise<string>>>(new Map());
   const [rejectOpen, setRejectOpen] = useState(false);
   const [instruction, setInstruction] = useState('');
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -224,16 +236,178 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     [visible, selectedKey],
   );
   const selectedIndex = selected === undefined ? -1 : items.indexOf(selected);
-  const aggregate = useMemo(() => reviewAggregate(items), [items]);
+  const aggregate = useMemo(
+    () => reviewAggregate(items, responseForDisplay?.plannedTotal),
+    [items, responseForDisplay?.plannedTotal],
+  );
   const readyCount = useMemo(() => readyItemKeys(items).length, [items]);
   const failedCount = useMemo(() => failedItemKeys(items).length, [items]);
   const selectedApprovable = selected !== undefined && isAwaitingApproval(selected);
 
+  // Issue #167: a truncated inline preview means the console must fetch the full body before
+  // it can show or submit a complete original. Identity guards every late response.
+  const selectedArtifactId = selected?.artifactId;
+  const truncatedPreview = selected?.preview?.truncated === true;
+  const artifactIdPresent =
+    typeof selectedArtifactId === 'string' && selectedArtifactId !== '';
+  // A truncated item with no artifact id can never be completed — fail closed.
+  const missingArtifactId = truncatedPreview && !artifactIdPresent;
+  const selectedTruncated = truncatedPreview && artifactIdPresent;
+  const selectedFullKey =
+    selected === undefined || !artifactIdPresent
+      ? null
+      : `${selected.itemKey}\u0000${selectedArtifactId}`;
+  const selectedIdentity =
+    selected === undefined
+      ? null
+      : `${props.runId ?? ''}\u0000${props.nodeId}\u0000${selected.itemKey}\u0000${String(selected.attempt)}\u0000${selectedArtifactId ?? ''}`;
+  const fullText = selectedFullKey === null ? undefined : fullTextByKey[selectedFullKey];
+  // Any empty fetched body for a truncated item is a failed fetch (truncation implies the real
+  // body is longer than the preview), so it is always rejected — never treated as the whole.
+  const fullTextEmpty =
+    selectedTruncated && fullText !== undefined && fullText === '';
+  const contentBlocked =
+    truncatedPreview && (!artifactIdPresent || fullText === undefined || fullTextEmpty);
+  const fullTextFailed =
+    contentBlocked && !missingArtifactId && (fullTextError !== null || fullTextEmpty);
+  const baselineText = truncatedPreview
+    ? artifactIdPresent
+      ? (fullText ?? '')
+      : ''
+    : (selected?.preview?.text ?? '');
+  const displayText =
+    selected === undefined
+      ? ''
+      : truncatedPreview
+        ? artifactIdPresent
+          ? (fullText ?? '')
+          : ''
+        : itemPreviewText(selected);
+
+  // Issue #167: any truncated item whose full body is not already loaded must never be
+  // released in bulk — that would adopt a clipped snippet as if it were the whole original.
+  const batchBlockedKeys = useMemo(() => {
+    const blocked = new Set<string>();
+    for (const item of items) {
+      if (item.preview?.truncated !== true) continue;
+      const key = item.artifactId ? `${item.itemKey}\u0000${item.artifactId}` : null;
+      const loaded = key === null ? undefined : fullTextByKey[key];
+      if (loaded === undefined || loaded === '') blocked.add(item.itemKey);
+      else if (selected?.itemKey === item.itemKey && contentBlocked) blocked.add(item.itemKey);
+    }
+    return blocked;
+  }, [items, fullTextByKey, selected?.itemKey, contentBlocked]);
+  const releasableReadyCount = useMemo(
+    () => readyItemKeys(items).filter((key) => !batchBlockedKeys.has(key)).length,
+    [items, batchBlockedKeys],
+  );
+
+  // Fetch the full body for a truncated preview, caching by itemKey + artifactId. A late
+  // response from a previous selection (its identity/seq no longer matches) is dropped, so
+  // switching rows or a background poll can never overwrite the current item. In-flight
+  // requests are shared by key so a fast A → B → A switch does not refetch A (Issue #167 P2).
   useEffect(() => {
-    setEditedContent(selected?.preview?.text ?? '');
+    if (
+      selected === undefined ||
+      !selectedTruncated ||
+      selectedFullKey === null ||
+      !artifactIdPresent
+    ) {
+      setFullTextLoading(false);
+      setFullTextError(null);
+      return;
+    }
+    const key = selectedFullKey;
+    const identity = selectedIdentity ?? '';
+    if (fullTextByKey[key] !== undefined) {
+      setFullTextLoading(false);
+      setFullTextError(null);
+      return;
+    }
+    const seq = (fullTextSeqRef.current += 1);
+    fullTextRequestRef.current = { identity, seq };
+    const activeMatches = (): boolean => {
+      const active = fullTextRequestRef.current;
+      return active !== null && active.seq === seq && active.identity === identity;
+    };
+    setFullTextLoading(true);
+    setFullTextError(null);
+    let promise = fullTextInFlightRef.current.get(key);
+    if (promise === undefined) {
+      const created = getArtifactPreview(selectedArtifactId as string).then(
+        (preview) =>
+          preview.text ??
+          (preview.json === undefined ? '' : JSON.stringify(preview.json, null, 2)),
+      );
+      fullTextInFlightRef.current.set(key, created);
+      void created
+        .catch(() => undefined)
+        .finally(() => {
+          if (fullTextInFlightRef.current.get(key) === created) {
+            fullTextInFlightRef.current.delete(key);
+          }
+        });
+      promise = created;
+    }
+    void promise
+      .then((text) => {
+        if (text === '') {
+          // A truncated item's real body is by definition non-empty; reject an empty fetch and
+          // stay blocked so a clipped snippet is never submitted as the whole original.
+          if (activeMatches()) {
+            setFullTextError('返回的完整正文为空');
+            setFullTextLoading(false);
+          }
+          return;
+        }
+        setFullTextByKey((current) =>
+          current[key] === undefined ? { ...current, [key]: text } : current,
+        );
+        if (activeMatches()) {
+          setFullTextLoading(false);
+          setFullTextError(null);
+        }
+      })
+      .catch((cause) => {
+        if (activeMatches()) {
+          setFullTextError(cause instanceof Error ? cause.message : String(cause));
+          setFullTextLoading(false);
+        }
+      });
+    // fullTextRetryNonce forces a refetch from the retry button.
+  }, [
+    selectedIdentity,
+    selectedArtifactId,
+    artifactIdPresent,
+    selectedTruncated,
+    selectedFullKey,
+    fullTextRetryNonce,
+  ]);
+
+  const retryFullText = useCallback(() => {
+    setFullTextError(null);
+    setFullTextRetryNonce((value) => value + 1);
+  }, []);
+
+  // Reset the edit baseline on identity change and once the full body lands. Poll updates to
+  // the same item never clobber an in-progress draft because the identity does not change.
+  useEffect(() => {
     setRejectOpen(false);
     setInstruction('');
-  }, [selected?.itemKey, selected?.preview?.text]);
+  }, [selectedIdentity]);
+  useEffect(() => {
+    if (selected === undefined) {
+      setEditedContent('');
+      return;
+    }
+    if (truncatedPreview) {
+      // Never treat the truncated snippet as the original: wait for the full body (and show
+      // nothing when the artifact id is missing so the snippet is not mistaken for the whole).
+      setEditedContent(artifactIdPresent ? (fullText ?? '') : '');
+    } else {
+      setEditedContent(selected.preview?.text ?? '');
+    }
+  }, [selectedIdentity, truncatedPreview, artifactIdPresent, fullText]);
 
   const patchItem = useCallback((itemKey: string, patch: Partial<RunNodeItem>) => {
     setItems((current) =>
@@ -257,8 +431,17 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
   }, []);
 
   const adoptCurrent = useCallback(async () => {
-    if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
-    const original = selected.preview?.text ?? '';
+    if (
+      readOnly ||
+      selected === undefined ||
+      !isAwaitingApproval(selected) ||
+      busy ||
+      hasPendingRetry ||
+      contentBlocked
+    ) {
+      return;
+    }
+    const original = baselineText;
     const edited = editedContent !== original && editedContent.trim() !== '';
     const body: ItemApprovalBody = edited
       ? { action: 'adjust', editedContent }
@@ -276,7 +459,19 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } finally {
       setBusy(false);
     }
-  }, [readOnly, selected, editedContent, busy, hasPendingRetry, patchItem, props, advanceFrom, report]);
+  }, [
+    readOnly,
+    selected,
+    editedContent,
+    baselineText,
+    contentBlocked,
+    busy,
+    hasPendingRetry,
+    patchItem,
+    props,
+    advanceFrom,
+    report,
+  ]);
 
   const excludeCurrent = useCallback(async () => {
     if (readOnly || selected === undefined || !isAwaitingApproval(selected) || busy || hasPendingRetry) return;
@@ -392,7 +587,9 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
 
   const releaseAllReady = useCallback(async () => {
     if (readOnly || busy || hasPendingRetry) return;
-    const keys = readyItemKeys(items);
+    // Never bulk-adopt a truncated item whose full body is not loaded (Issue #167): skip it so a
+    // clipped snippet is never released as the whole original.
+    const keys = readyItemKeys(items).filter((key) => !batchBlockedKeys.has(key));
     if (keys.length === 0) return;
     setItems((current) =>
       current.map((item) => (keys.includes(item.itemKey) ? { ...item, state: 'approved' } : item)),
@@ -403,7 +600,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     } catch (cause) {
       report(cause);
     }
-  }, [readOnly, busy, hasPendingRetry, items, props, report]);
+  }, [readOnly, busy, hasPendingRetry, items, batchBlockedKeys, props, report]);
 
   const toggleAutoRelease = useCallback(
     async (enabled: boolean) => {
@@ -453,7 +650,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         moveSelection(-1);
-      } else if (!readOnly && event.key === 'Enter') {
+      } else if (!readOnly && !contentBlocked && event.key === 'Enter') {
         event.preventDefault();
         void adoptCurrent();
       } else if (!readOnly && (event.key === 'r' || event.key === 'R')) {
@@ -466,7 +663,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [readOnly, moveSelection, adoptCurrent, openReject, excludeCurrent, matrixOpen, rejectOpen, props]);
+  }, [readOnly, contentBlocked, moveSelection, adoptCurrent, openReject, excludeCurrent, matrixOpen, rejectOpen, props]);
 
   return (
     <div
@@ -790,15 +987,50 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                     className="mb-3 max-h-72 w-full rounded-lg border border-border bg-black"
                   />
                 ) : null}
+                {contentBlocked ? (
+                  missingArtifactId ? (
+                    <div
+                      data-review-fulltext-blocked="true"
+                      className="mb-3 rounded-lg border border-warning/40 bg-warning-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-warning-ink"
+                    >
+                      无法加载完整原文（缺少产物 ID），已锁定编辑与放行以防残缺覆盖
+                    </div>
+                  ) : fullTextFailed ? (
+                    <div
+                      data-review-fulltext-error="true"
+                      className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-danger-ink"
+                    >
+                      <span className="min-w-0 break-words">
+                        完整正文加载失败：{describeRunError(fullTextError ?? '返回的完整正文为空')}
+                      </span>
+                      <button
+                        type="button"
+                        data-review-fulltext-retry="true"
+                        onClick={retryFullText}
+                        className="shrink-0 underline"
+                      >
+                        重试加载全文
+                      </button>
+                    </div>
+                  ) : (
+                    <p
+                      data-review-fulltext-loading="true"
+                      className="mb-3 flex items-center gap-1.5 rounded-lg border border-accent/30 bg-accent-soft/40 px-2.5 py-2 font-body-sm text-body-sm text-accent-ink"
+                    >
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                      正在加载完整正文…
+                    </p>
+                  )
+                ) : null}
                 {editMode === 'readable' ? (
                   <div
                     data-review-preview="readable"
                     className="space-y-2 font-body-md text-body-md leading-relaxed text-text-primary"
                   >
-                    {itemPreviewText(selected) === '' ? (
+                    {contentBlocked ? null : displayText === '' ? (
                       <p className="text-text-muted">这一条还没有可预览的正文。</p>
                     ) : (
-                      itemPreviewText(selected)
+                      displayText
                         .split(/\n+/)
                         .map((paragraph, index) => (
                           <p
@@ -809,7 +1041,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                           </p>
                         ))
                     )}
-                    {readOnly ? null : (
+                    {readOnly || contentBlocked ? null : (
                       <button
                         type="button"
                         data-switch-raw-edit="true"
@@ -826,9 +1058,9 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                     aria-label="条目原文编辑"
                     rows={14}
                     value={editedContent}
-                    readOnly={readOnly}
+                    readOnly={readOnly || contentBlocked}
                     onChange={(event) => {
-                      if (readOnly) return;
+                      if (readOnly || contentBlocked) return;
                       setEditedContent(event.target.value);
                     }}
                     className="min-h-[280px] w-full resize-y rounded-lg border border-border bg-surface-raised px-3 py-2 font-body-md text-body-md leading-relaxed text-text-primary outline-none focus:border-accent focus:ring-2 focus:ring-accent/15"
@@ -901,12 +1133,20 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               <button
                 type="button"
                 data-release-all-ready="true"
-                disabled={readOnly || readyCount === 0 || busy || hasPendingRetry}
+                disabled={readOnly || releasableReadyCount === 0 || busy || hasPendingRetry}
                 onClick={() => void releaseAllReady()}
                 className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
               >
-                放行当前全部已就绪项（{readyCount} 条）
+                放行当前全部已就绪项（{releasableReadyCount} 条）
               </button>
+              {readyCount - releasableReadyCount > 0 ? (
+                <span
+                  data-batch-blocked-note="true"
+                  className="font-label-sm text-label-sm text-warning-ink"
+                >
+                  {readyCount - releasableReadyCount} 条截断正文未加载，已跳过批量放行
+                </span>
+              ) : null}
               {(props.approvalPoint ?? !autoRelease) ? (
                 <label
                   className={`inline-flex select-none items-center gap-1.5 font-label-sm text-label-sm text-text-secondary ${
@@ -959,7 +1199,8 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
                   !selectedApprovable ||
                   busy ||
                   hasPendingRetry ||
-                  editedContent === (selected.preview?.text ?? '')
+                  contentBlocked ||
+                  editedContent === baselineText
                 }
                 onClick={() => void adoptCurrent()}
                 className="flex h-7 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-50"
@@ -969,7 +1210,7 @@ export function BatchReviewConsole(props: BatchReviewConsoleProps) {
               <button
                 type="button"
                 data-adopt-item="true"
-                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry}
+                disabled={readOnly || !selectedApprovable || busy || hasPendingRetry || contentBlocked}
                 onClick={() => void adoptCurrent()}
                 className="flex h-7 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-50"
               >

@@ -893,6 +893,9 @@ function StepOverview(
           runId={props.run?.runId ?? null}
           items={itemsResponse?.items ?? []}
           autoRelease={itemsResponse?.autoRelease}
+          {...(itemsResponse?.plannedTotal === undefined
+            ? {}
+            : { plannedTotal: itemsResponse.plannedTotal })}
           loading={props.itemsLoading?.[node.id] === true}
           error={props.itemsError?.[node.id] ?? null}
           readOnly={props.readOnly === true}

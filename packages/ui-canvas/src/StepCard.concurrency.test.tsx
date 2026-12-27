@@ -30,6 +30,7 @@ const noop = (): void => undefined;
 
 interface RuntimeOptions {
   nodeItems?: CanvasRuntimeValue['nodeItems'];
+  plannedTotalsByNode?: CanvasRuntimeValue['plannedTotalsByNode'];
   graph?: GraphIR;
   readOnly?: boolean;
   onSelectNode?: (nodeId: string | null) => void;
@@ -70,6 +71,9 @@ function runtime(options: RuntimeOptions = {}): CanvasRuntimeValue {
     diagnostics: [],
     ...(options.graph === undefined ? {} : { graph: options.graph }),
     ...(options.nodeItems === undefined ? {} : { nodeItems: options.nodeItems }),
+    ...(options.plannedTotalsByNode === undefined
+      ? {}
+      : { plannedTotalsByNode: options.plannedTotalsByNode }),
     ...(options.readOnly === undefined ? {} : { readOnly: options.readOnly }),
   } as unknown as CanvasRuntimeValue;
 }
@@ -192,6 +196,7 @@ describe('StepCard in-card concurrency progress', () => {
     const html = render(
       runtime({
         graph: concurrencyGraph(),
+        plannedTotalsByNode: { n1: 20 },
         nodeItems: {
           n1: [
             ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
@@ -207,7 +212,7 @@ describe('StepCard in-card concurrency progress', () => {
     // The visible row is a compact single-line summary; the full five-count breakdown lives
     // in its hover title.
     expect(html).toContain('data-concurrency-summary="true"');
-    expect(html).toContain('>运行中 4/20<');
+    expect(html).toContain('>完成 13/20 · 运行 4<');
     expect(html).toContain('title="共20 · 等待中0 · 排队等浏览器0 · 运行中4 · 待确认1 · 已完成13 · 失败2 · 已跳过0"');
     // Exception chips appear only when there is something to act on.
     expect(html).toContain('data-concurrency-alert="failed"');
@@ -227,6 +232,7 @@ describe('StepCard in-card concurrency progress', () => {
     const html = render(
       runtime({
         graph: concurrencyGraph(),
+        plannedTotalsByNode: { n1: 20 },
         nodeItems: {
           n1: [
             ...Array.from({ length: 13 }, () => ({ state: 'approved' })),
@@ -241,7 +247,7 @@ describe('StepCard in-card concurrency progress', () => {
     expect(summaryTag).toContain('shrink-0');
     expect(summaryTag).toContain('whitespace-nowrap');
     expect(summaryTag).not.toContain('truncate');
-    expect(html).toContain('>运行中 4/20<');
+    expect(html).toContain('>完成 13/20 · 运行 4<');
 
     // Summary + ×20 stay together in the primary row; the two exception chips occupy their
     // own row so they can never squeeze the summary below readability.
@@ -262,6 +268,7 @@ describe('StepCard in-card concurrency progress', () => {
     const html = render(
       runtime({
         graph: concurrencyGraph(),
+        plannedTotalsByNode: { n1: 1 },
         nodeItems: { n1: [{ state: 'approved' }] },
       }),
     );
@@ -275,6 +282,20 @@ describe('StepCard in-card concurrency progress', () => {
   it('renders no progress line for a step without items', () => {
     const html = render(runtime({ graph: concurrencyGraph() }));
     expect(html).not.toContain('data-concurrency-progress');
+  });
+
+  it('hides the percentage bar and shows absolute counts when the plan is unknown', () => {
+    const html = render(
+      runtime({
+        graph: concurrencyGraph(),
+        nodeItems: { n1: [{ state: 'approved' }, { state: 'running' }] },
+      }),
+    );
+    // No plan => uncertain strip, never a row-derived percentage bar.
+    expect(html).toContain('data-concurrency-progress-uncertain="true"');
+    expect(html).not.toContain('h-full bg-success');
+    expect(html).not.toContain('h-full bg-accent-solid');
+    expect(html).toContain('运行中 1 条');
   });
 });
 
@@ -299,6 +320,7 @@ describe('StepCard embedded concurrency badge', () => {
     const html = render(
       runtime({
         graph: concurrencyGraph(),
+        plannedTotalsByNode: { n1: 3 },
         nodeItems: {
           n1: [
             { state: 'approved' },
@@ -393,6 +415,7 @@ describe('StepCard browser queue merge by itemKey (Issue #159 R1)', () => {
   it('merges SSE waiting over GET running without double-counting, and acquired clears stale GET wait', () => {
     const base = runtime({
       graph: concurrencyGraph(),
+      plannedTotalsByNode: { n1: 2 },
       nodeItems: {
         n1: [
           { itemKey: 'e1', state: 'running' },
@@ -477,5 +500,28 @@ describe('StepCard browser queue merge by itemKey (Issue #159 R1)', () => {
     const itemHtml = render(itemOnly);
     expect(itemHtml).not.toContain('1/0');
     expect(itemHtml).toContain('>排队等浏览器<');
+  });
+});
+
+
+describe('plannedTotal in the step card (issue #167)', () => {
+  it('uses the planned total for the summary, bar total and ×N badge when rows lag behind', () => {
+    const html = render(
+      runtime({
+        graph: concurrencyGraph(),
+        nodeItems: {
+          n1: [
+            { state: 'approved' },
+            { state: 'running' },
+          ],
+        },
+        plannedTotalsByNode: { n1: 5 },
+      }),
+    );
+    expect(html).toContain('data-concurrency-progress-total="5"');
+    expect(html).toContain('>完成 1/5 · 运行 1<');
+    expect(html).toContain('data-fanout-badge="×5"');
+    // The waiting remainder is counted from plannedTotal - rows.
+    expect(html).toContain('title="共5 · 等待中3 · 排队等浏览器0 · 运行中1 · 待确认0 · 已完成1 · 失败0 · 已跳过0"');
   });
 });

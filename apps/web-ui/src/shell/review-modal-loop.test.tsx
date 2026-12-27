@@ -356,6 +356,25 @@ function reviewModalProps(
   };
 }
 
+function reviewModalPropsWithApproval(approval: boolean): React.ComponentProps<typeof ReviewModal> {
+  const base = reviewModalProps('text', 'body');
+  const run = base.run as RunView;
+  return {
+    ...base,
+    run: {
+      ...run,
+      nodes: run.nodes.map((node) =>
+        node.nodeId === 'art-1'
+          ? {
+              ...node,
+              ...(approval ? { awaitingApproval: { attempt: 1, branchCandidates: [] } } : {}),
+            }
+          : node,
+      ),
+    },
+  };
+}
+
 function clickButton(el: HTMLElement, predicate: (text: string) => boolean): void {
   const button = Array.from(el.querySelectorAll('button')).find((candidate) =>
     predicate(`${candidate.textContent ?? ''} ${candidate.getAttribute('aria-label') ?? ''}`),
@@ -386,4 +405,19 @@ describe('review modal renders stably in every state', () => {
       });
     }
   }
+});
+
+describe('review modal approval footer keys on the runtime flag', () => {
+  it('shows the approval footer when the runtime carries awaitingApproval', async () => {
+    const el = await mount(<ReviewModal {...reviewModalPropsWithApproval(true)} />);
+    expect(el.textContent).toContain('采纳放行');
+    expect(el.textContent).toContain('打回重做');
+  });
+
+  it('does not show the approval footer when only state=waiting_approval is set', async () => {
+    // runView's art-1 node keeps state 'waiting_approval' but sets no awaitingApproval.
+    const el = await mount(<ReviewModal {...reviewModalPropsWithApproval(false)} />);
+    expect(el.textContent).not.toContain('采纳放行');
+    expect(el.textContent).not.toContain('打回重做');
+  });
 });

@@ -2384,6 +2384,21 @@ export class GraphInterpreter {
         effectivePlannedByStep.set(stepId, merged);
       }
 
+      // Issue #167: the authoritative deduped planned count for a step, stamped onto each
+      // per-item `node_queued` payload so the items API never has to guess a denominator from
+      // the rows it happens to have built. Deduped by itemKey because `effectivePlannedByStep`
+      // merges the original scope back in after a `skip_failed` replan; the merge can repeat a
+      // key and the planned total must stay stable across replays.
+      const dedupedPlannedTotalOf = (stepId: string): number | undefined => {
+        const plannedItems = effectivePlannedByStep.get(stepId);
+        if (plannedItems === undefined) return undefined;
+        const keys = new Set<string>();
+        for (const planned of plannedItems) {
+          if (planned.itemKey !== undefined) keys.add(planned.itemKey);
+        }
+        return keys.size > 0 ? keys.size : undefined;
+      };
+
       // Aggregate an element step once every one of its planned items has been attempted and
       // none of them is still in flight.
       let progressed = false;
@@ -2581,7 +2596,14 @@ export class GraphInterpreter {
         attempted.add(task.key);
         if (!queuedKeys.has(task.key)) {
           queuedKeys.add(task.key);
-          await emit(task.stepId, 1, 'node_queued', {}, task.itemKey);
+          const plannedTotal = dedupedPlannedTotalOf(task.stepId);
+          await emit(
+            task.stepId,
+            1,
+            'node_queued',
+            plannedTotal === undefined ? {} : { plannedTotal },
+            task.itemKey,
+          );
         }
         const outputArtifact = outputArtifactOf(task.planned.node);
         const artifactId = outputArtifact?.id ?? task.stepId;

@@ -202,6 +202,63 @@ function graphWithElementStep(requiresApproval = false): Record<string, unknown>
   };
 }
 
+/**
+ * A two-hop element chain: `a-root` (whole list) → `s0` → `a-src` → `s-a` (the step under
+ * test). Exercises the lineage-root fallback: `s-a`'s direct source is `a-src`, whose whole
+ * list may not exist yet, so the plan can only be recovered from `a-root`.
+ */
+function graphWithRootChain(): Record<string, unknown> {
+  const listType = {
+    media: 'json',
+    cardinality: 'list',
+    elementType: { media: 'json', cardinality: 'single' },
+  };
+  const singleType = { media: 'json', cardinality: 'single' };
+  const step = (id: string): Record<string, unknown> => ({
+    id,
+    nodeType: 'step',
+    label: id,
+    kind: 'skill',
+    executionTier: 'fast',
+    skillRef: { skillId: 's', skillVersion: '1' },
+    inputs: [{ slot: 'item', label: 'item', required: true, dataType: singleType }],
+    outputs: [{ slot: 'out', label: 'out', required: true, dataType: listType }],
+    config: {},
+  });
+  return {
+    graphId: 'g-1',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      { id: 'a-root', nodeType: 'artifact', label: 'root', dataType: listType },
+      step('s0'),
+      { id: 'a-src', nodeType: 'artifact', label: 'mid', dataType: listType },
+      step('s-a'),
+      { id: 'a-out', nodeType: 'artifact', label: 'out', dataType: listType },
+    ],
+    edges: [
+      { id: 'e-root', source: 'a-root', target: 's0', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e-r', source: 's0', target: 'a-src', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-src', source: 'a-src', target: 's-a', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e-o', source: 's-a', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ],
+  };
+}
+
+function itemsRow(
+  id: string,
+  runId: string,
+  nodeId: string,
+  count: number,
+  attempt = 1,
+): { id: string; inputHash: string; items: Array<{ elementId: string }> } {
+  return {
+    id,
+    inputHash: `ih-${id}`,
+    items: Array.from({ length: count }, (_, i) => ({ elementId: `${id}-${String(i)}` })),
+  };
+}
+
 function itemRepo(): RepositoryPort & {
   items: Array<{ nodeId: string; itemKey: string; state: string }>;
 } {
@@ -1090,6 +1147,473 @@ describe('hot-inheritance status route (Issue #52 stage B, WP-B4)', () => {
       expect(
         (await app.request('http://127.0.0.1/runs/run-mine/nodes/nope/evolution-status')).status,
       ).toBe(404);
+    });
+  });
+});
+
+describe('issue #167 plannedTotal + truncated preview', () => {
+  function busReturning(events: CanvasStreamEvent[]): Dependencies['eventBus'] {
+    return {
+      async publish() {},
+      async replayAfterSeq() {
+        return events;
+      },
+      async subscribe() {
+        return () => {};
+      },
+    };
+  }
+
+  function withBus(deps: Dependencies, events: CanvasStreamEvent[]): Dependencies {
+    (deps as unknown as { eventBus: Dependencies['eventBus'] }).eventBus =
+      busReturning(events);
+    return deps;
+  }
+
+  function queuedEvent(seq: number, plannedTotal: number): CanvasStreamEvent {
+    return {
+      runId: 'x',
+      seq,
+      nodeId: 's-a',
+      attempt: 1,
+      itemKey: 'e1',
+      ts: seq,
+      kind: 'node_queued',
+      payload: { plannedTotal },
+    } as unknown as CanvasStreamEvent;
+  }
+
+  async function insertRunFull(
+    sql: Parameters<Parameters<typeof withDb>[0]>[1],
+    runId: string,
+    graph: unknown,
+    extra: { baseRunId?: string; frozenLists?: Record<string, string> },
+  ): Promise<void> {
+    const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+    await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status, base_run_id, frozen_lists)
+      VALUES (${runId}, 'ws-1', 'g-1', 1, ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb, 'succeeded',
+        ${extra.baseRunId ?? null}, ${extra.frozenLists === undefined ? null : JSON.stringify(extra.frozenLists)}::jsonb)`;
+  }
+
+  it('reads the latest node_queued plannedTotal from the event log', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-planned-events';
+      await insertRun(sql, runId, graphWithElementStep());
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e1', 1, 'running')`;
+      const deps = withBus(depsFor(db), [queuedEvent(1, 4), queuedEvent(2, 5)]);
+      const app = createApiRoutes(deps);
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(5);
+    });
+  });
+
+  it('backfills plannedTotal from a base run source list when the event log predates the payload', async () => {
+    await withDb(async (db, sql) => {
+      const baseRunId = 'run-planned-base';
+      const childRunId = 'run-planned-child';
+      const graph = graphWithElementStep();
+      await insertRun(sql, baseRunId, graph);
+      await insertRunFull(sql, childRunId, graph, { baseRunId });
+      const sourceItems = Array.from({ length: 5 }, (_, i) => ({ elementId: `e${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('src-base', 'ws-1', ${baseRunId}, 'a-src', 1, 'ih-src', 'json', 'videos', 'sl://local/base/videos.json', 10, '', ${JSON.stringify(sourceItems)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${childRunId}, 's-a', 'e0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${childRunId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(5);
+    });
+  });
+
+  it('backfills plannedTotal from a frozen source list', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-planned-frozen';
+      const graph = graphWithElementStep();
+      const sourceItems = [{ elementId: 'e0' }, { elementId: 'e1' }, { elementId: 'e2' }];
+      await sql`INSERT INTO frozen_lists (id, workspace_id, source_run_id, source_node_id, artifact, item_count)
+        VALUES ('frozen-1', 'ws-1', ${runId}, 'a-src', ${JSON.stringify({ artifactId: 'f', runId, nodeId: 'a-src', attempt: 1, inputHash: 'ih', type: 'json', summary: 's', storageUri: 'sl://local/x', sizeBytes: 1, items: sourceItems })}::jsonb, 3)`;
+      await insertRunFull(sql, runId, graph, { frozenLists: { 'a-src': 'frozen-1' } });
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(3);
+    });
+  });
+
+  it('omits plannedTotal when the source list is not ready', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-planned-unready';
+      await insertRun(sql, runId, graphWithElementStep());
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e1', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('flags preview.truncated at the 4000-unit boundary and passes the real artifactId', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-truncation';
+      await insertRun(sql, runId, graphWithElementStep());
+      const texts: Record<string, number> = { e3999: 3999, e4000: 4000, e4001: 4001 };
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES
+          (${runId}, 's-a', 'e3999', 1, 'succeeded'),
+          (${runId}, 's-a', 'e4000', 1, 'succeeded'),
+          (${runId}, 's-a', 'e4001', 1, 'succeeded')`;
+      // Model the real production shape: `executors.ts` persists `previewMeta.text` already
+      // clipped to 4000 code units while `size_bytes` records the whole body, so a preview of
+      // exactly 4000 can still be a clipped body (issue #167 P0).
+      for (const [key, len] of Object.entries(texts)) {
+        await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, preview_meta)
+          VALUES (${`art-${key}`}, 'ws-1', ${runId}, 'a-out', 1, ${`ih-${key}`}, 'markdown', 's', ${`sl://local/t/${key}.md`}, ${len}, ${key}, ${JSON.stringify({ text: 'x'.repeat(Math.min(len, 4000)) })}::jsonb)`;
+      }
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as {
+        items: Array<{ itemKey: string; artifactId?: string; preview?: { text?: string; truncated?: boolean } }>;
+      };
+      const at = (key: string) => body.items.find((item) => item.itemKey === key);
+      expect(at('e3999')?.preview?.truncated).toBeUndefined();
+      expect(at('e3999')?.preview?.text?.length).toBe(3999);
+      expect(at('e4000')?.preview?.truncated).toBeUndefined();
+      expect(at('e4000')?.preview?.text?.length).toBe(4000);
+      expect(at('e4001')?.preview?.truncated).toBe(true);
+      expect(at('e4001')?.preview?.text?.length).toBe(4000);
+      expect(at('e4001')?.artifactId).toBe('art-e4001');
+    });
+  });
+
+  it('backfills through a cache-ready artifact_ready reference into another run', async () => {
+    await withDb(async (db, sql) => {
+      const originRunId = 'run-cache-origin';
+      const childRunId = 'run-cache-child';
+      const graph = graphWithElementStep();
+      await insertRun(sql, originRunId, graph);
+      await insertRun(sql, childRunId, graph);
+      const sourceItems = Array.from({ length: 4 }, (_, i) => ({ elementId: `e${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-cached-src', 'ws-1', ${originRunId}, 'a-src', 1, 'ih-cached', 'json', 'videos', 'sl://local/cached/videos.json', 10, '', ${JSON.stringify(sourceItems)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${childRunId}, 's-a', 'e0', 1, 'running')`;
+      // The child reused the source list from the origin run (cache hit): only the event says where.
+      const readyEvent = {
+        runId: childRunId,
+        seq: 5,
+        nodeId: 'a-src',
+        attempt: 1,
+        itemKey: '',
+        ts: 5,
+        kind: 'artifact_ready',
+        payload: { artifactId: 'art-cached-src', fromCache: true },
+      } as unknown as CanvasStreamEvent;
+      const deps = withBus(depsFor(db), [readyEvent]);
+      const app = createApiRoutes(deps);
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${childRunId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(4);
+    });
+  });
+
+  it('omits plannedTotal when the source only has scattered per-item rows', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-scatter';
+      const graph = graphWithElementStep();
+      await insertRun(sql, runId, graph);
+      // Two per-item rows and no aggregate row: a partial trial cannot prove a whole list.
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('src-p0', 'ws-1', ${runId}, 'a-src', 2, 'ih-p0', 'json', 'e0', 'sl://local/p0.json', 1, 'e0', '[]'::jsonb),
+               ('src-p1', 'ws-1', ${runId}, 'a-src', 2, 'ih-p1', 'json', 'e1', 'sl://local/p1.json', 1, 'e1', '[]'::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('uses the latest attempt aggregate and never unions versions', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-versions';
+      const graph = graphWithElementStep();
+      await insertRun(sql, runId, graph);
+      const v1 = Array.from({ length: 5 }, (_, i) => ({ elementId: `v1-${String(i)}` }));
+      const v2 = Array.from({ length: 2 }, (_, i) => ({ elementId: `v2-${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('src-v1', 'ws-1', ${runId}, 'a-src', 1, 'ih-v1', 'json', 'v1', 'sl://local/v1.json', 10, '', ${JSON.stringify(v1)}::jsonb),
+               ('src-v2', 'ws-1', ${runId}, 'a-src', 2, 'ih-v2', 'json', 'v2', 'sl://local/v2.json', 10, '', ${JSON.stringify(v2)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'v2-0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(2);
+    });
+  });
+
+  it('ignores a per-item artifact_ready event and never counts it as the whole list', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-per-item-event';
+      const graph = graphWithElementStep();
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-per-item', 'ws-1', ${runId}, 'a-src', 1, 'ih-per', 'json', 'e0', 'sl://local/per.json', 1, 'e0', ${JSON.stringify([{ elementId: 'e0' }])}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e0', 1, 'running')`;
+      const perItemEvent = {
+        runId,
+        seq: 5,
+        nodeId: 'a-src',
+        attempt: 1,
+        itemKey: 'e0',
+        ts: 5,
+        kind: 'artifact_ready',
+        payload: { artifactId: 'art-per-item', itemKey: 'e0', fromCache: true },
+      } as unknown as CanvasStreamEvent;
+      const deps = withBus(depsFor(db), [perItemEvent]);
+      const app = createApiRoutes(deps);
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('never reads an artifact from another workspace as the source list', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-cross-ws';
+      const graph = graphWithElementStep();
+      await insertRun(sql, runId, graph);
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES ('run-ws2', 'ws-2', 'g-1', 1, ${JSON.stringify(graph)}::jsonb, '{"version":1,"contentHash":"h","entries":{},"assetUris":{}}'::jsonb, 'succeeded')`;
+      const items = Array.from({ length: 5 }, (_, i) => ({ elementId: `w${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-ws2', 'ws-2', 'run-ws2', 'a-src', 1, 'ih-ws2', 'json', 'x', 'sl://local/ws2.json', 10, '', ${JSON.stringify(items)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'e0', 1, 'running')`;
+      const readyEvent = {
+        runId,
+        seq: 5,
+        nodeId: 'a-src',
+        attempt: 1,
+        itemKey: '',
+        ts: 5,
+        kind: 'artifact_ready',
+        payload: { artifactId: 'art-ws2', fromCache: true },
+      } as unknown as CanvasStreamEvent;
+      const deps = withBus(depsFor(db), [readyEvent]);
+      const app = createApiRoutes(deps);
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('rejects a baseRunId ancestor that belongs to a different graph', async () => {
+    await withDb(async (db, sql) => {
+      const childRunId = 'run-cross-graph-child';
+      const graph = graphWithElementStep();
+      await insertRunFull(sql, childRunId, graph, { baseRunId: 'run-other-graph' });
+      await sql`INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, status)
+        VALUES ('run-other-graph', 'ws-1', 'g-other', 1, ${JSON.stringify(graph)}::jsonb, '{"version":1,"contentHash":"h","entries":{},"assetUris":{}}'::jsonb, 'succeeded')`;
+      const items = Array.from({ length: 5 }, (_, i) => ({ elementId: `g${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-other-graph', 'ws-1', 'run-other-graph', 'a-src', 1, 'ih-og', 'json', 'x', 'sl://local/og.json', 10, '', ${JSON.stringify(items)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${childRunId}, 's-a', 'e0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${childRunId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('backfills through the lineage root list when the direct source is not produced yet', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-root-backtrack';
+      const listType = {
+        media: 'json',
+        cardinality: 'list',
+        elementType: { media: 'json', cardinality: 'single' },
+      };
+      const singleType = { media: 'json', cardinality: 'single' };
+      const step = (id: string) => ({
+        id,
+        nodeType: 'step',
+        label: id,
+        kind: 'skill',
+        executionTier: 'fast',
+        skillRef: { skillId: 's', skillVersion: '1' },
+        inputs: [{ slot: 'item', label: 'item', required: true, dataType: singleType }],
+        outputs: [{ slot: 'out', label: 'out', required: true, dataType: listType }],
+        config: {},
+      });
+      const graph = {
+        graphId: 'g-1',
+        version: 1,
+        blackboardSchemaVersion: 1,
+        nodes: [
+          { id: 'a-root', nodeType: 'artifact', label: 'root', dataType: listType },
+          step('s0'),
+          { id: 'a-src', nodeType: 'artifact', label: 'mid', dataType: listType },
+          step('s-a'),
+          { id: 'a-out', nodeType: 'artifact', label: 'out', dataType: listType },
+        ],
+        edges: [
+          { id: 'e-root', source: 'a-root', target: 's0', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+          { id: 'e-r', source: 's0', target: 'a-src', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+          { id: 'e-src', source: 'a-src', target: 's-a', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+          { id: 'e-o', source: 's-a', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+        ],
+      };
+      await insertRun(sql, runId, graph);
+      const rootItems = Array.from({ length: 3 }, (_, i) => ({ elementId: `r${String(i)}` }));
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-root', 'ws-1', ${runId}, 'a-root', 1, 'ih-root', 'json', 'x', 'sl://local/root.json', 10, '', ${JSON.stringify(rootItems)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(3);
+    });
+  });
+
+  function insertWholeList(
+    sql: Parameters<Parameters<typeof withDb>[0]>[1],
+    runId: string,
+    nodeId: string,
+    count: number,
+    attempt = 1,
+  ): Promise<unknown> {
+    const row = itemsRow(`art-${nodeId}-${String(attempt)}`, runId, nodeId, count, attempt);
+    return sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+      VALUES (${row.id}, 'ws-1', ${runId}, ${nodeId}, ${attempt}, ${row.inputHash}, 'json', 'x', 'sl://local/x.json', 10, '', ${JSON.stringify(row.items)}::jsonb)`;
+  }
+
+  it('falls back to the lineage root list when the direct source has no aggregate', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-r3-no-direct';
+      await insertRun(sql, runId, graphWithRootChain());
+      await insertWholeList(sql, runId, 'a-root', 5);
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(5);
+    });
+  });
+
+  it('prefers the direct aggregate over the lineage root when it exists', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-r3-direct';
+      await insertRun(sql, runId, graphWithRootChain());
+      await insertWholeList(sql, runId, 'a-root', 5);
+      await insertWholeList(sql, runId, 'a-src', 2);
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(2);
+    });
+  });
+
+  it('omits plannedTotal when same-attempt direct aggregates conflict (never falls back to the root)', async () => {
+    await withDb(async (db, sql) => {
+      const runId = 'run-r3-conflict';
+      await insertRun(sql, runId, graphWithRootChain());
+      // The root is a confident 5, but the direct source has two disagreeing aggregates
+      // (2 vs 3) at the same attempt — the count is ambiguous and must stay undefined,
+      // not silently widen to the root's 5.
+      await insertWholeList(sql, runId, 'a-root', 5);
+      const two = itemsRow('art-conflict-two', runId, 'a-src', 2);
+      const three = itemsRow('art-conflict-three', runId, 'a-src', 3);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES (${two.id}, 'ws-1', ${runId}, 'a-src', 1, ${two.inputHash}, 'json', 'x', 'sl://local/two.json', 10, '', ${JSON.stringify(two.items)}::jsonb),
+               (${three.id}, 'ws-1', ${runId}, 'a-src', 1, ${three.inputHash}, 'json', 'x', 'sl://local/three.json', 10, '', ${JSON.stringify(three.items)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
+    });
+  });
+
+  it('keeps walking past a per-item-only current run to the parent whole list', async () => {
+    await withDb(async (db, sql) => {
+      const parentRunId = 'run-r3-anc-parent';
+      const runId = 'run-r3-anc-child';
+      await insertRun(sql, parentRunId, graphWithRootChain());
+      await insertRunFull(sql, runId, graphWithRootChain(), { baseRunId: parentRunId });
+      // The root is a confident 5 on the current run, but the direct source lives on the parent.
+      await insertWholeList(sql, runId, 'a-root', 5);
+      await insertWholeList(sql, parentRunId, 'a-src', 2);
+      // Current run only has a per-item (non-aggregate) row for a-src — a `missing` that must
+      // NOT stop the ancestor walk, or we would wrongly fall back to the root's 5.
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-anc-child-per', 'ws-1', ${runId}, 'a-src', 1, 'ih-anc-child-per', 'json', 'e0', 'sl://local/anc-per.json', 5, 'e0', ${JSON.stringify([{ elementId: 'e0' }])}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect(body.plannedTotal).toBe(2);
+    });
+  });
+
+  it('returns undefined when a grandparent has a same-attempt conflict past a per-item parent', async () => {
+    await withDb(async (db, sql) => {
+      const grandRunId = 'run-r3-anc-grand';
+      const parentRunId = 'run-r3-anc-mid';
+      const runId = 'run-r3-anc-leaf';
+      await insertRun(sql, grandRunId, graphWithRootChain());
+      await insertRunFull(sql, parentRunId, graphWithRootChain(), { baseRunId: grandRunId });
+      await insertRunFull(sql, runId, graphWithRootChain(), { baseRunId: parentRunId });
+      // Root is a confident 5 on the leaf run, which must never be reached.
+      await insertWholeList(sql, runId, 'a-root', 5);
+      // Parent run only has a per-item row for a-src (a `missing`), so the walk continues.
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES ('art-anc-mid-per', 'ws-1', ${parentRunId}, 'a-src', 1, 'ih-anc-mid-per', 'json', 'p0', 'sl://local/anc-mid-per.json', 5, 'p0', ${JSON.stringify([{ elementId: 'p0' }])}::jsonb)`;
+      // Grandparent run has two disagreeing same-attempt aggregates (2 vs 3): a `conflict`
+      // that must yield undefined, never widening to the leaf root's 5.
+      const two = itemsRow('art-anc-grand-two', grandRunId, 'a-src', 2);
+      const three = itemsRow('art-anc-grand-three', grandRunId, 'a-src', 3);
+      await sql`INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes, item_key, items)
+        VALUES (${two.id}, 'ws-1', ${grandRunId}, 'a-src', 1, ${two.inputHash}, 'json', 'x', 'sl://local/gp-two.json', 10, '', ${JSON.stringify(two.items)}::jsonb),
+               (${three.id}, 'ws-1', ${grandRunId}, 'a-src', 1, ${three.inputHash}, 'json', 'x', 'sl://local/gp-three.json', 10, '', ${JSON.stringify(three.items)}::jsonb)`;
+      await sql`INSERT INTO run_items (run_id, node_id, item_key, attempt, state)
+        VALUES (${runId}, 's-a', 'r0', 1, 'running')`;
+      const app = createApiRoutes(depsFor(db));
+      const body = (await (
+        await app.request(new Request(`http://127.0.0.1/runs/${runId}/nodes/s-a/items`))
+      ).json()) as { plannedTotal?: number };
+      expect('plannedTotal' in body).toBe(false);
     });
   });
 });

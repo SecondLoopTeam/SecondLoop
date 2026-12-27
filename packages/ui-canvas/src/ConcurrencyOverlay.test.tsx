@@ -475,7 +475,9 @@ describe('deriveNodeConcurrencyBadges', () => {
       ...Array.from({ length: 2 }, () => ({ state: 'failed' })),
       { state: 'takeover' },
     ];
-    const badges = deriveNodeConcurrencyBadges(graph, { 's-comments': items });
+    const badges = deriveNodeConcurrencyBadges(graph, { 's-comments': items }, undefined, {
+      's-comments': 20,
+    });
     expect(badges['s-comments']).toMatchObject({
       mode: 'runtime',
       text: '×20',
@@ -498,6 +500,18 @@ describe('deriveNodeConcurrencyBadges', () => {
     const ghostOutput = deriveNodeConcurrencyBadges(graph, undefined, new Set(['out-comments']));
     expect(ghostOutput['s-comments']).toBeDefined();
     expect(ghostOutput['out-comments']).toBeUndefined();
+  });
+
+  it('badges the planned total on both the step and its output artifact when rows lag behind', () => {
+    const badges = deriveNodeConcurrencyBadges(
+      graph,
+      { 's-comments': [{ state: 'approved' }, { state: 'running' }] },
+      undefined,
+      { 's-comments': 5 },
+    );
+    expect(badges['s-comments']).toMatchObject({ mode: 'runtime', text: '×5', count: 5 });
+    // The artifact card shares the step's badge, so both show ×5.
+    expect(badges['out-comments']).toEqual(badges['s-comments']);
   });
 });
 

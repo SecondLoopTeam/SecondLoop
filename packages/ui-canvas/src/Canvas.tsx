@@ -223,6 +223,11 @@ export interface CanvasProps extends CanvasActions {
    * absent keeps the design-mode `×N` badge.
    */
   nodeItems?: Readonly<Record<string, readonly { state: string; lineageId?: string }[]>>;
+  /**
+   * Authoritative planned item count per step node id (Issue #167). When present, the `×N`
+   * badge, aggregate progress and waiting count use it instead of the built row count.
+   */
+  plannedTotalsByNode?: Readonly<Record<string, number>>;
   /** True while the selected run was started with a trial scope; artifacts get the badge. */
   trialRun?: boolean;
   /** Opens the full-screen batch review console for a concurrent step. */
@@ -385,6 +390,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
     onViewportChange,
     canvasHandleRef,
     nodeItems,
+    plannedTotalsByNode,
     trialRun,
     onOpenConcurrency,
     onFreezeList,
@@ -538,12 +544,12 @@ function CanvasSurface(props: CanvasSurfaceProps) {
 
   const concurrencyBadgeValue = useMemo(
     () => ({
-      badgesByNode: deriveNodeConcurrencyBadges(graph, nodeItems, ghostNodeIds),
+      badgesByNode: deriveNodeConcurrencyBadges(graph, nodeItems, ghostNodeIds, plannedTotalsByNode),
       onHoverLane: setHoveredLaneId,
       ...(onOpenConcurrency === undefined ? {} : { onOpenConcurrency }),
       readOnly: readOnly === true,
     }),
-    [graph, nodeItems, ghostNodeIds, onOpenConcurrency, readOnly],
+    [graph, nodeItems, ghostNodeIds, plannedTotalsByNode, onOpenConcurrency, readOnly],
   );
 
   const lineageIds = useMemo(() => lineageIdsOfItems(nodeItems), [nodeItems]);
@@ -1179,6 +1185,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       // The in-card concurrency progress panel reads the same per-item lists the overlay
       // badges do, so a step card and its ×N badge can never disagree.
       ...(nodeItems === undefined ? {} : { nodeItems }),
+      ...(plannedTotalsByNode === undefined ? {} : { plannedTotalsByNode }),
       ...(frozenListIds === undefined ? {} : { frozenListIds }),
       ...(aiEditByNode === undefined ? {} : { aiEditByNode }),
       runId: run?.runId ?? null,
@@ -1238,6 +1245,7 @@ function CanvasSurface(props: CanvasSurfaceProps) {
       highlight,
       diagnostics,
       nodeItems,
+      plannedTotalsByNode,
       frozenListIds,
       onFreezeList,
       onOpenAlignment,

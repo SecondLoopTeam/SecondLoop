@@ -406,7 +406,12 @@ describe('ArtifactCard embedded concurrency badge (Issue #126)', () => {
     callbacks: { onOpenConcurrency?: (stepId: string) => void; onHoverLane?: (laneId: string | null) => void } = {},
   ): ConcurrencyBadgeContextValue {
     return {
-      badgesByNode: deriveNodeConcurrencyBadges(rt.graph ?? concurrencyGraph(), rt.nodeItems),
+      badgesByNode: deriveNodeConcurrencyBadges(
+        rt.graph ?? concurrencyGraph(),
+        rt.nodeItems,
+        undefined,
+        rt.plannedTotalsByNode,
+      ),
       readOnly: rt.readOnly === true,
       ...(callbacks.onOpenConcurrency === undefined
         ? {}
@@ -435,6 +440,7 @@ describe('ArtifactCard embedded concurrency badge (Issue #126)', () => {
   it('renders runtime ×<count> with a failure dot when items fail', async () => {
     const rt = runtime({
       graph: concurrencyGraph(),
+      plannedTotalsByNode: { s1: 3 },
       nodeItems: { s1: [{ state: 'approved' }, { state: 'failed' }, { state: 'takeover' }] },
     });
     const container = await mount(
@@ -452,6 +458,7 @@ describe('ArtifactCard embedded concurrency badge (Issue #126)', () => {
   it('renders a takeover dot when a runtime item awaits the operator', async () => {
     const rt = runtime({
       graph: concurrencyGraph(),
+      plannedTotalsByNode: { s1: 2 },
       nodeItems: { s1: [{ state: 'approved' }, { state: 'takeover' }] },
     });
     const container = await mount(

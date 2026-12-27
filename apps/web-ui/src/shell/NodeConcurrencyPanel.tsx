@@ -40,6 +40,8 @@ export interface ConcurrencyStepPanelProps {
   lane: ConcurrencyLane;
   runId: string | null;
   items: readonly RunNodeItem[];
+  /** Authoritative planned item count from the run (Issue #167); absent means unknown. */
+  plannedTotal?: number;
   autoRelease?: boolean;
   loading?: boolean;
   error?: string | null;
@@ -182,8 +184,21 @@ export function ConcurrencyStepPanel(props: ConcurrencyStepPanelProps) {
     setTrialError(null);
   }, [preferred?.itemKey]);
 
-  const progress = aggregateItemProgress(items);
-  const badge = itemCountBadge(items);
+  const baseProgress = aggregateItemProgress(items);
+  const plannedTotal = props.plannedTotal;
+  const plannedKnown =
+    plannedTotal !== undefined && Number.isFinite(plannedTotal) && plannedTotal >= 0;
+  const progress: typeof baseProgress = plannedKnown
+    ? (() => {
+        const target = Math.max(Math.floor(plannedTotal as number), baseProgress.total);
+        return {
+          ...baseProgress,
+          total: target,
+          pending: baseProgress.pending + Math.max(0, target - baseProgress.total),
+        };
+      })()
+    : baseProgress;
+  const badge = itemCountBadge(items, props.plannedTotal);
   const failedKeys = failedItemKeys(items);
   const failedCount = failedKeys.length;
   const compare = trialCompare(selectedItem, trialResult);
@@ -306,12 +321,12 @@ export function ConcurrencyStepPanel(props: ConcurrencyStepPanelProps) {
           <p className="font-label-sm text-label-sm leading-relaxed text-text-secondary">
             {`按上游列表「${lane.sourceLabel}」逐条处理`}
           </p>
-          {items.length > 0 ? (
+          {items.length > 0 || props.plannedTotal !== undefined ? (
             <p
               data-batch-progress-summary="true"
               className="font-label-sm text-label-sm leading-relaxed text-text-muted"
             >
-              {progressSummary(progress)}
+              {progressSummary(progress, plannedKnown)}
             </p>
           ) : null}
           <div className="flex flex-wrap items-center gap-1.5">

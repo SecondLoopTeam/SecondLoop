@@ -85,20 +85,53 @@ export interface ReviewAggregateLine {
   text: string;
 }
 
-/** The console header's aggregate line in the canonical status words (Issue #159). */
-export function reviewAggregate(items: readonly RunNodeItem[]): ReviewAggregateLine {
-  const progress: ItemProgress = aggregateItemProgress(items);
-  const produced = progress.approved + progress.excluded + progress.pending + progress.takeover;
-  const text = [
-    `已产出 ${String(produced)}/${String(progress.total)}`,
-    `等待中 ${String(progress.pending)}`,
-    `排队等浏览器 ${String(progress.waitingBrowser)}`,
-    `运行中 ${String(progress.running)}`,
-    `待确认 ${String(progress.takeover)}`,
-    `已完成 ${String(progress.approved)}`,
-    `已跳过 ${String(progress.excluded)}`,
-    `失败 ${String(progress.failed)}`,
-  ].join(' · ');
+/** Fold the run's planned total into a row-based aggregate (Issue #167). */
+function withPlannedTotal(progress: ItemProgress, plannedTotal?: number): ItemProgress {
+  if (plannedTotal === undefined || !Number.isFinite(plannedTotal) || plannedTotal < 0) {
+    return progress;
+  }
+  const target = Math.max(Math.floor(plannedTotal), progress.total);
+  return {
+    ...progress,
+    total: target,
+    pending: progress.pending + Math.max(0, target - progress.total),
+  };
+}
+
+/** The console header's aggregate line in the canonical status words (Issue #159/#167). */
+export function reviewAggregate(
+  items: readonly RunNodeItem[],
+  plannedTotal?: number,
+): ReviewAggregateLine {
+  const progress: ItemProgress = withPlannedTotal(aggregateItemProgress(items), plannedTotal);
+  // Only items that actually reached an output count as 「已产出」: a `queued` row that has
+  // not been enqueued yet must never inflate the numerator (Issue #167).
+  const produced = progress.approved + progress.excluded + progress.takeover;
+  const plannedKnown =
+    plannedTotal !== undefined && Number.isFinite(plannedTotal) && plannedTotal >= 0;
+  // Unknown plan: absolute counts only, never `共 rows` — the row count is a lower bound, not
+  // the planned total (Issue #167 P1).
+  const text = plannedKnown
+    ? [
+        `共 ${String(progress.total)}`,
+        `等待中 ${String(progress.pending)}`,
+        `排队等浏览器 ${String(progress.waitingBrowser)}`,
+        `运行中 ${String(progress.running)}`,
+        `待确认 ${String(progress.takeover)}`,
+        `已完成 ${String(progress.approved)}`,
+        `失败 ${String(progress.failed)}`,
+        `已跳过 ${String(progress.excluded)}`,
+      ].join(' · ')
+    : [
+        `已产出 ${String(produced)} 条`,
+        `等待中 ${String(progress.pending)} 条`,
+        `排队等浏览器 ${String(progress.waitingBrowser)} 条`,
+        `运行中 ${String(progress.running)} 条`,
+        `待确认 ${String(progress.takeover)} 条`,
+        `已完成 ${String(progress.approved)} 条`,
+        `失败 ${String(progress.failed)} 条`,
+        `已跳过 ${String(progress.excluded)} 条`,
+      ].join(' · ');
   return {
     produced,
     total: progress.total,

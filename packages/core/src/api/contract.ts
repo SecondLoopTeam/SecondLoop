@@ -564,7 +564,21 @@ export interface RunNodeItemView {
   tokens?: number;
   variantHash?: string;
   error?: string;
-  preview?: { kind: MediaKind; url?: string; text?: string };
+  preview?: {
+    kind: MediaKind;
+    url?: string;
+    text?: string;
+    /**
+     * True when `preview.text` was cut to the per-item preview cap (Issue #167).
+     * The full body is available through `artifactId`.
+     */
+    truncated?: boolean;
+  };
+  /**
+   * The artifact row this item produced, so a consumer can fetch the full body when the
+   * inline preview was truncated (Issue #167).
+   */
+  artifactId?: string;
   /** True while this item is genuinely waiting in the shared browser queue (Issue #158). */
   waitingForBrowser?: boolean;
   /** How many items were ahead of it when it entered the browser queue. */
@@ -576,6 +590,13 @@ export interface NodeItemsResponse {
   /** True when the node's items release without a per-item human checkpoint. */
   autoRelease: boolean;
   items: RunNodeItemView[];
+  /**
+   * The authoritative number of items this step planned to run (Issue #167). Present only
+   * when it can be stated without guessing: the primary source is the interpreter's
+   * `node_queued` payload, and a historical run may have it back-computed from an unambiguously
+   * resolved upstream list. Absent (undefined) means unknown — never substitute `items.length`.
+   */
+  plannedTotal?: number;
 }
 
 /**

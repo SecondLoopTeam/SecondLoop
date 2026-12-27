@@ -19,7 +19,7 @@ import type {
   StepNode,
   TrialScope,
 } from '../index.js';
-import { GraphInterpreter } from './interpreter.js';
+import { GraphInterpreter, onceOnlyEventKey } from './interpreter.js';
 import { itemArtifactKey, materializeListItems } from './item-dimension.js';
 import { planExecution } from './plan.js';
 
@@ -3064,5 +3064,172 @@ describe('serial scheduling regression fixes (Issue #157 review)', () => {
         'e3',
       ]);
     }
+  });
+});
+
+describe('issue #167 plannedTotal on node_queued', () => {
+  const twenty = Array.from({ length: 20 }, (_, i) => `e${String(i)}`);
+
+  it('stamps every item node_queued with the deduped planned total (serial, 20 planned)', async () => {
+    const { interpreter, eventBus } = harness();
+    const graph = singleStepGraph();
+    const serialGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.nodeType === 'step'
+          ? { ...node, itemExecutionMode: 'serial' as const }
+          : node,
+      ),
+    };
+    const result = await interpreter.run({
+      runId: 'run-167-serial',
+      graph: serialGraph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', listArtifact('a-src', twenty)]]),
+      executeNode: succeedItems(),
+    });
+    expect(result.status).toBe('succeeded');
+    const queued = eventBus.events.filter(
+      (event) => event.kind === 'node_queued' && event.nodeId === 's-a',
+    );
+    expect(queued).toHaveLength(20);
+    expect(
+      queued.every((event) => (event.payload as { plannedTotal?: number })?.plannedTotal === 20),
+    ).toBe(true);
+  });
+
+  it('stamps the trial-scoped planned total (20 source, firstN=5, serial)', async () => {
+    const { interpreter, eventBus } = harness();
+    const graph = singleStepGraph();
+    const serialGraph: GraphIR = {
+      ...graph,
+      nodes: graph.nodes.map((node) =>
+        node.nodeType === 'step'
+          ? { ...node, itemExecutionMode: 'serial' as const }
+          : node,
+      ),
+    };
+    const result = await interpreter.run({
+      runId: 'run-167-trial5',
+      graph: serialGraph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', listArtifact('a-src', twenty)]]),
+      trialScope: { mode: 'firstN', n: 5 },
+      executeNode: succeedItems(),
+    });
+    expect(result.status).toBe('succeeded');
+    const queued = eventBus.events.filter(
+      (event) => event.kind === 'node_queued' && event.nodeId === 's-a',
+    );
+    // Only the 5 in-scope items are planned, and each carries that deduped total.
+    expect(queued).toHaveLength(5);
+    expect(
+      queued.every((event) => (event.payload as { plannedTotal?: number })?.plannedTotal === 5),
+    ).toBe(true);
+  });
+
+  it('reports the deduped planned total of a retry-failed replan (only the seeded item)', async () => {
+    const { interpreter, eventBus } = harness();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const first = await interpreter.run({
+      runId: 'run-167-retry-1',
+      graph: singleStepGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: async (context) => {
+        const itemKey = context.itemKey ?? '';
+        if (itemKey === 'e2') return { status: 'failed', error: 'boom e2' };
+        return {
+          status: 'succeeded',
+          artifact: itemEnvelope(context.outputArtifact.id, itemKey, context.planned.inputHash),
+        };
+      },
+    });
+    expect(first.status).toBe('succeeded');
+    const seed = new Map<string, ArtifactEnvelope>([['a-src', source]]);
+    for (const [key, artifact] of first.itemArtifacts ?? []) seed.set(key, artifact);
+    const before = eventBus.events.length;
+    const retry = await interpreter.run({
+      runId: 'run-167-retry-2',
+      graph: singleStepGraph('skip_failed'),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: seed,
+      itemSeedKeys: ['e2'],
+      executeNode: succeedItems(),
+    });
+    expect(retry.status).toBe('succeeded');
+    const retryQueued = eventBus.events
+      .slice(before)
+      .filter((event) => event.kind === 'node_queued' && event.nodeId === 's-a');
+    // Only e2 re-executes in this retry run, so the authoritative planned total is 1.
+    expect(retryQueued.length).toBeGreaterThan(0);
+    expect(
+      retryQueued.every(
+        (event) => (event.payload as { plannedTotal?: number })?.plannedTotal === 1,
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps the deduped planned total on a same-run partial replay', async () => {
+    const { interpreter, eventBus } = harness();
+    const source = listArtifact('a-src', ['e1', 'e2', 'e3']);
+    const runId = 'run-167-replay';
+
+    // First pass publishes all three per-item queued events under this run.
+    const first = await interpreter.run({
+      runId,
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-src', source]]),
+      executeNode: succeedItems(),
+    });
+    expect(first.status).toBe('succeeded');
+    const firstQueued = eventBus.events.filter(
+      (event) => event.kind === 'node_queued' && event.nodeId === 's-a',
+    );
+    expect(firstQueued).toHaveLength(3);
+
+    // A real partial replay of the SAME run: e1/e2 were already published before the crash,
+    // so the caller hands back their once-only keys. e3 still has to be emitted.
+    const alreadyEmitted = new Set<string>();
+    for (const event of firstQueued) {
+      if (event.itemKey === 'e1' || event.itemKey === 'e2') {
+        const key = onceOnlyEventKey(event.nodeId, event.attempt, event.kind, event.itemKey);
+        if (key !== undefined) alreadyEmitted.add(key);
+      }
+    }
+    expect(alreadyEmitted.size).toBe(2);
+
+    // A durable replay rehydrates the item artifacts already produced in the first pass, so the
+    // emit path re-derives the planned total instead of replaying a stored payload.
+    const replaySeed = new Map<string, ArtifactEnvelope>([['a-src', source]]);
+    for (const [key, artifact] of first.itemArtifacts ?? []) replaySeed.set(key, artifact);
+    const before = eventBus.events.length;
+    const replay = await interpreter.run({
+      runId,
+      startSeq: 999,
+      graph: singleStepGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: replaySeed,
+      executeNode: succeedItems(),
+      alreadyEmitted,
+    });
+    expect(replay.status).toBe('succeeded');
+
+    const replayedQueued = eventBus.events
+      .slice(before)
+      .filter((event) => event.kind === 'node_queued' && event.nodeId === 's-a');
+    // The two already-published items are suppressed, leaving exactly the one item (e3) that
+    // still needed to be emitted — and it carries the full deduped total of 3, never shrinking
+    // to the single item it happens to emit.
+    expect(replayedQueued).toHaveLength(1);
+    expect(replayedQueued[0]?.itemKey).toBe('e3');
+    expect((replayedQueued[0]?.payload as { plannedTotal?: number })?.plannedTotal).toBe(3);
   });
 });
