@@ -109,6 +109,12 @@ export interface UpdateStepPatch {
    * never written into `config`; omit to leave it untouched.
    */
   allowCache?: boolean;
+  /**
+   * How per-item work inside a fan-out step is scheduled (Issue #156). A top-level execution
+   * switch written to `StepNode.itemExecutionMode`, never into `config`; omit to leave it
+   * untouched.
+   */
+  itemExecutionMode?: 'parallel' | 'serial';
 }
 
 export type GraphMutationKind =

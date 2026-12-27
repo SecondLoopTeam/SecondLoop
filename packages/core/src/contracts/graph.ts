@@ -352,6 +352,13 @@ export interface StepNode {
   /** How this step reacts when some of its per-element inputs fail (Issue #52 stage B). */
   partialFailurePolicy?: PartialFailurePolicy;
   /**
+   * How per-item work inside a fan-out step is scheduled (Issue #156).
+   *
+   * `parallel` lets items run concurrently; `serial` runs one item at a time. Lives on the
+   * top-level node, never in `config`; absent on legacy graphs and defaults at runtime.
+   */
+  itemExecutionMode?: 'parallel' | 'serial';
+  /**
    * Per-slot model bindings (Issue #63). Absent = every slot follows the workspace default.
    *
    * Only `llm`/`image` are honoured this cycle; the remaining keys are reserved for 2A.
@@ -503,6 +510,17 @@ export type CanvasStreamEventKind =
    * (Issue #57 M3a). Payload: `{ sessionId, siteDomain, fromNodeId?, toNodeId? }`.
    */
   | 'proxy_identity_changed'
+  /**
+   * An item entered the shared browser queue and is waiting for a slot (Issue #156).
+   *
+   * Payload convention: `{ itemKey?, waitingAhead? }`; the event envelope carries the
+   * step's `nodeId`/`attempt` and `itemKey`. `browser_queue_acquired` announces that the
+   * item acquired the browser, and `browser_queue_abandoned` that it left the queue
+   * without acquiring one.
+   */
+  | 'browser_queue_waiting'
+  | 'browser_queue_acquired'
+  | 'browser_queue_abandoned'
   /**
    * A gateway-mediated MCP tool call started (Issue #93). Published before the tool runs so
    * the step's execution record can render the call timeline; payload carries the scrubbed
@@ -735,6 +753,11 @@ export interface CanvasStreamEvent {
    * events; carried so the progress matrix and review console can match one item's stream.
    */
   itemKey?: string;
+  /**
+   * Position in the browser queue when this event is `browser_queue_waiting` (Issue #156):
+   * how many items are ahead of this one. Absent on every other event kind.
+   */
+  waitingAhead?: number;
   /** Monotonic per Run; lets a reconnecting client replay with afterSeq. */
   seq: number;
   ts: number;

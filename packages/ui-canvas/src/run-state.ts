@@ -471,6 +471,13 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
     case 'mcp_tool_started':
     case 'mcp_tool_finished':
       return { ...stream, lastSeq: event.seq };
+
+    // Issue #156: browser queue telemetry does not change the card stream's rendered state;
+    // keep the exhaustive switch total so the new event kinds compile.
+    case 'browser_queue_waiting':
+    case 'browser_queue_acquired':
+    case 'browser_queue_abandoned':
+      return { ...stream, lastSeq: event.seq };
   }
 }
 
