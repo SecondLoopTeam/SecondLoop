@@ -797,14 +797,14 @@ function ObjectArrayTable(props: ObjectArrayTableProps) {
           <div
             data-json-scroll-shadow="left"
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-0 w-8 rounded-l-lg bg-gradient-to-r from-text-primary/25 to-transparent"
+            className="pointer-events-none absolute inset-y-0 left-0 w-8 rounded-l-lg bg-gradient-to-r from-scrim/25 to-transparent"
           />
         ) : null}
         {right ? (
           <div
             data-json-scroll-shadow="right"
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 right-0 w-8 rounded-r-lg bg-gradient-to-l from-text-primary/25 to-transparent"
+            className="pointer-events-none absolute inset-y-0 right-0 w-8 rounded-r-lg bg-gradient-to-l from-scrim/25 to-transparent"
           />
         ) : null}
       </div>

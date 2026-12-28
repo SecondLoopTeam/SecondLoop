@@ -73,7 +73,7 @@ export function EdgeWarningPanel(props: EdgeWarningPanelProps) {
     >
       <header className="flex items-start justify-between gap-2 border-b border-border/60 px-3 py-2">
         <div className="flex min-w-0 flex-1 items-start gap-1.5">
-          <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-warning" />
+          <Icon name="warning" size={15} className="mt-0.5 shrink-0 text-warning-ink" />
           <div className="min-w-0">
             <h2 className="font-label-md text-label-md text-text-primary">连线告警</h2>
             <p className="mt-0.5 break-words font-body-sm text-body-sm leading-snug text-text-secondary">

@@ -11,9 +11,9 @@ import { usePausableDismissTimer } from './NotificationQueue.js';
  * Mounted inside {@link NotificationQueue} at the top-right of the canvas. Every variant is
  * one short sentence plus its action entry: applied/failed auto-dismiss after six seconds,
  * pause their countdown while hovered or while the queue is paused behind the run-history
- * menu, and close on the `×`. A `rolled_back` toast is a persistent `role="alert"` with a red
- * left accent: it never auto-dismisses, and its single 查看原因 action opens the records
- * drawer where the full rollback reason lives.
+ * menu, and close on the `×`. A `rolled_back` toast is a persistent `role="alert"` with a soft
+ * red border, icon and badge: it never auto-dismisses, and its single 查看原因 action opens the
+ * records drawer where the full rollback reason lives.
  */
 export const EVOLUTION_TOAST_AUTO_DISMISS_MS = 6000;
 
@@ -83,7 +83,7 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
         data-evolution-toast-variant="rolled_back"
         role="alert"
       >
-        <div className="pointer-events-auto flex max-w-[min(440px,calc(100vw-2rem))] flex-col gap-2 rounded-xl border border-danger/40 border-l-2 border-l-danger bg-surface-raised p-3 shadow-[0_4px_12px_rgba(15,23,42,0.06)]">
+        <div className="pointer-events-auto flex max-w-[min(440px,calc(100vw-2rem))] flex-col gap-2 rounded-xl border border-danger/40 bg-surface-raised p-3 floating-shadow">
           <div className="flex items-start justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <Icon name="error" size={18} className="shrink-0 text-danger-ink" />
@@ -132,7 +132,7 @@ export function SkillEvolutionToast(props: SkillEvolutionToastProps) {
       role="status"
     >
       <div
-        className={`pointer-events-auto flex max-w-[min(520px,calc(100vw-2rem))] items-center gap-2 rounded-lg border bg-surface px-3 py-2 shadow-[0_4px_12px_rgba(15,23,42,0.06)] ${
+        className={`pointer-events-auto flex max-w-[min(520px,calc(100vw-2rem))] items-center gap-2 rounded-lg border bg-surface px-3 py-2 floating-shadow ${
           success ? 'border-success/40' : 'border-danger/40'
         }`}
         onMouseEnter={timer.onMouseEnter}

@@ -56,11 +56,15 @@
   --sl-success: #006e2d;
   --sl-success-soft: #dcfce7;
   --sl-success-ink: #006e2d;
+  /* Solid success fill for white labels: #006e2d measures 6.43:1 against #ffffff. */
+  --sl-success-solid: #006e2d;
   --sl-warning: #a65900;
   --sl-warning-soft: #ffdcc3;
   /* 7.24:1 on the soft ground and 9.34:1 on white: the 11px 待拍板 badge and the warning
      copy both clear AA, which #a65900 did not (4.02:1). */
   --sl-warning-ink: #6e3900;
+  /* Solid warning fill for white labels: amber-700 #b45309 measures 5.02:1 against #ffffff. */
+  --sl-warning-solid: #b45309;
   --sl-danger: #ba1a1a;
   --sl-danger-soft: #ffdad6;
   /* Pressed deep from #ba1a1a: the failure copy and the failed-step pill sit on tinted
@@ -75,6 +79,9 @@
   /* The remote-browser canvas behind a live-view iframe: a fixed near-black in both themes
      so the embedded page's own chrome reads against it. */
   --sl-live-view-bg: #0b0f14;
+  /* Modal/drawer backdrop scrim. A deep navy ink rather than the light theme's primary text
+     colour, so dark mode dims with a near-black veil instead of a pale white fog. */
+  --sl-scrim: #131b2e;
   --sl-edge-success: #006e2d;
   --sl-edge-running: #2563eb;
   --sl-edge-failed: #ba1a1a;
@@ -174,9 +181,13 @@
   --sl-success: #22c55e;
   --sl-success-soft: #0d261a;
   --sl-success-ink: #4ade80;
+  /* Solid success fill for white labels: #15803d measures 5.02:1 against #ffffff. */
+  --sl-success-solid: #15803d;
   --sl-warning: #f59e0b;
   --sl-warning-soft: #2a1f10;
   --sl-warning-ink: #fbbf24;
+  /* Solid warning fill for white labels: amber-700 #b45309 measures 5.02:1 against #ffffff. */
+  --sl-warning-solid: #b45309;
   --sl-danger: #ef4444;
   --sl-danger-soft: #2c1518;
   --sl-danger-ink: #fca5a5;
@@ -186,6 +197,8 @@
   --sl-skip-ink: #94a3b8;
   --sl-focus-ring: #3b82f6;
   --sl-live-view-bg: #0b0f14;
+  /* Near-black scrim for the dark theme; never a light veil over a dark surface. */
+  --sl-scrim: #020617;
   --sl-edge-success: #22c55e;
   --sl-edge-running: #60a5fa;
   --sl-edge-failed: #f87171;
@@ -369,9 +382,11 @@
   --color-success: var(--sl-success);
   --color-success-soft: var(--sl-success-soft);
   --color-success-ink: var(--sl-success-ink);
+  --color-success-solid: var(--sl-success-solid);
   --color-warning: var(--sl-warning);
   --color-warning-soft: var(--sl-warning-soft);
   --color-warning-ink: var(--sl-warning-ink);
+  --color-warning-solid: var(--sl-warning-solid);
   --color-danger: var(--sl-danger);
   --color-danger-soft: var(--sl-danger-soft);
   --color-danger-ink: var(--sl-danger-ink);
@@ -380,6 +395,7 @@
   --color-skip-ink: var(--sl-skip-ink);
   --color-focus-ring: var(--sl-focus-ring);
   --color-live-view-bg: var(--sl-live-view-bg);
+  --color-scrim: var(--sl-scrim);
   --color-edge-success: var(--sl-edge-success);
   --color-edge-running: var(--sl-edge-running);
   --color-edge-failed: var(--sl-edge-failed);

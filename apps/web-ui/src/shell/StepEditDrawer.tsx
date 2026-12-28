@@ -172,7 +172,7 @@ function StageDot(props: {
   const { stage, halted = false, haltedTone = 'neutral' } = props;
   if (stage.status === 'done') {
     return (
-      <span className="relative z-10 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-success text-white">
+      <span className="relative z-10 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-success-solid text-white">
         <Icon name="check" size={12} />
       </span>
     );

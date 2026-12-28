@@ -358,7 +358,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
 
   if (session === null) {
     return (
-      <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+      <div className="fixed inset-0 z-[75] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]">
         <div
           ref={prepDialogRef}
           role="dialog"
@@ -427,7 +427,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       />
 
       {confirmAbort ? (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
           <div
             role="alertdialog"
             aria-modal="true"

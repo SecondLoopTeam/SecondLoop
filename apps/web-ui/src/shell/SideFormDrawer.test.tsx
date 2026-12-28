@@ -61,7 +61,7 @@ describe('SideFormDrawer · shell', () => {
     const overlay = panel.parentElement as HTMLElement;
     expect(overlay.className).toContain('fixed inset-0');
     expect(overlay.className).toContain('backdrop-blur-[1px]');
-    expect(overlay.className).toContain('bg-text-primary/25');
+    expect(overlay.className).toContain('bg-scrim/35');
     expect(panel.getAttribute('aria-labelledby')).toBe('test-drawer-title');
     expect(container.querySelector('#test-drawer-title')?.textContent).toBe('编辑供应商渠道');
     expect(container.textContent).toContain('供应商渠道');

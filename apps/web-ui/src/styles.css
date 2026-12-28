@@ -244,7 +244,7 @@
   .agent-md em { font-style: italic; }
   .agent-md a { color: var(--sl-accent); text-decoration: underline; }
   .agent-md code {
-    font-family: 'JetBrains Mono Variable', ui-monospace, monospace;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: 12px;
     background: var(--sl-surface-sunken);
     padding: 1px 4px;

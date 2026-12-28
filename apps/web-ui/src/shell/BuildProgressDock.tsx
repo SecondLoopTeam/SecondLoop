@@ -81,7 +81,7 @@ export function BuildProgressDock(props: {
 
   return (
     <aside
-      className="w-[350px] overflow-hidden rounded-xl border border-border bg-surface shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
+      className="w-[350px] overflow-hidden rounded-xl border border-border bg-surface floating-shadow"
       data-build-dock="true"
     >
       <div className="flex items-center justify-between border-b border-border/60 px-3.5 py-2.5">

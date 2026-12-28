@@ -272,7 +272,7 @@ function MediaPicker(props: {
             >
               <span>{MEDIA_LABEL_ZH[media]}</span>
               {isRecommended ? (
-                <span className="rounded-[4px] bg-success px-1 py-0.5 font-label-sm text-label-sm text-white">
+                <span className="rounded-[4px] bg-success-solid px-1 py-0.5 font-label-sm text-label-sm text-white">
                   推荐
                 </span>
               ) : null}

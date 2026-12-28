@@ -902,3 +902,50 @@ describe('JSON and Markdown rendering tokens', () => {
     }
   });
 });
+
+/**
+ * Dual-theme UI audit P0-1/P0-2: the modal scrim must be a deep ink in both themes (dark
+ * mode used to wash out with `bg-text-primary/40`), and the success/warning solid fills a
+ * white label sits on must clear AA in light and dark alike.
+ */
+describe('scrim and solid status fills', () => {
+  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+
+  it('defines the scrim as a deep ink in both themes', () => {
+    expect(token(tokenBlock(css, ':root'), '--sl-scrim')).toBe('#131b2e');
+    expect(token(tokenBlock(css, '.dark'), '--sl-scrim')).toBe('#020617');
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps white on the %s solid success fill at or above 4.5:1', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(contrast('#ffffff', token(block, '--sl-success-solid'))).toBeGreaterThanOrEqual(
+      MIN_BUTTON_RATIO,
+    );
+  });
+
+  it.each([
+    ['light', ':root'],
+    ['dark', '.dark'],
+  ])('keeps white on the %s solid warning fill at or above 4.5:1', (_theme, selector) => {
+    const block = tokenBlock(css, selector);
+    expect(contrast('#ffffff', token(block, '--sl-warning-solid'))).toBeGreaterThanOrEqual(
+      MIN_BUTTON_RATIO,
+    );
+  });
+
+  it('maps the scrim and solid status tokens into Tailwind theme variables', () => {
+    const theme = tokenBlock(css, '@theme inline');
+    for (const name of [
+      '--color-scrim: var(--sl-scrim);',
+      '--color-success-solid: var(--sl-success-solid);',
+      '--color-warning-solid: var(--sl-warning-solid);',
+      '--color-danger-solid: var(--sl-danger-solid);',
+      '--color-warning-ink: var(--sl-warning-ink);',
+    ]) {
+      expect(theme).toContain(name);
+    }
+  });
+});

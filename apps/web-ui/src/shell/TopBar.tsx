@@ -177,7 +177,7 @@ function PendingButton(props: {
       {...(props.review ? { 'data-pending-review-entry': 'true' } : {})}
       onClick={props.onPress}
       title={props.review ? '打开批量审校台' : '跳转到下一处待处理事项'}
-      className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
+      className="flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-warning/40 bg-warning-soft/50 px-2 text-xs font-label-md text-warning-ink transition-all duration-150 hover:bg-warning-soft active:scale-95 md:h-7 md:min-w-0 md:justify-start"
     >
       <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-warning" />
       <span className="hidden whitespace-nowrap sm:inline">
@@ -238,7 +238,7 @@ export function TopBar(props: TopBarProps) {
           aria-label={`上下游联动对齐：${String(props.warnings)} 个告警、${String(props.errors)} 个错误`}
           className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface-sunken px-2 text-xs font-label-sm transition-colors hover:bg-surface disabled:cursor-default min-[1280px]:flex"
         >
-          <span className="flex items-center gap-1 whitespace-nowrap text-warning">
+          <span className="flex items-center gap-1 whitespace-nowrap text-warning-ink">
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
             <span>{props.warnings} 告警</span>
           </span>

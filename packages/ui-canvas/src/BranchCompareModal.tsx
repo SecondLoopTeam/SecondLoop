@@ -60,7 +60,7 @@ export function BranchCompareModal(props: BranchCompareModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[65] flex items-center justify-center bg-text-primary/25 p-4 backdrop-blur-[3px]"
+      className="fixed inset-0 z-[65] flex items-center justify-center bg-scrim/35 p-4 backdrop-blur-[3px]"
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

@@ -86,7 +86,7 @@ export function BuildRecoveryCard(props: {
 
   return (
     <section
-      className="w-[520px] max-w-[calc(100%-2rem)] rounded-xl border border-border bg-surface p-5 shadow-[0_8px_30px_rgba(19,27,46,0.08)]"
+      className="w-[520px] max-w-[calc(100%-2rem)] rounded-xl border border-border bg-surface p-5 modal-shadow"
       data-build-recovery="true"
       data-recovery-status={props.status}
     >

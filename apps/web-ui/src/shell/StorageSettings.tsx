@@ -470,7 +470,7 @@ export function StorageSettings() {
             }`}
           >
             {feedback?.startsWith('自动清理未启用') === true ? (
-              <Icon name="warning" size={15} className="text-warning" />
+              <Icon name="warning" size={15} className="text-warning-ink" />
             ) : (
               <Icon name="check_circle" size={15} className="text-success" />
             )}

@@ -100,7 +100,7 @@ export function SensitiveActionDialog(props: SensitiveActionDialogProps) {
   const expired = props.suspended === true;
 
   return (
-    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="dialog"

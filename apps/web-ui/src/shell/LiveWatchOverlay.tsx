@@ -448,7 +448,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     };
   }, [expanded, showLog, props.log?.length]);
   const shell = expanded
-    ? 'fixed inset-0 z-[78] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]'
+    ? 'fixed inset-0 z-[78] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]'
     : 'fixed z-[70] max-w-[calc(100vw-2rem)]';
   const collapsedMaxHeight = `calc(100vh - ${String(LIVE_WATCH_MAX_VIEWPORT_INSET_PX)}px)`;
   const collapsedShellStyle = expanded
@@ -609,7 +609,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 disabled={busy}
                 data-live-watch-takeover-bar-action="true"
                 onClick={openLoginOrTakeover}
-                className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-warning px-2.5 font-label-sm text-label-sm text-white hover:opacity-90 disabled:opacity-40"
+                className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-warning-solid px-2.5 font-label-sm text-label-sm text-white hover:brightness-95 disabled:opacity-40"
               >
                 <Icon name="smart_toy" size={14} />
                 {takeover.actionText}

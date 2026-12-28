@@ -30,7 +30,7 @@ export function BuildProgressCard(props: {
 
   return (
     <section
-      className="w-full max-w-[560px] overflow-hidden rounded-xl border border-border/80 bg-surface shadow-[0_4px_12px_rgba(15,23,42,0.06),0_1px_2px_rgba(15,23,42,0.03)]"
+      className="w-full max-w-[560px] overflow-hidden rounded-xl border border-border/80 bg-surface floating-shadow"
       data-build-card="true"
     >
       <div className="flex items-start justify-between gap-space-lg border-b border-border/60 px-space-xl py-4">

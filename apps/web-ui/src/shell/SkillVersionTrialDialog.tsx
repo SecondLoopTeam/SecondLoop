@@ -145,7 +145,7 @@ export function SkillVersionTrialDialog(props: SkillVersionTrialDialogProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/40 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4"
       data-skill-version-trial-dialog="true"
       data-trial-dialog-state={blocked ? 'blocked' : 'normal'}
     >

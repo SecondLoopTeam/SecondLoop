@@ -155,7 +155,7 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
           : { text: '连接中', cls: 'bg-surface-sunken text-text-secondary', dot: 'bg-warning' };
 
   return (
-    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[75] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="dialog"

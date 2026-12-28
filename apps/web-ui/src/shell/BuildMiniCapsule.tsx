@@ -32,7 +32,7 @@ export function BuildMiniCapsule(props: {
   const stopLabel = props.stopLabel ?? '停止生成';
   return (
     <div
-      className="flex h-9 max-w-[340px] items-center gap-2 rounded-lg border border-border bg-surface px-3 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
+      className="flex h-9 max-w-[340px] items-center gap-2 rounded-lg border border-border bg-surface px-3 floating-shadow"
       data-build-capsule="true"
     >
       <span className={`h-2 w-2 shrink-0 animate-pulse-dot rounded-full ${tone.dot}`} />
