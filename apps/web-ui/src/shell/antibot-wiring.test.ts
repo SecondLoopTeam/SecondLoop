@@ -237,7 +237,7 @@ describe('UX P2 items', () => {
 
   it('shares one overlay opacity across the new modals', () => {
     for (const source of [nodeForm, poolForm]) {
-      expect(source).toContain('bg-text-primary/40');
+      expect(source).toContain('bg-scrim/35');
     }
   });
 

@@ -622,7 +622,7 @@ export function WorkflowAgentPanelBody(props: WorkflowAgentPanelProps) {
 
       {props.settingsReady ? null : (
         <div className="m-2 flex items-center justify-between gap-2 rounded-lg border border-warning/40 bg-warning-soft/40 px-2.5 py-1.5">
-          <span className="font-body-sm text-body-sm leading-snug text-warning">
+          <span className="font-body-sm text-body-sm leading-snug text-warning-ink">
             还没有可用的 Agent 模型凭据，暂时无法对话。
           </span>
           <button
@@ -1177,9 +1177,9 @@ function ProposalCard(props: {
             </div>
             {conflicts.length > 0 ? (
               <div className="rounded border border-warning/40 bg-warning-soft/40 px-2 py-1">
-                <p className="font-label-sm text-label-sm text-warning">注意：会影响范围外的节点</p>
+                <p className="font-label-sm text-label-sm text-warning-ink">注意：会影响范围外的节点</p>
                 {conflicts.slice(0, 3).map((conflict) => (
-                  <p key={conflict} className="font-body-sm text-body-sm leading-snug text-warning">
+                  <p key={conflict} className="font-body-sm text-body-sm leading-snug text-warning-ink">
                     · {conflict}
                   </p>
                 ))}
@@ -1230,7 +1230,7 @@ function ProposalCard(props: {
 
 function CountChip(props: { tone: 'added' | 'modified' | 'removed'; text: string }) {
   const tone =
-    props.tone === 'added' ? 'text-success' : props.tone === 'removed' ? 'text-danger' : 'text-warning';
+    props.tone === 'added' ? 'text-success' : props.tone === 'removed' ? 'text-danger' : 'text-warning-ink';
   return (
     <span className={`rounded bg-surface px-1.5 py-0.5 font-label-sm text-label-sm ${tone}`}>
       {props.text}

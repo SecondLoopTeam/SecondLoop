@@ -78,7 +78,7 @@ export function McpDisableConfirmDialog(props: McpDisableConfirmDialogProps) {
   const dialogRef = useGuardModal(props.onCancel, props.busy);
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="alertdialog"
@@ -146,7 +146,7 @@ export function McpDisableWarningDialog(props: McpDisableWarningDialogProps) {
   const dialogRef = useGuardModal(props.onClose, false);
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="alertdialog"
@@ -202,7 +202,7 @@ export function McpDeleteBlockedDialog(props: McpDeleteBlockedDialogProps) {
   const dialogRef = useGuardModal(props.onClose, false);
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="alertdialog"

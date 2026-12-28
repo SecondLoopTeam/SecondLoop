@@ -240,8 +240,8 @@ describe('SkillEvolutionToast rolled_back variant (Issue 110)', () => {
     expect(html).toContain('自动回滚 · 需确认');
     expect(html).toContain('已自动回滚：步骤「清洗商品数据」已恢复至稳定版 v1.4');
     expect(html).not.toContain('连续失败 3 次');
-    expect(html).toContain('border-l-2');
-    expect(html).toContain('border-l-danger');
+    expect(html).toContain('border-danger/40');
+    expect(html).not.toContain('border-l-danger');
     expect(html).toContain('data-evolution-toast-action="view-reason"');
     expect(html).toContain('查看原因');
     expect(html).not.toContain('查看基线对比');

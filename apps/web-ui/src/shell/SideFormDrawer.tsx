@@ -35,7 +35,7 @@ let drawerScopeSeq = 0;
  * The shared right-side, full-height form drawer every create/edit panel rides on.
  *
  * One container, overlay, header, scroll region and sticky action bar means the model
- * drawer and the provider drawer cannot drift: the width (`w-[460px]`), the `bg-text-primary/25`
+ * drawer and the provider drawer cannot drift: the width (`w-[460px]`), the `bg-scrim/35`
  * scrim, the 56px header/footer rails, the light/dark tokens and the keyboard behaviour all
  * live here once. It also owns the two keyboard seams a drawer must not forget — the focus
  * trap (`useModalFocusTrap`) and the shared LIFO Escape stack — because forgetting either is
@@ -70,7 +70,7 @@ export function SideFormDrawer(props: SideFormDrawerProps) {
   const titleId = props.titleId ?? `${scopeRef.current}-title`;
 
   return (
-    <div className="fixed inset-0 z-[60] flex justify-end bg-text-primary/25 backdrop-blur-[1px]">
+    <div className="fixed inset-0 z-[60] flex justify-end bg-scrim/35 backdrop-blur-[1px]">
       <aside
         ref={panelRef}
         role="dialog"

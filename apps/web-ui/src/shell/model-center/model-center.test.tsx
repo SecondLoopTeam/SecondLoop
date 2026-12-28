@@ -1517,6 +1517,6 @@ describe('S级体验统一 · 供应商右侧抽屉', () => {
     expect(panel.className).toContain('h-full');
     expect(panel.className).toContain('border-l');
     expect(panel.parentElement?.className).toContain('backdrop-blur-[1px]');
-    expect(panel.parentElement?.className).toContain('bg-text-primary/25');
+    expect(panel.parentElement?.className).toContain('bg-scrim/35');
   });
 });

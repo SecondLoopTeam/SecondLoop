@@ -934,7 +934,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
       </section>
 
       {login === null ? null : session === null ? (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-text-primary/30 p-space-lg">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-scrim/35 p-space-lg">
           <div
             role="dialog"
             aria-modal="true"

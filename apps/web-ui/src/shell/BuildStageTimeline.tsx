@@ -112,7 +112,7 @@ function StageDot(props: { visual: StageVisual; compact: boolean }) {
   if (props.visual === 'done') {
     return (
       <span
-        className={`relative z-10 flex ${size} shrink-0 items-center justify-center rounded-full bg-success text-white`}
+        className={`relative z-10 flex ${size} shrink-0 items-center justify-center rounded-full bg-success-solid text-white`}
       >
         <Icon name="check" size={props.compact ? 11 : 12} />
       </span>
@@ -121,7 +121,7 @@ function StageDot(props: { visual: StageVisual; compact: boolean }) {
   if (props.visual === 'error') {
     return (
       <span
-        className={`relative z-10 flex ${size} shrink-0 items-center justify-center rounded-full bg-danger text-white`}
+        className={`relative z-10 flex ${size} shrink-0 items-center justify-center rounded-full bg-danger-solid text-white`}
       >
         <Icon name="close" size={props.compact ? 11 : 12} />
       </span>

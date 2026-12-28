@@ -9695,7 +9695,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setRerunFallback(null)}
-                    className="flex h-7 w-7 items-center justify-center rounded-lg text-warning transition-colors hover:bg-warning-soft"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-warning-ink transition-colors hover:bg-warning-soft"
                     aria-label="关闭"
                   >
                     <Icon name="close" size={14} />
@@ -9712,7 +9712,7 @@ export function App() {
                 data-running-notice="true"
                 className="flex max-w-full items-center gap-2 rounded-lg border border-warning/30 bg-warning-soft/90 px-3 py-1.5 font-body-sm text-body-sm text-warning-ink shadow-lg"
               >
-                <Icon name="info" size={15} className="shrink-0 text-warning" />
+                <Icon name="info" size={15} className="shrink-0 text-warning-ink" />
                 <span className="min-w-0 break-words">
                   当前运行使用的是修改前版本，新修改将在下次运行生效。
                 </span>
@@ -9771,7 +9771,7 @@ export function App() {
                 draft, so it is reported as "someone else moved first, try again" rather than
                 as an error the operator has to diagnose. */}
             {preview.conflict === null ? null : (
-              <div className="flex max-w-full items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning shadow-lg">
+              <div className="flex max-w-full items-start gap-2 rounded-lg border border-warning/40 bg-warning-soft/70 px-3 py-2 font-body-sm text-body-sm text-warning-ink shadow-lg">
                 <Icon name="info" size={15} className="mt-0.5 shrink-0" />
                 <span className="min-w-0 break-words">
                   工作流已被更新（版本冲突），已自动刷新到最新草稿，请直接重试。

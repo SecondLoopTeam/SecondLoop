@@ -38,7 +38,7 @@ function ActionToastShell(props: ActionToastShellProps) {
       role="status"
     >
       <div
-        className="pointer-events-auto flex w-full max-w-[min(320px,calc(100vw-2rem))] min-w-0 flex-col gap-2 rounded-lg border border-success/40 bg-surface px-3 py-2 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
+        className="pointer-events-auto flex w-full max-w-[min(320px,calc(100vw-2rem))] min-w-0 flex-col gap-2 rounded-lg border border-success/40 bg-surface px-3 py-2 floating-shadow"
         onMouseEnter={timer.onMouseEnter}
         onMouseLeave={timer.onMouseLeave}
       >

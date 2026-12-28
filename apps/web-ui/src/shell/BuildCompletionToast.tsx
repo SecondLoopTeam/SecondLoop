@@ -47,7 +47,7 @@ export function BuildCompletionToast(props: {
       data-build-toast="true"
     >
       <div
-        className="pointer-events-auto flex h-9 items-center gap-2 rounded-lg border bg-surface px-3 shadow-[0_4px_12px_rgba(15,23,42,0.06)]"
+        className="pointer-events-auto flex h-9 items-center gap-2 rounded-lg border bg-surface px-3 floating-shadow"
         style={{ borderColor: 'color-mix(in srgb, var(--sl-success) 30%, transparent)' }}
         onMouseEnter={dismiss.onMouseEnter}
         onMouseLeave={dismiss.onMouseLeave}

@@ -52,7 +52,7 @@ describe('ReviewSurfaceShell variant geometry', () => {
 
   it('两种 variant 共用遮罩与圆角', () => {
     for (const html of [render('centered'), render('wide-centered')]) {
-      expect(html).toContain('bg-text-primary/25');
+      expect(html).toContain('bg-scrim/35');
       expect(html).toContain('rounded-full');
       expect(html).toContain('modal-shadow');
     }

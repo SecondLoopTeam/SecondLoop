@@ -74,7 +74,7 @@ export function DisableGuardDialog(props: DisableGuardDialogProps) {
   const title = `确认停用${props.target === 'provider' ? '渠道' : '模型'} ${props.name}？`;
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="alertdialog"
@@ -195,7 +195,7 @@ export function DeleteBlockedDialog(props: DeleteBlockedDialogProps) {
   const title = `${BLOCKED_TITLE[props.code]} ${props.name}`;
 
   return (
-    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-text-primary/40 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[90] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="alertdialog"

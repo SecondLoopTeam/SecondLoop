@@ -44,7 +44,7 @@ export function DeliverablesOverlay(props: DeliverablesOverlayProps) {
   useModalFocusTrap(dialogRef);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-text-primary/20 p-space-lg backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="dialog"

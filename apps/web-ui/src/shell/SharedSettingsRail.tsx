@@ -519,7 +519,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                       />
                       {editSecret ? (
                         <div className="flex items-center gap-1.5 rounded bg-surface-sunken px-1.5 py-1 font-body-sm text-body-sm text-text-secondary">
-                          <Icon name="verified_user" size={13} className="text-warning" />
+                          <Icon name="verified_user" size={13} className="text-warning-ink" />
                           <input
                             type="password"
                             aria-label="参数值"
@@ -703,7 +703,7 @@ export function SharedSettingsRail(props: SharedSettingsRailProps) {
                     <Icon
                       name={asset.uploaded ? 'description' : 'upload_file'}
                       size={14}
-                      className={asset.uploaded ? 'text-text-secondary' : 'text-warning'}
+                      className={asset.uploaded ? 'text-text-secondary' : 'text-warning-ink'}
                     />
                     <span className="truncate font-label-md text-label-md font-medium text-text-primary">
                       {asset.name}

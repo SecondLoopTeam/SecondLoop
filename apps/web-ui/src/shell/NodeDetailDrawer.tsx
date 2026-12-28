@@ -4122,7 +4122,7 @@ function EntryBigEditor(props: { initial: string; onClose(): void; onSave(next: 
     };
   }, [requestClose]);
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-text-primary/25 p-4" data-entry-big-editor="true">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center bg-scrim/35 p-4" data-entry-big-editor="true">
       <div className="modal-shadow flex max-h-[80vh] w-full max-w-[640px] flex-col rounded-xl border border-border bg-surface">
         <div className="flex items-center justify-between border-b border-border/60 px-space-lg py-space-md">
           <h2 className="font-headline-sm text-headline-sm text-text-primary">放大编辑入口文本</h2>

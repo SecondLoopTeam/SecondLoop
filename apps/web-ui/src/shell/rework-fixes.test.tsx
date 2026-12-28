@@ -84,7 +84,7 @@ describe('F-07 / F-09 drawer fixes', () => {
     expect(liveScope).toContain('ENTRY_BIG_EDITOR_ESCAPE_SCOPE');
     expect(drawer).toContain('ENTRY_BIG_EDITOR_ESCAPE_SCOPE');
     expect(drawer).not.toContain('bg-black/40');
-    expect(drawer).toContain('bg-text-primary/25');
+    expect(drawer).toContain('bg-scrim/35');
   });
 
   it('adds browserLogin to the step card internals dependency array', () => {

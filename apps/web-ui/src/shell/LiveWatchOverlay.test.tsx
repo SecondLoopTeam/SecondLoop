@@ -399,13 +399,16 @@ describe('LiveWatchOverlay live log (Cap4)', () => {
     );
     expect(action).not.toBeNull();
     const cls = action?.className ?? '';
-    // Issue #57 M5 P2-6: the CTA now uses the semantic `warning` token (same family as the
-    // challenge amber bar) instead of hardcoded amber-800/amber-400 pairs.
-    expect(cls).toContain('bg-warning');
+    // Issue #57 M5 P2-6: the CTA now uses the semantic warning family (same family as the
+    // challenge amber bar) instead of hardcoded amber-800/amber-400 pairs. Dual-theme audit
+    // P0-2: the white label sits on the AA-tested solid fill, never the plain warning token.
+    expect(cls).toContain('bg-warning-solid');
     expect(cls).toContain('text-white');
+    expect(cls).toContain('hover:brightness-95');
+    expect(cls).not.toContain('hover:opacity-90');
     expect(cls).not.toContain('bg-amber-800');
     expect(cls).not.toContain('dark:bg-amber-400');
-    expect(cls).not.toContain('bg-warning-solid');
+    expect(cls).not.toMatch(/bg-warning(?!-solid)/);
   });
 
   it('does not show the takeover bar for a clean log', async () => {

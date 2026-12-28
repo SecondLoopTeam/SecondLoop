@@ -138,7 +138,7 @@ export function StepEditMiniCapsule(props: {
   return (
     <div className="flex flex-col items-start gap-1.5" data-step-edit-capsule-host="true">
       {expanded && props.items.length > 1 ? (
-        <ul className="w-[300px] overflow-hidden rounded-lg border border-border bg-surface shadow-[0_4px_12px_rgba(15,23,42,0.06)]">
+        <ul className="w-[300px] overflow-hidden rounded-lg border border-border bg-surface floating-shadow">
           {props.items.map((item) => (
             <li key={item.taskId}>
               <button

@@ -148,7 +148,7 @@ export function ReviewSurfaceShell(props: ReviewSurfaceShellProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[65] flex items-center justify-center bg-text-primary/25 p-space-lg backdrop-blur-[3px]"
+      className="fixed inset-0 z-[65] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[3px]"
       onPointerDown={recordBackdropFocus}
       onMouseDown={recordBackdropFocus}
       onClick={(event) => {
@@ -215,7 +215,7 @@ export function ReviewSurfaceShell(props: ReviewSurfaceShellProps) {
         {props.footer}
 
         {confirming ? (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-text-primary/30 p-space-lg backdrop-blur-[2px]">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
             <div
               role="alertdialog"
               aria-modal="true"
