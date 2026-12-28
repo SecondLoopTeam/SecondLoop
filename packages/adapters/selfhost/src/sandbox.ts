@@ -1488,7 +1488,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return buffer;
 }
 
-function guessMimeType(relativePath: string): string {
+export function guessMimeType(relativePath: string): string {
   const lower = relativePath.toLowerCase();
   if (lower.endsWith('.json')) return 'application/json';
   if (lower.endsWith('.md')) return 'text/markdown';
@@ -1497,6 +1497,11 @@ function guessMimeType(relativePath: string): string {
   if (lower.endsWith('.mp4')) return 'video/mp4';
   if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.txt')) return 'text/plain';
+  // Issue #176: a `.pdf` bundle must land with its real type so the storage stream can serve
+  // it inline instead of forcing a download. `.zip` gets its true type too; it stays a forced
+  // attachment because `application/zip` is not on the inline-safe whitelist.
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.zip')) return 'application/zip';
   return 'application/octet-stream';
 }
 

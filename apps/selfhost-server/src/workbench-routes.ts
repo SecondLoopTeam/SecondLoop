@@ -802,6 +802,30 @@ export async function agentMutate(
 }
 
 /**
+ * The download MIME type to advertise for one preview item (Issue #176).
+ *
+ * Only a `bundle` can carry a real type different from its canonical one: a stored `.zip`
+ * bundle is `application/zip`, but a real PDF saved under a bundle row must advertise
+ * `application/pdf` so the browser renders it inline. The check reads the sidecar and the
+ * header of *that* object only — never the whole file — and any failure falls back to the
+ * canonical type, so a missing/unreadable/fake object stays a safe download card.
+ */
+async function previewMimeType(
+  deps: Dependencies,
+  type: MediaKind,
+  storageUri: string,
+): Promise<string> {
+  const canonical = MEDIA_MIME_TYPES[type] ?? 'application/octet-stream';
+  if (type !== 'bundle') return canonical;
+  const key = storageUri.slice('sl://local/'.length);
+  const trusted =
+    typeof deps.storage.isTrustedPdfObject === 'function'
+      ? await deps.storage.isTrustedPdfObject(key).catch(() => false)
+      : false;
+  return trusted ? 'application/pdf' : canonical;
+}
+
+/**
  * The real content of one artifact, for the card's preview.
  *
  * Text-like bodies are decoded here rather than in the browser: the browser cannot read a
@@ -855,7 +879,7 @@ export async function artifactPreview(
     mediaItems.push({
       url: siblingUrl,
       name: sibling.storageUri.slice(sibling.storageUri.lastIndexOf('/') + 1),
-      mimeType: MEDIA_MIME_TYPES[siblingType] ?? 'application/octet-stream',
+      mimeType: await previewMimeType(deps, siblingType, sibling.storageUri),
       sizeBytes: sibling.sizeBytes,
     });
   }
@@ -871,7 +895,7 @@ export async function artifactPreview(
           {
             url,
             name: row.storageUri.slice(row.storageUri.lastIndexOf('/') + 1),
-            mimeType: MEDIA_MIME_TYPES[row.type] ?? 'application/octet-stream',
+            mimeType: await previewMimeType(deps, row.type, row.storageUri),
             sizeBytes: row.sizeBytes,
           },
           ...mediaItems.filter((item) => item.url !== url),
