@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import type {
   CreateUploadTargetParams,
@@ -75,12 +75,84 @@ export interface LocalStorage extends StoragePort {
    * Only the local adapter can offer this.
    */
   readObject(key: string): Promise<Uint8Array>;
+  /**
+   * Whether an object is a trustworthy, really-a-PDF file (Issue #176).
+   *
+   * `true` only when the sidecar type names PDF (or is the historical octet-stream default on
+   * a `.pdf` key) *and* the first five bytes are `%PDF-`. Reads only the sidecar and the
+   * header — never the whole file — so previewing a large PDF stays cheap. Any read failure
+   * (missing object or sidecar, a file shorter than five bytes) is `false`, not a throw.
+   */
+  isTrustedPdfObject(key: string): Promise<boolean>;
   /** Control-plane HTTP entry point for `/storage/upload` and `/storage/objects`. */
   handleHttpRequest(request: Request): Promise<Response>;
 }
 
 const UPLOAD_PATH = '/storage/upload';
 const DOWNLOAD_PATH = '/storage/objects';
+
+/** The five bytes every PDF file starts with: `%PDF-`. */
+const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]);
+
+/**
+ * Whether a byte prefix is the `%PDF-` signature (Issue #176).
+ *
+ * File content — not the extension or a declared type — is what decides whether a bundle may
+ * render inline. A short buffer (fewer than five bytes) is not a PDF.
+ */
+export function isPdfHeader(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < PDF_MAGIC.byteLength) return false;
+  for (let i = 0; i < PDF_MAGIC.byteLength; i += 1) {
+    if (bytes[i] !== PDF_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+/** A key whose final segment ends in `.pdf`, the only extension allowed an octet-stream fallback. */
+function keyEndsWithPdf(key: string): boolean {
+  return key.toLowerCase().endsWith('.pdf');
+}
+
+/**
+ * Read an object's stored sidecar type, or `null` when the `.meta` is missing, unreadable, or
+ * blank (Issue #176). Keeping `null` distinct from an explicit `application/octet-stream` is
+ * what stops a `.pdf` object with a missing/broken sidecar from being promoted to inline PDF:
+ * only an explicitly written type is a claim we trust enough to check the magic bytes.
+ */
+async function readStoredContentType(path: string): Promise<string | null> {
+  const raw = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => null);
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+/**
+ * Whether a stored type may be treated as a PDF *before* the magic bytes are checked:
+ * `application/pdf`, or the historical octet-stream default on a `.pdf` key (a `.pdf` written
+ * before `guessMimeType` learned the type). Everything else — including a missing/unreadable
+ * sidecar (`null`) — is never a PDF, whatever extension it carries.
+ */
+function pdfTypeEligible(contentType: string | null, key: string): boolean {
+  if (contentType === null) return false;
+  const normalized = normalizeMimeType(contentType);
+  if (normalized === 'application/pdf') return true;
+  return normalized === 'application/octet-stream' && keyEndsWithPdf(key);
+}
+
+/** Read at most `length` leading bytes of a file without pulling the whole file into memory. */
+async function readHeaderBytes(path: string, length: number): Promise<Uint8Array> {
+  const handle = await open(path, 'r').catch(() => null);
+  if (handle === null) return new Uint8Array(0);
+  try {
+    const buffer = new Uint8Array(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
+  } catch {
+    return new Uint8Array(0);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
 
 /**
  * Keys arrive from artifact manifests and upload forms, so they are treated as hostile.
@@ -308,6 +380,20 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
       return new Uint8Array(await readFile(resolveObjectPath(resolved)));
     },
 
+    async isTrustedPdfObject(key: string): Promise<boolean> {
+      try {
+        const resolvedKey = await resolveReadableKey(key);
+        const path = resolveObjectPath(resolvedKey);
+        const info = await stat(path).catch(() => null);
+        if (info === null || !info.isFile()) return false;
+        const contentType = await readStoredContentType(path);
+        if (!pdfTypeEligible(contentType, resolvedKey)) return false;
+        return isPdfHeader(await readHeaderBytes(path, PDF_MAGIC.byteLength));
+      } catch {
+        return false;
+      }
+    },
+
     async createUploadTarget(params: CreateUploadTargetParams): Promise<CreateUploadTargetResult> {
       const path = resolveObjectPath(params.key);
       // Fail at mint time rather than at upload time: a caller that reuses a key already
@@ -418,8 +504,10 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     }
 
     let path: string;
+    let resolvedKey: string;
     try {
-      path = resolveObjectPath(await resolveReadableKey(key));
+      resolvedKey = await resolveReadableKey(key);
+      path = resolveObjectPath(resolvedKey);
     } catch {
       return new Response('bad request', { status: 400 });
     }
@@ -429,13 +517,25 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // Artifact sizes are capped by the run's step budget, so serving from memory keeps the
     // response body a plain Uint8Array and avoids a Node-stream/Web-stream adapter here.
     const bytes = await readFile(path);
-    const storedType = await readFile(`${path}${META_SUFFIX}`, 'utf8').catch(() => '');
-    const contentType = storedType.trim() === '' ? 'application/octet-stream' : storedType.trim();
+    const storedContentType = await readStoredContentType(path);
     const download = url.searchParams.get('download') === '1';
+    // A PDF is served inline only when its bytes really start with `%PDF-`: the extension and
+    // the sidecar type are claims, so a `.pdf`/`application/pdf` whose content is HTML/JS/SVG
+    // must not render same-origin. A sidecar that says PDF but fails the check is demoted to
+    // an opaque attachment; a historical `.pdf` whose sidecar is an explicit octet-stream
+    // default is promoted to PDF when the magic bytes match. A missing/blank/unreadable
+    // sidecar is never promoted — it falls through to the opaque attachment below.
+    const isPdf =
+      pdfTypeEligible(storedContentType, resolvedKey) &&
+      isPdfHeader(bytes.subarray(0, PDF_MAGIC.byteLength));
+    const contentType = isPdf
+      ? 'application/pdf'
+      : storedContentType === null || normalizeMimeType(storedContentType) === 'application/pdf'
+        ? 'application/octet-stream'
+        : storedContentType;
     // Anything outside the inline-safe whitelist is saved as an attachment, even without
     // `download=1`, so an uploaded HTML/SVG/unknown type cannot render same-origin.
-    const forcedAttachment = !isInlineSafeContentType(contentType);
-    const attachment = download || forcedAttachment;
+    const attachment = download || !isInlineSafeContentType(contentType);
     const headers: Record<string, string> = {
       'content-length': String(info.size),
       'content-type': contentType,
@@ -450,7 +550,7 @@ export function createLocalStorage(options: LocalStorageOptions): LocalStorage {
     // Chromium's built-in PDF viewer refuses to render under a `sandbox` CSP that blocks
     // `object-src 'self'`; a PDF is a whitelisted, non-scriptable inline type, so it gets the
     // narrowest policy that still lets the viewer plugin load.
-    if (normalizeMimeType(contentType) === 'application/pdf' && !attachment) {
+    if (isPdf && !attachment) {
       headers['content-security-policy'] =
         "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'";
     }

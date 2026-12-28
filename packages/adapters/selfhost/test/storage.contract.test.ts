@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -219,6 +219,218 @@ describe('LocalStorage same-origin safety headers (F-01)', () => {
     const url = await storage.getDownloadUrl('safety/plain.png');
     const response = await storage.handleHttpRequest(new Request(`${url}&download=1&name=a.png`));
     expect((response.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+  });
+});
+
+describe('LocalStorage trusted-PDF magic gate (Issue #176)', () => {
+  const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n...trailer...');
+  const HTML_BYTES = new TextEncoder().encode('<html><script>alert(1)</script></html>');
+
+  async function putThenGet(
+    key: string,
+    contentType: string,
+    bytes: Uint8Array,
+    query = '',
+  ): Promise<Response> {
+    await storage.putObject(key, bytes.slice().buffer as ArrayBuffer, contentType);
+    const url = await storage.getDownloadUrl(key);
+    return storage.handleHttpRequest(new Request(`${url}${query}`));
+  }
+
+  function expectInlinePdf(response: Response): void {
+    expect(response.headers.get('content-type')).toBe('application/pdf');
+    expect(response.headers.get('content-disposition')).toBeNull();
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = response.headers.get('content-security-policy') ?? '';
+    expect(csp).not.toContain('sandbox');
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("object-src 'self'");
+    expect(csp).toContain("style-src 'unsafe-inline'");
+  }
+
+  function expectForcedAttachment(response: Response, expectedType: string): void {
+    expect(response.headers.get('content-type')).toBe(expectedType);
+    expect((response.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = response.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain('sandbox');
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("object-src 'none'");
+  }
+
+  it('serves a historical octet-stream .pdf with %PDF- bytes inline as application/pdf', async () => {
+    const response = await putThenGet(
+      `issue176/historical-${uid('pdf')}.pdf`,
+      'application/octet-stream',
+      PDF_BYTES,
+    );
+    expectInlinePdf(response);
+  });
+
+  it('fails closed: application/pdf meta whose bytes are HTML/JS is demoted to an octet-stream attachment', async () => {
+    const response = await putThenGet(
+      `issue176/fake-${uid('pdf')}.pdf`,
+      'application/pdf',
+      HTML_BYTES,
+    );
+    expectForcedAttachment(response, 'application/octet-stream');
+  });
+
+  it('fails closed for an empty file claiming application/pdf', async () => {
+    const response = await putThenGet(
+      `issue176/empty-${uid('pdf')}.pdf`,
+      'application/pdf',
+      new Uint8Array(0),
+    );
+    expectForcedAttachment(response, 'application/octet-stream');
+  });
+
+  it('fails closed for a file shorter than the 5-byte PDF magic', async () => {
+    const response = await putThenGet(
+      `issue176/short-${uid('pdf')}.pdf`,
+      'application/pdf',
+      new TextEncoder().encode('%PD'),
+    );
+    expectForcedAttachment(response, 'application/octet-stream');
+  });
+
+  it('forces attachment + sandbox CSP for a real PDF requested with ?download=1', async () => {
+    const response = await putThenGet(
+      `issue176/download-${uid('pdf')}.pdf`,
+      'application/pdf',
+      PDF_BYTES,
+      '&download=1',
+    );
+    expect(response.headers.get('content-type')).toBe('application/pdf');
+    expect((response.headers.get('content-disposition') ?? '').toLowerCase()).toContain('attachment');
+    expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+    const csp = response.headers.get('content-security-policy') ?? '';
+    expect(csp).toContain('sandbox');
+    expect(csp).toContain("object-src 'none'");
+  });
+
+  it('keeps non-whitelisted types as attachments even with %PDF- bytes or a .pdf extension', async () => {
+    const cases: Array<[string, Uint8Array, string]> = [
+      ['html', new TextEncoder().encode('<html></html>'), 'text/html; charset=utf-8'],
+      ['htm', new TextEncoder().encode('<html></html>'), 'text/html'],
+      ['svg', new TextEncoder().encode('<svg></svg>'), 'image/svg+xml'],
+      ['xml', new TextEncoder().encode('<xml/>'), 'application/xml'],
+      ['js', new TextEncoder().encode('alert(1)'), 'text/javascript'],
+      ['xhtml', new TextEncoder().encode('<html/>'), 'application/xhtml+xml'],
+      ['zip', new TextEncoder().encode('PK\x03\x04'), 'application/zip'],
+    ];
+    for (const [ext, bytes, type] of cases) {
+      const response = await putThenGet(`issue176/evil-${uid(ext)}.${ext}`, type, bytes);
+      expectForcedAttachment(response, type);
+    }
+    // A .pdf extension does not help when the sidecar names a non-whitelisted type.
+    const pdfExt = await putThenGet(`issue176/spoof-${uid('pdf')}.pdf`, 'text/html', PDF_BYTES);
+    expectForcedAttachment(pdfExt, 'text/html');
+  });
+
+  it('keeps a genuine application/pdf + %PDF- object inline', async () => {
+    const response = await putThenGet(
+      `issue176/genuine-${uid('pdf')}.pdf`,
+      'application/pdf',
+      PDF_BYTES,
+    );
+    expectInlinePdf(response);
+  });
+
+  it('isTrustedPdfObject: true for new + historical real PDFs, false for fake/missing/short/zip', async () => {
+    const genuine = `issue176/trust-new-${uid('pdf')}.pdf`;
+    await storage.putObject(genuine, PDF_BYTES.slice().buffer as ArrayBuffer, 'application/pdf');
+    expect(await storage.isTrustedPdfObject(genuine)).toBe(true);
+
+    const historical = `issue176/trust-old-${uid('pdf')}.pdf`;
+    await storage.putObject(
+      historical,
+      PDF_BYTES.slice().buffer as ArrayBuffer,
+      'application/octet-stream',
+    );
+    expect(await storage.isTrustedPdfObject(historical)).toBe(true);
+
+    const fake = `issue176/trust-fake-${uid('pdf')}.pdf`;
+    await storage.putObject(fake, HTML_BYTES.slice().buffer as ArrayBuffer, 'application/pdf');
+    expect(await storage.isTrustedPdfObject(fake)).toBe(false);
+
+    const short = `issue176/trust-short-${uid('pdf')}.pdf`;
+    await storage.putObject(
+      short,
+      new TextEncoder().encode('%PD').buffer as ArrayBuffer,
+      'application/pdf',
+    );
+    expect(await storage.isTrustedPdfObject(short)).toBe(false);
+
+    const zip = `issue176/trust-${uid('zip')}.zip`;
+    await storage.putObject(
+      zip,
+      new TextEncoder().encode('PK\x03\x04').buffer as ArrayBuffer,
+      'application/zip',
+    );
+    expect(await storage.isTrustedPdfObject(zip)).toBe(false);
+
+    // A .pdf key claiming octet-stream but carrying ZIP bytes is not a PDF.
+    const pdfKeyZipBytes = `issue176/trust-${uid('zip')}.pdf`;
+    await storage.putObject(
+      pdfKeyZipBytes,
+      new TextEncoder().encode('PK\x03\x04').buffer as ArrayBuffer,
+      'application/octet-stream',
+    );
+    expect(await storage.isTrustedPdfObject(pdfKeyZipBytes)).toBe(false);
+
+    // Missing object / missing meta: false, never a throw.
+    await expect(storage.isTrustedPdfObject(`issue176/absent-${uid('x')}.pdf`)).resolves.toBe(false);
+  });
+
+  it('fails closed when the .meta sidecar is missing, blank, or unreadable even for a real %PDF- .pdf', async () => {
+    const download = async (key: string): Promise<Response> => {
+      const url = await storage.getDownloadUrl(key);
+      return storage.handleHttpRequest(new Request(url));
+    };
+
+    // 1) .meta missing (both lowercase and uppercase .pdf extensions).
+    for (const suffix of ['pdf', 'PDF'] as const) {
+      const key = `issue176/nometa-${uid('pdf')}.${suffix}`;
+      await storage.putObject(key, PDF_BYTES.slice().buffer as ArrayBuffer, 'application/pdf');
+      await rm(`${join(storageRoot, key)}.meta`, { force: true });
+
+      expect(await storage.isTrustedPdfObject(key)).toBe(false);
+      const response = await download(key);
+      expectForcedAttachment(response, 'application/octet-stream');
+    }
+
+    // 2) .meta blank (empty or whitespace-only).
+    for (const blank of ['', '  \n']) {
+      const key = `issue176/blank-${uid('pdf')}.pdf`;
+      await storage.putObject(key, PDF_BYTES.slice().buffer as ArrayBuffer, 'application/pdf');
+      await writeFile(`${join(storageRoot, key)}.meta`, blank, 'utf8');
+
+      expect(await storage.isTrustedPdfObject(key)).toBe(false);
+      const response = await download(key);
+      expectForcedAttachment(response, 'application/octet-stream');
+    }
+
+    // 3) .meta unreadable (a directory in place of the sidecar): never throws / 500.
+    const unreadable = `issue176/unreadable-${uid('pdf')}.pdf`;
+    await storage.putObject(unreadable, PDF_BYTES.slice().buffer as ArrayBuffer, 'application/pdf');
+    const unreadableMeta = `${join(storageRoot, unreadable)}.meta`;
+    await rm(unreadableMeta, { force: true });
+    await mkdir(unreadableMeta);
+
+    expect(await storage.isTrustedPdfObject(unreadable)).toBe(false);
+    const response = await download(unreadable);
+    expectForcedAttachment(response, 'application/octet-stream');
+
+    // 4) An explicit octet-stream sidecar on a .pdf key with %PDF- bytes is still trusted.
+    const explicit = `issue176/explicit-${uid('pdf')}.pdf`;
+    await storage.putObject(
+      explicit,
+      PDF_BYTES.slice().buffer as ArrayBuffer,
+      'application/octet-stream',
+    );
+    expect(await storage.isTrustedPdfObject(explicit)).toBe(true);
+    expectInlinePdf(await download(explicit));
   });
 });
 
