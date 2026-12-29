@@ -150,6 +150,39 @@ describe('normalizeErrorFingerprint', () => {
       normalizeErrorFingerprint('cannot read /workspace/input/b.txt'),
     );
   });
+
+  it('normalizes Windows drive and backslash paths (Issue #182)', () => {
+    expect(normalizeErrorFingerprint('cannot read C:\\Users\\dev\\a.json')).not.toContain(
+      'C:\\Users',
+    );
+    expect(normalizeErrorFingerprint('at C:\\Users\\dev\\mcp-output\\x\\y.txt')).toBe(
+      normalizeErrorFingerprint('at D:\\other\\mcp-output\\a\\b.txt'),
+    );
+  });
+
+  it('normalizes forward-slash drive and extended-length Windows paths (Issue #182 R1)', () => {
+    expect(normalizeErrorFingerprint('at C:/Users/dev/mcp-output/x/y.txt')).toBe(
+      normalizeErrorFingerprint('at D:/other/mcp-output/a/b.txt'),
+    );
+    expect(normalizeErrorFingerprint('cannot read \\\\?\\C:\\Users\\x\\a.json')).not.toContain(
+      'C:\\Users',
+    );
+  });
+
+  it('scrubs extended, forward-slash and space-containing Windows paths (Issue #182 R2)', () => {
+    const cases = [
+      'cannot read \\\\?\\C:\\Users\\Alice Smith\\secret.txt',
+      'cannot read //?/C:/Users/Alice Smith/secret.txt',
+      'cannot read C:/Users/Alice Smith/file.txt',
+      'cannot read "C:\\Users\\Alice Smith\\secret.txt"',
+    ];
+    for (const raw of cases) {
+      const out = normalizeErrorFingerprint(raw);
+      expect(out).not.toContain('Alice');
+      expect(out).not.toContain('Smith');
+      expect(out).not.toContain('secret.txt');
+    }
+  });
 });
 
 describe('isScrollToolName', () => {

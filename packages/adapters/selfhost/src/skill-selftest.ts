@@ -33,56 +33,22 @@ import type { ContainerSpec, DockerEngine } from './docker.js';
  * untouched so the live sandbox path is byte-for-byte unchanged.
  */
 
-export interface SkillSelfTestRequest {
-  skillMarkdown: string;
-  scripts: Record<string, string>;
-  /**
-   * Real-run replay inputs (Issue #68 / #109 gate 3): the host workdir's `input/` directory is
-   * copied into the throwaway workspace's `input/`; `stdin` and `args` become the smoke run's
-   * real payload; `baselineArtifacts` is the previous stable version's produced artifact set,
-   * used to catch an output-contract regression.
-   */
-  replay?: {
-    inputDir?: string;
-    stdin?: string;
-    args?: string[];
-    baselineArtifacts?: Array<{ type: string; relativePath: string }>;
-  };
-  /** Issue #109 L3: when the SKILL.md declares outputs, manifest.json is mandatory. */
-  requireManifest?: boolean;
-}
+import type {
+  SkillSelfTestCheck,
+  SkillSelfTestRequest,
+  SkillSelfTestResult,
+  SkillSelfTestRunner,
+} from '@secondloop/core/ports';
 
-export interface SkillSelfTestCheck {
-  /** File name inside `scripts/` (or `SKILL.md` for the package check). */
-  script: string;
-  phase: 'package' | 'syntax' | 'smoke' | 'manifest';
-  ok: boolean;
-  exitCode?: number | null;
-  signal?: string | null;
-  timedOut?: boolean;
-  /** Issue #109 L3: could not verify against real data; upper layer must stage pending. */
-  degraded?: boolean;
-  stdout?: string;
-  stderr?: string;
-  message?: string;
-}
-
-export interface SkillSelfTestResult {
-  ok: boolean;
-  exitCode: number | null;
-  timedOut: boolean;
-  durationMs: number;
-  stdout: string;
-  stderr: string;
-  checks: SkillSelfTestCheck[];
-  /** Issue #109 L3: at least one check degraded for lack of real input (stage pending). */
-  degraded?: boolean;
-  error?: string;
-}
-
-export interface SkillSelfTestRunner {
-  run(request: SkillSelfTestRequest): Promise<SkillSelfTestResult>;
-}
+// The offline self-test contract lives in `@secondloop/core/ports` so the Docker and local
+// backends share one shape. Re-exported here so existing importers of this module keep
+// compiling unchanged (Issue #182).
+export type {
+  SkillSelfTestCheck,
+  SkillSelfTestRequest,
+  SkillSelfTestResult,
+  SkillSelfTestRunner,
+};
 
 export interface SelfhostSkillSelfTestOptions {
   /** Shared Docker Engine adapter (start / inspect / logs / stop / remove). */
@@ -232,10 +198,10 @@ function createContainerWithEntrypointApi(
  * When the SKILL.md declares outputs, `output/manifest.json` is mandatory, and when a previous
  * stable version's artifacts are supplied, the candidate manifest must still satisfy them.
  */
-const SELFTEST_ENTRYPOINT_SOURCE = [
-  "import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';",
+export const SELFTEST_ENTRYPOINT_SOURCE = [
+  "import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';",
   "import { join, relative, extname, sep } from 'node:path';",
-  "import { spawnSync } from 'node:child_process';",
+  "import { spawn, spawnSync } from 'node:child_process';",
   '',
   'const workspace = process.argv[2];',
   'const REPLAY_STDIN = __REPLAY_STDIN_JSON__;',
@@ -249,6 +215,26 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '  return text.length > LIMIT ? text.slice(0, LIMIT) + "…" : text;',
   '};',
   'const checks = [];',
+  '',
+  // Track the active smoke script child so an outer SIGTERM/SIGINT (e.g. selftest
+  // cleanup killing run.mjs) synchronously kills its detached process group too; otherwise
+  // the script group survives as a PPID=1 orphan (R4 P1-4).
+  'let activeSmokeChild = null;',
+  'function killActiveSmokeGroup() {',
+  '  const child = activeSmokeChild;',
+  '  if (!child || !child.pid) return;',
+  '  if (process.platform === "win32") {',
+  '    if (child.exitCode !== null || child.signalCode !== null) return;',
+  '    try {',
+  '      const sysRoot = process.env.SystemRoot || ("C:" + String.fromCharCode(92) + "Windows");',
+  '      spawnSync(join(sysRoot, "System32", "taskkill.exe"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5000 });',
+  '    } catch {}',
+  '    return;',
+  '  }',
+  '  try { process.kill(-child.pid, "SIGKILL"); } catch { try { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); } catch {} }',
+  '}',
+  'process.on("SIGTERM", () => { killActiveSmokeGroup(); process.exit(143); });',
+  'process.on("SIGINT", () => { killActiveSmokeGroup(); process.exit(130); });',
   '',
   'function walk(dir, base) {',
   '  const out = [];',
@@ -290,23 +276,127 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '}',
   'function normalizeRelPath(p) { return typeof p === "string" ? p.trim() : ""; }',
   '',
-  'function smoke(rel, cmd, args, cwd) {',
-  '  const result = spawnSync(cmd, args.concat(REPLAY_ARGS), {',
+  // Minimal, allow-listed child env. HOME/TMPDIR/TEMP/TMP all point at a workspace-local
+  // `.tmp` (never a hard-coded `/tmp`), Windows system vars are carried through, and an
+  // Electron parent passes ELECTRON_RUN_AS_NODE so `process.execPath` behaves like Node.
+  'function childEnv() {',
+  '  const tmpDir = join(workspace, ".tmp");',
+  '  try { mkdirSync(tmpDir, { recursive: true }); } catch {}',
+  '  const isWin = process.platform === "win32";',
+  '  const env = {',
+  '    PATH: process.env.PATH || (isWin ? "" : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),',
+  '    HOME: tmpDir,',
+  '    TMPDIR: tmpDir,',
+  '    TEMP: tmpDir,',
+  '    TMP: tmpDir,',
+  '    SECONDLOOP_WORKSPACE_DIR: workspace,',
+  '  };',
+  '  if (isWin) {',
+  '    for (const key of ["SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "USERPROFILE", "LOCALAPPDATA", "APPDATA"]) {',
+  '      if (process.env[key]) env[key] = process.env[key];',
+  '    }',
+  '  }',
+  '  if (process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE;',
+  '  return env;',
+  '}',
+  // Whole-tree kill so a smoke script that spawned grandchildren cannot outlive its
+  // timeout: taskkill /T /F on Windows (with a hard timeout + non-zero exit fallback), the
+  // process group on POSIX.
+  'function groupAlive(pid) {',
+  '  try { process.kill(-pid, 0); return true; } catch (error) { return Boolean(error && error.code === "EPERM"); }',
+  '}',
+  'function waitGroupGone(pid, timeoutMs) {',
+  '  return new Promise((resolve) => {',
+  '    const deadline = Date.now() + timeoutMs;',
+  '    const poll = () => {',
+  '      if (!groupAlive(pid)) return resolve(true);',
+  '      if (Date.now() >= deadline) return resolve(false);',
+  '      setTimeout(poll, 25);',
+  '    };',
+  '    poll();',
+  '  });',
+  '}',
+  // Whole-tree kill returning Promise<boolean>: true only when the tree is confirmed gone.
+  // Windows: taskkill /T /F with 5s timeout; only code 0 counts as confirmed.
+  // POSIX: kill the child process group, wait for the group to disappear, re-kill once.
+  'function killTree(child) {',
+  '  return new Promise((resolve) => {',
+  '    const pid = child.pid;',
+  '    if (!pid) { try { child.kill("SIGKILL"); } catch {} return resolve(true); }',
+  '    if (process.platform === "win32") {',
+  '      const sysRoot = process.env.SystemRoot || ("C:" + String.fromCharCode(92) + "Windows");',
+  '      const taskkill = join(sysRoot, "System32", "taskkill.exe");',
+  '      let settled = false;',
+  '      const tk = spawn(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });',
+  '      const timer = setTimeout(() => { if (settled) return; settled = true; try { tk.kill("SIGKILL"); } catch {} try { child.kill("SIGKILL"); } catch {} resolve(false); }, 5000);',
+  '      timer.unref && timer.unref();',
+  '      tk.on("error", () => { if (settled) return; settled = true; clearTimeout(timer); try { child.kill("SIGKILL"); } catch {} resolve(false); });',
+  '      tk.on("close", (code) => { if (settled) return; settled = true; clearTimeout(timer); if (code !== 0) { try { child.kill("SIGKILL"); } catch {} resolve(false); } else { resolve(true); } });',
+  '      return;',
+  '    }',
+  '    const rootExited = child.exitCode !== null || child.signalCode !== null;',
+  '    try { process.kill(-pid, "SIGKILL"); } catch { if (!rootExited) { try { child.kill("SIGKILL"); } catch {} } }',
+  '    void waitGroupGone(pid, 1500).then((gone) => {',
+  '      if (gone) return resolve(true);',
+  '      if (!rootExited) { try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} } }',
+  '      void waitGroupGone(pid, 500).then((goneNow) => resolve(goneNow && !groupAlive(pid)));',
+  '    });',
+  '  });',
+  '}',
+  'function runTree(cmd, args, options) {',
+  '  return new Promise((resolve) => {',
+  '    const child = spawn(cmd, args, {',
+  '      cwd: options.cwd,',
+  '      env: options.env,',
+  '      stdio: ["pipe", "pipe", "pipe"],',
+  '      shell: false,',
+  '      detached: process.platform !== "win32",',
+  '      windowsHide: true,',
+  '    });',
+  '    activeSmokeChild = child;',
+  '    let stdout = "";',
+  '    let stderr = "";',
+  '    let settled = false;',
+  '    let timedOut = false;',
+  '    let exitStatus = null;',
+  '    let exitSignal = null;',
+  '    let drainTimer = null;',
+  '    let drainKillPending = false;',
+  '    const finish = (status, signal, error) => {',
+  '      if (settled) return;',
+  '      settled = true;',
+  '      if (activeSmokeChild === child) activeSmokeChild = null;',
+  '      clearTimeout(timer);',
+  '      if (drainTimer) clearTimeout(drainTimer);',
+  '      resolve({ status, signal, stdout, stderr, error, timedOut });',
+  '    };',
+  '    const timer = setTimeout(() => { timedOut = true; void killTree(child).then((confirmed) => { if (!confirmed) finish(null, null, new Error("超时后未能确认脚本进程树已终止")); }); }, Math.max(100, options.timeout || 15000));',
+  '    timer.unref && timer.unref();',
+  '    child.stdout.on("data", (chunk) => { stdout = (stdout + chunk).slice(-1048576); });',
+  '    child.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-1048576); });',
+  '    child.on("error", (error) => finish(null, null, error));',
+  // Prefer `close` (full stdio drain) but cap the post-exit drain at 500 ms so an inherited
+  // pipe held by a grandchild cannot drag the smoke run to the outer 60 s timeout. When the
+  // drain expires we destroy the inherited pipes AND kill/confirm the script process tree
+  // (P1-05): an unconfirmed tree returns a failure error, never a fake success. `close`
+  // cannot short-circuit the pending confirmation.
+  '    child.on("exit", (code, signal) => { exitStatus = typeof code === "number" ? code : null; exitSignal = signal || null; drainTimer = setTimeout(() => { drainKillPending = true; void killTree(child).then((confirmed) => { try { child.stdout && child.stdout.destroy(); } catch {} try { child.stderr && child.stderr.destroy(); } catch {} drainKillPending = false; if (confirmed) finish(exitStatus, exitSignal, null); else finish(exitStatus, exitSignal, new Error("排空超时后未能确认脚本进程树已终止")); }); }, 500); drainTimer.unref && drainTimer.unref(); });',
+  '    child.on("close", (code, signal) => { if (drainKillPending) return; finish(typeof code === "number" ? code : exitStatus, signal || exitSignal || null, null); });',
+  '    if (options.input !== undefined && options.input !== null) { try { child.stdin.write(options.input); } catch {} }',
+  '    try { child.stdin.end(); } catch {}',
+  '  });',
+  '}',
+  '',
+  'async function smoke(rel, cmd, args, cwd) {',
+  '  const result = await runTree(cmd, args.concat(REPLAY_ARGS), {',
   '    input: REPLAY_STDIN,',
-  '    encoding: "utf8",',
-  '    timeout: 15000,',
-  '    maxBuffer: 1024 * 1024,',
   '    cwd,',
-  '    env: {',
-  '      PATH: process.env.PATH || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",',
-  '      HOME: "/tmp",',
-  '      TMPDIR: "/tmp",',
-  '      SECONDLOOP_WORKSPACE_DIR: workspace,',
-  '    },',
+  '    timeout: 15000,',
+  '    env: childEnv(),',
   '  });',
   '  const stderr = result.stderr || "";',
   '  const stdout = result.stdout || "";',
-  '  const timedOut = result.error && result.error.code === "ETIMEDOUT";',
+  '  const timedOut = result.timedOut === true;',
   '  const base = {',
   '    script: rel,',
   '    phase: "smoke",',
@@ -388,7 +478,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   '    ...(syntaxOk ? {} : { message: "语法检查失败" + (syntax.error ? "：" + syntax.error.message : "") }),',
   '  });',
   '  if (!syntaxOk) continue;',
-  '  checks.push(smoke(rel, process.execPath, [file], workspace));',
+  '  checks.push(await smoke(rel, process.execPath, [file], workspace));',
   '}',
   '',
   'const manifestPath = join(workspace, "output", "manifest.json");',
@@ -483,7 +573,7 @@ const SELFTEST_ENTRYPOINT_SOURCE = [
   'process.exit(ok ? 0 : 1);',
 ].join('\n');
 
-function selftestEntrypointSource(request: SkillSelfTestRequest): string {
+export function selftestEntrypointSource(request: SkillSelfTestRequest): string {
   return SELFTEST_ENTRYPOINT_SOURCE
     .replace('__REPLAY_STDIN_JSON__', () => JSON.stringify(request.replay?.stdin ?? ''))
     .replace('__REPLAY_ARGS_JSON__', () => JSON.stringify(request.replay?.args ?? []))
@@ -493,7 +583,7 @@ function selftestEntrypointSource(request: SkillSelfTestRequest): string {
     .replace('__REQUIRE_MANIFEST_JSON__', () => JSON.stringify(request.requireManifest === true));
 }
 
-function parseSelfTestOutput(logs: string): {
+export function parseSelfTestOutput(logs: string): {
   ok: boolean;
   checks: SkillSelfTestCheck[];
   degraded?: boolean;
@@ -613,7 +703,7 @@ async function relaxReplayPermissions(dir: string): Promise<void> {
  * and `blacklist` files, and verifies each copied item's `realpath` stays strictly below the
  * input root (P0-1). Only regular files and directories are copied.
  */
-async function copyReplayInput(inputDir: string, targetDir: string): Promise<void> {
+export async function copyReplayInput(inputDir: string, targetDir: string): Promise<void> {
   try {
     const inputRoot = await realpath(inputDir);
     const copyDir = async (sourceDir: string, destinationDir: string): Promise<void> => {

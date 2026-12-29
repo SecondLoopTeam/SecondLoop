@@ -154,7 +154,8 @@ export async function createDesktopConfig(
 
   const modules: DeploymentModulesConfig = {
     scheduler: { adapter: 'inngest', ...options.modules?.scheduler },
-    sandbox: { adapter: 'docker', ...options.modules?.sandbox },
+    // Desktop runs skills as a child of the control plane: no Docker daemon is assumed.
+    sandbox: { adapter: 'local-process', ...options.modules?.sandbox },
     browser: { adapter: 'docker', ...options.modules?.browser },
   };
 

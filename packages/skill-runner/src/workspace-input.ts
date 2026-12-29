@@ -775,6 +775,7 @@ export async function renderInputContext(
       '## 本次运行的上游输入（真实结构与路径，禁止猜测文件名）',
       '请只读取下面列出的真实路径；不要猜 `input/config.json`、`input/data.json` 等不存在的文件。',
       '需要机器可读的完整清单时，读取 `/workspace/input/index.json`。',
+      '脚本内请优先使用相对路径或 `process.env.SECONDLOOP_WORKSPACE_DIR` 拼接路径；工具层仍会自动把 `/workspace` 映射到真实工作区。',
       '',
     ];
     for (const [slot, entry] of entries) {

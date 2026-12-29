@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import {
   SKILL_EVOLVE_TOOL_NAME,
@@ -48,6 +49,18 @@ export const SKILL_SCRIPT_ENV_ALLOWLIST = [
   'LC_CTYPE',
   'NODE_ENV',
   'TZ',
+  // Windows requires these to resolve the system directory, the console, and per-user
+  // temp/home; without them a spawned `node` fails to start or cannot write its own temp
+  // files. They are paths/flags, not credentials.
+  'SystemRoot',
+  'SystemDrive',
+  'ComSpec',
+  'PATHEXT',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'LOCALAPPDATA',
+  'APPDATA',
   // The workspace root, so a script can resolve `/workspace`-relative contracts portably.
   // This is a path, not a credential, so it is safe to pass through.
   'SECONDLOOP_WORKSPACE_DIR',
@@ -73,7 +86,241 @@ export function buildSkillScriptEnv(source: NodeJS.ProcessEnv = process.env): No
     const value = source[key];
     if (typeof value === 'string' && value !== '') env[key] = value;
   }
+  // A skill script runs under `process.execPath`, which is the Electron binary when the
+  // harness itself is Electron-hosted. `ELECTRON_RUN_AS_NODE` makes that binary behave as a
+  // plain Node runtime instead of trying to open an app window.
+  if (process.versions.electron !== undefined) env['ELECTRON_RUN_AS_NODE'] = '1';
   return env;
+}
+
+/** Send a signal to a child's process group, falling back to the direct child. */
+function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    // ESRCH means the group is already gone — normal after a prior kill.
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // The group and the child are both gone.
+    }
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => {
+    const timer = setTimeout(resolvePromise, ms);
+    timer.unref?.();
+  });
+}
+
+/** Absolute `ps` (never looked up through `PATH`), so an empty PATH cannot hide the probe. */
+function findPsPath(): string | undefined {
+  for (const candidate of ['/bin/ps', '/usr/bin/ps']) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Whether any process still belongs to the child's process group.
+ *
+ * A `kill(-pgid, 0)` ESRCH is the cheap definitive "gone" answer. When something is alive we
+ * also confirm with an absolute-path `ps` listing so a signal that is merely queued does not
+ * read as still-running. Falls back to the signal probe if `ps` is unavailable.
+ */
+async function processGroupAlive(pgid: number): Promise<boolean> {
+  try {
+    process.kill(-pgid, 0);
+  } catch {
+    return false;
+  }
+  const ps = findPsPath();
+  if (ps === undefined) return true;
+  return await new Promise<boolean>((resolvePromise) => {
+    let output = '';
+    try {
+      const proc = spawn(ps, ['-A', '-o', 'pid=,pgid='], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore.
+        }
+        resolvePromise(true);
+      }, 2_000);
+      timer.unref?.();
+      proc.stdout?.on('data', (chunk: Buffer | string) => {
+        output += chunk.toString();
+      });
+      proc.on('error', () => {
+        clearTimeout(timer);
+        resolvePromise(true);
+      });
+      proc.on('close', () => {
+        clearTimeout(timer);
+        const alive = output.split('\n').some((line) => {
+          const columns = line.trim().split(/\s+/u);
+          return columns.length >= 2 && Number(columns[1]) === pgid;
+        });
+        resolvePromise(alive);
+      });
+    } catch {
+      resolvePromise(true);
+    }
+  });
+}
+
+/** Resolve true once the child itself has exited, false if the deadline passes first. */
+function waitForChildExit(child: ChildProcess, deadlineMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise<boolean>((resolvePromise) => {
+    let settled = false;
+    const finish = (value: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener('exit', onExit);
+      resolvePromise(value);
+    };
+    const onExit = (): void => finish(true);
+    const timer = setTimeout(() => finish(false), deadlineMs);
+    timer.unref?.();
+    child.once('exit', onExit);
+  });
+}
+
+async function waitForGroupGone(pgid: number, deadlineMs: number): Promise<boolean> {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    if (!(await processGroupAlive(pgid))) return true;
+    if (Date.now() >= deadline) return false;
+    await delay(50);
+  }
+}
+
+/**
+ * Windows-only tree kill: `taskkill /T /F` starts at the parent PID and force-kills every
+ * descendant. Its exit is awaited (with a timeout); if it fails or is missing we probe the
+ * direct child and fall back to `child.kill('SIGKILL')`.
+ */
+async function taskkillTree(child: ChildProcess): Promise<number | null> {
+  const pid = child.pid;
+  if (pid === undefined) return null;
+  const taskkill = join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'taskkill.exe');
+  const exitCode = await new Promise<number | null>((done) => {
+    let settled = false;
+    const finish = (code: number | null): void => {
+      if (settled) return;
+      settled = true;
+      done(code);
+    };
+    try {
+      const proc = spawn(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      const timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // Ignore.
+        }
+        finish(null);
+      }, 5_000);
+      timer.unref?.();
+      proc.on('error', () => {
+        clearTimeout(timer);
+        finish(null);
+      });
+      proc.on('close', (code) => {
+        clearTimeout(timer);
+        finish(code);
+      });
+    } catch {
+      finish(null);
+    }
+  });
+  // taskkill missing or failed: probe liveness and fall back to the direct child.
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return exitCode;
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Already gone.
+  }
+  return exitCode;
+}
+
+type ActiveScript = { terminate: () => Promise<boolean> };
+const activeScripts = new Set<ActiveScript>();
+
+/**
+ * Terminate every script tree still running.
+ *
+ * `main.ts` awaits this on SIGTERM/SIGINT/stdin-abort before printing the metrics payload, so
+ * a stopped job never leaves an orphaned script (and its grandchildren) behind.
+ */
+export async function killAllActiveScripts(): Promise<void> {
+  const snapshot = [...activeScripts];
+  await Promise.allSettled(snapshot.map((entry) => entry.terminate()));
+}
+
+/**
+ * Cross-platform process-tree termination that resolves only after the tree is gone.
+ *
+ * POSIX: SIGTERM the process group, wait out a bounded grace, then SIGKILL and verify the
+ * group is empty before resolving (no unref'd "fire and forget" timer). Windows:
+ * `taskkill /T /F`, awaited, then a liveness probe and `child.kill` fallback. Pipes are
+ * destroyed at the end so an inherited descriptor cannot keep the tool call open.
+ */
+async function terminateProcessTree(child: ChildProcess, graceMs = 300): Promise<boolean> {
+  const pid = child.pid;
+  let confirmed = true;
+  try {
+    if (pid === undefined) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Not spawned yet.
+      }
+    } else if (process.platform === 'win32') {
+      const taskkillCode = await taskkillTree(child);
+      // `taskkill /T` may report before the OS has reaped the direct child; bound the wait.
+      const exited = await waitForChildExit(child, 2_000);
+      const rootGone = exited || child.exitCode !== null || child.signalCode !== null;
+      // A non-zero/missing taskkill exit means the whole tree kill was not confirmed, even if
+      // the direct child died, so keep the active entry for a later killAll retry.
+      confirmed = taskkillCode === 0 && rootGone;
+    } else {
+      signalProcessGroup(pid, 'SIGTERM');
+      await waitForChildExit(child, graceMs);
+      // The root PID dying is not proof the tree is gone: a descendant can keep the group
+      // alive. Escalate on the real pgid and confirm the group is empty.
+      if (await processGroupAlive(pid)) {
+        signalProcessGroup(pid, 'SIGKILL');
+        confirmed = await waitForGroupGone(pid, 2_000);
+        if (!confirmed) {
+          // One more bounded attempt in case a signal was queued behind a busy loop.
+          signalProcessGroup(pid, 'SIGKILL');
+          confirmed = await waitForGroupGone(pid, 500);
+        }
+      }
+    }
+  } finally {
+    // A descendant that inherited the pipes and ignores signals must not keep the tool call
+    // (or the harness) waiting on stdio that will never close.
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  }
+  return confirmed;
 }
 
 function scriptFailure(summary: string): AgentToolResult {
@@ -273,27 +520,46 @@ export function createSkillScriptTool(options: SkillScriptToolOptions): AgentToo
         let timedOut = false;
         let aborted = false;
 
-        // `detached: true` puts the script in its own process group, so a timeout/abort can
-        // SIGKILL the whole group (P1-1). Killing only the direct child left a spawned
-        // grandchild holding the stdout/stderr pipes open, which prevented `close` from ever
-        // firing and hung the tool call forever.
-        const child = spawn('node', [script, ...args], {
+        // `detached: true` puts the script in its own process group *on POSIX*, so a
+        // timeout/abort can signal the whole group. On Windows the process group model is
+        // different; there we use `taskkill /T /F` instead and keep the child attached.
+        const child = spawn(process.execPath, [script, ...args], {
           env: buildSkillScriptEnv(sourceEnv),
           cwd: workdir,
           stdio: ['pipe', 'pipe', 'pipe'],
           shell: false,
-          detached: true,
+          detached: process.platform !== 'win32',
+          windowsHide: true,
         });
 
         const stdout = new BoundedOutput(stdoutMaxBytes);
         const stderr = new BoundedOutput(stderrMaxBytes);
         let timer: NodeJS.Timeout | undefined;
-        let graceTimer: NodeJS.Timeout | undefined;
+        let terminating: Promise<boolean> | undefined;
+        let terminateConfirmed = false;
+        let keepTracked = false;
+        let activeEntry: ActiveScript | undefined;
 
+        const beginTerminate = (retry = false): Promise<boolean> => {
+          if (terminateConfirmed) return Promise.resolve(true);
+          if (terminating === undefined || retry) {
+            const attempt = terminateProcessTree(child)
+              .then((ok) => {
+                terminateConfirmed = ok;
+                if (!ok) terminating = undefined;
+                return ok;
+              })
+              .catch(() => false);
+            terminating = attempt;
+          }
+          return terminating;
+        };
         const cleanup = (): void => {
           if (timer !== undefined) clearTimeout(timer);
-          if (graceTimer !== undefined) clearTimeout(graceTimer);
           signal?.removeEventListener('abort', onAbort);
+          // When termination could not be confirmed, keep the entry so a later
+          // `killAllActiveScripts()` can retry instead of losing the only handle.
+          if (activeEntry !== undefined && !keepTracked) activeScripts.delete(activeEntry);
         };
         const finish = (result: AgentToolResult): void => {
           if (settled) return;
@@ -301,67 +567,48 @@ export function createSkillScriptTool(options: SkillScriptToolOptions): AgentToo
           cleanup();
           resolvePromise(result);
         };
-        const killChild = (): void => {
-          // Prefer the process group so grandchildren die with the script. Fall back to the
-          // direct child when the group is already gone or unsupported (e.g. Windows).
-          if (child.pid !== undefined) {
-            try {
-              process.kill(-child.pid, 'SIGKILL');
-            } catch {
-              try {
-                child.kill('SIGKILL');
-              } catch {
-                // Already gone.
-              }
-            }
-          } else {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // Not spawned yet.
-            }
-          }
-          // Destroying the pipes lets pending streams close even if some process outside the
-          // group still inherited a descriptor.
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        };
-        const finishTerminated = (): void => {
+        const finishTerminated = (confirmed: boolean): void => {
+          if (!confirmed) keepTracked = true;
+          const warning = confirmed
+            ? ''
+            : '；警告：脚本后代进程组未确认退出，已保留跟踪记录供后续清理';
           if (timedOut) {
-            finish(scriptFailure(`执行超时（${String(timeoutMs)}ms，已强制终止）`));
+            finish(scriptFailure(`执行超时（${String(timeoutMs)}ms，已强制终止）${warning}`));
           } else if (aborted) {
-            finish(scriptFailure('已中止'));
+            finish(scriptFailure(`已中止${warning}`));
           }
         };
-        // A bounded settle fallback: once killed, either `close` arrives or the exit/grace
-        // timer resolves the promise after a short grace so the tool can never hang.
-        const armSettleGrace = (): void => {
-          if (settled || graceTimer !== undefined) return;
-          graceTimer = setTimeout(() => {
-            graceTimer = undefined;
-            finishTerminated();
-          }, 100);
-          graceTimer.unref?.();
+        // Resolve only after the whole process tree is confirmed gone. This is what stops
+        // `main.ts` from printing metrics and exiting while a script grandchild is still
+        // alive after a timeout/abort.
+        const terminateAndSettle = (): void => {
+          void beginTerminate().then(finishTerminated);
         };
         const onAbort = (): void => {
+          if (settled) return;
           aborted = true;
-          killChild();
-          armSettleGrace();
+          terminateAndSettle();
         };
+
+        // Register before wiring so a signal from `main.ts` can find and await this tree.
+        activeEntry = {
+          terminate: async () => {
+            const ok = await beginTerminate(true);
+            if (ok && activeEntry !== undefined) activeScripts.delete(activeEntry);
+            return ok;
+          },
+        };
+        activeScripts.add(activeEntry);
 
         signal?.addEventListener('abort', onAbort, { once: true });
         if (signal?.aborted === true) onAbort();
 
         timer = setTimeout(() => {
           timedOut = true;
-          killChild();
-          armSettleGrace();
+          terminateAndSettle();
         }, timeoutMs);
         timer.unref?.();
 
-        child.on('exit', () => {
-          if (timedOut || aborted) armSettleGrace();
-        });
         child.stdout?.on('data', (chunk: Buffer | string) => stdout.push(chunk));
         child.stderr?.on('data', (chunk: Buffer | string) => stderr.push(chunk));
         child.stdin?.on('error', () => {
@@ -371,28 +618,46 @@ export function createSkillScriptTool(options: SkillScriptToolOptions): AgentToo
         else child.stdin?.end();
 
         child.on('error', (error) => {
-          finish(scriptFailure(`无法启动脚本：${error.message}`));
+          void beginTerminate().finally(() => finish(scriptFailure(`无法启动脚本：${error.message}`)));
         });
 
-        child.on('close', (code, exitSignal) => {
+        child.on('close', async (code, exitSignal) => {
+          // A timeout/abort settles from `terminateAndSettle` only after the tree is gone.
+          if (timedOut || aborted || settled) return;
+
+          // The root process can exit while a descendant (`{ stdio: 'ignore' }` grandchild)
+          // keeps the POSIX process group alive. Do not release the active entry without
+          // first confirming the group is empty; if it cannot be confirmed, retain the entry
+          // so `killAllActiveScripts()` can retry and surface the warning to the model.
+          let groupConfirmed = true;
+          if (process.platform !== 'win32' && child.pid !== undefined) {
+            try {
+              if (await processGroupAlive(child.pid)) {
+                groupConfirmed = await terminateProcessTree(child);
+              }
+            } catch {
+              // Do not swallow an unconfirmed/alive group: report and keep tracking.
+              groupConfirmed = false;
+            }
+          }
+          if (!groupConfirmed) keepTracked = true;
+          if (settled) return;
+
           const out = stdout.text();
           const err = stderr.text();
           const durationMs = Date.now() - startedAt;
+          const groupWarning = groupConfirmed
+            ? ''
+            : '；警告：脚本后代进程组未确认退出，已保留跟踪记录供后续清理';
 
-          if (timedOut) {
-            finish(scriptFailure(`执行超时（${String(timeoutMs)}ms，已强制终止）`));
-            return;
-          }
-          if (aborted) {
-            finish(scriptFailure('已中止'));
-            return;
-          }
           if (code !== 0) {
             const exitDescription =
               code !== null ? `退出码 ${String(code)}` : `被信号 ${exitSignal ?? '未知'} 终止`;
             const excerpt = errorExcerpt(err.value, out.value);
             finish(
-              scriptFailure(excerpt === '' ? exitDescription : `${exitDescription}：${excerpt}`),
+              scriptFailure(
+                `${excerpt === '' ? exitDescription : `${exitDescription}：${excerpt}`}${groupWarning}`,
+              ),
             );
             return;
           }
@@ -401,6 +666,7 @@ export function createSkillScriptTool(options: SkillScriptToolOptions): AgentToo
           if (out.value !== '') lines.push(`stdout:\n${out.value}`);
           if (err.value !== '') lines.push(`stderr:\n${err.value}`);
           if (out.value === '' && err.value === '') lines.push('无输出。');
+          if (!groupConfirmed) lines.push('警告：脚本后代进程组未确认退出，已保留跟踪记录供后续清理。');
           finish({
             content: [{ type: 'text', text: lines.join('\n') }],
             details: {
@@ -411,6 +677,7 @@ export function createSkillScriptTool(options: SkillScriptToolOptions): AgentToo
               stderrBytes: err.totalBytes,
               stdoutTruncated: out.truncated,
               stderrTruncated: err.truncated,
+              ...(groupConfirmed ? {} : { groupTerminationConfirmed: false }),
             },
           });
         });

@@ -1,5 +1,7 @@
-import { chmod, chown, cp, lstat, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { chmod, chown, cp, lstat, mkdir, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ArtifactEnvelope,
   ArtifactType,
@@ -28,30 +30,62 @@ import type { SandboxLimits } from './config.js';
 import type { ContainerState, DockerEngine } from './docker.js';
 import { hmacSha256Hex } from './signing.js';
 import { scrubProcessSummary } from './process-summary-scrub.js';
+import { captureJobDirIdentity, verifyJobDirIdentity, type JobDirIdentity } from './local-process-tree.js';
 
 /**
- * Host-path scrubbing for logs that leave the container (mirrors
+ * Host-path scrubbing for logs that leave the sandbox (mirrors
  * `packages/skill-runner/src/main.ts`'s `scrubHostPaths`; copied rather than imported so the
  * adapter does not gain a dependency on the runner entrypoint). Maps the real workspace dir
  * to the container's `/workspace` and any other host absolute path to `<本机路径>`, leaving
  * `/workspace/...`, relative paths and `https://` URLs readable.
+ *
+ * Issue #182: the local process sandbox runs on Windows too, so a drive path (`C:\...`,
+ * `C:/...`) and an extended-length / UNC path (`\\?\C:\...`, `\\server\share\...`) are
+ * scrubbed alongside POSIX absolute paths. `workspaceDir` matching is case-insensitive on
+ * Windows, where filesystems are case-preserving but case-insensitive.
  */
 const HOST_ABSOLUTE_PATH =
   /(?<![\w./:-])\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
 const FILE_URL_HOST_PATH =
   /file:\/\/\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
+/** A Windows drive path: `C:\Users\...` or `C:/Users/...` (never a `http://` scheme). */
+const WINDOWS_DRIVE_PATH = /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'`()[\]{}<>,;:=]*/gu;
+/**
+ * Extended-length (`\\?\C:\...`, `//?/C:/...`, `\\.\...`, `//./...`) paths. Handled BEFORE
+ * drive/UNC paths and allowed to contain spaces so an extended path with a space in its
+ * name is scrubbed as one unit — never leaving a `:rest` or the post-space tail behind.
+ */
+const WINDOWS_EXTENDED_PATH =
+  /(?:\\\\\?\\|\\\\\.\\|\/\/\?\/|\/\/\.\/)(?:[A-Za-z]:[\\/])?[^\r\n"'`<>|?*]*/gu;
+/** An UNC (`\\server\share\...`) path. */
+const WINDOWS_UNC_PATH =
+  /\\\\[A-Za-z0-9._$-]+\\[^\s"'`()[\]{}<>,;:=]+/gu;
 const HOST_PATH_PLACEHOLDER = '<本机路径>';
 
-function scrubHostPaths(text: string, workspaceDir?: string): string {
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+export function scrubHostPaths(text: string, workspaceDir?: string): string {
   if (text === '') return text;
   let out = text;
   if (workspaceDir !== undefined && workspaceDir !== '' && workspaceDir !== '/workspace') {
-    const normalized = workspaceDir.replace(/\/+$/u, '');
+    const normalized = workspaceDir.replace(/[\\/]+$/u, '');
     if (normalized !== '' && normalized !== '/workspace') {
-      out = out.split(normalized).join('/workspace');
+      // Windows paths compare case-insensitively; POSIX stays exact so two skills that
+      // differ only by case are not collapsed.
+      const flags = process.platform === 'win32' ? 'giu' : 'gu';
+      try {
+        out = out.replace(new RegExp(escapeRegExp(normalized), flags), () => '/workspace');
+      } catch {
+        out = out.split(normalized).join('/workspace');
+      }
     }
   }
   out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
+  out = out.replace(WINDOWS_EXTENDED_PATH, HOST_PATH_PLACEHOLDER);
+  out = out.replace(WINDOWS_UNC_PATH, HOST_PATH_PLACEHOLDER);
+  out = out.replace(WINDOWS_DRIVE_PATH, HOST_PATH_PLACEHOLDER);
   return out.replace(HOST_ABSOLUTE_PATH, HOST_PATH_PLACEHOLDER);
 }
 
@@ -112,6 +146,26 @@ export interface SandboxJobCallbackBody {
 }
 
 export const SANDBOX_SIGNATURE_HEADER = 'x-secondloop-signature';
+
+/**
+ * The subset of sandbox options the shared workspace materialisation needs.
+ *
+ * Extracted from `SelfhostSandboxOptions` so the local process sandbox can reuse the exact
+ * same `prepareWorkspace` / `writeIndex` / `writeSharedIndex` code without pretending to
+ * have a Docker engine. `SelfhostSandboxOptions` is structurally assignable to it.
+ */
+export interface WorkspaceMaterializeOptions {
+  storage?: StoragePort;
+  resolveArtifactDownloadUrl?: (artifact: ArtifactEnvelope) => Promise<string>;
+  skillsRoot?: string;
+  /**
+   * Create every directory/file owner-only from the first `mkdir`/`open` (0o700 dirs,
+   * 0o600 secret files) instead of the Docker default (world-readable output/input plus a
+   * later chmod of the secret files). The local process sandbox runs the child as the same
+   * user, so there is no uid gap to bridge and no reason to ever widen a secret's mode.
+   */
+  privatePermissions?: boolean;
+}
 
 export interface SelfhostSandboxOptions {
   docker: DockerEngine;
@@ -270,7 +324,7 @@ type DispatchWithEnvironment = DispatchSkillJobParams & {
 };
 
 /** The controlled secret channel map carried on the dispatch payload (WP3 structural field). */
-function secretParamsOf(params: DispatchSkillJobParams): Record<string, string> {
+export function secretParamsOf(params: DispatchSkillJobParams): Record<string, string> {
   const raw = (params as DispatchWithEnvironment).secretParams;
   if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
@@ -365,21 +419,36 @@ function replaceEnvTokensInText(
 async function writeSecretFiles(
   inputDir: string,
   params: DispatchSkillJobParams,
+  privatePermissions = false,
 ): Promise<Record<string, string>> {
   const secretParams = secretParamsOf(params);
   const keys = Object.keys(secretParams);
   if (keys.length === 0) return {};
   const secretsDir = join(inputDir, 'secrets');
-  await mkdir(secretsDir, { recursive: true });
-  await chmod(secretsDir, 0o755).catch(() => {});
+  if (privatePermissions) {
+    // Owner-only from creation: no window where a plaintext secret is 0644/0755. Any failure
+    // to set the mode aborts (the caller wipes the workspace) rather than leaving it loose.
+    await mkdir(secretsDir, { recursive: true, mode: 0o700 });
+    await chmod(secretsDir, 0o700);
+  } else {
+    await mkdir(secretsDir, { recursive: true });
+    await chmod(secretsDir, 0o755).catch(() => {});
+  }
   const env: Record<string, string> = {};
   for (const key of keys) {
     const value = secretParams[key] ?? '';
     const target = join(secretsDir, secretFileName(key));
-    await writeFile(target, value, 'utf8');
-    // The container runs as uid 10001 while the host writes as the host user, so the file must
-    // stay group/other-readable or the harness cannot read it. It is deleted at finish().
-    await chmod(target, 0o644).catch(() => {});
+    if (privatePermissions) {
+      await writeFile(target, value, { encoding: 'utf8', mode: 0o600 });
+      // Narrow (never widen) to guarantee exactly 0600 regardless of umask.
+      await chmod(target, 0o600);
+    } else {
+      await writeFile(target, value, 'utf8');
+      // The container runs as uid 10001 while the host writes as the host user, so the file
+      // must stay group/other-readable or the harness cannot read it. It is deleted at
+      // finish(). Local mode never takes this branch (see `privatePermissions`).
+      await chmod(target, 0o644).catch(() => {});
+    }
     env[secretParamEnvName(key)] = value;
   }
   return env;
@@ -395,7 +464,7 @@ async function writeSecretFiles(
 async function writeSharedIndex(
   inputDir: string,
   params: DispatchSkillJobParams,
-  options: SelfhostSandboxOptions,
+  options: WorkspaceMaterializeOptions,
 ): Promise<void> {
   const normalized = normalizeBlackboard(params.blackboardSnapshot);
   const uploaded = normalized.assets.filter(
@@ -423,6 +492,324 @@ async function writeSharedIndex(
   await writeFile(join(inputDir, SHARED_INDEX_FILE_NAME), JSON.stringify(index), 'utf8');
 }
 
+/**
+ * Compose the prompt the harness receives for one job (Issue #33 P1-3).
+ *
+ * Extracted to module scope so the local process sandbox reuses the exact same goal/config
+ * and operator-corrections sections. The shared parameter/asset blocks are rendered once by
+ * the container's `renderInputContext`; duplicating them here would disagree with the
+ * prefetched paths.
+ */
+export function composeJobPrompt(
+  params: DispatchSkillJobParams,
+  composeSkillPrompt?: (params: DispatchSkillJobParams) => string,
+): string {
+  const base =
+    composeSkillPrompt !== undefined
+      ? composeSkillPrompt(params)
+      : [
+          `Run skill ${params.skillUri} for run ${params.runId}, node ${params.nodeId},`,
+          `attempt ${params.attempt}.`,
+          'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
+        ].join(' ');
+  return `${base}${configBlock(params)}${correctionsBlock(params)}`;
+}
+
+/**
+ * Surface the step's task goal as a single `## 任务目标` section.
+ *
+ * Browser steps carry only `objective` (legacy keys are projected away before planning);
+ * non-browser skills without an objective keep their configured values under the same
+ * heading so nothing they relied on is lost. Absent config adds nothing.
+ */
+function configBlock(params: DispatchSkillJobParams): string {
+  const config = effectiveConfigOf(params);
+  const entries = Object.entries(config).filter(([, value]) => value !== undefined);
+  if (entries.length === 0) return '';
+  const normalized = normalizeBlackboard(params.blackboardSnapshot);
+  const plainEnv = plainEnvOf(params);
+  const envSecretKeys = new Set(Object.keys(secretParamsOf(params)));
+  const secretKeys = new Set(
+    normalized.params.filter((param) => param.secret).map((param) => param.key),
+  );
+  const uploadedAssetNames = new Set(
+    normalized.assets.filter((asset) => asset.uploaded === true).map((asset) => asset.name),
+  );
+  // Issue #33 P1-3: resolve `{{param:key}}` / `{{asset:name}}` inside the step config. A
+  // non-sensitive parameter and a shared asset resolve to their value / real local path; a
+  // sensitive parameter resolves only to a controlled-read hint, never its plaintext.
+  const renderConfigValue = (value: unknown): string => {
+    if (typeof value !== 'string') return JSON.stringify(value);
+    const interpolated = interpolate(value, {
+      resolveParam: (key) => {
+        if (secretKeys.has(key)) {
+          return `（敏感参数 ${key}：请通过环境变量 ${secretParamEnvName(key)} 或文件 /workspace/input/secrets/${secretFileName(key)} 受控读取）`;
+        }
+        if (Object.prototype.hasOwnProperty.call(normalized.entries, key)) {
+          const entry = normalized.entries[key];
+          return typeof entry === 'string' ? entry : JSON.stringify(entry);
+        }
+        return undefined;
+      },
+      // Only an uploaded asset is actually prefetched into `/workspace/input/shared`; a
+      // pending or unknown slot keeps its `{{asset:name}}` placeholder instead of resolving
+      // to a path that will not exist in the container.
+      resolveAsset: (name) =>
+        uploadedAssetNames.has(name)
+          ? `/workspace/input/shared/${sharedAssetFileName(name)}`
+          : undefined,
+    }).text;
+    return replaceEnvTokensInText(interpolated, plainEnv, envSecretKeys);
+  };
+  const renderedEntries = entries.map(([key, value]) => [key, renderConfigValue(value)] as const);
+  const configText = renderedEntries.map(([key, value]) => `${key}: ${value}`).join('\n');
+  const objectiveEntry = renderedEntries.find(([key]) => key === 'objective');
+  const objective = objectiveEntry === undefined ? '' : objectiveEntry[1].trim();
+  const extraBody = renderedEntries
+    .filter(([key]) => key !== 'objective' && key !== 'browserProfileKey')
+    .map(([key, value]) => `${key}: ${value}`)
+    .join('\n');
+  // An explicit objective is not a reason to silently drop the skill's other parameters:
+  // keep them below the objective so custom/variant skills still see their inputs.
+  const body =
+    objective !== ''
+      ? extraBody === ''
+        ? objective
+        : `${objective}\n\n${extraBody}`
+      : extraBody;
+  if (body === '') return '';
+  // Issue #25 Cap2: a prohibition against logging in used to be injected verbatim, which
+  // told the agent it may never ask a human to log in — directly at odds with the runtime's
+  // login-wall takeover. Scan the whole effectiveConfig text (not a single key) and keep
+  // the operator's wording while appending a softening note so the original intent does not
+  // block a human-assisted login.
+  const softening = /不登录|禁止登录|无需登录|不要登录|免登录|no\s*login|do\s*not\s*log\s*in|without\s+log(?:ging)?\s*in/iu.test(
+    configText,
+  )
+    ? '\n\n补充说明：如遇登录墙，可请用户人工登录后继续；上述“不登录”类要求不阻止申请人工登录。'
+    : '';
+  return `\n\n## 任务目标\n${body}${softening}`;
+}
+
+function correctionsBlock(params: DispatchSkillJobParams): string {
+  const revisions = params.revisionInstructions;
+  if (revisions === undefined || revisions.length === 0) return '';
+  return `\n\nOperator corrections (apply all of them):\n${revisions
+    .map((steer) => `- ${steer}`)
+    .join('\n')}`;
+}
+
+/**
+ * Anchor a trusted `workspaceDir` realpath and reject any `output`/`input`/`skill`/
+ * `mcp-output` subroot that has been swapped for a symlink or that resolves outside the
+ * workspace (Issue #182 P0-2). A Skill runs as the same user as the control plane, so after
+ * it starts it could replace `output/` with a symlink to `/etc`; verifying the subroots
+ * before every read closes that hole. Missing subroots are allowed (a job may create none).
+ */
+async function assertWorkspaceSubrootsAt(
+  workspaceDir: string,
+  realWorkspace: string,
+): Promise<void> {
+  for (const name of ['skill', 'input', 'output', MCP_OUTPUT_DIR_NAME]) {
+    const sub = join(workspaceDir, name);
+    const info = await lstat(sub).catch(() => null);
+    if (info === null) continue;
+    if (info.isSymbolicLink()) {
+      throw new Error(`workspace 子目录 ${name} 被替换为符号链接，拒绝读取产物`);
+    }
+    const realSub = await realpath(sub).catch(() => null);
+    if (realSub === null || !isWithinRoot(realWorkspace, realSub)) {
+      throw new Error(`workspace 子目录 ${name} 逃逸出工作区，拒绝读取产物`);
+    }
+  }
+}
+
+export async function assertWorkspaceSubrootsSafe(workspaceDir: string): Promise<void> {
+  const realWorkspace = await realpath(workspaceDir).catch(() => null);
+  if (realWorkspace === null) {
+    throw new Error(`workspace 目录不存在或不可读：${JSON.stringify(workspaceDir)}`);
+  }
+  await assertWorkspaceSubrootsAt(workspaceDir, realWorkspace);
+}
+
+/** @internal Test-only seam invoked after an artifact handle is opened; never set in production. */
+export const artifactReadTestHooks: {
+  afterOpen?: (handle: Awaited<ReturnType<typeof open>>) => void | Promise<void>;
+} = {};
+
+/**
+ * Read an artifact's bytes from a single verified file handle.
+ *
+ * Verifies the `output` root (and the artifact's parent dir) stay inside the real workspace,
+ * opens the final path with `O_NOFOLLOW` on POSIX, `fstat`s it to confirm it is a regular
+ * file, and reads from *that same fd* — never a stat→readFile pair a symlink swap could
+ * race. Returns null on any mismatch so the artifact is skipped.
+ */
+async function readArtifactBytesSafe(
+  workspaceDir: string,
+  relativePath: string,
+  identity?: JobDirIdentity,
+): Promise<{ bytes: Buffer; size: number } | null> {
+  let realWorkspace: string;
+  let containerDir: string;
+  if (identity !== undefined) {
+    // P0-2: re-verify the captured jobDir identity before EVERY file read and anchor
+    // strictly to the original realJobDir, never to a freshly realpath()'d workspaceDir.
+    if (!(await verifyJobDirIdentity(identity))) return null;
+    realWorkspace = identity.realJobDir;
+    containerDir = identity.realJobDir;
+  } else {
+    const resolved = await realpath(workspaceDir).catch(() => null);
+    if (resolved === null) return null;
+    realWorkspace = resolved;
+    containerDir = workspaceDir;
+  }
+  const outputRoot = join(containerDir, 'output');
+  const outputInfo = await lstat(outputRoot).catch(() => null);
+  if (outputInfo === null || outputInfo.isSymbolicLink() || !outputInfo.isDirectory()) {
+    return null;
+  }
+  const realOutput = await realpath(outputRoot).catch(() => null);
+  if (realOutput === null || !isWithinRoot(realWorkspace, realOutput)) return null;
+  const absolutePath = join(realOutput, relativePath);
+  // P0-03: anchor to the REAL output root, not just the workspace. A symlink into a
+  // sibling `input/`/`skill/` (or anywhere outside output) is rejected on both platforms.
+  const realParent = await realpath(dirname(absolutePath)).catch(() => null);
+  if (
+    realParent === null ||
+    (realParent !== realOutput && !isWithinRoot(realOutput, realParent))
+  ) {
+    return null;
+  }
+  // Windows has no O_NOFOLLOW: verify via lstat that the final component is a plain regular
+  // file (not a symlink/reparse point) and that its realpath stays strictly inside output.
+  const preInfo = await lstat(absolutePath, { bigint: true }).catch(() => null);
+  if (preInfo === null || preInfo.isSymbolicLink() || !preInfo.isFile()) return null;
+  const realCandidate = await realpath(absolutePath).catch(() => null);
+  if (realCandidate === null || !isWithinRoot(realOutput, realCandidate)) return null;
+  const noFollow = process.platform === 'win32' ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  if (identity !== undefined && !(await verifyJobDirIdentity(identity))) return null;
+  let handle;
+  try {
+    handle = await open(absolutePath, fsConstants.O_RDONLY | noFollow);
+  } catch {
+    return null;
+  }
+  try {
+    if (artifactReadTestHooks.afterOpen !== undefined) {
+      await artifactReadTestHooks.afterOpen(handle);
+    }
+    const openedStat = await handle.stat({ bigint: true });
+    // R5 P0: the opened handle must be the SAME regular file that preInfo lstat'd; dev/ino
+    // are compared with bigint precision so a swapped file cannot slip past a stat→open race.
+    if (
+      !openedStat.isFile() ||
+      openedStat.dev !== preInfo.dev ||
+      openedStat.ino !== preInfo.ino
+    ) {
+      return null;
+    }
+    if (identity !== undefined && !(await verifyJobDirIdentity(identity))) return null;
+    const bytes = await handle.readFile();
+    return { bytes, size: Number(openedStat.size) };
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Upload the artifacts a succeeded job declared in its result line (extracted from the Docker
+ * sandbox so the local process sandbox collects them identically). Text-like artifacts are
+ * scrubbed before storage; binary artifacts are uploaded byte-for-byte.
+ */
+export async function collectWorkspaceArtifacts(
+  jobId: string,
+  workspaceDir: string,
+  params: DispatchSkillJobParams,
+  parsed: SandboxContainerOutput,
+  scrub: (text: string) => string,
+  storage: StoragePort | undefined,
+  identity?: JobDirIdentity,
+): Promise<ArtifactEnvelope[]> {
+  if (storage === undefined) return [];
+  // P0-02: first prove the job directory itself is still the same real directory we
+  // created (not swapped for a symlink/another directory). Without this a whole-dir swap
+  // could point `output/` at a host directory that still passes the subroot checks.
+  if (identity !== undefined) {
+    const identityOk = await verifyJobDirIdentity(identity);
+    if (!identityOk) return [];
+  }
+  // Refuse to read anything when a subroot has been swapped for a symlink: return no
+  // artifacts rather than leak arbitrary host files into storage.
+  try {
+    if (identity !== undefined) {
+      await assertWorkspaceSubrootsAt(identity.realJobDir, identity.realJobDir);
+    } else {
+      await assertWorkspaceSubrootsSafe(workspaceDir);
+    }
+  } catch {
+    return [];
+  }
+
+  const files = Array.isArray(parsed.artifacts) ? parsed.artifacts : [];
+  const envelopes: ArtifactEnvelope[] = [];
+  for (const entry of files) {
+    // P0-2: per-file identity gate. If the whole jobDir was swapped during an earlier
+    // `putObject`, stop collection immediately instead of reading the replacement.
+    if (identity !== undefined && !(await verifyJobDirIdentity(identity))) break;
+    if (typeof entry !== 'object' || entry === null) continue;
+    const file = entry as { relativePath?: unknown; type?: unknown };
+    const relativePath = typeof file.relativePath === 'string' ? file.relativePath : '';
+    // The harness already rejected traversal; this is the second gate, because the key
+    // below becomes a storage path.
+    if (relativePath === '' || relativePath.includes('..')) continue;
+
+    const read = await readArtifactBytesSafe(workspaceDir, relativePath, identity);
+    if (read === null) {
+      if (identity !== undefined && !(await verifyJobDirIdentity(identity))) break;
+      continue;
+    }
+    const { bytes, size } = read;
+
+    const key = `artifacts/${params.runId}/${params.nodeId}/${params.attempt}/${relativePath}`;
+    // Issue #33 P0-2: a text/JSON/Markdown/CSV artifact produced by an agentic step can
+    // echo a controlled secret. Scrub it before it reaches storage, and record the scrubbed
+    // byte length (never the pre-scrub one). Binary artifacts are uploaded byte-for-byte.
+    let storedBytes = bytes;
+    let sizeBytes = size;
+    const declaredType = typeof file.type === 'string' ? file.type : '';
+    const textualType =
+      declaredType === 'markdown' || declaredType === 'text' || declaredType === 'json';
+    if (isTextArtifactPath(relativePath) || textualType) {
+      const scrubbed = Buffer.from(scrub(bytes.toString('utf8')), 'utf8');
+      storedBytes = scrubbed;
+      sizeBytes = scrubbed.byteLength;
+    }
+    const storageUri = await storage.putObject(
+      key,
+      toArrayBuffer(storedBytes),
+      guessMimeType(relativePath),
+    );
+
+    envelopes.push({
+      artifactId: `${jobId}:${relativePath}`,
+      runId: params.runId,
+      nodeId: params.nodeId,
+      attempt: params.attempt,
+      // The control plane owns the real input hash; this keeps the envelope well-formed
+      // until it re-derives it from the frozen blackboard.
+      inputHash: params.blackboardSnapshot.contentHash,
+      type: (typeof file.type === 'string' ? file.type : 'bundle') as ArtifactType,
+      summary: relativePath,
+      storageUri,
+      sizeBytes,
+    });
+  }
+  return envelopes;
+}
+
 export function createSelfhostSandbox(options: SelfhostSandboxOptions): SelfhostSandbox {
   const jobs = new Map<string, JobRecord>();
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -431,115 +818,7 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   const workdirRoot = resolve(options.workdirRoot);
 
   function composePrompt(params: DispatchSkillJobParams): string {
-    const base =
-      options.composeSkillPrompt !== undefined
-        ? options.composeSkillPrompt(params)
-        : [
-            `Run skill ${params.skillUri} for run ${params.runId}, node ${params.nodeId},`,
-            `attempt ${params.attempt}.`,
-            'Write the deliverable and a valid manifest.json to /workspace/output before finishing.',
-          ].join(' ');
-    // Issue #33 P1-3: the shared parameter/asset sections are rendered exactly once, by the
-    // container's `renderInputContext` (`packages/skill-runner/src/workspace-input.ts`) from the
-    // blackboard + shared index this job writes. This prompt only carries the task goal/config
-    // and operator corrections — adding a second shared-settings block here duplicated the
-    // prompt and could disagree with the prefetched paths.
-    return `${base}${configBlock(params)}${correctionsBlock(params)}`;
-  }
-
-  /**
-   * Append an operator-corrections section to the job prompt.
-   *
-   * A "retry with a revision note" folds the notes into `inputHash` and hands them to the
-   * executor; the fast tier already inlines them into its message list. The sandbox tier
-   * used to drop them on the floor, so an agentic step ignored the operator's correction and
-   * regenerated the same thing. Appending them to `SECONDLOOP_SKILL_PROMPT` (also written to
-   * `prompt.txt`) is the smallest way to make the container actually see them without
-   * touching the container's own protocol. Same header and bullet shape as `executors.ts`'s
-   * fast path so the two tiers read identically.
-   */
-  /**
-   * Surface the step's task goal in the job prompt as a single `## 任务目标` section.
-   *
-   * Browser steps carry only `objective` (legacy keys are projected away before planning);
-   * non-browser skills without an objective keep their configured values under the same
-   * heading so nothing they relied on is lost. Absent config adds nothing.
-   */
-  function configBlock(params: DispatchSkillJobParams): string {
-    const config = effectiveConfigOf(params);
-    const entries = Object.entries(config).filter(([, value]) => value !== undefined);
-    if (entries.length === 0) return '';
-    const normalized = normalizeBlackboard(params.blackboardSnapshot);
-    const plainEnv = plainEnvOf(params);
-    const envSecretKeys = new Set(Object.keys(secretParamsOf(params)));
-    const secretKeys = new Set(
-      normalized.params.filter((param) => param.secret).map((param) => param.key),
-    );
-    const uploadedAssetNames = new Set(
-      normalized.assets.filter((asset) => asset.uploaded === true).map((asset) => asset.name),
-    );
-    // Issue #33 P1-3: resolve `{{param:key}}` / `{{asset:name}}` inside the step config. A
-    // non-sensitive parameter and a shared asset resolve to their value / real local path; a
-    // sensitive parameter resolves only to a controlled-read hint, never its plaintext.
-    const renderConfigValue = (value: unknown): string => {
-      if (typeof value !== 'string') return JSON.stringify(value);
-      const interpolated = interpolate(value, {
-        resolveParam: (key) => {
-          if (secretKeys.has(key)) {
-            return `（敏感参数 ${key}：请通过环境变量 ${secretParamEnvName(key)} 或文件 /workspace/input/secrets/${secretFileName(key)} 受控读取）`;
-          }
-          if (Object.prototype.hasOwnProperty.call(normalized.entries, key)) {
-            const entry = normalized.entries[key];
-            return typeof entry === 'string' ? entry : JSON.stringify(entry);
-          }
-          return undefined;
-        },
-        // Only an uploaded asset is actually prefetched into `/workspace/input/shared`; a
-        // pending or unknown slot keeps its `{{asset:name}}` placeholder instead of resolving
-        // to a path that will not exist in the container.
-        resolveAsset: (name) =>
-          uploadedAssetNames.has(name)
-            ? `/workspace/input/shared/${sharedAssetFileName(name)}`
-            : undefined,
-      }).text;
-      return replaceEnvTokensInText(interpolated, plainEnv, envSecretKeys);
-    };
-    const renderedEntries = entries.map(([key, value]) => [key, renderConfigValue(value)] as const);
-    const configText = renderedEntries.map(([key, value]) => `${key}: ${value}`).join('\n');
-    const objectiveEntry = renderedEntries.find(([key]) => key === 'objective');
-    const objective = objectiveEntry === undefined ? '' : objectiveEntry[1].trim();
-    const extraBody = renderedEntries
-      .filter(([key]) => key !== 'objective' && key !== 'browserProfileKey')
-      .map(([key, value]) => `${key}: ${value}`)
-      .join('\n');
-    // An explicit objective is not a reason to silently drop the skill's other parameters:
-    // keep them below the objective so custom/variant skills still see their inputs.
-    const body =
-      objective !== ''
-        ? extraBody === ''
-          ? objective
-          : `${objective}\n\n${extraBody}`
-        : extraBody;
-    if (body === '') return '';
-    // Issue #25 Cap2: a prohibition against logging in used to be injected verbatim, which
-    // told the agent it may never ask a human to log in — directly at odds with the runtime's
-    // login-wall takeover. Scan the whole effectiveConfig text (not a single key) and keep
-    // the operator's wording while appending a softening note so the original intent does not
-    // block a human-assisted login.
-    const softening = /不登录|禁止登录|无需登录|不要登录|免登录|no\s*login|do\s*not\s*log\s*in|without\s+log(?:ging)?\s*in/iu.test(
-      configText,
-    )
-      ? '\n\n补充说明：如遇登录墙，可请用户人工登录后继续；上述“不登录”类要求不阻止申请人工登录。'
-      : '';
-    return `\n\n## 任务目标\n${body}${softening}`;
-  }
-
-  function correctionsBlock(params: DispatchSkillJobParams): string {
-    const revisions = params.revisionInstructions;
-    if (revisions === undefined || revisions.length === 0) return '';
-    return `\n\nOperator corrections (apply all of them):\n${revisions
-      .map((steer) => `- ${steer}`)
-      .join('\n')}`;
+    return composeJobPrompt(params, options.composeSkillPrompt);
   }
 
   function signatureFor(secret: string, rawBody: string): string {
@@ -551,59 +830,14 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
     parsed: SandboxContainerOutput,
     scrub: (text: string) => string,
   ): Promise<ArtifactEnvelope[]> {
-    const storage = options.storage;
-    if (storage === undefined) return [];
-
-    const files = Array.isArray(parsed.artifacts) ? parsed.artifacts : [];
-    const envelopes: ArtifactEnvelope[] = [];
-    for (const entry of files) {
-      if (typeof entry !== 'object' || entry === null) continue;
-      const file = entry as { relativePath?: unknown; type?: unknown };
-      const relativePath = typeof file.relativePath === 'string' ? file.relativePath : '';
-      // The harness already rejected traversal; this is the second gate, because the key
-      // below becomes a storage path.
-      if (relativePath === '' || relativePath.includes('..')) continue;
-
-      const absolutePath = join(record.workspaceDir, 'output', relativePath);
-      const info = await stat(absolutePath).catch(() => null);
-      if (info === null || !info.isFile()) continue;
-
-      const key = `artifacts/${record.params.runId}/${record.params.nodeId}/${record.params.attempt}/${relativePath}`;
-      const bytes = await readFile(absolutePath);
-      // Issue #33 P0-2: a text/JSON/Markdown/CSV artifact produced by an agentic step can
-      // echo a controlled secret. Scrub it before it reaches storage, and record the scrubbed
-      // byte length (never the pre-scrub one). Binary artifacts are uploaded byte-for-byte.
-      let storedBytes = bytes;
-      let sizeBytes = info.size;
-      const declaredType = typeof file.type === 'string' ? file.type : '';
-      const textualType =
-        declaredType === 'markdown' || declaredType === 'text' || declaredType === 'json';
-      if (isTextArtifactPath(relativePath) || textualType) {
-        const scrubbed = Buffer.from(scrub(bytes.toString('utf8')), 'utf8');
-        storedBytes = scrubbed;
-        sizeBytes = scrubbed.byteLength;
-      }
-      const storageUri = await storage.putObject(
-        key,
-        toArrayBuffer(storedBytes),
-        guessMimeType(relativePath),
-      );
-
-      envelopes.push({
-        artifactId: `${record.jobId}:${relativePath}`,
-        runId: record.params.runId,
-        nodeId: record.params.nodeId,
-        attempt: record.params.attempt,
-        // The control plane owns the real input hash; this keeps the envelope well-formed
-        // until it re-derives it from the frozen blackboard.
-        inputHash: record.params.blackboardSnapshot.contentHash,
-        type: (typeof file.type === 'string' ? file.type : 'bundle') as ArtifactType,
-        summary: relativePath,
-        storageUri,
-        sizeBytes,
-      });
-    }
-    return envelopes;
+    return collectWorkspaceArtifacts(
+      record.jobId,
+      record.workspaceDir,
+      record.params,
+      parsed,
+      scrub,
+      options.storage,
+    );
   }
 
   async function finish(
@@ -1026,7 +1260,13 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
 
     verifyCallback(secret, rawBody, signatureHeader): boolean {
       if (signatureHeader === null) return false;
-      return signatureHeader === signatureFor(secret, rawBody);
+      // Constant-time comparison (Issue #182): comparing the raw strings leaked the match
+      // prefix through timing. `timingSafeEqual` requires equal-length Buffers, so a length
+      // mismatch returns false first instead of throwing a RangeError.
+      const expected = Buffer.from(signatureFor(secret, rawBody), 'utf8');
+      const actual = Buffer.from(signatureHeader, 'utf8');
+      if (actual.length !== expected.length) return false;
+      return timingSafeEqual(actual, expected);
     },
 
     pauseJobClock(jobId): boolean {
@@ -1064,10 +1304,11 @@ export function createSelfhostSandbox(options: SelfhostSandboxOptions): Selfhost
   };
 }
 
-async function postCallback(
+export async function postCallback(
   params: DispatchSkillJobParams,
   body: SandboxJobCallbackBody,
   sign: (secret: string, rawBody: string) => string,
+  options?: { redirect?: 'error' | 'follow' | 'manual' },
 ): Promise<void> {
   const rawBody = JSON.stringify(body);
 
@@ -1088,6 +1329,7 @@ async function postCallback(
           [SANDBOX_SIGNATURE_HEADER]: sign(params.callbackSecret, rawBody),
         },
         body: rawBody,
+        ...(options?.redirect === undefined ? {} : { redirect: options.redirect }),
         signal: AbortSignal.timeout(60_000),
       });
       // A 4xx is a rejected signature or an unknown run: retrying cannot fix it, and saying so
@@ -1195,28 +1437,46 @@ async function writeVariantScripts(
   }
 }
 
-async function prepareWorkspace(
+export async function prepareWorkspace(
   workspaceDir: string,
   params: DispatchSkillJobParams,
-  options: SelfhostSandboxOptions,
+  options: WorkspaceMaterializeOptions,
   prompt: string,
-): Promise<{ secretEnv: Record<string, string>; plainEnvVars: Record<string, string> }> {
+): Promise<{
+  secretEnv: Record<string, string>;
+  plainEnvVars: Record<string, string>;
+  jobIdentity: JobDirIdentity;
+}> {
   await rm(workspaceDir, { recursive: true, force: true });
   const skillDir = join(workspaceDir, 'skill');
   const inputDir = join(workspaceDir, 'input');
   const outputDir = join(workspaceDir, 'output');
   const mcpOutputDir = join(workspaceDir, MCP_OUTPUT_DIR_NAME);
-  await mkdir(skillDir, { recursive: true });
-  await mkdir(inputDir, { recursive: true });
-  await mkdir(outputDir, { recursive: true });
-  await mkdir(mcpOutputDir, { recursive: true });
-  // The container runs as uid 10001 while the host user owns the directory. output/ is where
-  // the Skill writes, input/upstream/ is where the harness prefetches and mcp-output/ is
-  // where oversized MCP text results are saved, so all are opened up rather than chown'd
-  // (which needs root).
-  await chmod(outputDir, 0o777).catch(() => {});
-  await chmod(inputDir, 0o777).catch(() => {});
-  await chmod(mcpOutputDir, 0o777).catch(() => {});
+  const privatePermissions = options.privatePermissions === true;
+  const dirMode = privatePermissions ? 0o700 : undefined;
+  await mkdir(skillDir, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
+  await mkdir(inputDir, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
+  await mkdir(outputDir, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
+  await mkdir(mcpOutputDir, { recursive: true, ...(dirMode === undefined ? {} : { mode: dirMode }) });
+  if (privatePermissions) {
+    // Owner-only from creation; never widen. Same-user child needs no group/other access.
+    await chmod(workspaceDir, 0o700);
+    await chmod(outputDir, 0o700);
+    await chmod(inputDir, 0o700);
+    await chmod(mcpOutputDir, 0o700);
+  } else {
+    // The container runs as uid 10001 while the host user owns the directory. output/ is where
+    // the Skill writes, input/upstream/ is where the harness prefetches and mcp-output/ is
+    // where oversized MCP text results are saved, so all are opened up rather than chown'd
+    // (which needs root).
+    await chmod(outputDir, 0o777).catch(() => {});
+    await chmod(inputDir, 0o777).catch(() => {});
+    await chmod(mcpOutputDir, 0o777).catch(() => {});
+  }
+
+  // P0-02: capture the trusted jobDir identity at creation time (real root, real path,
+  // dev/ino). Later control writes, artifact collection and secret cleanup re-verify it.
+  const jobIdentity = await captureJobDirIdentity(workspaceDir);
 
   // The blackboard carries the step's real inputs only; `objective` lives in the prompt's
   // `## 任务目标` section, never duplicated into blackboard entries. Normalising here keeps
@@ -1226,7 +1486,7 @@ async function prepareWorkspace(
   // Issue #33 controlled secret channel: write only the explicitly referenced secrets to
   // `input/secrets/<key>` and hand back their `SECRET_PARAM_<KEY>` env vars. Nothing here
   // touches `prompt.txt` or `blackboard.json`.
-  const secretEnv = await writeSecretFiles(inputDir, params);
+  const secretEnv = await writeSecretFiles(inputDir, params, privatePermissions);
   // Issue #47 2A: resolved plain variables land in `input/env.json` under their original keys;
   // their `SECONDLOOP_ENV_<SANITIZED_KEY>` names come back for the container env below.
   await writePlainEnvFile(inputDir, params);
@@ -1246,7 +1506,7 @@ async function prepareWorkspace(
     await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
     await writeIndex(params, inputDir, options);
     await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
-    return { secretEnv, plainEnvVars };
+    return { secretEnv, plainEnvVars, jobIdentity };
   }
 
   const materialized = await materializeSkill(params.skillUri, skillDir, options.skillsRoot);
@@ -1274,11 +1534,11 @@ async function prepareWorkspace(
   await writeFile(join(inputDir, 'blackboard.json'), JSON.stringify(blackboard), 'utf8');
   await writeIndex(params, inputDir, options);
   await writeFile(join(workspaceDir, 'prompt.txt'), prompt, 'utf8');
-  return { secretEnv, plainEnvVars };
+  return { secretEnv, plainEnvVars, jobIdentity };
 }
 
 /** Name of the directory holding oversized MCP output inside the job workspace. */
-const MCP_OUTPUT_DIR_NAME = 'mcp-output';
+export const MCP_OUTPUT_DIR_NAME = 'mcp-output';
 
 /**
  * The step config carried on the dispatch payload. It is optional on the port contract so
@@ -1387,7 +1647,7 @@ function interpolateNonSecretParams(text: string, blackboard: BlackboardSnapshot
 async function writeIndex(
   params: DispatchSkillJobParams,
   inputDir: string,
-  options: SelfhostSandboxOptions,
+  options: WorkspaceMaterializeOptions,
 ): Promise<void> {
   const index: Record<string, unknown> = {};
   for (const entry of params.upstream) {
@@ -1456,7 +1716,7 @@ export function parseContainerOutput(logs: string): SandboxContainerOutput {
  * A missing or malformed block is reported as zeros rather than rejected: the bytes and the
  * manifest are what the run needs, and a metrics squabble would fail a step that succeeded.
  */
-function usageFrom(metrics: SandboxContainerOutput['metrics']): UsageReport {
+export function usageFrom(metrics: SandboxContainerOutput['metrics']): UsageReport {
   const count = (value: unknown): number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0;
   const estimatedCostUsdMicros = count(metrics?.estimatedCostUsdMicros);
@@ -1475,7 +1735,7 @@ function usageFrom(metrics: SandboxContainerOutput['metrics']): UsageReport {
   };
 }
 
-function newJobId(params: DispatchSkillJobParams): string {
+export function newJobId(params: DispatchSkillJobParams): string {
   const noise = Math.random().toString(36).slice(2, 8);
   return `${params.runId}-${params.nodeId}-${params.attempt}-${Date.now().toString(36)}-${noise}`
     .replace(/[^A-Za-z0-9_.-]/g, '-')

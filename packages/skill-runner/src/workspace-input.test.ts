@@ -458,6 +458,9 @@ describe('renderInputContext (P1-2 input injection)', () => {
     // It steers the model at the real index and never invents input/config.json.
     expect(block).toContain('/workspace/input/index.json');
     expect(block).not.toContain('input/config.json：');
+    // Cross-platform guidance: prefer a relative path or the injected workspace env var.
+    expect(block).toContain('SECONDLOOP_WORKSPACE_DIR');
+    expect(block).toContain('相对路径');
   });
 
   it('does not inline a large input but points at index.json for its downloadUrl', async () => {
