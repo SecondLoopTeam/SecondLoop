@@ -19,7 +19,7 @@ import { McpValidationError } from './mcp-errors.js';
 
 /** Same infrastructure-port baseline the control plane hard-blocks for browser egress. */
 export const MCP_DEFAULT_BLOCKED_PORTS: readonly number[] = [
-  3000, 3080, 3099, 5174, 5432, 55432, 8288, 9222, 9223, 1080,
+  3000, 3080, 3099, 5174, 5432, 9222, 9223,
 ];
 
 export interface McpUrlOptions {

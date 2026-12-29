@@ -56,7 +56,6 @@ export default defineConfig({
       // the operator sees a blank canvas over a 400s / mixed-port failure.
       '/api': { target: apiOrigin, changeOrigin: false, ws: true },
       '/storage': { target: apiOrigin, changeOrigin: false },
-      '/inngest': { target: apiOrigin, changeOrigin: false },
     },
   },
   build: {

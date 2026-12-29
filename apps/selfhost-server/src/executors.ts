@@ -1974,7 +1974,7 @@ export async function resolveProxyPolicy(
   // one exit node per account instead of collapsing every site in the workspace onto
   // `workspace:<id>`.
   const subjectKey = await resolveExplicitBrowserProfileKey(deps, context.planned.effectiveConfig);
-  const relayPort = deps.config.egressRelayPort;
+  const relayPort = 0;
   const ruleSetVersion = createHash('sha256')
     .update(JSON.stringify(enabledRules))
     .digest('hex')

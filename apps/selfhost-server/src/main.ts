@@ -168,7 +168,7 @@ export async function createControlPlaneApp(
       }
     });
   } else {
-    // Existing Docker behavior is byte-for-byte unchanged: lone `pnpm dev` Vite on 5173
+    // Local dev: lone `pnpm dev` Vite on 5173
     // needs the reflected origin, and self-hosted has no cookie/browser session to steal.
     // The canvas is served from this origin, so CORS is only for the `pnpm dev` case where
     // the browser runs on Vite's port. Credentials are allowed but no wildcard: the
@@ -240,12 +240,9 @@ export async function createControlPlaneApp(
     }
   }
 
-  // Scheduler route mounting is supplied by the scheduler runtime seam; `main.ts` never
-  // imports the Inngest handler implementation directly. The default factory mounts the same
-  // `/inngest` callback with `serveOrigin` (the callback base Inngest stores; without it the
-  // SDK derives the origin from the incoming register request's Host header, which in a
-  // containerised stack is `localhost:3080` from Inngest's point of view — every step then
-  // fails with "connection refused" while the event still looks delivered).
+  // Scheduler route mounting is supplied by the scheduler runtime seam; the default local
+  // runtime mounts the workflow callback under `serveOrigin` derived from the control-plane
+  // address.
   const workflowFunctions = [
     runFunction,
     createSkillEvolveFunction(deps),
@@ -253,7 +250,7 @@ export async function createControlPlaneApp(
   ] as unknown as Parameters<NonNullable<typeof deps.scheduler>['runtime']['registerServe']>[0]['functions'];
   const schedulerRegistration = {
     functions: workflowFunctions,
-    serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
+    serveOrigin: new URL(deps.config.controlBaseUrl).origin,
   };
   if (deps.scheduler !== undefined) {
     await deps.scheduler.mountRoutes(app, schedulerRegistration as never);
@@ -314,7 +311,7 @@ export interface StartControlPlaneOptions {
   deps?: Dependencies;
   factories?: DependencyFactories;
   extensions?: ControlPlaneExtensions;
-  /** Docker default: omit to preserve the existing Node bind. Desktop mode is locked to 127.0.0.1. */
+  /** Omit for the Node default bind. Desktop mode is locked to 127.0.0.1. */
   hostname?: string;
   /** Install SIGINT/SIGTERM graceful-shutdown handlers (main does; tests do not). */
   handleSignals?: boolean;
@@ -353,10 +350,6 @@ function applyActualPortToConfig(config: ServerConfig, actualPort: number): void
   config.port = actualPort;
   config.publicBaseUrl = rewriteUrlForActualPort(config.publicBaseUrl, actualPort);
   config.controlBaseUrl = rewriteUrlForActualPort(config.controlBaseUrl, actualPort);
-  config.inngest = {
-    ...config.inngest,
-    serveUrl: rewriteUrlForActualPort(config.inngest.serveUrl, actualPort),
-  };
   if (config.desktop !== undefined) {
     config.desktop = { ...config.desktop, actualPort };
   }
@@ -366,7 +359,7 @@ function applyActualPortToConfig(config: ServerConfig, actualPort: number): void
  * Bind the explicit hostname/port and manage lifecycle hooks.
  *
  * `serve` is passed an explicit `hostname` whenever one is resolved (always `127.0.0.1` for
- * desktop configs; optional for legacy Docker configs). Startup hooks run after the listener
+ * desktop configs; optional for classic dev configs). Startup hooks run after the listener
  * is bound and the actual port is known; shutdown hooks run before the HTTP listener and
  * dependencies close. All three extension groups default to no-ops.
  */

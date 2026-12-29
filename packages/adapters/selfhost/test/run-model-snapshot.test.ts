@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import type { Inngest } from 'inngest';
 import { runs } from '@secondloop/db/schema';
 import type { BlackboardSnapshot, GraphIR, ModelCapabilities, RunModelSnapshotV1 } from '@secondloop/core';
 import { makeGraphIR, makeStepNode } from '@secondloop/adapter-tests';
@@ -109,7 +108,7 @@ function runnerFor(catalog: SelfhostModelCatalog) {
       sent.push(event);
       return { ids: ['evt'] };
     },
-  } as unknown as Inngest;
+  };
   return {
     runner: createSelfhostDurableRunner({
       db: database.db,

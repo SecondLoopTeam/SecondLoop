@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import {
-  SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
   SKILL_SCRIPT_MAX_BYTES,
   SKILL_VARIANT_MAX_BYTES,
   diffSkillVariants,
@@ -32,10 +31,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import {
-  createDockerEngine,
   createLocalSkillSelfTest,
-  createSelfhostSkillSelfTest,
-  type SelfhostSkillSelfTestOptions,
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
@@ -66,8 +62,8 @@ import { DraftMissing, RevisionConflict, mutateDraft } from './workbench-routes.
  *   against the run's known one-time values (`scrubKnownSecrets`), plus heuristics that reject
  *   a script carrying a large inline literal array, an over-long string literal, or a concrete
  *   fixed URL that pins a one-time resource (query string / id-like path segment).
- * - Gate 3 (self-test): a brand-new `--network none` container from the sandbox image runs the
- *   candidate package's syntax + no-argument empty-stdin smoke checks under a wall-clock timeout.
+ * - Gate 3 (self-test): a throwaway local process workspace runs the candidate package's
+ *   syntax + no-argument empty-stdin smoke checks under a wall-clock timeout.
  * - Apply / stage: a passing candidate lands atomically through `mutateDraft` (single-node
  *   `updateStep.patch.variant` whole-object replacement, CAS + undo) and records an `applied`
  *   proposal; a revision conflict records a `pending` proposal and never overwrites the
@@ -1224,55 +1220,21 @@ export async function evaluateStaticGates(
   return failures;
 }
 
-export function defaultSelfTestRunner(
-  opts: SkillEvolutionGateOptions,
-  factory: (
-    options: SelfhostSkillSelfTestOptions,
-  ) => SkillSelfTestRunner = createSelfhostSkillSelfTest,
-): SkillSelfTestRunner {
+export function defaultSelfTestRunner(opts: SkillEvolutionGateOptions): SkillSelfTestRunner {
   const config = opts.deps?.config;
 
-  // 1. Reuse an already-wired self-test runner (an injected `opts.sandbox` or the server
-  //    deps' sandbox). Both are optional shape-wise so `deps.ts` needs no change.
+  // Reuse an already-wired self-test runner (an injected `opts.sandbox` or the server deps'
+  // sandbox). Both are optional shape-wise so `deps.ts` needs no change.
   const injected =
     opts.sandbox?.skillSelfTest ??
     (opts.deps?.sandbox as { skillSelfTest?: SkillSelfTestRunner } | undefined)?.skillSelfTest;
   if (injected !== undefined) return injected;
 
-  const validateSkillMarkdown = (markdown: string, filePath: string): void => {
-    parseSkillManifest(markdown, filePath);
-  };
-
-  // 2. Local-process (desktop) mode: build the no-Docker runner directly. Critically, never
-  //    instantiate a DockerEngine — a desktop install has no daemon.
-  if (config?.modules?.sandbox?.adapter === 'local-process') {
-    return createLocalSkillSelfTest({
-      validateSkillMarkdown,
-      ...(config?.workdirRoot === undefined ? {} : { workdirRoot: config.workdirRoot }),
-    });
-  }
-
-  // 3. Explicit Docker / unset: the throwaway `--network none` container runner. Kept until
-  //    Issue #187 removes the Docker adapter.
-  const socketPath =
-    config?.dockerSocketPath ?? process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
-  const image =
-    config?.sandboxImage ?? process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop/sandbox:dev';
-  const limits =
-    config !== undefined
-      ? {
-          memoryMb: config.sandboxLimits?.memoryMb,
-          cpus: config.sandboxLimits?.cpus,
-          pidsLimit: config.sandboxLimits?.pidsLimit,
-        }
-      : undefined;
-  return factory({
-    docker: createDockerEngine({ socketPath }),
-    socketPath,
-    image,
-    ...(limits === undefined ? {} : { limits }),
-    timeoutMs: SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
-    validateSkillMarkdown,
+  return createLocalSkillSelfTest({
+    validateSkillMarkdown: (markdown, filePath) => {
+      parseSkillManifest(markdown, filePath);
+    },
+    ...(config?.workdirRoot === undefined ? {} : { workdirRoot: config.workdirRoot }),
   });
 }
 

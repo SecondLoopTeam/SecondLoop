@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseContainerOutput } from '../src/sandbox.js';
+import { parseContainerOutput } from '../src/sandbox-shared.js';
 
 /**
  * The harness reports its real failure on stdout as one JSON line; the container's exit code

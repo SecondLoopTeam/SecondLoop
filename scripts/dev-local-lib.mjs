@@ -1,93 +1,170 @@
 /**
- * Pure helpers for `dev-local.mjs`.
- *
- * The image tags are content-addressed on purpose: a fixed `secondloop-sandbox:dev` tag is
- * shared by every checkout on the machine, so rebuilding in one worktree silently retags the
- * image a different worktree's stale `.ok` stamp still claims to describe. The other worktree
- * then boots a sandbox built from someone else's sources and dies on
- * `ERR_MODULE_NOT_FOUND`. Hashing the inputs into the tag itself makes each checkout address
- * exactly the image it built, so two worktrees can never overwrite each other.
- *
- * These live in their own side-effect-free module (rather than inline in `dev-local.mjs`,
- * which runs `main()` on import) so a unit test can exercise the naming and env wiring
- * without mocking docker or spawning anything.
+ * Pure helpers for `dev-local.mjs`: env parsing, path derivation and server env assembly.
+ * Kept side-effect free so the Docker-free dev runner stays easy to test and reason about.
  */
 
-import { createHash } from 'node:crypto';
+import { join, win32 } from 'node:path';
 
-export const SANDBOX_IMAGE_REPO = 'secondloop-sandbox';
-export const BROWSER_IMAGE_REPO = 'secondloop-browser-image';
+/** Env var holding the root signing secret (shared by the API, storage URLs and Vite token injection). */
+export const SIGNING_SECRET_ENV = 'SECONDLOOP_SIGNING_KEY';
 
-/**
- * The content address: sha256 over the per-input `name:hash` parts. Identical inputs
- * anywhere on the machine produce the identical value, so identical images share a tag.
- */
-export function hashInputs(parts) {
-  return createHash('sha256').update(parts.join('|')).digest('hex');
-}
-
-/** `<repo>:<wanted>` — the content-addressed image tag. */
-export function imageTag(repo, wanted) {
-  return `${repo}:${wanted}`;
-}
-
-export function sandboxImageTag(wanted) {
-  return imageTag(SANDBOX_IMAGE_REPO, wanted);
-}
-
-export function browserImageTag(wanted) {
-  return imageTag(BROWSER_IMAGE_REPO, wanted);
-}
-
-/**
- * The files baked into the browser image.
- *
- * Every file the Dockerfile COPYs has to appear here: the content address only rebuilds when
- * an input changed, so a new baked file that is missing from this list leaves stale images in
- * place forever (the image keeps serving the old font rules or entrypoint after an edit).
- */
-export const BROWSER_IMAGE_INPUTS = [
-  'apps/browser-image/Dockerfile',
-  'apps/browser-image/package.json',
-  'apps/browser-image/entrypoint.mjs',
-  'apps/browser-image/egress-socks5.mjs',
-  'apps/browser-image/99-secondloop-aliases.conf',
+/** Optional model settings forwarded from the shell or repo `.env` (shell wins). */
+export const OPTIONAL_PASSTHROUGH_ENV_KEYS = [
+  'SECONDLOOP_LLM_BASE_URL',
+  'SECONDLOOP_LLM_API_KEY',
+  'SECONDLOOP_LLM_MODEL',
+  'SECONDLOOP_IMAGE_MODEL',
 ];
 
-/**
- * One `name:hash` part of a content address.
- *
- * Reads the input as a **Buffer**, never as `'utf8'` text. The browser image's inputs are not
- * all text: the font rules and binaries in the build are bytes, and decoding bytes as UTF-8
- * first is lossy — two different binary files can decode to the same replacement-character
- * string, so an edit could keep the same content hash and silently never rebuild. A Buffer
- * hash covers the bytes that actually go into the image.
- */
-export function inputDigest(input, contents) {
-  if (contents === null) return `${input}:missing`;
-  const bytes = Buffer.isBuffer(contents) ? contents : Buffer.from(contents, 'utf8');
-  return `${input}:${createHash('sha256').update(bytes).digest('hex')}`;
-}
+const DEFAULT_LLM_MODEL = 'group/deepseek-flash';
+const WINDOWS_UNQUOTABLE_CHARS = /[\0\r\n"%]/u;
+const WINDOWS_META_CHARS = /[\s&|<>^!(),;=]/u;
 
-/** `docker images -q` argv that probes for the content-addressed tag (not a global `:dev`). */
-export function imageProbeArgs(tag) {
-  return ['images', '-q', tag];
-}
-
-/** `docker build` argv that tags the freshly built image with its content address. */
-export function imageBuildArgs(tag, dockerfile) {
-  return ['build', '-t', tag, '-f', dockerfile, '.'];
+function quoteWindowsArg(arg) {
+  if (WINDOWS_UNQUOTABLE_CHARS.test(arg)) {
+    throw new Error(
+      `Windows command-line argument cannot be quoted safely for cmd.exe: ${JSON.stringify(arg)}`,
+    );
+  }
+  if (arg === '') return '""';
+  if (!WINDOWS_META_CHARS.test(arg)) return arg;
+  // cmd.exe does not treat backslash as an escape character; wrap metacharacter-bearing
+  // arguments in one pair of double quotes and reject embedded quotes/percent expansion.
+  return `"${arg}"`;
 }
 
 /**
- * The env `apps/selfhost-server` must be launched with so it pulls the exact sandbox and
- * browser images this run just ensured. `config.ts` reads `SECONDLOOP_SANDBOX_IMAGE` and
- * `SECONDLOOP_BROWSER_IMAGE`; its `:dev` defaults stay for docker-compose selfhost
- * deployments, so this only injects the content-addressed tags in dev.
+ * Resolve a spawn command/argv without a shell on POSIX. On Windows `pnpm` is normally the
+ * JS entry from `npm_execpath` (launched directly with Node). When that is unavailable, fall
+ * back to `cmd.exe /d /s /c "<line>"` with `windowsVerbatimArguments` so libuv does not
+ * re-escape the quotes on the way to cmd.exe (where pnpm is a `.cmd` shim).
  */
-export function serverImageEnv(sandboxTag, browserTag) {
+export function resolveSpawn(
+  command,
+  args,
+  {
+    platform = process.platform,
+    comspec = process.env.ComSpec,
+    processEnv = process.env,
+    execPath = process.execPath,
+  } = {},
+) {
+  if (platform !== 'win32' || command !== 'pnpm') return { command, args };
+  const npmExecPath = processEnv?.npm_execpath;
+  if (
+    typeof npmExecPath === 'string' &&
+    /^pnpm\.(?:js|cjs|mjs)$/iu.test(win32.basename(npmExecPath))
+  ) {
+    return {
+      command: execPath,
+      args: [npmExecPath, ...args],
+      windowsVerbatimArguments: false,
+    };
+  }
+  const shell = comspec === undefined || comspec === '' ? 'cmd.exe' : comspec;
+  const line = [command, ...args].map(quoteWindowsArg).join(' ');
   return {
-    SECONDLOOP_SANDBOX_IMAGE: sandboxTag,
-    SECONDLOOP_BROWSER_IMAGE: browserTag,
+    command: shell,
+    args: ['/d', '/s', '/c', `"${line}"`],
+    windowsVerbatimArguments: true,
   };
+}
+
+/** Windows whole-process-tree kill invocation (mirrors local-process-tree.ts). */
+export function taskkillInvocation(pid, environment = process.env) {
+  const systemRoot = environment.SystemRoot ?? 'C:\\Windows';
+  return {
+    command: win32.join(systemRoot, 'System32', 'taskkill.exe'),
+    args: ['/PID', String(pid), '/T', '/F'],
+  };
+}
+
+/** Parse a dotenv-style file into key/value pairs; blank lines and `#` comments are ignored. */
+export function parseEnvText(text) {
+  const env = {};
+  for (const rawLine of text.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u.exec(line);
+    if (match === null) continue;
+    let value = match[2].trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    env[match[1]] = value;
+  }
+  return env;
+}
+
+/** Validate a port override read from the environment. */
+export function parsePort(name, raw, fallback) {
+  if (raw === undefined || raw === '') return fallback;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${name} must be an integer between 1 and 65535, got ${JSON.stringify(raw)}`);
+  }
+  return port;
+}
+
+/** All mutable state for a dev checkout lives under `.secondloop/dev`. */
+export function devPaths(root) {
+  const dataDir = join(root, '.secondloop', 'dev');
+  return {
+    dataDir,
+    workdirRoot: join(dataDir, 'workdirs'),
+    storageRoot: join(dataDir, 'storage'),
+    databaseUrl: `pglite:${join(dataDir, 'pglite')}`,
+    secretPath: join(dataDir, 'signing-secret'),
+  };
+}
+
+/**
+ * Env passed to the control plane; ambient `.env` settings are forwarded explicitly with
+ * priority `processEnv.KEY ?? fileEnv.KEY ?? default` so the shell is never clobbered.
+ */
+export function buildServerEnv({
+  root,
+  apiPort,
+  signingSecret,
+  paths,
+  fileEnv,
+  processEnv = process.env,
+}) {
+  const env = {
+    SECONDLOOP_DATABASE_URL: paths.databaseUrl,
+    SECONDLOOP_DATA_DIR: paths.dataDir,
+    SECONDLOOP_WORKDIR_ROOT: paths.workdirRoot,
+    SECONDLOOP_STORAGE_ROOT: paths.storageRoot,
+    SECONDLOOP_PUBLIC_BASE_URL: `http://127.0.0.1:${String(apiPort)}`,
+    SECONDLOOP_CONTROL_BASE_URL: `http://127.0.0.1:${String(apiPort)}`,
+    [SIGNING_SECRET_ENV]: signingSecret,
+    SECONDLOOP_PORT: String(apiPort),
+    // The API only serves the SPA in production. In dev Vite does, and the built `dist/` may
+    // not exist in a fresh worktree; point static fallback at the SPA source directory.
+    SECONDLOOP_WEB_ROOT: join(root, 'apps', 'web-ui'),
+  };
+  const managedKeys = new Set(Object.keys(env));
+  // Forward every optional `.env` key, but never let the file override the developer's shell.
+  for (const [key, value] of Object.entries(fileEnv)) {
+    if (managedKeys.has(key)) continue;
+    env[key] = processEnv[key] ?? value;
+  }
+  for (const key of OPTIONAL_PASSTHROUGH_ENV_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(env, key)) continue;
+    const value = processEnv[key] ?? fileEnv[key];
+    if (value !== undefined) env[key] = value;
+  }
+  if (!Object.prototype.hasOwnProperty.call(env, 'SECONDLOOP_LLM_BASE_URL')) {
+    env.SECONDLOOP_LLM_BASE_URL = '';
+  }
+  if (!Object.prototype.hasOwnProperty.call(env, 'SECONDLOOP_LLM_API_KEY')) {
+    env.SECONDLOOP_LLM_API_KEY = '';
+  }
+  if (!Object.prototype.hasOwnProperty.call(env, 'SECONDLOOP_LLM_MODEL')) {
+    env.SECONDLOOP_LLM_MODEL = DEFAULT_LLM_MODEL;
+  }
+  return env;
 }

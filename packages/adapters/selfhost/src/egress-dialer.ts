@@ -18,7 +18,7 @@
  * the dial fails closed with the fixed Chinese prefix `外置隧道核心未就绪：` so the relay never
  * silently dials direct.
  */
-import { registrableDomain, type ProxyNodeCredential, type ProxyProtocol } from '@secondloop/core';
+import { registrableDomain, type ProxyNodeCredential, type ProxyProtocol, type ProxyEgressSelection } from '@secondloop/core';
 import {
   EgressClientError,
   dialThroughHttp,
@@ -36,19 +36,78 @@ import {
   type EgressHostCheck,
   type EgressResolver,
 } from './egress-guard.js';
-import type {
-  EgressDialRequest,
-  EgressDialResult,
-  EgressDialer,
-  EgressProbeRequest,
-  EgressProbeResult,
-  EgressProbeStage,
-} from './egress-relay.js';
 import type { ProxyProbeDialer, ProxyProbeRequest, ProxyProbeResult } from './proxy-store.js';
 import {
   EGRESS_TUNNEL_NOT_READY_PREFIX,
   type EgressSidecarTunnelManager,
 } from './egress-tunnel-manager.js';
+
+import type net from 'node:net';
+
+/** One upstream dial request handed to a protocol dialer (M3b). */
+export interface EgressDialRequest {
+  sessionId: string;
+  /** The node / pool selection `selectEgress` produced for this hostname. */
+  selection: ProxyEgressSelection;
+  host: string;
+  port: number;
+  /** Sticky subject for a pool selection (device-trust / account key). */
+  subjectKey?: string;
+  /** True when the node resolves DNS remotely; the dialer must not pre-resolve (class R). */
+  remoteDns: boolean;
+  /** Aborted when the client goes away mid-handshake. */
+  signal: AbortSignal;
+}
+
+export interface EgressDialResult {
+  /** Connected upstream socket. */
+  socket: net.Socket;
+  /** True when the concrete node the dialer used resolves DNS remotely (actual class). */
+  remoteDns?: boolean;
+  /** IPs the dialer itself resolved (class L), re-checked before piping any byte. */
+  resolvedIps?: readonly string[];
+}
+
+export type EgressProbeStage =
+  | 'ok'
+  | 'dns'
+  | 'tcp_connect'
+  | 'tls'
+  | 'auth'
+  | 'proxy_handshake'
+  | 'probe_http'
+  | 'timeout'
+  | 'error';
+
+export interface EgressProbeRequest {
+  /** The node being probed (for the result row / logs). */
+  nodeId?: string;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  /** Decrypted node material, in memory only; never logged. */
+  credential?: ProxyNodeCredential;
+  /** True when the node resolves DNS at the remote proxy (class R). */
+  remoteDns: boolean;
+  /** Probe URL; the store defaults it to `https://www.gstatic.com/generate_204`. */
+  probeUrl?: string;
+  /** Per-probe budget in ms. */
+  timeoutMs?: number;
+}
+
+export interface EgressProbeResult {
+  ok: boolean;
+  latencyMs: number | null;
+  stage: EgressProbeStage;
+  /** Operator-facing Chinese reason when `ok` is false. */
+  message?: string;
+}
+
+/** The protocol dial seam M3b implements. */
+export interface EgressDialer {
+  dial(request: EgressDialRequest): Promise<EgressDialResult>;
+  testNode(request: EgressProbeRequest): Promise<EgressProbeResult>;
+}
 
 /** Fixed Chinese prefix for any sidecar unavailability (never includes a credential). */
 export const SIDECAR_NOT_READY_PREFIX = EGRESS_TUNNEL_NOT_READY_PREFIX;

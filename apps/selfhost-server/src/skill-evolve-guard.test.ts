@@ -11,9 +11,7 @@ import type {
   StepNode,
 } from '@secondloop/core';
 import {
-  createSelfhostSkillSelfTest,
-  type DockerEngine,
-  type SelfhostSkillSelfTestOptions,
+  createLocalSkillSelfTest,
   type SkillSelfTestRequest,
   type SkillSelfTestRunner,
 } from '@secondloop/adapters-selfhost';
@@ -1297,50 +1295,27 @@ describe('Gate 1 manifest frontmatter validation', () => {
 });
 
 describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
-  const fakeDocker = (logs: string): DockerEngine =>
-    ({
-      async startContainer() {},
-      async inspectState() {
-        return { running: false, exitCode: 0 };
-      },
-      async logs() {
-        return logs;
-      },
-      async stopContainer() {},
-      async removeContainer() {
-        return true;
-      },
-    }) as unknown as DockerEngine;
-
-  it('fails the package phase for an unparsable SKILL.md before creating a container', async () => {
+  it('fails the package phase for an unparsable SKILL.md before running any script', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sl-gate3-invalid-'));
-    let created = 0;
     try {
-      const runner = createSelfhostSkillSelfTest({
-        docker: fakeDocker(JSON.stringify({ ok: true, checks: [] })),
-        image: 'sandbox:test',
-        socketPath: '/unused',
+      const runner = createLocalSkillSelfTest({
         workdirRoot: root,
-        pollIntervalMs: 5,
         validateSkillMarkdown: (markdown, filePath) => {
           parseSkillManifest(markdown, filePath);
-        },
-        createContainerWithEntrypoint: async () => {
-          created += 1;
-          return 'container-invalid';
         },
       });
       const result = await runner.run({ skillMarkdown: '# no frontmatter', scripts: {} });
       expect(result.ok).toBe(false);
-      expect(created).toBe(0);
-      expect(result.checks).toEqual([
-        expect.objectContaining({
-          script: 'SKILL.md',
-          phase: 'package',
-          ok: false,
-          message: expect.stringContaining('SKILL.md frontmatter 解析失败'),
-        }),
-      ]);
+      expect(result.checks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            script: 'SKILL.md',
+            phase: 'package',
+            ok: false,
+            message: expect.stringContaining('SKILL.md frontmatter 解析失败'),
+          }),
+        ]),
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1366,21 +1341,11 @@ describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
         '',
         '# Writer',
       ].join('\n');
-      const runner = createSelfhostSkillSelfTest({
-        docker: fakeDocker(
-          JSON.stringify({
-            ok: true,
-            checks: [{ script: 'SKILL.md', phase: 'package', ok: true }],
-          }),
-        ),
-        image: 'sandbox:test',
-        socketPath: '/unused',
+      const runner = createLocalSkillSelfTest({
         workdirRoot: root,
-        pollIntervalMs: 5,
         validateSkillMarkdown: (markdownToParse, filePath) => {
           parseSkillManifest(markdownToParse, filePath);
         },
-        createContainerWithEntrypoint: async () => 'container-valid',
       });
       const result = await runner.run({ skillMarkdown: markdown, scripts: {} });
       expect(result.ok).toBe(true);
@@ -1390,40 +1355,35 @@ describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
     }
   });
 
-  it('defaultSelfTestRunner injects the real parseSkillManifest validator', () => {
-    const captured: SelfhostSkillSelfTestOptions[] = [];
-    const fake: SkillSelfTestRunner = {
-      async run() {
-        return { ok: true, exitCode: 0, timedOut: false, durationMs: 0, stdout: '', stderr: '', checks: [] };
-      },
-    };
-    const runner = defaultSelfTestRunner({}, (options) => {
-      captured.push(options);
-      return fake;
-    });
-    expect(runner).toBe(fake);
-    const validate = captured[0]?.validateSkillMarkdown;
-    expect(validate).toBeDefined();
-    expect(() => validate?.('# no frontmatter', 'SKILL.md')).toThrowError(
-      /missing YAML frontmatter/,
-    );
-    expect(() =>
-      validate?.(['---', 'name: a', 'description: b', '---'].join('\n'), 'SKILL.md'),
-    ).not.toThrow();
-  });
-
-  it('builds the local-process runner without invoking the Docker factory', async () => {
-    const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-guard-local-'));
+  it('defaultSelfTestRunner injects the real parseSkillManifest validator', async () => {
+    const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-guard-manifest-'));
     try {
-      let factoryCalls = 0;
       const deps = {
         config: { modules: { sandbox: { adapter: 'local-process' } }, workdirRoot },
       } as unknown as Dependencies;
-      const runner = defaultSelfTestRunner({ deps }, () => {
-        factoryCalls += 1;
-        throw new Error('docker factory must not be used in local-process mode');
-      });
-      expect(factoryCalls).toBe(0);
+      const runner = defaultSelfTestRunner({ deps });
+      const result = await runner.run({ skillMarkdown: '# no frontmatter', scripts: {} });
+      expect(result.ok).toBe(false);
+      expect(
+        result.checks.some(
+          (check) =>
+            check.phase === 'package' &&
+            check.ok === false &&
+            (check.message ?? '').includes('SKILL.md frontmatter 解析失败'),
+        ),
+      ).toBe(true);
+    } finally {
+      await rm(workdirRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('builds the local-process runner by default', async () => {
+    const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-guard-local-'));
+    try {
+      const deps = {
+        config: { modules: { sandbox: { adapter: 'local-process' } }, workdirRoot },
+      } as unknown as Dependencies;
+      const runner = defaultSelfTestRunner({ deps });
       const result = await runner.run({
         skillMarkdown: ['---', 'name: a', 'description: b', '---'].join('\n'),
         scripts: {},
@@ -1450,20 +1410,14 @@ describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
         };
       },
     };
-    let factoryCalls = 0;
-    const throwingFactory = (): SkillSelfTestRunner => {
-      factoryCalls += 1;
-      throw new Error('factory must not be called when a runner is injected');
-    };
 
-    expect(defaultSelfTestRunner({ sandbox: { skillSelfTest: fake } }, throwingFactory)).toBe(fake);
+    expect(defaultSelfTestRunner({ sandbox: { skillSelfTest: fake } })).toBe(fake);
 
     const deps = {
       config: { modules: { sandbox: { adapter: 'local-process' } }, workdirRoot: '/tmp/unused' },
       sandbox: { skillSelfTest: fake },
     } as unknown as Dependencies;
-    expect(defaultSelfTestRunner({ deps }, throwingFactory)).toBe(fake);
-    expect(factoryCalls).toBe(0);
+    expect(defaultSelfTestRunner({ deps })).toBe(fake);
   });
 });
 

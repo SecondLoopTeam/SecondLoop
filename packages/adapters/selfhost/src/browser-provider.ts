@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { stat, realpath } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
@@ -56,7 +56,6 @@ import {
 import type { RepositoryDb } from '@secondloop/db';
 import { browserSessions } from '@secondloop/db/schema';
 import { eq, and, gt, sql } from 'drizzle-orm';
-import type { DockerEngine, ContainerSpec } from './docker.js';
 import {
   createLocalAccessController,
   type LocalAccessDecision,
@@ -80,13 +79,10 @@ import {
   type EgressTier,
 } from './egress-guard.js';
 import {
-  EGRESS_DEFAULT_CONTAINER_PORT,
-  EGRESS_DEFAULT_RELAY_HOST,
-  EGRESS_DEFAULT_RELAY_PORT,
-  EGRESS_HOST_GATEWAY_ENTRY,
+  routingForSession,
   type EgressMode,
+  type EgressSessionPolicy,
 } from './egress-protocol.js';
-import { routingForSession, type EgressRelay, type EgressSessionPolicy } from './egress-relay.js';
 import {
   createLiveViewTicketAuthority,
   createSessionStallMonitor,
@@ -149,38 +145,26 @@ import {
  * for cloud metadata, internal service names and SecondLoop's own infrastructure ports.
  */
 
-const BROWSER_ROLE_LABEL = 'secondloop.role=browser-session';
-
 /** Host-side infrastructure ports that must never be reachable through the browser. */
 const DEFAULT_BLOCKED_LOCAL_PORTS: readonly number[] = [
   3000, // control plane API default
-  3080, // compose app
+  3080, // legacy compose app port
   3099, // dev API
   5174, // Vite dev web
   5432, // Postgres default
-  55432, // dev Postgres
-  8288, // Inngest default
-  9222, // Chromium CDP inside the container
-  9223, // CDP forwarder inside the container
+  9222, // Chromium CDP default
+  9223, // CDP forwarder default
 ];
 
-/**
- * Static infrastructure ports a browser session must never reach on this host (Issue #57 R4
- * P1-2). The control-plane egress relay port stays blocked even while no relay session is live
- * (the relay keeps listening once started), and the in-container SOCKS5 entry port (1080) is
- * infrastructure too — neither depends on having an active relay session.
- */
+/** Static infrastructure ports a browser session must never reach on this host. */
 export function browserStaticBlockedPorts(params: {
   blockedLocalPorts?: readonly number[];
-  relayPort?: number;
   envBlockedPorts?: readonly number[];
 } = {}): number[] {
   const ports = new Set<number>([
     ...DEFAULT_BLOCKED_LOCAL_PORTS,
     ...(params.blockedLocalPorts ?? []),
     ...(params.envBlockedPorts ?? []),
-    params.relayPort ?? EGRESS_DEFAULT_RELAY_PORT,
-    EGRESS_DEFAULT_CONTAINER_PORT,
   ]);
   return [...ports].filter((port) => Number.isInteger(port) && port > 0 && port <= 65535);
 }
@@ -341,7 +325,7 @@ export function assertLocalEgressSupported(
   if (egress === undefined) return;
   if (egress.kind !== 'direct') {
     throw new Error(
-      '本机（local）浏览器不支持冻结的代理出口策略（node/pool）；请改用 docker 适配器或设置 direct 出口后重试',
+      '本机（local）浏览器不支持冻结的代理出口策略（node/pool）；请设置 direct 出口后重试',
     );
   }
   const snapshot = egress as {
@@ -353,17 +337,17 @@ export function assertLocalEgressSupported(
   };
   if (egress.remoteDns === true) {
     throw new Error(
-      '本机（local）浏览器不支持远程 DNS 解析的代理出口策略；请改用 docker 适配器或保持 direct 直连后重试',
+      '本机（local）浏览器不支持远程 DNS 解析的代理出口策略；请保持 direct 直连后重试',
     );
   }
   if (snapshot.mode === 'relay') {
     throw new Error(
-      '本机（local）浏览器不支持按站点规则分流的代理出口（relay）；请改用 docker 适配器或保持 direct 直连后重试',
+      '本机（local）浏览器不支持按站点规则分流的代理出口（relay）；请保持 direct 直连后重试',
     );
   }
   if (Array.isArray(snapshot.rules) && snapshot.rules.length > 0) {
     throw new Error(
-      '本机（local）浏览器不支持工作区代理/站点出口规则；请改用 docker 适配器或清空站点规则后重试',
+      '本机（local）浏览器不支持工作区代理/站点出口规则；请清空站点规则后重试',
     );
   }
 }
@@ -551,20 +535,11 @@ export interface BrowserTargetDescription {
   tag: string;
 }
 
-/** The control-plane relay a proxied session is registered on (Issue #57 M3a). */
+/** Workspace egress rules consulted by a local browser before launch. */
 export interface SelfhostEgressRelayOptions {
-  /** The running relay that authorises each CONNECT and decides its egress. */
-  relay: EgressRelay;
-  /** Port the container dials on the relay (`SECONDLOOP_EGRESS_RELAY_PORT`, default 3111). */
-  port?: number;
   /**
-   * Hostname the container uses to reach the control plane (default `host.docker.internal`).
-   * Must be a name: the container also gets it in `ExtraHosts` for native Linux Docker.
-   */
-  host?: string;
-  /**
-   * Resolve the workspace site rules for a new session, so the relay can route per hostname.
-   * Absent means the session's own egress is the entire policy.
+   * Resolve the workspace site rules for a new session. A local browser cannot enforce
+   * per-host proxy routing, so any non-empty rule set fails closed at launch.
    */
   rules?: (
     workspaceId: string,
@@ -591,85 +566,7 @@ export interface ExtraAllowedInternalHost {
   port: number;
 }
 
-/** Fixed fail-closed error when a relay-mode container cannot prove its SOCKS5 entry is up. */
-export const EGRESS_CONTAINER_UNVERIFIED_MESSAGE =
-  '浏览器容器未确认启用出口中继（镜像过旧或 /egress-status 校验失败），已按 fail-closed 销毁容器，避免静默直连泄露真实出口 IP';
-
-export interface VerifyContainerEgressStatusOptions {
-  /** Maximum attempts (default 3). */
-  attempts?: number;
-  /** Per-attempt timeout (default 3s). */
-  timeoutMs?: number;
-  /** Delay between attempts (default 500ms). */
-  retryDelayMs?: number;
-  /** Injected for tests; defaults to global `fetch`. */
-  fetchImpl?: typeof fetch;
-  /** Injected for tests; defaults to a real timer. */
-  sleep?: (ms: number) => Promise<void>;
-  /** Failure log sink; defaults to `console.warn`. Never receives the CDP token. */
-  log?: (message: string) => void;
-}
-
-/**
- * Verify a relay-mode container actually enabled its in-container SOCKS5 entry
- * (Issue #57 R4 P1-11, hardened by M6 final validation).
- *
- * An old image that ignores `BROWSER_EGRESS_RELAY_PORT` would otherwise browse directly with
- * the host's real egress IP, so a failed verification must stay fail-closed — the caller
- * destroys the container. A slow host can need more than one 3s probe while the image starts,
- * so this retries up to 3 times (3s each, 500ms apart, ~10s ceiling). Only a payload with
- * `enabled === true` passes; `{enabled:false}`, 5xx, timeout and malformed payloads all keep
- * retrying and then throw the same fixed Chinese error.
- */
-export async function verifyContainerEgressStatus(
-  hostPort: number,
-  cdpToken: string,
-  options: VerifyContainerEgressStatusOptions = {},
-): Promise<void> {
-  const attempts = Math.max(1, options.attempts ?? 3);
-  const timeoutMs = options.timeoutMs ?? 3_000;
-  const retryDelayMs = options.retryDelayMs ?? 500;
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const sleepImpl =
-    options.sleep ??
-    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const log = options.log ?? ((message: string) => console.warn(message));
-  let lastReason = 'unknown';
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const response = await fetchImpl(`http://127.0.0.1:${String(hostPort)}/egress-status`, {
-        headers: { 'x-secondloop-cdp-token': cdpToken },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
-      const payload: unknown = await response.json();
-      if (egressRelayStatusEnabled(payload)) return;
-      lastReason =
-        payload !== null && typeof payload === 'object' && 'enabled' in payload
-          ? `enabled=${String((payload as { enabled?: unknown }).enabled)}`
-          : 'unexpected payload';
-    } catch (error) {
-      lastReason = error instanceof Error ? error.message : String(error);
-    }
-    const safeReason = lastReason.replaceAll(cdpToken, '[redacted]');
-    log(`[egress-status] attempt ${String(attempt)}/${String(attempts)} failed: ${safeReason}`);
-    if (attempt < attempts) await sleepImpl(retryDelayMs);
-  }
-  throw new Error(EGRESS_CONTAINER_UNVERIFIED_MESSAGE);
-}
-
-/**
- * True only when the container's authenticated `GET /egress-status` payload reports the
- * in-container SOCKS5 entry as enabled (`{ enabled: true, port }`). Any other shape — including
- * an old image's 404 page — is false, so the caller destroys the container instead of letting
- * Chromium dial the host's real network directly (Issue #57 R4 P1-11).
- */
-export function egressRelayStatusEnabled(payload: unknown): boolean {
-  if (payload === null || typeof payload !== 'object') return false;
-  return (payload as { enabled?: unknown }).enabled === true;
-}
-
-/** Browser container presentation mode (Issue #57 M2): `BROWSER_MODE` in the container env. */
+/** Browser presentation mode (`headful` vs `headless`). */
 export type BrowserRuntimeMode = 'headless' | 'headful';
 
 /** A fixed mode or a per-session resolver (Issue #57 UX R1 P1-3: workspace setting wins). */
@@ -678,8 +575,7 @@ export type BrowserRuntimeModeSource =
   | (() => BrowserRuntimeMode | Promise<BrowserRuntimeMode>);
 
 /**
- * The exact `BROWSER_MODE` the container receives: explicit mode when given, `headless` otherwise.
- * A missing option must keep the pre-M2 container byte-for-byte, never a third state.
+ * The exact mode for a session: explicit mode when given, `headless` otherwise.
  */
 export function resolveBrowserRuntimeMode(mode: BrowserRuntimeMode | undefined): BrowserRuntimeMode {
   return mode ?? 'headless';
@@ -754,16 +650,11 @@ export interface LocalBrowserLauncherSeam {
 }
 
 export interface SelfhostBrowserProviderOptions {
-  docker: DockerEngine;
-  /** Browser image tag, e.g. `secondloop-browser-image:dev`. */
-  image: string;
   /**
-   * Optional local (no-Docker) browser launcher (Issue #183). When present, `createSession`
-   * launches a real headed local Chromium/Chrome/Edge instead of a Docker container. The
-   * container-specific egress relay and container teardown paths are skipped; the route guard,
-   * tools, auth-wall, encrypted state and Live View are reused unchanged.
+   * Local browser launcher. `createSession` launches a real local Chromium/Chrome/Edge through
+   * this seam; created by `createLocalBrowserProvider` from a `LocalBrowserRuntime`.
    */
-  localLauncher?: LocalBrowserLauncherSeam;
+  localLauncher: LocalBrowserLauncherSeam;
   /**
    * Called when a local browser session's window/connection ends unexpectedly (OS close, browser
    * crash). The provider has already persisted `closed`/released the slot and notified
@@ -818,13 +709,6 @@ export interface SelfhostBrowserProviderOptions {
     sessionId: string;
   }) => Promise<void>;
   /**
-   * Browser presentation mode (Issue #57 M2): `headless` runs Chrome with `--headless=new`,
-   * `headful` presents the window on the image's Xvfb display. A resolver is invoked once per
-   * new session, so the workspace `headfulModeAck` setting applies without a process restart
-   * (Issue #57 UX R1 P1-3).
-   */
-  browserMode?: BrowserRuntimeModeSource;
-  /**
    * Default device profile applied to every `createSession` (Issue #57 M6B).
    *
    * A caller's own `deviceProfile` is shallow-merged on top (caller wins per field), so the
@@ -840,14 +724,6 @@ export interface SelfhostBrowserProviderOptions {
    * below the 40min MCP client timeout so the caller gets a real queue error).
    */
   queueTimeoutMs?: number;
-  /** Docker network for the browser container (default: engine bridge). */
-  network?: string;
-  containerUser?: string;
-  memoryMb?: number;
-  cpus?: number;
-  pidsLimit?: number;
-  /** `/dev/shm` size in MiB for the browser container (default 512). */
-  shmSizeMb?: number;
   /**
    * CDP connection factory. Defaults to `chromium.connectOverCDP`.
    * Overridable only so a unit test can exercise the slot/queue without a real container.
@@ -855,7 +731,7 @@ export interface SelfhostBrowserProviderOptions {
   connectOverCDP?: (wsUrl: string) => Promise<Browser>;
   /**
    * Structured `{ host, port }` exemptions for hosts that are normally SSRF-blocked but must be
-   * reachable for a controlled test/deploy (e.g. `host.docker.internal` on one test port).
+   * reachable for a controlled test/deploy (e.g. a loopback alias on one test port).
    * Production leaves this empty. The exemption is bound to that single port and never applies
    * to a port in `blockedPorts()` (relay, CDP or any infrastructure port).
    */
@@ -879,14 +755,7 @@ export interface SelfhostBrowserProviderOptions {
    * for a name that points at a private address.
    */
   resolveHost?: (host: string) => Promise<Array<{ address: string; family: number }>>;
-  /**
-   * Control-plane egress relay (Issue #57 M3a).
-   *
-   * Absent — or a session created without an `egress` spec — keeps every container exactly as
-   * it was before this milestone: same env, same argument list, same hosts file. A session that
-   * carries `egress` gets the in-container SOCKS5 entry, the `host.docker.internal` hosts entry
-   * and one registration on the relay.
-   */
+  /** Workspace egress rules consulted before a local session launches (fail-closed). */
   egressRelay?: SelfhostEgressRelayOptions;
   /** Optional persistence of session rows to `browser_sessions`. */
   db?: RepositoryDb;
@@ -1016,10 +885,6 @@ export const LOCAL_SESSION_TEMP_PROFILE_PREFIX = '__session_tmp__:';
 
 interface SessionRecord {
   handle: BrowserSessionHandle;
-  containerId: string;
-  hostPort: number;
-  /** Per-session CDP token, also required by the in-container local-relay endpoint. */
-  cdpToken: string;
   browser: Browser;
   context: BrowserContext;
   /** The active page (kept in sync with `activeTabId`). */
@@ -1056,10 +921,7 @@ interface SessionRecord {
   lastForegroundPage?: Page;
   /** Issue #183 R2 02: authorization generation (bumped on reopen; invalidates old tickets). */
   sessionGeneration: number;
-  /**
-   * Local (no-Docker) teardown hook (Issue #183). Present only for a session launched through
-   * the local browser seam; `releaseInternal` calls this instead of the Docker stop/remove path.
-   */
+  /** Teardown hook for the local browser (close browser + delete user-data dir). */
   localCleanup?: () => Promise<void>;
   /**
    * Issue #183 R4 02: an explicit release reason observed while an OS-disconnect teardown was
@@ -1111,15 +973,6 @@ interface SessionRecord {
   trustCookieDomains?: readonly string[];
   /** The frozen egress decision for this session (Issue #57 M3a). */
   egress: SessionEgress;
-  /**
-   * Drops this session's registration on the control-plane relay. Mirrors `relayPorts`: the
-   * token stops working the moment the session is torn down, even before the container is gone.
-   */
-  egressUnregister?: () => void;
-  /** Loopback ports for which an in-container TCP relay is currently listening. */
-  relayPorts: Set<number>;
-  /** In-flight relay setups per loopback port, so concurrent requests share one POST. */
-  relayPromises: Map<number, Promise<void>>;
   /** Abort controller for the navigation currently running (cancels dangling local prompts). */
   navigationAbort?: AbortController;
   /** Temporary same-origin bootstrap pages used to seed IndexedDB (never guarded/tabbed). */
@@ -5047,21 +4900,13 @@ export function createSelfhostBrowserProvider(
       ...(options.blockedLocalPorts === undefined
         ? {}
         : { blockedLocalPorts: options.blockedLocalPorts }),
-      relayPort: options.egressRelay?.port ?? EGRESS_DEFAULT_RELAY_PORT,
       envBlockedPorts,
     }),
   );
-  /**
-   * Infrastructure ports plus every live session's dynamic host CDP port.
-   *
-   * Issue #57 M3a adds the control-plane relay port for every live relay-mode session: a page
-   * must not be able to reach the relay itself and re-originate its own CONNECTs outside the
-   * policy that authorised it.
-   */
+  /** Infrastructure ports plus every live session's dynamic CDP host port. */
   function blockedPorts(): number[] {
     const ports = new Set<number>(staticBlockedPorts);
     for (const record of sessions.values()) {
-      if (record.hostPort > 0) ports.add(record.hostPort);
       if (record.egress.mode === 'relay' && record.egress.relayPort > 0) {
         ports.add(record.egress.relayPort);
       }
@@ -5113,23 +4958,6 @@ export function createSelfhostBrowserProvider(
         }),
   });
 
-  // A dedicated user-defined network isolates the browser container from the Skill sandbox:
-  // containers on different Docker networks cannot reach each other, so a Skill container can
-  // never dial the browser's in-container 9223 CDP port even if it guesses the IP. A builtin
-  // (`bridge`) is used verbatim; a custom name is created on demand.
-  const BUILTIN_NETWORKS = new Set(['bridge', 'host', 'none', 'default']);
-  const configuredNetwork = options.network;
-  let networkReady = false;
-  async function ensureNetwork(): Promise<string | undefined> {
-    if (configuredNetwork === undefined || configuredNetwork === '') return undefined;
-    if (networkReady) return configuredNetwork;
-    if (!BUILTIN_NETWORKS.has(configuredNetwork) && !(await options.docker.networkExists(configuredNetwork))) {
-      await options.docker.createNetwork(configuredNetwork);
-    }
-    networkReady = true;
-    return configuredNetwork;
-  }
-
   function isExempt(host: string, port: number): boolean {
     // Issue #57 R4 P1-9: an exemption is `{host, port}` scoped and can never whitelist an
     // infrastructure/relay port.
@@ -5143,141 +4971,6 @@ export function createSelfhostBrowserProvider(
    * only supplies the test seam (`options.resolveHost`).
    */
   const egressResolver: EgressResolver | undefined = options.resolveHost;
-
-  // ---------------------------------------------------------------------------
-  // Local TCP relay (container loopback -> host.docker.internal)
-  // ---------------------------------------------------------------------------
-
-  async function relayRequest(
-    record: SessionRecord,
-    method: 'POST' | 'DELETE',
-    path: string,
-    body?: unknown,
-  ): Promise<{ status: number; payload: unknown }> {
-    const response = await fetch(`http://127.0.0.1:${record.hostPort}${path}`, {
-      method,
-      headers: {
-        'x-secondloop-cdp-token': record.cdpToken,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(5_000),
-    });
-    const payload = (await response.json().catch(() => null)) as unknown;
-    return { status: response.status, payload };
-  }
-
-  async function ensureRelay(record: SessionRecord, port: number): Promise<void> {
-    // A local (no-Docker) session runs the browser directly on the host, so an approved loopback
-    // target is reachable as-is: never POST the container `/local-relay` endpoint (hostPort is 0
-    // for local sessions, so that request would fail or hit the wrong thing). Issue #183 R2 14.
-    if (record.hostPort <= 0) return;
-    if (record.egress.mode !== 'direct') {
-      // Spec §3 ban 2: a proxied session must never use the in-container loopback relay. It
-      // would re-originate the connection from inside the container, i.e. from the host's own
-      // network, bypassing the relay that is supposed to authorise and route it.
-      throw new Error('代理出口模式下已禁用容器内本机端口转发（本机/内网目标一律硬拦截）');
-    }
-    if (record.relayPorts.has(port)) return;
-    const inFlight = record.relayPromises.get(port);
-    if (inFlight !== undefined) return inFlight;
-    const task = (async () => {
-      const { status, payload } = await relayRequest(record, 'POST', '/local-relay', {
-        listenPort: port,
-        targetHost: 'host.docker.internal',
-        targetPort: port,
-        blockedPorts: blockedPorts(),
-      });
-      if (status !== 200 && status !== 201) {
-        const detail =
-          payload !== null && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string'
-            ? (payload as { error: string }).error
-            : `HTTP ${status}`;
-        if (port < 1024) {
-          throw new Error(
-            `无法访问本机特权端口 ${port}：容器内以非特权用户运行，无法监听 1024 以下的端口；请改用 1024 以上端口或直接通过宿主机服务访问（${detail}）`,
-          );
-        }
-        throw new Error(`本机端口转发失败（${port}）：${detail}`);
-      }
-      record.relayPorts.add(port);
-    })().finally(() => {
-      record.relayPromises.delete(port);
-    });
-    record.relayPromises.set(port, task);
-    return task;
-  }
-
-  async function revokeRelays(record: SessionRecord): Promise<void> {
-    await Promise.allSettled([...record.relayPromises.values()]);
-    record.relayPromises.clear();
-    for (const port of [...record.relayPorts]) {
-      await relayRequest(record, 'DELETE', `/local-relay/${port}`).catch(() => undefined);
-    }
-    record.relayPorts.clear();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Control-plane egress relay (Issue #57 M3a)
-  // ---------------------------------------------------------------------------
-
-  /** Hostname the container dials to reach the control plane. */
-  const egressRelayHost = options.egressRelay?.host ?? EGRESS_DEFAULT_RELAY_HOST;
-
-  /**
-   * Freeze this session's egress decision.
-   *
-   * The presence of `egress` on the create params is what turns the relay on, and its `kind` is
-   * only the *default* route: a workspace whose global default is `direct` but whose site rules
-   * send `douyin.com` through a pool still needs the relay, because Chromium's proxy is per
-   * session and the per-hostname decision happens in the relay. Conversely a workspace with no
-   * proxy configured sends no `egress` at all, so nothing about the container changes.
-   */
-  function resolveSessionEgress(params: CreateBrowserSessionParams): SessionEgress {
-    const spec = params.egress;
-    if (options.egressRelay === undefined || spec === undefined) {
-      return { mode: 'direct', relayPort: 0, tier: 'D' };
-    }
-    const relayPort = options.egressRelay.port ?? EGRESS_DEFAULT_RELAY_PORT;
-    return {
-      mode: 'relay',
-      relayPort,
-      tier: egressTierFor({
-        mode: 'relay',
-        ...(spec.remoteDns === true ? { remoteDns: true } : {}),
-      }),
-    };
-  }
-
-  /**
-   * Authorise this session's token on the relay, mirroring `revokeRelays` on the other side.
-   *
-   * The relay decides per CONNECT with `selectEgress`, so it is handed the whole routing input
-   * (the session's own egress as the default, plus the workspace site rules when the server has
-   * wired them) rather than a single pre-computed choice.
-   */
-  async function registerEgressRelay(
-    record: SessionRecord,
-    params: CreateBrowserSessionParams,
-  ): Promise<void> {
-    const relayOptions = options.egressRelay;
-    if (relayOptions === undefined || record.egress.mode !== 'relay') return;
-    // Lazy listen: a deployment that never configures a proxy never opens the relay port.
-    await relayOptions.relay.ensureListening();
-    const spec = params.egress;
-    const rules = (await relayOptions.rules?.(params.workspaceId)) ?? [];
-    record.egressUnregister = relayOptions.relay.registerSession({
-      sessionId: record.handle.sessionId,
-      token: record.cdpToken,
-      policy: buildEgressSessionPolicy({
-        sessionId: record.handle.sessionId,
-        workspaceId: params.workspaceId,
-        egress: spec,
-        rules,
-        allowedDomains: params.allowedDomains,
-      }),
-    });
-  }
 
   // ---------------------------------------------------------------------------
   // Navigation gate
@@ -5394,18 +5087,6 @@ export function createSelfhostBrowserProvider(
           url: rawUrl,
           message: access.message ?? `禁止访问该地址：${rawUrl}`,
         };
-      }
-      if (access.needsRelay === true && access.port !== undefined) {
-        try {
-          await ensureRelay(record, access.port);
-        } catch (error) {
-          return {
-            allowed: false,
-            reason: 'local_access_denied',
-            url: rawUrl,
-            message: error instanceof Error ? error.message : `本机端口转发失败（${access.port}）`,
-          };
-        }
       }
     }
     return {
@@ -5814,39 +5495,6 @@ export function createSelfhostBrowserProvider(
     );
   }
 
-  async function waitForCdp(hostPort: number, token: string, deadlineMs: number): Promise<string> {
-    let lastError = 'unknown';
-    while (Date.now() < deadlineMs) {
-      try {
-        const response = await fetch(
-          `http://127.0.0.1:${hostPort}/json/version?token=${encodeURIComponent(token)}`,
-          { signal: AbortSignal.timeout(2_000) },
-        );
-        if (response.ok) {
-          const payload = (await response.json()) as { webSocketDebuggerUrl?: unknown };
-          if (typeof payload.webSocketDebuggerUrl === 'string' && payload.webSocketDebuggerUrl !== '') {
-            // The container reports its own advertised host; rewrite it to the loopback port
-            // and append the per-session token the forwarder requires on the WS upgrade.
-            const rewritten = (payload.webSocketDebuggerUrl as string).replace(
-              /^ws:\/\/[^/]+/u,
-              `ws://127.0.0.1:${hostPort}`,
-            );
-            const wsUrl = new URL(rewritten);
-            wsUrl.searchParams.set('token', token);
-            return wsUrl.toString();
-          }
-          lastError = 'no webSocketDebuggerUrl in /json/version';
-        } else {
-          lastError = `HTTP ${response.status}`;
-        }
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : String(error);
-      }
-      await sleep(150);
-    }
-    throw new Error(`browser CDP did not become ready on 127.0.0.1:${hostPort}: ${lastError}`);
-  }
-
   /**
    * The request guard, installed at the CDP network layer.
    *
@@ -5922,13 +5570,6 @@ export function createSelfhostBrowserProvider(
           ...(record.navigationAbort === undefined ? {} : { signal: record.navigationAbort.signal }),
         }).catch(() => ({ allowed: false as const }));
         if (!access.allowed) return false;
-        if (access.needsRelay === true && access.port !== undefined) {
-          try {
-            await ensureRelay(record, access.port);
-          } catch {
-            return false;
-          }
-        }
       }
       return true;
     }
@@ -6259,26 +5900,11 @@ export function createSelfhostBrowserProvider(
         // a listener must never block the release
       }
     }
-    // Withdraw the egress relay registration first (Issue #57 M3a): the token must stop working
-    // before the container is even stopped, so no CONNECT can be authorised for a dead session.
-    try {
-      record.egressUnregister?.();
-    } catch {
-      // teardown must never fail on a registry that already lost the entry
-    }
-    record.egressUnregister = undefined;
-    // Withdraw every loopback relay before the browser goes away, so a released session cannot
-    // leave a host port reachable from a container nobody is watching.
-    await revokeRelays(record).catch(() => undefined);
-    // Close the Playwright connection first so the CDP websocket drops before the container is
-    // stopped; then stop the container (graceful) and remove it. A locally launched session
-    // (Issue #183) is torn down through its own cleanup (close browser + delete user-data dir).
+    // Close the Playwright connection first, then delete the isolated user-data dir.
     if (record.localCleanup !== undefined) {
       await record.localCleanup().catch(() => undefined);
     } else {
       await record.browser.close().catch(() => undefined);
-      await options.docker.stopContainer(record.containerId, 5).catch(() => undefined);
-      await options.docker.removeContainer(record.containerId).catch(() => undefined);
     }
     // Issue #183 R2 02: record the close reason so the window routes can tell an OS/browser close
     // (reopenable) from an explicit release/expiry (not reopenable). An explicit release of an
@@ -6739,199 +6365,7 @@ export function createSelfhostBrowserProvider(
     lease: SlotLease,
     signal?: AbortSignal,
   ): Promise<BrowserSessionHandle> {
-    if (options.localLauncher !== undefined) {
-      return await createLocalSessionInternal(params, lease, signal);
-    }
-    const sessionId = randomUUID();
-    const now = Date.now();
-    // Issue #30: no in-run session lifetime cap. The container lives until the job ends or is
-    // aborted (releaseJobSession / releaseSession), not until a wall-clock or idle timer fires.
-    const reportedExpiresAtMs = now + Math.max(1, params.maxDurationSec) * 1000;
-    const containerName = `secondloop-browser-${sessionId}`;
-    const networkName = await ensureNetwork();
-    // Per-session CDP token: the forwarder rejects any request without it, so a Skill
-    // container that reaches the mapped port still cannot speak CDP. Never leaves this
-    // process (never written to the workspace or handed to a Skill).
-    const cdpToken = randomBytes(24).toString('base64url');
-    // Issue #57 M3a: the only per-container egress state is *coordinates* — the SOCKS5 entry
-    // port, the relay host and the relay port. No proxy credential ever enters this container.
-    const egress = resolveSessionEgress(params);
-
-    // Issue #57 UX R1 P1-3: resolve once per new session; the workspace setting (via the
-    // injected resolver) must win over the deployment default without a process restart.
-    const containerBrowserMode = await resolveBrowserRuntimeModeForSession(options.browserMode);
-    if (isSignalAborted(signal)) {
-      throw new Error('browser session creation aborted');
-    }
-    const containerId = await options.docker.createContainer(containerName, {
-      image: options.image,
-      workspaceDir: '/opt/browser-image',
-      env: {
-        BROWSER_CDP_TOKEN: cdpToken,
-        // Issue #57 M2: `headless` / `headful` selects `--headless=new` vs the Xvfb display
-        // inside the image; the entrypoint rejects anything else.
-        BROWSER_MODE: containerBrowserMode,
-        ...(egress.mode === 'relay'
-          ? {
-              BROWSER_EGRESS_PORT: String(EGRESS_DEFAULT_CONTAINER_PORT),
-              BROWSER_EGRESS_HOST: egressRelayHost,
-              BROWSER_EGRESS_RELAY_PORT: String(egress.relayPort),
-            }
-          : {}),
-      },
-      user: options.containerUser ?? '10001',
-      // Matches the control-plane default (config.ts): 1 GiB OOM-killed the renderer on a
-      // heavy headful flow (douyin home -> profile -> video detail), surfacing as
-      // `Target crashed`. Keep this fallback in sync with the config default.
-      memoryMb: options.memoryMb ?? 2048,
-      cpus: options.cpus ?? 1,
-      // Matches the control-plane default (config.ts): headful Chrome 159 needs ~185 tasks
-      // at idle and ~280 with loaded pages, so 256 starved renderer forks (Issue #57
-      // regression: `Target crashed`). Keep this fallback in sync with the config default.
-      pidsLimit: options.pidsLimit ?? 1024,
-      mounts: [],
-      ...(networkName === undefined ? {} : { network: networkName }),
-      shmSizeMb: options.shmSizeMb ?? 512,
-      exposedPorts: ['9223/tcp'],
-      // The browser's CDP is reachable only from host loopback; a Skill container cannot
-      // route to 127.0.0.1 on the host, so it cannot speak CDP directly.
-      portBindings: { '9223/tcp': { hostIp: '127.0.0.1' } },
-      // Native Linux Docker has no built-in `host.docker.internal`; `host-gateway` maps it to
-      // the daemon's bridge gateway. Docker Desktop / OrbStack already resolve the name, so the
-      // entry is harmless there and a direct-mode container keeps an untouched hosts file.
-      ...(egress.mode === 'relay' && egressRelayHost === EGRESS_DEFAULT_RELAY_HOST
-        ? { extraHosts: [EGRESS_HOST_GATEWAY_ENTRY] }
-        : {}),
-      labels: {
-        'secondloop.role': 'browser-session',
-        'secondloop.session': sessionId,
-      },
-    });
-
-    let browser: Browser | undefined;
-    /** Drops the relay registration if the session never reached `sessions.set`. */
-    let pendingEgressUnregister: (() => void) | undefined;
-    try {
-      await options.docker.startContainer(containerId);
-      const runtime = await waitForRuntime(containerId);
-      const hostPort = runtime;
-      const wsUrl = await waitForCdp(hostPort, cdpToken, Date.now() + cdpReadyTimeoutMs);
-      // Issue #57 R4 P1-11: a relay session must prove the image started the in-container
-      // SOCKS5 entry before any page navigation; otherwise an old image silently dials direct.
-      if (egress.mode === 'relay') {
-        await verifyContainerEgressStatus(hostPort, cdpToken);
-      }
-      try {
-        browser = await connectOverCDP(wsUrl);
-      } catch (error) {
-        // Playwright echoes the endpoint URL on a connection failure, and that URL carries
-        // the per-session CDP token. Strip it before the message can reach a log.
-        const detail = (error instanceof Error ? error.message : String(error)).replaceAll(
-          cdpToken,
-          '[redacted]',
-        );
-        throw new Error(`browser CDP connection failed: ${detail}`);
-      }
-
-      const deviceProfile = resolveSessionDeviceProfile(options.deviceProfile, params.deviceProfile);
-      const viewport = params.viewport ?? DEFAULT_VIEWPORT;
-      // An explicit profile's state is filtered to its allowedDomains scope before it ever
-      // reaches a context; a public-open profile keeps its own state untouched.
-      const scopedInitialState =
-        params.initialState === undefined
-          ? undefined
-          : params.allowedDomains.length > 0
-            ? filterBrowserStateForScope(params.initialState, {
-                allowedDomains: params.allowedDomains,
-              })
-            : params.initialState;
-      const context = await buildContext(browser, viewport, scopedInitialState, params.allowedDomains, deviceProfile);
-      const page = await context.newPage();
-      const handle: BrowserSessionHandle = {
-        sessionId,
-        providerKind: 'selfhost_playwright',
-        workspaceId: params.workspaceId,
-        ownerActorId: params.ownerActorId,
-        ...(params.profileId === undefined ? {} : { profileId: params.profileId }),
-        mode: params.mode,
-        status: 'active',
-        allowedDomains: params.allowedDomains,
-        viewport,
-        providerSessionRef: containerId,
-        createdAt: iso(now),
-        expiresAt: iso(reportedExpiresAtMs),
-      };
-      const record: SessionRecord = {
-        handle,
-        containerId,
-        hostPort,
-        cdpToken,
-        browser,
-        context,
-        page,
-        pages: new Map([['t1', page]]),
-        activeTabId: 't1',
-        tabCounter: 1,
-        createdAtMs: now,
-        lastActivityMs: now,
-        closing: false,
-        sessionGeneration: 0,
-        teardownPromise: null,
-        transitionGeneration: 0,
-        ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
-        ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
-        ...(params.trustCookieDomains === undefined || params.trustCookieDomains.length === 0
-          ? {}
-          : { trustCookieDomains: [...params.trustCookieDomains] }),
-        ...(deviceProfile === undefined ? {} : { deviceProfile }),
-        egress,
-        relayPorts: new Set<number>(),
-        relayPromises: new Map<number, Promise<void>>(),
-        bootstrapPages: new WeakSet<Page>(),
-        bootstrapInFlight: 0,
-      };
-      await installRouteGuard(record);
-      // Re-check immediately before registering (Issue #158 P1-3): an abort during container
-      // start/CDP/context setup must tear down the still-unregistered container and free the
-      // slot instead of leaving an orphan the gateway's session map cannot see.
-      if (isSignalAborted(signal)) {
-        throw new Error('browser session creation aborted');
-      }
-      sessions.set(sessionId, record);
-      attachLease(sessionId, lease);
-      // Before the first navigation: Chromium already has its `--proxy-server`, so the token has
-      // to be authorised before any page can issue a request through the relay.
-      await registerEgressRelay(record, params);
-      pendingEgressUnregister = record.egressUnregister;
-
-      if (params.initialUrl !== undefined && params.initialUrl !== '') {
-        await navigate(record, params.initialUrl);
-      }
-      await persistInsert(handle, params.runContext);
-      return handle;
-    } catch (error) {
-      try {
-        pendingEgressUnregister?.();
-      } catch {
-        // a failed creation must not fail on teardown
-      }
-      if (browser !== undefined) await browser.close().catch(() => undefined);
-      await options.docker.removeContainer(containerId).catch(() => undefined);
-      sessions.delete(sessionId);
-      releaseSessionLease(sessionId);
-      throw error;
-    }
-
-    async function waitForRuntime(id: string): Promise<number> {
-      const deadline = Date.now() + 15_000;
-      while (Date.now() < deadline) {
-        const info = await options.docker.inspectRuntime(id).catch(() => null);
-        const binding = info?.ports['9223/tcp']?.[0];
-        if (binding !== undefined && binding.hostPort > 0) return binding.hostPort;
-        await sleep(30);
-      }
-      throw new Error('browser container did not publish a CDP host port');
-    }
+    return await createLocalSessionInternal(params, lease, signal);
   }
 
   /**
@@ -6957,7 +6391,6 @@ export function createSelfhostBrowserProvider(
     },
   ): Promise<BrowserSessionHandle> {
     const launcher = options.localLauncher;
-    if (launcher === undefined) throw new Error('local browser launcher is not configured');
     const sessionId = reuse?.sessionId ?? randomUUID();
     const sessionGeneration = reuse?.generation ?? 0;
     const now = Date.now();
@@ -6997,8 +6430,8 @@ export function createSelfhostBrowserProvider(
         );
         throw new Error(
           needsRemoteDns
-            ? '本机（local）浏览器不支持工作区站点规则的远程 DNS 解析，已拒绝启动：请改用容器模式或移除远程解析规则'
-            : '本机（local）浏览器不支持工作区代理/站点出口规则，已拒绝启动：请改用容器模式或清空站点规则',
+            ? '本机（local）浏览器不支持工作区站点规则的远程 DNS 解析，已拒绝启动：请移除远程解析规则'
+            : '本机（local）浏览器不支持工作区代理/站点出口规则，已拒绝启动：请清空站点规则',
         );
       }
     }
@@ -7065,9 +6498,6 @@ export function createSelfhostBrowserProvider(
       };
       const record: SessionRecord = {
         handle,
-        containerId: launched.providerSessionRef,
-        hostPort: 0,
-        cdpToken: '',
         browser,
         context,
         page,
@@ -7089,8 +6519,6 @@ export function createSelfhostBrowserProvider(
           : { trustCookieDomains: [...params.trustCookieDomains] }),
         ...(deviceProfile === undefined ? {} : { deviceProfile }),
         egress,
-        relayPorts: new Set<number>(),
-        relayPromises: new Map<number, Promise<void>>(),
         bootstrapPages: new WeakSet<Page>(),
         bootstrapInFlight: 0,
         ...(launched.ensureMinimized === undefined
@@ -9363,9 +8791,6 @@ export function createSelfhostBrowserProvider(
           const state = await presentReopenWindow(live, auth.focus);
           return { window: state };
         }
-        if (options.localLauncher === undefined) {
-          throw new Error('local browser launcher is not configured');
-        }
         const row = await readRecoverableRecord(sessionId);
         if (row === null) throw new Error('session not found');
         if (row.workspaceId !== auth.workspaceId || row.ownerActorId !== auth.ownerActorId) {
@@ -9489,20 +8914,11 @@ export function createSelfhostBrowserProvider(
     },
 
     async reapOrphans(): Promise<number> {
-      // Local adapter: only reclaim orphaned local user-data dirs, never touch Docker (a Docker
-      // reap here could stop another workspace's live browser). Issue #183 R1 01.
-      if (options.localLauncher !== undefined && options.localLauncher.reapOrphans !== undefined) {
+      // Only reclaim orphaned local user-data dirs.
+      if (options.localLauncher.reapOrphans !== undefined) {
         return await options.localLauncher.reapOrphans();
       }
-      const ids = await options.docker.listContainersByLabel(BROWSER_ROLE_LABEL).catch(() => []);
-      let removed = 0;
-      for (const id of ids) {
-        if ([...sessions.values()].some((record) => record.containerId === id)) continue;
-        await options.docker.stopContainer(id, 3).catch(() => undefined);
-        const gone = await options.docker.removeContainer(id).catch(() => false);
-        if (gone) removed += 1;
-      }
-      return removed;
+      return 0;
     },
   };
 }

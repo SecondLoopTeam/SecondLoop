@@ -1,76 +1,62 @@
-import { describe, expect, it } from 'vitest';
-import type { DurableRunnerPort } from '@secondloop/core';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import type { DurableRunnerPort, WorkflowRuntime } from '@secondloop/core';
 import { describeDurableRunnerPortContract } from '@secondloop/adapter-tests';
 import { makeApprovalPayload, makeSendSandboxResultParams, makeTriggerRunParams } from '@secondloop/adapter-tests';
-import { createInngestClient } from '../src/durable/inngest.js';
+import { createPgliteDatabaseRuntime, type DatabaseRuntime } from '../src/db-runtime.js';
+import { createLocalWorkflowRuntime } from '../src/durable/local-runtime.js';
 import { createSelfhostDurableRunner } from '../src/durable/runner.js';
 import { awaitApproval, type CheckpointHost } from '../src/durable/checkpoint.js';
-import { createTestDatabase, type TestDatabase } from './support/db.js';
 import { artifacts, runs } from '@secondloop/db/schema';
 import { eq } from 'drizzle-orm';
 
 /**
- * The durable runner against a real self-hosted Inngest and a real Postgres.
+ * The durable runner against the real local workflow runtime and a real PGlite database.
  *
- * Nothing here is mocked. The point of this suite is the two properties that only
- * a real stack can show: a duplicate delivery must not double-apply (a Postgres
- * unique constraint, not a Map), and a decision that arrives before the wait is
- * registered must still be honoured (the跨天 approval case from the probes).
- *
- * When Inngest is unreachable the suite skips rather than fails: CI has no
- * container, and a green run there would otherwise be impossible without lying
- * about what was tested.
+ * Nothing here is mocked. The point of this suite is the two properties that only a real
+ * stack can show: a duplicate delivery must not double-apply (a database unique constraint,
+ * not a Map), and a decision that arrives before the wait is registered must still be honoured.
  */
 
-const INNGEST_URL = process.env.SECONDLOOP_TEST_INNGEST_URL ?? 'http://127.0.0.1:8288';
-const SIGNING_KEY = process.env.SECONDLOOP_TEST_INNGEST_SIGNING_KEY ?? '6a1f5c2d9b7e4038af6152cd9e7b3048';
-const EVENT_KEY = process.env.SECONDLOOP_TEST_INNGEST_EVENT_KEY ?? 'localdev-event-key';
+let dataDir: string | null = null;
+let database: DatabaseRuntime | null = null;
+let runtime: WorkflowRuntime | null = null;
 
-async function inngestReachable(): Promise<boolean> {
-  try {
-    const response = await fetch(new URL('/health', INNGEST_URL), {
-      signal: AbortSignal.timeout(1500),
-    });
-    return response.ok;
-  } catch {
-    return false;
+async function ensureStack(): Promise<{ database: DatabaseRuntime; runtime: WorkflowRuntime }> {
+  if (database === null || runtime === null) {
+    dataDir = mkdtempSync(join(tmpdir(), 'durable-runner-'));
+    database = await createPgliteDatabaseRuntime({ dataDir });
+    await database.connect();
+    await database.migrate();
+    runtime = createLocalWorkflowRuntime({ db: database.db });
+    await runtime.start();
   }
+  return { database, runtime };
 }
 
-const reachable = await inngestReachable();
-if (!reachable) {
-  console.warn(
-    `[durable-runner] skipping: self-hosted Inngest is not reachable at ${INNGEST_URL}. ` +
-      'Start it with `inngest/inngest:v1.53.0 inngest start --postgres-uri ... --signing-key ... --event-key ...`.',
-  );
-}
-
-let database: TestDatabase | null = null;
+afterAll(async () => {
+  await runtime?.stop().catch(() => undefined);
+  await database?.close().catch(() => undefined);
+  if (dataDir !== null) rmSync(dataDir, { recursive: true, force: true });
+});
 
 async function fixture(): Promise<{
   runner: DurableRunnerPort;
   probe: ReturnType<typeof createSelfhostDurableRunner>['probe'];
 }> {
-  database ??= await createTestDatabase();
-  const inngest = createInngestClient({
-    baseUrl: INNGEST_URL,
-    appId: 'secondloop-adapter-tests',
-    eventKey: EVENT_KEY,
-    signingKey: SIGNING_KEY,
-    serveUrl: 'http://127.0.0.1:9/api/inngest',
-  });
+  const stack = await ensureStack();
   return createSelfhostDurableRunner({
-    db: database.db,
-    eventSink: { send: async (event) => await inngest.send(event as never) },
+    db: stack.database.db,
+    eventSink: stack.runtime,
   });
 }
 
-describe.skipIf(!reachable)('selfhost durable runner', () => {
-  describeDurableRunnerPortContract('selfhost inngest', fixture);
+describe('selfhost durable runner (local runtime + PGlite)', () => {
+  describeDurableRunnerPortContract('selfhost local runtime', fixture);
 
   it('does not send a second workflow event for a replayed trigger', async () => {
-    // The contract only asserts one run row exists. This asserts the *event* was not
-    // re-sent either, which is what would otherwise start a second workflow run.
     const { runner, probe } = await fixture();
     const runId = `run-replay-${Date.now().toString(36)}`;
     const params = makeTriggerRunParams({ runId });
@@ -83,8 +69,6 @@ describe.skipIf(!reachable)('selfhost durable runner', () => {
   });
 
   it('keeps a rejected decision and a later re-decision as distinct rows', async () => {
-    // `approvals` is keyed by (run, node, attempt), so a second decision for the same
-    // attempt must not silently overwrite the first — the audit trail needs both.
     const { runner, probe } = await fixture();
     const runId = `run-decide-${Date.now().toString(36)}`;
     await runner.triggerRun(makeTriggerRunParams({ runId }));

@@ -1,17 +1,10 @@
-import { Inngest } from 'inngest';
 import type { ArtifactEnvelope, TrialScope } from '@secondloop/core';
-import type { InngestConfig } from '../config.js';
 
 /**
- * The Inngest client and the event names the control plane exchanges with it.
+ * Event names and payload shapes shared by the control plane and its workflow runtime.
  *
- * Two operational facts from the Week 1 probes shape this module:
- *
- * - The event key must equal the server's `--event-key`. A mismatch is not an
- *   error: sends are rejected with 401 and the run simply sits in `Running` with
- *   no other symptom, so the key is threaded through `InngestConfig` rather than
- *   read from an ambient environment variable.
- * - The signing key must be byte-identical on both sides for the same reason.
+ * The legacy Inngest client was removed in Issue #187; the names stay unchanged so the
+ * in-process workflow runtime and existing callers keep one vocabulary.
  */
 
 /** A run was created; carries the frozen snapshots so a replay needs no extra read. */
@@ -71,18 +64,6 @@ export interface SandboxResultData {
   idempotencyKey: string;
   status: 'succeeded' | 'failed' | 'timed_out' | 'aborted';
   error?: string;
-}
-
-export function createInngestClient(config: InngestConfig): Inngest {
-  return new Inngest({
-    id: config.appId,
-    eventKey: config.eventKey,
-    signingKey: config.signingKey,
-    baseUrl: config.baseUrl,
-    // The self-hosted server has no signed webhook round-trip to Cloud, so SDK
-    // dev-mode shortcuts (local URL discovery, signature skipping) must stay off.
-    isDev: false,
-  });
 }
 
 /**

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,23 +10,36 @@ import type { RepositoryDb } from '@secondloop/db';
 /**
  * Database runtimes for the self-hosted control plane.
  *
- * The Docker deployment keeps using `postgres-js` exactly as before. The desktop shell uses
- * the optional embedded PGlite runtime so it needs no database server or container. Both
- * implementations expose the same `DatabaseRuntime` seam and the same programmatic SQL
- * migrator, backed by Drizzle's own `drizzle.__drizzle_migrations` ledger.
+ * The embedded PGlite runtime is the default and needs no database server or container;
+ * `postgres-js` remains supported for existing deployments. Both implementations expose the
+ * same `DatabaseRuntime` seam and the same programmatic SQL migrator, backed by Drizzle's own
+ * `drizzle.__drizzle_migrations` ledger.
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-export const DEFAULT_MIGRATIONS_DIR = resolve(HERE, '../../../db/migrations');
+
+/**
+ * Locate `packages/db/migrations` from both supported module layouts: the source checkout
+ * (`packages/adapters/selfhost/src/db-runtime.ts`) and the bundled server
+ * (`apps/selfhost-server/dist/server.js`).
+ */
+function resolveDefaultMigrationsDir(): string {
+  const candidates = [
+    resolve(HERE, '../../../db/migrations'),
+    resolve(HERE, '../../../packages/db/migrations'),
+    resolve(HERE, '../../packages/db/migrations'),
+  ];
+  return (
+    candidates.find((candidate) => existsSync(join(candidate, 'meta', '_journal.json'))) ??
+    candidates[0]!
+  );
+}
+
+export const DEFAULT_MIGRATIONS_DIR = resolveDefaultMigrationsDir();
 
 const MIGRATION_LOCK_CHANNEL = 4_912_027;
 const MIGRATIONS_SCHEMA = 'drizzle';
 const MIGRATIONS_TABLE = '__drizzle_migrations';
-
-// Dynamic import specifiers are kept as variables so TypeScript/bundlers do not resolve the
-// optional PGlite package at build time (Docker installs can omit optional dependencies).
-const PGLITE_MODULE_ID = '@electric-sql/pglite';
-const DRIZZLE_PGLITE_MODULE_ID = 'drizzle-orm/pglite';
 
 export type DatabaseRuntimeKind = 'postgres-js' | 'pglite';
 
@@ -313,9 +327,8 @@ export function createPostgresDatabaseRuntime(
   return createPostgresRuntime(databaseUrl, options);
 }
 
-// Minimal structural boundaries for the optional PGlite packages. These deliberately avoid
-// static `import type` references so a deployment that omits optional dependencies still
-// typechecks/builds every non-PGlite path.
+// Minimal structural boundaries for the PGlite packages so the bundled server can keep them
+// external without pulling their WASM assets into the bundle.
 interface PgliteQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
   rows: Row[];
 }
@@ -350,8 +363,8 @@ interface DrizzlePgliteModule {
 /**
  * Create the embedded PGlite runtime.
  *
- * `@electric-sql/pglite` is an optional dependency loaded dynamically so Docker deployments
- * that never touch the embedded database do not need its WASM assets at startup.
+ * `@electric-sql/pglite` is loaded through a literal dynamic import so the bundled server
+ * resolves it at runtime from its external dependency.
  *
  * PGlite's `close()` synchronously shuts the WASM instance down, which can turn an in-flight
  * operation into an `unreachable` trap. We therefore wrap the client passed to Drizzle:
@@ -368,18 +381,16 @@ export async function createPgliteDatabaseRuntime(
   const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
   let pgliteModule: PgliteModule;
   try {
-    pgliteModule = (await import(/* @vite-ignore */ PGLITE_MODULE_ID)) as PgliteModule;
+    pgliteModule = (await import('@electric-sql/pglite')) as PgliteModule;
   } catch (error) {
     throw new Error(
-      'PGlite runtime requires the optional dependency @electric-sql/pglite; install it to use the embedded desktop database',
+      'PGlite runtime requires @electric-sql/pglite; install it to use the embedded database',
       { cause: error },
     );
   }
   let drizzleModule: DrizzlePgliteModule;
   try {
-    drizzleModule = (await import(
-      /* @vite-ignore */ DRIZZLE_PGLITE_MODULE_ID
-    )) as DrizzlePgliteModule;
+    drizzleModule = (await import('drizzle-orm/pglite')) as DrizzlePgliteModule;
   } catch (error) {
     throw new Error('PGlite runtime requires drizzle-orm/pglite support', { cause: error });
   }
