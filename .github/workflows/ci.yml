@@ -82,6 +82,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -101,3 +102,13 @@ jobs:
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts test/secret-key-store-ownership.test.ts --retry 0
       - name: Desktop config and loopback CORS security
         run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts --retry 0
+      - name: Build skill-runner (harness entry for the local sandbox)
+        run: pnpm --filter @secondloop/skill-runner run build
+      - name: skill-runner no-Docker suites
+        run: pnpm --filter @secondloop/skill-runner exec vitest run src/path-safety.test.ts src/file-tools.test.ts src/image-tool.test.ts src/skill-script-tool.test.ts src/workspace-input.test.ts src/main.test.ts src/step-progress.test.ts --retry 0
+      - name: Local process sandbox and local self-test (no Docker)
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-process-tree.test.ts test/local-sandbox.test.ts test/local-skill-selftest.test.ts --retry 0
+      - name: Skill evolution gate without Docker
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/skill-evolve-guard.test.ts --retry 0
+      - name: Local sandbox end-to-end and factory layout (default factory + real harness.js)
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/local-sandbox-e2e.test.ts src/factories/sandbox.test.ts --retry 0

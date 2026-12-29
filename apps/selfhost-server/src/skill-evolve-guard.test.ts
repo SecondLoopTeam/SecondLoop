@@ -1411,6 +1411,60 @@ describe('Gate 3 package manifest validation (real parseSkillManifest)', () => {
       validate?.(['---', 'name: a', 'description: b', '---'].join('\n'), 'SKILL.md'),
     ).not.toThrow();
   });
+
+  it('builds the local-process runner without invoking the Docker factory', async () => {
+    const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-guard-local-'));
+    try {
+      let factoryCalls = 0;
+      const deps = {
+        config: { modules: { sandbox: { adapter: 'local-process' } }, workdirRoot },
+      } as unknown as Dependencies;
+      const runner = defaultSelfTestRunner({ deps }, () => {
+        factoryCalls += 1;
+        throw new Error('docker factory must not be used in local-process mode');
+      });
+      expect(factoryCalls).toBe(0);
+      const result = await runner.run({
+        skillMarkdown: ['---', 'name: a', 'description: b', '---'].join('\n'),
+        scripts: {},
+      });
+      expect(result.ok).toBe(true);
+      // The local runner honestly discloses that it has no kernel network isolation.
+      expect(result.checks.some((check) => (check.message ?? '').includes('断网隔离'))).toBe(true);
+    } finally {
+      await rm(workdirRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('reuses opts.sandbox.skillSelfTest and deps.sandbox.skillSelfTest before building one', () => {
+    const fake: SkillSelfTestRunner = {
+      async run() {
+        return {
+          ok: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 0,
+          stdout: '',
+          stderr: '',
+          checks: [],
+        };
+      },
+    };
+    let factoryCalls = 0;
+    const throwingFactory = (): SkillSelfTestRunner => {
+      factoryCalls += 1;
+      throw new Error('factory must not be called when a runner is injected');
+    };
+
+    expect(defaultSelfTestRunner({ sandbox: { skillSelfTest: fake } }, throwingFactory)).toBe(fake);
+
+    const deps = {
+      config: { modules: { sandbox: { adapter: 'local-process' } }, workdirRoot: '/tmp/unused' },
+      sandbox: { skillSelfTest: fake },
+    } as unknown as Dependencies;
+    expect(defaultSelfTestRunner({ deps }, throwingFactory)).toBe(fake);
+    expect(factoryCalls).toBe(0);
+  });
 });
 
 describe('applyOrStageSkillEvolution: failed/timed_out source never applies silently', () => {

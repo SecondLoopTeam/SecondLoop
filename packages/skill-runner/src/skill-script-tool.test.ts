@@ -12,6 +12,7 @@ import {
   SKILL_SCRIPT_ENV_ALLOWLIST,
   buildSkillScriptEnv,
   createSkillScriptTool,
+  killAllActiveScripts,
 } from './skill-script-tool.js';
 
 let workspace = '';
@@ -78,6 +79,75 @@ async function waitForDead(pid: number, deadlineMs = 3_000): Promise<void> {
   }
 }
 
+interface TreePids {
+  parent: number;
+  child: number;
+  grandchild: number;
+}
+
+/**
+ * Spawn parent → mid → grandchild, each holding an interval, and kill the whole tree either
+ * by timeout or by AbortSignal. Returns the three pids so the caller can assert they are gone.
+ */
+async function runTreeKillScenario(mode: 'timeout' | 'abort'): Promise<TreePids> {
+  const pidFile = join(workspace, `tree-${mode}.pids.json`);
+  await writeScript(
+    'mid.js',
+    [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      "const { spawn } = require('node:child_process');",
+      "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.ppid, child: process.pid, grandchild: g.pid }));`,
+      'setInterval(() => {}, 1000);',
+    ].join('\n'),
+  );
+  await writeScript(
+    'top.js',
+    [
+      "const path = require('node:path');",
+      "const { spawn } = require('node:child_process');",
+      "spawn(process.execPath, [path.join(__dirname, 'mid.js')], { stdio: 'ignore' });",
+      'setInterval(() => {}, 1000);',
+    ].join('\n'),
+  );
+
+  const controller = new AbortController();
+  const tool = createSkillScriptTool({ scriptsDir, timeoutMs: 1_200 });
+  const running = call(
+    tool,
+    { script: 'top.js' },
+    mode === 'abort' ? controller.signal : undefined,
+  );
+
+  const deadline = Date.now() + 4_000;
+  let pids: TreePids | undefined;
+  while (pids === undefined) {
+    try {
+      const parsed = JSON.parse(await readFile(pidFile, 'utf8')) as Partial<TreePids>;
+      if (
+        typeof parsed.parent === 'number' &&
+        typeof parsed.child === 'number' &&
+        typeof parsed.grandchild === 'number'
+      ) {
+        pids = { parent: parsed.parent, child: parsed.child, grandchild: parsed.grandchild };
+      }
+    } catch {
+      // Keep waiting for the mid script to write its pids.
+    }
+    if (pids === undefined) {
+      if (Date.now() > deadline) throw new Error('tree pids never appeared');
+      await sleep(10);
+    }
+  }
+
+  if (mode === 'abort') controller.abort();
+  const result = await running;
+  expect(result.isError).toBe(true);
+  expect(result.content[0]?.text).toContain(mode === 'abort' ? '已中止' : '超时');
+  return pids;
+}
+
 describe('createSkillScriptTool', () => {
   it('runs a script with argv args and stdin without a shell', async () => {
     await writeScript(
@@ -103,6 +173,8 @@ describe('createSkillScriptTool', () => {
       SECONDLOOP_CONTROL_URL: 'http://127.0.0.1:9/internal/control',
       SECONDLOOP_CALLBACK_SECRET: 'callback-secret-sentinel',
       BROWSER_MCP_TOKEN: 'bare-browser-token-sentinel',
+      SECONDLOOP_SIGNING_SECRET: 'browser-mcp-token-sentinel',
+      SECONDLOOP_DATABASE_URL: 'postgres://user:pass@host/db',
     };
     const tool = createSkillScriptTool({ scriptsDir, env });
     const result = await call(tool, {
@@ -137,7 +209,35 @@ describe('createSkillScriptTool', () => {
     expect(payload.env['SECONDLOOP_CONTROL_URL']).toBeUndefined();
     expect(payload.env['SECONDLOOP_CALLBACK_SECRET']).toBeUndefined();
     expect(payload.env['BROWSER_MCP_TOKEN']).toBeUndefined();
+    expect(payload.env['SECONDLOOP_SIGNING_SECRET']).toBeUndefined();
+    expect(payload.env['SECONDLOOP_DATABASE_URL']).toBeUndefined();
     expect(JSON.stringify(payload.env)).not.toMatch(/SECRET|CALLBACK|BROWSER_MCP/u);
+  });
+
+  it('runs .js/.mjs/.cjs scripts without a global node on PATH and still refuses .sh', async () => {
+    await writeScript('nopath.js', "process.stdout.write('ok-js');");
+    await writeScript('nopath.mjs', "process.stdout.write('ok-mjs');");
+    await writeScript('nopath.cjs', "process.stdout.write('ok-cjs');");
+    await writeScript('run.sh', 'echo should-not-run');
+
+    // Empty PATH: `spawn('node', …)` would fail with ENOENT; `spawn(process.execPath, …)`
+    // does not consult PATH at all. Keep the OS essentials Windows needs to start a process.
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: '' };
+    const tool = createSkillScriptTool({ scriptsDir, env });
+
+    for (const [script, expected] of [
+      ['nopath.js', 'ok-js'],
+      ['nopath.mjs', 'ok-mjs'],
+      ['nopath.cjs', 'ok-cjs'],
+    ] as const) {
+      const result = await call(tool, { script });
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0]?.text).toContain(expected);
+    }
+
+    const shell = await call(tool, { script: 'run.sh' });
+    expect(shell.isError).toBe(true);
+    expect(shell.content[0]?.text).toContain('仅支持 Node 可执行脚本');
   });
 
   it('runs with cwd at the workspace root and passes SECONDLOOP_WORKSPACE_DIR', async () => {
@@ -303,6 +403,20 @@ describe('createSkillScriptTool', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
+  it('kills the whole tree (parent/child/grandchild) on timeout', async () => {
+    const pids = await runTreeKillScenario('timeout');
+    await waitForDead(pids.parent);
+    await waitForDead(pids.child);
+    await waitForDead(pids.grandchild);
+  });
+
+  it('kills the whole tree (parent/child/grandchild) on AbortSignal', async () => {
+    const pids = await runTreeKillScenario('abort');
+    await waitForDead(pids.parent);
+    await waitForDead(pids.child);
+    await waitForDead(pids.grandchild);
+  });
+
   it('refuses traversal, absolute paths and symlink escapes with an error result', async () => {
     const escapeMarker = join(workspace, 'escape-ran');
     const outside = join(workspace, 'outside.js');
@@ -364,5 +478,85 @@ describe('createSkillScriptTool', () => {
     expect(text).toContain('请自行兜底完成');
     expect(text).toContain('token=***');
     expect(text).not.toContain('abc.def.ghi');
+  });
+});
+
+describe('killAllActiveScripts (Issue #182 R1)', () => {
+  it('terminates an in-flight script tree before the tool call settles', async () => {
+    const pidFile = join(workspace, 'killall.pid');
+    await writeScript(
+      'killall.js',
+      [
+        "const fs = require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        'setInterval(() => {}, 1000);',
+      ].join('\n'),
+    );
+
+    const tool = createSkillScriptTool({ scriptsDir, timeoutMs: 60_000 });
+    const running = call(tool, { script: 'killall.js' });
+    const pid = await waitForPidFile(pidFile);
+
+    await killAllActiveScripts();
+    const result = await running;
+
+    expect(result.isError).toBe(true);
+    await waitForDead(pid);
+  });
+});
+
+describe('process-group cleanup when the root exits first (Issue #182 R2)', () => {
+  it('killAllActiveScripts still terminates a grandchild left alive after the root exits', async () => {
+    const pidFile = join(workspace, 'orphan.json');
+    await writeScript(
+      'orphan.js',
+      [
+        "const fs = require('node:fs');",
+        "const { spawn } = require('node:child_process');",
+        "const g = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"], {",
+        "  stdio: ['ignore', 'inherit', 'inherit'],",
+        '});',
+        `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, grandchild: g.pid }));`,
+        'setTimeout(() => process.exit(0), 150);',
+      ].join('\n'),
+    );
+
+    const tool = createSkillScriptTool({ scriptsDir, timeoutMs: 60_000 });
+    const running = call(tool, { script: 'orphan.js' });
+
+    let pids: { parent: number; grandchild: number } | undefined;
+    const deadline = Date.now() + 4_000;
+    for (;;) {
+      try {
+        const parsed = JSON.parse(await readFile(pidFile, 'utf8')) as {
+          parent: number;
+          grandchild: number;
+        };
+        if (Number.isInteger(parsed.grandchild) && parsed.grandchild > 0) {
+          pids = parsed;
+          break;
+        }
+      } catch {
+        // Not written yet.
+      }
+      if (Date.now() > deadline) throw new Error('orphan pids never appeared');
+      await sleep(10);
+    }
+
+    // The script root exits on its own; the grandchild keeps the process group alive.
+    await waitForDead(pids.parent);
+    await killAllActiveScripts();
+    const result = await running;
+
+    expect(result.content[0]?.text).toBeTruthy();
+    await waitForDead(pids.grandchild);
+    // The descendant must be actually gone, not merely re-parented.
+    let killError: NodeJS.ErrnoException | undefined;
+    try {
+      process.kill(pids.grandchild, 0);
+    } catch (error) {
+      killError = error as NodeJS.ErrnoException;
+    }
+    expect(killError?.code).toBe('ESRCH');
   });
 });

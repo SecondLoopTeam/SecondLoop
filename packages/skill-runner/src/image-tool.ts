@@ -1,7 +1,18 @@
-import { writeFile, stat } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { mkdir, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { sharedAssetFileName } from '@secondloop/core';
+import {
+  PathSafetyError,
+  assertSubrootContained,
+  assertTrustedRoot,
+  captureTrustedRoot,
+  isPathInside,
+  resolveContainedExisting,
+  workspaceAlias,
+  writeContainedFile,
+  type TrustedRoot,
+} from './path-safety.js';
 
 /**
  * The image tool, reached through the LLM proxy.
@@ -22,6 +33,11 @@ export interface ImageToolOptions {
   modelRef: string;
   /** Directory the tool may write into; the harness's `/workspace/output`. */
   outputDir: string;
+  /**
+   * Trusted workspace root used to verify the writable/shared subroots were not replaced by
+   * symlinks. Defaults to the parent of `outputDir`.
+   */
+  workspaceDir?: string;
   /**
    * Directory holding the prefetched shared assets (`/workspace/input/shared`). A
    * `referenceAssetNames` entry is resolved to a real file here, and only a path inside this
@@ -44,6 +60,10 @@ interface ImageProxyResponse {
 export function createImageTool(options: ImageToolOptions): AgentTool {
   const fetchImpl = options.fetchImpl ?? fetch;
   const fileName = options.fileName ?? 'generated.png';
+  const outputDir = resolve(options.outputDir);
+  const workspaceDir = resolve(options.workspaceDir ?? resolve(outputDir, '..'));
+  const trustedRoot = captureTrustedRoot(workspaceDir);
+  const aliasRoot = trustedRoot?.realPath ?? workspaceDir;
 
   return {
     name: 'generate_image',
@@ -97,7 +117,7 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
       if (Array.isArray(requestedReferences)) {
         for (const raw of requestedReferences) {
           if (typeof raw !== 'string' || raw === '') continue;
-          const resolved = resolveSharedReference(options.sharedDir, raw);
+          const resolved = await resolveSharedReference(workspaceDir, options.sharedDir, raw, trustedRoot);
           if (resolved === null) {
             missingReferences.push(raw);
             continue;
@@ -156,16 +176,45 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
         };
       }
 
-      const target = join(options.outputDir, fileName);
-      await writeFile(target, Buffer.from(encoded, 'base64'));
+      const target = join(outputDir, fileName);
+      try {
+        // Reject a replaced workspace root before `mkdir` follows it.
+        if (trustedRoot !== undefined) await assertTrustedRoot(workspaceDir, trustedRoot);
+        await mkdir(outputDir, { recursive: true });
+        // Reject an `output/` subroot that is itself a symlink pointing outside the workspace.
+        await assertSubrootContained(workspaceDir, outputDir, undefined, trustedRoot);
+        await writeContainedFile(outputDir, target, Buffer.from(encoded, 'base64'), undefined, trustedRoot);
+      } catch (error) {
+        if (error instanceof PathSafetyError) {
+          return {
+            content: [{ type: 'text', text: 'image generation failed: output directory is not writable' }],
+            details: undefined,
+            isError: true,
+          };
+        }
+        return {
+          content: [{ type: 'text', text: 'image generation failed: cannot write the image file' }],
+          details: undefined,
+          isError: true,
+        };
+      }
 
+      // Internal proxy reads use the real host paths above; anything echoed back to the model
+      // must be the container alias only. Relative to the captured real root so a symlinked
+      // temp prefix (`/tmp` → `/private/tmp`) does not degrade to bare `/workspace`.
+      const aliasPath = (absolute: string): string =>
+        isPathInside(aliasRoot, absolute)
+          ? workspaceAlias(aliasRoot, absolute)
+          : workspaceAlias(workspaceDir, absolute);
+      const referenceAliases = referencePaths.map((real) => workspaceAlias(aliasRoot, real));
       const referenceNote =
-        referencePaths.length > 0 ? ` (references: ${referencePaths.join(', ')})` : '';
+        referenceAliases.length > 0 ? ` (references: ${referenceAliases.join(', ')})` : '';
+      const aliasTarget = aliasPath(target);
       return {
-        content: [{ type: 'text', text: `Wrote ${target}${referenceNote}` }],
+        content: [{ type: 'text', text: `Wrote ${aliasTarget}${referenceNote}` }],
         details: {
-          path: target,
-          ...(referencePaths.length === 0 ? {} : { referencePaths }),
+          path: aliasTarget,
+          ...(referenceAliases.length === 0 ? {} : { referencePaths: referenceAliases }),
           ...(missingReferences.length === 0 ? {} : { missingReferences }),
         },
       };
@@ -176,12 +225,17 @@ export function createImageTool(options: ImageToolOptions): AgentTool {
 /**
  * Resolve a shared-asset reference name to a real file inside `sharedDir`.
  *
- * Only a flat file name is accepted (no separators), and the resolved path must stay inside
- * `sharedDir` — the same containment rule the file tools enforce. Returns null when the name
- * is unsafe, the directory is unset, or the resolved path escapes it (existence is checked
- * by the async caller).
+ * Only a flat file name is accepted (no separators). The shared dir must still be a real
+ * directory inside the trusted workspace (a replaced `input/shared` symlink is refused), and
+ * the resolved file must stay inside it after `realpath`. Returns null when the name is
+ * unsafe, the directory is unset, the subroot is not real, or the target escapes.
  */
-function resolveSharedReference(sharedDir: string | undefined, name: string): string | null {
+async function resolveSharedReference(
+  workspaceDir: string,
+  sharedDir: string | undefined,
+  name: string,
+  expectedRoot?: TrustedRoot,
+): Promise<string | null> {
   if (sharedDir === undefined) return null;
   if (name.includes('/') || name.includes('\\') || name.includes('\0')) return null;
   const root = resolve(sharedDir);
@@ -189,7 +243,12 @@ function resolveSharedReference(sharedDir: string | undefined, name: string): st
   // to write the file, so a Chinese name like `品牌 Logo.png` maps to its hashed on-disk name
   // instead of failing with missingReferences (Issue #33 P1-7).
   const candidate = resolve(root, sharedAssetFileName(name));
-  const rel = relative(root, candidate);
-  if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
-  return candidate;
+  try {
+    await assertSubrootContained(workspaceDir, root, undefined, expectedRoot);
+    return await resolveContainedExisting(root, candidate, undefined, expectedRoot);
+  } catch (error) {
+    void error;
+    // Missing file, symlink loop, or a swapped-out shared root: report as missing.
+    return null;
+  }
 }

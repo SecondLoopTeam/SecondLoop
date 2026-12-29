@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import { StreamableHttpTransport } from '@earendil-works/pi-mcp';
 import { scrubPatterns, type SkillProcessSummary } from '@secondloop/core';
@@ -17,7 +17,7 @@ import { createProxyStreamFn } from './proxy-stream.js';
 import { createImageTool } from './image-tool.js';
 import { createCheckControlTool, createControlPoller, type ControlPoller } from './control-poll.js';
 import { createFileTools } from './file-tools.js';
-import { createSkillScriptTool } from './skill-script-tool.js';
+import { createSkillScriptTool, killAllActiveScripts } from './skill-script-tool.js';
 import { createAgentEventReporter, type AgentPhase } from './agent-event-reporter.js';
 import {
   OutputManifestError,
@@ -133,36 +133,150 @@ export function buildOutputManifestRetryPrompt(rejection: string): string {
 
 /** A POSIX absolute path on the host, excluding the container's own `/workspace` tree. */
 const HOST_ABSOLUTE_PATH =
-  /(?<![\w./:-])\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
+  /(?<![\w./:-])\/(?!workspace(?:[/\\\s"'`()[\]{}<>,;:=]|$))[A-Za-z0-9._-]+(?:\/[^\s"'`()[\]{}<>,;:=]*)*/gu;
 /**
  * A `file:///` URL whose path is a host path (Node ESM stack traces use these), excluding
  * the container's `/workspace` tree. Handled separately because the generic path regex
  * deliberately ignores `/` after `:` or `/` (to leave `https://` URLs alone).
  */
 const FILE_URL_HOST_PATH =
-  /file:\/\/\/(?!workspace(?:[/\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
+  /file:\/\/\/(?!workspace(?:[/\\\s"'`()[\]{}<>,;:=]|$))[^\s"'`()[\]{}<>,;:=]+/gu;
+/**
+ * A Windows host path: a drive path (`C:\…`, `C:/…`), an extended-length path (`\\?\…`) or a
+ * UNC share (`\\server\share\…`). Without this a Windows failure payload printed the raw
+ * `C:\Users\…\workdirs\…` path straight to the operator.
+ */
+const WINDOWS_HOST_PATH =
+  /(?:(?<![\w])[A-Za-z]:[\\/]|(?:\\\\\?[\\/]|\/\/\?\/)[A-Za-z]:[\\/]|\\\\[^\\/\s"'`()[\]{}<>,;:=]+[\\/])[^\s"'`()[\]{}<>,;:=]*/gu;
+/**
+ * An extended-length path (`\\?\C:\...` or `//?/C:/...`). Its prefix is unambiguous, so the
+ * trailing class may include `:` and therefore swallows a `:line:column` suffix instead of
+ * leaving it behind as a host-path fragment.
+ */
+const WINDOWS_EXTENDED_HOST_PATH =
+  /(?:\\\\\?[\\/]|\/\/\?\/)[A-Za-z]:[\\/][^\s"'`()[\]{}<>,;=]*/gu;
+/**
+ * A quoted Windows path, which may contain spaces; the whole quoted span is replaced so the
+ * portion after the first space does not leak.
+ */
+const WINDOWS_QUOTED_HOST_PATH =
+  /(["'])(?:(?<![\w])[A-Za-z]:[\\/]|(?:\\\\\?[\\/]|\/\/\?\/)[A-Za-z]:[\\/]|\\\\[^\\/\s"'`()[\]{}<>,;:=]+[\\/])[^"']*\1/gu;
+/**
+ * An unquoted Windows path that contains a space inside a directory segment
+ * (`Alice Smith\`), matched to the end of the line so the tail after the space is scrubbed.
+ * Requires a separator after the space so ordinary prose following a space-free path
+ * (`file.txt please`) is left intact.
+ */
+const WINDOWS_SPACED_HOST_PATH =
+  /(?:(?<![\w])[A-Za-z]:[\\/]|(?:\\\\\?[\\/]|\/\/\?\/)[A-Za-z]:[\\/]|\\\\[^\\/\s"'`()[\]{}<>,;:=]+[\\/])[^\r\n"']*[ \t][^\r\n"'\\/]*[\\/][^\r\n"']*$/gu;
 export const HOST_PATH_PLACEHOLDER = '<本机路径>';
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
 
 /**
  * Map the real workspace directory to the container's `/workspace` and scrub any other
- * host absolute path (e.g. `/Volumes/...`, `/tmp/...`, including `file:///…` URLs) to
- * `<本机路径>`.
+ * host absolute path (e.g. `/Volumes/...`, `/tmp/...`, `C:\Users\...`, `file:///…` URLs) to
+ * `<本机路径>`. On Windows the workspace match, and both slash directions, are
+ * case-insensitive.
  */
-export function scrubHostPaths(text: string, workspaceDir?: string): string {
+export function scrubHostPaths(
+  text: string,
+  workspaceDir?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   if (text === '') return text;
+  const isWindows = platform === 'win32';
   let out = text;
   if (workspaceDir !== undefined && workspaceDir !== '' && workspaceDir !== '/workspace') {
-    const normalized = workspaceDir.replace(/\/+$/u, '');
+    const normalized = workspaceDir.replace(/[\\/]+$/u, '');
     if (normalized !== '' && normalized !== '/workspace') {
-      out = out.split(normalized).join('/workspace');
+      // Accept either separator so `C:\ws\out` and `C:/ws/out` both map, and match the
+      // workspace path even when a Windows user typed a different drive-letter case.
+      const parts = normalized.split(/[\\/]+/u).filter((segment) => segment !== '');
+      const sepAware =
+        (normalized.startsWith('/') ? '/' : '') +
+        parts.map((segment) => escapeRegExp(segment)).join('[\\\\/]+');
+      try {
+        out = out.replace(new RegExp(sepAware, isWindows ? 'giu' : 'gu'), '/workspace');
+      } catch {
+        out = out.split(normalized).join('/workspace');
+      }
     }
   }
   out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
+  out = out.replace(WINDOWS_QUOTED_HOST_PATH, (_match, quote: string) => `${quote}${HOST_PATH_PLACEHOLDER}${quote}`);
+  out = out.replace(WINDOWS_SPACED_HOST_PATH, HOST_PATH_PLACEHOLDER);
+  out = out.replace(WINDOWS_EXTENDED_HOST_PATH, HOST_PATH_PLACEHOLDER);
+  out = out.replace(WINDOWS_HOST_PATH, HOST_PATH_PLACEHOLDER);
   return out.replace(HOST_ABSOLUTE_PATH, HOST_PATH_PLACEHOLDER);
 }
 
 function scrubFailureText(text: string, workspaceDir: string): string {
   return scrubHostPaths(scrubPatterns(text), workspaceDir);
+}
+
+/**
+ * True when a line read from stdin is the local `{"type":"abort"}` control message.
+ *
+ * Parsing JSON means the shell/line noise or an unrelated line can never abort a run; an
+ * empty or malformed line simply returns false.
+ */
+export function isAbortControlLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed === '') return false;
+  try {
+    const parsed = JSON.parse(trimmed) as { type?: unknown };
+    return typeof parsed === 'object' && parsed !== null && parsed.type === 'abort';
+  } catch {
+    return false;
+  }
+}
+
+/** A ref'd timeout used only to bound shutdown steps; `process.exit()` clears it anyway. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, ms);
+  });
+}
+
+/**
+ * Listen for a local stdin `{"type":"abort"}` line and invoke `onAbort` once.
+ *
+ * This is opt-in via `SECONDLOOP_STDIN_CONTROL=1`; without it the process never reads stdin.
+ * A closed stdin, an EOF, or any non-abort line is ignored — it must not throw or keep the
+ * container alive. The listener is `unref`'d so a normal successful run still exits on its
+ * own even while stdin remains open.
+ */
+function attachStdinAbort(onAbort: () => void): void {
+  const stdin = process.stdin;
+  if (stdin === undefined || stdin.isTTY === true) return;
+  let buffer = '';
+  const onData = (chunk: string): void => {
+    buffer += chunk;
+    let newline = buffer.indexOf('\n');
+    while (newline !== -1) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      newline = buffer.indexOf('\n');
+      if (isAbortControlLine(line)) {
+        stdin.removeListener('data', onData);
+        try {
+          stdin.pause();
+        } catch {
+          // Ignore an already-closed stream.
+        }
+        onAbort();
+        return;
+      }
+    }
+  };
+  stdin.setEncoding('utf8');
+  stdin.on('data', onData);
+  stdin.on('error', () => undefined);
+  stdin.on('end', () => undefined);
+  stdin.unref?.();
 }
 
 /**
@@ -309,6 +423,7 @@ async function main(): Promise<void> {
         proxyUrl: LLM_PROXY_URL,
         token: LLM_PROXY_TOKEN,
         modelRef: IMAGE_MODEL_REF,
+        workspaceDir: WORKSPACE_DIR,
         outputDir: join(WORKSPACE_DIR, 'output'),
         // Issue #33: resolve `referenceAssetNames` against the prefetched shared assets so a
         // generation can reference an uploaded brand logo / style board instead of guessing.
@@ -363,10 +478,18 @@ async function main(): Promise<void> {
     emitted = true;
     process.stdout.write(JSON.stringify(payload));
   };
-  const onStopSignal = (signal: NodeJS.Signals): void => {
+  // A graceful stop (SIGTERM from `abortJob`, SIGINT, or a local stdin abort) first kills and
+  // awaits every in-flight `run_skill_script` process tree, then prints the metrics JSON and
+  // exits. Without the await, `process.exit()` would orphan script grandchildren (notably on
+  // Windows, where the tree is not a POSIX process group).
+  let stopping = false;
+  const shutdown = async (reason: string): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    await Promise.race([killAllActiveScripts(), delay(10_000)]).catch(() => undefined);
     emitOnce(
       buildFailurePayload(
-        new Error(`terminated by ${signal}`),
+        new Error(`terminated by ${reason}`),
         harness,
         harness.processSummarySnapshot(),
       ),
@@ -374,11 +497,21 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     // Best-effort: drain queued agent events, but never let a dead transport keep the
     // process — and therefore its concurrency slot and memory — alive.
-    void agentEventReporter?.close().catch(() => undefined).finally(() => process.exit());
-    setTimeout(() => process.exit(), 250).unref?.();
+    const closed =
+      agentEventReporter === undefined
+        ? Promise.resolve()
+        : agentEventReporter.close().catch(() => undefined);
+    await Promise.race([closed, delay(250)]).catch(() => undefined);
+    process.exit();
+  };
+  const onStopSignal = (signal: NodeJS.Signals): void => {
+    void shutdown(signal);
   };
   process.once('SIGTERM', onStopSignal);
   process.once('SIGINT', onStopSignal);
+  // Local stdin abort channel: only ever acts on a real `{"type":"abort"}` line and is a
+  // no-op (and non-blocking) for a TTY, EOF, closed stdin or any other line.
+  attachStdinAbort(() => onStopSignal('SIGTERM'));
 
   let scratch: string | undefined;
   try {
@@ -527,12 +660,52 @@ function scrubPathsDeep<T>(value: T, workspaceDir: string): T {
   return value;
 }
 
+/** Canonicalise a path with `realpath`, falling back to `resolve` when it does not exist. */
+async function canonicalPath(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * Whether this module was launched as the process entrypoint.
+ *
+ * `import.meta.url` and `process.argv[1]` can disagree when the entry is reached through a
+ * symlink (macOS `/tmp` → `/private/tmp`) or a differently-cased Windows drive. Comparing
+ * the raw strings made the guard return false, so the harness silently exited 0 without
+ * running. Both sides are canonicalised with `realpath` (or `resolve` if that fails) and
+ * compared case-insensitively on Windows.
+ */
+export async function isEntrypoint(
+  metaUrl: string,
+  argvPath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (argvPath === undefined) return false;
+  let entryPath: string;
+  try {
+    entryPath = fileURLToPath(metaUrl);
+  } catch {
+    return false;
+  }
+  const [entry, argv] = await Promise.all([canonicalPath(entryPath), canonicalPath(argvPath)]);
+  return platform === 'win32' ? entry.toLowerCase() === argv.toLowerCase() : entry === argv;
+}
+
 // Only run when executed as the container entrypoint. Guarding this lets the error-path
-// helper above be imported by the test suite without spawning a real job.
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stdout.write(JSON.stringify({ ok: false, error: message }));
-    process.exitCode = 1;
-  });
+// helper above be imported by the test suite without spawning a real job. Extra CLI arguments
+// (for example the host `ProcessRegistry` identity marker `--<nonce>=<nonce>`) are
+// intentionally ignored: main only looks at `process.argv[1]` for entrypoint detection.
+if (process.argv[1] !== undefined) {
+  void (async () => {
+    if (!(await isEntrypoint(import.meta.url, process.argv[1]))) return;
+    void main().catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      // Startup/fatal errors must not leak host absolute paths either.
+      process.stdout.write(JSON.stringify({ ok: false, error: scrubFailureText(message, WORKSPACE_DIR) }));
+      process.exitCode = 1;
+    });
+  })();
 }

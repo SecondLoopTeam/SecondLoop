@@ -33,6 +33,7 @@ import type {
 } from '@secondloop/core';
 import {
   createDockerEngine,
+  createLocalSkillSelfTest,
   createSelfhostSkillSelfTest,
   type SelfhostSkillSelfTestOptions,
   type SkillSelfTestResult,
@@ -201,6 +202,12 @@ export interface SkillEvolutionGateOptions {
   knownOneTimeValues?: string[];
   /** Inject the container self-test runner (tests / custom wiring). */
   selfTestRunner?: SkillSelfTestRunner;
+  /**
+   * Optional sandbox backend whose already-wired `skillSelfTest` should be reused before
+   * constructing a fresh runner (Issue #182). Lets the local-process sandbox share its
+   * self-test capability instead of rebuilding one per gate evaluation.
+   */
+  sandbox?: { skillSelfTest?: SkillSelfTestRunner };
   /** Server deps used to resolve gateway/socket/image config and (for apply) storage. */
   deps?: Dependencies;
   /** Reuse an already-computed passing gate result to avoid a second container boot. */
@@ -1224,10 +1231,33 @@ export function defaultSelfTestRunner(
   ) => SkillSelfTestRunner = createSelfhostSkillSelfTest,
 ): SkillSelfTestRunner {
   const config = opts.deps?.config;
+
+  // 1. Reuse an already-wired self-test runner (an injected `opts.sandbox` or the server
+  //    deps' sandbox). Both are optional shape-wise so `deps.ts` needs no change.
+  const injected =
+    opts.sandbox?.skillSelfTest ??
+    (opts.deps?.sandbox as { skillSelfTest?: SkillSelfTestRunner } | undefined)?.skillSelfTest;
+  if (injected !== undefined) return injected;
+
+  const validateSkillMarkdown = (markdown: string, filePath: string): void => {
+    parseSkillManifest(markdown, filePath);
+  };
+
+  // 2. Local-process (desktop) mode: build the no-Docker runner directly. Critically, never
+  //    instantiate a DockerEngine — a desktop install has no daemon.
+  if (config?.modules?.sandbox?.adapter === 'local-process') {
+    return createLocalSkillSelfTest({
+      validateSkillMarkdown,
+      ...(config?.workdirRoot === undefined ? {} : { workdirRoot: config.workdirRoot }),
+    });
+  }
+
+  // 3. Explicit Docker / unset: the throwaway `--network none` container runner. Kept until
+  //    Issue #187 removes the Docker adapter.
   const socketPath =
     config?.dockerSocketPath ?? process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock';
   const image =
-    config?.sandboxImage ?? process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop-sandbox:dev';
+    config?.sandboxImage ?? process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop/sandbox:dev';
   const limits =
     config !== undefined
       ? {
@@ -1242,9 +1272,7 @@ export function defaultSelfTestRunner(
     image,
     ...(limits === undefined ? {} : { limits }),
     timeoutMs: SKILL_EVOLVE_SELF_TEST_TIMEOUT_MS,
-    validateSkillMarkdown: (markdown, filePath) => {
-      parseSkillManifest(markdown, filePath);
-    },
+    validateSkillMarkdown,
   });
 }
 
