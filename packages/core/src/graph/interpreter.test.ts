@@ -1176,8 +1176,12 @@ describe('GraphInterpreter lifecycle idempotency', () => {
     // ... but re-emitted no queued/started pair.
     expect(eventBus.events.filter((event) => event.kind === 'node_queued')).toHaveLength(0);
     expect(eventBus.events.filter((event) => event.kind === 'node_started')).toHaveLength(0);
-    // Non-lifecycle kinds still flow, so the run's terminal state is not silently lost.
-    expect(eventBus.events.some((event) => event.kind === 'artifact_ready')).toBe(true);
+    // Issue #191 [P0] S10: `artifact_ready` is now once-only per (node, attempt) too — a replay
+    // must not republish the terminal event the durable log already holds, so its identity stays
+    // stable and a missing one can be re-sent idempotently. The terminal state is not lost: it is
+    // still in the durable event log and in the first pass's result below.
+    expect(eventBus.events.filter((event) => event.kind === 'artifact_ready')).toHaveLength(0);
+    expect(first.artifactsByNode.size).toBeGreaterThan(0);
   });
 
   it('skips a duplicate emit without consuming a seq, so the log stays contiguous', async () => {

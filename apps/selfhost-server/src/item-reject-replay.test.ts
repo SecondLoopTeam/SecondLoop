@@ -20,7 +20,61 @@ import { GraphInterpreter } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
 import type { Inngest } from 'inngest';
 import { createSelfhostDurableRunner } from '@secondloop/adapters-selfhost';
+import { artifacts, runs } from '@secondloop/db/schema';
 import { replayAttemptState } from './run-function.js';
+
+/**
+ * A transaction-aware in-memory stand-in for the durable runner's DB, enough to drive
+ * `sendHumanSignal` end-to-end here (the real PGlite boundary coverage lives in the adapter
+ * test `artifact-invalidation-pglite.test.ts`). `select` resolves a trusted run workspace and
+ * an owning artifact row so a reject can bind an exact artifact id.
+ */
+function fakeApprovalDb(opts?: { workspaceId?: string; artifactId?: string }): {
+  db: RepositoryDb;
+  inserted: Array<Record<string, unknown>>;
+  updated: Array<Record<string, unknown>>;
+} {
+  const inserted: Array<Record<string, unknown>> = [];
+  const updated: Array<Record<string, unknown>> = [];
+  const make = () => {
+    const select = (_cols: unknown) => ({
+      from: (table: unknown) => ({
+        where: (_cond: unknown) => ({
+          limit: async () => {
+            if (table === runs) return [{ workspaceId: opts?.workspaceId ?? 'ws' }];
+            if (table === artifacts) return opts?.artifactId ? [{ id: opts.artifactId }] : [];
+            return [];
+          },
+          orderBy: async (_dir: unknown) => [] as Array<Record<string, unknown>>,
+        }),
+      }),
+    });
+    const insert = (_table: unknown) => ({
+      values: (values: Record<string, unknown>) => ({
+        onConflictDoNothing: () => ({
+          returning: async () => {
+            inserted.push(values);
+            return [{ idempotencyKey: 'k' }];
+          },
+        }),
+      }),
+    });
+    const update = (_table: unknown) => ({
+      set: (values: Record<string, unknown>) => ({
+        where: async () => {
+          updated.push(values);
+        },
+      }),
+    });
+    return { select, insert, update };
+  };
+  const exec = make();
+  const db = {
+    ...exec,
+    transaction: async (cb: (tx: typeof exec) => Promise<unknown>) => cb(exec),
+  };
+  return { db: db as unknown as RepositoryDb, inserted, updated };
+}
 
 /**
  * Issue #52 stage B review 复审 #3: a per-item rejection must fold its correction exactly once.
@@ -175,19 +229,7 @@ async function rejectionRow(params: {
   itemKey: string;
   instruction: string;
 }): Promise<{ nodeId: string; itemKey: string; attempt: number; decision: string; revisionInstruction: string | null }> {
-  const written: Array<Record<string, unknown>> = [];
-  const db = {
-    insert: () => ({
-      values: (values: Record<string, unknown>) => ({
-        onConflictDoNothing: () => ({
-          returning: async () => {
-            written.push(values);
-            return [{ idempotencyKey: 'k' }];
-          },
-        }),
-      }),
-    }),
-  } as unknown as RepositoryDb;
+  const { db, inserted } = fakeApprovalDb({ workspaceId: 'ws', artifactId: `artifact-a-draft-${params.itemKey}` });
   const runner = createSelfhostDurableRunner({
     db,
     eventSink: { send: async () => undefined },
@@ -204,8 +246,8 @@ async function rejectionRow(params: {
     },
     params.itemKey,
   );
-  expect(written).toHaveLength(1);
-  const row = written[0] as Record<string, unknown>;
+  expect(inserted).toHaveLength(1);
+  const row = inserted[0] as Record<string, unknown>;
   return {
     nodeId: row['nodeId'] as string,
     itemKey: row['itemKey'] as string,
@@ -308,80 +350,5 @@ describe('item rejection folds its correction once across replay passes (review 
     expect(retry3?.instructions).toEqual(['shorter']);
     // Same correction, same attempt → same input hash, so the retry's identity is stable.
     expect(retry3?.inputHash).toBe(retry2?.inputHash);
-  });
-});
-
-/**
- * Issue #191 [P0] F01: a rejection must invalidate the artifact row (set `invalidated=true`)
- * in the SAME write as the approval row, so a later run cannot reuse the rejected bytes —
- * while the row itself is kept (no delete) so its preview/download never 404s.
- */
-describe('Issue #191 F01: rejecting invalidates the artifact cache row in place', () => {
-  it('issues an invalidation UPDATE (not a delete) for a reject decision', async () => {
-    const inserted: Array<Record<string, unknown>> = [];
-    const updates: Array<{ values: Record<string, unknown> }> = [];
-    const db = {
-      insert: () => ({
-        values: (values: Record<string, unknown>) => ({
-          onConflictDoNothing: () => ({
-            returning: async () => {
-              inserted.push(values);
-              return [{ idempotencyKey: 'k' }];
-            },
-          }),
-        }),
-      }),
-      update: () => ({
-        set: (values: Record<string, unknown>) => ({
-          where: async () => {
-            updates.push({ values });
-          },
-        }),
-      }),
-    } as unknown as RepositoryDb;
-    const runner = createSelfhostDurableRunner({
-      db,
-      eventSink: { send: async () => undefined },
-    }).runner;
-
-    await runner.sendHumanSignal('run-f01', 'a-out', 1, {
-      decision: 'reject',
-      actorId: 'op',
-      idempotencyKey: 'k-f01',
-    });
-
-    expect(inserted).toHaveLength(1);
-    expect(inserted[0]).toMatchObject({ runId: 'run-f01', nodeId: 'a-out', decision: 'reject' });
-    // The reject marks the cache row invalidated so it can never be reused as免审 bytes.
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.values).toMatchObject({ invalidated: true });
-  });
-
-  it('does not invalidate on an approve decision', async () => {
-    const updates: Array<Record<string, unknown>> = [];
-    const db = {
-      insert: () => ({
-        values: () => ({
-          onConflictDoNothing: () => ({ returning: async () => [{ idempotencyKey: 'k' }] }),
-        }),
-      }),
-      update: () => ({
-        set: (values: Record<string, unknown>) => ({
-          where: async () => {
-            updates.push(values);
-          },
-        }),
-      }),
-    } as unknown as RepositoryDb;
-    const runner = createSelfhostDurableRunner({
-      db,
-      eventSink: { send: async () => undefined },
-    }).runner;
-    await runner.sendHumanSignal('run-f01', 'a-out', 1, {
-      decision: 'approve',
-      actorId: 'op',
-      idempotencyKey: 'k-approve',
-    });
-    expect(updates).toHaveLength(0);
   });
 });

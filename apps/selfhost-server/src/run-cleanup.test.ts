@@ -65,6 +65,7 @@ const DDL = [
     "item_key" text DEFAULT '' NOT NULL,
     "items" jsonb,
     "partial" boolean DEFAULT false NOT NULL,
+    "invalidated" boolean DEFAULT false NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   `CREATE TABLE "sandbox_results" (
@@ -76,7 +77,7 @@ const DDL = [
   `CREATE TABLE "approvals" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "attempt" integer NOT NULL,
     "decision" text NOT NULL, "selected_branch_node_id" text, "annotations" text,
-    "revision_instruction" text, "actor_id" text NOT NULL, "idempotency_key" text NOT NULL,
+    "revision_instruction" text, "actor_id" text NOT NULL, "idempotency_key" text NOT NULL, "artifact_id" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT "approvals_pk" PRIMARY KEY ("run_id", "node_id", "attempt")
   )`,

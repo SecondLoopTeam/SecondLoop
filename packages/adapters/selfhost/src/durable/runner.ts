@@ -19,8 +19,8 @@ import {
   type RunMcpSnapshotServer,
   type RunMcpSnapshotV1,
 } from '@secondloop/core';
-import { approvals, artifacts, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
-import { and, eq, sql } from 'drizzle-orm';
+import { approvals, artifacts, canvasEvents, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { RepositoryDb } from '@secondloop/db';
 import {
   APPROVAL_SUBMITTED_EVENT,
@@ -379,18 +379,6 @@ export function createSelfhostDurableRunner(
       itemKey?: string,
     ): Promise<void> {
       const approvalKey = itemKey ?? '';
-      const approvalValues = {
-        runId,
-        nodeId,
-        itemKey: approvalKey,
-        attempt,
-        decision: decision.decision,
-        selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
-        annotations: decision.annotations ?? null,
-        revisionInstruction: decision.revisionInstruction ?? null,
-        actorId: decision.actorId,
-        idempotencyKey: decision.idempotencyKey,
-      };
       const event: WorkflowEvent = {
         id: `approval:${decision.idempotencyKey}`,
         name: APPROVAL_SUBMITTED_EVENT,
@@ -412,50 +400,102 @@ export function createSelfhostDurableRunner(
         }),
       };
 
-      let inserted = false;
-      // Issue #191 [P0] F01: a rejected artifact must never be reused from cache. Mark the
-      // artifact row invalidated in the SAME transaction as the approval row, so a crash right
-      // after the approval commits can never leave a rejected row still cacheable. The row is
-      // kept (not deleted) so its preview/download never 404s. Matching on (node, item, attempt)
-      // — not run — is deliberate: a borrowed cross-run row belongs to the source run, yet the
-      // rejection that poisons it is recorded against the borrowing run; over-invalidating is
-      // fail-closed (it only forces a re-run, never leaks rejected bytes).
-      const invalidateIfReject = async (executor: {
-        update?: RepositoryDb['update'];
-      }): Promise<void> => {
-        if (decision.decision !== 'reject') return;
-        if (typeof executor.update !== 'function') return;
-        await executor.update(artifacts).set({ invalidated: true }).where(
-          and(
-            eq(artifacts.nodeId, nodeId),
-            eq(artifacts.itemKey, approvalKey),
-            eq(artifacts.attempt, attempt),
-          ),
-        );
+      // Issue #191 [P0] S1/S2/S7: resolve the EXACT artifact this decision is about, inside the
+      // trusted run's own workspace, never a value supplied by the request. The previous broad
+      // `UPDATE artifacts WHERE node_id=? AND item_key=? AND attempt=?` had no workspace/run/id
+      // scope, so rejecting on one workspace rewrote every identically-named node on every other
+      // workspace (S1), and could not bind a borrowed cross-run artifact's actual source version
+      // (S2). Returns null when nothing can be bound → the caller fails closed rather than
+      // silently skipping (no fall back to a wide match).
+      const resolveArtifactId = async (executor: RepositoryDb): Promise<string | null> => {
+        const runRows = await executor
+          .select({ workspaceId: runs.workspaceId })
+          .from(runs)
+          .where(eq(runs.id, runId))
+          .limit(1);
+        const workspaceId = runRows[0]?.workspaceId;
+        if (workspaceId === undefined) return null;
+        // 1) A row this run owns for exactly (node, item, attempt).
+        const direct = await executor
+          .select({ id: artifacts.id })
+          .from(artifacts)
+          .where(
+            and(
+              eq(artifacts.workspaceId, workspaceId),
+              eq(artifacts.runId, runId),
+              eq(artifacts.nodeId, nodeId),
+              eq(artifacts.itemKey, approvalKey),
+              eq(artifacts.attempt, attempt),
+            ),
+          )
+          .limit(1);
+        if (direct[0] !== undefined) return direct[0].id;
+        // 2) A borrowed artifact: this run published an `artifact_ready` / `checkpoint_waiting`
+        //    event whose payload names the source artifact id. Use the newest such event for the
+        //    node/item (the version currently displayed and being rejected).
+        const evRows = await executor
+          .select({ kind: canvasEvents.kind, payload: canvasEvents.payload })
+          .from(canvasEvents)
+          .where(
+            and(
+              eq(canvasEvents.runId, runId),
+              eq(canvasEvents.nodeId, nodeId),
+              ...(approvalKey === '' ? [] : [eq(canvasEvents.itemKey, approvalKey)]),
+            ),
+          )
+          .orderBy(desc(canvasEvents.seq));
+        for (const row of evRows) {
+          if (row.kind !== 'artifact_ready' && row.kind !== 'checkpoint_waiting') continue;
+          const payload = row.payload as Record<string, unknown> | null;
+          const id = payload?.['artifactId'];
+          if (typeof id === 'string' && id !== '') return id;
+        }
+        return null;
       };
-      if (enqueueEventInTx !== undefined) {
-        await db.transaction(async (tx) => {
-          const rows = await tx
-            .insert(approvals)
-            .values(approvalValues)
-            .onConflictDoNothing()
-            .returning({ idempotencyKey: approvals.idempotencyKey });
-          inserted = rows.length > 0;
-          if (inserted) {
-            await invalidateIfReject(tx);
-            await enqueueEventInTx(tx, event);
+
+      let inserted = false;
+      // The approval row and (for a reject) the artifact invalidation commit in ONE transaction:
+      // a crash can never leave a stored reject whose artifact stays cacheable. The invalidation
+      // is monotonic (true never flips back) and scoped to the exact id + trusted workspace, so a
+      // rejected row's historical identity survives for preview/download while never being reused.
+      await db.transaction(async (tx) => {
+        let artifactId: string | null = null;
+        if (decision.decision === 'reject') {
+          artifactId = await resolveArtifactId(tx);
+          if (artifactId === null) {
+            // Fail closed: an unresolvable reject must not be silently accepted, and must never
+            // fall back to a broad UPDATE. Throwing rolls the approval row back with it.
+            throw new Error(
+              `cannot bind reject to an artifact (run=${runId} node=${nodeId} item=${approvalKey} attempt=${attempt})`,
+            );
           }
-        });
-      } else {
-        inserted = await insertOnce(() =>
-          db
-            .insert(approvals)
-            .values(approvalValues)
-            .onConflictDoNothing()
-            .returning({ idempotencyKey: approvals.idempotencyKey }),
-        );
-        if (inserted) await invalidateIfReject(db);
-      }
+        }
+        const approvalValues = {
+          runId,
+          nodeId,
+          itemKey: approvalKey,
+          attempt,
+          decision: decision.decision,
+          selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
+          annotations: decision.annotations ?? null,
+          revisionInstruction: decision.revisionInstruction ?? null,
+          actorId: decision.actorId,
+          idempotencyKey: decision.idempotencyKey,
+          artifactId,
+        };
+        const rows = await tx
+          .insert(approvals)
+          .values(approvalValues)
+          .onConflictDoNothing()
+          .returning({ idempotencyKey: approvals.idempotencyKey });
+        inserted = rows.length > 0;
+        if (inserted && artifactId !== null) {
+          await tx.update(artifacts).set({ invalidated: true }).where(eq(artifacts.id, artifactId));
+        }
+        if (inserted && enqueueEventInTx !== undefined) {
+          await enqueueEventInTx(tx, event);
+        }
+      });
 
       if (!inserted) {
         // The row's primary key — not the retry request's freshly generated key — identifies
@@ -474,6 +514,15 @@ export function createSelfhostDurableRunner(
           .limit(1);
         const existing = existingRows[0];
         if (existing === undefined) return;
+        // A stored reject must have its bound artifact invalidated. Re-applying it here heals a
+        // pre-atomic row (written before this change) and is idempotent; it never revives bytes
+        // because invalidation is monotonic.
+        if (existing.decision === 'reject' && existing.artifactId != null) {
+          await db
+            .update(artifacts)
+            .set({ invalidated: true })
+            .where(eq(artifacts.id, existing.artifactId));
+        }
         const recoveryEvent = approvalEventFromRow(existing);
         const stored = await storedEvent(recoveryEvent.id ?? '');
         if (stored !== undefined && stored.dispatchedAt !== null) return;

@@ -3495,3 +3495,228 @@ describe('Issue #191 F03: mixed graph gates downstream fanout on whole-step appr
     expect(fanCalls.length).toBeGreaterThan(0);
   });
 });
+
+/**
+ * Issue #191 [P0] S3: a live whole-step list whose `artifact_ready` publish is slow must not let
+ * a concurrently-completing sibling release the downstream element fan-out before approval. This
+ * reproduces the reviewer's measured 80ms-publish / 20ms-sibling race.
+ */
+describe('Issue #191 S3: live whole-step publish cannot let a sibling release downstream', () => {
+  function liveGraph(): GraphIR {
+    const nodes: GraphNode[] = [
+      artifactNode('a-src', JSON_LIST),
+      stepNode('s-collect', { inputs: [port('src', JSON_LIST)], outputs: [port('list', JSON_LIST)] }),
+      { ...artifactNode('a-list', JSON_LIST), requiresApproval: true } as GraphNode,
+      stepNode('s-other', { inputs: [port('src', JSON_LIST)], outputs: [port('out', JSON_LIST)] }),
+      artifactNode('a-other', JSON_LIST),
+      stepNode('s-fan', { inputs: [port('item', JSON_SINGLE)], outputs: [port('out', JSON_LIST)] }),
+      artifactNode('a-out', JSON_LIST),
+    ];
+    const edges: BipartiteEdge[] = [
+      { id: 'e-src-collect', source: 'a-src', target: 's-collect', direction: 'artifact_to_step', slot: 'src', kind: 'data' },
+      { id: 'e-collect-list', source: 's-collect', target: 'a-list', direction: 'step_to_artifact', slot: 'list', kind: 'data' },
+      { id: 'e-src-other', source: 'a-src', target: 's-other', direction: 'artifact_to_step', slot: 'src', kind: 'data' },
+      { id: 'e-other-out', source: 's-other', target: 'a-other', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-list-fan', source: 'a-list', target: 's-fan', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e-fan-out', source: 's-fan', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ];
+    return { graphId: 'g-s3', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+  }
+
+  it('keeps the fan-out at zero while the gated list is still publishing', async () => {
+    const repo = createItemRepo();
+    const baseBus = createEventBus();
+    // Delay the gated list's `artifact_ready` publish to force a scheduler turn mid-publish.
+    const slowBus: EventBusPort & { events: CanvasStreamEvent[] } = {
+      events: baseBus.events,
+      async publish(runId, event) {
+        if (event.kind === 'artifact_ready' && event.nodeId === 'a-list') {
+          await new Promise((resolve) => setTimeout(resolve, 80));
+        }
+        return baseBus.publish(runId, event);
+      },
+      replayAfterSeq: baseBus.replayAfterSeq,
+      subscribe: baseBus.subscribe,
+    };
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: slowBus,
+      repository: repo,
+      recordArtifact: async (artifact) => {
+        repo.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = liveGraph();
+    const src = listArtifact('a-src', ['e1', 'e2']);
+    let releaseApproval!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseApproval = resolve;
+    });
+    let approvalStarted = false;
+    const fanCalls: string[] = [];
+
+    const runPromise = interpreter.run({
+      runId: 'run-s3',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map<string, ArtifactEnvelope>([['a-src', src]]),
+      itemConcurrency: 4,
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        if (id === 's-fan') {
+          fanCalls.push(context.itemKey ?? '');
+          return { status: 'succeeded', artifact: itemEnvelope('a-out', context.itemKey ?? '', context.planned.inputHash) };
+        }
+        if (id === 's-other') {
+          // Independent sibling that finishes quickly, waking the scheduler mid-publish.
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return { status: 'succeeded', artifact: { ...listArtifact('a-other', ['x'], context.planned.inputHash) } };
+        }
+        // s-collect
+        return { status: 'succeeded', artifact: { ...listArtifact('a-list', ['e1', 'e2'], context.planned.inputHash), runId: 'run-s3' } };
+      },
+      requestApproval: async (request) => {
+        if (request.nodeId === 'a-list') {
+          approvalStarted = true;
+          await gate;
+        }
+        return { decision: 'approve', actorId: 'op', idempotencyKey: `approve:${request.nodeId}` };
+      },
+    });
+
+    await waitFor(() => approvalStarted, 3000);
+    // While the gated list is publishing/parked, give the scheduler several turns.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(fanCalls).toHaveLength(0);
+
+    releaseApproval();
+    const result = await runPromise;
+    expect(result.status).toBe('succeeded');
+    expect(fanCalls.length).toBeGreaterThan(0);
+  }, 10_000);
+});
+
+/**
+ * Issue #191 [P1] S8: a per-item approval must NOT pollute the whole-step gate. After the items of
+ * `a-mid` are approved, the downstream WHOLE-step `s-b` must run and produce `a-out` — not be
+ * skipped with a false success.
+ */
+describe('Issue #191 S8: per-item approval does not gate the whole-step consumer', () => {
+  function perItemToWholeGraph(): GraphIR {
+    const nodes: GraphNode[] = [
+      artifactNode('a-src', JSON_LIST),
+      stepNode('s-a', { inputs: [port('item', JSON_SINGLE)], outputs: [port('out', JSON_LIST)] }),
+      { ...artifactNode('a-mid', JSON_LIST), requiresApproval: true } as GraphNode,
+      stepNode('s-b', { inputs: [port('src', JSON_LIST)], outputs: [port('out', JSON_LIST)] }),
+      artifactNode('a-out', JSON_LIST),
+    ];
+    const edges: BipartiteEdge[] = [
+      { id: 'e-src-a', source: 'a-src', target: 's-a', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e-a-mid', source: 's-a', target: 'a-mid', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-mid-b', source: 'a-mid', target: 's-b', direction: 'artifact_to_step', slot: 'src', kind: 'data' },
+      { id: 'e-b-out', source: 's-b', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ];
+    return { graphId: 'g-s8', version: 1, nodes, edges, blackboardSchemaVersion: 1 };
+  }
+
+  it('runs the whole-step consumer after the per-item producer is approved', async () => {
+    const repo = createItemRepo();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: createEventBus(),
+      repository: repo,
+      recordArtifact: async (artifact) => {
+        repo.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = perItemToWholeGraph();
+    const src = listArtifact('a-src', ['e1', 'e2']);
+    const calls: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-s8',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map<string, ArtifactEnvelope>([['a-src', src]]),
+      itemConcurrency: 2,
+      executeNode: async (context) => {
+        const id = context.planned.node.id;
+        calls.push(`${id}#${context.itemKey ?? ''}`);
+        if (id === 's-b') {
+          return { status: 'succeeded', artifact: { ...listArtifact('a-out', ['e1', 'e2'], context.planned.inputHash) } };
+        }
+        return { status: 'succeeded', artifact: itemEnvelope('a-mid', context.itemKey ?? '', context.planned.inputHash) };
+      },
+      requestApproval: async (request) => ({
+        decision: 'approve',
+        actorId: 'op',
+        idempotencyKey: `approve:${request.itemKey ?? ''}`,
+      }),
+    });
+    expect(result.status).toBe('succeeded');
+    expect(calls.some((c) => c === 's-b#')).toBe(true);
+    expect(result.artifactsByNode.get('a-out')).toBeDefined();
+  }, 10_000);
+});
+
+/**
+ * Issue #191 [P1] S10: a per-item replay that crashed after recording `awaiting_approval` (or after
+ * writing the artifact) but before publishing its events re-publishes the MISSING `artifact_ready`
+ * and `checkpoint_waiting` idempotently, using THIS run's attempt.
+ */
+describe('Issue #191 S10: parked per-item replay heals missing ready/waiting events', () => {
+  it('re-emits artifact_ready and checkpoint_waiting for a parked item', async () => {
+    const graph = withApprovalOn(singleStepGraph(), 'a-mid');
+    const source = listArtifact('a-src', ['e1']);
+    const repo = createItemRepo();
+    // Crash window: awaiting_approval recorded, but neither event reached the durable log
+    // (alreadyEmitted is empty), and no run has re-run the item yet.
+    repo.items.set('s-a#e1#1', {
+      runId: 'run-s10',
+      nodeId: 's-a',
+      itemKey: 'e1',
+      lineageId: null,
+      attempt: 1,
+      state: 'awaiting_approval',
+      variantHash: null,
+      inputHash: 'h-s10',
+      error: null,
+    });
+    const bus = createEventBus();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: bus,
+      repository: repo,
+      recordArtifact: async (artifact) => {
+        repo.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const result = await interpreter.run({
+      runId: 'run-s10',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map<string, ArtifactEnvelope>([
+        ['a-src', source],
+        ['a-mid#e1', itemEnvelope('a-mid', 'e1', 'h-s10')],
+      ]),
+      alreadyEmitted: new Set<string>(),
+      executeNode: async () => {
+        throw new Error('a parked item must not re-execute');
+      },
+      requestApproval: async () => approveDecision('e1'),
+    });
+    expect(result.status).toBe('succeeded');
+    const ready = bus.events.filter(
+      (e) => e.kind === 'artifact_ready' && e.nodeId === 'a-mid' && e.itemKey === 'e1',
+    );
+    const waiting = bus.events.filter(
+      (e) => e.kind === 'checkpoint_waiting' && e.nodeId === 'a-mid' && e.itemKey === 'e1',
+    );
+    expect(ready).toHaveLength(1);
+    expect(waiting).toHaveLength(1);
+    // Attempt is THIS run's (1), never a source row's.
+    expect(ready[0]?.attempt).toBe(1);
+  }, 10_000);
+});

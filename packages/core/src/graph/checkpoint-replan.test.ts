@@ -664,3 +664,139 @@ describe('Issue #191 F04: corrupt branch_select fails closed', () => {
     expect(result.errors.some((entry) => /branch_select/.test(entry.error))).toBe(true);
   });
 });
+
+/**
+ * Issue #191 [P0] S6: a production `requestApproval` that times out (`null`, no decision row)
+ * must NOT be treated as unattended approval — the artifact stays gated and the run fails closed.
+ */
+describe('Issue #191 S6: production approval timeout fails closed', () => {
+  it('does not release the join when a configured requester times out', async () => {
+    const { interpreter } = harness();
+    const { executeNode, ran } = recorder();
+    const result = await interpreter.run({
+      runId: 'run-s6',
+      graph: divergenceGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      approvalTimeoutFailsClosed: true,
+      executeNode,
+      // A real requester whose 7-day durable wait elapsed with nothing on disk returns null.
+      requestApproval: async () => null,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.errors.some((entry) => /timed out|not decided/.test(entry.error))).toBe(true);
+    // The join consumes a-selection; it must never run against unreviewed bytes.
+    expect(ran).not.toContain('s-join');
+  });
+});
+
+/**
+ * Issue #191 [P0] S5: a cross-run, already-approved `branch_select` must carry its chosen branch
+ * so the losing candidate is pruned from the join's upstream (INV-4), never both.
+ */
+describe('Issue #191 S5: cross-run branch_select prunes the loser', () => {
+  it('drops the unselected candidate when a cross-run a-selection is reused', async () => {
+    const { interpreter, repository } = harness();
+    const graph = divergenceGraph();
+    const first = await interpreter.run({
+      runId: 'run-s5-a',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: envelope(context.planned.node.id, context.planned.inputHash),
+      }),
+      requestApproval: async () => ({
+        decision: 'branch_select',
+        selectedBranchNodeId: 'a-variant-a',
+        actorId: 'op',
+        idempotencyKey: 'idem-s5',
+      }),
+    });
+    for (const artifact of first.artifactsByNode.values()) {
+      repository.cache.set(artifact.inputHash, artifact);
+    }
+
+    const { executeNode, upstream } = recorder();
+    const second = await interpreter.run({
+      runId: 'run-s5-b',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      // The host resolves the source run's exact selection for the reused a-selection row.
+      resolveCrossRunBranchSelection: async (_sourceRunId, nodeId) =>
+        nodeId === 'a-selection' ? 'a-variant-a' : undefined,
+      executeNode,
+      requestApproval: async () => null,
+    });
+    expect(second.status).toBe('succeeded');
+    expect(upstream.get('s-join') ?? []).not.toContain('a-variant-b');
+  });
+});
+
+/**
+ * Issue #191 [P0] S4: a manual (operator-edited) version is NOT an approval. When the node
+ * requires approval, the manual version must still pass the checkpoint — never be silently
+ * released just because `source === 'manual'`.
+ */
+describe('Issue #191 S4: a manual seed does not skip the checkpoint', () => {
+  it('requests approval for a manual version instead of releasing it', async () => {
+    const repository = cacheRepository();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: recordingBus(),
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = singleApprovalGraph();
+    const seededEntry = new Map<string, ArtifactEnvelope>([
+      ['a-src', entryArtifact('a-src', 'src-hash')],
+    ]);
+    const first = await interpreter.run({
+      runId: 'run-s4-a',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-s4',
+      seedArtifacts: seededEntry,
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: { ...entryArtifact('a-x', context.planned.inputHash, 'run-s4-a') },
+      }),
+      requestApproval: async () => null,
+    });
+    const ai = first.artifactsByNode.get('a-x');
+    repository.cache.set(ai!.inputHash, ai!);
+
+    // This run carries the operator's manual edit for the same node/hash.
+    const manual: ArtifactEnvelope = {
+      ...entryArtifact('a-x', ai!.inputHash, 'run-s4-b'),
+      artifactId: 'manual-a-x',
+      origin: 'manual',
+    };
+    let approvals = 0;
+    let executed = 0;
+    await interpreter.run({
+      runId: 'run-s4-b',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-s4',
+      seedArtifacts: new Map<string, ArtifactEnvelope>([
+        ['a-src', entryArtifact('a-src', 'src-hash')],
+        ['a-x', manual],
+      ]),
+      executeNode: async () => {
+        executed += 1;
+        throw new Error('a manual cache hit must not re-execute');
+      },
+      requestApproval: async () => {
+        approvals += 1;
+        return { decision: 'approve', actorId: 'op', idempotencyKey: 'idem-s4' };
+      },
+    });
+    expect(approvals).toBeGreaterThanOrEqual(1);
+    expect(executed).toBe(0);
+  });
+});

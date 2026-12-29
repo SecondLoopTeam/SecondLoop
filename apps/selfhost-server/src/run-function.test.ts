@@ -387,13 +387,16 @@ function envelopeOf(nodeId: string, inputHash: string): ArtifactEnvelope {
 }
 
 describe('replayOnceOnlyKeys', () => {
-  it('collects the queued/started keys a run already published', () => {
+  it('collects the queued/started/artifact_ready keys a run already published', () => {
     const keys = replayOnceOnlyKeys([
       { runId: 'r', nodeId: 's1', attempt: 1, seq: 1, ts: 0, kind: 'node_queued', payload: {} },
       { runId: 'r', nodeId: 's1', attempt: 1, seq: 2, ts: 0, kind: 'node_started', payload: {} },
       { runId: 'r', nodeId: 'a1', attempt: 1, seq: 3, ts: 0, kind: 'artifact_ready', payload: {} },
     ]);
-    expect([...keys].sort()).toEqual(['s1:1:node_queued', 's1:1:node_started']);
+    // Issue #191 [P0] S10: `artifact_ready` is now a once-only terminal event per
+    // (node, item, attempt), so a replay re-publishes a missing one idempotently and never
+    // duplicates one the durable log already holds.
+    expect([...keys].sort()).toEqual(['a1:1:artifact_ready', 's1:1:node_queued', 's1:1:node_started']);
   });
 
   it('keys per-item lifecycle events by their item (review P2-1)', () => {

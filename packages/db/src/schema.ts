@@ -196,7 +196,14 @@ export const artifacts = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex('artifacts_cache_idx').on(table.workspaceId, table.inputHash),
+    uniqueIndex('artifacts_cache_idx')
+      .on(table.workspaceId, table.inputHash)
+      // Issue #191 [P0] F01/S1/S2/S7: only *valid* cache entries are unique per
+      // (workspace, input_hash). A rejected row stays invalidated forever (its historical id
+      // keeps resolving for preview/download) and never conflicts with a fresh recompute, so a
+      // legitimate re-execution of the same hash inserts a brand-new valid row (new id) instead
+      // of overwriting the rejected one.
+      .where(sql`${table.invalidated} = false`),
     index('artifacts_run_idx').on(table.runId, table.nodeId),
     index('artifacts_run_node_item_idx').on(table.runId, table.nodeId, table.itemKey),
   ],
@@ -234,6 +241,13 @@ export const approvals = pgTable(
     actorId: text('actor_id').notNull(),
     /** Replaying the same key must not produce a second decision. */
     idempotencyKey: text('idempotency_key').notNull(),
+    /**
+     * Issue #191 [P0] S1/S2: the exact artifact row this decision approved/rejected, bound when
+     * the signal is written. A `reject` invalidates precisely this id (scoped to the trusted
+     * run's workspace) instead of a broad (node, item, attempt) UPDATE that could hit another
+     * workspace's identically-named node. Nullable for legacy rows and non-artifact decisions.
+     */
+    artifactId: text('artifact_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

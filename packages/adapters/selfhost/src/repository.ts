@@ -5,7 +5,7 @@ import type {
   RepositoryPort,
 } from '@secondloop/core';
 import type { NodeExecutionRecord, RepositoryPortFixture, RepositorySeed } from '@secondloop/adapter-tests';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { artifacts, nodeExecutions, runs } from '@secondloop/db/schema';
 // `@secondloop/db`'s package.json exports only "." and "./schema", and "." points at a
 // src/index.ts that does not exist yet, so the CAS implementation is reached relatively.
@@ -94,30 +94,46 @@ export function createSelfhostRepository(
     },
 
     async seedArtifact(workspaceId, artifact): Promise<void> {
+      // Issue #191 [P0] S2/S7: `invalidated` is monotonic. If this exact artifact id was
+      // rejected, a replay of the old write must never resurrect it. Leave the invalidated row
+      // untouched; the retry that legitimately redoes the step gets a fresh id and inserts a
+      // new valid row below.
+      const byId = await db
+        .select({ invalidated: artifacts.invalidated })
+        .from(artifacts)
+        .where(eq(artifacts.id, artifact.artifactId))
+        .limit(1);
+      if (byId[0]?.invalidated === true) return;
+      const values = {
+        id: artifact.artifactId,
+        workspaceId,
+        runId: artifact.runId,
+        nodeId: artifact.nodeId,
+        attempt: artifact.attempt,
+        inputHash: artifact.inputHash,
+        type: artifact.type,
+        summary: artifact.summary,
+        storageUri: artifact.storageUri,
+        sizeBytes: artifact.sizeBytes,
+        manifestUri: artifact.manifestUri ?? null,
+        previewMeta: artifact.previewMeta ?? null,
+        origin: artifact.origin ?? 'run',
+        itemKey: artifact.itemKey ?? '',
+        items: artifact.items ?? null,
+        partial: artifact.partial === true,
+        invalidated: false,
+      };
+      // The uniqueness is a PARTIAL index over valid rows only. A same-hash recompute therefore
+      // conflicts only with an existing *valid* row (which it updates in place); an invalidated
+      // row is invisible to the conflict target, so the insert lands as a brand-new valid row
+      // with a new id — never overwriting the rejected historical row (S7). `setWhere` keeps the
+      // update itself from ever touching a row that turned invalidated concurrently.
       await db
         .insert(artifacts)
-        .values({
-          id: artifact.artifactId,
-          workspaceId,
-          runId: artifact.runId,
-          nodeId: artifact.nodeId,
-          attempt: artifact.attempt,
-          inputHash: artifact.inputHash,
-          type: artifact.type,
-          summary: artifact.summary,
-          storageUri: artifact.storageUri,
-          sizeBytes: artifact.sizeBytes,
-          manifestUri: artifact.manifestUri ?? null,
-          previewMeta: artifact.previewMeta ?? null,
-          origin: artifact.origin ?? 'run',
-          itemKey: artifact.itemKey ?? '',
-          items: artifact.items ?? null,
-          partial: artifact.partial === true,
-          // A brand-new legitimate execution writes a fresh, valid row.
-          invalidated: false,
-        })
+        .values(values)
         .onConflictDoUpdate({
           target: [artifacts.workspaceId, artifacts.inputHash],
+          targetWhere: sql`${artifacts.invalidated} = false`,
           set: {
             id: artifact.artifactId,
             runId: artifact.runId,
@@ -133,11 +149,9 @@ export function createSelfhostRepository(
             itemKey: artifact.itemKey ?? '',
             items: artifact.items ?? null,
             partial: artifact.partial === true,
-            // Issue #191 [P0] F01: a legitimate re-execution that reproduces the same input hash
-            // must clear a prior rejection's invalidation, or the new artifact would be
-            // permanently poisoned and could never be reused.
             invalidated: false,
           },
+          setWhere: sql`${artifacts.invalidated} = false`,
         });
     },
 

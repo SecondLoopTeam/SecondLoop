@@ -196,6 +196,7 @@ const EXTRA_DDL = [
     "item_key" text DEFAULT '' NOT NULL,
     "items" jsonb,
     "partial" boolean DEFAULT false NOT NULL,
+    "invalidated" boolean DEFAULT false NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
 ];

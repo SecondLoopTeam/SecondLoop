@@ -196,8 +196,9 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
       seq += 1;
       events.push({ ...event, seq });
     },
-    async replayAfterSeq(_runId, afterSeq) {
-      return events.filter((event) => event.seq > afterSeq);
+    async replayAfterSeq(runId, afterSeq) {
+      // Match production: canvas_events is per-run, so a replay only sees THIS run's events.
+      return events.filter((event) => event.runId === runId && event.seq > afterSeq);
     },
     async subscribe() {
       return () => {};
