@@ -49,7 +49,14 @@ export type DesktopDownloadStatus =
 export interface DesktopDownloadProgress {
   /** Stable resource id, e.g. `sandbox-image:<tag>` or `browser-image:<tag>`. */
   id: string;
-  kind?: 'sandbox-image' | 'browser-image' | 'model' | 'update' | 'other' | (string & {});
+  kind?:
+    | 'sandbox-image'
+    | 'browser-image'
+    | 'browser-binary'
+    | 'model'
+    | 'update'
+    | 'other'
+    | (string & {});
   label?: string;
   status: DesktopDownloadStatus;
   /** Bytes received so far; `0` when unknown. */

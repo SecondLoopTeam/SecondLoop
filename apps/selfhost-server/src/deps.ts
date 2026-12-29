@@ -1476,6 +1476,66 @@ export async function createDependencies(
     onSessionQueued: (info) => publishBrowserQueueEvent('browser_queue_waiting', info),
     onSessionAcquired: (info) => publishBrowserQueueEvent('browser_queue_acquired', info),
     onSessionAbandoned: (info) => publishBrowserQueueEvent('browser_queue_abandoned', info),
+    // Issue #183: publish desktop window lifecycle changes on the run-scoped SSE (skipped for a
+    // settings-page session with no run). Minimal, sanitized payload — never cookies/storage/CDP.
+    onWindowStateChanged: async (info) => {
+      try {
+        const location = await runLocationForSession(info.sessionId);
+        if (location === null) return;
+        await eventBus.publish(location.runId, {
+          runId: location.runId,
+          nodeId: location.nodeId,
+          attempt: location.attempt,
+          seq: 0,
+          ts: Date.now(),
+          kind: 'browser_window_state',
+          payload: {
+            sessionId: info.sessionId,
+            state: info.state,
+            available: info.available,
+            visible: info.visible,
+            ...(info.platform === undefined ? {} : { platform: info.platform }),
+            ...(info.reason === undefined ? {} : { reason: info.reason }),
+            ...(info.frameStalled === undefined ? {} : { frameStalled: info.frameStalled }),
+            ...(info.stalledSinceMs === undefined ? {} : { stalledSinceMs: info.stalledSinceMs }),
+          },
+        });
+      } catch (error) {
+        console.error('[browser] failed to publish browser_window_state', error);
+      }
+    },
+    // Issue #183 护栏 4: an OS close/crash releases the session; resolve any hanging human wait.
+    onUnexpectedSessionClose: (sessionId, reason) => {
+      browserGateway?.abortSessionInterruptions(sessionId, reason);
+    },
+    // Issue #183 R2 02 / N1: a local session's automatic reopen snapshot ALWAYS lives under the
+    // session-private `__session_tmp__:<sessionId>` key, never a bound explicit profile. Routing it
+    // there (instead of `saveEncryptedState` on the explicit key) stops a navigation/pause/
+    // hand-back/disconnect snapshot from resurrecting a revoked account or rewriting its
+    // status/TTL/lastVerifiedAt — explicit accounts are only updated by the authorised
+    // complete-login/verify save paths.
+    saveLocalSessionSnapshot: async ({ workspaceId, ownerActorId, sessionId, state, expiresAt, expectedGeneration }) => {
+      await browserProfileStore.saveSessionSnapshot({
+        workspaceId,
+        ownerActorId,
+        sessionId,
+        state,
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+        ...(expectedGeneration === undefined ? {} : { expectedGeneration }),
+      });
+    },
+    loadLocalSessionSnapshot: async ({ workspaceId, ownerActorId, sessionId }) => {
+      // Prefer this session's private snapshot (kept across a disconnect/OS close); when there is
+      // none, return null so the normal explicit-profile initialisation still runs.
+      return await browserProfileStore
+        .loadSessionSnapshot({ workspaceId, ownerActorId, sessionId })
+        .catch(() => null);
+    },
+    deleteLocalSessionSnapshot: async ({ workspaceId, ownerActorId, sessionId }) => {
+      await browserProfileStore
+        .deleteSessionSnapshot({ workspaceId, ownerActorId, sessionId })
+        .catch(() => undefined);
+    },
     memoryMb: config.browserLimits.memoryMb,
     cpus: config.browserLimits.cpus,
     pidsLimit: config.browserLimits.pidsLimit,
@@ -1568,6 +1628,11 @@ export async function createDependencies(
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
   await browserProvider.reapOrphans().catch(() => 0);
+  // Issue #183 R2 N3: physically drop any `__session_tmp__:` snapshot a previous run left past
+  // its TTL (they are internal reopen state, never user accounts). Best effort on boot.
+  await browserProfileStore
+    .purgeExpiredSessionSnapshots({ workspaceId: config.workspaceId })
+    .catch(() => 0);
   const browserAccount = createSelfhostBrowserAccountStore({
     db,
     workspaceId: config.workspaceId,

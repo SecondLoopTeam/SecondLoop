@@ -20,7 +20,12 @@ export type BrowserWindowLifecycleState =
  *
  * `available` is false when the desktop shell/browser window feature is absent (Docker mode,
  * headless mode, or a platform without a window); `state` is then `'unavailable'` and
- * `reason` explains why. `visible` is true only when a normal/minimized window is on screen.
+ * `reason` explains why.
+ *
+ * `visible` is true **only** when `state === 'normal'` (Issue #183 product ruling 1): a
+ * `minimized`, `hidden`, `closed` or `unavailable` window is never reported as visible, so a
+ * UI that keys "is the window on screen right now?" off `visible` is not surprised by a
+ * minimized window it cannot actually see.
  */
 export interface BrowserWindowState {
   available: boolean;

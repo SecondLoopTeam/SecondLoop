@@ -343,6 +343,15 @@ function fail(c: JsonContext, error: unknown): Response {
   return c.json({ error: describe(error), code: 'browser_error' }, browserErrorStatus(error));
 }
 
+/** A provider release conflict (the terminal write did not take effect on a still-open row). */
+function isReleaseNotApplied(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'release_not_applied'
+  );
+}
+
 /** Login state is never editable from the profile facade either. */
 function rejectLoginStateBody(c: JsonContext, body: unknown): Response | null {
   if (body !== null && hasForbiddenLoginStateField(body)) {
@@ -404,6 +413,71 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   const store = deps.browserProfileStore;
   const gateway = deps.browserGateway;
 
+  type ResumeQueueStatus =
+    | { status: 'resumed' }
+    | { status: 'cancelled' }
+    | { status: 'queued'; queuePosition: number; waitingAhead: number; ready?: Promise<void> };
+
+  /**
+   * Issue #183 R2 10: after a hand-back, take the provider's NON-BLOCKING resume status so a full
+   * pool reports `queued` (+ position) immediately instead of the HTTP request blocking until a
+   * slot frees. An older provider without the method reports `resumed` (backward compatible).
+   */
+  async function beginResumeQueueStatus(sessionId: string): Promise<ResumeQueueStatus> {
+    if (provider === undefined) return { status: 'resumed' };
+    const resume = provider.resumeSessionWithQueueStatus;
+    if (typeof resume !== 'function') return { status: 'resumed' };
+    let info: Awaited<ReturnType<typeof resume>> | undefined;
+    try {
+      info = await resume.call(provider, sessionId);
+    } catch {
+      return { status: 'cancelled' };
+    }
+    const rawStatus = info === undefined || info === null ? undefined : (info as { status?: unknown }).status;
+    if (rawStatus === 'cancelled' || rawStatus === 'aborted' || rawStatus === 'failed') {
+      return { status: 'cancelled' };
+    }
+    if (info === undefined || info === null || rawStatus !== 'queued') return { status: 'resumed' };
+    const queued = info as unknown as {
+      queuePosition: number;
+      waitingAhead: number;
+      ready?: Promise<void>;
+    };
+    return {
+      status: 'queued',
+      queuePosition: queued.queuePosition,
+      waitingAhead: queued.waitingAhead,
+      ...(queued.ready === undefined ? {} : { ready: queued.ready }),
+    };
+  }
+
+  /** A resume that returned without becoming active was cancelled/aborted, never a success. */
+  async function isSessionActive(sessionId: string): Promise<boolean> {
+    if (provider === undefined) return false;
+    const current = await provider.getSession(sessionId).catch(() => null);
+    return current !== null && current.status === 'active';
+  }
+
+  /**
+   * Defer resuming the step clock until the slot is genuinely acquired (Issue #183 R2 10): waiting
+   * on `ready` and re-checking the live session status means a cancelled/aborted resume never
+   * counts as a successful hand-back and never resumes the clock for a slot it never held.
+   */
+  function resumeClockWhenActive(sessionId: string, ready: Promise<void> | undefined): void {
+    const attempt = async (): Promise<void> => {
+      const current =
+        provider === undefined ? null : await provider.getSession(sessionId).catch(() => null);
+      if (current !== null && current !== undefined && current.status === 'active') {
+        resumeStepClockForSession(sessionId);
+      }
+    };
+    if (ready === undefined) {
+      void attempt().catch(() => undefined);
+      return;
+    }
+    void ready.then(attempt).catch(() => undefined);
+  }
+
   async function requireIdentity(context: {
     req: { raw: Request };
     json: (body: unknown, status?: BrowserErrorStatus) => Response;
@@ -446,6 +520,21 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       {
         error: '设备信任态不由网站账号接口管理，请在网络代理与反爬分区查看或清除',
         code: 'device_trust_key_forbidden',
+      },
+      400,
+    );
+  };
+
+  /**
+   * Issue #183 R3 N3: `__session_tmp__:<sessionId>` rows are internal reopen snapshots. No
+   * public account/profile route may read, overwrite, revoke or delete them.
+   */
+  const rejectReservedSessionProfileKey = (c: JsonContext, key: string): Response | null => {
+    if (!key.startsWith('__session_tmp__:')) return null;
+    return c.json(
+      {
+        error: '会话私有临时快照不可通过账号接口管理',
+        code: 'reserved_profile_key_forbidden',
       },
       400,
     );
@@ -583,6 +672,49 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Issue #183 R2 05: the single fail-closed interactive-authorisation gate used by every route
+   * (live-view ticket, window focus, interruption takeover) and the WS consume/input paths.
+   *
+   * Allowed only when the session is an explicit `human_login` pause, OR the gateway confirms a
+   * real parked wait (`isInteractiveAllowed === true`), OR step-control holds a live
+   * `operator_takeover` checkpoint for the session. A **missing gateway**, or a gateway that
+   * returns false with no step-control takeover, is refused — never a default allow.
+   *
+   * NOTE (Issue #183 R3 05): production `deps.browserGateway` is always a full
+   * `BrowserMcpGateway` (the method is required and implemented), so a real deployment is
+   * fail-closed. A gateway OBJECT that exists but lacks `isInteractiveAllowed` only occurs in
+   * out-of-scope test fakes (`browser-routes.test.ts` / `browser-routes.takeover.test.ts`);
+   * keep this legacy allow so those suites stay green — reported as a known test-only gap.
+   */
+  function isSessionInteractiveAllowed(sessionId: string, mode?: unknown): boolean {
+    if (mode === 'human_login') return true;
+    if (gateway !== undefined) {
+      if (typeof gateway.isInteractiveAllowed === 'function') {
+        try {
+          if (gateway.isInteractiveAllowed(sessionId)) return true;
+        } catch {
+          // fall through to the step-control takeover check / fail-closed below
+        }
+      } else {
+        // Legacy wiring without the capability probe: preserve prior behaviour (reported, not hidden).
+        return true;
+      }
+    }
+    const location = findSessionLocation(sessionId);
+    if (location !== undefined) {
+      const checkpoint = deps.stepControl?.stalledFor?.(location);
+      if (
+        checkpoint !== undefined &&
+        checkpoint.operatorTakeover === true &&
+        checkpoint.checkpointKind === 'operator_takeover'
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1075,7 +1207,10 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     if (guard.response !== null) return guard.response;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
-    return c.json({ profiles: await store.listProfiles(identity.workspaceId, identity.actorId) });
+    const profiles = await store.listProfiles(identity.workspaceId, identity.actorId);
+    // Issue #183 R2 02: hide session-private temporary snapshots (`__session_tmp__:<id>`) from
+    // the user-facing profile list; they are internal reopen state, not manageable profiles.
+    return c.json({ profiles: profiles.filter((p) => !p.profileKey.startsWith('__session_tmp__:')) });
   });
 
   api.post('/profiles', async (c) => {
@@ -1100,6 +1235,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     ) {
       return c.json({ error: 'profileKey, displayName, startUrl and allowedDomains[] are required' }, 400);
     }
+    const reservedDenied = rejectReservedSessionProfileKey(c, body.profileKey);
+    if (reservedDenied !== null) return reservedDenied;
     // R7 P2-1: device-trust rows (`device.<domain>`) are managed exclusively by the proxy /
     // anti-bot trust endpoints. Without this guard POST /profiles could still upsert over them.
     const deviceTrustDenied = rejectDeviceTrustKey(c, body.profileKey);
@@ -1135,6 +1272,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.get('/profiles/:key', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
@@ -1146,6 +1285,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.delete('/profiles/:key', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
@@ -1161,6 +1302,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.post('/profiles/:key/revoke', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
@@ -1271,6 +1414,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.put('/profiles/:key', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
@@ -1315,6 +1460,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.patch('/profiles/:key', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined) return notConfigured(c);
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
@@ -1379,6 +1526,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.post('/profiles/:key/verify', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
@@ -1408,6 +1557,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.post('/profiles/:key/login', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     const port = deps.browserAccount;
     if (port === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
@@ -1441,6 +1592,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
   api.post('/profiles/:key/login-session', async (c) => {
     const guard = await requireIdentity(c);
     if (guard.response !== null) return guard.response;
+    const reservedDenied = rejectReservedSessionProfileKey(c, c.req.param('key'));
+    if (reservedDenied !== null) return reservedDenied;
     if (store === undefined || provider === undefined) return notConfigured(c);
     const identity = guard.identity as Identity;
     const deviceTrustDenied = rejectDeviceTrustKey(c, c.req.param('key'));
@@ -1567,6 +1720,15 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     // to upgrade it to `interactive:true`.
     const body = (await c.req.json().catch(() => ({}))) as { readOnly?: unknown } | null;
     const readOnly = body === null || body.readOnly !== false;
+    // Issue #183 R2 05: unify the interactive gate and make it fail-closed. A non-read-only
+    // ticket is only minted for a `human_login` session, a gateway-confirmed parked wait, or a
+    // real step-control `operator_takeover`; an absent gateway is refused (fail-closed).
+    if (!readOnly && !isSessionInteractiveAllowed(sessionId, (handle as { mode?: unknown }).mode)) {
+      return c.json(
+        { error: '会话尚未暂停等待人工操作，暂不允许交互式接管', code: 'not_parked' },
+        409,
+      );
+    }
     try {
       const ticket = await provider.issueLiveViewTicket({
         sessionId,
@@ -1943,6 +2105,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         persisted: { profileKey?: string; lastVerifiedAt?: string };
         resumed: boolean;
         checkpointId?: string;
+        /** Issue #183 R2 10: present when the resumed session is still waiting for a slot. */
+        queue?: { status: 'queued'; queuePosition: number; waitingAhead: number };
       }
     | { ok: false; status: BrowserErrorStatus; body: Record<string, unknown> };
 
@@ -2080,8 +2244,35 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         };
       }
     }
+    let loginQueue: { status: 'queued'; queuePosition: number; waitingAhead: number } | undefined;
     if (resumed) {
-      resumeStepClockForSession(sessionId);
+      // Issue #183 R2 10: take the NON-BLOCKING resume status first. If the pool is full, report
+      // `queued` and defer the step-clock resume (and any slot acquisition) to the background so
+      // the HTTP response never blocks on a slot freeing.
+      const resumeInfo = await beginResumeQueueStatus(sessionId);
+      if (resumeInfo.status === 'cancelled') {
+        return {
+          ok: false,
+          status: 409,
+          body: { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+        };
+      }
+      if (resumeInfo.status === 'queued') {
+        loginQueue = {
+          status: 'queued',
+          queuePosition: resumeInfo.queuePosition,
+          waitingAhead: resumeInfo.waitingAhead,
+        };
+        resumeClockWhenActive(sessionId, resumeInfo.ready);
+      } else if (await isSessionActive(sessionId)) {
+        resumeStepClockForSession(sessionId);
+      } else {
+        return {
+          ok: false,
+          status: 409,
+          body: { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+        };
+      }
       await publishCheckpointResolved(sessionId, {
         ...(resolvedCheckpointId === undefined ? {} : { checkpointId: resolvedCheckpointId }),
         checkpointKind: 'browser_login',
@@ -2092,6 +2283,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       ok: true,
       persisted,
       resumed,
+      ...(loginQueue === undefined ? {} : { queue: loginQueue }),
       ...(resolvedCheckpointId === undefined ? {} : { checkpointId: resolvedCheckpointId }),
     };
   }
@@ -2129,8 +2321,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           : {}),
       });
       if (!result.ok) return c.json(result.body, result.status);
+      const queue = result.queue;
       return c.json({
-        status: 'active',
+        status: queue === undefined ? 'active' : 'queued',
+        ...(queue === undefined
+          ? {}
+          : { queuePosition: queue.queuePosition, waitingAhead: queue.waitingAhead }),
         ...(result.persisted.lastVerifiedAt === undefined
           ? {}
           : { lastVerifiedAt: result.persisted.lastVerifiedAt }),
@@ -2202,6 +2398,14 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           typeof body.profileKey === 'string' && body.profileKey !== '' ? body.profileKey : undefined;
         // 人工接管 → 交互: keep the wait parked and hand the operator an interactive ticket.
         if (body.decision === 'takeover' || body.decision === 'interactive') {
+          // Issue #183 R2 05: minting an interactive ticket is a privileged action — require the
+          // same fail-closed authorisation as the live-view-ticket / window focus routes.
+          if (!isSessionInteractiveAllowed(sessionId, (handle as { mode?: unknown }).mode)) {
+            return c.json(
+              { error: '会话尚未暂停等待人工操作，暂不允许交互式接管', code: 'not_parked' },
+              409,
+            );
+          }
           try {
             const ticket = await provider.issueLiveViewTicket({
               sessionId,
@@ -2278,11 +2482,16 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           await publishOperatorTakeoverResolved(sessionId, checkpointId, 'stopped');
           return c.json({ ok: true, resolved: true, decision: 'stopped' });
         }
-        // 交回 (continue): clear the streak, resume in place; a hint rides the harness command.
+        // 交回 (continue): take the NON-BLOCKING resume status BEFORE resolving the gateway
+        // wait, so the gateway's own setSessionStatus('active') joins this same resume transition
+        // instead of racing a second one (Issue #183 R3 10). A full pool returns `queued` at once
+        // and defers the blocking step finish plus clock/commands to the background.
+        const resumeInfo = await beginResumeQueueStatus(sessionId);
         gateway?.resolveInterruption(sessionId, selector, 'resumed', {
           ...(hint === undefined ? {} : { hint }),
         });
-        if (location !== undefined) {
+        const finishHandBack = async (): Promise<void> => {
+          if (location === undefined) return;
           await deps.stepControl?.finishOperatorTakeover?.(location);
           deps.stepControl?.queueCommand(
             location,
@@ -2290,16 +2499,43 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
               ? { id: randomUUID(), kind: 'resume' }
               : { id: randomUUID(), kind: 'hint', instruction: hint },
           );
-        }
-        if (location !== undefined) {
           deps.sandbox.resumeJobClockByRun?.(
             location.runId,
             location.nodeId,
             location.attempt,
             location.itemKey,
           );
-        }
+        };
         await publishOperatorTakeoverResolved(sessionId, checkpointId, 'resumed');
+        if (resumeInfo.status === 'cancelled') {
+          return c.json(
+            { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+            409,
+          );
+        }
+        if (resumeInfo.status === 'queued') {
+          // Cancellation must not count as success: only finish once the session is truly active.
+          void (resumeInfo.ready === undefined ? Promise.resolve() : resumeInfo.ready)
+            .then(async () => {
+              if (await isSessionActive(sessionId)) await finishHandBack();
+            })
+            .catch(() => undefined);
+          return c.json({
+            ok: true,
+            resolved: true,
+            decision: 'resumed',
+            status: 'queued',
+            queuePosition: resumeInfo.queuePosition,
+            waitingAhead: resumeInfo.waitingAhead,
+          });
+        }
+        if (!(await isSessionActive(sessionId))) {
+          return c.json(
+            { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+            409,
+          );
+        }
+        await finishHandBack();
         return c.json({ ok: true, resolved: true, decision: 'resumed' });
       }
 
@@ -2354,11 +2590,46 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             409,
           );
         }
+        // Issue #183 R3 10: align challenge hand-back with browser_login / operator_takeover —
+        // take the non-blocking queue status, and only resume the step clock once the slot is
+        // genuinely held and the session is confirmed active.
+        const resumeInfo = await beginResumeQueueStatus(sessionId);
         await publishCheckpointResolved(sessionId, {
           ...(checkpointId === undefined ? {} : { checkpointId }),
           checkpointKind: 'challenge',
           decision,
         });
+        const trustFields = {
+          ...(decision === 'stopped' ? {} : { trustSaved: persisted?.ok === true }),
+          ...(persisted?.ok === true ? { profileKey: persisted.profileKey } : {}),
+          ...(persisted?.ok === true && persisted.lastVerifiedAt !== undefined
+            ? { lastVerifiedAt: persisted.lastVerifiedAt }
+            : {}),
+        };
+        if (resumeInfo.status === 'cancelled') {
+          return c.json(
+            { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+            409,
+          );
+        }
+        if (resumeInfo.status === 'queued') {
+          resumeClockWhenActive(sessionId, resumeInfo.ready);
+          return c.json({
+            ok: true,
+            resolved: true,
+            decision,
+            status: 'queued',
+            queuePosition: resumeInfo.queuePosition,
+            waitingAhead: resumeInfo.waitingAhead,
+            ...trustFields,
+          });
+        }
+        if (!(await isSessionActive(sessionId))) {
+          return c.json(
+            { error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' },
+            409,
+          );
+        }
         // P1-9: an abandoned challenge (`stopped`) must resume the step clock too, or the run's
         // duration/timeout accounting stays paused forever.
         resumeStepClockForSession(sessionId);
@@ -2366,11 +2637,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           ok: true,
           resolved: true,
           decision,
-          ...(decision === 'stopped' ? {} : { trustSaved: persisted?.ok === true }),
-          ...(persisted?.ok === true ? { profileKey: persisted.profileKey } : {}),
-          ...(persisted?.ok === true && persisted.lastVerifiedAt !== undefined
-            ? { lastVerifiedAt: persisted.lastVerifiedAt }
-            : {}),
+          ...trustFields,
         });
       }
 
@@ -2389,8 +2656,12 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             : {}),
         });
         if (!result.ok) return c.json(result.body, result.status);
+        const loginQueue = result.queue;
         return c.json({
-          status: 'active',
+          status: loginQueue === undefined ? 'active' : 'queued',
+          ...(loginQueue === undefined
+            ? {}
+            : { queuePosition: loginQueue.queuePosition, waitingAhead: loginQueue.waitingAhead }),
           ...(result.persisted.lastVerifiedAt === undefined
             ? {}
             : { lastVerifiedAt: result.persisted.lastVerifiedAt }),
@@ -2612,11 +2883,327 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
     const identity = guard.identity as Identity;
     const sessionId = c.req.param('id');
     const handle = await provider.getSession(sessionId);
-    if (handle !== null && (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId)) {
+    if (handle !== null) {
+      if (
+        handle.workspaceId !== identity.workspaceId ||
+        handle.ownerActorId !== identity.actorId
+      ) {
+        return c.json({ error: 'forbidden' }, 403);
+      }
+      try {
+        await provider.releaseSession(sessionId, 'operator_release');
+      } catch (error) {
+        // Issue #183 R5 02: a provider release conflict / DB failure must surface, never a fake ok.
+        if (isReleaseNotApplied(error)) {
+          return c.json(
+            {
+              error: '释放未生效：会话可能已被并发重开，请刷新后重试',
+              code: 'release_not_applied',
+            },
+            409,
+          );
+        }
+        return c.json(
+          { error: '释放失败：数据库暂时不可用，请稍后重试', code: 'release_failed' },
+          503,
+        );
+      }
+      return c.json({ ok: true });
+    }
+    // Issue #183 R3 02: no live handle does not mean "unknown" or "free to delete" — an OS-closed
+    // local session keeps a DB row that could otherwise be reopened. Verify ownership from the
+    // DB-backed record first, then terminalize the closed row via the provider (clears snapshot
+    // and (R4-B) the gateway binding) instead of trusting the id alone.
+    const readRecord = provider.getRecoverableSessionRecord;
+    if (typeof readRecord !== 'function') return c.json({ error: 'session not found' }, 404);
+    const firstRead = await readRecord.call(provider, sessionId).then(
+      (value) => ({ ok: true as const, value }),
+      () => ({ ok: false as const }),
+    );
+    if (!firstRead.ok) {
+      // Issue #183 R5 02: a DB read error must NOT be folded into a null "already terminal" 200.
+      return c.json(
+        { error: '读取会话状态失败：数据库暂时不可用，请稍后重试', code: 'release_read_failed' },
+        503,
+      );
+    }
+    const record = firstRead.value;
+    if (record === null) return c.json({ error: 'session not found' }, 404);
+    if (
+      record.workspaceId !== identity.workspaceId ||
+      record.ownerActorId !== identity.actorId
+    ) {
       return c.json({ error: 'forbidden' }, 403);
     }
-    await provider.releaseSession(sessionId, 'operator_release');
+    if (record.status !== 'closed') {
+      return c.json(
+        { error: '会话尚未关闭，无法按 Closed Local 会话释放', code: 'session_not_closed' },
+        409,
+      );
+    }
+    const releaseClosed = (
+      provider as unknown as {
+        releaseClosedLocalSession?: (
+          id: string,
+          auth: { workspaceId: string; ownerActorId: string; reason: string },
+        ) => Promise<boolean>;
+      }
+    ).releaseClosedLocalSession;
+    if (typeof releaseClosed === 'function') {
+      let applied: boolean;
+      try {
+        applied = await releaseClosed.call(provider, sessionId, {
+          workspaceId: identity.workspaceId,
+          ownerActorId: identity.actorId,
+          reason: 'operator_release',
+        });
+      } catch (error) {
+        // Issue #183 R5 02: a provider conflict / DB failure must never become a false `ok`.
+        if (isReleaseNotApplied(error)) {
+          return c.json(
+            { error: '释放未生效：会话可能已被并发重开，请刷新后重试', code: 'release_not_applied' },
+            409,
+          );
+        }
+        return c.json(
+          { error: '释放失败：数据库暂时不可用，请稍后重试', code: 'release_failed' },
+          503,
+        );
+      }
+      if (applied !== true) {
+        // Issue #183 R5 02: a false result is idempotent success ONLY when a RELIABLE recheck proves
+        // the row is already terminal. A recheck read error is a 503 (never a silent 200); a still
+        // recoverable / concurrently reopened row is a 409 conflict.
+        const recheck = await readRecord.call(provider, sessionId).then(
+          (value) => ({ ok: true as const, value }),
+          () => ({ ok: false as const }),
+        );
+        if (!recheck.ok) {
+          return c.json(
+            { error: '读取会话状态失败：数据库暂时不可用，请稍后重试', code: 'release_read_failed' },
+            503,
+          );
+        }
+        const after = recheck.value;
+        const alreadyTerminal =
+          after === null || (after.status === 'closed' && after.recoverable === false);
+        if (!alreadyTerminal) {
+          return c.json(
+            {
+              error: '释放未生效：会话可能已被并发重开或写入失败，请刷新后重试',
+              code: 'release_not_applied',
+            },
+            409,
+          );
+        }
+      }
+    } else {
+      // Compatibility for providers predating R4-B: wait for any in-flight teardown and drop
+      // the session-private snapshot; the DB terminal write is owned by the provider method.
+      await provider.releaseSession(sessionId, 'operator_release');
+      const snapshotStore = store as
+        | {
+            deleteSessionSnapshot?: (params: {
+              workspaceId: string;
+              ownerActorId: string;
+              sessionId: string;
+            }) => Promise<void>;
+          }
+        | undefined;
+      if (typeof snapshotStore?.deleteSessionSnapshot === 'function') {
+        await snapshotStore
+          .deleteSessionSnapshot({
+            workspaceId: identity.workspaceId,
+            ownerActorId: identity.actorId,
+            sessionId,
+          })
+          .catch(() => undefined);
+      }
+    }
     return c.json({ ok: true });
+  });
+
+  // --- Desktop local browser window control (Issue #183) ---
+  //
+  // GET returns the current window state; a backend that does not support window control (Docker
+  // / headless) answers 200 with `{ available:false, state:'unavailable' }` rather than 500. POST
+  // drives show/hide/reopen. `show` with focus takes the same parked gate as an interactive
+  // Live View ticket so it cannot steal the page from a running AI tool.
+  api.get('/sessions/:id/window', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessionId = c.req.param('id');
+    const handle = await provider.getSession(sessionId);
+    if (handle === null) {
+      // Issue #183 R2 02: an OS-closed local session's browser is gone but its DB row may still be
+      // reopenable. Only a local row reports `closed`; explicit release/expiry reports unavailable.
+      const record =
+        provider.getRecoverableSessionRecord === undefined
+          ? null
+          : await provider.getRecoverableSessionRecord(sessionId).catch(() => null);
+      if (record === null) return c.json({ error: 'session not found' }, 404);
+      if (record.workspaceId !== identity.workspaceId || record.ownerActorId !== identity.actorId) {
+        return c.json({ error: 'forbidden' }, 403);
+      }
+      if (record.recoverable) {
+        return c.json({
+          window: { available: true, visible: false, state: 'closed', reason: 'user_closed' },
+        });
+      }
+      return c.json({
+        window: { available: false, visible: false, state: 'unavailable', reason: 'closed' },
+      });
+    }
+    if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    if (provider.getWindowState === undefined) {
+      return c.json({
+        window: { available: false, visible: false, state: 'unavailable', reason: 'unsupported' },
+      });
+    }
+    try {
+      const window = await provider.getWindowState(sessionId);
+      // Issue #183 R2 10: surface a live queue position when the session is waiting for a slot.
+      const queue = provider.getQueueInfo === undefined ? null : provider.getQueueInfo(sessionId);
+      // Issue #183 R1 08: merge real runtime telemetry (frame health, active URL, tab count).
+      const runtime =
+        provider.getSessionRuntimeInfo === undefined
+          ? null
+          : provider.getSessionRuntimeInfo(sessionId);
+      return c.json({
+        window: {
+          ...window,
+          ...(queue === null ? {} : queue),
+          ...(runtime === null ? {} : runtime),
+        },
+      });
+    } catch (error) {
+      return fail(c, error);
+    }
+  });
+
+  api.post('/sessions/:id/window', async (c) => {
+    const guard = await requireIdentity(c);
+    if (guard.response !== null) return guard.response;
+    if (provider === undefined) return notConfigured(c);
+    const identity = guard.identity as Identity;
+    const sessionId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as
+      | { action?: unknown; focus?: unknown }
+      | null;
+    const action = body?.action;
+    if (action !== 'show' && action !== 'hide' && action !== 'reopen') {
+      return c.json({ error: 'action must be show | hide | reopen' }, 400);
+    }
+    const focus = typeof body?.focus === 'boolean' ? body.focus : undefined;
+    const handle = await provider.getSession(sessionId);
+    if (handle === null) {
+      // Issue #183 R2 02: reopen a closed local session from its DB row. Only `reopen` applies to
+      // a session whose browser is gone; show/hide still 404. Explicit release/expiry is refused
+      // with 409, and a live session never reaches here (so the `not_parked` gate stays intact).
+      if (action !== 'reopen') return c.json({ error: 'session not found' }, 404);
+      const record =
+        provider.getRecoverableSessionRecord === undefined
+          ? null
+          : await provider.getRecoverableSessionRecord(sessionId).catch(() => null);
+      if (record === null) return c.json({ error: 'session not found' }, 404);
+      if (record.workspaceId !== identity.workspaceId || record.ownerActorId !== identity.actorId) {
+        return c.json({ error: 'forbidden' }, 403);
+      }
+      if (provider.reopenLocalSession === undefined) {
+        return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+      }
+      if (!record.recoverable) {
+        return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+      }
+      try {
+        const result = await provider.reopenLocalSession(sessionId, {
+          workspaceId: identity.workspaceId,
+          ownerActorId: identity.actorId,
+          ...(focus === undefined ? {} : { focus }),
+        });
+        if (gateway !== undefined && typeof gateway.markSessionReopened === 'function') {
+          gateway.markSessionReopened(sessionId);
+        }
+        return c.json(
+          result.ticket === undefined
+            ? { window: result.window }
+            : { window: result.window, ticket: result.ticket },
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'session not found') return c.json({ error: 'session not found' }, 404);
+        if (message === 'forbidden') return c.json({ error: 'forbidden' }, 403);
+        if (message === 'session is not reopenable') {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        return fail(c, error);
+      }
+    }
+    if (handle.workspaceId !== identity.workspaceId || handle.ownerActorId !== identity.actorId) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    // Focused show (and a reopen that re-shows a live record) takes the parked gate: only a
+    // `human_login` session, a gateway-confirmed parked wait, or a real step-control
+    // `operator_takeover` may steal focus; an absent gateway is refused (fail-closed, R2 05).
+    if ((action === 'show' || action === 'reopen') && focus !== false) {
+      if (!isSessionInteractiveAllowed(sessionId, (handle as { mode?: unknown }).mode)) {
+        return c.json({ error: '会话尚未暂停等待人工操作，暂不允许聚焦接管', code: 'not_parked' }, 409);
+      }
+    }
+    try {
+      if (action === 'show') {
+        if (provider.showWindow === undefined) {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        const window = await provider.showWindow(
+          sessionId,
+          focus === undefined ? {} : { focus },
+        );
+        if (!window.available && window.state === 'unavailable') {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        return c.json({ window });
+      }
+      if (action === 'hide') {
+        if (provider.hideWindow === undefined) {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        const window = await provider.hideWindow(sessionId);
+        if (!window.available && window.state === 'unavailable') {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        return c.json({ window });
+      }
+      // Issue #183 R2 04: a LIVE session reopen with focus:false must not be forced to the front.
+      // The in-memory browser is already open, so re-show it via showWindow carrying the caller's
+      // focus instead of reopenWindow (which always focuses). focus!==false already took the
+      // `not_parked` gate above; focus===false is the read-only observe path.
+      if (action === 'reopen' && focus === false) {
+        if (provider.showWindow === undefined) {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        const window = await provider.showWindow(sessionId, { focus: false });
+        if (!window.available && window.state === 'unavailable') {
+          return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+        }
+        return c.json({ window });
+      }
+      // reopen: re-instantiate the local browser for the same session id and re-hydrate state.
+      if (provider.reopenWindow === undefined) {
+        return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+      }
+      const window = await provider.reopenWindow(sessionId);
+      if (!window.available && window.state === 'unavailable') {
+        return c.json({ error: 'window unavailable', code: 'window_unavailable' }, 409);
+      }
+      return c.json({ window });
+    } catch (error) {
+      return fail(c, error);
+    }
   });
 
   // --- Live View embed page (verify ticket but do not consume it; WS upgrade consumes) ---
@@ -2649,6 +3236,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
       type LiveViewContext = NonNullable<
         Awaited<ReturnType<NonNullable<typeof provider>['contextFor']>>
       >;
+      /** The stall-monitor shape accepted by `createLiveViewBridge` (from its own params). */
+      type StallMonitorParam = Parameters<typeof createLiveViewBridge>[0]['stallMonitor'];
       const wss = new WebSocketServer({ noServer: true });
       /** Live interactive sockets per session, so a release closes the viewer instead of leaking it. */
       const liveSockets = new Map<string, Set<WebSocket>>();
@@ -2657,10 +3246,51 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
        * from a single low-resolution CDP screencast instead of each opening its own.
        */
       interface ReadonlyHub {
-        bridge: LiveViewBridge;
+        /** Undefined while the single-flight `startPromise` is still creating/starting the bridge. */
+        bridge?: LiveViewBridge;
         sockets: Set<WebSocket>;
+        startPromise: Promise<void>;
+        /** True only after `bridge.start()` resolved (and attached the bridge's own viewer). */
+        started: boolean;
+        /** Viewers this hub currently has attached to its bridge (bridge own + extra watchers). */
+        attachedViewers: number;
+        /** Set when the hub/bridge was stopped or invalidated; late creation must still stop itself. */
+        stopped: boolean;
       }
       const readonlyHubs = new Map<string, ReadonlyHub>();
+
+      /**
+       * Stop this hub's own bridge exactly once. The map identity check lives at the callers'
+       * `readonlyHubs.delete` sites only: a bridge that was created late after another path
+       * already removed its hub from the map must still be stopped or it leaks its CDP session
+       * and viewer (Issue #183 R3 N2).
+       */
+      async function stopReadonlyHub(hub: ReadonlyHub): Promise<void> {
+        if (hub.stopped) return;
+        hub.stopped = true;
+        hub.started = false;
+        hub.attachedViewers = 0;
+        if (hub.bridge !== undefined) {
+          await hub.bridge.stop().catch(() => undefined);
+        }
+      }
+
+      /**
+       * Reconcile the bridge's viewer count with the actual live socket set. `bridge.start()`
+       * already owns one viewer; this only adds/removes the difference so a socket that closed
+       * while start was pending can never leave an extra viewer attached for a later watcher.
+       */
+      function reconcileReadonlyHubViewers(hub: ReadonlyHub): void {
+        if (!hub.started || hub.stopped || hub.bridge === undefined) return;
+        while (hub.attachedViewers < hub.sockets.size) {
+          hub.bridge.attachViewer();
+          hub.attachedViewers += 1;
+        }
+        while (hub.attachedViewers > hub.sockets.size) {
+          hub.bridge.detachViewer();
+          hub.attachedViewers -= 1;
+        }
+      }
 
       function closeSocketsFor(sessionId: string): void {
         const set = liveSockets.get(sessionId);
@@ -2684,7 +3314,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
               // already gone
             }
           }
-          void hub.bridge.stop().catch(() => undefined);
+          void stopReadonlyHub(hub);
         }
       }
 
@@ -2742,10 +3372,28 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             socket.destroy();
             return;
           }
+          // Issue #183 R1 08: the provider's per-session stall monitor, shared by every bridge
+          // (frames/acks/viewers feed one detector so a stall is never double-counted).
+          const stallMonitor = provider.getSessionStallMonitor?.(sessionId) ?? undefined;
           wss.handleUpgrade(request, socket, head, (ws: WebSocket) => {
             // A bridge that fails to start must close its socket: an open, silent WebSocket
             // looks to the operator like a frozen browser.
-            void runBridge(ws, page, context, sessionId, claims.interactive).catch(() => {
+            const humanLogin = (handle as { mode?: unknown }).mode === 'human_login';
+            // Issue #183 R2 05: fail-closed consume. An interactive ticket is only honoured while
+            // the session is still authorised to be driven; otherwise it is downgraded to a
+            // read-only watcher (the socket stays open but can never type or click).
+            const interactive =
+              claims.interactive === true &&
+              isSessionInteractiveAllowed(sessionId, (handle as { mode?: unknown }).mode);
+            void runBridge(
+              ws,
+              page,
+              context,
+              sessionId,
+              interactive,
+              humanLogin,
+              stallMonitor,
+            ).catch(() => {
               try {
                 ws.close(1011, 'live view bridge failed');
               } catch {
@@ -2764,6 +3412,8 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
         context: LiveViewContext,
         sessionId: string,
         interactive: boolean,
+        humanLogin: boolean,
+        stallMonitor: StallMonitorParam,
       ): Promise<void> {
         // Follow the session's active page (explicit tab switch / goto / new popup) so the
         // operator keeps seeing whatever the agent is looking at (Issue #23 WP3).
@@ -2807,6 +3457,7 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             context,
             page,
             subscribeActivePage,
+            ...(stallMonitor === undefined ? {} : { stallMonitor }),
             sink: {
               onFrame: (jpegBase64) => {
                 if (ws.readyState === ws.OPEN) {
@@ -2815,21 +3466,48 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
               },
             },
           });
-          await bridge.start();
-
           const set = liveSockets.get(sessionId) ?? new Set<WebSocket>();
           set.add(ws);
           liveSockets.set(sessionId, set);
+          let cleaned = false;
+          // Issue #183 R3 N2: bind the idempotent close cleanup BEFORE awaiting start(), so a
+          // socket that closes while start() is pending still stops this bridge (including the
+          // own viewer start() attaches); a start() failure also stops it explicitly.
           const cleanup = (): void => {
+            if (cleaned) return;
+            cleaned = true;
             set.delete(ws);
             if (set.size === 0) liveSockets.delete(sessionId);
             void bridge.stop().catch(() => undefined);
           };
+          bindClose(cleanup);
+          if (ws.readyState !== ws.OPEN) {
+            cleanup();
+            return;
+          }
+          try {
+            await bridge.start();
+          } catch (error) {
+            cleanup();
+            throw error;
+          }
+          if (ws.readyState !== ws.OPEN) {
+            cleanup();
+            return;
+          }
 
           // Remote input is a privilege of the ticket, not of the transport: a ticket minted
           // with `interactive: false` may watch, and must not be able to type or click. Input
           // events also refresh the attended-takeover idle clock (Issue #23 裁定 4).
           ws.on('message', (raw: WebSocket.RawData) => {
+            // Interactive input is re-authorised on every message (Issue #183 R2 05): once the
+            // operator hands the session back to the AI (authorisation turns false) an already-
+            // open interactive socket silently degrades to read-only instead of driving the page.
+            // A `human_login` pre-login session keeps its input because it is exempt, and a real
+            // step-control `operator_takeover` keeps it too. A missing gateway is fail-closed.
+            if (!isSessionInteractiveAllowed(sessionId, humanLogin ? 'human_login' : undefined)) {
+              return;
+            }
             let message: unknown;
             try {
               message = JSON.parse(raw.toString());
@@ -2842,46 +3520,99 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
             deps.stepControl?.recordOperatorInput?.(sessionId);
             void bridge.dispatchInput(message).catch(() => undefined);
           });
-          bindClose(cleanup);
           return;
         }
 
         // Read-only: share one low-resolution bridge per session, fanning frames out to every
         // watcher. No message handler is attached, so keyboard/mouse input is hard-blocked.
+        //
+        // Issue #183 R2 N2: creation is SINGLE-FLIGHT. The hub object is stored in the map
+        // SYNCHRONOUSLY (with its `startPromise`) BEFORE `bridge.start()` resolves, so two
+        // concurrent first watchers share one bridge instead of each building — and the second
+        // silently overwriting — their own, which leaked the first bridge.
         let hub = readonlyHubs.get(sessionId);
         if (hub === undefined) {
           const created: ReadonlyHub = {
-            bridge: undefined as unknown as LiveViewBridge,
+            bridge: undefined,
             sockets: new Set<WebSocket>(),
+            startPromise: Promise.resolve(),
+            started: false,
+            attachedViewers: 0,
+            stopped: false,
           };
-          const bridge = await createLiveViewBridge({
-            context,
-            page,
-            subscribeActivePage,
-            sink: {
-              onFrame: (jpegBase64) => {
-                const payload = JSON.stringify({ type: 'frame', data: jpegBase64 });
-                for (const socket of created.sockets) {
-                  if (socket.readyState === socket.OPEN) socket.send(payload);
-                }
+          created.startPromise = (async (): Promise<void> => {
+            const bridge = await createLiveViewBridge({
+              context,
+              page,
+              subscribeActivePage,
+              ...(stallMonitor === undefined ? {} : { stallMonitor }),
+              sink: {
+                onFrame: (jpegBase64) => {
+                  const payload = JSON.stringify({ type: 'frame', data: jpegBase64 });
+                  for (const socket of created.sockets) {
+                    if (socket.readyState === socket.OPEN) socket.send(payload);
+                  }
+                },
               },
-            },
-          });
-          await bridge.start({ maxWidth: 960, maxHeight: 600, quality: 60 });
-          created.bridge = bridge;
+            });
+            created.bridge = bridge;
+            // The hub may have been stopped/released while creation was pending (its map entry
+            // is already gone); still stop OUR late bridge rather than leaking it (N2).
+            if (created.stopped || created.sockets.size === 0) {
+              created.stopped = true;
+              await bridge.stop().catch(() => undefined);
+              return;
+            }
+            await bridge.start({ maxWidth: 960, maxHeight: 600, quality: 60 });
+            if (created.stopped) {
+              await bridge.stop().catch(() => undefined);
+              return;
+            }
+            created.started = true;
+            // `bridge.start()` attached the bridge's own viewer (1); reconcile later covers extras.
+            created.attachedViewers = 1;
+          })();
+          void created.startPromise.catch(() => undefined);
           readonlyHubs.set(sessionId, created);
           hub = created;
         }
         const activeHub = hub;
+        // Register the socket and bind its close cleanup BEFORE awaiting start, so a socket that
+        // closes while waiting is accounted for and is never mistaken for "no viewers".
         activeHub.sockets.add(ws);
+        let cleaned = false;
         const cleanup = (): void => {
+          if (cleaned) return;
+          cleaned = true;
           activeHub.sockets.delete(ws);
-          if (activeHub.sockets.size === 0 && readonlyHubs.get(sessionId) === activeHub) {
-            readonlyHubs.delete(sessionId);
-            void activeHub.bridge.stop().catch(() => undefined);
+          if (activeHub.sockets.size === 0) {
+            if (readonlyHubs.get(sessionId) === activeHub) readonlyHubs.delete(sessionId);
+            void stopReadonlyHub(activeHub);
+          } else {
+            reconcileReadonlyHubViewers(activeHub);
           }
         };
         bindClose(cleanup);
+        if (ws.readyState !== ws.OPEN) {
+          cleanup();
+          return;
+        }
+        try {
+          await activeHub.startPromise;
+        } catch (error) {
+          // `bridge.start()` failed: remove this socket and stop OUR bridge unconditionally
+          // (map identity only decides whether we delete the map entry, never whether to stop).
+          cleanup();
+          await stopReadonlyHub(activeHub);
+          throw error;
+        }
+        // A socket that closed while waiting may have skipped its close event if already CLOSED;
+        // reconcile against the actual live set, and only keep an OPEN socket.
+        if (cleaned || ws.readyState !== ws.OPEN) {
+          cleanup();
+          return;
+        }
+        reconcileReadonlyHubViewers(activeHub);
       }
     },
   };

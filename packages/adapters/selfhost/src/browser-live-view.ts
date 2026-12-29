@@ -27,6 +27,12 @@ export interface LiveViewTicketClaims {
   actorId: string;
   workspaceId: string;
   interactive: boolean;
+  /**
+   * Session authorization generation (Issue #183 R2 02). A `reopenLocalSession` bumps the
+   * generation, so every ticket minted before the reopen is rejected on verify/consume even
+   * though its HMAC and expiry are still valid.
+   */
+  generation?: number;
   /** Unique per issue; a consumed nonce is remembered for the ticket's lifetime. */
   nonce: string;
   expiresAtSec: number;
@@ -37,6 +43,7 @@ export interface MintLiveViewTicketParams {
   actorId: string;
   workspaceId: string;
   interactive: boolean;
+  generation?: number;
   ttlSec?: number;
 }
 
@@ -44,6 +51,8 @@ export interface ConsumeLiveViewTicketExpectation {
   sessionId?: string;
   actorId?: string;
   workspaceId?: string;
+  /** When set, the ticket's generation must match exactly (old-generation tickets are refused). */
+  generation?: number;
 }
 
 export interface LiveViewTicketAuthority {
@@ -85,6 +94,7 @@ export function createLiveViewTicketAuthority(options: {
         actorId: params.actorId,
         workspaceId: params.workspaceId,
         interactive: params.interactive,
+        ...(params.generation === undefined ? {} : { generation: params.generation }),
         nonce: randomBytes(16).toString('base64url'),
         expiresAtSec: Math.floor(Date.now() / 1000) + ttl,
       };
@@ -132,6 +142,12 @@ export function createLiveViewTicketAuthority(options: {
     }
     if (expected.workspaceId !== undefined && claims.workspaceId !== expected.workspaceId) {
       throw new Error('live view ticket workspace mismatch');
+    }
+    if (
+      expected.generation !== undefined &&
+      (claims.generation ?? 0) !== expected.generation
+    ) {
+      throw new Error('live view ticket is from a stale session generation');
     }
     return claims;
   }
@@ -275,11 +291,49 @@ export interface LiveViewFrameSink {
   onFrame(jpegBase64: string): void;
 }
 
+/** Rolling screencast frame statistics (Issue #183 护栏 1). */
+export interface LiveViewFrameStats {
+  frameCount: number;
+  /** Epoch ms of the last `Page.screencastFrame`, or null before the first frame. */
+  lastFrameAtMs: number | null;
+  /** Epoch ms of the last successful `Page.screencastFrameAck`, or null. */
+  lastAckAtMs: number | null;
+}
+
+/** Real frame + stall health snapshot for a Live View session (Issue #183 R1 08). */
+export interface LiveViewFrameHealth {
+  lastFrameAtMs: number | null;
+  lastAckAtMs: number | null;
+  frameCount: number;
+  frameStalled: boolean;
+  stalledSinceMs: number | null;
+}
+
+/** Lightweight liveness probe: resolves true while the page/CDP session is alive. */
+export type LiveViewProbe = () => Promise<boolean>;
+
 export interface LiveViewBridge {
   start(options?: { maxWidth?: number; maxHeight?: number; quality?: number }): Promise<void>;
   /** Forward one parsed input message from the browser UI to the remote Chromium. */
   dispatchInput(message: unknown): Promise<void>;
   stop(): Promise<void>;
+  /** Current rolling frame statistics (Issue #183 护栏 1). */
+  getFrameStats(): LiveViewFrameStats;
+  /** Real frame + stall health snapshot (from the bridge's or session's monitor). */
+  getFrameHealth(): LiveViewFrameHealth;
+  /**
+   * Register an additional viewer. `bridge.start()` already registers the bridge's own
+   * viewer once; watcher hubs with multiple sockets can account for each extra socket.
+   */
+  attachViewer(): void;
+  /** Detach one viewer; `stop()` detaches every viewer still registered by this bridge. */
+  detachViewer(): void;
+  /** Update the window lifecycle state used by stall detection. */
+  setWindowState(state: StallWindowState): void;
+  /** Subscribe to `frameStalled` transitions only (returns an unsubscribe function). */
+  onStallChange(callback: (state: FrameStallState) => void): () => void;
+  /** Evaluate stall detection immediately and return the updated health snapshot. */
+  evaluateFrameHealth(): Promise<LiveViewFrameHealth>;
 }
 
 interface ScreencastOptions {
@@ -306,12 +360,51 @@ export async function createLiveViewBridge(params: {
    * falls back to watching `context.on('page')`, which only catches new popups.
    */
   subscribeActivePage?: (cb: (page: Page) => void) => () => void;
+  /** Called on every screencast frame/ack with the rolling statistics (Issue #183 护栏 1). */
+  onFrameStats?: (stats: LiveViewFrameStats) => void;
+  /**
+   * Optional session-level stall monitor. When supplied, this bridge reports its frames, acks
+   * and viewers into it and `getFrameHealth()` / `onStallChange()` delegate to it. When
+   * omitted, the bridge owns a private monitor configured by `stall`.
+   */
+  stallMonitor?: SessionStallMonitor;
+  /** Configuration for the bridge-owned stall monitor (ignored when `stallMonitor` is set). */
+  stall?: LiveViewStallOptions;
+  /** Convenience subscription to stall transitions for this bridge's monitor. */
+  onStallChange?: (state: FrameStallState) => void;
 }): Promise<LiveViewBridge> {
   let currentPage = params.page;
   let session: CDPSession = await params.context.newCDPSession(currentPage);
   let started = false;
   let stopped = false;
   let screencastOptions: ScreencastOptions = { maxWidth: 1280, maxHeight: 800, quality: 75 };
+  const frameStats: LiveViewFrameStats = { frameCount: 0, lastFrameAtMs: null, lastAckAtMs: null };
+
+  const stallConfig = params.stall ?? {};
+  const ownMonitor =
+    params.stallMonitor === undefined
+      ? createSessionStallMonitor({
+          ...stallConfig,
+          pollIntervalMs: stallConfig.pollIntervalMs ?? 1000,
+        })
+      : undefined;
+  const monitor = params.stallMonitor ?? ownMonitor!;
+  const unsubscribeConfiguredStall =
+    params.onStallChange === undefined ? undefined : monitor.onStallChange(params.onStallChange);
+  const defaultProbe = createCdpStallProbe((method, probeParams) =>
+    (session.send as unknown as CdpProbeSender)(method, probeParams),
+  );
+  const unregisterFallbackProbe = monitor.registerProbe(defaultProbe);
+  let attachedViewers = 0;
+  let ownViewerAttached = false;
+
+  function publishFrameStats(): void {
+    try {
+      params.onFrameStats?.({ ...frameStats });
+    } catch {
+      // Observability only.
+    }
+  }
 
   async function attach(target: Page): Promise<void> {
     // Re-attaching to the page already being cast (e.g. a goto that stays on the same page)
@@ -350,6 +443,10 @@ export async function createLiveViewBridge(params: {
     const bound = session;
     bound.on('Page.screencastFrame', async (frame: { data: string; sessionId: number }) => {
       if (stopped || bound !== session) return;
+      frameStats.frameCount += 1;
+      frameStats.lastFrameAtMs = Date.now();
+      monitor.noteFrame();
+      publishFrameStats();
       try {
         params.sink.onFrame(frame.data);
       } catch {
@@ -357,6 +454,9 @@ export async function createLiveViewBridge(params: {
       }
       try {
         await bound.send('Page.screencastFrameAck', { sessionId: frame.sessionId });
+        frameStats.lastAckAtMs = Date.now();
+        monitor.noteAck();
+        publishFrameStats();
       } catch {
         // ignore ack failures
       }
@@ -394,6 +494,14 @@ export async function createLiveViewBridge(params: {
   async function stopBridge(): Promise<void> {
     if (stopped) return;
     stopped = true;
+    while (attachedViewers > 0) {
+      attachedViewers -= 1;
+      monitor.detachViewer();
+    }
+    ownViewerAttached = false;
+    unsubscribeConfiguredStall?.();
+    unregisterFallbackProbe();
+    if (ownMonitor !== undefined) ownMonitor.dispose();
     if (params.subscribeActivePage === undefined) params.context.off('page', onNewPage);
     unsubscribeActivePage?.();
     params.context.off('close', onContextClose);
@@ -420,6 +528,11 @@ export async function createLiveViewBridge(params: {
       }
       if (!started) {
         started = true;
+        if (!ownViewerAttached) {
+          ownViewerAttached = true;
+          attachedViewers += 1;
+          monitor.attachViewer();
+        }
         await startScreencast();
       }
     },
@@ -429,11 +542,488 @@ export async function createLiveViewBridge(params: {
     async stop() {
       await stopBridge();
     },
+    getFrameStats() {
+      return { ...frameStats };
+    },
+    getFrameHealth() {
+      return monitor.getFrameHealth();
+    },
+    attachViewer() {
+      if (stopped) return;
+      attachedViewers += 1;
+      monitor.attachViewer();
+    },
+    detachViewer() {
+      if (attachedViewers <= 0) return;
+      attachedViewers -= 1;
+      monitor.detachViewer();
+      if (attachedViewers === 0) ownViewerAttached = false;
+    },
+    setWindowState(state) {
+      monitor.setWindowState(state);
+    },
+    onStallChange(callback) {
+      return monitor.onStallChange(callback);
+    },
+    async evaluateFrameHealth() {
+      return await monitor.evaluate();
+    },
   };
 }
 
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** The window lifecycle state the stall detector reasons about (mirrors core). */
+export type StallWindowState = 'normal' | 'minimized' | 'hidden' | 'closed' | 'unavailable';
+
+export interface FrameStallState {
+  frameStalled: boolean;
+  /** Epoch ms when the current stall began (the last frame before silence), if stalled. */
+  stalledSinceMs?: number;
+  lastFrameAtMs?: number;
+}
+
+export interface FrameStallDetectorOptions {
+  /** Silence threshold; clamped to 3000–5000 ms (default 4000). */
+  thresholdMs?: number;
+  now?: () => number;
+  getWindowState: () => StallWindowState;
+  /** True while a Live View has an active viewer attached. */
+  hasActiveViewer: () => boolean;
+  /** Lightweight CDP liveness probe (e.g. `Runtime.evaluate('1')`), resolves true when alive. */
+  probe: () => Promise<boolean>;
+  probeTimeoutMs?: number;
+  /** Called only when `frameStalled` flips (Issue #183: emit on transition only). */
+  onStateChange?: (state: FrameStallState) => void;
+}
+
+export interface FrameStallDetector {
+  noteFrame(atMs?: number): void;
+  getState(): FrameStallState;
+  /** Evaluate once; returns the possibly-updated state. Never throws. */
+  evaluate(): Promise<FrameStallState>;
+  /** Cancel an in-flight probe/timeout and discard its result (non-terminal). */
+  cancel(): void;
+  /** Cancel all timers/probes and stop emitting callbacks permanently. */
+  dispose(): void;
+}
+
+/**
+ * Detect a stalled screencast without false-positives on a static page.
+ *
+ * A minimized/hidden/closed/unavailable window or an idle (no-viewer) session is expected to
+ * produce no frames, so it never reports a stall. Only when the window is `normal`, a viewer is
+ * attached and the gap since the last frame (or since the detector started when no frame has
+ * arrived yet) exceeds the threshold does it run a single-flight lightweight CDP probe; only a
+ * probe that fails/times out flips `frameStalled` to true. The callback fires only on a
+ * transition, and a probe result is discarded if a new frame, a non-visible window or a viewer
+ * change arrived while it was in flight.
+ */
+export function createFrameStallDetector(options: FrameStallDetectorOptions): FrameStallDetector {
+  const now = options.now ?? Date.now;
+  const rawThreshold = options.thresholdMs ?? 4000;
+  const thresholdMs = Math.min(5000, Math.max(3000, rawThreshold));
+  const probeTimeoutMs = Math.max(1, options.probeTimeoutMs ?? 1500);
+  const startedAtMs = now();
+  let lastFrameAtMs: number | null = null;
+  let frameGeneration = 0;
+  let frameStalled = false;
+  let stalledSinceMs: number | undefined;
+  let disposed = false;
+  let activeCancel: (() => void) | undefined;
+  let inFlight: Promise<FrameStallState> | null = null;
+
+  function snapshot(): FrameStallState {
+    return {
+      frameStalled,
+      ...(stalledSinceMs === undefined ? {} : { stalledSinceMs }),
+      ...(lastFrameAtMs === null ? {} : { lastFrameAtMs }),
+    };
+  }
+
+  function setStalled(next: boolean, sinceMs?: number): void {
+    if (disposed) return;
+    if (next === frameStalled) return;
+    frameStalled = next;
+    stalledSinceMs = next ? sinceMs : undefined;
+    try {
+      options.onStateChange?.(snapshot());
+    } catch {
+      // never break the caller on a state callback
+    }
+  }
+
+  function cancelActiveProbe(): void {
+    const cancel = activeCancel;
+    activeCancel = undefined;
+    cancel?.();
+  }
+
+  function runProbe(): Promise<{ alive: boolean }> {
+    return new Promise((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let cancel!: () => void;
+      const finish = (result: { alive: boolean }): void => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (activeCancel === cancel) activeCancel = undefined;
+        resolve(result);
+      };
+      cancel = () => finish({ alive: false });
+      activeCancel = cancel;
+      timer = setTimeout(() => finish({ alive: false }), probeTimeoutMs);
+      let probeResult: Promise<boolean>;
+      try {
+        probeResult = Promise.resolve(options.probe());
+      } catch {
+        finish({ alive: false });
+        return;
+      }
+      probeResult.then(
+        (alive) => finish({ alive: alive === true }),
+        () => finish({ alive: false }),
+      );
+    });
+  }
+
+  return {
+    noteFrame(atMs) {
+      if (disposed) return;
+      lastFrameAtMs = atMs ?? now();
+      frameGeneration += 1;
+      // A fresh frame invalidates any in-flight probe and clears the stall immediately.
+      cancelActiveProbe();
+      setStalled(false);
+    },
+    getState() {
+      return snapshot();
+    },
+    cancel() {
+      cancelActiveProbe();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      cancelActiveProbe();
+      inFlight = null;
+    },
+    async evaluate() {
+      if (disposed) return snapshot();
+      const current = now();
+      const windowState = options.getWindowState();
+      const viewerActive = options.hasActiveViewer();
+      // A non-visible window or an idle session is expected to be silent: never a stall, and
+      // cancel any probe started before visibility/viewers changed.
+      if (windowState !== 'normal' || !viewerActive) {
+        cancelActiveProbe();
+        setStalled(false);
+        return snapshot();
+      }
+      if (inFlight !== null) return await inFlight;
+      const silenceSince = lastFrameAtMs ?? startedAtMs;
+      if (current - silenceSince <= thresholdMs) {
+        setStalled(false);
+        return snapshot();
+      }
+      const generationAtProbeStart = frameGeneration;
+      const promise = (async (): Promise<FrameStallState> => {
+        const probe = await runProbe();
+        if (disposed) return snapshot();
+        const afterWindowState = options.getWindowState();
+        const afterViewerActive = options.hasActiveViewer();
+        const discarded =
+          generationAtProbeStart !== frameGeneration ||
+          afterWindowState !== windowState ||
+          afterWindowState !== 'normal' ||
+          !afterViewerActive;
+        if (discarded) {
+          // A new frame, window hide/minimize/close or last-viewer departure invalidated the
+          // probe while it was in flight: never report a stall from stale evidence.
+          if (afterWindowState !== 'normal' || !afterViewerActive) setStalled(false);
+          return snapshot();
+        }
+        setStalled(!probe.alive, silenceSince);
+        return snapshot();
+      })();
+      inFlight = promise;
+      try {
+        return await promise;
+      } finally {
+        if (inFlight === promise) inFlight = null;
+      }
+    },
+  };
+}
+
+/** Configuration accepted by a bridge-owned `SessionStallMonitor`. */
+export interface LiveViewStallOptions {
+  /** Silence threshold; clamped to 3000–5000 ms (default 4000). */
+  thresholdMs?: number;
+  probeTimeoutMs?: number;
+  /** Poll interval while viewers are attached (default 1000 ms; 0 disables polling). */
+  pollIntervalMs?: number;
+  now?: () => number;
+  /** Cached initial window state when no dynamic getter is supplied (default 'normal'). */
+  windowState?: StallWindowState;
+  /** Dynamic window-state source; takes precedence over `setWindowState` writes. */
+  getWindowState?: () => StallWindowState;
+  /** Explicit liveness probe (mocked in tests); defaults to the bridge's CDP probe. */
+  probe?: LiveViewProbe;
+  /** Called only when `frameStalled` flips. */
+  onStallChange?: (state: FrameStallState) => void;
+}
+
+export interface SessionStallMonitorOptions extends LiveViewStallOptions {
+  /** Initial viewer count; default 0. */
+  initialViewerCount?: number;
+}
+
+export interface SessionStallMonitor {
+  /** Register one attached viewer (starts polling when the count becomes positive). */
+  attachViewer(): number;
+  /** Unregister one viewer; at zero, polling stops, in-flight probes cancel, stall clears. */
+  detachViewer(): number;
+  /** Replace the absolute viewer count (e.g. provider/socket-level accounting). */
+  setViewerCount(count: number): void;
+  getViewerCount(): number;
+  /** Update the cached window state (used when no dynamic getter was supplied). */
+  setWindowState(state: StallWindowState): void;
+  getWindowState(): StallWindowState;
+  /** Record a screencast frame (resets any stall). */
+  noteFrame(atMs?: number): void;
+  /** Record a successful screencast ack. */
+  noteAck(atMs?: number): void;
+  getFrameHealth(): LiveViewFrameHealth;
+  getState(): FrameStallState;
+  /** Evaluate once (single-flight inside the detector) and return updated health. */
+  evaluate(): Promise<LiveViewFrameHealth>;
+  /** Subscribe to stall transitions only; returns an unsubscribe function. */
+  onStallChange(callback: (state: FrameStallState) => void): () => void;
+  /**
+   * Register a fallback CDP probe (e.g. from a bridge's live CDP session). It is used only
+   * when no explicit `probe` option was supplied; returns an unregister function.
+   */
+  registerProbe(probe: LiveViewProbe): () => void;
+  /** Start the periodic evaluation timer (idempotent). */
+  start(): void;
+  /** Stop the periodic timer and cancel any in-flight probe/timeout. */
+  stop(): void;
+  /** Terminal cleanup: timers, probes and listeners are released. */
+  dispose(): void;
+}
+
+/**
+ * Session-level Live View frame health controller (Issue #183 R1 08).
+ *
+ * Aggregates real frame/ack statistics and viewer count for one browser session, and owns
+ * the stall detector + polling timer. A viewer leaving (count → 0), a non-visible/closed
+ * window, or session disposal clears/releases detection promptly.
+ */
+export function createSessionStallMonitor(
+  options: SessionStallMonitorOptions = {},
+): SessionStallMonitor {
+  const now = options.now ?? Date.now;
+  const pollIntervalMs = options.pollIntervalMs ?? 1000;
+  let windowState: StallWindowState = options.windowState ?? 'normal';
+  let viewerCount = Math.max(0, Math.trunc(options.initialViewerCount ?? 0));
+  let frameCount = 0;
+  let lastAckAtMs: number | null = null;
+  let disposed = false;
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+  const listeners = new Set<(state: FrameStallState) => void>();
+  if (options.onStallChange !== undefined) listeners.add(options.onStallChange);
+  const explicitProbe = options.probe;
+  const fallbackProbes = new Map<symbol, LiveViewProbe>();
+
+  function resolveProbe(): Promise<boolean> {
+    if (explicitProbe !== undefined) return explicitProbe();
+    const probes = [...fallbackProbes.values()];
+    if (probes.length === 0) return Promise.resolve(true);
+    if (probes.length === 1) return probes[0]!().catch(() => false);
+    return Promise.all(probes.map((probe) => probe().catch(() => false))).then((results) =>
+      results.some(Boolean),
+    );
+  }
+
+  const detector = createFrameStallDetector({
+    ...(options.thresholdMs === undefined ? {} : { thresholdMs: options.thresholdMs }),
+    ...(options.probeTimeoutMs === undefined ? {} : { probeTimeoutMs: options.probeTimeoutMs }),
+    now,
+    getWindowState: () =>
+      options.getWindowState !== undefined ? options.getWindowState() : windowState,
+    hasActiveViewer: () => viewerCount > 0,
+    probe: resolveProbe,
+    onStateChange: (state) => {
+      if (disposed) return;
+      for (const listener of [...listeners]) {
+        try {
+          listener(state);
+        } catch {
+          // Observability only.
+        }
+      }
+    },
+  });
+
+  function health(): LiveViewFrameHealth {
+    const state = detector.getState();
+    return {
+      lastFrameAtMs: state.lastFrameAtMs ?? null,
+      lastAckAtMs,
+      frameCount,
+      frameStalled: state.frameStalled,
+      stalledSinceMs: state.stalledSinceMs ?? null,
+    };
+  }
+
+  function clearPollTimer(): void {
+    if (pollTimer !== undefined) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+  }
+
+  function start(): void {
+    if (disposed || pollIntervalMs <= 0 || pollTimer !== undefined) return;
+    pollTimer = setInterval(() => {
+      void evaluate().catch(() => undefined);
+    }, pollIntervalMs);
+    const maybeUnref = pollTimer as unknown as { unref?: () => void };
+    maybeUnref.unref?.();
+  }
+
+  async function evaluate(): Promise<LiveViewFrameHealth> {
+    if (disposed) return health();
+    await detector.evaluate();
+    return health();
+  }
+
+  function refreshViewerLifecycle(): void {
+    if (disposed) return;
+    if (viewerCount <= 0) {
+      clearPollTimer();
+      void evaluate();
+      return;
+    }
+    start();
+  }
+
+  if (viewerCount > 0) start();
+
+  return {
+    attachViewer() {
+      if (disposed) return viewerCount;
+      viewerCount += 1;
+      refreshViewerLifecycle();
+      return viewerCount;
+    },
+    detachViewer() {
+      if (disposed) return 0;
+      viewerCount = Math.max(0, viewerCount - 1);
+      refreshViewerLifecycle();
+      return viewerCount;
+    },
+    setViewerCount(count) {
+      if (disposed) return;
+      viewerCount = Math.max(0, Math.trunc(count));
+      refreshViewerLifecycle();
+    },
+    getViewerCount() {
+      return viewerCount;
+    },
+    setWindowState(state) {
+      if (disposed) return;
+      windowState = state;
+      if (state !== 'normal' || viewerCount <= 0) {
+        if (viewerCount <= 0) clearPollTimer();
+        void evaluate();
+      } else {
+        start();
+      }
+    },
+    getWindowState() {
+      return options.getWindowState !== undefined ? options.getWindowState() : windowState;
+    },
+    noteFrame(atMs) {
+      if (disposed) return;
+      frameCount += 1;
+      detector.noteFrame(atMs);
+    },
+    noteAck(atMs) {
+      if (disposed) return;
+      lastAckAtMs = atMs ?? now();
+    },
+    getFrameHealth() {
+      return health();
+    },
+    getState() {
+      return detector.getState();
+    },
+    evaluate,
+    onStallChange(callback) {
+      if (disposed) return () => undefined;
+      listeners.add(callback);
+      return () => {
+        listeners.delete(callback);
+      };
+    },
+    registerProbe(probe) {
+      if (disposed) return () => undefined;
+      const token = Symbol('live-view-stall-probe');
+      fallbackProbes.set(token, probe);
+      return () => {
+        fallbackProbes.delete(token);
+      };
+    },
+    start,
+    stop() {
+      clearPollTimer();
+      detector.cancel();
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      clearPollTimer();
+      detector.dispose();
+      listeners.clear();
+      fallbackProbes.clear();
+    },
+  };
+}
+
+/** Send function shape needed by the default CDP liveness probe. */
+export type CdpProbeSender = (
+  method: string,
+  params?: Record<string, unknown>,
+) => Promise<unknown>;
+
+/**
+ * Lightweight default CDP liveness probe (`Runtime.evaluate('1')`). Any resolved response
+ * counts as alive; a rejection, synchronous throw or timeout resolves false. The timeout
+ * timer is always cleared on every exit path.
+ */
+export function createCdpStallProbe(send: CdpProbeSender, timeoutMs = 1500): LiveViewProbe {
+  const timeout = Math.max(1, timeoutMs);
+  return async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => send('Runtime.evaluate', { expression: '1', returnByValue: true })),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('CDP stall probe timed out')), timeout);
+        }),
+      ]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
 }
 
 async function dispatchCdpInput(session: CDPSession, message: unknown): Promise<void> {

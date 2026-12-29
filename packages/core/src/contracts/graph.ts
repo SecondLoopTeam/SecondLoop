@@ -522,6 +522,15 @@ export type CanvasStreamEventKind =
   | 'browser_queue_acquired'
   | 'browser_queue_abandoned'
   /**
+   * A desktop local browser window's lifecycle changed (Issue #183). Payload convention:
+   * `{ sessionId, state, available, visible, platform?, reason?, frameStalled?,
+   * stalledSinceMs? }`, derived from {@link BrowserWindowState}. Published only for
+   * run-scoped sessions (a settings-page pre-login session has no run SSE) and consumed by
+   * the canvas as an independent per-session state overlay, NOT as a checkpoint. Never
+   * carries cookies, storage, a CDP endpoint or a user-data-dir path.
+   */
+  | 'browser_window_state'
+  /**
    * A gateway-mediated MCP tool call started (Issue #93). Published before the tool runs so
    * the step's execution record can render the call timeline; payload carries the scrubbed
    * server/tool names and input summary. Paired with `mcp_tool_finished`.

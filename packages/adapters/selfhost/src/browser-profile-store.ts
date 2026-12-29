@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { and, eq, notLike, sql } from 'drizzle-orm';
+import { and, eq, lt, notLike, sql } from 'drizzle-orm';
 import type {
   BrowserProfileStatus,
   BrowserProfileStorePort,
@@ -48,6 +48,43 @@ const DEFAULT_MAX_CIPHERTEXT_BYTES = 4 * 1024 * 1024;
  * being duplicated at every save site.
  */
 export const DEFAULT_BROWSER_PROFILE_TTL_DAYS = 30;
+
+/**
+ * Reserved prefix for session-private reopen snapshots.
+ *
+ * Rows whose `profileKey` starts with this prefix are internal snapshot state, written only by
+ * the dedicated `saveSessionSnapshot` / `loadSessionSnapshot` / `deleteSessionSnapshot` methods.
+ * They must never surface as a user/model-visible login account, and no write may reach an
+ * explicit account through them. `listProfiles`, `getProfile` and `findActiveProfileForSite`
+ * all exclude them.
+ */
+export const RESERVED_SESSION_SNAPSHOT_PREFIX = '__session_tmp__:';
+
+/** Key for the session-private snapshot methods: `(workspace, owner, session)` scoped. */
+export interface SessionSnapshotKeyParams {
+  workspaceId: string;
+  ownerActorId: string;
+  sessionId: string;
+}
+
+/** A snapshot write; `expiresAt` defaults to `defaultTtlDays` from the store options. */
+export interface SaveSessionSnapshotParams extends SessionSnapshotKeyParams {
+  state: SerializedBrowserState;
+  expiresAt?: string;
+  /**
+   * Issue #183 R4 N3: the reopen generation the caller captured when it STARTED the export. When
+   * set, the write is dropped unless the owned session row's current `reopenGeneration` still
+   * matches — so a late save from an OLD generation can never overwrite the new generation's
+   * snapshot after a reopen advanced the generation.
+   */
+  expectedGeneration?: number;
+}
+
+/** Optional filters for the physical expiry sweep. */
+export interface PurgeSessionSnapshotsParams {
+  workspaceId?: string;
+  now?: Date;
+}
 
 export interface SelfhostBrowserProfileStoreOptions {
   db: RepositoryDb;
@@ -101,6 +138,14 @@ export interface SelfhostBrowserProfileStore extends BrowserProfileStorePort {
     ownerActorId: string,
     hostname: string,
   ): Promise<BrowserProfileSummary | null>;
+  /** N3/N1: write the session-private `__session_tmp__:<sessionId>` reopen snapshot. */
+  saveSessionSnapshot(params: SaveSessionSnapshotParams): Promise<void>;
+  /** N3: read the unexpired session-private snapshot, or null. */
+  loadSessionSnapshot(params: SessionSnapshotKeyParams): Promise<SerializedBrowserState | null>;
+  /** N3: physically delete the session-private snapshot row. */
+  deleteSessionSnapshot(params: SessionSnapshotKeyParams): Promise<void>;
+  /** N3: physically delete every expired session-private snapshot; returns rows removed. */
+  purgeExpiredSessionSnapshots(params?: PurgeSessionSnapshotsParams): Promise<number>;
 }
 
 function matchesSiteDomain(profile: BrowserProfileSummary, domain: string): boolean {
@@ -144,6 +189,57 @@ export function createSelfhostBrowserProfileStore(
     );
   }
 
+  /** Shared encrypt-at-rest for both explicit profiles and session-private snapshots. */
+  function prepareStateBlob(
+    workspaceId: string,
+    ownerActorId: string,
+    profileKey: string,
+    state: SerializedBrowserState,
+    expiresAt: string | undefined,
+  ): { blob: string; now: Date; expiresAt: Date } {
+    if (!isSerializedBrowserState(state)) {
+      throw new Error('refusing to save a browser state that failed structural validation');
+    }
+    const plaintext = JSON.stringify(state);
+    const plaintextBytes = Buffer.byteLength(plaintext, 'utf8');
+    if (plaintextBytes > maxPlaintext) {
+      throw new Error(
+        `browser state plaintext is ${plaintextBytes} bytes, over the ${maxPlaintext}-byte cap`,
+      );
+    }
+    const blob = encryptWithOptions(signingSecret, plaintext, {
+      purpose: STATE_PURPOSE,
+      aad: aadFor(workspaceId, ownerActorId, profileKey),
+      compress: true,
+    });
+    if (Buffer.byteLength(blob, 'utf8') > maxCiphertext) {
+      throw new Error(
+        `browser state ciphertext is ${Buffer.byteLength(blob, 'utf8')} bytes, over the ${maxCiphertext}-byte cap`,
+      );
+    }
+    const now = new Date();
+    const expires =
+      expiresAt === undefined ? new Date(now.getTime() + defaultTtlMs) : new Date(expiresAt);
+    if (Number.isNaN(expires.getTime())) {
+      throw new Error(`invalid browser profile expiresAt: ${String(expiresAt)}`);
+    }
+    return { blob, now, expiresAt: expires };
+  }
+
+  /**
+   * N3: the reserved session-snapshot namespace is internal. Public profile entry points must
+   * reject it with a clear argument error so no caller can read, overwrite, relabel or delete a
+   * session-private snapshot through the login/profiles API (which would also let it resurrect
+   * an explicit account or surface as a user-visible login).
+   */
+  function assertWritableProfileKey(profileKey: string, method: string): void {
+    if (profileKey.startsWith(RESERVED_SESSION_SNAPSHOT_PREFIX)) {
+      throw new Error(
+        `参数错误：profile key “${profileKey}” 属于会话私有快照命名空间（${RESERVED_SESSION_SNAPSHOT_PREFIX}），不能通过 ${method}() 访问`,
+      );
+    }
+  }
+
   return {
     async listProfiles(workspaceId, ownerActorId): Promise<BrowserProfileSummary[]> {
       const rows = await db
@@ -158,10 +254,14 @@ export function createSelfhostBrowserProfileStore(
             notLike(browserProfiles.profileKey, 'device.%'),
           ),
         );
-      return rows.map(toSummary);
+      return rows
+        .filter((row) => !row.profileKey.startsWith(RESERVED_SESSION_SNAPSHOT_PREFIX))
+        .map(toSummary);
     },
 
     async getProfile(workspaceId, ownerActorId, profileKey) {
+      // N3: reserved session-private snapshots are not addressable through the public store.
+      if (profileKey.startsWith(RESERVED_SESSION_SNAPSHOT_PREFIX)) return null;
       const rows = await db
         .select()
         .from(browserProfiles)
@@ -172,6 +272,7 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async upsertProfile(params: UpsertBrowserProfileParams): Promise<BrowserProfileSummary> {
+      assertWritableProfileKey(params.profileKey, 'upsertProfile');
       // P0-2: keep the named-account columns in lockstep with the legacy profile columns so a
       // `persistLoginState` write of `auto.<domain>` is still visible to the 3A gate.
       const domainBindings = [...params.allowedDomains];
@@ -220,6 +321,7 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async loadDecryptedState(workspaceId, ownerActorId, profileKey) {
+      assertWritableProfileKey(profileKey, 'loadDecryptedState');
       const rows = await db
         .select()
         .from(browserProfiles)
@@ -262,32 +364,14 @@ export function createSelfhostBrowserProfileStore(
     async saveEncryptedState(
       params: SaveEncryptedBrowserStateParams,
     ): Promise<BrowserProfileSummary> {
-      if (!isSerializedBrowserState(params.state)) {
-        throw new Error('refusing to save a browser state that failed structural validation');
-      }
-      const plaintext = JSON.stringify(params.state);
-      if (Buffer.byteLength(plaintext, 'utf8') > maxPlaintext) {
-        throw new Error(
-          `browser state plaintext is ${Buffer.byteLength(plaintext, 'utf8')} bytes, over the ${maxPlaintext}-byte cap`,
-        );
-      }
-      const blob = encryptWithOptions(signingSecret, plaintext, {
-        purpose: STATE_PURPOSE,
-        aad: aadFor(params.workspaceId, params.ownerActorId, params.profileKey),
-        compress: true,
-      });
-      if (Buffer.byteLength(blob, 'utf8') > maxCiphertext) {
-        throw new Error(
-          `browser state ciphertext is ${Buffer.byteLength(blob, 'utf8')} bytes, over the ${maxCiphertext}-byte cap`,
-        );
-      }
-
-      const now = new Date();
-      const expiresAt =
-        params.expiresAt === undefined ? new Date(now.getTime() + defaultTtlMs) : new Date(params.expiresAt);
-      if (Number.isNaN(expiresAt.getTime())) {
-        throw new Error(`invalid browser profile expiresAt: ${String(params.expiresAt)}`);
-      }
+      assertWritableProfileKey(params.profileKey, 'saveEncryptedState');
+      const { blob, now, expiresAt } = prepareStateBlob(
+        params.workspaceId,
+        params.ownerActorId,
+        params.profileKey,
+        params.state,
+        params.expiresAt,
+      );
       const where =
         params.expectedVersion === undefined
           ? keyWhere(params.workspaceId, params.ownerActorId, params.profileKey)
@@ -323,6 +407,7 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async markStatus(workspaceId, ownerActorId, profileKey, status) {
+      assertWritableProfileKey(profileKey, 'markStatus');
       await db
         .update(browserProfiles)
         .set({
@@ -337,6 +422,7 @@ export function createSelfhostBrowserProfileStore(
     },
 
     async deleteProfile(workspaceId, ownerActorId, profileKey) {
+      assertWritableProfileKey(profileKey, 'deleteProfile');
       // P2-1: device-trust rows are cleared only through the proxy trust-clear path; the
       // browser-profile delete facade must never remove them.
       if (profileKey.startsWith('device.')) return;
@@ -355,7 +441,11 @@ export function createSelfhostBrowserProfileStore(
       const domain = registrableDomain(raw);
       if (domain === null) return null;
       const now = new Date();
-      const usable = (row: ProfileRow): boolean => row.status === 'active' && !isExpired(row, now);
+      const usable = (row: ProfileRow): boolean =>
+        row.status === 'active' &&
+        !isExpired(row, now) &&
+        // N3: never surface a session-private reopen snapshot as a real site session.
+        !row.profileKey.startsWith(RESERVED_SESSION_SNAPSHOT_PREFIX);
 
       // 1. The implicit site session (`auto.<registrableDomain>`) wins when present.
       const autoRows = await db
@@ -397,6 +487,135 @@ export function createSelfhostBrowserProfileStore(
         .filter((profile) => profile.profileKey.startsWith('device.'))
         .sort(byFreshness);
       return deviceMatches[0] ?? null;
+    },
+
+    /**
+     * N3/N1: write the session-private reopen snapshot at `__session_tmp__:<sessionId>`.
+     *
+     * Deliberately separate from `saveEncryptedState`: it only ever touches a reserved-prefix
+     * row, so it can never resurrect a revoked account, flip a status to `active`, or rewrite an
+     * explicit profile's `lastVerifiedAt`/`expiresAt`.
+     */
+    async saveSessionSnapshot({ workspaceId, ownerActorId, sessionId, state, expiresAt, expectedGeneration }) {
+      const profileKey = `${RESERVED_SESSION_SNAPSHOT_PREFIX}${sessionId}`;
+      const prepared = prepareStateBlob(workspaceId, ownerActorId, profileKey, state, expiresAt);
+      // N3: one transaction that LOCKS the owning `browser_sessions` row (`FOR UPDATE`) and then
+      // positively validates it before writing. Holding the row lock serializes this snapshot with
+      // a concurrent explicit release / reopen terminalization, so the read and the write can never
+      // disagree. The guards are positive (not a NOT EXISTS): the row MUST exist, match the tenant,
+      // not be in a terminal close reason, and (when supplied) still be at the expected generation.
+      // A late save from an old generation is therefore dropped instead of overwriting newer state.
+      await db.transaction(async (tx) => {
+        const locked = await tx.execute(sql`
+          SELECT status AS status,
+                 checkpoint_meta->>'closeReason' AS close_reason,
+                 COALESCE((checkpoint_meta->>'reopenGeneration')::int, 0) AS reopen_generation
+          FROM "browser_sessions"
+          WHERE id = ${sessionId}
+            AND workspace_id = ${workspaceId}
+            AND owner_actor_id = ${ownerActorId}
+          FOR UPDATE
+        `);
+        const rows = (Array.isArray(locked)
+          ? locked
+          : ((locked as { rows?: unknown[] }).rows ?? [])) as Array<{
+          status: string;
+          close_reason: string | null;
+          reopen_generation: number | string | null;
+        }>;
+        const row = rows[0];
+        // No matching session row: nothing to protect, so drop (never write an orphan snapshot).
+        if (row === undefined) return;
+        // A failed session is terminal.
+        if (row.status === 'failed') return;
+        const closeReason = row.close_reason ?? '';
+        // Only a live OR OS-close-reopenable (`user_closed`) row accepts a snapshot; any terminal
+        // release reason drops it.
+        if (closeReason !== '' && closeReason !== 'user_closed') return;
+        if (expectedGeneration !== undefined) {
+          const rawGeneration = row.reopen_generation;
+          const generation =
+            typeof rawGeneration === 'number' ? rawGeneration : Number(rawGeneration ?? 0);
+          if ((Number.isFinite(generation) ? generation : 0) !== expectedGeneration) return;
+        }
+        await tx.execute(sql`
+          INSERT INTO "browser_profiles"
+            ("id", "workspace_id", "owner_actor_id", "profile_key", "display_name", "start_url",
+             "allowed_domains", "domain_bindings", "account_kind", "status", "state_version",
+             "encrypted_state_blob", "last_verified_at", "expires_at", "updated_at")
+          SELECT ${randomUUID()}, ${workspaceId}, ${ownerActorId}, ${profileKey},
+                 ${`临时会话 ${sessionId.slice(0, 8)}`}, 'about:blank', '[]'::jsonb, '[]'::jsonb,
+                 'auto', 'active', 0, ${prepared.blob},
+                 ${prepared.now.toISOString()}::timestamptz,
+                 ${prepared.expiresAt.toISOString()}::timestamptz,
+                 ${prepared.now.toISOString()}::timestamptz
+          ON CONFLICT ("workspace_id", "owner_actor_id", "profile_key") DO UPDATE
+            SET "encrypted_state_blob" = EXCLUDED."encrypted_state_blob",
+                "state_version" = "browser_profiles"."state_version" + 1,
+                "last_verified_at" = EXCLUDED."last_verified_at",
+                "expires_at" = EXCLUDED."expires_at",
+                "updated_at" = EXCLUDED."updated_at"
+        `);
+      });
+    },
+
+    /** N3: read back the session-private snapshot, dropping it physically once it has expired. */
+    async loadSessionSnapshot({ workspaceId, ownerActorId, sessionId }) {
+      const profileKey = `${RESERVED_SESSION_SNAPSHOT_PREFIX}${sessionId}`;
+      const rows = await db
+        .select()
+        .from(browserProfiles)
+        .where(keyWhere(workspaceId, ownerActorId, profileKey))
+        .limit(1);
+      const row = rows[0];
+      if (row === undefined) return null;
+      if (row.status === 'revoked') return null;
+      const now = new Date();
+      if (isExpired(row, now)) {
+        // N3: an expired private snapshot is physically removed, not merely relabelled.
+        await db.delete(browserProfiles).where(keyWhere(workspaceId, ownerActorId, profileKey));
+        return null;
+      }
+      if (row.encryptedStateBlob === null) return null;
+      const plaintext = decryptWithOptions(signingSecret, row.encryptedStateBlob, {
+        purpose: STATE_PURPOSE,
+        aad: aadFor(workspaceId, ownerActorId, profileKey),
+      });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(plaintext);
+      } catch {
+        throw new Error('decrypted browser session snapshot is not valid JSON');
+      }
+      if (!isSerializedBrowserState(parsed)) {
+        throw new Error('decrypted browser session snapshot failed structural validation');
+      }
+      return parsed as SerializedBrowserState;
+    },
+
+    /** N3: physically delete the session-private snapshot. Never touches a non-reserved row. */
+    async deleteSessionSnapshot({ workspaceId, ownerActorId, sessionId }) {
+      const profileKey = `${RESERVED_SESSION_SNAPSHOT_PREFIX}${sessionId}`;
+      await db.delete(browserProfiles).where(keyWhere(workspaceId, ownerActorId, profileKey));
+    },
+
+    /** N3: physically delete every expired `__session_tmp__:` snapshot (startup / reaper). */
+    async purgeExpiredSessionSnapshots(params) {
+      const now = params?.now ?? new Date();
+      const deleted = await db
+        .delete(browserProfiles)
+        .where(
+          and(
+            // Exact prefix match: `left()` avoids LIKE treating the `_` in the prefix as a wildcard.
+            sql`left(${browserProfiles.profileKey}, ${RESERVED_SESSION_SNAPSHOT_PREFIX.length}) = ${RESERVED_SESSION_SNAPSHOT_PREFIX}`,
+            lt(browserProfiles.expiresAt, now),
+            ...(params?.workspaceId === undefined
+              ? []
+              : [eq(browserProfiles.workspaceId, params.workspaceId)]),
+          ),
+        )
+        .returning({ id: browserProfiles.id });
+      return deleted.length;
     },
   };
 }

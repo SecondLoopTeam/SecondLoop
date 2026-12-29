@@ -112,3 +112,7 @@ jobs:
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-process-tree.test.ts test/local-sandbox.test.ts test/local-skill-selftest.test.ts --retry 0
       - name: Local sandbox end-to-end and factory layout (default factory + real harness.js)
         run: pnpm --filter @secondloop/selfhost-server exec vitest run src/local-sandbox-e2e.test.ts src/factories/sandbox.test.ts --retry 0
+      - name: Issue #183 local browser runtime + window lifecycle (pure unit)
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-browser-runtime.unit.test.ts test/browser-window-lifecycle.unit.test.ts --retry 0
+      - name: Issue #183 browser window routes (pure unit)
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/browser-window-routes.test.ts --retry 0

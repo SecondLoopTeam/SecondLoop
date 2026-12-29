@@ -583,6 +583,12 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
         browserWaiting: false,
         browserWaitingAhead: undefined,
       };
+
+    // Issue #183: the desktop local browser window state is an independent per-session
+    // overlay (consumed by the window controller UI), not a checkpoint. The card stream has
+    // no projection for it; only advance the seq so the exhaustive switch stays total.
+    case 'browser_window_state':
+      return { ...stream, lastSeq: event.seq };
   }
 }
 

@@ -1,11 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  createCdpStallProbe,
+  createFrameStallDetector,
   createLiveViewBridge,
   createLiveViewTicketAuthority,
+  createSessionStallMonitor,
   liveViewHeaders,
   renderLiveViewHtml,
   renderLiveViewResponse,
+  type FrameStallState,
 } from '../src/browser-live-view.js';
 
 /**
@@ -331,5 +335,405 @@ describe('live view bridge — follow the active page (Issue #23 WP3)', () => {
     h.emitActive(page1);
     await flush();
     expect(h.sessions).toHaveLength(1);
+  });
+});
+
+describe('frame stall detector + session monitor (Issue #183 R1 08)', () => {
+  async function flushMicrotasks(times = 8): Promise<void> {
+    for (let i = 0; i < times; i += 1) await Promise.resolve();
+  }
+
+  it('does not fabricate lastFrameAtMs before the first frame arrives', async () => {
+    let clock = 1000;
+    const det = createFrameStallDetector({
+      now: () => clock,
+      getWindowState: () => 'normal',
+      hasActiveViewer: () => true,
+      probe: async () => true,
+    });
+    expect(det.getState().lastFrameAtMs).toBeUndefined();
+    expect((await det.evaluate()).lastFrameAtMs).toBeUndefined();
+    clock = 2000;
+    expect((await det.evaluate()).lastFrameAtMs).toBeUndefined();
+    det.dispose();
+
+    let monitorClock = 1000;
+    const monitor = createSessionStallMonitor({
+      now: () => monitorClock,
+      pollIntervalMs: 0,
+      probe: async () => true,
+    });
+    monitor.attachViewer();
+    expect(monitor.getFrameHealth().lastFrameAtMs).toBeNull();
+    await monitor.evaluate();
+    expect(monitor.getFrameHealth().lastFrameAtMs).toBeNull();
+    monitorClock = 2000;
+    await monitor.evaluate();
+    expect(monitor.getFrameHealth().lastFrameAtMs).toBeNull();
+    monitor.dispose();
+  });
+
+  it('does not report frameStalled on a static page when the CDP probe succeeds', async () => {
+    let clock = 0;
+    const probe = vi.fn(async () => true);
+    const states: FrameStallState[] = [];
+    const monitor = createSessionStallMonitor({
+      now: () => clock,
+      pollIntervalMs: 0,
+      probe,
+      onStallChange: (state) => states.push(state),
+    });
+    monitor.attachViewer();
+    monitor.noteFrame(0);
+    clock = 10_000;
+    const health = await monitor.evaluate();
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(health.frameStalled).toBe(false);
+    expect(health.stalledSinceMs).toBeNull();
+    expect(states).toHaveLength(0);
+    monitor.dispose();
+  });
+
+  it('never probes or reports a stall when minimized/hidden or viewerCount is 0', async () => {
+    let clock = 0;
+    const probe = vi.fn(async () => false);
+    const states: FrameStallState[] = [];
+    const monitor = createSessionStallMonitor({
+      now: () => clock,
+      pollIntervalMs: 0,
+      probe,
+      onStallChange: (state) => states.push(state),
+    });
+    monitor.attachViewer();
+    monitor.noteFrame(0);
+    clock = 10_000;
+
+    monitor.setWindowState('minimized');
+    expect((await monitor.evaluate()).frameStalled).toBe(false);
+    monitor.setWindowState('hidden');
+    expect((await monitor.evaluate()).frameStalled).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+
+    monitor.setWindowState('normal');
+    monitor.setViewerCount(0);
+    expect((await monitor.evaluate()).frameStalled).toBe(false);
+    expect(probe).not.toHaveBeenCalled();
+
+    // A real stall clears immediately when the window becomes non-visible.
+    monitor.setViewerCount(1);
+    clock = 12_000;
+    expect((await monitor.evaluate()).frameStalled).toBe(true);
+    expect(states.map((state) => state.frameStalled)).toEqual([true]);
+    monitor.setWindowState('closed');
+    expect(monitor.getFrameHealth().frameStalled).toBe(false);
+    expect(states.map((state) => state.frameStalled)).toEqual([true, false]);
+    monitor.dispose();
+  });
+
+  it('discards a probe result when a new frame arrives while it is in flight', async () => {
+    let clock = 0;
+    let resolveProbe!: (alive: boolean) => void;
+    const probe = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const states: FrameStallState[] = [];
+    const monitor = createSessionStallMonitor({
+      now: () => clock,
+      pollIntervalMs: 0,
+      probe,
+      onStallChange: (state) => states.push(state),
+    });
+    monitor.attachViewer();
+    monitor.noteFrame(0);
+    clock = 5_000;
+    const pending = monitor.evaluate();
+    await Promise.resolve();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    clock = 5_100;
+    monitor.noteFrame(); // increments the frame generation while the probe is in flight
+    resolveProbe(false);
+    const health = await pending;
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(health.frameStalled).toBe(false);
+    expect(health.lastFrameAtMs).toBe(5_100);
+    expect(states.filter((state) => state.frameStalled)).toHaveLength(0);
+    monitor.dispose();
+  });
+
+  it('discards a probe result when the window is minimized while it is in flight', async () => {
+    let clock = 0;
+    let resolveProbe!: (alive: boolean) => void;
+    const probe = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    const monitor = createSessionStallMonitor({
+      now: () => clock,
+      pollIntervalMs: 0,
+      probe,
+    });
+    monitor.attachViewer();
+    monitor.noteFrame(0);
+    clock = 5_000;
+    const pending = monitor.evaluate();
+    await Promise.resolve();
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    monitor.setWindowState('minimized');
+    resolveProbe(false);
+    const health = await pending;
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(health.frameStalled).toBe(false);
+    expect(health.stalledSinceMs).toBeNull();
+    monitor.dispose();
+  });
+
+  it('clears the probe timeout timer and enforces single-flight probe execution', async () => {
+    vi.useFakeTimers();
+    try {
+      let clock = 0;
+      const probe = vi.fn(() => new Promise<boolean>(() => undefined));
+      const det = createFrameStallDetector({
+        now: () => clock,
+        probeTimeoutMs: 100,
+        probe,
+        getWindowState: () => 'normal',
+        hasActiveViewer: () => true,
+      });
+      det.noteFrame(0);
+      clock = 5_000;
+      const first = det.evaluate();
+      const second = det.evaluate();
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(100);
+      const [s1, s2] = await Promise.all([first, second]);
+      expect(s1.frameStalled).toBe(true);
+      expect(s2.frameStalled).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+      det.dispose();
+
+      // A probe that settles before the timeout must clear its timer too.
+      const fastProbe = vi.fn(async () => true);
+      const det2 = createFrameStallDetector({
+        now: () => clock,
+        probeTimeoutMs: 100,
+        probe: fastProbe,
+        getWindowState: () => 'normal',
+        hasActiveViewer: () => true,
+      });
+      det2.noteFrame(0);
+      clock = 5_000;
+      expect((await det2.evaluate()).frameStalled).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      det2.dispose();
+
+      // dispose() cancels an in-flight probe timeout and never reports a stale stall.
+      const det3 = createFrameStallDetector({
+        now: () => clock,
+        probeTimeoutMs: 100,
+        probe: () => new Promise<boolean>(() => undefined),
+        getWindowState: () => 'normal',
+        hasActiveViewer: () => true,
+      });
+      det3.noteFrame(0);
+      clock = 5_000;
+      const inFlight = det3.evaluate();
+      expect(vi.getTimerCount()).toBe(1);
+      det3.dispose();
+      await expect(inFlight).resolves.toMatchObject({ frameStalled: false });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('calls onStallChange only on state transitions, not on repeated stalled ticks', async () => {
+    let clock = 0;
+    const states: FrameStallState[] = [];
+    const det = createFrameStallDetector({
+      now: () => clock,
+      thresholdMs: 3000,
+      probe: async () => false,
+      getWindowState: () => 'normal',
+      hasActiveViewer: () => true,
+      onStateChange: (state) => states.push(state),
+    });
+    det.noteFrame(0);
+    clock = 4_000;
+    await det.evaluate();
+    clock = 4_500;
+    await det.evaluate();
+    clock = 5_000;
+    await det.evaluate();
+    expect(states.map((state) => state.frameStalled)).toEqual([true]);
+
+    clock = 5_100;
+    det.noteFrame();
+    expect(states.map((state) => state.frameStalled)).toEqual([true, false]);
+    await det.evaluate();
+    expect(states.map((state) => state.frameStalled)).toEqual([true, false]);
+    expect(states[0]?.stalledSinceMs).toBe(0);
+    expect(states[1]?.stalledSinceMs).toBeUndefined();
+    det.dispose();
+  });
+
+  it('tracks viewer count on attach/detach and stops polling when the last viewer leaves', () => {
+    vi.useFakeTimers();
+    try {
+      const monitor = createSessionStallMonitor({
+        pollIntervalMs: 100,
+        probe: async () => true,
+      });
+      expect(monitor.getViewerCount()).toBe(0);
+      monitor.attachViewer();
+      expect(monitor.getViewerCount()).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      monitor.attachViewer();
+      expect(monitor.getViewerCount()).toBe(2);
+      monitor.detachViewer();
+      expect(monitor.getViewerCount()).toBe(1);
+      monitor.detachViewer();
+      expect(monitor.getViewerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      monitor.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('default CDP probe reports alive on resolve and cleans up timeout on error/timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const sendOk = vi.fn(async () => ({ result: { value: 1 } }));
+      const ok = createCdpStallProbe(sendOk, 100);
+      await expect(ok()).resolves.toBe(true);
+      expect(sendOk).toHaveBeenCalledWith('Runtime.evaluate', {
+        expression: '1',
+        returnByValue: true,
+      });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const sendThrow = vi.fn(async () => {
+        throw new Error('page gone');
+      });
+      await expect(createCdpStallProbe(sendThrow, 100)()).resolves.toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const sendHang = vi.fn(() => new Promise<unknown>(() => undefined));
+      const pending = createCdpStallProbe(sendHang, 100)();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(100);
+      await expect(pending).resolves.toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bridge lifecycle: start → frame → probe failure stall → frame recovery → stop', async () => {
+    vi.useFakeTimers();
+    try {
+      let clock = 0;
+      let probeAlive = false;
+      const probe = vi.fn(async () => probeAlive);
+      const frameListeners: Array<(frame: { data: string; sessionId: number }) => void> = [];
+      const session = {
+        async send() {
+          return undefined;
+        },
+        on(event: string, handler: (frame: { data: string; sessionId: number }) => void) {
+          if (event === 'Page.screencastFrame') frameListeners.push(handler);
+        },
+        async detach() {
+          /* no-op */
+        },
+      };
+      const page = { id: 'p1' };
+      const context = {
+        async newCDPSession() {
+          return session;
+        },
+        on() {
+          /* no-op */
+        },
+        off() {
+          /* no-op */
+        },
+      };
+      const frames: string[] = [];
+      const stallStates: FrameStallState[] = [];
+      const bridge = await createLiveViewBridge({
+        context: context as never,
+        page: page as never,
+        sink: { onFrame: (frame) => frames.push(frame) },
+        stall: {
+          thresholdMs: 3000,
+          pollIntervalMs: 1000,
+          now: () => clock,
+          probe,
+          onStallChange: (state) => stallStates.push(state),
+        },
+      });
+      expect(bridge.getFrameHealth()).toMatchObject({
+        frameCount: 0,
+        lastFrameAtMs: null,
+        lastAckAtMs: null,
+        frameStalled: false,
+        stalledSinceMs: null,
+      });
+
+      await bridge.start();
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      clock = 1_000;
+      frameListeners[0]?.({ data: 'a', sessionId: 1 });
+      await flushMicrotasks();
+      expect(frames).toEqual(['a']);
+      expect(bridge.getFrameHealth()).toMatchObject({
+        frameCount: 1,
+        lastFrameAtMs: 1_000,
+        lastAckAtMs: 1_000,
+        frameStalled: false,
+      });
+
+      // Silence past the threshold: the periodic evaluate probes and fails → stall transition.
+      clock = 5_000;
+      probeAlive = false;
+      await vi.advanceTimersByTimeAsync(1000);
+      await flushMicrotasks();
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(bridge.getFrameHealth()).toMatchObject({
+        frameCount: 1,
+        lastFrameAtMs: 1_000,
+        frameStalled: true,
+        stalledSinceMs: 1_000,
+      });
+      expect(stallStates.map((state) => state.frameStalled)).toEqual([true]);
+
+      // A new frame clears the stall immediately and reports the recovery once.
+      clock = 5_500;
+      frameListeners[0]?.({ data: 'b', sessionId: 2 });
+      await flushMicrotasks();
+      expect(frames).toEqual(['a', 'b']);
+      expect(bridge.getFrameHealth()).toMatchObject({
+        frameCount: 2,
+        lastFrameAtMs: 5_500,
+        lastAckAtMs: 5_500,
+        frameStalled: false,
+        stalledSinceMs: null,
+      });
+      expect(stallStates.map((state) => state.frameStalled)).toEqual([true, false]);
+
+      await bridge.stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
