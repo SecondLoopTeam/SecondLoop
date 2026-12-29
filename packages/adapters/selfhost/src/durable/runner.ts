@@ -19,7 +19,7 @@ import {
   type RunMcpSnapshotServer,
   type RunMcpSnapshotV1,
 } from '@secondloop/core';
-import { approvals, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
+import { approvals, artifacts, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
 import type { RepositoryDb } from '@secondloop/db';
 import {
@@ -413,6 +413,26 @@ export function createSelfhostDurableRunner(
       };
 
       let inserted = false;
+      // Issue #191 [P0] F01: a rejected artifact must never be reused from cache. Mark the
+      // artifact row invalidated in the SAME transaction as the approval row, so a crash right
+      // after the approval commits can never leave a rejected row still cacheable. The row is
+      // kept (not deleted) so its preview/download never 404s. Matching on (node, item, attempt)
+      // — not run — is deliberate: a borrowed cross-run row belongs to the source run, yet the
+      // rejection that poisons it is recorded against the borrowing run; over-invalidating is
+      // fail-closed (it only forces a re-run, never leaks rejected bytes).
+      const invalidateIfReject = async (executor: {
+        update?: RepositoryDb['update'];
+      }): Promise<void> => {
+        if (decision.decision !== 'reject') return;
+        if (typeof executor.update !== 'function') return;
+        await executor.update(artifacts).set({ invalidated: true }).where(
+          and(
+            eq(artifacts.nodeId, nodeId),
+            eq(artifacts.itemKey, approvalKey),
+            eq(artifacts.attempt, attempt),
+          ),
+        );
+      };
       if (enqueueEventInTx !== undefined) {
         await db.transaction(async (tx) => {
           const rows = await tx
@@ -421,7 +441,10 @@ export function createSelfhostDurableRunner(
             .onConflictDoNothing()
             .returning({ idempotencyKey: approvals.idempotencyKey });
           inserted = rows.length > 0;
-          if (inserted) await enqueueEventInTx(tx, event);
+          if (inserted) {
+            await invalidateIfReject(tx);
+            await enqueueEventInTx(tx, event);
+          }
         });
       } else {
         inserted = await insertOnce(() =>
@@ -431,6 +454,7 @@ export function createSelfhostDurableRunner(
             .onConflictDoNothing()
             .returning({ idempotencyKey: approvals.idempotencyKey }),
         );
+        if (inserted) await invalidateIfReject(db);
       }
 
       if (!inserted) {

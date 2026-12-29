@@ -96,6 +96,8 @@ jobs:
       - name: packages/core zero Node dependency gate
         run: pnpm run check:core-purity
       - run: pnpm run typecheck
+      - name: Core graph interpreter / checkpoint / item-pipeline (pure in-memory)
+        run: pnpm --filter @secondloop/core exec vitest run src/graph/interpreter.test.ts src/graph/checkpoint-replan.test.ts src/graph/item-pipeline.test.ts --retry 0
       - name: PGlite migrations, reopen/idempotency and PG feature probes
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts --retry 0
       - name: Local workflow scheduler engine (no Docker)
@@ -103,7 +105,7 @@ jobs:
       - name: Desktop root-secret store security
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts test/secret-key-store-ownership.test.ts --retry 0
       - name: Desktop config and loopback CORS security
-        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts src/run-function-approval.integration.test.ts --retry 0
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts src/run-function-approval.integration.test.ts src/item-reject-replay.test.ts --retry 0
       - name: Build skill-runner (harness entry for the local sandbox)
         run: pnpm --filter @secondloop/skill-runner run build
       - name: skill-runner no-Docker suites

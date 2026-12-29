@@ -58,6 +58,7 @@ export const DDL = [
     "size_bytes" bigint NOT NULL, "manifest_uri" text, "preview_meta" jsonb,
     "origin" text DEFAULT 'run' NOT NULL,
     "item_key" text DEFAULT '' NOT NULL, "items" jsonb, "partial" boolean DEFAULT false NOT NULL,
+    "invalidated" boolean DEFAULT false NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
   // Matches `artifacts_cache_idx` in packages/db/src/schema.ts: the cache upsert targets it.

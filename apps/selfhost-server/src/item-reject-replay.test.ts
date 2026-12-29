@@ -310,3 +310,78 @@ describe('item rejection folds its correction once across replay passes (review 
     expect(retry3?.inputHash).toBe(retry2?.inputHash);
   });
 });
+
+/**
+ * Issue #191 [P0] F01: a rejection must invalidate the artifact row (set `invalidated=true`)
+ * in the SAME write as the approval row, so a later run cannot reuse the rejected bytes —
+ * while the row itself is kept (no delete) so its preview/download never 404s.
+ */
+describe('Issue #191 F01: rejecting invalidates the artifact cache row in place', () => {
+  it('issues an invalidation UPDATE (not a delete) for a reject decision', async () => {
+    const inserted: Array<Record<string, unknown>> = [];
+    const updates: Array<{ values: Record<string, unknown> }> = [];
+    const db = {
+      insert: () => ({
+        values: (values: Record<string, unknown>) => ({
+          onConflictDoNothing: () => ({
+            returning: async () => {
+              inserted.push(values);
+              return [{ idempotencyKey: 'k' }];
+            },
+          }),
+        }),
+      }),
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push({ values });
+          },
+        }),
+      }),
+    } as unknown as RepositoryDb;
+    const runner = createSelfhostDurableRunner({
+      db,
+      eventSink: { send: async () => undefined },
+    }).runner;
+
+    await runner.sendHumanSignal('run-f01', 'a-out', 1, {
+      decision: 'reject',
+      actorId: 'op',
+      idempotencyKey: 'k-f01',
+    });
+
+    expect(inserted).toHaveLength(1);
+    expect(inserted[0]).toMatchObject({ runId: 'run-f01', nodeId: 'a-out', decision: 'reject' });
+    // The reject marks the cache row invalidated so it can never be reused as免审 bytes.
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.values).toMatchObject({ invalidated: true });
+  });
+
+  it('does not invalidate on an approve decision', async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const db = {
+      insert: () => ({
+        values: () => ({
+          onConflictDoNothing: () => ({ returning: async () => [{ idempotencyKey: 'k' }] }),
+        }),
+      }),
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push(values);
+          },
+        }),
+      }),
+    } as unknown as RepositoryDb;
+    const runner = createSelfhostDurableRunner({
+      db,
+      eventSink: { send: async () => undefined },
+    }).runner;
+    await runner.sendHumanSignal('run-f01', 'a-out', 1, {
+      decision: 'approve',
+      actorId: 'op',
+      idempotencyKey: 'k-approve',
+    });
+    expect(updates).toHaveLength(0);
+  });
+});

@@ -246,6 +246,13 @@
 			"when": 1796325200000,
 			"tag": "0034_local_workflow_runtime",
 			"breakpoints": true
+		},
+		{
+			"idx": 35,
+			"version": "7",
+			"when": 1796328800000,
+			"tag": "0035_artifact_approval_invalidation",
+			"breakpoints": true
 		}
 	]
 }

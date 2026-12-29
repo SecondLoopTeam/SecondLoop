@@ -1,0 +1,13 @@
+-- Issue #191 [P0] cache-hit × human-approval deep race: invalidate a rejected artifact's
+-- cache row without deleting it.
+--
+-- A rejection used to leave the rejected bytes in `artifacts`; a later run (or a later attempt
+-- with no revision instruction) then hit the same (workspace, input_hash) row and reused the
+-- very bytes the operator rejected. The row must stay (so `/artifacts/:id/preview` and any
+-- historical download never 404) but must be excluded from cache lookups.
+--
+-- Additive, idempotent, transaction-friendly and PGlite/PG17-compatible: a single ALTER using
+-- IF NOT EXISTS, no CONCURRENTLY and no session/transaction advisory lock. A fresh legitimate
+-- re-execution that produces the same input hash resets the flag back to false (see
+-- `seedArtifact`'s onConflictDoUpdate), so a brand-new artifact is never permanently poisoned.
+ALTER TABLE "artifacts" ADD COLUMN IF NOT EXISTS "invalidated" boolean DEFAULT false NOT NULL;

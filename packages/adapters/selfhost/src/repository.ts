@@ -113,6 +113,8 @@ export function createSelfhostRepository(
           itemKey: artifact.itemKey ?? '',
           items: artifact.items ?? null,
           partial: artifact.partial === true,
+          // A brand-new legitimate execution writes a fresh, valid row.
+          invalidated: false,
         })
         .onConflictDoUpdate({
           target: [artifacts.workspaceId, artifacts.inputHash],
@@ -131,6 +133,10 @@ export function createSelfhostRepository(
             itemKey: artifact.itemKey ?? '',
             items: artifact.items ?? null,
             partial: artifact.partial === true,
+            // Issue #191 [P0] F01: a legitimate re-execution that reproduces the same input hash
+            // must clear a prior rejection's invalidation, or the new artifact would be
+            // permanently poisoned and could never be reused.
+            invalidated: false,
           },
         });
     },

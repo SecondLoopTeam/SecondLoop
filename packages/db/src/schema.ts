@@ -186,6 +186,13 @@ export const artifacts = pgTable(
     items: jsonb('items').$type<ArtifactItem[] | null>(),
     /** True when the artifact covers only part of its source list (trial / partial failure). */
     partial: boolean('partial').notNull().default(false),
+    /**
+     * True when this cached row's bytes were rejected (Issue #191 [P0] F01). Rejected rows are
+     * kept so `/artifacts/:id/preview` / downloads never 404, but are excluded from cache
+     * lookups: a rejected artifact must never be reused cross-run or as a免审 checkpoint.
+     * A fresh legitimate re-execution resets it back to false (see `seedArtifact`).
+     */
+    invalidated: boolean('invalidated').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

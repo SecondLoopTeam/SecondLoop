@@ -1606,3 +1606,41 @@ describe('relay preflight and forced-run durable replay (F1c)', () => {
     expect(draftReady.every((event) => event.payload['fromCache'] !== true)).toBe(true);
   });
 });
+
+/**
+ * Issue #191 [P0] F07-B: the wave `runOne` cache-hit branch must reject a row whose `nodeId`
+ * does not match the artifact being filled (cross-talk), so it re-executes instead of
+ * registering the wrong node's bytes.
+ */
+describe('Issue #191 F07-B: wave cache hit validates node identity', () => {
+  it('ignores a cache row produced for a different artifact node', async () => {
+    const eventBus = createRecordingEventBus();
+    const repository: RepositoryPort = {
+      ...createCacheRepository(),
+      async findCachedArtifactByInputHash(_workspaceId, inputHash) {
+        // Every lookup returns a row for the WRONG node — a cross-talk cache hit.
+        return envelope('a-other', inputHash);
+      },
+    };
+    const interpreter = new GraphInterpreter({ sandbox: noopSandbox, eventBus, repository });
+    const ran: string[] = [];
+    const result = await interpreter.run({
+      runId: 'run-f07b',
+      graph: linearGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-topic', envelope('a-topic', 'topic-hash')]]),
+      executeNode: async (context) => {
+        ran.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
+      requestApproval: async () => null,
+    });
+
+    expect(ran).toContain('s-draft');
+    expect(result.artifactsByNode.get('a-draft')?.nodeId).toBe('a-draft');
+  });
+});

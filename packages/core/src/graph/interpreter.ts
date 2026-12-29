@@ -176,6 +176,17 @@ export interface RunGraphParams {
    */
   selectedBranchNodeId?: string;
   /**
+   * Artifact node ids that have been produced but not yet approved for this run, derived by the
+   * host from `graph.requiresApproval` plus the `approvals` log (Issue #191 [P0] N01/F03).
+   *
+   * A cache hit for one of these is NOT a released artifact: the interpreter re-enters the
+   * approval checkpoint (same-run crash window) and `artifactStatus` reports it `waiting` so a
+   * downstream element fan-out cannot consume bytes the operator has not approved yet. A
+   * cross-run hit that the host did not filter out (because the source run explicitly approved
+   * it) is deliberately absent here, so it stays a免审 reuse.
+   */
+  pendingApprovalArtifactIds?: ReadonlySet<string>;
+  /**
    * Highest `seq` already published for this run. A resumed run must continue numbering:
    * `canvas_events` is keyed by (runId, seq), so reusing a value silently drops the new
    * event and the canvas never sees it.
@@ -301,7 +312,14 @@ export function onceOnlyEventKey(
   kind: CanvasStreamEventKind,
   itemKey?: string,
 ): string | undefined {
-  if (kind === 'node_queued' || kind === 'node_started') {
+  if (
+    kind === 'node_queued' ||
+    kind === 'node_started' ||
+    // Issue #191 [P0] N01: a same-run replay that re-enters a checkpoint must not re-publish
+    // `checkpoint_waiting` on every slice. Keyed per attempt (and per item) so a genuine
+    // attempt+1 / item still emits its own waiting event.
+    kind === 'checkpoint_waiting'
+  ) {
     return itemKey === undefined || itemKey === ''
       ? `${nodeId}:${attempt}:${kind}`
       : `${nodeId}#${itemKey}:${attempt}:${kind}`;
@@ -414,6 +432,9 @@ export class GraphInterpreter {
     // artifact map grows monotonically, so a step that has not run yet always resolves to
     // the same `inputHash`.
     let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    // Issue #191 [P0] N01/F03: a mutable copy so an approval resolved *during* this pass
+    // releases the artifact's downstream gate immediately (the host's snapshot is static).
+    const pendingApproval = new Set<string>(params.pendingApprovalArtifactIds ?? []);
     const buildPlan = (selection: string | null): ExecutionPlan =>
       planExecution({
         graph,
@@ -576,7 +597,8 @@ export class GraphInterpreter {
         cachedRow !== null && forcedStep(step.id) && cachedRow.runId !== runId
           ? null
           : cachedRow;
-      if (cached !== null) {
+      // F07-B: a cache row for a *different* artifact node is cross-talk; never reuse it.
+      if (cached !== null && cached.nodeId === outputArtifact.id) {
         // A manual row outranks the cache hit. The cache key describes what the *AI* step
         // produced, so a hit here means "the model's draft is unchanged" — it says nothing
         // about a version the operator saved over it. Overwriting with `cached` put the AI
@@ -607,7 +629,43 @@ export class GraphInterpreter {
           fromCache: !sameRunReplay,
           ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
-        return null;
+        // Issue #191 [P0] N01: a requiresApproval artifact this run already produced but has
+        // not had approved (crash between the artifact write and the checkpoint) is NOT a
+        // released cache hit. Re-enter the approval checkpoint instead of returning, treating
+        // the cached bytes as "produced". A cross-run hit the host left here was verified
+        // approved upstream, so it stays a免审 reuse and is absent from `pendingApprovalArtifactIds`.
+        const needsApproval =
+          outputArtifact.requiresApproval === true &&
+          params.autoReleaseNodes?.has(step.id) !== true &&
+          (sameRunReplay || pendingApproval.has(outputArtifact.id));
+        if (!needsApproval) return null;
+        attemptsByNode.set(
+          outputArtifact.id,
+          Math.max(attemptsByNode.get(outputArtifact.id) ?? 0, hydrated.attempt),
+        );
+        const envelope: ArtifactEnvelope = { ...hydrated, nodeId: outputArtifact.id };
+        await emit(outputArtifact.id, hydrated.attempt, 'checkpoint_waiting', {});
+        const decision = await params.requestApproval?.({
+          runId,
+          nodeId: outputArtifact.id,
+          attempt: hydrated.attempt,
+          planned,
+          artifact: envelope,
+        });
+        if (decision && decision.decision === 'reject') {
+          artifactsByNode.delete(outputArtifact.id);
+          await emit(outputArtifact.id, hydrated.attempt, 'node_failed', { reason: 'rejected' });
+          return decision;
+        }
+        if (decision?.artifact !== undefined) {
+          artifactsByNode.set(outputArtifact.id, {
+            ...decision.artifact,
+            nodeId: outputArtifact.id,
+            attempt: hydrated.attempt,
+          });
+        }
+        pendingApproval.delete(outputArtifact.id);
+        return decision ?? null;
       }
 
       await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash });
@@ -684,6 +742,8 @@ export class GraphInterpreter {
             attempt,
           });
         }
+        // Approval resolved during this pass: release the downstream gate (N01/F03).
+        pendingApproval.delete(outputArtifact.id);
         return decision ?? null;
       }
 
@@ -790,6 +850,18 @@ export class GraphInterpreter {
         const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
         const decision = await runOne(planned, attempt);
         if (isBranchSelection(decision)) selectedBranchNodeId = decision.selectedBranchNodeId;
+        // Issue #191 [P0] F04/INV-4: a `branch_select` with no chosen branch is a corrupt
+        // (historical) decision. Fail closed loudly instead of silently keeping both branches.
+        if (branchSelectionMissing(decision)) {
+          errors.push({
+            nodeId: planned.node.id,
+            error: 'branch_select decision is missing selectedBranchNodeId; refusing to keep both branches',
+          });
+          failedSteps.add(planned.node.id);
+          await emit(planned.node.id, attempt, 'node_failed', {
+            reason: 'branch_reselect_required',
+          });
+        }
         if (decision != null && decision.decision === 'reject') {
           // A rejection means "redo this step with the instruction". The instruction is
           // folded into the input hash so the retry misses the cache, and the step is
@@ -1012,6 +1084,9 @@ export class GraphInterpreter {
     };
 
     let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    // Issue #191 [P0] N01/F03: a mutable copy so an approval resolved *during* this pass
+    // releases the artifact's downstream gate immediately (the host's snapshot is static).
+    const pendingApproval = new Set<string>(params.pendingApprovalArtifactIds ?? []);
     const buildPlan = (selection: string | null): ExecutionPlan =>
       planExecution({
         graph,
@@ -1532,14 +1607,42 @@ export class GraphInterpreter {
         const chosen = existing?.origin === 'manual' ? existing : cached;
         // Same-run replay of the AI row is not a cache hit from an earlier run.
         const sameRunReplay = chosen.origin !== 'manual' && chosen.runId === runId;
+        // Issue #191 [P0] F02/N01: a requiresApproval item hit that this run produced but has
+        // not approved must re-enter the per-item checkpoint instead of being recorded as a
+        // bare `succeeded`. INV-3: the record attempt is this run's attempt (never the cache
+        // row's, which may belong to an earlier run), and it never falls below one this run
+        // already persisted — a lower-attempt cache row must not overwrite a higher attempt.
+        const reuseAttempt = Math.max(attempt, persisted?.attempt ?? 0, attemptsByNode.get(cacheKey) ?? 0);
+        const needsApproval =
+          outputArtifact.requiresApproval === true &&
+          !autoReleases(step.id) &&
+          (sameRunReplay || pendingApproval.has(outputArtifact.id));
+        if (needsApproval) {
+          const envelope: ArtifactEnvelope = { ...chosen, nodeId: outputArtifact.id, itemKey };
+          itemArtifacts.set(cacheKey, envelope);
+          attemptsByNode.set(cacheKey, reuseAttempt);
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt: reuseAttempt,
+            state: 'awaiting_approval',
+            variantHash,
+            inputHash: planned.inputHash,
+          });
+          await emit(outputArtifact.id, reuseAttempt, 'checkpoint_waiting', {}, itemKey);
+          startItemApproval(planned, reuseAttempt, envelope, cacheKey, outputArtifact);
+          return;
+        }
         itemArtifacts.set(cacheKey, { ...chosen, nodeId: outputArtifact.id, itemKey });
-        attemptsByNode.set(cacheKey, chosen.attempt);
+        attemptsByNode.set(cacheKey, reuseAttempt);
         await recordItem({
           runId,
           nodeId: step.id,
           itemKey,
           lineageId,
-          attempt: chosen.attempt,
+          attempt: reuseAttempt,
           state: 'succeeded',
           variantHash,
           inputHash: planned.inputHash,
@@ -1647,6 +1750,7 @@ export class GraphInterpreter {
         // tracked separately so the other items of the node can register their pending state
         // concurrently instead of waiting behind this one in the pool.
         if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
+          pendingApproval.add(outputArtifact.id);
           await recordItem({
             runId,
             nodeId: step.id,
@@ -1956,6 +2060,60 @@ export class GraphInterpreter {
           fromCache: !sameRunReplay,
           ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
+        // Issue #191 [P0] N01 (whole-step pipeline path): re-enter the checkpoint for a
+        // produced-but-unapproved same-run artifact instead of returning as a released hit.
+        const needsApproval =
+          outputArtifact.requiresApproval === true &&
+          !autoReleases(step.id) &&
+          (sameRunReplay || pendingApproval.has(outputArtifact.id));
+        if (!needsApproval) return;
+        attemptsByNode.set(
+          outputArtifact.id,
+          Math.max(attemptsByNode.get(outputArtifact.id) ?? 0, hydrated.attempt),
+        );
+        await emit(outputArtifact.id, hydrated.attempt, 'checkpoint_waiting', {});
+        const cachedDecision = await params.requestApproval?.({
+          runId,
+          nodeId: outputArtifact.id,
+          attempt: hydrated.attempt,
+          planned,
+          artifact: { ...hydrated, nodeId: outputArtifact.id },
+        });
+        if (cachedDecision != null && cachedDecision.aborted === true) {
+          errors.push({ nodeId: outputArtifact.id, error: 'aborted while awaiting approval' });
+          failedSteps.add(step.id);
+          await emit(outputArtifact.id, hydrated.attempt, 'node_aborted', {
+            error: 'aborted while awaiting approval',
+          });
+          return;
+        }
+        if (cachedDecision && cachedDecision.decision === 'reject') {
+          if (cachedDecision.revisionInstruction !== undefined) {
+            revisionInstructions.set(step.id, [
+              ...(revisionInstructions.get(step.id) ?? []),
+              cachedDecision.revisionInstruction,
+            ]);
+          }
+          attempted.delete(step.id);
+          artifactsByNode.delete(outputArtifact.id);
+          await emit(outputArtifact.id, hydrated.attempt, 'node_failed', { reason: 'rejected' });
+          return;
+        }
+        if (cachedDecision?.artifact !== undefined) {
+          artifactsByNode.set(outputArtifact.id, {
+            ...cachedDecision.artifact,
+            nodeId: outputArtifact.id,
+            attempt: hydrated.attempt,
+          });
+        }
+        if (
+          cachedDecision != null &&
+          cachedDecision.decision === 'branch_select' &&
+          cachedDecision.selectedBranchNodeId !== undefined
+        ) {
+          selectedBranchNodeId = cachedDecision.selectedBranchNodeId;
+        }
+        if (!branchSelectionMissing(cachedDecision)) pendingApproval.delete(outputArtifact.id);
         return;
       }
 
@@ -2009,6 +2167,9 @@ export class GraphInterpreter {
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
         if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
+          // Mark gated the instant the bytes exist, so a parallel sibling completing cannot let
+          // this node's downstream fan-out run before the operator approves (F03 live path).
+          pendingApproval.add(outputArtifact.id);
           await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
           const decision = await params.requestApproval?.({
             runId,
@@ -2054,6 +2215,20 @@ export class GraphInterpreter {
           }
           if (decision != null && decision.decision === 'branch_select' && decision.selectedBranchNodeId !== undefined) {
             selectedBranchNodeId = decision.selectedBranchNodeId;
+          }
+          // Issue #191 [P0] F04/INV-4: corrupt branch_select (no chosen branch) fails closed.
+          if (branchSelectionMissing(decision)) {
+            errors.push({
+              nodeId: outputArtifact.id,
+              error: 'branch_select decision is missing selectedBranchNodeId; refusing to keep both branches',
+            });
+            failedSteps.add(step.id);
+            await emit(outputArtifact.id, attempt, 'node_failed', {
+              reason: 'branch_reselect_required',
+            });
+          } else {
+            // Approval resolved during this pass: release the downstream gate (N01/F03).
+            pendingApproval.delete(outputArtifact.id);
           }
         }
         return;
@@ -2457,6 +2632,10 @@ export class GraphInterpreter {
 
       type GateStatus = 'ready' | 'waiting' | 'blocked_upstream_failed' | 'blocked_excluded';
       const artifactStatus = (artifactId: string, itemKey?: string): GateStatus => {
+        // Issue #191 [P0] F03: an artifact that is produced but still awaiting approval is not
+        // `ready` — a downstream element fan-out must not consume bytes the operator has not
+        // approved. Checked before the `has` branch because the seeded row is already present.
+        if (pendingApproval.has(artifactId)) return 'waiting';
         if (artifactsByNode.has(artifactId)) return 'ready';
         if (entryIds.has(artifactId)) return 'ready';
         const producer = producerStepOfArtifactNode(artifactId);
@@ -2860,5 +3039,14 @@ function isBranchSelection(
     decision !== null &&
     decision.decision === 'branch_select' &&
     typeof decision.selectedBranchNodeId === 'string'
+  );
+}
+
+/** A `branch_select` whose chosen branch id is absent/empty — a corrupt historical decision. */
+function branchSelectionMissing(decision: ApprovalPayload | null | undefined): boolean {
+  return (
+    decision != null &&
+    decision.decision === 'branch_select' &&
+    (typeof decision.selectedBranchNodeId !== 'string' || decision.selectedBranchNodeId === '')
   );
 }
