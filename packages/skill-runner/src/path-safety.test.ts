@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   PathSafetyError,
   assertSubrootContained,
+  assertTrustedRoot,
+  captureTrustedRoot,
   isPathInside,
+  openContainedRead,
   normalizeWorkspaceAlias,
   resolveContainedExisting,
   resolveContainedForWrite,
@@ -262,5 +265,46 @@ describe('writeContainedFile atomic replacement (Issue #182 R2)', () => {
   it('maps workspace paths to the public /workspace alias', () => {
     expect(workspaceAlias(root, join(root, 'output', 'x.png'))).toBe('/workspace/output/x.png');
     expect(workspaceAlias(root, join(root, 'a.txt'))).toBe('/workspace/a.txt');
+  });
+});
+
+describe('trusted root canonicalisation through an alias ancestor (Issue #182 Win CI)', () => {
+  it('matches realpath canonical form and allows read/write through the alias path', async () => {
+    const realBase = await mkdtemp(join(tmpdir(), 'sl-win-alias-real-'));
+    const holder = await mkdtemp(join(tmpdir(), 'sl-win-alias-holder-'));
+    try {
+      // Simulate Windows 8.3 short names / /tmp -> /private/tmp: the ancestor is a symlink
+      // while the workspace directory itself is a real directory.
+      const aliasParent = join(holder, 'short');
+      await symlink(realBase, aliasParent);
+      const workspaceDir = join(aliasParent, 'ws');
+      const outputDir = join(workspaceDir, 'output');
+      await mkdir(join(realBase, 'ws', 'output'), { recursive: true });
+
+      const trusted = captureTrustedRoot(workspaceDir);
+      expect(trusted).toBeDefined();
+      const canonicalWorkspace = await realpath(join(realBase, 'ws'));
+      expect(trusted?.realPath).toBe(canonicalWorkspace);
+      await expect(assertTrustedRoot(workspaceDir, trusted!)).resolves.toBe(canonicalWorkspace);
+      await expect(assertSubrootContained(workspaceDir, outputDir, undefined, trusted)).resolves.toBe(
+        await realpath(join(realBase, 'ws', 'output')),
+      );
+
+      await writeContainedFile(outputDir, join(outputDir, 'a.txt'), 'hello', undefined, trusted);
+      const opened = await openContainedRead(
+        workspaceDir,
+        join(workspaceDir, 'output', 'a.txt'),
+        undefined,
+        trusted,
+      );
+      try {
+        expect((await opened.handle.readFile()).toString('utf8')).toBe('hello');
+      } finally {
+        await opened.handle.close();
+      }
+    } finally {
+      await rm(realBase, { recursive: true, force: true });
+      await rm(holder, { recursive: true, force: true });
+    }
   });
 });

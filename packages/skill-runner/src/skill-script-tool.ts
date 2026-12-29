@@ -57,6 +57,8 @@ export const SKILL_SCRIPT_ENV_ALLOWLIST = [
   'ComSpec',
   'PATHEXT',
   'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
   'LOCALAPPDATA',
   'APPDATA',
   // The workspace root, so a script can resolve `/workspace`-relative contracts portably.

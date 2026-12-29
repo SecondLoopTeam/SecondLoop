@@ -296,6 +296,16 @@ describe('cross-platform host path scrubbing (Issue #182)', () => {
     expect(out).not.toContain('users');
   });
 
+  it('normalises the Windows tail after replacing the workspace prefix', () => {
+    expect(
+      scrubHostPaths(
+        'open C:\\Users\\RUNNER~1\\ws\\output\\manifest.json failed',
+        'C:\\Users\\RUNNER~1\\ws',
+        'win32',
+      ),
+    ).toBe('open /workspace/output/manifest.json failed');
+  });
+
   it('fully scrubs extended, forward-slash and space-containing Windows paths (Issue #182 R2)', () => {
     const workspaceDir = 'C:\\Users\\dev\\workdirs\\run-1';
     const cases = [

@@ -147,7 +147,13 @@ export type TrustedRoot = {
  */
 export function captureTrustedRoot(dir: string): TrustedRoot | undefined {
   try {
-    const realPath = realpathSync(dir);
+    // `realpathSync.native` uses the same OS canonicalisation as async `fs.realpath`, so a
+    // Windows 8.3 short path (`C:\Users\RUNNER~1\...`) is expanded to the same long form
+    // (`C:\Users\runneradmin\...`) that every later check resolves to. The plain JS
+    // `realpathSync` can preserve the short spelling, which made the trusted-root identity
+    // check fail on windows-latest with a spurious "outside the workspace".
+    const canonical = realpathSync.native ?? realpathSync;
+    const realPath = canonical(dir);
     const info = statSync(realPath);
     return { realPath, dev: info.dev, ino: info.ino };
   } catch {
@@ -164,12 +170,19 @@ export function captureTrustedRoot(dir: string): TrustedRoot | undefined {
  */
 async function verifyTrustedRoot(
   expected: TrustedRoot,
-  platform: PathPlatform,
+  _platform: PathPlatform,
 ): Promise<string> {
-  const current = await resolvedRealpath(expected.realPath);
-  if (!sameResolvedPath(current, expected.realPath, platform)) {
+  // Compare the captured inode identity rather than the spelling of `expected.realPath`:
+  // Windows 8.3 short paths (`RUNNER~1`) and their long realpath (`runneradmin`) name the
+  // same directory, and the sync/async realpath implementations need not return the same
+  // spelling. A symlink swapped in at the captured path is still rejected explicitly, and
+  // any different directory fails the dev/ino check.
+  const linkInfo = await lstat(expected.realPath).catch(() => null);
+  if (linkInfo === null) throw new PathSafetyError('工作区根不存在', 'ENOENT');
+  if (linkInfo.isSymbolicLink()) {
     throw new PathSafetyError('工作区根被替换', 'SYMLINK');
   }
+  const current = await resolvedRealpath(expected.realPath);
   const info = await stat(expected.realPath).catch(() => null);
   if (info === null) throw new PathSafetyError('工作区根不存在', 'ENOENT');
   if (expected.dev !== undefined && info.dev !== expected.dev) {

@@ -205,6 +205,12 @@ export function scrubHostPaths(
       }
     }
   }
+  // A Windows workspace replacement leaves the remainder in host spelling
+  // (`/workspace\output\manifest.json`); normalise that tail to POSIX separators.
+  out = out.replace(
+    /(\/workspace)((?:\\[^\s"'`()[\]{}<>,;:=]+)+)/gu,
+    (_match, base: string, tail: string) => base + tail.replace(/\\/gu, '/'),
+  );
   out = out.replace(FILE_URL_HOST_PATH, `file:///${HOST_PATH_PLACEHOLDER}`);
   out = out.replace(WINDOWS_QUOTED_HOST_PATH, (_match, quote: string) => `${quote}${HOST_PATH_PLACEHOLDER}${quote}`);
   out = out.replace(WINDOWS_SPACED_HOST_PATH, HOST_PATH_PLACEHOLDER);

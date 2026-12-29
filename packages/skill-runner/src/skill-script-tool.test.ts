@@ -256,8 +256,8 @@ describe('createSkillScriptTool', () => {
       .split('\n')
       .find((line) => line.startsWith('{'));
     const payload = JSON.parse(payloadLine!) as { cwd: string; ws: string };
-    expect(payload.cwd).toBe(await realpath(workspace));
-    expect(payload.ws).toBe(workspace);
+    expect(await realpath(payload.cwd)).toBe(await realpath(workspace));
+    expect(await realpath(payload.ws)).toBe(await realpath(workspace));
   });
 
   it('buildSkillScriptEnv passes SECONDLOOP_WORKSPACE_DIR but no credentials', () => {
