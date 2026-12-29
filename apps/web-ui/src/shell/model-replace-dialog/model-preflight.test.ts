@@ -422,7 +422,7 @@ describe('S3A numbered marker contrast', () => {
   }
 
   it('keeps the numbered circle at >=4.5:1 in both themes', () => {
-    const css = readFileSync(new URL('../../theme.css', import.meta.url), 'utf8');
+    const css = readFileSync(new URL('../../theme.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     for (const selector of [':root', '.dark']) {
       const block = tokenBlock(css, selector);
       expect(contrast('#ffffff', token(block, '--sl-accent-solid'))).toBeGreaterThanOrEqual(4.5);
@@ -430,7 +430,7 @@ describe('S3A numbered marker contrast', () => {
     const section = readFileSync(
       new URL('./ModelReplaceSection.tsx', import.meta.url),
       'utf8',
-    );
+    ).replace(/\r\n/g, '\n');
     const markerIndex = section.indexOf('data-model-replace-index');
     expect(markerIndex).toBeGreaterThanOrEqual(0);
     const markerBlock = section.slice(markerIndex, markerIndex + 400);

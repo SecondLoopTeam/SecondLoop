@@ -340,7 +340,7 @@ describe('Issue #95 interaction-card ⇄ step-fix apply seam over real HTTP', ()
     const skill = readFileSync(
       new URL('../../../skills/browser-agent/SKILL.md', import.meta.url),
       'utf8',
-    );
+    ).replace(/\r\n/g, '\n');
     expect(skill).toContain('javascript:');
     expect(skill).toContain('data:');
     const result = validateInteractionCard({

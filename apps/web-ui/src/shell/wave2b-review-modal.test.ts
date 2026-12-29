@@ -5,7 +5,7 @@ import { parseDraft } from './JsonReviewModal.js';
 import { albumUrls } from './ImageReviewModal.js';
 
 function source(path: string): string {
-  return readFileSync(new URL(path, import.meta.url), 'utf8');
+  return readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 }
 
 const reviewModal = source('./ReviewModal.tsx');

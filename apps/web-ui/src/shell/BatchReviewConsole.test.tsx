@@ -1185,7 +1185,7 @@ describe('BatchReviewConsole real artifact media + metadata (issue #170 P1-1/P1-
   });
 
   it('never re-splits text into paragraphs with split(/\\n+/) in the source', () => {
-    const source = readFileSync('src/shell/BatchReviewConsole.tsx', 'utf8');
+    const source = readFileSync('src/shell/BatchReviewConsole.tsx', 'utf8').replace(/\r\n/g, '\n');
     expect(source).not.toContain('split(/\\n+/)');
     // The old bespoke <img>/<video> branches are gone too: media is 100% ArtifactContentPanel.
     expect(source).not.toContain('<img\n');

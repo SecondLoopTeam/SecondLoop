@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
  * server's `resolveGraphId` fallback-to-latest impossible to hit silently from any path the
  * hidden chrome cannot reach in a DOM test.
  */
-const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
 function body(start: string, end: string): string {
   const from = app.indexOf(start);

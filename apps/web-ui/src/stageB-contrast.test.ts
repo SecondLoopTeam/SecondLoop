@@ -43,7 +43,7 @@ function contrast(fg: string, bg: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const light = tokenBlock(css, ':root');
 const dark = tokenBlock(css, '.dark');
 
