@@ -580,9 +580,10 @@ describe('createLocalProcessSandbox', () => {
 
   it('handles a workdir root containing spaces and Chinese characters', async () => {
     const spacedRoot = await mkdtemp(join(tmpdir(), 'sl 本机 沙箱-'));
+    let sandbox: LocalProcessSandbox | undefined;
     try {
       const runner = await writeRunner(fixtureDir, 'success.mjs', SUCCESS_TAIL);
-      const sandbox = createLocalProcessSandbox({
+      sandbox = createLocalProcessSandbox({
         workdirRoot: spacedRoot,
         publicBaseUrl: receiverUrl,
         limits: { memoryMb: 256, cpus: 0.5, pidsLimit: 128 },
@@ -593,6 +594,9 @@ describe('createLocalProcessSandbox', () => {
       const cb = await waitForCallback('run-spaces');
       expect(cb.body['status']).toBe('succeeded');
     } finally {
+      // The sandbox writes/removes `.runtime` during cleanup; deleting spacedRoot first races
+      // cleanup and intermittently fails with ENOTEMPTY on ubuntu. Clean the sandbox first.
+      await sandbox?.cleanup();
       await rm(spacedRoot, { recursive: true, force: true });
     }
   }, 15_000);
