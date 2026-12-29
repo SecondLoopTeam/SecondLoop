@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile, mkdir, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -209,17 +209,25 @@ describe('createLocalSkillSelfTest', () => {
 
   it('destroys inherited pipes at the smoke drain deadline AND kills the grandchild tree (P1-05)', async () => {
     const started = Date.now();
-    const grandchildPidFile = join(workdirRoot, 'drain-grandchild.pid');
+    // Use the real (long) path, not the 8.3 short form (`RUNNER~1`) that Windows tmpdir can
+    // return: the grandchild must write to exactly the path the test later reads.
+    const grandchildPidFile = join(await realpath(workdirRoot), 'drain-grandchild.pid');
     const grandchildCode = `require("node:fs").writeFileSync(${JSON.stringify(grandchildPidFile)}, String(process.pid)); setTimeout(()=>{}, 10000);`;
     const result = await runner({ timeoutMs: 10_000 }).run({
       skillMarkdown: SKILL_MD,
       scripts: {
         'leak.mjs': [
           "import { spawn } from 'node:child_process';",
+          "import { existsSync } from 'node:fs';",
+          `const pidFile = ${JSON.stringify(grandchildPidFile)};`,
           // Grandchild inherits the script's stdout/stderr pipes and stays alive; the parent
-          // script exits immediately. The entrypoint's runTree must destroy the inherited
-          // pipes at its 500ms drain deadline AND kill/confirm the script process tree.
-          `spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: 'inherit' });`,
+          // script exits as soon as the grandchild is really ready (PID file written). Waiting
+          // for readiness avoids a Windows race where the parent exits before the grandchild
+          // starts: the orphan then cannot be re-discovered by `taskkill /T`, runTree returns,
+          // and this test reads a PID file that was never created (the ENOENT at :228).
+          `const gc = spawn(process.execPath, ['-e', ${JSON.stringify(grandchildCode)}], { stdio: 'inherit', windowsHide: true });`,
+          'const deadline = Date.now() + 5000;',
+          'while (!existsSync(pidFile) && Date.now() < deadline) { await new Promise((resolve) => setTimeout(resolve, 10)); }',
           'process.exit(0);',
         ].join('\n'),
       },
@@ -253,6 +261,9 @@ describe('createLocalSkillSelfTest', () => {
             await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
           }
         }
+        // R6 P2: never silently pass if our own Windows cleanup failed; the captured
+        // grandchild PID must be ESRCH-gone before leaving the test.
+        expect(isProcessAlive(gcPid)).toBe(false);
       }
       return;
     }
