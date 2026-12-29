@@ -255,7 +255,7 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
   let handlerRef: ((args: { event: { name: string; data: unknown }; step: unknown }) => Promise<unknown>) | undefined;
   const durableRunner: SelfhostDurableRunner = createSelfhostDurableRunner({
     db: db as never,
-    inngest: inngest as never,
+    eventSink: { send: async (event) => await inngest.send(event as never) },
   });
   // A real local object store: run-function's list hydration reads a genuine file from it
   // (no stub hydrator), which is what these integration tests exercise.
@@ -285,6 +285,26 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
       },
     },
     inngest,
+    scheduler: {
+      kind: 'test',
+      runtime: {
+        kind: 'local',
+        defineFunction: (_config: unknown, handler: unknown) => {
+          handlerRef = handler as typeof handlerRef;
+          return { id: 'run', config: _config, handler };
+        },
+        send: async (event: unknown) => {
+          sentEvents.push(event as SentEvent);
+          return { ids: ['evt'] };
+        },
+        start: async () => {},
+        stop: async () => {},
+        registerServe: () => () => new Response('{}'),
+      },
+      mountRoutes: () => {},
+      start: () => {},
+      stop: () => {},
+    },
     durableRunner,
     skillConfigDefaults: async () => new Map(),
     recordArtifact: async (artifact: ArtifactEnvelope) => {

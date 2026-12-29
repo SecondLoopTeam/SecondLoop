@@ -151,6 +151,7 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       'sandbox_results_attempt_idx',
       'step_edit_tasks_active_node_idx',
       'workflow_events_name_ts_idx',
+      'workflow_events_undispatched_ts_idx',
       'workflow_runs_status_next_idx',
       'workflow_runs_fn_concurrency_idx',
       'workflow_runs_fn_trigger_event_idx',

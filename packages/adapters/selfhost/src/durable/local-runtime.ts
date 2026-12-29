@@ -1,5 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { and, asc, eq, inArray, lte, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  eq,
+  gt,
+  inArray,
+  isNull,
+  lte,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { RepositoryDb } from '@secondloop/db';
 import {
   runs as runsTable,
@@ -24,6 +34,7 @@ import type {
   WorkflowStepTools,
   WorkflowTrigger,
 } from '@secondloop/core';
+import { scrubAnyRunText } from '../secret-registry.js';
 import { RUN_REQUESTED_EVENT } from './inngest.js';
 
 /**
@@ -31,13 +42,13 @@ import { RUN_REQUESTED_EVENT } from './inngest.js';
  *
  * The engine mirrors the Inngest replay model the control plane already depends on:
  * every invocation runs the function handler from the top, `step.run` results are memoized in
- * `workflow_steps`, and `step.waitForEvent` suspends by throwing an internal `SuspendSignal`
- * after persisting the wait. `send` persists the event, matches already-waiting rows, cancels
- * matching runs, and creates function runs; a poller claims due runs under leases.
+ * `workflow_steps`, and `step.waitForEvent` suspends by marking the invocation suspended and
+ * returning a never-settling promise after persisting the wait. `send` persists and dispatches
+ * events atomically in a short database transaction; a poller claims due runs under leases.
  *
- * All state transitions are short single-statement database operations (or small sequential
- * queries under an in-process async mutex). No transaction is ever held across a handler,
- * external I/O or a timer, which keeps the PGlite single-connection runtime unblocked.
+ * Event dispatch, wait settlement and cron cursor advances use short database transactions
+ * only; they never wrap a handler, external callback or timer. In-process async mutexes keep
+ * tick/send state transitions serialized, while every external callback runs after commit.
  */
 
 export interface LocalWorkflowLogger {
@@ -54,6 +65,13 @@ export interface LocalWorkflowCancelContext {
   reason: string;
 }
 
+export interface LocalWorkflowTerminalContext {
+  functionId: string;
+  runId: string;
+  triggerEvent: WorkflowEvent;
+  reason: string;
+}
+
 export interface LocalWorkflowRuntimeOptions {
   db: RepositoryDb;
   pollIntervalMs?: number;
@@ -66,6 +84,7 @@ export interface LocalWorkflowRuntimeOptions {
   instanceId?: string;
   logger?: LocalWorkflowLogger;
   onCancel?: (context: LocalWorkflowCancelContext) => Promise<void> | void;
+  onTerminalCleanup?: (context: LocalWorkflowTerminalContext) => Promise<void> | void;
   onRecoverStuckState?: () => Promise<void> | void;
   scrubError?: (message: string) => string;
 }
@@ -85,18 +104,16 @@ type ParsedComparison = {
   operator: '==' | '!=';
 };
 
-class SuspendSignal extends Error {
-  constructor() {
-    super('workflow suspended');
-    this.name = 'SuspendSignal';
-  }
-}
-
-const SUSPEND = new SuspendSignal();
-
 const PATH_SEGMENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 const NUMBER_LITERAL = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u;
 const DURATION_PATTERN = /^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/u;
+
+function isSafePathSegment(segment: string): boolean {
+  return PATH_SEGMENT.test(segment) && !FORBIDDEN_PATH_SEGMENTS.has(segment);
+}
+
+const MISSING_FIELD = Symbol('workflow-missing-field');
 
 function parseStringLiteral(source: string): { value: string; length: number } {
   const quote = source[0];
@@ -173,7 +190,7 @@ function parseOperand(raw: string): ParsedOperand {
     const rest = pathMatch[2];
     if (rest === undefined) throw new Error(`invalid workflow expression operand: ${token}`);
     const segments = rest.slice(1).split('.');
-    if (segments.some((segment) => !PATH_SEGMENT.test(segment))) {
+    if (segments.some((segment) => !isSafePathSegment(segment))) {
       throw new Error(`invalid workflow expression operand: ${token}`);
     }
     return { kind: 'path', root, segments };
@@ -274,7 +291,14 @@ function parseComparison(term: string): ParsedComparison {
 function resolveSegments(root: unknown, segments: readonly string[]): unknown {
   let current: unknown = root;
   for (const segment of segments) {
-    if (current === null || current === undefined || typeof current !== 'object') return undefined;
+    if (
+      current === null ||
+      current === undefined ||
+      (typeof current !== 'object' && typeof current !== 'function')
+    ) {
+      return MISSING_FIELD;
+    }
+    if (!Object.prototype.hasOwnProperty.call(current, segment)) return MISSING_FIELD;
     current = (current as Record<string, unknown>)[segment];
   }
   return current;
@@ -286,9 +310,8 @@ function resolveOperand(operand: ParsedOperand, context: ConditionContext): unkn
 }
 
 function valuesEqual(left: unknown, right: unknown): boolean {
-  const normalizedLeft = left === undefined ? null : left;
-  const normalizedRight = right === undefined ? null : right;
-  return normalizedLeft === normalizedRight;
+  if (left === MISSING_FIELD || right === MISSING_FIELD) return false;
+  return left === right;
 }
 
 /** Evaluate a conjunction of `==` / `!=` comparisons without `eval` or `new Function`. */
@@ -316,7 +339,7 @@ function normalizePathPath(path: string): string {
   const trimmed = path.trim();
   if (trimmed === '') throw new Error('empty workflow match path');
   const segments = trimmed.split('.');
-  if (segments.some((segment) => !PATH_SEGMENT.test(segment))) {
+  if (segments.some((segment) => !isSafePathSegment(segment))) {
     throw new Error(`invalid workflow match path: ${path}`);
   }
   return trimmed;
@@ -349,7 +372,7 @@ export function evaluateKeyExpression(expression: string, triggerEvent: Workflow
 }
 
 function keyToString(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
+  if (value === MISSING_FIELD || value === undefined || value === null) return null;
   return typeof value === 'string' ? value : String(value);
 }
 
@@ -565,6 +588,36 @@ interface CancelNotice {
   reason: string;
 }
 
+interface TerminalCleanupNotice {
+  functionId: string;
+  runId: string;
+  triggerEvent: WorkflowEvent;
+  reason: string;
+}
+
+type SuspensionReason = 'suspended' | 'aborted';
+
+interface InvocationState {
+  readonly runRow: WorkflowRunRow;
+  readonly controller: AbortController;
+  readonly termination: Promise<SuspensionReason>;
+  readonly resolveTermination: (reason: SuspensionReason) => void;
+  readonly done: Promise<void>;
+  readonly resolveDone: () => void;
+  suspended: boolean;
+  aborted: boolean;
+  terminationReason: SuspensionReason | undefined;
+  launched: boolean;
+  heartbeat: ReturnType<typeof setInterval> | undefined;
+  readonly inFlightSteps: Set<Promise<unknown>>;
+  readonly stepMissInflight: Map<string, Promise<unknown>>;
+}
+
+interface StartupRecovery {
+  cancellations: CancelNotice[];
+  cleanupNotices: TerminalCleanupNotice[];
+}
+
 function normalizeEventTimestamp(ts: number | string | undefined, nowMs: number): number {
   if (ts === undefined) return nowMs;
   if (typeof ts === 'number') {
@@ -656,6 +709,10 @@ function buildWaitCondition(ifExpression: string | undefined, match: string | un
   return condition === '' ? null : condition;
 }
 
+function pendingForever<T>(): Promise<T> {
+  return new Promise<T>(() => {});
+}
+
 export function createLocalWorkflowRuntime(
   options: LocalWorkflowRuntimeOptions,
 ): WorkflowRuntime {
@@ -669,13 +726,13 @@ export function createLocalWorkflowRuntime(
   const now = options.now ?? (() => Date.now());
   const instanceId = options.instanceId ?? `local-${process.pid}-${randomUUID()}`;
   const logger = options.logger ?? console;
-  const scrubError = options.scrubError ?? ((message: string) => message);
+  const scrubError = options.scrubError ?? ((message: string) => scrubAnyRunText(message));
 
   const functions = new Map<string, RegisteredFunction>();
-  const active = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  const active = new Map<string, InvocationState>();
   const mutex = new AsyncMutex();
-  const processedDelayedEventIds = new Set<string>();
   const parsedCronCache = new Map<string, ParsedCronExpression>();
+  const inFlightOps = new Set<Promise<unknown>>();
 
   let stopping = false;
   let started = false;
@@ -686,10 +743,27 @@ export function createLocalWorkflowRuntime(
 
   const dateAt = (ms: number): Date => new Date(ms);
 
+  function trackOp<T>(promise: Promise<T>): Promise<T> {
+    inFlightOps.add(promise);
+    const remove = (): void => {
+      inFlightOps.delete(promise);
+    };
+    void promise.then(remove, remove);
+    return promise;
+  }
+
+  function safeScrubError(message: string): string {
+    try {
+      const scrubbed = scrubError(message);
+      return typeof scrubbed === 'string' ? scrubbed : '[redacted]';
+    } catch {
+      return '[redacted]';
+    }
+  }
+
   function logError(message: string, error: unknown): void {
-    logger.error?.(
-      `${message}: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const raw = error instanceof Error ? error.message : String(error);
+    logger.error?.(safeScrubError(`${message}: ${raw}`));
   }
 
   function getParsedCron(expression: string): ParsedCronExpression {
@@ -700,24 +774,87 @@ export function createLocalWorkflowRuntime(
     return parsed;
   }
 
-  function safeScrubError(message: string): string {
-    try {
-      return scrubError(message);
-    } catch {
-      return message;
+  function isHalted(inv: InvocationState): boolean {
+    return stopping || inv.aborted || inv.controller.signal.aborted;
+  }
+
+  function isSuspendedOrHalted(inv: InvocationState): boolean {
+    return isHalted(inv) || inv.suspended;
+  }
+
+  function markSuspended(inv: InvocationState): void {
+    if (inv.suspended || inv.aborted || inv.terminationReason !== undefined) return;
+    inv.suspended = true;
+    inv.terminationReason = 'suspended';
+    inv.resolveTermination('suspended');
+  }
+
+  function abortInvocation(inv: InvocationState): void {
+    if (inv.aborted) return;
+    inv.aborted = true;
+    if (!inv.controller.signal.aborted) inv.controller.abort();
+    if (inv.terminationReason === undefined) {
+      inv.terminationReason = 'aborted';
+      inv.resolveTermination('aborted');
+    }
+  }
+
+  function abortInvocationsForNotices(notices: readonly CancelNotice[]): void {
+    for (const notice of notices) {
+      const inv = active.get(notice.runId);
+      if (inv !== undefined) abortInvocation(inv);
+    }
+  }
+
+  async function drainInFlightSteps(inv: InvocationState): Promise<void> {
+    while (inv.inFlightSteps.size > 0) {
+      const current = [...inv.inFlightSteps];
+      await Promise.allSettled(current);
     }
   }
 
   async function notifyCancel(notice: CancelNotice): Promise<void> {
     if (options.onCancel === undefined) return;
-    try {
-      await options.onCancel(notice);
-    } catch (error) {
-      logError(`[local-workflow] onCancel failed for ${notice.runId}`, error);
+    const operation = (async () => {
+      try {
+        await options.onCancel?.(notice);
+      } catch (error) {
+        logError(`[local-workflow] onCancel failed for ${notice.runId}`, error);
+      }
+    })();
+    await trackOp(operation);
+  }
+
+  async function notifyTerminalCleanup(notice: TerminalCleanupNotice): Promise<void> {
+    if (options.onTerminalCleanup === undefined) return;
+    const operation = (async () => {
+      try {
+        await options.onTerminalCleanup?.(notice);
+      } catch (error) {
+        logError(`[local-workflow] onTerminalCleanup failed for ${notice.runId}`, error);
+      }
+    })();
+    await trackOp(operation);
+  }
+
+  async function notifyTerminalCleanups(notices: readonly TerminalCleanupNotice[]): Promise<void> {
+    for (const notice of notices) await notifyTerminalCleanup(notice);
+  }
+
+  async function notifyCancellations(notices: readonly CancelNotice[]): Promise<void> {
+    for (const notice of notices) {
+      await notifyCancel(notice);
+      await notifyTerminalCleanup({
+        functionId: notice.functionId,
+        runId: notice.runId,
+        triggerEvent: notice.triggerEvent,
+        reason: notice.reason,
+      });
     }
   }
 
-  async function insertRunLocked(
+  async function insertRunInTransaction(
+    tx: RepositoryDb,
     fn: RegisteredFunction,
     params: {
       triggerEventId: string | null;
@@ -734,7 +871,7 @@ export function createLocalWorkflowRuntime(
     };
     const concurrencyKey = computeConcurrencyKey(fn.config, triggerEvent);
     const createdAt = dateAt(params.nowMs);
-    const inserted = await db
+    const inserted = await tx
       .insert(workflowRuns)
       .values({
         id: randomUUID(),
@@ -755,20 +892,29 @@ export function createLocalWorkflowRuntime(
     return inserted[0]?.id ?? null;
   }
 
-  async function dispatchEventLocked(params: {
-    event: WorkflowEvent;
-    triggerEventId: string | null;
-    eventRowId: string;
-    nowMs: number;
-  }): Promise<CancelNotice[]> {
-    const { event, triggerEventId, eventRowId, nowMs } = params;
+  /**
+   * Dispatch one persisted event inside the caller's short transaction. Only database
+   * mutations happen here; `onCancel` / terminal hooks run after commit.
+   */
+  async function dispatchEventInTransaction(
+    tx: RepositoryDb,
+    eventRow: WorkflowEventRow,
+    nowMs: number,
+  ): Promise<CancelNotice[]> {
+    const event: WorkflowEvent = {
+      name: eventRow.name,
+      data: eventRow.data,
+      ...(eventRow.dedupeKey === null ? {} : { id: eventRow.dedupeKey }),
+      ts: eventRow.ts,
+    };
+    const eventDate = dateAt(nowMs);
     const cancellations: CancelNotice[] = [];
 
     // 1. cancelOn runs whose trigger event and the incoming event satisfy the rule.
     for (const fn of functions.values()) {
       const rules = (fn.config.cancelOn ?? []).filter((rule) => rule.event === event.name);
       if (rules.length === 0) continue;
-      const candidates = await db
+      const candidates = await tx
         .select()
         .from(workflowRuns)
         .where(
@@ -776,7 +922,8 @@ export function createLocalWorkflowRuntime(
             eq(workflowRuns.functionId, fn.id),
             inArray(workflowRuns.status, ['pending', 'running', 'waiting']),
           ),
-        );
+        )
+        .for('update');
       for (const candidate of candidates) {
         const triggerEvent = eventFromRunRow(candidate);
         const matched = rules.some((rule) => {
@@ -796,13 +943,13 @@ export function createLocalWorkflowRuntime(
           return true;
         });
         if (!matched) continue;
-        const updated = await db
+        const updated = await tx
           .update(workflowRuns)
           .set({
             status: 'cancelled',
             cancelReason: `cancelOn:${event.name}`,
-            finishedAt: dateAt(nowMs),
-            updatedAt: dateAt(nowMs),
+            finishedAt: eventDate,
+            updatedAt: eventDate,
             leaseOwner: null,
             leaseExpiresAt: null,
           })
@@ -814,14 +961,12 @@ export function createLocalWorkflowRuntime(
           )
           .returning({ id: workflowRuns.id });
         if (updated.length === 0) continue;
-        await db
+        await tx
           .update(workflowWaits)
-          .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
+          .set({ status: 'cancelled', resolvedAt: eventDate })
           .where(
             and(eq(workflowWaits.runId, candidate.id), eq(workflowWaits.status, 'waiting')),
           );
-        const activeRun = active.get(candidate.id);
-        activeRun?.controller.abort();
         cancellations.push({
           functionId: fn.id,
           runId: candidate.id,
@@ -832,16 +977,21 @@ export function createLocalWorkflowRuntime(
       }
     }
 
-    // 2. Wait rows already in `waiting` when the event arrives (never late-created waits).
-    const waiting = await db
+    // 2. Match live, unexpired wait rows atomically; expired waits are never matched.
+    const waiting = await tx
       .select({ wait: workflowWaits, run: workflowRuns })
       .from(workflowWaits)
       .innerJoin(workflowRuns, eq(workflowRuns.id, workflowWaits.runId))
       .where(
-        and(eq(workflowWaits.status, 'waiting'), eq(workflowWaits.eventName, event.name)),
-      );
+        and(
+          eq(workflowWaits.status, 'waiting'),
+          eq(workflowWaits.eventName, event.name),
+          gt(workflowWaits.expiresAt, eventDate),
+        ),
+      )
+      .for('update');
     for (const entry of waiting) {
-      if (entry.run.status === 'cancelled') continue;
+      if (!['waiting', 'pending'].includes(entry.run.status)) continue;
       const triggerEvent = eventFromRunRow(entry.run);
       if (entry.wait.conditionIf !== null) {
         let matched = false;
@@ -859,29 +1009,30 @@ export function createLocalWorkflowRuntime(
         }
         if (!matched) continue;
       }
-      const updatedWait = await db
+      const updatedWait = await tx
         .update(workflowWaits)
         .set({
           status: 'matched',
-          matchedEventId: eventRowId,
+          matchedEventId: eventRow.id,
           matchedEvent: event,
-          resolvedAt: dateAt(nowMs),
+          resolvedAt: eventDate,
         })
         .where(
           and(
             eq(workflowWaits.runId, entry.wait.runId),
             eq(workflowWaits.stepId, entry.wait.stepId),
             eq(workflowWaits.status, 'waiting'),
+            gt(workflowWaits.expiresAt, eventDate),
           ),
         )
         .returning({ runId: workflowWaits.runId });
       if (updatedWait.length === 0) continue;
-      await db
+      await tx
         .update(workflowRuns)
         .set({
           status: 'pending',
-          nextRunAt: dateAt(nowMs),
-          updatedAt: dateAt(nowMs),
+          nextRunAt: eventDate,
+          updatedAt: eventDate,
           leaseOwner: null,
           leaseExpiresAt: null,
         })
@@ -907,22 +1058,57 @@ export function createLocalWorkflowRuntime(
         }
       });
       if (!allowed) continue;
-      await insertRunLocked(fn, {
-        triggerEventId,
+      await insertRunInTransaction(tx, fn, {
+        triggerEventId: eventRow.id,
         triggerEventName: event.name,
         eventData: event.data,
         nowMs,
       });
     }
 
+    await tx
+      .update(workflowEvents)
+      .set({ dispatchedAt: eventDate })
+      .where(and(eq(workflowEvents.id, eventRow.id), isNull(workflowEvents.dispatchedAt)));
+
     return cancellations;
   }
 
-  async function notifyCancellations(cancellations: readonly CancelNotice[]): Promise<void> {
-    for (const cancellation of cancellations) await notifyCancel(cancellation);
+  async function dispatchStoredEvent(eventRowId: string, nowMs: number): Promise<CancelNotice[]> {
+    return await db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(workflowEvents)
+        .where(eq(workflowEvents.id, eventRowId))
+        .limit(1)
+        .for('update');
+      const row = rows[0];
+      if (row === undefined || row.dispatchedAt !== null || row.ts > nowMs) return [];
+      return await dispatchEventInTransaction(tx, row, nowMs);
+    });
   }
 
-  async function sweepExpiredWaitsLocked(nowMs: number): Promise<void> {
+  async function dispatchDueDelayedEvents(nowMs: number): Promise<CancelNotice[]> {
+    const cancellations: CancelNotice[] = [];
+    for (;;) {
+      const due = await db
+        .select({ id: workflowEvents.id })
+        .from(workflowEvents)
+        .where(and(isNull(workflowEvents.dispatchedAt), lte(workflowEvents.ts, nowMs)))
+        .orderBy(asc(workflowEvents.ts), asc(workflowEvents.createdAt), asc(workflowEvents.id))
+        .limit(100);
+      if (due.length === 0) break;
+      for (const entry of due) {
+        const eventCancels = await dispatchStoredEvent(entry.id, nowMs);
+        abortInvocationsForNotices(eventCancels);
+        cancellations.push(...eventCancels);
+      }
+      if (due.length < 100) break;
+    }
+    return cancellations;
+  }
+
+  async function sweepExpiredWaits(nowMs: number): Promise<void> {
     const expired = await db
       .select({ runId: workflowWaits.runId, stepId: workflowWaits.stepId })
       .from(workflowWaits)
@@ -930,111 +1116,84 @@ export function createLocalWorkflowRuntime(
         and(eq(workflowWaits.status, 'waiting'), lte(workflowWaits.expiresAt, dateAt(nowMs))),
       );
     for (const wait of expired) {
-      const updated = await db
-        .update(workflowWaits)
-        .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
-        .where(
-          and(
-            eq(workflowWaits.runId, wait.runId),
-            eq(workflowWaits.stepId, wait.stepId),
-            eq(workflowWaits.status, 'waiting'),
-          ),
-        )
-        .returning({ runId: workflowWaits.runId });
-      if (updated.length === 0) continue;
-      await db
-        .update(workflowRuns)
-        .set({
-          status: 'pending',
-          nextRunAt: dateAt(nowMs),
-          updatedAt: dateAt(nowMs),
-          leaseOwner: null,
-          leaseExpiresAt: null,
-        })
-        .where(
-          and(eq(workflowRuns.id, wait.runId), eq(workflowRuns.status, 'waiting')),
-        );
-    }
-  }
-
-  async function selectDelayedDueEventsLocked(nowMs: number): Promise<WorkflowEventRow[]> {
-    return await db
-      .select()
-      .from(workflowEvents)
-      .where(
-        and(
-          lte(workflowEvents.ts, nowMs),
-          sql`${workflowEvents.ts} > (extract(epoch from ${workflowEvents.createdAt}) * 1000)`,
-        ),
-      )
-      .orderBy(asc(workflowEvents.ts), asc(workflowEvents.id))
-      .limit(100);
-  }
-
-  async function dispatchDueDelayedEventsLocked(nowMs: number): Promise<CancelNotice[]> {
-    const cancellations: CancelNotice[] = [];
-    const dueEvents = await selectDelayedDueEventsLocked(nowMs);
-    for (const row of dueEvents) {
-      if (processedDelayedEventIds.has(row.id)) continue;
-      processedDelayedEventIds.add(row.id);
-      const logicalEvent: WorkflowEvent = {
-        name: row.name,
-        data: row.data,
-        ...(row.dedupeKey === null ? {} : { id: row.dedupeKey }),
-        ts: row.ts,
-      };
-      const eventCancels = await dispatchEventLocked({
-        event: logicalEvent,
-        triggerEventId: row.id,
-        eventRowId: row.id,
-        nowMs,
+      await db.transaction(async (tx) => {
+        const updated = await tx
+          .update(workflowWaits)
+          .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
+          .where(
+            and(
+              eq(workflowWaits.runId, wait.runId),
+              eq(workflowWaits.stepId, wait.stepId),
+              eq(workflowWaits.status, 'waiting'),
+              lte(workflowWaits.expiresAt, dateAt(nowMs)),
+            ),
+          )
+          .returning({ runId: workflowWaits.runId });
+        if (updated.length === 0) return;
+        await tx
+          .update(workflowRuns)
+          .set({
+            status: 'pending',
+            nextRunAt: dateAt(nowMs),
+            updatedAt: dateAt(nowMs),
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .where(
+            and(eq(workflowRuns.id, wait.runId), eq(workflowRuns.status, 'waiting')),
+          );
       });
-      cancellations.push(...eventCancels);
     }
-    return cancellations;
   }
 
-  async function recoverRunningRowLocked(
+  async function recoverRunningRow(
     row: WorkflowRunRow,
     nowMs: number,
     reason: string,
-  ): Promise<void> {
-    const nextAttempts = row.attempts + 1;
-    if (nextAttempts <= row.maxRetries) {
-      await db
+  ): Promise<{ outcome: 'retried' | 'failed' | 'skipped'; failedRow?: WorkflowRunRow }> {
+    return await db.transaction(async (tx) => {
+      const nextAttempts = row.attempts + 1;
+      if (nextAttempts <= row.maxRetries) {
+        const updated = await tx
+          .update(workflowRuns)
+          .set({
+            status: 'pending',
+            attempts: nextAttempts,
+            nextRunAt: dateAt(nowMs),
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            updatedAt: dateAt(nowMs),
+          })
+          .where(and(eq(workflowRuns.id, row.id), eq(workflowRuns.status, 'running')))
+          .returning({ id: workflowRuns.id });
+        return { outcome: updated.length > 0 ? 'retried' : 'skipped' };
+      }
+      const updated = await tx
         .update(workflowRuns)
         .set({
-          status: 'pending',
+          status: 'failed',
           attempts: nextAttempts,
-          nextRunAt: dateAt(nowMs),
+          lastError: safeScrubError(reason),
+          finishedAt: dateAt(nowMs),
           leaseOwner: null,
           leaseExpiresAt: null,
           updatedAt: dateAt(nowMs),
         })
-        .where(and(eq(workflowRuns.id, row.id), eq(workflowRuns.status, 'running')));
-      return;
-    }
-    await db
-      .update(workflowRuns)
-      .set({
-        status: 'failed',
-        attempts: nextAttempts,
-        lastError: safeScrubError(reason),
-        finishedAt: dateAt(nowMs),
-        leaseOwner: null,
-        leaseExpiresAt: null,
-        updatedAt: dateAt(nowMs),
-      })
-      .where(and(eq(workflowRuns.id, row.id), eq(workflowRuns.status, 'running')));
-    await db
-      .update(workflowWaits)
-      .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
-      .where(
-        and(eq(workflowWaits.runId, row.id), eq(workflowWaits.status, 'waiting')),
-      );
+        .where(and(eq(workflowRuns.id, row.id), eq(workflowRuns.status, 'running')))
+        .returning();
+      const failedRow = updated[0];
+      if (failedRow === undefined) return { outcome: 'skipped' };
+      await tx
+        .update(workflowWaits)
+        .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
+        .where(
+          and(eq(workflowWaits.runId, row.id), eq(workflowWaits.status, 'waiting')),
+        );
+      return { outcome: 'failed', failedRow };
+    });
   }
 
-  async function recoverExpiredLeasesLocked(nowMs: number): Promise<void> {
+  async function recoverExpiredLeases(nowMs: number): Promise<WorkflowRunRow[]> {
     const expired = await db
       .select()
       .from(workflowRuns)
@@ -1044,14 +1203,17 @@ export function createLocalWorkflowRuntime(
           lte(workflowRuns.leaseExpiresAt, dateAt(nowMs)),
         ),
       );
+    const failed: WorkflowRunRow[] = [];
     for (const row of expired) {
       if (row.leaseOwner === instanceId) continue;
-      await recoverRunningRowLocked(row, nowMs, 'workflow run lease expired');
+      const result = await recoverRunningRow(row, nowMs, 'workflow run lease expired');
+      if (result.outcome === 'failed' && result.failedRow !== undefined) failed.push(result.failedRow);
     }
+    return failed;
   }
 
-  async function recoverOnStartupLocked(): Promise<void> {
-    const nowMs = now();
+  async function recoverOnStartup(nowMs: number): Promise<StartupRecovery> {
+    const recovery: StartupRecovery = { cancellations: [], cleanupNotices: [] };
 
     // 1. Do not replay workflow runs whose business run already reached a terminal state.
     const candidates = await db
@@ -1086,84 +1248,102 @@ export function createLocalWorkflowRuntime(
         );
       for (const row of terminal) {
         for (const candidate of byBusinessRun.get(row.id) ?? []) {
-          await db
-            .update(workflowRuns)
-            .set({
-              status: 'cancelled',
-              cancelReason: 'run_already_terminal',
-              finishedAt: dateAt(nowMs),
-              updatedAt: dateAt(nowMs),
-              leaseOwner: null,
-              leaseExpiresAt: null,
-            })
-            .where(
-              and(
-                eq(workflowRuns.id, candidate.id),
-                inArray(workflowRuns.status, ['pending', 'running', 'waiting']),
-              ),
-            );
-          await db
-            .update(workflowWaits)
-            .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
-            .where(
-              and(
-                eq(workflowWaits.runId, candidate.id),
-                eq(workflowWaits.status, 'waiting'),
-              ),
-            );
+          const cancelled = await db.transaction(async (tx) => {
+            const updated = await tx
+              .update(workflowRuns)
+              .set({
+                status: 'cancelled',
+                cancelReason: 'run_already_terminal',
+                finishedAt: dateAt(nowMs),
+                updatedAt: dateAt(nowMs),
+                leaseOwner: null,
+                leaseExpiresAt: null,
+              })
+              .where(
+                and(
+                  eq(workflowRuns.id, candidate.id),
+                  inArray(workflowRuns.status, ['pending', 'running', 'waiting']),
+                ),
+              )
+              .returning({ id: workflowRuns.id });
+            if (updated.length === 0) return false;
+            await tx
+              .update(workflowWaits)
+              .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
+              .where(
+                and(
+                  eq(workflowWaits.runId, candidate.id),
+                  eq(workflowWaits.status, 'waiting'),
+                ),
+              );
+            return true;
+          });
+          if (cancelled) {
+            recovery.cleanupNotices.push({
+              functionId: candidate.functionId,
+              runId: candidate.id,
+              triggerEvent: eventFromRunRow(candidate),
+              reason: 'run_already_terminal',
+            });
+          }
         }
       }
     }
 
-    // 2. Preserve in-flight human approval waits that have not expired. Expired ones settle
-    //    through the normal timed-out path on the next replay.
-    const waitingWaits = await db
+    // 2. Repair only `waiting` workflow runs that need waking. Historical matched waits do
+    //    not wake a run that still has an unexpired current wait.
+    const waitingRuns = await db
       .select()
-      .from(workflowWaits)
-      .where(eq(workflowWaits.status, 'waiting'));
-    for (const wait of waitingWaits) {
-      if (wait.expiresAt.getTime() > nowMs) continue;
-      const updatedWait = await db
-        .update(workflowWaits)
-        .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
-        .where(
-          and(
-            eq(workflowWaits.runId, wait.runId),
-            eq(workflowWaits.stepId, wait.stepId),
-            eq(workflowWaits.status, 'waiting'),
-          ),
-        )
-        .returning({ runId: workflowWaits.runId });
-      if (updatedWait.length === 0) continue;
-      await db
-        .update(workflowRuns)
-        .set({
-          status: 'pending',
-          nextRunAt: dateAt(nowMs),
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          updatedAt: dateAt(nowMs),
-        })
-        .where(
-          and(eq(workflowRuns.id, wait.runId), eq(workflowRuns.status, 'waiting')),
-        );
+      .from(workflowRuns)
+      .where(eq(workflowRuns.status, 'waiting'));
+    for (const run of waitingRuns) {
+      await db.transaction(async (tx) => {
+        const waits = await tx
+          .select({
+            status: workflowWaits.status,
+            expiresAt: workflowWaits.expiresAt,
+          })
+          .from(workflowWaits)
+          .where(eq(workflowWaits.runId, run.id));
+        const liveWaiting = waits.filter((wait) => wait.status === 'waiting');
+        if (liveWaiting.length === 0) {
+          await tx
+            .update(workflowRuns)
+            .set({
+              status: 'pending',
+              nextRunAt: dateAt(nowMs),
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              updatedAt: dateAt(nowMs),
+            })
+            .where(and(eq(workflowRuns.id, run.id), eq(workflowRuns.status, 'waiting')));
+          return;
+        }
+        const hasExpired = liveWaiting.some((wait) => wait.expiresAt.getTime() <= nowMs);
+        if (!hasExpired) return;
+        await tx
+          .update(workflowWaits)
+          .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
+          .where(
+            and(
+              eq(workflowWaits.runId, run.id),
+              eq(workflowWaits.status, 'waiting'),
+              lte(workflowWaits.expiresAt, dateAt(nowMs)),
+            ),
+          );
+        await tx
+          .update(workflowRuns)
+          .set({
+            status: 'pending',
+            nextRunAt: dateAt(nowMs),
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            updatedAt: dateAt(nowMs),
+          })
+          .where(and(eq(workflowRuns.id, run.id), eq(workflowRuns.status, 'waiting')));
+      });
     }
-    const matchedWaitingRuns = await db
-      .select({ runId: workflowWaits.runId })
-      .from(workflowWaits)
-      .where(eq(workflowWaits.status, 'matched'));
-    for (const matched of matchedWaitingRuns) {
-      await db
-        .update(workflowRuns)
-        .set({
-          status: 'pending',
-          nextRunAt: dateAt(nowMs),
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          updatedAt: dateAt(nowMs),
-        })
-        .where(and(eq(workflowRuns.id, matched.runId), eq(workflowRuns.status, 'waiting')));
-    }
+    await sweepExpiredWaits(nowMs);
 
     // 3. Recover runs left in `running` by a dead process (or a previous graceful stop).
     const running = await db
@@ -1171,62 +1351,74 @@ export function createLocalWorkflowRuntime(
       .from(workflowRuns)
       .where(eq(workflowRuns.status, 'running'));
     for (const row of running) {
-      await recoverRunningRowLocked(
+      const result = await recoverRunningRow(
         row,
         nowMs,
         'process restarted while workflow run was executing',
       );
+      if (result.outcome === 'failed' && result.failedRow !== undefined) {
+        recovery.cleanupNotices.push({
+          functionId: result.failedRow.functionId,
+          runId: result.failedRow.id,
+          triggerEvent: eventFromRunRow(result.failedRow),
+          reason: 'failed',
+        });
+      }
     }
+    return recovery;
   }
 
-  async function processCronLocked(nowMs: number): Promise<void> {
+  async function processCron(nowMs: number): Promise<void> {
     for (const fn of functions.values()) {
       for (const cronExpr of triggerCrons(fn.config)) {
         const parsed = getParsedCron(cronExpr);
-        const existing = await db
-          .select()
-          .from(workflowCronTicks)
-          .where(
-            and(
-              eq(workflowCronTicks.functionId, fn.id),
-              eq(workflowCronTicks.cronExpr, cronExpr),
-            ),
-          )
-          .limit(1);
-        const row = existing[0];
-        if (row === undefined) {
+        await db.transaction(async (tx) => {
+          const existing = await tx
+            .select()
+            .from(workflowCronTicks)
+            .where(
+              and(
+                eq(workflowCronTicks.functionId, fn.id),
+                eq(workflowCronTicks.cronExpr, cronExpr),
+              ),
+            )
+            .limit(1)
+            .for('update');
+          const row = existing[0];
+          if (row === undefined) {
+            const nextSlot = nextCronSlotMs(parsed, nowMs);
+            await tx
+              .insert(workflowCronTicks)
+              .values({
+                functionId: fn.id,
+                cronExpr,
+                lastSlotTs: 0,
+                nextSlotTs: nextSlot,
+                updatedAt: dateAt(nowMs),
+              })
+              .onConflictDoNothing();
+            return;
+          }
+          if (nowMs < row.nextSlotTs) return;
+          // At most one catch-up run per tick/startup even if many slots elapsed while closed.
+          const slotTs = row.nextSlotTs;
           const nextSlot = nextCronSlotMs(parsed, nowMs);
-          await db
-            .insert(workflowCronTicks)
-            .values({
-              functionId: fn.id,
-              cronExpr,
-              lastSlotTs: 0,
-              nextSlotTs: nextSlot,
-              updatedAt: dateAt(nowMs),
-            })
-            .onConflictDoNothing();
-          continue;
-        }
-        if (nowMs < row.nextSlotTs) continue;
-        // At most one catch-up run per tick/startup even if many slots elapsed while closed.
-        const slotTs = row.nextSlotTs;
-        const nextSlot = nextCronSlotMs(parsed, nowMs);
-        await db
-          .update(workflowCronTicks)
-          .set({ lastSlotTs: slotTs, nextSlotTs: nextSlot, updatedAt: dateAt(nowMs) })
-          .where(
-            and(
-              eq(workflowCronTicks.functionId, fn.id),
-              eq(workflowCronTicks.cronExpr, cronExpr),
-              eq(workflowCronTicks.nextSlotTs, slotTs),
-            ),
-          );
-        await insertRunLocked(fn, {
-          triggerEventId: `cron:${fn.id}:${slotTs}`,
-          triggerEventName: `cron:${cronExpr}`,
-          eventData: {},
-          nowMs,
+          await insertRunInTransaction(tx, fn, {
+            triggerEventId: `cron:${fn.id}:${slotTs}`,
+            triggerEventName: `cron:${cronExpr}`,
+            eventData: {},
+            nowMs,
+          });
+          await tx
+            .update(workflowCronTicks)
+            .set({ lastSlotTs: slotTs, nextSlotTs: nextSlot, updatedAt: dateAt(nowMs) })
+            .where(
+              and(
+                eq(workflowCronTicks.functionId, fn.id),
+                eq(workflowCronTicks.cronExpr, cronExpr),
+                eq(workflowCronTicks.nextSlotTs, slotTs),
+              ),
+            );
         });
       }
     }
@@ -1268,8 +1460,41 @@ export function createLocalWorkflowRuntime(
     return true;
   }
 
-  async function claimRunsLocked(nowMs: number): Promise<WorkflowRunRow[]> {
-    const claimed: WorkflowRunRow[] = [];
+  function createInvocation(runRow: WorkflowRunRow): InvocationState {
+    let resolveTermination!: (reason: SuspensionReason) => void;
+    const termination = new Promise<SuspensionReason>((resolve) => {
+      resolveTermination = resolve;
+    });
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    return {
+      runRow,
+      controller: new AbortController(),
+      termination,
+      resolveTermination,
+      done,
+      resolveDone,
+      suspended: false,
+      aborted: false,
+      terminationReason: undefined,
+      launched: false,
+      heartbeat: undefined,
+      inFlightSteps: new Set(),
+      stepMissInflight: new Map(),
+    };
+  }
+
+  function registerInvocation(runRow: WorkflowRunRow): InvocationState {
+    const inv = createInvocation(runRow);
+    active.set(runRow.id, inv);
+    trackOp(inv.done);
+    return inv;
+  }
+
+  async function claimRuns(nowMs: number): Promise<InvocationState[]> {
+    const claimed: InvocationState[] = [];
     let runningCount = (
       await db
         .select({ id: workflowRuns.id })
@@ -1277,110 +1502,201 @@ export function createLocalWorkflowRuntime(
         .where(eq(workflowRuns.status, 'running'))
     ).length;
     while (!stopping && runningCount < maxConcurrentRuns) {
-      const candidates = await db
-        .select()
-        .from(workflowRuns)
-        .where(
-          and(eq(workflowRuns.status, 'pending'), lte(workflowRuns.nextRunAt, dateAt(nowMs))),
-        )
-        .orderBy(asc(workflowRuns.nextRunAt), asc(workflowRuns.createdAt))
-        .limit(50);
-      if (candidates.length === 0) break;
-      let claimedAny = false;
-      for (const candidate of candidates) {
-        if (stopping || runningCount >= maxConcurrentRuns) break;
-        if (active.has(candidate.id)) continue;
-        const fn = functions.get(candidate.functionId);
-        if (fn === undefined) continue;
-        const runningRows = await db
-          .select({
-            triggerEventName: workflowRuns.triggerEventName,
-            eventData: workflowRuns.eventData,
-            triggerEventId: workflowRuns.triggerEventId,
-            createdAt: workflowRuns.createdAt,
-          })
-          .from(workflowRuns)
-          .where(
-            and(
-              eq(workflowRuns.functionId, candidate.functionId),
-              eq(workflowRuns.status, 'running'),
-            ),
+      let cursor: { nextRunAt: Date; createdAt: Date; id: string } | undefined;
+      let claimedInPass = false;
+      while (!stopping && runningCount < maxConcurrentRuns) {
+        const scope = [eq(workflowRuns.status, 'pending'), lte(workflowRuns.nextRunAt, dateAt(nowMs))];
+        if (cursor !== undefined) {
+          scope.push(
+            or(
+              gt(workflowRuns.nextRunAt, cursor.nextRunAt),
+              and(
+                eq(workflowRuns.nextRunAt, cursor.nextRunAt),
+                or(
+                  gt(workflowRuns.createdAt, cursor.createdAt),
+                  and(
+                    eq(workflowRuns.createdAt, cursor.createdAt),
+                    gt(workflowRuns.id, cursor.id),
+                  ),
+                ),
+              ),
+            )!,
           );
-        if (!concurrencyAllows(fn.config, candidate, runningRows)) continue;
-        const updated = await db
-          .update(workflowRuns)
-          .set({
-            status: 'running',
-            leaseOwner: instanceId,
-            leaseExpiresAt: dateAt(nowMs + leaseMs),
-            updatedAt: dateAt(nowMs),
-          })
-          .where(and(eq(workflowRuns.id, candidate.id), eq(workflowRuns.status, 'pending')))
-          .returning();
-        const claimedRow = updated[0];
-        if (claimedRow !== undefined) {
-          claimed.push(claimedRow);
-          runningCount += 1;
-          claimedAny = true;
         }
+        const candidates = await db
+          .select()
+          .from(workflowRuns)
+          .where(and(...scope))
+          .orderBy(asc(workflowRuns.nextRunAt), asc(workflowRuns.createdAt), asc(workflowRuns.id))
+          .limit(50);
+        if (candidates.length === 0) break;
+        for (const candidate of candidates) {
+          if (stopping || runningCount >= maxConcurrentRuns) break;
+          cursor = {
+            nextRunAt: candidate.nextRunAt,
+            createdAt: candidate.createdAt,
+            id: candidate.id,
+          };
+          if (active.has(candidate.id)) continue;
+          const fn = functions.get(candidate.functionId);
+          if (fn === undefined) continue;
+          const runningRows = await db
+            .select({
+              triggerEventName: workflowRuns.triggerEventName,
+              eventData: workflowRuns.eventData,
+              triggerEventId: workflowRuns.triggerEventId,
+              createdAt: workflowRuns.createdAt,
+            })
+            .from(workflowRuns)
+            .where(
+              and(
+                eq(workflowRuns.functionId, candidate.functionId),
+                eq(workflowRuns.status, 'running'),
+              ),
+            );
+          if (!concurrencyAllows(fn.config, candidate, runningRows)) continue;
+          const updated = await db
+            .update(workflowRuns)
+            .set({
+              status: 'running',
+              leaseOwner: instanceId,
+              leaseExpiresAt: dateAt(nowMs + leaseMs),
+              updatedAt: dateAt(nowMs),
+            })
+            .where(and(eq(workflowRuns.id, candidate.id), eq(workflowRuns.status, 'pending')))
+            .returning();
+          const claimedRow = updated[0];
+          if (claimedRow === undefined) continue;
+          claimed.push(registerInvocation(claimedRow));
+          runningCount += 1;
+          claimedInPass = true;
+        }
+        if (candidates.length < 50) break;
       }
-      if (!claimedAny) break;
+      if (!claimedInPass) break;
     }
     return claimed;
   }
 
   async function refreshLease(runId: string): Promise<void> {
     if (stopping) return;
-    const nowMs = now();
-    await db
-      .update(workflowRuns)
-      .set({ leaseExpiresAt: dateAt(nowMs + leaseMs), updatedAt: dateAt(nowMs) })
-      .where(
-        and(
-          eq(workflowRuns.id, runId),
-          eq(workflowRuns.status, 'running'),
-          eq(workflowRuns.leaseOwner, instanceId),
-        ),
-      );
+    const operation = (async () => {
+      const nowMs = now();
+      await db
+        .update(workflowRuns)
+        .set({ leaseExpiresAt: dateAt(nowMs + leaseMs), updatedAt: dateAt(nowMs) })
+        .where(
+          and(
+            eq(workflowRuns.id, runId),
+            eq(workflowRuns.status, 'running'),
+            eq(workflowRuns.leaseOwner, instanceId),
+          ),
+        );
+    })();
+    await trackOp(operation);
   }
 
-  function createStepTools(runRow: WorkflowRunRow, signal: AbortSignal): WorkflowStepTools {
-    const ensureActive = (): void => {
-      if (stopping || signal.aborted) throw SUSPEND;
-    };
+  function createStepTools(inv: InvocationState): WorkflowStepTools {
+    const runRow = inv.runRow;
     return {
       async run<T>(stepId: string, fn: () => Promise<T> | T): Promise<T> {
-        ensureActive();
-        const cached = await db
-          .select({ output: workflowSteps.output })
-          .from(workflowSteps)
-          .where(
-            and(
-              eq(workflowSteps.runId, runRow.id),
-              eq(workflowSteps.stepId, stepId),
-            ),
-          )
-          .limit(1);
-        const cachedRow = cached[0];
-        if (cachedRow !== undefined) {
-          ensureActive();
-          return decodeStepOutput(cachedRow.output) as T;
-        }
-        ensureActive();
-        const result = await fn();
-        ensureActive();
-        await db
-          .insert(workflowSteps)
-          .values({
-            runId: runRow.id,
-            stepId,
-            output: encodeStepOutput(result),
-            status: 'completed',
-            createdAt: dateAt(now()),
-          })
-          .onConflictDoNothing();
-        return result;
+        if (isSuspendedOrHalted(inv)) return pendingForever<T>();
+        type StepDecision =
+          | { kind: 'pending' }
+          | { kind: 'value'; value: unknown }
+          | { kind: 'promise'; promise: Promise<unknown> };
+        let startFn: (() => void) | undefined;
+        const decision = await mutex.run<StepDecision>(async () => {
+          if (isSuspendedOrHalted(inv)) return { kind: 'pending' };
+          const shared = inv.stepMissInflight.get(stepId);
+          if (shared !== undefined) return { kind: 'promise', promise: shared };
+          const cached = await db
+            .select({ output: workflowSteps.output })
+            .from(workflowSteps)
+            .where(
+              and(
+                eq(workflowSteps.runId, runRow.id),
+                eq(workflowSteps.stepId, stepId),
+              ),
+            )
+            .limit(1);
+          const cachedRow = cached[0];
+          if (cachedRow !== undefined) {
+            return { kind: 'value', value: decodeStepOutput(cachedRow.output) };
+          }
+          if (isSuspendedOrHalted(inv)) return { kind: 'pending' };
+
+          let resolveBase!: (value: unknown) => void;
+          let rejectBase!: (error: unknown) => void;
+          const base = new Promise<unknown>((resolve, reject) => {
+            resolveBase = resolve;
+            rejectBase = reject;
+          });
+          let execution!: Promise<unknown>;
+          execution = base.finally(() => {
+            inv.stepMissInflight.delete(stepId);
+            inv.inFlightSteps.delete(execution);
+          });
+          inv.stepMissInflight.set(stepId, execution);
+          inv.inFlightSteps.add(execution);
+
+          startFn = () => {
+            void (async () => {
+              try {
+                if (isSuspendedOrHalted(inv)) {
+                  resolveBase(undefined);
+                  return;
+                }
+                const result = await fn();
+                // Write the memo only after the side effect completed and while the run is
+                // still ours: cancelled/stopped/expired invocations must not leave a cache hit.
+                await mutex.run(async () => {
+                  if (isHalted(inv)) return;
+                  const rows = await db
+                    .select({
+                      status: workflowRuns.status,
+                      leaseOwner: workflowRuns.leaseOwner,
+                      leaseExpiresAt: workflowRuns.leaseExpiresAt,
+                    })
+                    .from(workflowRuns)
+                    .where(eq(workflowRuns.id, runRow.id))
+                    .limit(1);
+                  const current = rows[0];
+                  if (
+                    current === undefined ||
+                    !['running', 'waiting'].includes(current.status) ||
+                    current.leaseOwner !== instanceId ||
+                    current.leaseExpiresAt === null ||
+                    current.leaseExpiresAt.getTime() <= now()
+                  ) {
+                    return;
+                  }
+                  await db
+                    .insert(workflowSteps)
+                    .values({
+                      runId: runRow.id,
+                      stepId,
+                      output: encodeStepOutput(result),
+                      status: 'completed',
+                      createdAt: dateAt(now()),
+                    })
+                    .onConflictDoNothing();
+                });
+                resolveBase(result);
+              } catch (error) {
+                rejectBase(error);
+              }
+            })();
+          };
+          return { kind: 'promise', promise: execution };
+        });
+
+        if (decision.kind === 'pending') return pendingForever<T>();
+        if (decision.kind === 'value') return decision.value as T;
+        startFn?.();
+        return (await decision.promise) as T;
       },
+
       async waitForEvent<TData = unknown>(
         stepId: string,
         waitOptions: {
@@ -1390,8 +1706,13 @@ export function createLocalWorkflowRuntime(
           if?: string;
         },
       ): Promise<WorkflowEvent<TData> | null> {
-        return await mutex.run(async () => {
-          ensureActive();
+        if (isSuspendedOrHalted(inv)) return pendingForever<WorkflowEvent<TData> | null>();
+        type WaitDecision =
+          | { kind: 'pending' }
+          | { kind: 'value'; value: WorkflowEvent<TData> | null }
+          | { kind: 'suspended' };
+        const decision = await mutex.run<WaitDecision>(async () => {
+          if (isSuspendedOrHalted(inv)) return { kind: 'pending' };
           const existingRows = await db
             .select()
             .from(workflowWaits)
@@ -1405,31 +1726,37 @@ export function createLocalWorkflowRuntime(
           const existing = existingRows[0];
           if (existing !== undefined) {
             if (existing.status === 'matched') {
-              return existing.matchedEvent as WorkflowEvent<TData>;
+              return {
+                kind: 'value',
+                value: existing.matchedEvent as WorkflowEvent<TData>,
+              };
             }
-            if (existing.status === 'timed_out') return null;
-            if (existing.status === 'cancelled') throw SUSPEND;
+            if (existing.status === 'timed_out' || existing.status === 'cancelled') {
+              return { kind: 'value', value: null };
+            }
             const nowMs = now();
             if (existing.expiresAt.getTime() <= nowMs) {
-              const updated = await db
-                .update(workflowWaits)
-                .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
-                .where(
-                  and(
-                    eq(workflowWaits.runId, runRow.id),
-                    eq(workflowWaits.stepId, stepId),
-                    eq(workflowWaits.status, 'waiting'),
-                  ),
-                )
-                .returning({ runId: workflowWaits.runId });
-              if (updated.length > 0) return null;
-              return null;
+              await db.transaction(async (tx) => {
+                await tx
+                  .update(workflowWaits)
+                  .set({ status: 'timed_out', resolvedAt: dateAt(nowMs) })
+                  .where(
+                    and(
+                      eq(workflowWaits.runId, runRow.id),
+                      eq(workflowWaits.stepId, stepId),
+                      eq(workflowWaits.status, 'waiting'),
+                    ),
+                  );
+              });
+              return { kind: 'value', value: null };
             }
-            await db
+            const marked = await db
               .update(workflowRuns)
               .set({ status: 'waiting', updatedAt: dateAt(nowMs) })
-              .where(and(eq(workflowRuns.id, runRow.id), eq(workflowRuns.status, 'running')));
-            throw SUSPEND;
+              .where(and(eq(workflowRuns.id, runRow.id), eq(workflowRuns.status, 'running')))
+              .returning({ id: workflowRuns.id });
+            if (marked.length === 0) return { kind: 'suspended' };
+            return { kind: 'suspended' };
           }
 
           if (typeof waitOptions.event !== 'string' || waitOptions.event.trim() === '') {
@@ -1439,151 +1766,197 @@ export function createLocalWorkflowRuntime(
           const timeoutMs = parseDurationMs(waitOptions.timeout);
           const nowMs = now();
           const expiresAt = dateAt(nowMs + timeoutMs);
-          await db
-            .insert(workflowWaits)
-            .values({
-              runId: runRow.id,
-              stepId,
-              eventName: waitOptions.event,
-              conditionIf,
-              expiresAt,
-              status: 'waiting',
-              createdAt: dateAt(nowMs),
-            })
-            .onConflictDoNothing();
-          await db
-            .update(workflowRuns)
-            .set({ status: 'waiting', updatedAt: dateAt(nowMs) })
-            .where(and(eq(workflowRuns.id, runRow.id), eq(workflowRuns.status, 'running')));
-          throw SUSPEND;
+          await db.transaction(async (tx) => {
+            await tx
+              .insert(workflowWaits)
+              .values({
+                runId: runRow.id,
+                stepId,
+                eventName: waitOptions.event ?? '',
+                conditionIf,
+                expiresAt,
+                status: 'waiting',
+                createdAt: dateAt(nowMs),
+              })
+              .onConflictDoNothing();
+            await tx
+              .update(workflowRuns)
+              .set({ status: 'waiting', updatedAt: dateAt(nowMs) })
+              .where(and(eq(workflowRuns.id, runRow.id), eq(workflowRuns.status, 'running')));
+          });
+          return { kind: 'suspended' };
         });
+
+        if (decision.kind === 'pending') return pendingForever<WorkflowEvent<TData> | null>();
+        if (decision.kind === 'value') return decision.value;
+        markSuspended(inv);
+        return pendingForever<WorkflowEvent<TData> | null>();
       },
     };
   }
 
-  function launch(runRow: WorkflowRunRow): void {
-    if (stopping) return;
-    const fn = functions.get(runRow.functionId);
-    if (fn === undefined) return;
-    const controller = new AbortController();
-    let resolveDone!: () => void;
-    const promise = new Promise<void>((resolve) => {
-      resolveDone = resolve;
+  async function handleRunFailure(inv: InvocationState, error: unknown): Promise<void> {
+    const message = safeScrubError(error instanceof Error ? error.message : String(error));
+    const nowMs = now();
+    const nextAttempts = inv.runRow.attempts + 1;
+    if (nextAttempts <= inv.runRow.maxRetries) {
+      const backoffMs = computeRetryBackoffMs(
+        nextAttempts,
+        retryBaseBackoffMs,
+        retryMaxBackoffMs,
+      );
+      await db
+        .update(workflowRuns)
+        .set({
+          status: 'pending',
+          attempts: nextAttempts,
+          nextRunAt: dateAt(nowMs + backoffMs),
+          lastError: message,
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          updatedAt: dateAt(nowMs),
+        })
+        .where(
+          and(
+            eq(workflowRuns.id, inv.runRow.id),
+            eq(workflowRuns.status, 'running'),
+            eq(workflowRuns.leaseOwner, instanceId),
+          ),
+        );
+      return;
+    }
+    const updated = await db
+      .update(workflowRuns)
+      .set({
+        status: 'failed',
+        attempts: nextAttempts,
+        lastError: message,
+        finishedAt: dateAt(nowMs),
+        updatedAt: dateAt(nowMs),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      })
+      .where(
+        and(
+          eq(workflowRuns.id, inv.runRow.id),
+          eq(workflowRuns.status, 'running'),
+          eq(workflowRuns.leaseOwner, instanceId),
+        ),
+      )
+      .returning({ id: workflowRuns.id });
+    if (updated.length === 0) return;
+    await db
+      .update(workflowWaits)
+      .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
+      .where(
+        and(
+          eq(workflowWaits.runId, inv.runRow.id),
+          eq(workflowWaits.status, 'waiting'),
+        ),
+      );
+    await notifyTerminalCleanup({
+      functionId: inv.runRow.functionId,
+      runId: inv.runRow.id,
+      triggerEvent: eventFromRunRow(inv.runRow),
+      reason: 'failed',
     });
-    active.set(runRow.id, { controller, promise });
+  }
 
+  function finishInvocation(inv: InvocationState): void {
+    if (inv.heartbeat !== undefined) {
+      clearInterval(inv.heartbeat);
+      inv.heartbeat = undefined;
+    }
+    if (active.get(inv.runRow.id) === inv) active.delete(inv.runRow.id);
+    inv.resolveDone();
+    if (!stopping) requestTick(true);
+  }
+
+  function launch(inv: InvocationState): void {
+    if (inv.launched) return;
+    inv.launched = true;
+    const fn = functions.get(inv.runRow.functionId);
+    if (fn === undefined) {
+      finishInvocation(inv);
+      return;
+    }
     const heartbeatMs = Math.max(10, Math.min(Math.floor(leaseMs / 3), 5_000));
-    const heartbeat = setInterval(() => {
-      if (!stopping && !controller.signal.aborted) {
-        void refreshLease(runRow.id).catch(() => undefined);
+    inv.heartbeat = setInterval(() => {
+      if (!stopping && !inv.aborted) {
+        void refreshLease(inv.runRow.id).catch(() => undefined);
       }
     }, heartbeatMs);
-    heartbeat.unref?.();
+    inv.heartbeat.unref?.();
 
     void (async () => {
       try {
-        const event = eventFromRunRow(runRow);
-        const step = createStepTools(runRow, controller.signal);
+        if (stopping || inv.aborted) return;
+        const stillValid = await mutex.run(async () => {
+          if (stopping || inv.aborted) return false;
+          const rows = await db
+            .select({ status: workflowRuns.status, leaseOwner: workflowRuns.leaseOwner })
+            .from(workflowRuns)
+            .where(eq(workflowRuns.id, inv.runRow.id))
+            .limit(1);
+          const current = rows[0];
+          return current?.status === 'running' && current.leaseOwner === instanceId;
+        });
+        if (!stillValid || stopping || inv.aborted) return;
+
+        const event = eventFromRunRow(inv.runRow);
+        const step = createStepTools(inv);
         const context: WorkflowInvocationContext<unknown, unknown> = {
           event,
           step,
-          attempt: runRow.attempts + 1,
-          runId: runRow.id,
+          attempt: inv.runRow.attempts + 1,
+          runId: inv.runRow.id,
           native: undefined,
         };
-        try {
-          const output = await fn.handler(context);
-          if (stopping || controller.signal.aborted) return;
-          const nowMs = now();
-          await db
-            .update(workflowRuns)
-            .set({
-              status: 'succeeded',
-              output: normalizeEventData(output),
-              lastError: null,
-              finishedAt: dateAt(nowMs),
-              updatedAt: dateAt(nowMs),
-              leaseOwner: null,
-              leaseExpiresAt: null,
-            })
-            .where(
-              and(
-                eq(workflowRuns.id, runRow.id),
-                eq(workflowRuns.status, 'running'),
-                eq(workflowRuns.leaseOwner, instanceId),
-              ),
-            );
-        } catch (error) {
-          if (error instanceof SuspendSignal) return;
-          if (stopping) return;
-          if (controller.signal.aborted) {
-            // cancelOn marks the run cancelled before aborting; do not overwrite it with a retry.
-            return;
-          }
-          const message = safeScrubError(error instanceof Error ? error.message : String(error));
-          const nowMs = now();
-          const nextAttempts = runRow.attempts + 1;
-          if (nextAttempts <= runRow.maxRetries) {
-            const backoffMs = computeRetryBackoffMs(
-              nextAttempts,
-              retryBaseBackoffMs,
-              retryMaxBackoffMs,
-            );
-            await db
-              .update(workflowRuns)
-              .set({
-                status: 'pending',
-                attempts: nextAttempts,
-                nextRunAt: dateAt(nowMs + backoffMs),
-                lastError: message,
-                leaseOwner: null,
-                leaseExpiresAt: null,
-                updatedAt: dateAt(nowMs),
-              })
-              .where(
-                and(
-                  eq(workflowRuns.id, runRow.id),
-                  eq(workflowRuns.status, 'running'),
-                  eq(workflowRuns.leaseOwner, instanceId),
-                ),
-              );
-          } else {
-            await db
-              .update(workflowRuns)
-              .set({
-                status: 'failed',
-                attempts: nextAttempts,
-                lastError: message,
-                finishedAt: dateAt(nowMs),
-                updatedAt: dateAt(nowMs),
-                leaseOwner: null,
-                leaseExpiresAt: null,
-              })
-              .where(
-                and(
-                  eq(workflowRuns.id, runRow.id),
-                  eq(workflowRuns.status, 'running'),
-                  eq(workflowRuns.leaseOwner, instanceId),
-                ),
-              );
-            await db
-              .update(workflowWaits)
-              .set({ status: 'cancelled', resolvedAt: dateAt(nowMs) })
-              .where(
-                and(
-                  eq(workflowWaits.runId, runRow.id),
-                  eq(workflowWaits.status, 'waiting'),
-                ),
-              );
-          }
+        const handlerPromise = Promise.resolve().then(() => fn.handler(context));
+        const outcome = await Promise.race<
+          | { kind: 'completed'; output: unknown }
+          | { kind: 'failed'; error: unknown }
+          | { kind: 'suspended' }
+          | { kind: 'aborted' }
+        >([
+          handlerPromise.then(
+            (output) => ({ kind: 'completed' as const, output }),
+            (error) => ({ kind: 'failed' as const, error }),
+          ),
+          inv.termination.then((reason) => ({ kind: reason }) as { kind: 'suspended' | 'aborted' }),
+        ]);
+
+        if (outcome.kind === 'suspended' || outcome.kind === 'aborted') return;
+        if (outcome.kind === 'failed') {
+          if (stopping || inv.aborted) return;
+          await handleRunFailure(inv, outcome.error);
+          return;
         }
+        if (stopping || inv.aborted) return;
+        const nowMs = now();
+        await db
+          .update(workflowRuns)
+          .set({
+            status: 'succeeded',
+            output: normalizeEventData(outcome.output),
+            lastError: null,
+            finishedAt: dateAt(nowMs),
+            updatedAt: dateAt(nowMs),
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .where(
+            and(
+              eq(workflowRuns.id, inv.runRow.id),
+              eq(workflowRuns.status, 'running'),
+              eq(workflowRuns.leaseOwner, instanceId),
+            ),
+          );
       } catch (error) {
-        logError(`[local-workflow] run ${runRow.id} failed unexpectedly`, error);
+        logError(`[local-workflow] run ${inv.runRow.id} failed unexpectedly`, error);
       } finally {
-        clearInterval(heartbeat);
-        active.delete(runRow.id);
-        resolveDone();
-        if (!stopping) requestTick(true);
+        await drainInFlightSteps(inv);
+        finishInvocation(inv);
       }
     })();
   }
@@ -1591,18 +1964,29 @@ export function createLocalWorkflowRuntime(
   async function tick(): Promise<void> {
     if (stopping) return;
     const cancellations: CancelNotice[] = [];
-    const claimed: WorkflowRunRow[] = [];
+    const cleanupNotices: TerminalCleanupNotice[] = [];
+    const claimed: InvocationState[] = [];
     await mutex.run(async () => {
       if (stopping) return;
       const nowMs = now();
-      await recoverExpiredLeasesLocked(nowMs);
-      await sweepExpiredWaitsLocked(nowMs);
-      cancellations.push(...(await dispatchDueDelayedEventsLocked(nowMs)));
-      claimed.push(...(await claimRunsLocked(nowMs)));
+      const failedLeases = await recoverExpiredLeases(nowMs);
+      for (const row of failedLeases) {
+        cleanupNotices.push({
+          functionId: row.functionId,
+          runId: row.id,
+          triggerEvent: eventFromRunRow(row),
+          reason: 'failed',
+        });
+      }
+      await sweepExpiredWaits(nowMs);
+      const delayed = await dispatchDueDelayedEvents(nowMs);
+      abortInvocationsForNotices(delayed);
+      cancellations.push(...delayed);
+      claimed.push(...(await claimRuns(nowMs)));
     });
+    await notifyTerminalCleanups(cleanupNotices);
     await notifyCancellations(cancellations);
-    if (stopping) return;
-    for (const run of claimed) launch(run);
+    for (const inv of claimed) launch(inv);
   }
 
   function requestTick(immediate: boolean): void {
@@ -1628,13 +2012,15 @@ export function createLocalWorkflowRuntime(
       tickQueued = true;
       return;
     }
-    const current = (async () => {
-      try {
-        await tick();
-      } catch (error) {
-        logError('[local-workflow] scheduler tick failed', error);
-      }
-    })();
+    const current = trackOp(
+      (async () => {
+        try {
+          await tick();
+        } catch (error) {
+          logError('[local-workflow] scheduler tick failed', error);
+        }
+      })(),
+    );
     tickInFlight = current;
     try {
       await current;
@@ -1653,15 +2039,19 @@ export function createLocalWorkflowRuntime(
 
   async function runCronTickSafely(): Promise<void> {
     if (stopping) return;
-    try {
-      await mutex.run(async () => {
-        if (stopping) return;
-        await processCronLocked(now());
-      });
-      requestTick(true);
-    } catch (error) {
-      logError('[local-workflow] cron tick failed', error);
-    }
+    await trackOp(
+      (async () => {
+        try {
+          await mutex.run(async () => {
+            if (stopping) return;
+            await processCron(now());
+          });
+          requestTick(true);
+        } catch (error) {
+          logError('[local-workflow] cron tick failed', error);
+        }
+      })(),
+    );
   }
 
   const runtime: WorkflowRuntime = {
@@ -1692,78 +2082,109 @@ export function createLocalWorkflowRuntime(
     async send(
       events: WorkflowEvent | readonly WorkflowEvent[],
     ): Promise<WorkflowSendResult> {
-      const list: readonly WorkflowEvent[] = Array.isArray(events)
-        ? (events as readonly WorkflowEvent[])
-        : [events as WorkflowEvent];
-      const acceptedIds: string[] = [];
-      const cancellations: CancelNotice[] = [];
-      await mutex.run(async () => {
-        const nowMs = now();
-        for (const rawEvent of list) {
-          if (rawEvent === null || typeof rawEvent !== 'object') {
-            throw new Error('workflow event must be an object');
-          }
-          if (typeof rawEvent.name !== 'string' || rawEvent.name.trim() === '') {
-            throw new Error('workflow event name must be a non-empty string');
-          }
-          const tsMs = normalizeEventTimestamp(rawEvent.ts, nowMs);
-          const eventId = rawEvent.id ?? randomUUID();
-          const dedupeKey = rawEvent.id ?? null;
-          const createdAt = dateAt(nowMs);
-          const inserted = await db
-            .insert(workflowEvents)
-            .values({
-              id: eventId,
-              name: rawEvent.name,
-              data: normalizeEventData(rawEvent.data),
-              ts: tsMs,
-              dedupeKey,
-              createdAt,
-            })
-            .onConflictDoNothing()
-            .returning({ id: workflowEvents.id });
-          if (inserted.length === 0) continue;
-          acceptedIds.push(eventId);
-          if (tsMs <= nowMs) {
-            const logicalEvent: WorkflowEvent = {
-              name: rawEvent.name,
-              data: rawEvent.data,
-              ...(rawEvent.id === undefined ? {} : { id: rawEvent.id }),
-              ts: tsMs,
-            };
-            const eventCancels = await dispatchEventLocked({
-              event: logicalEvent,
-              triggerEventId: rawEvent.id ?? null,
-              eventRowId: eventId,
-              nowMs,
-            });
-            cancellations.push(...eventCancels);
-          }
-        }
-      });
-      await notifyCancellations(cancellations);
-      if (acceptedIds.length > 0) requestTick(true);
-      return { ids: acceptedIds };
+      if (stopping) throw new Error('workflow runtime is stopping; cannot send events');
+      return await trackOp(
+        (async (): Promise<WorkflowSendResult> => {
+          const list: readonly WorkflowEvent[] = Array.isArray(events)
+            ? (events as readonly WorkflowEvent[])
+            : [events as WorkflowEvent];
+          const acceptedIds: string[] = [];
+          const cancellations: CancelNotice[] = [];
+          await mutex.run(async () => {
+            if (stopping) throw new Error('workflow runtime is stopping; cannot send events');
+            const nowMs = now();
+            for (const rawEvent of list) {
+              if (rawEvent === null || typeof rawEvent !== 'object') {
+                throw new Error('workflow event must be an object');
+              }
+              if (typeof rawEvent.name !== 'string' || rawEvent.name.trim() === '') {
+                throw new Error('workflow event name must be a non-empty string');
+              }
+              const tsMs = normalizeEventTimestamp(rawEvent.ts, nowMs);
+              const eventId = rawEvent.id ?? randomUUID();
+              const dedupeKey = rawEvent.id ?? null;
+              const createdAt = dateAt(nowMs);
+              const eventCancels: CancelNotice[] = [];
+              await db.transaction(async (tx) => {
+                const inserted = await tx
+                  .insert(workflowEvents)
+                  .values({
+                    id: eventId,
+                    name: rawEvent.name,
+                    data: normalizeEventData(rawEvent.data),
+                    ts: tsMs,
+                    dedupeKey,
+                    createdAt,
+                    dispatchedAt: null,
+                  })
+                  .onConflictDoNothing()
+                  .returning();
+                const insertedRow = inserted[0];
+                if (insertedRow !== undefined) {
+                  acceptedIds.push(eventId);
+                  if (tsMs <= nowMs) {
+                    eventCancels.push(
+                      ...(await dispatchEventInTransaction(tx, insertedRow, nowMs)),
+                    );
+                  }
+                  return;
+                }
+                const existing = await tx
+                  .select()
+                  .from(workflowEvents)
+                  .where(eq(workflowEvents.id, eventId))
+                  .limit(1)
+                  .for('update');
+                const existingRow = existing[0];
+                if (
+                  existingRow !== undefined &&
+                  existingRow.dispatchedAt === null &&
+                  existingRow.ts <= nowMs
+                ) {
+                  eventCancels.push(
+                    ...(await dispatchEventInTransaction(tx, existingRow, nowMs)),
+                  );
+                }
+              });
+              abortInvocationsForNotices(eventCancels);
+              cancellations.push(...eventCancels);
+            }
+          });
+          await notifyCancellations(cancellations);
+          if (acceptedIds.length > 0) requestTick(true);
+          return { ids: acceptedIds };
+        })(),
+      );
     },
 
     async start(): Promise<void> {
       if (started && !stopping) return;
       stopping = false;
       started = true;
-      let startupCancellations: CancelNotice[] = [];
+      const cancellations: CancelNotice[] = [];
+      let cleanupNotices: TerminalCleanupNotice[] = [];
       await mutex.run(async () => {
-        await recoverOnStartupLocked();
+        const recovery = await recoverOnStartup(now());
+        cancellations.push(...recovery.cancellations);
+        cleanupNotices.push(...recovery.cleanupNotices);
         const nowMs = now();
-        startupCancellations = await dispatchDueDelayedEventsLocked(nowMs);
-        await processCronLocked(nowMs);
+        const delayed = await dispatchDueDelayedEvents(nowMs);
+        abortInvocationsForNotices(delayed);
+        cancellations.push(...delayed);
+        await processCron(nowMs);
       });
-      await notifyCancellations(startupCancellations);
+      await notifyTerminalCleanups(cleanupNotices);
+      cleanupNotices = [];
+      await notifyCancellations(cancellations);
       if (options.onRecoverStuckState !== undefined) {
-        try {
-          await options.onRecoverStuckState();
-        } catch (error) {
-          logError('[local-workflow] onRecoverStuckState failed', error);
-        }
+        const recover = (async () => {
+          try {
+            await options.onRecoverStuckState?.();
+          } catch (error) {
+            logError('[local-workflow] onRecoverStuckState failed', error);
+          }
+        })();
+        await trackOp(recover);
       }
       if (cronTimer !== undefined) clearInterval(cronTimer);
       cronTimer = setInterval(() => {
@@ -1785,13 +2206,14 @@ export function createLocalWorkflowRuntime(
         clearInterval(cronTimer);
         cronTimer = undefined;
       }
-      const tick = tickInFlight;
-      if (tick !== undefined) await tick.catch(() => undefined);
-      await mutex.run(async () => undefined);
-      const entries = [...active.values()];
-      for (const entry of entries) entry.controller.abort();
-      await Promise.allSettled(entries.map((entry) => entry.promise));
       tickQueued = false;
+      for (const inv of [...active.values()]) abortInvocation(inv);
+      while (inFlightOps.size > 0) {
+        const operations = [...inFlightOps];
+        await Promise.allSettled(operations);
+        await Promise.resolve();
+      }
+      await mutex.run(async () => undefined);
     },
 
     registerServe(_registration: WorkflowServeRegistration): (request: Request) => Response {

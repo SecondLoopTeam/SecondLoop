@@ -256,7 +256,6 @@ export async function createControlPlaneApp(
     serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
   };
   if (deps.scheduler !== undefined) {
-    deps.scheduler.runtime.registerServe(schedulerRegistration as never);
     await deps.scheduler.mountRoutes(app, schedulerRegistration as never);
   }
 

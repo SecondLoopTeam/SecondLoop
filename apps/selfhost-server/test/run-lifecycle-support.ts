@@ -160,9 +160,11 @@ export const DDL = [
   `CREATE TABLE "workflow_events" (
     "id" text PRIMARY KEY NOT NULL, "name" text NOT NULL, "data" jsonb NOT NULL,
     "ts" bigint NOT NULL, "dedupe_key" text UNIQUE,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "dispatched_at" timestamp with time zone
   )`,
   `CREATE INDEX "workflow_events_name_ts_idx" ON "workflow_events" ("name", "ts")`,
+  `CREATE INDEX "workflow_events_undispatched_ts_idx" ON "workflow_events" ("ts", "created_at", "id") WHERE "dispatched_at" IS NULL`,
   `CREATE TABLE "workflow_runs" (
     "id" text PRIMARY KEY NOT NULL, "function_id" text NOT NULL,
     "trigger_event_id" text, "trigger_event_name" text NOT NULL,

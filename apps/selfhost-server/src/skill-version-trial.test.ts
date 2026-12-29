@@ -284,13 +284,33 @@ async function seedHarness(
     pushUndo: false,
   });
   const triggerRun = vi.fn(async () => undefined);
-  const inngestSend = vi.fn(async () => undefined);
+  const inngestSend = vi.fn(async (_event: unknown) => undefined);
   const deps = {
     config: { workspaceId: WORKSPACE, skillsRoot: '/tmp/sl-110-nonexistent-skills' },
     db,
     workbench,
     durableRunner: { runner: { triggerRun } },
-    inngest: { send: inngestSend },
+    scheduler: {
+      kind: 'local',
+      runtime: {
+        kind: 'local',
+        defineFunction: (config: unknown, handler: unknown) => ({
+          id: (config as { id: string }).id,
+          config,
+          handler,
+        }),
+        send: async (event: unknown) => {
+          await inngestSend(event);
+          return { ids: [] };
+        },
+        start: async () => {},
+        stop: async () => {},
+        registerServe: () => () => new Response('{}'),
+      },
+      mountRoutes: () => {},
+      start: () => {},
+      stop: () => {},
+    },
   } as unknown as Dependencies;
   return { deps, workbench, triggerRun, inngestSend };
 }
@@ -826,12 +846,15 @@ describe('Issue #110 A3: controlled skill version trials', () => {
         | undefined;
       const depsWithFn = {
         ...h.deps,
-        inngest: {
-          send: h.inngestSend,
-          createFunction: (config: unknown, fn: typeof handler) => {
-            capturedConfig = config;
-            handler = fn;
-            return { config, handler: fn };
+        scheduler: {
+          ...(h.deps.scheduler as object),
+          runtime: {
+            ...(h.deps.scheduler?.runtime as object),
+            defineFunction: (config: unknown, fn: typeof handler) => {
+              capturedConfig = config;
+              handler = fn;
+              return { id: (config as { id: string }).id, config, handler: fn };
+            },
           },
         },
       } as unknown as Dependencies;
@@ -1302,4 +1325,108 @@ describe('Issue #110 rework: nextN lifetime, scoped comparison and shadow defaul
     });
   });
 
+});
+
+describe('Issue #181 skill-trial-deadline wrapper retries', () => {
+  it('retries transient reconcile failures twice and fails after exhaustion', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const {
+      createLocalWorkflowRuntime,
+      createPgliteDatabaseRuntime,
+    } = await import('@secondloop/adapters-selfhost');
+    const { workflowRuns } = await import('@secondloop/db/schema');
+    const { SKILL_TRIAL_DEADLINE_EVENT } = await import('./skill-trial-deadline-function.js');
+    const dir = await mkdtemp(join(tmpdir(), 'sl-trial-retry-'));
+    const database = await createPgliteDatabaseRuntime({ dataDir: dir });
+    await database.connect();
+    await database.migrate();
+    const realDb = database.db;
+    let failSelects = 2;
+    const proxyDb = new Proxy(realDb as unknown as Record<PropertyKey, unknown>, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== 'function') return value;
+        if (prop === 'select') {
+          return (...args: unknown[]) => {
+            if (failSelects > 0) {
+              failSelects -= 1;
+              throw new Error('transient-select-outage');
+            }
+            return (value as (...inner: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return (value as (...args: unknown[]) => unknown).bind(target);
+      },
+    });
+    const runtime = createLocalWorkflowRuntime({
+      db: realDb,
+      pollIntervalMs: 10,
+      cronTickIntervalMs: 60_000,
+      retryBaseBackoffMs: 10,
+      retryMaxBackoffMs: 30,
+      leaseMs: 2_000,
+    });
+    const deps = {
+      config: { workspaceId: 'ws-trial-retry' },
+      db: proxyDb,
+      scheduler: { runtime },
+    } as unknown as Dependencies;
+    createSkillTrialDeadlineFunction(deps);
+    await runtime.start();
+    const waitSettled = async (label: string) => {
+      const deadline = Date.now() + 10_000;
+      let row: (typeof workflowRuns.$inferSelect) | undefined;
+      while (Date.now() < deadline) {
+        const rows = await realDb
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.functionId, 'skill-trial-deadline'));
+        redirect: for (const candidate of rows) {
+          if (candidate.status === 'succeeded' || candidate.status === 'failed') {
+            row = candidate;
+            break redirect;
+          }
+        }
+        if (row !== undefined) break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      if (row === undefined) throw new Error(`timed out waiting for ${label}`);
+      return row;
+    };
+    try {
+      await runtime.send({ name: SKILL_TRIAL_DEADLINE_EVENT, data: {} });
+      const first = await waitSettled('first deadline run');
+      expect(first.status).toBe('succeeded');
+      expect(first.attempts).toBe(2);
+      expect(first.output).toMatchObject({ status: 'checked', checked: 0, updated: 0 });
+
+      failSelects = 99;
+      await runtime.send({ name: SKILL_TRIAL_DEADLINE_EVENT, data: {} });
+      const all = await realDb
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.functionId, 'skill-trial-deadline'));
+      const deadline = Date.now() + 10_000;
+      let failed: (typeof workflowRuns.$inferSelect) | undefined;
+      while (Date.now() < deadline) {
+        const rows = await realDb
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.functionId, 'skill-trial-deadline'));
+        failed = rows.find((candidate) => candidate.status === 'failed');
+        if (failed !== undefined) break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      expect(all.length).toBeGreaterThanOrEqual(1);
+      expect(failed?.status).toBe('failed');
+      expect(failed?.attempts).toBe(3);
+      expect(failed?.lastError).toContain('transient-select-outage');
+    } finally {
+      await runtime.stop();
+      await database.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 30_000);
 });

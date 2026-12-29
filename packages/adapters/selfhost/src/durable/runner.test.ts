@@ -55,10 +55,11 @@ function harness() {
       from: () => ({ where: () => ({ limit: async () => [] as unknown[] }) }),
     }),
   } as unknown as RepositoryDb;
-  const inngest = { send } as unknown as Inngest;
-
   return {
-    runner: createSelfhostDurableRunner({ db, inngest }).runner,
+    runner: createSelfhostDurableRunner({
+      db,
+      eventSink: { send: async (event) => await send(event as never) },
+    }).runner,
     insertedValues,
     send,
   };
@@ -356,9 +357,13 @@ describe('SelfhostDurableRunner.triggerRun model snapshot (Issue #64)', () => {
   }) {
     const rows = new Map<string, Record<string, unknown>>();
     const insertedValues: Array<Record<string, unknown>> = [];
-    const send = vi.fn(async (_event: { name: string; data: Record<string, unknown> }) => ({
-      ids: ['evt'],
-    }));
+    const rowsForStub = rows;
+    const send = vi.fn(async (event: { id?: string; name: string; data: Record<string, unknown> }) => {
+      if (typeof event.id === 'string') {
+        rowsForStub.set(event.id, { id: event.id, dedupeKey: event.id });
+      }
+      return { ids: ['evt'] };
+    });
     const models: CatalogModel[] = [
       makeModel('model-a', { providerName: '渠道 A' }),
       makeModel('model-b', { providerName: '渠道 B' }),
@@ -465,7 +470,7 @@ describe('SelfhostDurableRunner.triggerRun model snapshot (Issue #64)', () => {
     } as unknown as RepositoryDb;
     const runner = createSelfhostDurableRunner({
       db,
-      inngest: { send } as unknown as Inngest,
+      eventSink: { send: async (event) => await send(event as never) },
       catalog,
     }).runner;
 

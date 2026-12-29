@@ -386,6 +386,7 @@ export {
   decodeStepOutput,
   type LocalWorkflowLogger,
   type LocalWorkflowCancelContext,
+  type LocalWorkflowTerminalContext,
   type LocalWorkflowRuntimeOptions,
   type ParsedCronExpression,
   type EncodedStepOutput,

@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { GraphInterpreter } from '@secondloop/core';
 import type {
   ArtifactEnvelope,
@@ -5930,7 +5931,7 @@ describe('GET /runs/:runId/nodes/:nodeId/items — browser queue state derivatio
 
 
 describe('GET /runs stale queued guard with workflow waits', () => {
-  it('does not rewrite a queued run older than one hour while a waiting workflow_wait exists', async () => {
+  it('atomically preserves waiting, matched/pending, running and concurrent terminal runs while failing unattached stale queued runs', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sl-runs-guard-'));
     const database = await createPgliteDatabaseRuntime({ dataDir: dir });
     await database.connect();
@@ -5947,7 +5948,29 @@ describe('GET /runs stale queued guard with workflow waits', () => {
       const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
       await database.db.insert(runs).values([
         {
-          id: 'blocked-run',
+          id: 'blocked-waiting',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'blocked-matched-pending',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'blocked-running',
           workspaceId: 'ws-test',
           graphId: 'g-1',
           graphVersion: 1,
@@ -5968,25 +5991,70 @@ describe('GET /runs stale queued guard with workflow waits', () => {
           createdAt: old,
           updatedAt: old,
         },
+        {
+          id: 'concurrent-aborted',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
       ]);
-      await database.db.insert(workflowRuns).values({
-        id: 'wf-blocked',
-        functionId: 'run-fn',
-        triggerEventName: 'secondloop/run.requested',
-        eventData: { runId: 'blocked-run' },
-        status: 'waiting',
-        nextRunAt: new Date(),
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      });
-      await database.db.insert(workflowWaits).values({
-        runId: 'wf-blocked',
-        stepId: 'approval',
-        eventName: 'secondloop/approval.submitted',
-        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
-        status: 'waiting',
-        createdAt: new Date(),
-      });
+      await database.db.insert(workflowRuns).values([
+        {
+          id: 'wf-waiting',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-waiting' },
+          status: 'waiting',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 'wf-matched-pending',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-matched-pending' },
+          status: 'pending',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 'wf-running',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-running' },
+          status: 'running',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]);
+      await database.db.insert(workflowWaits).values([
+        {
+          runId: 'wf-waiting',
+          stepId: 'approval',
+          eventName: 'secondloop/approval.submitted',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          status: 'waiting',
+          createdAt: new Date(),
+        },
+        {
+          runId: 'wf-matched-pending',
+          stepId: 'approval',
+          eventName: 'secondloop/approval.submitted',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          status: 'matched',
+          matchedEventId: 'evt-approval',
+          matchedEvent: { name: 'secondloop/approval.submitted', data: {} },
+          createdAt: new Date(),
+        },
+      ]);
       const deps = {
         config: { workspaceId: 'ws-test', signingSecret: 'secret' },
         db: database.db,
@@ -5995,11 +6063,22 @@ describe('GET /runs stale queued guard with workflow waits', () => {
         workflows: { latest: async () => ({ graphId: 'g-1' }) },
       } as unknown as Dependencies;
       const app = createApiRoutes(deps);
-      const response = await app.request(new Request('http://127.0.0.1/runs?graphId=g-1&limit=10'));
+
+      // Race an abort write against the GET guard; whichever transaction runs first, the
+      // terminal aborted state must survive.
+      const guardPromise = app.request(new Request('http://127.0.0.1/runs?graphId=g-1&limit=10'));
+      const abortPromise = database.db
+        .update(runs)
+        .set({ status: 'aborted', updatedAt: new Date() })
+        .where(eq(runs.id, 'concurrent-aborted'));
+      const [response] = await Promise.all([guardPromise, abortPromise]);
       expect(response.status).toBe(200);
       const rows = await database.db.select().from(runs);
       const byId = new Map(rows.map((row) => [row.id, row.status]));
-      expect(byId.get('blocked-run')).toBe('queued');
+      expect(byId.get('blocked-waiting')).toBe('queued');
+      expect(byId.get('blocked-matched-pending')).toBe('queued');
+      expect(byId.get('blocked-running')).toBe('queued');
+      expect(byId.get('concurrent-aborted')).toBe('aborted');
       expect(byId.get('stale-run')).toBe('failed');
     } finally {
       await database.close();

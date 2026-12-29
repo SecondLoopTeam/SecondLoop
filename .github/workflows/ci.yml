@@ -98,7 +98,7 @@ jobs:
       - name: PGlite migrations, reopen/idempotency and PG feature probes
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts --retry 0
       - name: Local workflow scheduler engine (no Docker)
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-runtime.test.ts test/local-runtime-pglite.test.ts --retry 0
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run src/durable/local-runtime.test.ts test/local-runtime-pglite.test.ts --retry 0
       - name: Desktop root-secret store security
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts test/secret-key-store-ownership.test.ts --retry 0
       - name: Desktop config and loopback CORS security

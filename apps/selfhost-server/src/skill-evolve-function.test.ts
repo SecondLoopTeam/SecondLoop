@@ -23,7 +23,12 @@ import {
   type GraphMutation,
 } from '@secondloop/core';
 import type { SkillSelfTestRequest, SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
-import { clearRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
+import {
+  clearRunSecrets,
+  createLocalWorkflowRuntime,
+  createPgliteDatabaseRuntime,
+  registerRunSecret,
+} from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
 import {
   artifacts,
@@ -1217,18 +1222,20 @@ describe('skill evolution engine', () => {
 });
 
 describe('skill evolution wiring', () => {
-  it('registers the Inngest function for the evolution event', async () => {
+  it('registers the scheduler function for the evolution event', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     let capturedConfig: unknown;
     let capturedHandler:
       | ((args: { event: { data: unknown }; step: { run: <T>(id: string, fn: () => Promise<T>) => Promise<T> } }) => Promise<unknown>)
       | undefined;
     const deps = {
-      inngest: {
-        createFunction: (config: unknown, handler: typeof capturedHandler) => {
-          capturedConfig = config;
-          capturedHandler = handler;
-          return { config, handler };
+      scheduler: {
+        runtime: {
+          defineFunction: (config: unknown, handler: typeof capturedHandler) => {
+            capturedConfig = config;
+            capturedHandler = handler;
+            return { id: (config as { id: string }).id, config, handler };
+          },
         },
       },
     } as unknown as Dependencies;
@@ -1287,7 +1294,7 @@ describe('skill evolution wiring', () => {
     const source = await readFile(new URL('./main.ts', import.meta.url), 'utf8');
     expect(source).toContain("import { createSkillEvolveFunction } from './skill-evolve-function.js';");
     expect(source).toContain('createSkillEvolveFunction(deps)');
-    expect(source).toContain('deps.scheduler.runtime.registerServe');
+    expect(source).toContain('deps.scheduler.mountRoutes(app, schedulerRegistration as never)');
   });
 });
 
@@ -2574,4 +2581,137 @@ describe('Issue #109 review P0-2/P0-3 engine regressions', () => {
       },
     );
   });
+});
+
+describe('Issue #181 local-retry wrapper behavior', () => {
+  async function createRetryHarness(failures: number) {
+    const dir = await mkdtemp(join(tmpdir(), 'sl-skill-evolve-retry-'));
+    const database = await createPgliteDatabaseRuntime({ dataDir: dir });
+    await database.connect();
+    await database.migrate();
+    let remaining = failures;
+    const realDb = database.db;
+    const proxyDb = new Proxy(realDb as unknown as Record<PropertyKey, unknown>, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== 'function') return value;
+        if (prop === 'insert') {
+          return (...args: unknown[]) => {
+            if (remaining > 0) {
+              remaining -= 1;
+              throw new Error('transient-db-outage');
+            }
+            return (value as (...inner: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        return (value as (...args: unknown[]) => unknown).bind(target);
+      },
+    });
+    const runtime = createLocalWorkflowRuntime({
+      db: realDb,
+      pollIntervalMs: 10,
+      retryBaseBackoffMs: 10,
+      retryMaxBackoffMs: 30,
+      leaseMs: 2_000,
+    });
+    const deps = {
+      config: { workspaceId: 'ws-retry', skillsRoot: '/nonexistent' },
+      db: proxyDb,
+      scheduler: { runtime },
+    } as unknown as Dependencies;
+    createSkillEvolveFunction(deps);
+    await runtime.start();
+    return {
+      database,
+      runtime,
+      dir,
+      remaining: () => remaining,
+      setRemaining: (value: number) => {
+        remaining = value;
+      },
+      close: async () => {
+        await runtime.stop();
+        await database.close();
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      },
+    };
+  }
+
+  it('retries twice on transient failures and succeeds on the third attempt', async () => {
+    const h = await createRetryHarness(2);
+    try {
+      await h.database.db.insert(runs).values({
+        id: 'run-evolve-retry',
+        workspaceId: 'ws-retry',
+        graphId: 'g-1',
+        graphVersion: 1,
+        graphSnapshot: {},
+        blackboardSnapshot: {},
+        status: 'running',
+      });
+      await h.database.db.insert(skillEvolutionAbsorbPool).values({
+        runId: 'run-evolve-retry',
+        nodeId: 's-1',
+        itemKey: '',
+        attempt: 1,
+        status: 'applied',
+        fingerprint: 'fp-retry',
+      });
+      await h.runtime.send({
+        name: SKILL_EVOLVE_REQUESTED_EVENT,
+        data: { runId: 'run-evolve-retry', nodeId: 's-1', attempt: 1 },
+      });
+      const deadline = Date.now() + 10_000;
+      let row:
+        | (typeof import('@secondloop/db/schema').workflowRuns.$inferSelect)
+        | undefined;
+      const { workflowRuns } = await import('@secondloop/db/schema');
+      const { eq: eqOp } = await import('drizzle-orm');
+      while (Date.now() < deadline) {
+        const rows = await h.database.db
+          .select()
+          .from(workflowRuns)
+          .where(eqOp(workflowRuns.functionId, 'secondloop-skill-evolve'));
+        row = rows[0];
+        if (row?.status === 'succeeded' || row?.status === 'failed') break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      expect(row?.status).toBe('succeeded');
+      expect(row?.attempts).toBe(2);
+      expect(h.remaining()).toBe(0);
+      expect(row?.output).toMatchObject({ status: 'skipped' });
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  it('fails after retries are exhausted on persistent transient failures', async () => {
+    const h = await createRetryHarness(99);
+    try {
+      await h.runtime.send({
+        name: SKILL_EVOLVE_REQUESTED_EVENT,
+        data: { runId: 'run-evolve-fail', nodeId: 's-1', attempt: 1 },
+      });
+      const { workflowRuns } = await import('@secondloop/db/schema');
+      const { eq: eqOp } = await import('drizzle-orm');
+      const deadline = Date.now() + 10_000;
+      let row:
+        | (typeof import('@secondloop/db/schema').workflowRuns.$inferSelect)
+        | undefined;
+      while (Date.now() < deadline) {
+        const rows = await h.database.db
+          .select()
+          .from(workflowRuns)
+          .where(eqOp(workflowRuns.functionId, 'secondloop-skill-evolve'));
+        row = rows[0];
+        if (row?.status === 'succeeded' || row?.status === 'failed') break;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      expect(row?.status).toBe('failed');
+      expect(row?.attempts).toBe(3);
+      expect(row?.lastError).toContain('transient-db-outage');
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
 });

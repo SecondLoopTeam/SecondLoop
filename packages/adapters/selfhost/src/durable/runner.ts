@@ -19,9 +19,8 @@ import {
   type RunMcpSnapshotServer,
   type RunMcpSnapshotV1,
 } from '@secondloop/core';
-import { approvals, runs, sandboxResults } from '@secondloop/db/schema';
+import { approvals, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
 import { and, eq, sql } from 'drizzle-orm';
-import type { Inngest } from 'inngest';
 import type { RepositoryDb } from '@secondloop/db';
 import {
   APPROVAL_SUBMITTED_EVENT,
@@ -33,17 +32,17 @@ import { scrubRunText } from '../secret-registry.js';
 import { scrubProcessSummary } from '../process-summary-scrub.js';
 
 /**
- * `DurableRunnerPort` on top of self-hosted Inngest.
+ * `DurableRunnerPort` over the durable workflow event sink.
  *
  * Every method is idempotent through a single atomic statement, never through an
  * in-memory guard: the port is called from HTTP handlers that may be retried,
  * delivered twice concurrently, or replayed after a crash, and only the database
  * survives all three.
  *
- * The split of responsibility is deliberate. Postgres decides *whether* a delivery
- * is new (`INSERT ... ON CONFLICT DO NOTHING`); Inngest only decides *when* work
- * runs. A send that fails after the row was written is therefore safe to retry —
- * the row is already there, and a second send is a no-op for the workflow engine.
+ * Postgres decides *whether* a delivery is new (`INSERT ... ON CONFLICT DO NOTHING`).
+ * If a process dies after that insert but before the workflow event is sent, a retry
+ * recovers the missing event from the stored row (and skips when the event row is
+ * already present), so the gap between durable state and delivery is self-healing.
  */
 
 export interface DurableRunnerProbe {
@@ -58,10 +57,8 @@ export interface WorkflowEventSink {
 
 export interface SelfhostDurableRunnerOptions {
   db: RepositoryDb;
-  /** Legacy Inngest delivery sink; `eventSink` takes precedence when both are supplied. */
-  inngest?: Inngest;
   /** Issue #181: engine-agnostic event delivery (local scheduler runtime in desktop mode). */
-  eventSink?: WorkflowEventSink;
+  eventSink: WorkflowEventSink;
   /**
    * Issue #64 (Ticket 3): the workspace model catalogue used to freeze `runs.model_snapshot`
    * in the same insert as `graph_snapshot`. Optional so historical unit doubles that only test
@@ -95,18 +92,19 @@ export interface SelfhostDurableRunner {
 export function createSelfhostDurableRunner(
   options: SelfhostDurableRunnerOptions,
 ): SelfhostDurableRunner {
-  const { db, inngest, eventSink, catalog, mcpStore, mcpCatalog } = options;
+  const { db, eventSink, catalog, mcpStore, mcpCatalog } = options;
 
   async function sendEvent(event: WorkflowEvent): Promise<void> {
-    if (eventSink !== undefined) {
-      await eventSink.send(event);
-      return;
-    }
-    if (inngest !== undefined) {
-      await inngest.send(event as Parameters<Inngest['send']>[0]);
-      return;
-    }
-    throw new Error('durable runner has no workflow event sink configured');
+    await eventSink.send(event);
+  }
+
+  async function eventWasSent(dedupeKey: string): Promise<boolean> {
+    const rows = await db
+      .select({ id: workflowEvents.id })
+      .from(workflowEvents)
+      .where(eq(workflowEvents.dedupeKey, dedupeKey))
+      .limit(1);
+    return rows.length > 0;
   }
 
   /**
@@ -122,6 +120,45 @@ export function createSelfhostDurableRunner(
   async function insertOnce(insert: () => Promise<unknown[]>): Promise<boolean> {
     const rows = await insert();
     return rows.length > 0;
+  }
+
+  async function recoverTriggerEvent(
+    existing: typeof runs.$inferSelect,
+    params?: TriggerRunParams,
+  ): Promise<void> {
+    const eventId = `run:${existing.id}`;
+    if (await eventWasSent(eventId)) return;
+    const scope = params?.scope;
+    const revisionInstruction = params?.revisionInstruction;
+    const humanRelay = params?.humanRelay;
+    const forceExecuteNodeIds = params?.forceExecuteNodeIds;
+    await sendEvent({
+      id: eventId,
+      name: RUN_REQUESTED_EVENT,
+      data: {
+        runId: existing.id,
+        workspaceId: existing.workspaceId,
+        ...(existing.startNodeIds === null || existing.startNodeIds === undefined
+          ? {}
+          : { startNodeIds: existing.startNodeIds }),
+        ...(scope === undefined ? {} : { scope }),
+        ...(existing.baseRunId === null || existing.baseRunId === undefined
+          ? {}
+          : { baseRunId: existing.baseRunId }),
+        ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+        ...(humanRelay === undefined ? {} : { humanRelay }),
+        ...(existing.trialScope === null || existing.trialScope === undefined
+          ? {}
+          : { trialScope: existing.trialScope }),
+        ...(existing.retryItemKeys === null || existing.retryItemKeys === undefined
+          ? {}
+          : { itemSeedKeys: existing.retryItemKeys }),
+        ...(existing.frozenLists === null || existing.frozenLists === undefined
+          ? {}
+          : { frozenLists: existing.frozenLists }),
+        ...(forceExecuteNodeIds === undefined ? {} : { forceExecuteNodeIds }),
+      },
+    });
   }
 
   const runner: DurableRunnerPort = {
@@ -148,12 +185,16 @@ export function createSelfhostDurableRunner(
       // concurrent retry, a double HTTP delivery — must stay a silent no-op even when the
       // catalogue is momentarily unreadable. Building the snapshot before we know the row
       // exists turned what `ON CONFLICT DO NOTHING` would have swallowed into a thrown error.
-      const existing = await db
-        .select({ id: runs.id })
+      const existingRows = await db
+        .select()
         .from(runs)
         .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
         .limit(1);
-      if (existing.length > 0) return;
+      const existingRow = existingRows[0];
+      if (existingRow !== undefined) {
+        await recoverTriggerEvent(existingRow, params);
+        return;
+      }
 
       // Issue #64: freeze the model decisions at trigger time, in the same INSERT as the graph
       // snapshot. A rerun/resume of an existing run reuses that run's snapshot verbatim, so a
@@ -210,9 +251,18 @@ export function createSelfhostDurableRunner(
           .returning({ id: runs.id }),
       );
 
-      // A duplicate trigger is a no-op all the way down: the run already exists and
-      // the workflow engine has already been told about it.
-      if (!inserted) return;
+      // A concurrent duplicate lost the insert race: recover its event only if the first
+      // writer never got to deliver it.
+      if (!inserted) {
+        const raced = await db
+          .select()
+          .from(runs)
+          .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
+          .limit(1);
+        const racedRow = raced[0];
+        if (racedRow !== undefined) await recoverTriggerEvent(racedRow, params);
+        return;
+      }
 
       await sendEvent({
         // A stable id makes the send itself idempotent for the server's dedupe window.
@@ -266,7 +316,38 @@ export function createSelfhostDurableRunner(
           .returning({ idempotencyKey: approvals.idempotencyKey }),
       );
 
-      if (!inserted) return;
+      if (!inserted) {
+        const existingRows = await db
+          .select()
+          .from(approvals)
+          .where(eq(approvals.idempotencyKey, decision.idempotencyKey))
+          .limit(1);
+        const existing = existingRows[0];
+        if (existing === undefined) return;
+        const eventId = `approval:${existing.idempotencyKey}`;
+        if (await eventWasSent(eventId)) return;
+        await sendEvent({
+          id: eventId,
+          name: APPROVAL_SUBMITTED_EVENT,
+          data: toApprovalEventData({
+            runId: existing.runId,
+            nodeId: existing.nodeId,
+            ...(existing.itemKey === '' ? {} : { itemKey: existing.itemKey }),
+            attempt: existing.attempt,
+            decision: existing.decision as ApprovalPayload['decision'],
+            actorId: existing.actorId,
+            idempotencyKey: existing.idempotencyKey,
+            ...(existing.selectedBranchNodeId === null
+              ? {}
+              : { selectedBranchNodeId: existing.selectedBranchNodeId }),
+            ...(existing.annotations === null ? {} : { annotations: existing.annotations }),
+            ...(existing.revisionInstruction === null
+              ? {}
+              : { revisionInstruction: existing.revisionInstruction }),
+          }),
+        });
+        return;
+      }
 
       await sendEvent({
         id: `approval:${decision.idempotencyKey}`,
@@ -341,7 +422,31 @@ export function createSelfhostDurableRunner(
           .returning({ idempotencyKey: sandboxResults.idempotencyKey }),
       );
 
-      if (!inserted) return;
+      if (!inserted) {
+        const existingRows = await db
+          .select()
+          .from(sandboxResults)
+          .where(eq(sandboxResults.idempotencyKey, idempotencyKey))
+          .limit(1);
+        const existing = existingRows[0];
+        if (existing === undefined) return;
+        const eventId = `sandbox-result:${existing.idempotencyKey}`;
+        if (await eventWasSent(eventId)) return;
+        await sendEvent({
+          id: eventId,
+          name: SANDBOX_RESULT_EVENT,
+          data: {
+            runId: existing.runId,
+            nodeId: existing.nodeId,
+            attempt: existing.attempt,
+            ...(existing.itemKey === '' ? {} : { itemKey: existing.itemKey }),
+            idempotencyKey: existing.idempotencyKey,
+            status: existing.status,
+            ...(existing.error === null ? {} : { error: existing.error }),
+          },
+        });
+        return;
+      }
 
       await sendEvent({
         id: `sandbox-result:${idempotencyKey}`,

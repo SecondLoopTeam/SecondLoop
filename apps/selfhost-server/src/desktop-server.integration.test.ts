@@ -106,9 +106,9 @@ describe('desktop control plane integration', () => {
     const started = await startControlPlaneServer({
       config,
       factories: {
-        scheduler: (cfg) => {
+        scheduler: (cfg, context) => {
           factoryCalls.push('scheduler');
-          const runtime = defaultSchedulerFactory(cfg);
+          const runtime = defaultSchedulerFactory(cfg, context);
           return {
             ...runtime,
             mountRoutes: async (

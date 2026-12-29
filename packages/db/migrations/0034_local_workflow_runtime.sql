@@ -10,9 +10,11 @@ CREATE TABLE IF NOT EXISTS "workflow_events" (
 	"data" jsonb NOT NULL,
 	"ts" bigint NOT NULL,
 	"dedupe_key" text UNIQUE,
-	"created_at" timestamp with time zone DEFAULT now() NOT NULL
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"dispatched_at" timestamp with time zone
 );--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "workflow_events_name_ts_idx" ON "workflow_events" USING btree ("name","ts");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "workflow_events_undispatched_ts_idx" ON "workflow_events" USING btree ("ts","created_at","id") WHERE "dispatched_at" IS NULL;--> statement-breakpoint
 CREATE TABLE IF NOT EXISTS "workflow_runs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"function_id" text NOT NULL,

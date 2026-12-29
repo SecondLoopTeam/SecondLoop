@@ -753,7 +753,7 @@ describe('requestSkillEvolutionForAttempt', () => {
         sent.push(event);
         return { ids: ['evt'] };
       },
-    } as unknown as Dependencies['inngest'];
+    } as unknown as { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> };
 
     await requestSkillEvolutionForAttempt(inngest, {
       runId: 'run-1',
@@ -797,7 +797,7 @@ describe('requestSkillEvolutionForAttempt', () => {
         sent.push(event as { id?: string; data?: Record<string, unknown> });
         return { ids: ['evt'] };
       },
-    } as unknown as Dependencies['inngest'];
+    } as unknown as { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> };
 
     for (const itemKey of ['e1', 'e2']) {
       await requestSkillEvolutionForAttempt(inngest, {
@@ -827,7 +827,7 @@ describe('requestSkillEvolutionForAttempt', () => {
       send: async () => {
         throw new Error('inngest down');
       },
-    } as unknown as Dependencies['inngest'];
+    } as unknown as { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> };
     await expect(
       requestSkillEvolutionForAttempt(inngest, {
         runId: 'run-1',

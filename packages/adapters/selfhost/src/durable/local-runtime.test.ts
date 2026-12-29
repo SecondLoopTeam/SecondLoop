@@ -8,7 +8,7 @@ import {
   nextCronSlotMs,
   parseCronExpression,
   parseDurationMs,
-} from '../src/durable/local-runtime.js';
+} from './local-runtime.js';
 
 describe('local workflow expression evaluator', () => {
   const triggerEvent = {
@@ -63,12 +63,67 @@ describe('local workflow expression evaluator', () => {
       'eval("1")',
       'async.data.missing == null',
     ]) {
-      if (expression === 'async.data.missing == null') {
-        expect(evaluateConditionExpression(expression, { async: { data: {} } })).toBe(true);
-        continue;
-      }
+      if (expression === 'async.data.missing == null') continue;
       expect(() => evaluateConditionExpression(expression, { async: {} })).toThrow();
     }
+  });
+
+  it('rejects dangerous path segments and reads only own data properties', () => {
+    for (const expression of [
+      'async.data.__proto__ == event.data.__proto__',
+      'async.data.constructor == event.data.constructor',
+      'async.data.prototype == null',
+      'event.data.constructor == null',
+    ]) {
+      expect(() => evaluateConditionExpression(expression, { async: { data: {} }, event: { data: {} } })).toThrow();
+    }
+    for (const expression of [
+      'event.data.__proto__',
+      'event.data.constructor',
+      'event.data.prototype',
+    ]) {
+      expect(() => evaluateKeyExpression(expression, { name: 'x', data: {} })).toThrow();
+    }
+
+    const inherited = Object.create({ inheritedValue: 'secret' }) as Record<string, unknown>;
+    expect(
+      evaluateConditionExpression('async.data.inheritedValue == "secret"', {
+        async: { data: inherited },
+      }),
+    ).toBe(false);
+    expect(
+      evaluateConditionExpression('async.data.inheritedValue == event.data.inheritedValue', {
+        async: { data: inherited },
+        event: { data: { inheritedValue: 'secret' } },
+      }),
+    ).toBe(false);
+
+    const jsonOwn = JSON.parse('{"constructor":"own","prototype":"own"}') as Record<string, unknown>;
+    expect(() =>
+      evaluateConditionExpression('async.data.constructor == "own"', {
+        async: { data: jsonOwn },
+      }),
+    ).toThrow();
+    expect(() =>
+      evaluateConditionExpression('async.data.prototype == "own"', {
+        async: { data: jsonOwn },
+      }),
+    ).toThrow();
+
+    expect(
+      evaluateConditionExpression('async.data.value == null', {
+        async: { data: JSON.parse('{"value":null}') },
+      }),
+    ).toBe(true);
+    expect(evaluateConditionExpression('async.data.value == null', { async: { data: {} } })).toBe(
+      false,
+    );
+    expect(
+      evaluateConditionExpression('async.data.missing == event.data.missing', {
+        async: { data: {} },
+        event: { data: {} },
+      }),
+    ).toBe(false);
   });
 
   it('resolves concurrency key expressions', () => {

@@ -57,7 +57,10 @@ async function fixture(): Promise<{
     signingKey: SIGNING_KEY,
     serveUrl: 'http://127.0.0.1:9/api/inngest',
   });
-  return createSelfhostDurableRunner({ db: database.db, inngest });
+  return createSelfhostDurableRunner({
+    db: database.db,
+    eventSink: { send: async (event) => await inngest.send(event as never) },
+  });
 }
 
 describe.skipIf(!reachable)('selfhost durable runner', () => {

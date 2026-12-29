@@ -289,6 +289,34 @@ export function createRunFunction(deps: Dependencies) {
       // The step a partial re-run was seeded at. A revision instruction belongs to the node
       // being re-run, which is the first (and, for a rerun, only) start node.
       const seedStepId = (row.startNodeIds ?? data.startNodeIds ?? [])[0];
+      // Wave-based graphs read rejection corrections from `revisionInstructionsByNode`; the
+      // item pipeline reads them per item. Passing the wave map on an item-aware graph would
+      // fold each correction twice for item tasks, so it is only built for wave-based runs.
+      const itemAware =
+        graph.edges.some((edge) => edge.fanout === 'element') ||
+        graph.edges.some((edge) => edge.lineageInherit === true) ||
+        row.trialScope !== null && row.trialScope !== undefined ||
+        (row.retryItemKeys !== null &&
+          row.retryItemKeys !== undefined &&
+          row.retryItemKeys.length > 0) ||
+        Object.keys(row.frozenArtifacts).length > 0;
+      const waveRevisionInstructions = new Map<string, string[]>();
+      if (!itemAware) {
+        if (revisionInstruction !== undefined && seedStepId !== undefined) {
+          waveRevisionInstructions.set(seedStepId, [revisionInstruction]);
+        }
+        for (const [key, folds] of itemRevisionInstructionsByItem) {
+          const isStepNode = graph.nodes.some(
+            (node) => node.id === key && node.nodeType === 'step',
+          );
+          if (!isStepNode) continue;
+          const existing = waveRevisionInstructions.get(key) ?? [];
+          waveRevisionInstructions.set(key, [
+            ...existing,
+            ...folds.map((fold) => fold.instruction),
+          ]);
+        }
+      }
 
       const interpreter = new GraphInterpreter({
         sandbox: deps.sandbox,
@@ -860,8 +888,8 @@ export function createRunFunction(deps: Dependencies) {
         // `stale` skips, which is how the canvas knows to show them out of date without
         // this run having paid to recompute them.
         scope,
-        ...(revisionInstruction !== undefined && seedStepId !== undefined
-          ? { revisionInstructionsByNode: new Map([[seedStepId, [revisionInstruction]]]) }
+        ...(waveRevisionInstructions.size > 0
+          ? { revisionInstructionsByNode: waveRevisionInstructions }
           : {}),
         executeNode,
         requestApproval,
@@ -886,10 +914,11 @@ export function createRunFunction(deps: Dependencies) {
         // remote HTTP/SSE connections). Suspended replays keep them for the live containers.
         if (runSettled) {
           await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+          // Issue #33 WP5: only a settled business finish clears secrets here. A suspended
+          // replay must keep them for later callbacks, and a thrown attempt keeps them until
+          // the runtime has scrubbed `last_error` and its terminal cleanup hook runs.
+          clearRunSecrets(runId);
         }
-        // Issue #33 WP5: the run is over (succeeded, failed or threw) — drop every decrypted
-        // plaintext it registered so nothing lingers in memory beyond the run.
-        clearRunSecrets(runId);
       }
     },
   );
@@ -1180,12 +1209,9 @@ export function replayAttemptState(params: {
  * best effort: a transport failure is logged and must never fail the run or its downstream.
  */
 export async function requestSkillEvolutionForAttempt(
-  sender:
-    | { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> }
-    | undefined,
+  sender: { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> },
   params: { runId: string; nodeId: string; attempt: number; itemKey?: string },
 ): Promise<boolean> {
-  if (sender === undefined) return false;
   try {
     await sender.send({
       id: skillEvolveEventId(params.runId, params.nodeId, params.attempt, params.itemKey),

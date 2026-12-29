@@ -59,10 +59,7 @@ export function createSkillTrialDeadlineFunction(deps: Dependencies) {
         console.error(
           `[skill-trial-deadline] failed: ${error instanceof Error ? error.message : String(error)}`,
         );
-        return {
-          status: 'failed',
-          message: error instanceof Error ? error.message : String(error),
-        };
+        throw error;
       }
     },
   );

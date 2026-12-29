@@ -1891,8 +1891,14 @@ export const workflowEvents = pgTable(
     ts: bigint('ts', { mode: 'number' }).notNull(),
     dedupeKey: text('dedupe_key').unique(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    dispatchedAt: timestamp('dispatched_at', { withTimezone: true }),
   },
-  (table) => [index('workflow_events_name_ts_idx').on(table.name, table.ts)],
+  (table) => [
+    index('workflow_events_name_ts_idx').on(table.name, table.ts),
+    index('workflow_events_undispatched_ts_idx')
+      .on(table.ts, table.createdAt, table.id)
+      .where(sql`${table.dispatchedAt} IS NULL`),
+  ],
 );
 
 /** Issue #181: one invocation of a registered workflow function. */

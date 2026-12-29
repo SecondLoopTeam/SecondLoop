@@ -13,7 +13,6 @@ import {
   sandboxResults,
   skillRunInsights,
   workflowRuns,
-  workflowWaits,
 } from '@secondloop/db/schema';
 import {
   RUN_ABORTED_EVENT,
@@ -1061,12 +1060,13 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
 
     // A run whose trigger never reached the executor stays `queued` forever: nothing in the
-    // run itself is running. Close those out with an independent constant so "排队中" cannot
-    // be a terminal state (Issue #30 removed the step wall-clock it used to borrow).
+    // run itself is running. Close those out in one atomic UPDATE so a concurrent terminal
+    // write is never overwritten, and exclude every live workflow-run window (waiting,
+    // matched/pending, running) for this business run.
     const stalledBefore = new Date(Date.now() - STALLED_QUEUED_RUN_TIMEOUT_SEC * 1000);
-    const stalled = await deps.db
-      .select({ id: runs.id })
-      .from(runs)
+    await deps.db
+      .update(runs)
+      .set({ status: 'failed', updatedAt: new Date() })
       .where(
         and(
           eq(runs.workspaceId, deps.config.workspaceId),
@@ -1076,29 +1076,17 @@ export function createApiRoutes(deps: Dependencies): Hono {
           notExists(
             deps.db
               .select({ one: sql`1` })
-              .from(workflowWaits)
-              .innerJoin(workflowRuns, eq(workflowRuns.id, workflowWaits.runId))
+              .from(workflowRuns)
               .where(
                 and(
-                  eq(workflowWaits.status, 'waiting'),
                   eq(workflowRuns.triggerEventName, RUN_REQUESTED_EVENT),
                   sql`${workflowRuns.eventData}->>'runId' = ${runs.id}`,
+                  inArray(workflowRuns.status, ['pending', 'running', 'waiting']),
                 ),
               ),
           ),
         ),
       );
-    if (stalled.length > 0) {
-      await deps.db
-        .update(runs)
-        .set({ status: 'failed', updatedAt: new Date() })
-        .where(
-          inArray(
-            runs.id,
-            stalled.map((row) => row.id),
-          ),
-        );
-    }
 
     return c.json(
       await listRunHistory(deps, {

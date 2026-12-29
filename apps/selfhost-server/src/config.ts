@@ -131,7 +131,7 @@ export interface BrowserLimits {
  * default factories still build the existing Inngest / Docker / Docker-browser implementations.
  */
 export interface SchedulerModuleConfig {
-  /** `local` (default, in-process scheduler). The legacy `inngest` adapter was removed in #181. */
+  /** `inngest` (default). A local scheduler adapter is reserved for Wave 1. */
   adapter?: string;
   options?: Record<string, unknown>;
 }
