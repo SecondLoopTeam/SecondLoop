@@ -15,6 +15,10 @@ ux_close()
 步骤动作只有这些：`goto` / `viewport` / `click` / `fill` / `press` / `scroll` / `hover` / `hotkey` / `swipe` / `wait` / `assert`。
 `assert` 两种用法：`{ expect: { text: '…' } }` 断言页面上出现该文案；`{ probe: ['overlap'] }` 断言该类探针零发现。
 
+## 夹具脚本历史归档
+
+`.ux-audit/*-fixtures.mjs`（`p0` / `p1` / `p15` / `p20` / `p23` / `p25` / `p26` / `p57` / `legacy-config` / `issue95`）原先是直连外部 PostgreSQL（`postgres-js` 驱动、旧默认本地端口）的种子脚本。阶段 B0 已移除 `postgres-js`；本地环境统一为 `pixi run dev-local` + 内嵌单进程 PGlite（数据目录 `.secondloop/dev/pglite`，对应 `SECONDLOOP_DATABASE_URL=pglite:.secondloop/dev/pglite`）。内嵌 PGlite 不能由外部进程在 `dev-local` 运行时并发写入，因此这些夹具脚本保留为**历史归档**：库内 SQL 仅作参考，执行 `seed`/`clean` 会直接报错并提示免 Docker 用法，不再保留对已删除依赖的坏调用。下文凡写「需先 `*-fixtures.mjs seed`」之处均为历史记录；`.ux-audit/flows/*.json` 的 UI 断言逻辑不受影响，`mock-provider.mjs`、`issue95-mock-provider.mjs`、`design-assets-check.mjs` 不依赖数据库，仍可正常使用。
+
 ## 剧本清单
 
 | 文件 | 覆盖 | 现状 |
@@ -51,7 +55,7 @@ node .ux-audit/p0-fixtures.mjs seed    # 写入 4 张图、3 条 Run、账号与
 node .ux-audit/p0-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
 ```
 
-数据库默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，可用 `DATABASE_URL` 覆盖。存储默认解析到仓库根的 `.secondloop/storage/p0-fixtures`。
+数据库由 `pixi run dev-local` 提供（内嵌 PGlite 默认目录 `.secondloop/dev/pglite`，可用 `SECONDLOOP_DATABASE_URL=pglite:…` 覆盖；原 `p0-fixtures.mjs` 已归档，见「夹具脚本历史归档」）。存储默认解析到仓库根的 `.secondloop/storage/p0-fixtures`。
 
 | graphId | 剧本 | 覆盖 |
 | --- | --- | --- |
@@ -80,7 +84,7 @@ node .ux-audit/p1-fixtures.mjs seed    # 写入 p1-workbench、今天/昨天两�
 node .ux-audit/p1-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
 ```
 
-数据库与存储路径约定同 P0（`DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`）。`seed` 会先备份 `provider_credentials` 到 `.ux-audit/.p1-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），以便 CDP 重放场景不花真实额度；`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
+数据库与存储路径约定同 P0（`SECONDLOOP_DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`；`p1-fixtures.mjs` 已归档，见上）。`seed` 会先备份 `provider_credentials` 到 `.ux-audit/.p1-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），以便 CDP 重放场景不花真实额度；`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
 
 | graphId | 剧本 | 覆盖 |
 | --- | --- | --- |
@@ -98,7 +102,7 @@ node .ux-audit/p15-fixtures.mjs seed    # 写入三张图、三条固定 Run 与
 node .ux-audit/p15-fixtures.mjs clean   # 删除夹具并恢复 provider_credentials
 ```
 
-数据库与存储路径约定同 P0/P1（`DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`）。`seed` 先备份 `provider_credentials` 到 `.ux-audit/.p15-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
+数据库与存储路径约定同 P0/P1（`SECONDLOOP_DATABASE_URL` / `SECONDLOOP_STORAGE_ROOT`；`p15-fixtures.mjs` 已归档，见上）。`seed` 先备份 `provider_credentials` 到 `.ux-audit/.p15-fixtures-backup.json`，再把 Agent / 快速文本 / 生图三个角色的 Base URL 指向 `http://127.0.0.1:4599/v1`（保留原密钥密文），`clean` 恢复原值。前置：`pixi run dev-local`，且 Agent / 快速文本凭据已配置。
 
 | graphId | 剧本 | 覆盖 |
 | --- | --- | --- |
@@ -124,7 +128,7 @@ node .ux-audit/p23-fixtures.mjs seed    # 写入 7 张 p23-* 固定图、7 条 R
 node .ux-audit/p23-fixtures.mjs clean   # 删除全部 p23 夹具行与 .secondloop/storage/p23-fixtures
 ```
 
-数据库与存储路径约定同 P0/P1/P1.5（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p23-fixtures`）。`seed` 只写 `p23-*` 固定 graphId/runId（`p23-live`、`p23-takeover`、`p23-stalled`、`p23-timeout`、`p23-log`、`p23-fail`、`p23-resumed`），**不触碰**生产会话 `douyin-test`、工作流 `8d6f8b04-221a-4535-b642-27b63c3b8cd5`、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录（凭据未改动即保持原样）。
+数据库与存储路径约定同 P0/P1/P1.5（内嵌 PGlite 默认 `.secondloop/dev/pglite`，`SECONDLOOP_DATABASE_URL=pglite:…` 可覆盖；`p23-fixtures.mjs` 已归档，见上；存储默认 `.secondloop/storage/p23-fixtures`）。`seed` 只写 `p23-*` 固定 graphId/runId（`p23-live`、`p23-takeover`、`p23-stalled`、`p23-timeout`、`p23-log`、`p23-fail`、`p23-resumed`），**不触碰**生产会话 `douyin-test`、工作流 `8d6f8b04-221a-4535-b642-27b63c3b8cd5`、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录（凭据未改动即保持原样）。
 
 前置：`pixi run dev-local`，打开 `http://127.0.0.1:5174`。全部剧本只读断言，不点运行/重试/重放/交回/停止，不写草稿；每换一档 viewport 或明暗主题无需重新 seed。
 
@@ -157,7 +161,7 @@ node .ux-audit/p26-fixtures.mjs seed    # 写入 p26-live 图、p26-live-run 运
 node .ux-audit/p26-fixtures.mjs clean   # 删除 p26 夹具行与 .secondloop/storage/p26-fixtures
 ```
 
-数据库与存储路径约定同 P0/P1/P1.5/P23（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`，存储默认 `.secondloop/storage/p26-fixtures`）。`seed` 只写固定的 `p26-live` graph/run，**不触碰**任何真实工作流、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录。
+数据库与存储路径约定同 P0/P1/P1.5/P23（内嵌 PGlite 默认 `.secondloop/dev/pglite`，`SECONDLOOP_DATABASE_URL=pglite:…` 可覆盖；`p26-fixtures.mjs` 已归档，见上；存储默认 `.secondloop/storage/p26-fixtures`）。`seed` 只写固定的 `p26-live` graph/run，**不触碰**任何真实工作流、真实 `provider_credentials`，也不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零并删除存储目录。
 
 Issue #26 的服务端能力（结构化快照扩容/Shadow/iframe/世代快失败、SoM 标注、受控坐标点击）由**真实 Chromium 契约测试** `packages/adapters/selfhost/test/browser-mcp-gateway.contract.test.ts`（`describe.skipIf(!available)`）覆盖，不走 UI。唯一操作员可见面是只读 **Live Watch 叠加层**与点击**落点高亮圈**，故本目录只保留这一条双主题剧本。
 
@@ -199,7 +203,7 @@ node .ux-audit/legacy-config-fixtures.mjs seed    # 写入 legacy-config 固定�
 node .ux-audit/legacy-config-fixtures.mjs clean   # 删除 legacy-config 夹具行
 ```
 
-数据库与存储路径约定同前（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`）。`seed` 只写固定 `legacy-config` graph/run，不触碰真实 `provider_credentials`，不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零。
+数据库与存储路径约定同前（内嵌 PGlite 默认 `.secondloop/dev/pglite`，`SECONDLOOP_DATABASE_URL=pglite:…` 可覆盖；`legacy-config-fixtures.mjs` 已归档，见上）。`seed` 只写固定 `legacy-config` graph/run，不触碰真实 `provider_credentials`，不启动真实模型或浏览器；重复 `seed` 幂等，`clean` 后夹具行归零。
 
 | graphId | 剧本 | 覆盖 |
 | --- | --- | --- |
@@ -216,7 +220,7 @@ node .ux-audit/p57-fixtures.mjs seed    # p57-challenge-handoff 图 + 运行中 
 node .ux-audit/p57-fixtures.mjs clean   # 删除 p57 夹具行（图/草稿/撤销/Run/事件）
 ```
 
-数据库路径约定同前（`DATABASE_URL` 默认 `postgres://secondloop:secondloop@127.0.0.1:55432/secondloop`）。`seed` 只写固定 `p57-*` graph/run/`canvas_events`，不触碰 `provider_credentials`、代理 7 张表与浏览器档案；重复 `seed` 幂等，`clean` 后夹具行归零。它把该图 `workflows.updated_at` 钉在 2026-01-01，避免成为 `GET /workbench` 的兜底工作流（`packages/db/src/workflows.ts` 的 `latest()`），否则从 `{{baseUrl}}/` 进入的代理剧本会被带到本场景、面板浮在设置中心上。Run 与事件保持新时间（Run 按 `created_at` 被保留策略清理），故 `?graph=p57-challenge-handoff&run=p57-challenge-handoff-run` 才进得来。
+数据库路径约定同前（内嵌 PGlite 默认 `.secondloop/dev/pglite`，`SECONDLOOP_DATABASE_URL=pglite:…` 可覆盖；`p57-fixtures.mjs` 已归档，见上）。`seed` 只写固定 `p57-*` graph/run/`canvas_events`，不触碰 `provider_credentials`、代理 7 张表与浏览器档案；重复 `seed` 幂等，`clean` 后夹具行归零。它把该图 `workflows.updated_at` 钉在 2026-01-01，避免成为 `GET /workbench` 的兜底工作流（`packages/db/src/workflows.ts` 的 `latest()`），否则从 `{{baseUrl}}/` 进入的代理剧本会被带到本场景、面板浮在设置中心上。Run 与事件保持新时间（Run 按 `created_at` 被保留策略清理），故 `?graph=p57-challenge-handoff&run=p57-challenge-handoff-run` 才进得来。
 
 局限（先读再信这 31 步）：种子 session 背后没有真实浏览器容器——视频帧为空（`session not found`）、三个继续按钮点了只会 404。所以剧本只断言接管条/两个按钮/页脚隐私说明/「放弃等待」/完整 URL 与布局，**不点**这三个按钮；「记住信任态并继续」落库与续跑由 `apps/web-ui/src/shell/live-watch-challenge.test.tsx` 覆盖。真实挑战需要真实容器与真实外部站点，不适合做回归剧本。
 
@@ -235,7 +239,7 @@ TRUNCATE proxy_rules, proxy_bindings, proxy_pool_nodes, proxy_pools, proxy_nodes
 - 截图按插件 `targetLongEdge`（默认 1280）归一化长边：1440×900 档的 JPEG 也是 1280×800，但页面 viewport 确已切到 1440（布局随之变化）。
 - 「测速中…」是瞬时态，回环 `127.0.0.1:8080` 的 ECONNREFUSED 在几毫秒内返回，短于引擎单步耗时（点击 + 截图 + 取元素表），flow 断不到；只断稳定终态「最近探测失败：」，loading 文案由 `apps/web-ui/src/shell/proxy-settings.test.tsx` 单测覆盖。
 
-本项目四条剧本在隔离栈（Web 5290 / API 3200 / PG 55434 / Inngest 8399）的实测：`proxy-settings-crud` 70/70、`proxy-pool-site-rule` 65/65、`preflight-proxy-unavailable` 59/59、`liveview-challenge-handoff` 31/31，`overlap` 探针零 findings、`truncatedByTimeBudget=false`。
+本项目四条剧本在 Issue #57 当时的独立验收栈上的实测：`proxy-settings-crud` 70/70、`proxy-pool-site-rule` 65/65、`preflight-proxy-unavailable` 59/59、`liveview-challenge-handoff` 31/31，`overlap` 探针零 findings、`truncatedByTimeBudget=false`。旧验收栈（独立 API/Web 端口、外部数据库与事件队列）已随阶段 A 移除，现统一使用 `pixi run dev-local` 免 Docker + 内嵌 PGlite（`.secondloop/dev/pglite`）。
 
 ## 不花真实额度地跑 Run
 

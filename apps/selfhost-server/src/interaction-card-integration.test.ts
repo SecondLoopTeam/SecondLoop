@@ -8,11 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { Hono } from 'hono';
+import { buildSqlTag, type SqlClient } from '../test/pglite-test-support.js';
 import type {
   BlackboardSnapshot,
   CanvasStreamEvent,
@@ -40,14 +37,6 @@ import { latestAppliedSkillEvolutionProposal } from './skill-evolve-guard.js';
  * would otherwise boot an LLM or a container.
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
 
 const WORKSPACE_ID = 'ws-int';
 const ACTOR_ID = 'operator';
@@ -103,25 +92,14 @@ async function withBootedDeps<T>(
   },
   run: (ctx: BootContext) => Promise<T>,
 ): Promise<T> {
-  const adminUrl = new URL(testDatabaseUrl());
-  const dbName = `sl_int_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const admin = postgres(adminUrl.toString(), { max: 1 });
-  const target = new URL(adminUrl.toString());
-  target.pathname = `/${dbName}`;
-  const targetUrl = target.toString();
-  const sql = postgres(targetUrl, { max: 2 });
-  const db = drizzle(sql);
   const storageRoot = mkdtempSync(join(tmpdir(), 'sl-int-store-'));
   const workdirRoot = mkdtempSync(join(tmpdir(), 'sl-int-work-'));
   let deps: Dependencies | undefined;
   try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-    await migrate(db, {
-      migrationsFolder: fileURLToPath(new URL('../../../packages/db/migrations', import.meta.url)),
-    });
-    applyBaseEnv(targetUrl, storageRoot, workdirRoot);
+    applyBaseEnv('pglite:memory://', storageRoot, workdirRoot);
     const config = loadConfig();
     deps = await createDependencies(config);
+    const sql = buildSqlTag(deps.db as never);
 
     const gateway = makeGateway({ triage: args.triage, agent: args.agent });
     deps.llmGateway = gateway as unknown as Dependencies['llmGateway'];
@@ -142,9 +120,6 @@ async function withBootedDeps<T>(
     return await run({ deps, sql, config, app, triggerRun, gateway });
   } finally {
     if (deps !== undefined) await deps.close().catch(() => undefined);
-    await sql.end({ timeout: 5 }).catch(() => undefined);
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => undefined);
-    await admin.end({ timeout: 5 }).catch(() => undefined);
   }
 }
 

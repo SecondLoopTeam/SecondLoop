@@ -3,13 +3,12 @@ import { describe, expect, it, vi } from 'vitest';
 // The runner drives asynchronous background jobs; give each case room to settle.
 vi.setConfig({ testTimeout: 30000 });
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
+import type { PgDatabase } from 'drizzle-orm/pg-core';
+import { withDb } from '../test/run-lifecycle-support.js';
+import type { SqlClient } from '../test/pglite-test-support.js';
 import type {
   BlackboardSnapshot,
   CanvasStreamEvent,
@@ -50,35 +49,10 @@ import { restoreSkillEvolution } from './workbench-routes.js';
  * a scripted gateway / Gate-3 runner / durable-runner spy (no real model or container).
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-type Db = ReturnType<typeof drizzle>;
+type Db = PgDatabase<any>;
 
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
-
-async function withMigratedDb<T>(run: (db: any, sql: SqlClient) => Promise<T>): Promise<T> {
-  const adminUrl = new URL(testDatabaseUrl());
-  const dbName = `sl_wp2_apply_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const admin = postgres(adminUrl.toString(), { max: 1 });
-  const target = new URL(adminUrl.toString());
-  target.pathname = `/${dbName}`;
-  const sql = postgres(target.toString(), { max: 1 });
-  const db = drizzle(sql);
-  try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-    await migrate(db, {
-      migrationsFolder: fileURLToPath(new URL('../../../packages/db/migrations', import.meta.url)),
-    });
-    return await run(db, sql);
-  } finally {
-    await sql.end({ timeout: 5 }).catch(() => undefined);
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => undefined);
-    await admin.end({ timeout: 5 }).catch(() => undefined);
-  }
+async function withMigratedDb<T>(run: (db: Db, sql: SqlClient) => Promise<T>): Promise<T> {
+  return withDb(run);
 }
 
 const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };

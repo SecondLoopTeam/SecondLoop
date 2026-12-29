@@ -1,8 +1,6 @@
-import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb } from '../test/pglite-test-support.js';
 import { eq } from 'drizzle-orm';
 import type {
   ArtifactNode,
@@ -32,10 +30,6 @@ import {
 } from './skill-degradation-monitor.js';
 import { loadNodeFrozenState } from './skill-evolve-runtime.js';
 import { loadVersionStats, recordSkillRunInsightsAtNodeEnd } from './skill-run-insights.js';
-
-const testDatabaseUrl = (): string =>
-  process.env.SECONDLOOP_TEST_DATABASE_URL ??
-  'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
 
 const DDL = [
   `CREATE TABLE "workbench_drafts" (
@@ -148,17 +142,7 @@ const DDL = [
 async function withDb<T>(
   run: (db: PgDatabase<any>) => Promise<T>,
 ): Promise<T> {
-  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of DDL) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(DDL, (db) => run(db));
 }
 
 const PORT = (slot: string): PortSpec => ({

@@ -15,7 +15,8 @@
  * A process-level registry kills every live stdio process group on `exit` / `SIGTERM` /
  * `SIGINT`, so a server crash/restart never leaves orphaned MCP helper processes behind.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { join } from 'node:path';
 import type {
   CredentialRef,
   EnvironmentStorePort,
@@ -94,6 +95,7 @@ export interface SelfhostMcpClientOptions {
 
 const DEFAULT_TIMEOUT_SEC = 30;
 const STDERR_TAIL_LIMIT = 4096;
+const WINDOWS_TASKKILL_TIMEOUT_MS = 5_000;
 const BASE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'TMPDIR', 'SHELL', 'USER'] as const;
 const WINDOWS_ENV_KEYS = ['SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'ComSpec'] as const;
 
@@ -103,11 +105,68 @@ const WINDOWS_ENV_KEYS = ['SystemRoot', 'TEMP', 'TMP', 'USERPROFILE', 'ComSpec']
 const activeStdioChildren = new Map<number, ChildProcess>();
 let exitHooksInstalled = false;
 
+function windowsTaskkillPath(): string {
+  const root = process.env['SystemRoot']?.trim();
+  return join(root ? root : 'C:\\Windows', 'System32', 'taskkill.exe');
+}
+
+function taskkillTreeSync(pid: number): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  try {
+    spawnSync(windowsTaskkillPath(), ['/PID', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      timeout: WINDOWS_TASKKILL_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  } catch {
+    // Already gone or taskkill unavailable; nothing left to reap synchronously.
+  }
+}
+
+function taskkillTree(pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve();
+    };
+    let killer: ChildProcess;
+    try {
+      killer = spawn(windowsTaskkillPath(), ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        shell: false,
+        windowsHide: true,
+      });
+    } catch {
+      resolve();
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        killer.kill('SIGKILL');
+      } catch {
+        // Already gone.
+      }
+      finish();
+    }, WINDOWS_TASKKILL_TIMEOUT_MS);
+    timer.unref?.();
+    killer.once('error', finish);
+    killer.once('close', finish);
+  });
+}
+
 function signalProcessGroup(pid: number, signal: NodeJS.Signals): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   try {
-    if (process.platform === 'win32') process.kill(pid, signal);
-    else process.kill(-pid, signal);
+    if (process.platform === 'win32') {
+      taskkillTreeSync(pid);
+      return;
+    }
+    process.kill(-pid, signal);
   } catch {
     // ESRCH: already gone; nothing to reap.
   }
@@ -576,6 +635,27 @@ class McpStdioTransport extends BaseMcpTransport {
     if (child === null) return;
     const pid = child.pid;
     if (typeof pid === 'number') activeStdioChildren.delete(pid);
+    if (process.platform === 'win32') {
+      if (this.exited) {
+        this.child = null;
+        return;
+      }
+      // Windows has no process groups or SIGTERM escalation: kill the whole tree with
+      // `taskkill /T /F` so grandchildren cannot outlive the MCP client.
+      if (typeof pid === 'number') await taskkillTree(pid);
+      else child.kill('SIGKILL');
+      if (!this.exited) {
+        await Promise.race([
+          (this.exitPromise ?? Promise.resolve()).then(() => true),
+          new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(false), 200);
+            timer.unref?.();
+          }),
+        ]);
+      }
+      this.child = null;
+      return;
+    }
     if (this.exited) {
       // The leader is gone; still SIGKILL the group to reap any grandchildren left behind.
       if (typeof pid === 'number') signalProcessGroup(pid, 'SIGKILL');

@@ -315,7 +315,7 @@ describe('resolveAllowedUploadPaths symlinked roots (P1-3)', () => {
       const realDir = join(root, 'real-storage');
       await mkdir(realDir, { recursive: true });
       const linkDir = join(root, 'linked-storage');
-      await symlink(realDir, linkDir);
+      await symlink(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
       const file = join(linkDir, 'Logo.png');
       await writeFile(file, 'png');
 
@@ -325,7 +325,17 @@ describe('resolveAllowedUploadPaths symlinked roots (P1-3)', () => {
       expect(accepted).toEqual([await realpath(file)]);
 
       const escape = join(linkDir, 'escape.png');
-      await symlink('/etc/hosts', escape);
+      const outsideFile = join(root, 'outside-target.png');
+      await writeFile(outsideFile, 'outside');
+      try {
+        await symlink(outsideFile, escape);
+      } catch (error) {
+        // GitHub's Windows runners may lack file-symlink privilege; keep the symlinked-root
+        // assertions above and skip only the escaping-file-symlink check in that case.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) return;
+        throw error;
+      }
       await expect(resolveAllowedUploadPaths([escape], [linkDir])).rejects.toThrow(/拒绝读取/u);
     } finally {
       await rm(root, { recursive: true, force: true });

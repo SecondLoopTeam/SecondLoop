@@ -52,12 +52,17 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     dataDir: 'memory://',
     migrationsDir: MIGRATIONS_DIR,
   });
-  await runtime.migrate();
-  return {
-    db: runtime.db,
-    sql: buildSqlTag(runtime.db),
-    async close(): Promise<void> {
-      await runtime.close();
-    },
-  };
+  try {
+    await runtime.migrate();
+    return {
+      db: runtime.db,
+      sql: buildSqlTag(runtime.db),
+      async close(): Promise<void> {
+        await runtime.close();
+      },
+    };
+  } catch (err) {
+    await runtime.close().catch(() => undefined);
+    throw err;
+  }
 }

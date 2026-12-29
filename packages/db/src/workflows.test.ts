@@ -1,7 +1,7 @@
 import type { GraphIR } from '@secondloop/core';
 import { describe, expect, it } from 'vitest';
 import { eq, and } from 'drizzle-orm';
-import { runRetentionSettings } from './schema.js';
+import { runRetentionSettings, workflows as workflowsTable } from './schema.js';
 import { testBlackboard, testGraph, withDb } from './test-support.js';
 import { createWorkbenchStore } from './workbench.js';
 import { createWorkflowStore } from './workflows.js';
@@ -14,18 +14,40 @@ import { createWorkflowStore } from './workflows.js';
  * an older workflow is touched.
  */
 
+/** Explicit seed timestamps far in the past keep ordering deterministic (PGlite `now()`
+ *  can land two consecutive writes in the same millisecond, and that must never decide an
+ *  assertion). */
+const OLD_MS = Date.UTC(2020, 0, 1);
+
+function oldDate(offsetMs = 0): Date {
+  return new Date(OLD_MS + offsetMs);
+}
+
 describe('workflow store', () => {
   it('lists workflows of one workspace newest-updated first', async () => {
     await withDb(async (db) => {
       const store = createWorkflowStore(db);
       const workspaceId = `ws-${crypto.randomUUID()}`;
 
-      await store.create({ workspaceId, graphId: 'older', name: 'Older' });
-      await store.create({ workspaceId, graphId: 'newer', name: 'Newer' });
+      // Seed explicit timestamps: newer is newer than older, but inserted second, so the
+      // initial sort cannot pass by insertion order.
+      await db.insert(workflowsTable).values([
+        { workspaceId, graphId: 'older', name: 'Older', createdAt: oldDate(), updatedAt: oldDate() },
+        {
+          workspaceId,
+          graphId: 'newer',
+          name: 'Newer',
+          createdAt: oldDate(1000),
+          updatedAt: oldDate(1000),
+        },
+      ]);
+      expect((await store.list(workspaceId)).map((row) => row.graphId)).toEqual([
+        'newer',
+        'older',
+      ]);
+      expect((await store.latest(workspaceId))?.graphId).toBe('newer');
 
-      // Ordering is pinned by `touch` in both directions rather than by insertion order:
-      // two rows created back to back may land on the same timestamp, which would make an
-      // insert-ordered assertion pass by luck and the sort itself untested.
+      // `touch` writes the real clock, far newer than the 2020 seed timestamps.
       await store.touch(workspaceId, 'older');
       expect((await store.list(workspaceId)).map((row) => row.graphId)).toEqual([
         'older',
@@ -33,6 +55,12 @@ describe('workflow store', () => {
       ]);
       expect((await store.latest(workspaceId))?.graphId).toBe('older');
 
+      // Reset older back to a fixed old timestamp so the reverse touch is also deterministic
+      // instead of racing two same-millisecond `now()` calls.
+      await db
+        .update(workflowsTable)
+        .set({ updatedAt: oldDate() })
+        .where(and(eq(workflowsTable.workspaceId, workspaceId), eq(workflowsTable.graphId, 'older')));
       await store.touch(workspaceId, 'newer');
       expect((await store.list(workspaceId)).map((row) => row.graphId)).toEqual([
         'newer',
@@ -70,8 +98,22 @@ describe('workflow store', () => {
         ],
       };
 
-      await workflows.create({ workspaceId, graphId: 'with-draft', name: 'With draft' });
-      await workflows.create({ workspaceId, graphId: 'no-draft', name: 'No draft' });
+      await db.insert(workflowsTable).values([
+        {
+          workspaceId,
+          graphId: 'with-draft',
+          name: 'With draft',
+          createdAt: oldDate(),
+          updatedAt: oldDate(),
+        },
+        {
+          workspaceId,
+          graphId: 'no-draft',
+          name: 'No draft',
+          createdAt: oldDate(1000),
+          updatedAt: oldDate(1000),
+        },
+      ]);
       await workbench.save({
         workspaceId,
         graphId: 'with-draft',
@@ -108,11 +150,25 @@ describe('workflow store', () => {
       const store = createWorkflowStore(db);
       const workspaceId = `ws-${crypto.randomUUID()}`;
 
-      await store.create({ workspaceId, graphId: 'first', name: 'First' });
-      await store.create({ workspaceId, graphId: 'second', name: 'Second' });
-      // Two rows created in a row may share a timestamp, so the ordering is pinned by a
-      // touch rather than left to whatever `now()` happened to be.
+      await db.insert(workflowsTable).values([
+        {
+          workspaceId,
+          graphId: 'first',
+          name: 'First',
+          createdAt: oldDate(),
+          updatedAt: oldDate(2000),
+        },
+        {
+          workspaceId,
+          graphId: 'second',
+          name: 'Second',
+          createdAt: oldDate(),
+          updatedAt: oldDate(),
+        },
+      ]);
+      // Touch writes the real clock, deterministically newer than the 2020 seed timestamps.
       await store.touch(workspaceId, 'second');
+      expect((await store.latest(workspaceId))?.graphId).toBe('second');
 
       await store.rename(workspaceId, 'first', 'Renamed');
       expect(await store.get(workspaceId, 'first')).toMatchObject({ name: 'Renamed' });
@@ -149,13 +205,17 @@ describe('workflow store', () => {
     await withDb(async (db) => {
       const store = createWorkflowStore(db);
       const workspaceId = `ws-${crypto.randomUUID()}`;
-      await store.create({ workspaceId, graphId: 'g', name: '占位名' });
-      await store.touch(workspaceId, 'g');
+      await db.insert(workflowsTable).values({
+        workspaceId,
+        graphId: 'g',
+        name: '占位名',
+        createdAt: oldDate(),
+        updatedAt: oldDate(),
+      });
       const before = await store.get(workspaceId, 'g');
       expect(before).not.toBeNull();
 
-      // Enough of a gap that a naive `set({ name, updatedAt: now() })` would visibly move it.
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // A naive `set({ name, updatedAt: now() })` would visibly move the 2020 timestamp.
       const hit = await store.renameIfCurrent(workspaceId, 'g', '占位名', 'AI 名');
       expect(hit).toBe(true);
 

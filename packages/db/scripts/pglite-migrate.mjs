@@ -7,7 +7,7 @@
  *   node scripts/pglite-migrate.mjs <dataDir> [migrationsDir]
  *
  * `--data-dir` defaults to the `pglite:` directory in `SECONDLOOP_DATABASE_URL` when set,
- * otherwise `.secondloop/db` under the current working directory. The runner uses the
+ * otherwise `.secondloop/dev/pglite` under the repository root. The runner uses the
  * same `drizzle.__drizzle_migrations` ledger as the control-plane boot migrator, so it is
  * idempotent and safe to run against an already-migrated database.
  */
@@ -20,6 +20,7 @@ import { PGlite } from '@electric-sql/pglite';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MIGRATIONS_DIR = resolve(HERE, '../migrations');
+const DEFAULT_DATA_DIR = resolve(HERE, '../../..', '.secondloop/dev/pglite');
 const MIGRATIONS_SCHEMA = 'drizzle';
 const MIGRATIONS_TABLE = '__drizzle_migrations';
 
@@ -48,23 +49,57 @@ function parseArgs(argv) {
   return { dataDir, migrationsDir };
 }
 
+/**
+ * Fail-closed database target validation mirroring `createDatabaseRuntime` in
+ * `db-runtime.ts`: only embedded PGlite paths / `pglite:<dir>` / `memory://` are accepted.
+ * Errors carry at most a scheme label, never the raw target, userinfo or password.
+ */
+function protocolError(raw) {
+  const lower = raw.toLowerCase();
+  if (lower.startsWith('postgres://') || lower.startsWith('postgresql://')) {
+    return 'postgres:// and postgresql:// URLs are no longer supported; the migrate script only supports embedded PGlite';
+  }
+  if (lower.startsWith('pglite://')) {
+    return 'pglite:// URLs are not supported; use pglite:<dataDir>';
+  }
+  if (lower.startsWith('memory://')) return undefined;
+  const looksLikeWindowsDrivePath = /^[a-zA-Z]:[\\/]/u.test(raw);
+  const hasUrlScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(raw);
+  const hasOpaqueScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(raw);
+  if (hasUrlScheme || (hasOpaqueScheme && !looksLikeWindowsDrivePath)) {
+    const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/u.exec(raw)?.[1]?.toLowerCase();
+    return scheme === undefined
+      ? 'unsupported database target protocol'
+      : `unsupported database target protocol: ${scheme}`;
+  }
+  return undefined;
+}
+
 function resolveDataDir(explicit) {
-  if (explicit !== undefined) return explicit;
+  if (explicit !== undefined) {
+    const invalid = protocolError(explicit);
+    if (invalid !== undefined) throw new Error(invalid);
+    return explicit;
+  }
   const env = process.env.SECONDLOOP_DATABASE_URL;
   if (env !== undefined && env.trim() !== '') {
-    if (/^postgres(?:ql)?:\/\//u.test(env)) {
-      throw new Error(
-        'postgres:// and postgresql:// URLs are no longer supported; the migrate script only supports embedded PGlite',
-      );
+    const target = env.trim();
+    const lower = target.toLowerCase();
+    if (lower.startsWith('pglite://')) {
+      throw new Error('pglite:// URLs are not supported; use pglite:<dataDir>');
     }
-    if (env.startsWith('pglite:')) {
-      const dir = env.slice('pglite:'.length);
+    if (lower.startsWith('pglite:')) {
+      const dir = target.slice('pglite:'.length);
       if (dir.trim() === '') throw new Error('pglite: database URL requires a data directory');
+      const invalid = protocolError(dir);
+      if (invalid !== undefined) throw new Error(invalid);
       return dir;
     }
-    return env;
+    const invalid = protocolError(target);
+    if (invalid !== undefined) throw new Error(invalid);
+    return target;
   }
-  return resolve(process.cwd(), '.secondloop/db');
+  return DEFAULT_DATA_DIR;
 }
 
 function splitStatements(raw) {
@@ -100,7 +135,7 @@ const migrationsDir = parsed.migrationsDir === undefined
   ? DEFAULT_MIGRATIONS_DIR
   : resolve(parsed.migrationsDir);
 
-if (dataDir !== 'memory://') mkdirSync(dataDir, { recursive: true });
+if (!dataDir.toLowerCase().startsWith('memory://')) mkdirSync(dataDir, { recursive: true });
 
 const migrations = await loadMigrations(migrationsDir);
 const client = await PGlite.create({ dataDir });

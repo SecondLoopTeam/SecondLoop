@@ -5,13 +5,12 @@
  *   node .ux-audit/issue95-fixtures.mjs seed
  *   node .ux-audit/issue95-fixtures.mjs clean
  *
- * Default database is the isolated WP6 stack (PG 55436), NOT the owner's 55432:
- *   postgres://secondloop:secondloop@127.0.0.1:55436/secondloop
- * Override with DATABASE_URL if needed. Every row uses an `issue95-*` id; nothing else is
- * touched. Re-running `seed` deletes its own previous rows first, so it is idempotent.
+ * Every row uses an `issue95-*` id; nothing else is touched. Re-running `seed` deletes its own
+ * previous rows first, so it is idempotent.
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { readFileSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -24,11 +23,8 @@ const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
   : join(REPO_ROOT, '.secondloop', 'wp6-storage');
 const FIXTURE_STORAGE = join(STORAGE_ROOT, 'issue95-fixtures');
 const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://secondloop:secondloop@127.0.0.1:55436/secondloop';
+  process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost';
-
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
 
 const CHAT_LIGHT = 'issue95-chat-light';
 const CHAT_DARK = 'issue95-chat-dark';

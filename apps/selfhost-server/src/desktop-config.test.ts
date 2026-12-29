@@ -48,13 +48,13 @@ describe('desktop config', () => {
   it('keeps the existing loadConfig() shape and defaults unchanged', () => {
     withEnv(
       {
-        SECONDLOOP_DATABASE_URL: 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop',
+        SECONDLOOP_DATABASE_URL: 'pglite:/tmp/secondloop-desktop-config-test',
         'SECONDLOOP_SIGNING_KEY': 'test-signing-key',
       },
       () => {
         const config = loadConfig();
         expect(config.databaseUrl).toBe(
-          'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop',
+          'pglite:/tmp/secondloop-desktop-config-test',
         );
         expect(config.port).toBe(3000);
         expect(config.signingSecret).toBe('test-signing-key');

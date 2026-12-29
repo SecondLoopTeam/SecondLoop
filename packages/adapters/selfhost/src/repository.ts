@@ -6,9 +6,6 @@ import type {
 } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
 import { artifacts, nodeExecutions, runs } from '@secondloop/db/schema';
-// `@secondloop/db`'s package.json exports only "." and "./schema", and "." points at a
-// src/index.ts that does not exist yet, so the CAS implementation is reached relatively.
-// Replacing this with '@secondloop/db/repository' needs one export entry in that package.
 import {
   createCasRepository,
   type NodeExecutionRecord,

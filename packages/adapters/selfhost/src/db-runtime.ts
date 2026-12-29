@@ -442,7 +442,8 @@ export async function createDatabaseRuntime(
     throw new Error('database target must be a non-empty string or runtime descriptor');
   }
 
-  if (target.startsWith('postgres://') || target.startsWith('postgresql://')) {
+  const lowerTarget = target.toLowerCase();
+  if (lowerTarget.startsWith('postgres://') || lowerTarget.startsWith('postgresql://')) {
     throw new Error(
       'postgres:// and postgresql:// database URLs are no longer supported; the self-hosted runtime only supports embedded PGlite',
     );

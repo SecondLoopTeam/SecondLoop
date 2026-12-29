@@ -13,7 +13,7 @@
  *   node .ux-audit/p20-fixtures.mjs clean
  *   node .ux-audit/p20-fixtures.mjs --help
  *
- * Default database: postgres://secondloop:secondloop@127.0.0.1:55432/secondloop
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  *
  * Two of the six flows (zero-gate, sessions) were authored against graphs that only existed
  * in one developer's local database (`d5f069d7-…` and the starter `xhs-card-pipeline`).
@@ -52,7 +52,7 @@
  * only removes rows.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -64,7 +64,7 @@ const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
   : join(REPO_ROOT, '.secondloop', 'storage');
 const FIXTURE_STORAGE = join(STORAGE_ROOT, 'p20-fixtures');
 const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
+  process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost';
 const ACTOR_ID = process.env.SECONDLOOP_ACTOR_ID ?? 'local-operator';
 
@@ -72,9 +72,6 @@ const ACTOR_ID = process.env.SECONDLOOP_ACTOR_ID ?? 'local-operator';
 const BROWSER_PROFILE_KEY = 'p20-douyin-test';
 const BROWSER_PROFILE_ID = 'p20-douyin-test-profile';
 const BROWSER_PROFILE_NAME = '测试抖音会话';
-
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
 
 const ZERO_GATE_GRAPH = 'p20-zero-gate';
 const SESSIONS_GRAPH = 'p20-sessions';
@@ -805,7 +802,7 @@ Commands:
               and the p20-fixtures storage namespace.
   --help      Show this help.
 
-DATABASE_URL defaults to postgres://secondloop:secondloop@127.0.0.1:55432/secondloop.`);
+Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). This script fails fast; see .ux-audit/README.md.`);
 }
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

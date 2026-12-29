@@ -44,6 +44,7 @@ export interface DesktopConfigOptions {
   signingSecret?: string;
   /** Reserved Wave 1 module sections (scheduler / sandbox / browser). */
   modules?: DeploymentModulesConfig;
+  /** Defaults to `pglite:<dataDir>/database`; only embedded PGlite targets are accepted. */
   databaseUrl?: string;
   publicBaseUrl?: string;
   controlBaseUrl?: string;
@@ -63,7 +64,6 @@ export interface DesktopConfigOptions {
   proxyTokenTtlSec?: number;
   signedUrlTtlSec?: number;
   egressTunnelDir?: string;
-  /** Defaults to `pglite:<dataDir>/database`; a `postgres://` URL is also accepted. */
   desktopAutoMigrate?: boolean;
 }
 

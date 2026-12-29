@@ -9,9 +9,11 @@
  *   p25-vision   succeeded · vision_downgraded in the execution-record timeline.
  *   p25-aborted  aborted   · node_aborted + usage → execution log '已中止'.
  * Isolation: only p25-* rows + p25-fixtures storage; never touches real provider_credentials.
+ *
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,11 +24,8 @@ const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
   ? resolve(process.env.SECONDLOOP_STORAGE_ROOT)
   : join(REPO_ROOT, '.secondloop', 'storage');
 const FIXTURE_STORAGE = join(STORAGE_ROOT, 'p25-fixtures');
-const DATABASE_URL = 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
+const DATABASE_URL = process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = 'workspace-selfhost';
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
-
 const LIVE = 'p25-live-log';
 const AUTH = 'p25-auth-wall';
 const VISION = 'p25-vision';

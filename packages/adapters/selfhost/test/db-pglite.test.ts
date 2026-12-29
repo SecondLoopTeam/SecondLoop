@@ -20,7 +20,6 @@ import type { InteractionCardV1 } from '@secondloop/core';
 import {
   createDatabaseRuntime,
   createPgliteDatabaseRuntime,
-  createPostgresDatabaseRuntime,
   loadMigrationFiles,
   type DatabaseRuntime,
 } from '../src/db-runtime.js';
@@ -626,8 +625,8 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       /unsupported database target protocol/u,
     );
     await expect(
-      createDatabaseRuntime({ kind: 'postgres-js', url: 'mysql://user@host/db' }),
-    ).rejects.toThrow(/postgres:\/\/ or postgresql:\/\//u);
+      createDatabaseRuntime({ kind: 'pglite', dataDir: '   ' }),
+    ).rejects.toThrow(/non-empty dataDir/u);
     await expect(
       createDatabaseRuntime({ kind: 'unknown', dataDir: '/tmp/nope' } as never),
     ).rejects.toThrow(/unsupported database runtime kind/u);
@@ -704,24 +703,38 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
     }
   }, 120_000);
 
-  it('redacts database URL passwords from validation errors, stacks and causes', async () => {
+  it('rejects postgres URLs with a clear unsupported error and redacts credentials from validation errors', async () => {
     const secret = 'super-secret-pw-999';
-    const assertSanitized = (error: unknown): void => {
+    const postgresSecret = 'secret';
+    const assertSanitized = (error: unknown, forbidden: string): void => {
       expect(error).toBeInstanceOf(Error);
       const err = error as Error & { cause?: unknown; input?: unknown };
-      expect(err.message).not.toContain(secret);
-      expect(err.stack ?? '').not.toContain(secret);
-      expect(JSON.stringify(err.cause ?? null)).not.toContain(secret);
-      expect(JSON.stringify(err.input ?? null)).not.toContain(secret);
+      expect(err.message).not.toContain(forbidden);
+      expect(err.stack ?? '').not.toContain(forbidden);
+      expect(JSON.stringify(err.cause ?? null)).not.toContain(forbidden);
+      expect(JSON.stringify(err.input ?? null)).not.toContain(forbidden);
       // Raw URL parser TypeErrors carry `.input`; validation must not attach them as cause.
       expect(err.cause).toBeUndefined();
     };
 
+    let postgresCaught: unknown;
+    try {
+      await createDatabaseRuntime(`postgres://user:${postgresSecret}@host/db`);
+    } catch (error) {
+      postgresCaught = error;
+    }
+    expect(postgresCaught).toBeInstanceOf(Error);
+    expect((postgresCaught as Error).message).toMatch(
+      /postgres:\/\/ and postgresql:\/\/ database URLs are no longer supported/u,
+    );
+    expect((postgresCaught as Error).message).toMatch(/only supports embedded PGlite/u);
+    assertSanitized(postgresCaught, postgresSecret);
+
     const targets: Array<Parameters<typeof createDatabaseRuntime>[0]> = [
       `postgres://user:${secret}@host:badport/db`,
-      { kind: 'postgres-js', url: `postgres://user:${secret}@host:badport/db` },
+      `postgresql://user:${secret}@host/db`,
       `mysql://user:${secret}@host/db`,
-      { kind: 'postgres-js', url: `mysql://user:${secret}@host/db` },
+      `http://user:${secret}@host:5432/db`,
     ];
     for (const target of targets) {
       let caught: unknown;
@@ -730,16 +743,8 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       } catch (error) {
         caught = error;
       }
-      assertSanitized(caught);
+      assertSanitized(caught, secret);
     }
-
-    let directCaught: unknown;
-    try {
-      createPostgresDatabaseRuntime(`postgres://user:${secret}@host:badport/db`);
-    } catch (error) {
-      directCaught = error;
-    }
-    assertSanitized(directCaught);
   });
 });
 

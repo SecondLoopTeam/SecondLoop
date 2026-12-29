@@ -416,8 +416,8 @@ function iso(value: Date | null | undefined): string | null {
 }
 
 function isUniqueViolation(error: unknown): boolean {
-  // drizzle wraps driver errors: the SQLSTATE lives on `cause.code`, while a raw postgres-js
-  // error also exposes it directly. Check both so a duplicate name is a 409, not a 500.
+  // Driver errors can expose the SQLSTATE directly or wrapped on `cause.code`; check both so
+  // a duplicate name is a 409, not a 500.
   const direct = (error as { code?: unknown }).code;
   if (direct === '23505') return true;
   const cause = (error as { cause?: { code?: unknown } }).cause;

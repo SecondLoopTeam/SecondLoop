@@ -1,4 +1,5 @@
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC, loadConfig } from '../src/config.js';
 
@@ -99,14 +100,14 @@ describe('loadConfig', () => {
   });
 
   it('treats SECONDLOOP_DATA_DIR as a plain writable path, never desktop loopback mode', () => {
-    const dataDir = '/tmp/secondloop-dev-data';
+    const dataDir = resolve(tmpdir(), 'secondloop-dev-data');
     process.env['SECONDLOOP_DATA_DIR'] = dataDir;
     const config = loadConfig();
     expect(config.desktop).toBeUndefined();
     expect(config.modules).toBeUndefined();
     expect(config.host).toBeUndefined();
-    expect(config.dataDir).toBe(dataDir);
-    expect(config.browserDataDir).toBe(dataDir);
+    expect(config.dataDir).toBe(resolve(dataDir));
+    expect(config.browserDataDir).toBe(resolve(dataDir));
   });
 
   it('defaults both callback and control URLs to loopback on the configured port', () => {

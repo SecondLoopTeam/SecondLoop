@@ -10,9 +10,9 @@ import type { PgDatabase } from 'drizzle-orm/pg-core';
 import { activeJobs, artifacts, nodeExecutions, runItems, runs } from './schema.js';
 
 /**
- * Both postgres.js and neon-http return a PgDatabase, so typing against the base
- * class is what keeps M2's driver swap free of business rewrites. The query-result
- * HKT stays `any` because the two drivers disagree there and nothing here reads it.
+ * Typing against Drizzle's base PgDatabase keeps the repository free of driver-specific
+ * rewrites (the runtime is embedded PGlite). The query-result HKT stays `any` because
+ * drivers disagree there and nothing here reads it.
  */
 export type RepositoryDb = PgDatabase<any>;
 

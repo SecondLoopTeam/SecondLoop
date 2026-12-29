@@ -134,7 +134,7 @@ describe('collectOutput — symlink escape', () => {
   it('rejects a symlinked file that points outside the output directory', async () => {
     const target = join(outsideDir, 'secret.txt');
     await writeFile(target, 'top secret', 'utf8');
-    await symlink(target, join(outputDir, 'leak.md'));
+    await symlink(target, join(outputDir, 'leak.md'), 'file');
     await writeManifest(manifestWith([artifact('leak.md')]));
 
     await expect(collectOutput({ outputDir })).rejects.toThrowError(
@@ -144,7 +144,11 @@ describe('collectOutput — symlink escape', () => {
 
   it('rejects a symlinked directory whose real location is outside the output directory', async () => {
     await writeFile(join(outsideDir, 'inside.txt'), 'top secret', 'utf8');
-    await symlink(outsideDir, join(outputDir, 'linked-dir'));
+    await symlink(
+      outsideDir,
+      join(outputDir, 'linked-dir'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
     await writeManifest(manifestWith([artifact('linked-dir/inside.txt')]));
 
     await expect(collectOutput({ outputDir })).rejects.toThrowError(
@@ -154,7 +158,7 @@ describe('collectOutput — symlink escape', () => {
 
   it('accepts a symlink that stays inside the output directory', async () => {
     await writeFile(join(outputDir, 'real.md'), 'hello', 'utf8');
-    await symlink(join(outputDir, 'real.md'), join(outputDir, 'alias.md'));
+    await symlink(join(outputDir, 'real.md'), join(outputDir, 'alias.md'), 'file');
     await writeManifest(manifestWith([artifact('alias.md')]));
 
     const result = await collectOutput({ outputDir });
@@ -164,7 +168,11 @@ describe('collectOutput — symlink escape', () => {
   });
 
   it('rejects a dangling symlink instead of uploading nothing silently', async () => {
-    await symlink(join(outputDir, 'missing-target.md'), join(outputDir, 'dangling.md'));
+    await symlink(
+      join(outputDir, 'missing-target.md'),
+      join(outputDir, 'dangling.md'),
+      'file',
+    );
     await writeManifest(manifestWith([artifact('dangling.md')]));
 
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/does not exist/);
@@ -272,7 +280,11 @@ describe('collectOutput — structural validation', () => {
     );
     await expect(collectOutput({ outputDir })).rejects.toThrowError(/must not contain "\.\."/);
 
-    await symlink(join(outsideDir, 'secret.json'), join(outputDir, 'leak.json'));
+    await symlink(
+      join(outsideDir, 'secret.json'),
+      join(outputDir, 'leak.json'),
+      'file',
+    );
     await writeManifest(
       manifestWith([artifact('leak.json', { type: 'data', mimeType: 'application/json' })]),
     );

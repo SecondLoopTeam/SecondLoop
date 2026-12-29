@@ -44,22 +44,18 @@
  *   node .ux-audit/p57-fixtures.mjs clean
  *   node .ux-audit/p57-fixtures.mjs --help
  *
- * Default database: postgres://secondloop:secondloop@127.0.0.1:55432/secondloop (the isolated
- * Issue #57 stack overrides it with DATABASE_URL=…@127.0.0.1:55434/secondloop_i57).
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
+  process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost';
-
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
 
 const GRAPH_ID = 'p57-challenge-handoff';
 const RUN_ID = 'p57-challenge-handoff-run';
@@ -392,7 +388,7 @@ Commands:
   clean       Remove every p57 fixture row (graph/draft/undo, run, events).
   --help      Show this help.
 
-DATABASE_URL defaults to postgres://secondloop:secondloop@127.0.0.1:55432/secondloop.`);
+Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). This script fails fast; see .ux-audit/README.md.`);
 }
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

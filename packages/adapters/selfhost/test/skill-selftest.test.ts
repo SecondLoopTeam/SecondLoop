@@ -53,8 +53,19 @@ describe('self-test replay input hardening (F1c P0-1)', () => {
     await mkdir(join(replayInput, 'secrets'), { recursive: true });
     await writeFile(join(replayInput, 'secrets', 'token.txt'), 'SECRET_TOKEN', 'utf8');
     await writeFile(join(replayInput, 'blacklist'), 'should-not-copy', 'utf8');
-    await symlink(hostSecret, join(replayInput, 'leak.txt'));
-    await symlink(join(outside, 'outside-dir'), join(replayInput, 'leak-dir'));
+    try {
+      await symlink(hostSecret, join(replayInput, 'leak.txt'));
+    } catch (error) {
+      // Windows CI may lack symlink privilege; the directory junction below still pins the
+      // escape guard, and the remaining assertions cover normal-file replay.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform !== 'win32' || (code !== 'EPERM' && code !== 'EACCES')) throw error;
+    }
+    await symlink(
+      join(outside, 'outside-dir'),
+      join(replayInput, 'leak-dir'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
 
     await copyReplayInput(replayInput, target);
 
@@ -65,7 +76,9 @@ describe('self-test replay input hardening (F1c P0-1)', () => {
     expect(await readFile(join(target, 'index.json'), 'utf8')).toBe('{"topic":"demo"}');
     expect(await readFile(join(target, 'upstream', 'source.txt'), 'utf8')).toBe('real upstream data');
     // The host target was never chmod'ed through the link.
-    expect((await stat(hostSecret)).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(hostSecret)).mode & 0o777).toBe(0o600);
+    }
   });
 
   it('tolerates a missing replay input directory as empty input', async () => {

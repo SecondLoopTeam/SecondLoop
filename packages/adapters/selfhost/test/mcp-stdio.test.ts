@@ -223,7 +223,7 @@ describe('stdio 2C security boundary — minimal env whitelist', () => {
       fromEnv: string | null;
     };
     expect(info.keys).toContain('PATH');
-    expect(info.keys).toContain('HOME');
+    expect(info.keys).toContain(process.platform === 'win32' ? 'USERPROFILE' : 'HOME');
     expect(info.keys).toContain('MY_INJECTED');
     expect(info.keys).toContain('FROM_ENV_STORE');
     expect(info.keys).not.toContain('DATABASE_URL');

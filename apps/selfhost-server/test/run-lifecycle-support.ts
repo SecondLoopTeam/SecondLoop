@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import { sql as drizzleSql, type SQL } from 'drizzle-orm';
 import { createLocalStorage, createPgliteDatabaseRuntime } from '@secondloop/adapters-selfhost';
+import { buildSqlTag, type SqlClient } from './pglite-test-support.js';
+
+export type { SqlClient };
 
 /**
  * Shared embedded PGlite + storage fixture for the run-lifecycle suites.
@@ -17,33 +19,6 @@ import { createLocalStorage, createPgliteDatabaseRuntime } from '@secondloop/ada
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../../packages/db/migrations', import.meta.url));
 
-export interface SqlClient {
-  <Row = Record<string, unknown>[]>(
-    strings: TemplateStringsArray,
-    ...values: unknown[]
-  ): Promise<Row>;
-  unsafe<Row = Record<string, unknown>[]>(text: string): Promise<Row>;
-}
-
-function buildSqlTag(db: PgDatabase<any>): SqlClient {
-  const execute = async (query: SQL): Promise<Record<string, unknown>[]> => {
-    const result = await (
-      db as unknown as { execute(query: SQL): Promise<unknown> }
-    ).execute(query);
-    if (Array.isArray(result)) return result as Record<string, unknown>[];
-    const wrapped = result as { rows?: Record<string, unknown>[] };
-    return wrapped.rows ?? [];
-  };
-  const tag = (<Row = Record<string, unknown>[]>(
-    strings: TemplateStringsArray,
-    ...values: unknown[]
-  ): Promise<Row> =>
-    execute(drizzleSql(strings, ...values)) as unknown as Promise<Row>) as SqlClient;
-  tag.unsafe = <Row = Record<string, unknown>[]>(text: string): Promise<Row> =>
-    execute(drizzleSql.raw(text)) as unknown as Promise<Row>;
-  return tag;
-}
-
 export async function withDb<T>(
   run: (db: PgDatabase<any>, sqlClient: SqlClient) => Promise<T>,
 ): Promise<T> {
@@ -51,8 +26,8 @@ export async function withDb<T>(
     dataDir: 'memory://',
     migrationsDir: MIGRATIONS_DIR,
   });
-  await runtime.migrate();
   try {
+    await runtime.migrate();
     const db = runtime.db as unknown as PgDatabase<any>;
     return await run(db, buildSqlTag(db));
   } finally {

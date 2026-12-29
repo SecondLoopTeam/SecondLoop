@@ -7,47 +7,13 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    env:
-      SECONDLOOP_TEST_DATABASE_URL: postgresql://secondloop:secondloop@127.0.0.1:55432/secondloop
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_USER: secondloop
-          POSTGRES_PASSWORD: secondloop
-          POSTGRES_DB: secondloop
-        ports:
-          - '55432:5432'
-        options: >-
-          --health-cmd "pg_isready -U secondloop -d secondloop"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 12.4.1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.19.0
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: packages/core zero Node dependency gate
-        run: pnpm run check:core-purity
-      - name: Build skill-runner (harness entry for the local sandbox)
-        run: pnpm --filter @secondloop/skill-runner run build
-      - run: pnpm run typecheck
-      - run: pnpm run test
-  desktop-no-docker:
-    name: Desktop (no Docker) / ${{ matrix.os }}
+    name: Check / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -61,25 +27,7 @@ jobs:
       - name: packages/core zero Node dependency gate
         run: pnpm run check:core-purity
       - run: pnpm run typecheck
-      - name: Core graph interpreter / checkpoint / item-pipeline (pure in-memory)
-        run: pnpm --filter @secondloop/core exec vitest run src/graph/interpreter.test.ts src/graph/checkpoint-replan.test.ts src/graph/item-pipeline.test.ts --retry 0
-      - name: PGlite migrations, reopen/idempotency and PG feature probes
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts test/artifact-invalidation-pglite.test.ts --retry 0
-      - name: Local workflow scheduler engine (no Docker)
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run src/durable/local-runtime.test.ts test/local-runtime-pglite.test.ts --retry 0
-      - name: Desktop root-secret store security
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts test/secret-key-store-ownership.test.ts --retry 0
-      - name: Desktop config and loopback CORS security
-        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts src/run-function-approval.integration.test.ts src/item-reject-replay.test.ts --retry 0
       - name: Build skill-runner (harness entry for the local sandbox)
         run: pnpm --filter @secondloop/skill-runner run build
-      - name: skill-runner no-Docker suites
-        run: pnpm --filter @secondloop/skill-runner exec vitest run src/path-safety.test.ts src/file-tools.test.ts src/image-tool.test.ts src/skill-script-tool.test.ts src/workspace-input.test.ts src/main.test.ts src/step-progress.test.ts --retry 0
-      - name: Local process sandbox and local self-test (no Docker)
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-process-tree.test.ts test/local-sandbox.test.ts test/local-skill-selftest.test.ts --retry 0
-      - name: Local sandbox end-to-end and factory layout (default factory + real harness.js)
-        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/local-sandbox-e2e.test.ts src/factories/sandbox.test.ts --retry 0
-      - name: Issue #183 local browser runtime + window lifecycle (pure unit)
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/local-browser-runtime.unit.test.ts test/browser-window-lifecycle.unit.test.ts --retry 0
-      - name: Issue #183 browser window routes (pure unit)
-        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/browser-window-routes.test.ts --retry 0
+      - name: Test suites (bounded package concurrency for CI runner CPU/memory)
+        run: pnpm exec turbo run test --concurrency=2

@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   SIGNING_SECRET_ENV,
@@ -117,12 +118,13 @@ describe('dev-local-lib buildServerEnv', () => {
 describe('dev-local-lib helpers', () => {
   it('parses dotenv text, derives isolated dev paths and validates ports', () => {
     expect(parseEnvText('# c\nexport A="1"\nB=2\n')).toEqual({ A: '1', B: '2' });
+    const devDataDir = join('/repo', '.secondloop', 'dev');
     expect(devPaths('/repo')).toEqual({
-      dataDir: '/repo/.secondloop/dev',
-      workdirRoot: '/repo/.secondloop/dev/workdirs',
-      storageRoot: '/repo/.secondloop/dev/storage',
-      databaseUrl: 'pglite:/repo/.secondloop/dev/pglite',
-      secretPath: '/repo/.secondloop/dev/signing-secret',
+      dataDir: devDataDir,
+      workdirRoot: join(devDataDir, 'workdirs'),
+      storageRoot: join(devDataDir, 'storage'),
+      databaseUrl: `pglite:${join(devDataDir, 'pglite')}`,
+      secretPath: join(devDataDir, 'signing-secret'),
     });
     expect(parsePort('X', undefined, 3099)).toBe(3099);
     expect(() => parsePort('X', '0', 3099)).toThrow(/X/u);

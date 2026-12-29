@@ -151,10 +151,15 @@ export async function createTestDatabase(
       await client.close();
     },
   };
-  if (options.migrate !== false) {
-    await testDatabase.migrate();
+  try {
+    if (options.migrate !== false) {
+      await testDatabase.migrate();
+    }
+    return testDatabase;
+  } catch (err) {
+    await testDatabase.close().catch(() => undefined);
+    throw err;
   }
-  return testDatabase;
 }
 
 export async function withDb<T>(run: (db: TestDb) => Promise<T>): Promise<T> {

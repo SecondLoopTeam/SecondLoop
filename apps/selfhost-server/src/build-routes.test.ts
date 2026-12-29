@@ -1,11 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb, type SqlClient } from '../test/pglite-test-support.js';
 import type { BlackboardSnapshot, BuildJobRecord, GraphIR } from '@secondloop/core';
 import {
   createEnvModelCatalog,
@@ -30,15 +28,6 @@ import { runBuildJob } from './build-runner.js';
  * - the SSE subscribe-before-replay ordering loses no event emitted mid-replay.
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
-
 /** Reuse the authoritative migration DDL instead of hand-copying the table shapes (P2-4). */
 async function loadBuildJobDdl(): Promise<string[]> {
   const url = new URL('../../../packages/db/migrations/0010_build_jobs.sql', import.meta.url);
@@ -54,17 +43,7 @@ async function loadBuildJobDdl(): Promise<string[]> {
 async function withDb<T>(
   run: (db: PgDatabase<any>, sql: SqlClient) => Promise<T>,
 ): Promise<T> {
-  const schema = `build_test_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of await loadBuildJobDdl()) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>, client);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(await loadBuildJobDdl(), run);
 }
 
 const emptyUsage = { promptTokens: 0, completionTokens: 0, sandboxSeconds: 0, modelCalls: 1 };
