@@ -135,6 +135,15 @@ export function normalizeErrorFingerprint(message: string): string {
     .replace(/\b\d{10,}\b/gu, '<num>')
     .replace(/\/tmp\/[^\s'"]+/gu, '<tmp>')
     .replace(/\/workspace\/mcp-output\/[^\s'"]+/gu, '<mcp-output>')
+    // Windows variants: the same volatile shapes with backslashes OR forward slashes and a
+    // drive prefix (plus the extended-length `\\?\` form), so a Windows failure fingerprint
+    // does not churn on the host path alone.
+    .replace(/(?<![\w])[A-Za-z]:[\\/][^\s'"]*[\\/]mcp-output[\\/][^\s'"]+/gu, '<mcp-output>')
+    .replace(/(?<![\w])[A-Za-z]:[\\/]Temp[\\/][^\s'"]+/gu, '<tmp>')
+    .replace(/(["'])(?:(?<![\w])[A-Za-z]:[\\/]|\\\\\?[\\/]|\/\/\?\/)[^"']*\1/gu, '<win-path>')
+    .replace(/(?:(?<![\w])[A-Za-z]:[\\/]|\\\\\?[\\/]|\/\/\?\/)[^\r\n"']*[ \t][^\r\n"'\\/]*[\\/][^\r\n"']*$/gu, '<win-path>')
+    .replace(/(?:\\\\\?[\\/]|\/\/\?\/)[^\s'"]+/gu, '<win-path>')
+    .replace(/(?<![\w])[A-Za-z]:[\\/][^\s'"]+/gu, '<win-path>')
     .replace(/\b\d+ms\b/gu, '<duration>')
     .replace(/\s+/gu, ' ')
     .trim()

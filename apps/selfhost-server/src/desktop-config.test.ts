@@ -122,7 +122,7 @@ describe('desktop config', () => {
     expect(config.desktop?.autoMigrate).toBe(true);
     expect(config.desktop?.migrationsDir).toBeUndefined();
     expect(config.modules?.scheduler?.adapter).toBe('local');
-    expect(config.modules?.sandbox?.adapter).toBe('docker');
+    expect(config.modules?.sandbox?.adapter).toBe('local-process');
     expect(config.modules?.browser?.adapter).toBe('docker');
     if (process.platform !== 'win32') {
       expect(statSync(config.desktop!.secretKeyPath).mode & 0o777).toBe(0o600);

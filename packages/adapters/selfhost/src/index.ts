@@ -124,22 +124,71 @@ export { createPassthroughMetering } from './metering.js';
 export {
   SANDBOX_SIGNATURE_HEADER,
   createSelfhostSandbox,
+  composeJobPrompt,
+  collectWorkspaceArtifacts,
+  prepareWorkspace,
+  assertWorkspaceSubrootsSafe,
+  scrubHostPaths,
   parseContainerOutput,
   type SandboxContainerOutput,
   type SandboxJobCallbackBody,
   type SelfhostSandbox,
   type SelfhostSandboxOptions,
+  type WorkspaceMaterializeOptions,
 } from './sandbox.js';
 
 export {
   createSelfhostSkillSelfTest,
   isSafeSelfTestScriptPath,
+  selftestEntrypointSource,
+  parseSelfTestOutput,
+  copyReplayInput,
+  SELFTEST_ENTRYPOINT_SOURCE,
   type SkillSelfTestCheck,
   type SkillSelfTestRequest,
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
   type SelfhostSkillSelfTestOptions,
 } from './skill-selftest.js';
+
+export {
+  createLocalProcessSandbox,
+  type LocalProcessSandbox,
+  type LocalProcessSandboxOptions,
+} from './local-sandbox.js';
+
+export {
+  createLocalSkillSelfTest,
+  type LocalSkillSelfTest,
+  type LocalSkillSelfTestOptions,
+} from './local-skill-selftest.js';
+
+export {
+  ProcessRegistry,
+  getSharedProcessRegistry,
+  killProcessTree,
+  removeDirWithRetry,
+  removeSecretsSafely,
+  captureJobDirIdentity,
+  verifyJobDirIdentity,
+  parseEtimeToMs,
+  writeAtomicFileNoFollow,
+  readProcessStartMs,
+  isContainedRelativePath,
+  resolveNodeEnv,
+  isProcessAlive,
+  readProcessCommand,
+  identityMatches,
+  nonceArg,
+  LOCAL_NONCE_ARG,
+  type ActiveProcessRecord,
+  type KillProcessTreeOptions,
+  type RemoveDirOptions,
+  type ResolveNodeEnvOptions,
+  type ProcessRegistryOptions,
+  type ReconcileSummary,
+  type JobDirIdentity,
+} from './local-process-tree.js';
 
 export {
   createDockerEngine,

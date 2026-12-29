@@ -1,8 +1,9 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createFileTools } from '../src/file-tools.js';
+import { isPathInside, normalizeWorkspaceAlias } from '../src/path-safety.js';
 
 /**
  * The point of these tools is the boundary, not the happy path: a model that writes its
@@ -141,5 +142,204 @@ describe('binary handling and copy', () => {
     })) as { isError?: boolean; content: { text: string }[] };
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain('outside the output directory');
+  });
+});
+
+/**
+ * Issue #182 P0: a lexical containment check cannot see through a symlink, so each of these
+ * would previously have escaped the workspace.
+ */
+describe('symlink and cross-platform containment (Issue #182)', () => {
+  async function withOutside<T>(run: (outside: string) => Promise<T>): Promise<T> {
+    const outside = await mkdtemp(join(tmpdir(), 'sl-file-outside-'));
+    try {
+      return await run(outside);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  }
+
+  it('refuses to read through a file symlink pointing outside the workspace', async () => {
+    await withOutside(async (outside) => {
+      const secret = join(outside, 'secret.txt');
+      await writeFile(secret, 'top secret', 'utf8');
+      await symlink(secret, join(workspace, 'input', 'link.txt'));
+
+      const { read } = tools();
+      const result = await call(read, { path: 'input/link.txt' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the workspace');
+      expect(result.content[0]?.text).not.toContain('top secret');
+      expect(result.content[0]?.text).not.toContain(outside);
+    });
+  });
+
+  it('refuses to read through a symlinked parent directory', async () => {
+    await withOutside(async (outside) => {
+      await writeFile(join(outside, 'secret.txt'), 'x', 'utf8');
+      await symlink(outside, join(workspace, 'input', 'linked-dir'));
+
+      const { read } = tools();
+      const result = await call(read, { path: 'input/linked-dir/secret.txt' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the workspace');
+    });
+  });
+
+  it('refuses to write through an existing symlink file and leaves the target untouched', async () => {
+    await withOutside(async (outside) => {
+      const target = join(outside, 'owned.txt');
+      await writeFile(target, 'original', 'utf8');
+      await symlink(target, join(workspace, 'output', 'evil.txt'));
+
+      const { write } = tools();
+      const result = await call(write, { path: 'evil.txt', content: 'pwned' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the output directory');
+      expect(await readFile(target, 'utf8')).toBe('original');
+    });
+  });
+
+  it('refuses to write through a dangling symlink', async () => {
+    await withOutside(async (outside) => {
+      await symlink(join(outside, 'ghost.txt'), join(workspace, 'output', 'dangle.txt'));
+      const { write } = tools();
+      const result = await call(write, { path: 'dangle.txt', content: 'x' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the output directory');
+    });
+  });
+
+  it('refuses to write through a symlinked parent directory', async () => {
+    await withOutside(async (outside) => {
+      await mkdir(join(outside, 'dir'), { recursive: true });
+      await symlink(join(outside, 'dir'), join(workspace, 'output', 'dir-link'));
+
+      const { write } = tools();
+      const result = await call(write, { path: 'dir-link/new.txt', content: 'x' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the output directory');
+      await expect(readFile(join(outside, 'dir', 'new.txt'), 'utf8')).rejects.toThrow();
+    });
+  });
+
+  it('does not treat the /workspace2 prefix as the /workspace alias', async () => {
+    const { read } = tools();
+    const result = await call(read, { path: '/workspace2/secret.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('outside the workspace');
+  });
+
+  it('keeps `/workspace\\..\\` alias escapes outside the workspace on Windows', () => {
+    const aliased = normalizeWorkspaceAlias('\\workspace\\..\\secret.txt', 'C:\\ws', 'win32');
+    expect(isPathInside('C:\\ws', aliased, 'win32')).toBe(false);
+  });
+
+  it('refuses to write when the output subroot itself is a symlink to an outside directory', async () => {
+    await withOutside(async (outside) => {
+      const realOutput = join(outside, 'real-output');
+      await mkdir(realOutput, { recursive: true });
+      // Replace `<workspace>/output` with a symlink pointing outside the workspace.
+      await rm(join(workspace, 'output'), { recursive: true, force: true });
+      await symlink(realOutput, join(workspace, 'output'));
+
+      const { write } = tools();
+      const result = await call(write, { path: 'escape.txt', content: 'pwned' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the output directory');
+      await expect(readFile(join(realOutput, 'escape.txt'), 'utf8')).rejects.toThrow();
+    });
+  });
+
+  it('refuses to copy when the output subroot itself is a symlink to an outside directory', async () => {
+    await withOutside(async (outside) => {
+      const realOutput = join(outside, 'real-output');
+      await mkdir(realOutput, { recursive: true });
+      await rm(join(workspace, 'output'), { recursive: true, force: true });
+      await symlink(realOutput, join(workspace, 'output'));
+
+      const tools = createFileTools({ workspaceDir: workspace });
+      const copy = tools.find((tool) => tool.name === 'copy_file')!;
+      const result = (await copy.execute('c', {
+        from: 'input/brief.md',
+        to: 'copied.md',
+      })) as { isError?: boolean; content: { text: string }[] };
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain('outside the output directory');
+      await expect(readFile(join(realOutput, 'copied.md'), 'utf8')).rejects.toThrow();
+    });
+  });
+
+  it('atomically overwrites an existing regular file and leaves no temp file behind', async () => {
+    const { write } = tools();
+    await call(write, { path: 'overwrite.txt', content: 'old contents' });
+    const second = await call(write, { path: 'overwrite.txt', content: 'new contents' });
+    expect(second.isError).toBeFalsy();
+    expect(await readFile(join(workspace, 'output', 'overwrite.txt'), 'utf8')).toBe('new contents');
+    const leftovers = await readdir(join(workspace, 'output'));
+    expect(leftovers.some((name) => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('does not truncate an existing target when the write is refused', async () => {
+    await withOutside(async (outside) => {
+      await mkdir(join(outside, 'dir'), { recursive: true });
+      await writeFile(join(outside, 'dir', 'keep.txt'), 'original');
+      await symlink(join(outside, 'dir'), join(workspace, 'output', 'dir-link'));
+
+      const { write } = tools();
+      const result = await call(write, { path: 'dir-link/keep.txt', content: 'pwned' });
+      expect(result.isError).toBe(true);
+      expect(await readFile(join(outside, 'dir', 'keep.txt'), 'utf8')).toBe('original');
+    });
+  });
+
+  it('refuses reads and writes once the trusted workspace root is replaced by a symlink', async () => {
+    const victim = await mkdtemp(join(tmpdir(), 'sl-root-swap-'));
+    const outside = await mkdtemp(join(tmpdir(), 'sl-root-swap-out-'));
+    try {
+      await mkdir(join(victim, 'output'), { recursive: true });
+      const [read, write] = createFileTools({ workspaceDir: victim });
+      // Replace the whole trusted root with a symlink to an outside directory.
+      await rm(victim, { recursive: true, force: true });
+      await symlink(outside, victim);
+
+      const written = await call(write!, { path: 'escape.txt', content: 'pwned' });
+      expect(written.isError).toBe(true);
+      expect(written.content[0]?.text).not.toContain(outside);
+      await expect(readFile(join(outside, 'escape.txt'), 'utf8')).rejects.toThrow();
+
+      const readBack = await call(read!, { path: 'anything.txt' });
+      expect(readBack.isError).toBe(true);
+      expect(await readdir(outside)).toEqual([]);
+    } finally {
+      await rm(victim, { force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('reports /workspace aliases instead of host absolute paths', async () => {
+    const tools = createFileTools({ workspaceDir: workspace });
+    const write = tools.find((tool) => tool.name === 'write_file')!;
+    const read = tools.find((tool) => tool.name === 'read_file')!;
+    const copy = tools.find((tool) => tool.name === 'copy_file')!;
+
+    const written = (await write.execute('c', { path: 'alias.txt', content: 'hi' })) as {
+      details?: { path?: string };
+      content: { text: string }[];
+    };
+    expect(written.details?.path).toBe('/workspace/output/alias.txt');
+    expect(written.content[0]?.text).not.toContain(workspace);
+
+    const readBack = (await read.execute('c', { path: 'alias.txt' })) as {
+      details?: { path?: string };
+    };
+    expect(readBack.details?.path).toBe('/workspace/output/alias.txt');
+
+    const copied = (await copy.execute('c', { from: 'output/alias.txt', to: 'alias-copy.txt' })) as {
+      details?: { path?: string };
+      content: { text: string }[];
+    };
+    expect(copied.details?.path).toBe('/workspace/output/alias-copy.txt');
+    expect(copied.content[0]?.text).not.toContain(workspace);
   });
 });

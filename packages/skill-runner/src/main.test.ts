@@ -1,6 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import {
@@ -11,6 +12,8 @@ import {
   buildOutputManifestRetryPrompt,
   collectOutputWithManifestRetry,
   deriveAgentEventUrl,
+  isAbortControlLine,
+  isEntrypoint,
   scrubHostPaths,
 } from './main.js';
 import { SkillHarness, diagnoseRunFailure } from './harness.js';
@@ -269,6 +272,91 @@ describe('failure payload path scrubbing', () => {
   });
 });
 
+describe('cross-platform host path scrubbing (Issue #182)', () => {
+  it('scrubs Windows drive and UNC paths', () => {
+    const workspaceDir = 'C:\\Users\\dev\\workdirs\\run-1';
+    expect(
+      scrubHostPaths('failed at D:\\secret\\file.txt please', workspaceDir, 'win32'),
+    ).toBe(`failed at ${HOST_PATH_PLACEHOLDER} please`);
+    expect(
+      scrubHostPaths('extended \\\\?\\C:\\secret\\file.txt here', workspaceDir, 'win32'),
+    ).toBe(`extended ${HOST_PATH_PLACEHOLDER} here`);
+    expect(
+      scrubHostPaths('unc \\\\server\\share\\file.txt here', workspaceDir, 'win32'),
+    ).toBe(`unc ${HOST_PATH_PLACEHOLDER} here`);
+  });
+
+  it('maps the Windows workspace case-insensitively and in either slash direction', () => {
+    const out = scrubHostPaths(
+      'open c:\\users\\dev\\WORKDIRS\\run-1\\output\\manifest.json',
+      'C:\\Users\\Dev\\workdirs\\run-1',
+      'win32',
+    );
+    expect(out).toContain('/workspace');
+    expect(out).not.toContain('users');
+  });
+
+  it('normalises the Windows tail after replacing the workspace prefix', () => {
+    expect(
+      scrubHostPaths(
+        'open C:\\Users\\RUNNER~1\\ws\\output\\manifest.json failed',
+        'C:\\Users\\RUNNER~1\\ws',
+        'win32',
+      ),
+    ).toBe('open /workspace/output/manifest.json failed');
+  });
+
+  it('fully scrubs extended, forward-slash and space-containing Windows paths (Issue #182 R2)', () => {
+    const workspaceDir = 'C:\\Users\\dev\\workdirs\\run-1';
+    const cases = [
+      'extended \\\\?\\C:\\Users\\Alice Smith\\secret.txt',
+      'forward //?/C:/Users/Alice Smith/secret.txt',
+      'drive C:/Users/Alice Smith/file.txt',
+      'quoted "C:\\Users\\Alice Smith\\secret.txt"',
+      'extended-linecol \\\\?\\C:\\Users\\Alice\\file.ts:12:4',
+      'forward-linecol //?/C:/Users/Alice/file.ts:12:4',
+    ];
+    for (const raw of cases) {
+      const out = scrubHostPaths(raw, workspaceDir, 'win32');
+      expect(out).not.toContain('Alice');
+      expect(out).not.toContain('Smith');
+      expect(out).not.toContain('secret.txt');
+      expect(out).not.toContain('12:4');
+      expect(out).toContain(HOST_PATH_PLACEHOLDER);
+    }
+  });
+});
+
+describe('entrypoint detection through a symlink (Issue #182)', () => {
+  it('matches when argv is a symlink to the module and is case-insensitive on Windows', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sl-entrypoint-'));
+    try {
+      const real = join(dir, 'harness.js');
+      await writeFile(real, '// entrypoint', 'utf8');
+      const link = join(dir, 'link.js');
+      await symlink(real, link);
+
+      await expect(isEntrypoint(pathToFileURL(real).href, link)).resolves.toBe(true);
+      await expect(isEntrypoint(pathToFileURL(real).href, real, 'win32')).resolves.toBe(true);
+      await expect(isEntrypoint(pathToFileURL(real).href, join(dir, 'other.js'))).resolves.toBe(
+        false,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('stdin abort control line (Issue #182)', () => {
+  it('accepts only a JSON {type:"abort"} line', () => {
+    expect(isAbortControlLine('{"type":"abort"}')).toBe(true);
+    expect(isAbortControlLine('  {"type":"abort"}\n')).toBe(true);
+    expect(isAbortControlLine('{"type":"other"}')).toBe(false);
+    expect(isAbortControlLine('not json')).toBe(false);
+    expect(isAbortControlLine('')).toBe(false);
+  });
+});
+
 describe('collectOutputWithManifestRetry — retry-round diagnosis', () => {
   let workspaceDir: string;
   let skillDir: string;
@@ -497,5 +585,50 @@ describe('browser MCP call timeout default (P0-3)', () => {
   it('covers the 30-minute takeover idle window plus margin instead of 6 minutes', () => {
     expect(DEFAULT_BROWSER_MCP_TIMEOUT_MS).toBeGreaterThanOrEqual(30 * 60 * 1000);
     expect(DEFAULT_BROWSER_MCP_TIMEOUT_MS).toBeGreaterThan(360_000);
+  });
+});
+
+describe('standalone dist/harness.js (Issue #182)', () => {
+  it('loads under process.execPath from a directory with no node_modules', async () => {
+    const { existsSync } = await import('node:fs');
+    const { spawn } = await import('node:child_process');
+    const artifact = fileURLToPath(new URL('../dist/harness.js', import.meta.url));
+    if (!existsSync(artifact)) {
+      // `test` may run before `build`; the build step is what proves generation.
+      return;
+    }
+    const emptyCwd = await mkdtemp(join(tmpdir(), 'sl-dist-load-'));
+    try {
+      const result = await new Promise<{ output: string }>((resolvePromise) => {
+        const child = spawn(process.execPath, [artifact], {
+          cwd: emptyCwd,
+          env: {
+            PATH: process.env['PATH'] ?? '',
+            HOME: process.env['HOME'] ?? '',
+            ...(process.env['SystemRoot'] === undefined
+              ? {}
+              : { SystemRoot: process.env['SystemRoot'] }),
+            SECONDLOOP_WORKSPACE_DIR: join(emptyCwd, 'missing-workspace'),
+            SECONDLOOP_STDIN_CONTROL: '0',
+          },
+        });
+        let output = '';
+        child.stdout.on('data', (chunk: Buffer) => {
+          output += chunk.toString();
+        });
+        child.stderr.on('data', (chunk: Buffer) => {
+          output += chunk.toString();
+        });
+        child.on('close', () => resolvePromise({ output }));
+      });
+      // A missing dependency would print ERR_MODULE_NOT_FOUND / "Cannot find module"; the
+      // real self-contained bundle instead reaches main() and prints its failure payload.
+      expect(result.output).not.toMatch(/ERR_MODULE_NOT_FOUND|Cannot find module/u);
+      expect(result.output).toContain('"ok":false');
+      // The startup failure is scrubbed: the workspace dir must not leak as a host path.
+      expect(result.output).not.toContain(emptyCwd);
+    } finally {
+      await rm(emptyCwd, { recursive: true, force: true });
+    }
   });
 });
