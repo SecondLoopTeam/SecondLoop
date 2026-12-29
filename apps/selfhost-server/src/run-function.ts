@@ -366,7 +366,7 @@ export function createRunFunction(deps: Dependencies) {
         sandbox: deps.sandbox,
         eventBus: eventBusForRun,
         repository: repositoryForRun,
-        recordArtifact: (artifact) => deps.recordArtifact(artifact),
+        recordArtifact: (artifact) => tracked(() => deps.recordArtifact(artifact)),
         // A cached list artifact from before the item dimension was wired (or an old DB row
         // with `items = NULL`) is backfilled from its stored body so a cache-hit trial can
         // still fan out one item without forcing the operator to clear the cache.

@@ -106,6 +106,61 @@ function approvalGraph(): GraphIR {
   };
 }
 
+function aggregateGraph(): GraphIR {
+  const source: ArtifactNode = {
+    id: 'a-src',
+    nodeType: 'artifact',
+    label: 'source',
+    dataType: JSON_LIST,
+  };
+  const step: StepNode = {
+    id: 's-light',
+    nodeType: 'step',
+    label: 'light',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: {
+      mode: 'builtin_transform',
+      transformOp: 'format_transform',
+      transformConfig: { as: 'markdown' },
+    },
+    inputs: [port('item', JSON_SINGLE)],
+    outputs: [port('out', JSON_SINGLE)],
+    config: {},
+  };
+  const out: ArtifactNode = {
+    id: 'a-out',
+    nodeType: 'artifact',
+    label: 'out',
+    dataType: JSON_LIST,
+  };
+  return {
+    graphId: 'g-aggregate',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [source, step, out],
+    edges: [
+      {
+        id: 'e-src-light',
+        source: 'a-src',
+        target: 's-light',
+        direction: 'artifact_to_step',
+        slot: 'item',
+        kind: 'data',
+        fanout: 'element',
+      },
+      {
+        id: 'e-light-out',
+        source: 's-light',
+        target: 'a-out',
+        direction: 'step_to_artifact',
+        slot: 'out',
+        kind: 'data',
+      },
+    ],
+  };
+}
+
 interface Harness {
   dir: string;
   dataDir: string;
@@ -120,6 +175,7 @@ interface Harness {
 
 interface HarnessHooks {
   beforeRecordRunItem?: () => Promise<void>;
+  beforeRecordArtifact?: (artifact: ArtifactEnvelope) => Promise<void>;
 }
 
 async function createHarness(
@@ -214,6 +270,7 @@ async function createHarness(
     skillConfigDefaults: async () => new Map(),
     workbench: { async load() { return null; } },
     recordArtifact: async (artifact: ArtifactEnvelope) => {
+      if (hooks.beforeRecordArtifact !== undefined) await hooks.beforeRecordArtifact(artifact);
       recorded.push(artifact);
       await database.db
         .insert(artifactsTable)
@@ -312,9 +369,14 @@ function agenticApprovalGraph(): GraphIR {
 async function seedRun(
   h: Harness,
   runId: string,
-  options: { items?: Array<Record<string, unknown>>; agentic?: boolean } = {},
+  options: { items?: Array<Record<string, unknown>>; agentic?: boolean; aggregate?: boolean } = {},
 ): Promise<void> {
-  const graph = options.agentic === true ? agenticApprovalGraph() : approvalGraph();
+  const graph =
+    options.agentic === true
+      ? agenticApprovalGraph()
+      : options.aggregate === true
+        ? aggregateGraph()
+        : approvalGraph();
   const blackboard: BlackboardSnapshot = {
     version: 1,
     contentHash: 'bb',
@@ -381,6 +443,43 @@ async function seedRun(
       { elementId: 'item-a', inline: entries[0] },
       { elementId: 'item-b', inline: entries[1] },
     ],
+  });
+}
+
+async function seedPreapprovedAgenticRun(h: Harness, runId: string): Promise<void> {
+  await seedRun(h, runId, { agentic: true });
+  await h.database.db.insert(approvals).values({
+    runId,
+    nodeId: 'a-out',
+    itemKey: '',
+    attempt: 1,
+    decision: 'approve',
+    selectedBranchNodeId: null,
+    annotations: null,
+    revisionInstruction: null,
+    actorId: 'operator',
+    idempotencyKey: `ik-${runId}-preapproved`,
+  });
+  await h.database.db.insert(sandboxResults).values({
+    runId,
+    nodeId: 's-agent',
+    itemKey: '',
+    attempt: 1,
+    idempotencyKey: `${runId}:1`,
+    status: 'succeeded',
+    artifacts: [{
+      artifactId: `artifact-${runId}-a-out-1`,
+      runId,
+      nodeId: 'a-out',
+      attempt: 1,
+      inputHash: `sandbox-input-1`,
+      type: 'markdown',
+      summary: 'agent output',
+      storageUri: `sl://local/runs/${runId}/attempt-1.md`,
+      sizeBytes: 12,
+      origin: 'run',
+    }],
+    error: null,
   });
 }
 
@@ -731,5 +830,211 @@ describe('Issue #181 real run function with multi-item approval on local workflo
     }
   }, 30_000);
 
+
+  it('waits for an aggregate artifact write before stop returns', async () => {
+    let releaseAggregate!: () => void;
+    const aggregateGate = new Promise<void>((resolve) => {
+      releaseAggregate = resolve;
+    });
+    let aggregateStarted = false;
+    const h = await createHarness(undefined, {
+      beforeRecordArtifact: async (artifact) => {
+        if (artifact.artifactId.startsWith('aggregate:')) {
+          aggregateStarted = true;
+          await aggregateGate;
+        }
+      },
+    });
+    const originalInsert = h.database.db.insert.bind(h.database.db);
+    let insertCalls = 0;
+    h.database.db.insert = ((...args: Parameters<typeof originalInsert>) => {
+      insertCalls += 1;
+      return originalInsert(...args);
+    }) as typeof h.database.db.insert;
+    try {
+      const runId = `run-stop-aggregate-${randomUUID()}`;
+      await seedRun(h, runId, { aggregate: true });
+      await h.runtime.send({ name: RUN_REQUESTED_EVENT, data: { runId, workspaceId: WORKSPACE } });
+      await waitForValue(async () => (aggregateStarted ? true : null), 'aggregate artifact write blocked');
+
+      let stopSettled = false;
+      const stopPromise = h.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(stopSettled).toBe(false);
+      releaseAggregate();
+      await Promise.race([
+        stopPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stop did not settle after aggregate write')), 2_000)),
+      ]);
+      expect(stopSettled).toBe(true);
+      expect(h.recorded.some((artifact) => artifact.artifactId.startsWith('aggregate:'))).toBe(true);
+      const insertsAtStop = insertCalls;
+      const eventsAtStop = h.events.length;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(insertCalls).toBe(insertsAtStop);
+      expect(h.events.length).toBe(eventsAtStop);
+    } finally {
+      releaseAggregate();
+      h.database.db.insert = originalInsert;
+      await h.close().catch(() => undefined);
+    }
+  }, 30_000);
+
+  it('does not start the manual artifact read after stop wins at checkpoint replay', async () => {
+    const h = await createHarness();
+    let releaseReplay!: () => void;
+    const replayGate = new Promise<void>((resolve) => {
+      releaseReplay = resolve;
+    });
+    let approvalsSelects = 0;
+    let artifactsSelects = 0;
+    let replayBlocked = false;
+    const originalSelect = h.database.db.select.bind(h.database.db);
+    const wrapQuery = (query: unknown): unknown =>
+      new Proxy(query as object, {
+        get(target, property, receiver) {
+          if (property === 'then') {
+            return (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+              replayGate.then(() =>
+                (target as PromiseLike<unknown>).then(resolve, reject),
+              );
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function'
+            ? (...args: unknown[]) => wrapQuery((value as (...a: unknown[]) => unknown).apply(target, args))
+            : value;
+        },
+      });
+    h.database.db.select = ((...args: Parameters<typeof originalSelect>) => {
+      const query = originalSelect(...args);
+      return new Proxy(query, {
+        get(target, property, receiver) {
+          if (property === 'from') {
+            return (table: unknown) => {
+              const builder = (target.from as (value: unknown) => unknown)(table);
+              if (table === approvals) {
+                approvalsSelects += 1;
+                if (approvalsSelects === 2 && !replayBlocked) {
+                  replayBlocked = true;
+                  return wrapQuery(builder);
+                }
+              }
+              if (table === artifactsTable) artifactsSelects += 1;
+              return builder;
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }) as typeof h.database.db.select;
+    try {
+      const runId = `run-stop-replay-a-${randomUUID()}`;
+      await seedPreapprovedAgenticRun(h, runId);
+      await h.runtime.send({ name: RUN_REQUESTED_EVENT, data: { runId, workspaceId: WORKSPACE } });
+      await waitForValue(async () => (replayBlocked ? true : null), 'checkpoint replay read blocked');
+
+      artifactsSelects = 0;
+      let stopSettled = false;
+      const stopPromise = h.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(stopSettled).toBe(false);
+      releaseReplay();
+      await Promise.race([
+        stopPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stop did not settle after replay read')), 2_000)),
+      ]);
+      expect(stopSettled).toBe(true);
+      expect(artifactsSelects).toBe(0);
+    } finally {
+      releaseReplay();
+      h.database.db.select = originalSelect;
+      await h.close().catch(() => undefined);
+    }
+  }, 30_000);
+
+  it('waits for the manual artifact read already in flight at checkpoint replay', async () => {
+    const h = await createHarness();
+    let releaseArtifacts!: () => void;
+    const artifactsGate = new Promise<void>((resolve) => {
+      releaseArtifacts = resolve;
+    });
+    let approvalsSelects = 0;
+    let artifactsSelects = 0;
+    let armArtifacts = false;
+    let artifactsBlocked = false;
+    const originalSelect = h.database.db.select.bind(h.database.db);
+    const wrapQuery = (query: unknown): unknown =>
+      new Proxy(query as object, {
+        get(target, property, receiver) {
+          if (property === 'then') {
+            return (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+              artifactsGate.then(() =>
+                (target as PromiseLike<unknown>).then(resolve, reject),
+              );
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function'
+            ? (...args: unknown[]) => wrapQuery((value as (...a: unknown[]) => unknown).apply(target, args))
+            : value;
+        },
+      });
+    h.database.db.select = ((...args: Parameters<typeof originalSelect>) => {
+      const query = originalSelect(...args);
+      return new Proxy(query, {
+        get(target, property, receiver) {
+          if (property === 'from') {
+            return (table: unknown) => {
+              const builder = (target.from as (value: unknown) => unknown)(table);
+              if (table === approvals) {
+                approvalsSelects += 1;
+                if (approvalsSelects === 2) armArtifacts = true;
+              }
+              if (table === artifactsTable) {
+                artifactsSelects += 1;
+                if (armArtifacts && !artifactsBlocked) {
+                  artifactsBlocked = true;
+                  return wrapQuery(builder);
+                }
+              }
+              return builder;
+            };
+          }
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    }) as typeof h.database.db.select;
+    try {
+      const runId = `run-stop-replay-b-${randomUUID()}`;
+      await seedPreapprovedAgenticRun(h, runId);
+      await h.runtime.send({ name: RUN_REQUESTED_EVENT, data: { runId, workspaceId: WORKSPACE } });
+      await waitForValue(async () => (artifactsBlocked ? true : null), 'manual artifact read blocked');
+
+      let stopSettled = false;
+      const stopPromise = h.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(stopSettled).toBe(false);
+      releaseArtifacts();
+      await Promise.race([
+        stopPromise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('stop did not settle after artifact read')), 2_000)),
+      ]);
+      expect(stopSettled).toBe(true);
+      const selectsAtStop = artifactsSelects;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(artifactsSelects).toBe(selectsAtStop);
+    } finally {
+      releaseArtifacts();
+      h.database.db.select = originalSelect;
+      await h.close().catch(() => undefined);
+    }
+  }, 30_000);
 
 });
