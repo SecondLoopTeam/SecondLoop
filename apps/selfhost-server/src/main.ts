@@ -106,6 +106,8 @@ export async function createControlPlaneApp(
   options: {
     extensions?: ControlPlaneExtensions;
     getActualPort?: () => number;
+    /** Effective listen hostname resolved by `startControlPlaneServer` (desktop stays locked). */
+    hostname?: string;
   } = {},
 ): Promise<{
   app: Hono;
@@ -116,7 +118,9 @@ export async function createControlPlaneApp(
   const runFunction = createRunFunction(deps);
 
   const app = new Hono();
-  const loopbackMode = config.desktop !== undefined || isLoopbackBindHost(config.host);
+  const effectiveHostname =
+    config.desktop !== undefined ? '127.0.0.1' : (options.hostname ?? config.host);
+  const loopbackMode = config.desktop !== undefined || isLoopbackBindHost(effectiveHostname);
 
   if (loopbackMode) {
     // DNS-rebinding guard: every route (HTML shell, token injection, storage and API) only
@@ -133,10 +137,11 @@ export async function createControlPlaneApp(
       await next();
     });
     // Desktop / loopback deployments only accept their own exact origin on the actual bound
-    // port. Reject any other Origin (including localhost, IPv6 loopback, `null` and foreign
-    // ports) before the route handler, and attach `Vary: Origin` to every CORS response,
-    // including denials, so shared caches cannot mix allowed and denied variants.
-    app.use('/api/*', async (c, next) => {
+    // port. This runs globally (`*`), not just under `/api/*`, so the SPA shell/token
+    // injection, static assets and extension routes reject a foreign Origin before any
+    // handler runs. Attach `Vary: Origin` to every response, including denials, so shared
+    // caches cannot mix allowed and denied variants.
+    app.use('*', async (c, next) => {
       const origin = c.req.header('origin');
       const expectedOrigin = originForHostPort('127.0.0.1', getActualPort());
       if (origin !== undefined && origin !== expectedOrigin) {
@@ -225,7 +230,7 @@ export async function createControlPlaneApp(
     config,
     deps,
     getPort: () => getActualPort(),
-    getOrigin: () => originForHostPort(config.host ?? '127.0.0.1', getActualPort()),
+    getOrigin: () => originForHostPort(effectiveHostname ?? '127.0.0.1', getActualPort()),
   };
   // Reserved route mount points for the three independent Wave 1 extension groups; default
   // empty, and mounted before the SPA/static fallbacks so extension routes are reachable.
@@ -368,11 +373,6 @@ export async function startControlPlaneServer(
   const extensions = options.extensions ?? {};
   const hostname = resolveListenHostname(config, options.hostname);
   const requestedPort = config.port;
-  if (requestedPort === 0 && options.deps !== undefined) {
-    throw new Error(
-      'startControlPlaneServer cannot bind port 0 with pre-built dependencies; omit deps so URLs are derived from the actual bound port',
-    );
-  }
 
   let deps = options.deps;
   let ownsDeps = false;
@@ -380,26 +380,26 @@ export async function startControlPlaneServer(
   let server: ReturnType<typeof serve> | undefined;
   let app: Hono | undefined;
   let browserRoutes: ReturnType<typeof createBrowserRoutes> | undefined;
+  let ready = false;
 
-  // For an ephemeral port the listener must be held continuously: bind first with a deferred
-  // fetch handler, derive the real port, build deps/app against it, then resolve the handler.
-  let appReadyResolve:
-    | ((built: {
-        app: Hono;
-        browserRoutes: ReturnType<typeof createBrowserRoutes>;
-      }) => void)
-    | undefined;
-  let appReadyReject: ((error: unknown) => void) | undefined;
-  let appReadyPromise:
-    | Promise<{ app: Hono; browserRoutes: ReturnType<typeof createBrowserRoutes> }>
-    | undefined;
-  if (requestedPort === 0) {
-    appReadyPromise = new Promise((resolve, reject) => {
-      appReadyResolve = resolve;
-      appReadyReject = reject;
-    });
-    void appReadyPromise.catch(() => undefined);
-  }
+  // Every request accepts the listener only after dependencies, scheduler and all extension
+  // startup hooks have completed. During initialization the socket stays bound (needed for
+  // ephemeral port 0, where the actual port is known by listening) but answers 503 immediately
+  // instead of either queueing forever or exposing a half-started app.
+  const gatedFetch = async (request: Request): Promise<Response> => {
+    const activeApp = app;
+    if (!ready || activeApp === undefined) {
+      return new Response(JSON.stringify({ error: 'starting' }), {
+        status: 503,
+        headers: {
+          'content-type': 'application/json; charset=UTF-8',
+          vary: 'Origin',
+          'cache-control': 'no-store',
+        },
+      });
+    }
+    return await activeApp.fetch(request);
+  };
 
   const routeContext = (): ControlPlaneRouteContext => {
     if (deps === undefined) throw new Error('control plane dependencies are not initialized');
@@ -407,7 +407,7 @@ export async function startControlPlaneServer(
       config,
       deps,
       getPort: () => actualPort,
-      getOrigin: () => originForHostPort(config.host ?? '127.0.0.1', actualPort),
+      getOrigin: () => originForHostPort(hostname ?? config.host ?? '127.0.0.1', actualPort),
     };
   };
 
@@ -485,22 +485,22 @@ export async function startControlPlaneServer(
 
   try {
     if (requestedPort === 0) {
-      await listen(async (request) => {
-        if (appReadyPromise === undefined) throw new Error('control plane app is not ready');
-        const built = await appReadyPromise;
-        return await built.app.fetch(request);
-      });
+      // For an ephemeral port the listener is held continuously while we derive the real port
+      // and build dependencies/app against it (no probe-then-release TOCTOU). Pre-built deps
+      // (e.g. non-desktop SECONDLOOP_PORT=0 in main) remain supported and are reused here.
+      await listen(gatedFetch);
       applyActualPortToConfig(config, actualPort);
-
-      deps = await createDependencies(config, options.factories);
-      ownsDeps = true;
+      if (deps === undefined) {
+        deps = await createDependencies(config, options.factories);
+        ownsDeps = true;
+      }
       const built = await createControlPlaneApp(config, deps, {
         extensions,
         getActualPort: () => actualPort,
+        hostname,
       });
       app = built.app;
       browserRoutes = built.browserRoutes;
-      appReadyResolve?.(built);
     } else {
       if (deps === undefined) {
         deps = await createDependencies(config, options.factories);
@@ -509,10 +509,11 @@ export async function startControlPlaneServer(
       const built = await createControlPlaneApp(config, deps, {
         extensions,
         getActualPort: () => actualPort,
+        hostname,
       });
       app = built.app;
       browserRoutes = built.browserRoutes;
-      await listen(app.fetch);
+      await listen(gatedFetch);
       applyActualPortToConfig(config, actualPort);
     }
 
@@ -523,10 +524,6 @@ export async function startControlPlaneServer(
     const activeBrowserRoutes = browserRoutes;
     const activeServer = server as unknown as HttpServer;
 
-    // The Live View WebSocket shares the HTTP listener: its upgrade is consumed here only for
-    // `/api/browser/sessions/:id/cast`, everything else is left untouched.
-    activeBrowserRoutes.attachWebSocket(activeServer);
-
     await activeDeps.scheduler?.start();
 
     const context = routeContext();
@@ -535,6 +532,12 @@ export async function startControlPlaneServer(
         await hook(context);
       }
     }
+
+    // The Live View WebSocket shares the HTTP listener: its upgrade is consumed here only for
+    // `/api/browser/sessions/:id/cast`, everything else is left untouched. Attach it and open
+    // the readiness gate only after every startup hook has completed.
+    activeBrowserRoutes.attachWebSocket(activeServer);
+    ready = true;
 
     const address = activeServer.address();
     const boundHost =
@@ -568,7 +571,6 @@ export async function startControlPlaneServer(
       close,
     };
   } catch (error) {
-    appReadyReject?.(error);
     if (ownsDeps || server !== undefined) {
       await close().catch(() => undefined);
     }

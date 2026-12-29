@@ -20,6 +20,7 @@ import type { InteractionCardV1 } from '@secondloop/core';
 import {
   createDatabaseRuntime,
   createPgliteDatabaseRuntime,
+  createPostgresDatabaseRuntime,
   loadMigrationFiles,
   type DatabaseRuntime,
 } from '../src/db-runtime.js';
@@ -689,4 +690,42 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it('redacts database URL passwords from validation errors, stacks and causes', async () => {
+    const secret = 'super-secret-pw-999';
+    const assertSanitized = (error: unknown): void => {
+      expect(error).toBeInstanceOf(Error);
+      const err = error as Error & { cause?: unknown; input?: unknown };
+      expect(err.message).not.toContain(secret);
+      expect(err.stack ?? '').not.toContain(secret);
+      expect(JSON.stringify(err.cause ?? null)).not.toContain(secret);
+      expect(JSON.stringify(err.input ?? null)).not.toContain(secret);
+      // Raw URL parser TypeErrors carry `.input`; validation must not attach them as cause.
+      expect(err.cause).toBeUndefined();
+    };
+
+    const targets: Array<Parameters<typeof createDatabaseRuntime>[0]> = [
+      `postgres://user:${secret}@host:badport/db`,
+      { kind: 'postgres-js', url: `postgres://user:${secret}@host:badport/db` },
+      `mysql://user:${secret}@host/db`,
+      { kind: 'postgres-js', url: `mysql://user:${secret}@host/db` },
+    ];
+    for (const target of targets) {
+      let caught: unknown;
+      try {
+        await createDatabaseRuntime(target);
+      } catch (error) {
+        caught = error;
+      }
+      assertSanitized(caught);
+    }
+
+    let directCaught: unknown;
+    try {
+      createPostgresDatabaseRuntime(`postgres://user:${secret}@host:badport/db`);
+    } catch (error) {
+      directCaught = error;
+    }
+    assertSanitized(directCaught);
+  });
 });

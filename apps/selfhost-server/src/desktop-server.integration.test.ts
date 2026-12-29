@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decryptSecret, encryptSecret } from '@secondloop/adapters-selfhost';
 import { createDesktopConfig } from './desktop-config.js';
+import { createDependencies } from './deps.js';
+import type { ServerConfig } from './config.js';
 import { startControlPlaneServer } from './main.js';
 import { defaultSchedulerFactory } from './factories/scheduler.js';
 import { defaultSandboxFactory } from './factories/sandbox.js';
@@ -81,6 +83,7 @@ describe('desktop control plane integration', () => {
       join(webRoot, 'index.html'),
       '<html><head></head><body>desktop</body></html>',
     );
+    writeFileSync(join(webRoot, 'asset.txt'), 'static-ok');
 
     const config = await createDesktopConfig({
       dataDir,
@@ -246,10 +249,41 @@ describe('desktop control plane integration', () => {
       expect(varyIncludesOrigin(spoofedApi.headers)).toBe(true);
       expect(JSON.parse(spoofedApi.body)).toEqual({ error: 'forbidden_host' });
 
-      // Valid Host still serves the SPA shell with the token for the operator origin.
+      // Valid Host still serves the SPA shell with the token for the operator origin, and
+      // every loopback response (SPA, static, API) carries Vary: Origin.
       const shell = await rawHttp(started.port, '/');
       expect(shell.status).toBe(200);
       expect(shell.body).toContain('__SECONDLOOP_TOKEN__');
+      expect(varyIncludesOrigin(shell.headers)).toBe(true);
+
+      const ownOriginShell = await rawHttp(started.port, '/', {
+        headers: { Origin: ownOrigin },
+      });
+      expect(ownOriginShell.status).toBe(200);
+      expect(ownOriginShell.headers['access-control-allow-origin']).toBe(ownOrigin);
+      expect(ownOriginShell.headers['access-control-allow-credentials']).toBe('true');
+      expect(varyIncludesOrigin(ownOriginShell.headers)).toBe(true);
+
+      const evilOriginShell = await rawHttp(started.port, '/', {
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(evilOriginShell.status).toBe(403);
+      expect(evilOriginShell.headers['access-control-allow-origin']).toBeUndefined();
+      expect(varyIncludesOrigin(evilOriginShell.headers)).toBe(true);
+      expect(JSON.parse(evilOriginShell.body)).toEqual({ error: 'forbidden_origin' });
+
+      const normalAsset = await rawHttp(started.port, '/asset.txt');
+      expect(normalAsset.status).toBe(200);
+      expect(normalAsset.body).toBe('static-ok');
+      expect(varyIncludesOrigin(normalAsset.headers)).toBe(true);
+
+      const evilOriginAsset = await rawHttp(started.port, '/asset.txt', {
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(evilOriginAsset.status).toBe(403);
+      expect(evilOriginAsset.headers['access-control-allow-origin']).toBeUndefined();
+      expect(varyIncludesOrigin(evilOriginAsset.headers)).toBe(true);
+      expect(JSON.parse(evilOriginAsset.body)).toEqual({ error: 'forbidden_origin' });
     } finally {
       await started.close();
     }
@@ -275,5 +309,131 @@ describe('desktop control plane integration', () => {
     });
     expect(restarted.signingSecret).toBe(config.signingSecret);
     expect(decryptSecret(restarted.signingSecret, ciphertext)).toBe('persisted-provider-secret');
+  });
+
+  it('answers 503 immediately until all extension startup hooks complete', async () => {
+    const dataDir = tempDir('desktop-ready-');
+    const webRoot = join(dataDir, 'web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(
+      join(webRoot, 'index.html'),
+      '<html><head></head><body>desktop</body></html>',
+    );
+    const config = await createDesktopConfig({ dataDir, webRoot, port: 0 });
+
+    let releaseStartup!: () => void;
+    const startupGate = new Promise<void>((resolveGate) => {
+      releaseStartup = resolveGate;
+    });
+    let markEntered!: (port: number) => void;
+    const entered = new Promise<number>((resolveEntered) => {
+      markEntered = resolveEntered;
+    });
+
+    const startPromise = startControlPlaneServer({
+      config,
+      extensions: {
+        scheduler: {
+          startup: [
+            async (context) => {
+              markEntered(context.getPort());
+              await startupGate;
+            },
+          ],
+        },
+      },
+    });
+
+    let started: Awaited<ReturnType<typeof startControlPlaneServer>> | undefined;
+    try {
+      const port = await entered;
+      const duringRoot = await fetch(`http://127.0.0.1:${String(port)}/`);
+      expect(duringRoot.status).toBe(503);
+      expect(await duringRoot.json()).toEqual({ error: 'starting' });
+      expect(duringRoot.headers.get('cache-control')).toBe('no-store');
+      expect(varyIncludesOrigin({ vary: duringRoot.headers.get('vary') ?? undefined })).toBe(true);
+
+      const duringHealth = await fetch(`http://127.0.0.1:${String(port)}/healthz`);
+      expect(duringHealth.status).toBe(503);
+
+      releaseStartup();
+      started = await startPromise;
+      expect(started.port).toBe(port);
+      const afterHealth = await fetch(`${started.url}/healthz`);
+      expect(afterHealth.status).toBe(200);
+      const afterShell = await fetch(`${started.url}/`);
+      expect(afterShell.status).toBe(200);
+      expect(varyIncludesOrigin({ vary: afterShell.headers.get('vary') ?? undefined })).toBe(true);
+    } catch (error) {
+      releaseStartup();
+      await startPromise.catch(() => undefined);
+      throw error;
+    } finally {
+      if (started !== undefined) await started.close();
+    }
+  });
+
+  it('starts non-desktop port 0 with pre-built deps (SECONDLOOP_PORT=0 regression)', async () => {
+    const dataDir = tempDir('desktop-prebuilt-port0-');
+    const webRoot = join(dataDir, 'web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, 'index.html'), '<html><body>desktop</body></html>');
+    const config: ServerConfig = await createDesktopConfig({ dataDir, webRoot, port: 0 });
+    const deps = await createDependencies(config);
+    delete config.desktop;
+    delete config.host;
+    config.modules = undefined;
+
+    let started: Awaited<ReturnType<typeof startControlPlaneServer>> | undefined;
+    try {
+      started = await startControlPlaneServer({ config, deps });
+      expect(started.port).toBeGreaterThan(0);
+      expect(config.port).toBe(started.port);
+      expect(config.publicBaseUrl).toBe(`http://127.0.0.1:${String(started.port)}`);
+      const health = await fetch(`http://127.0.0.1:${String(started.port)}/healthz`);
+      expect(health.status).toBe(200);
+      expect(await health.json()).toEqual({ ok: true });
+    } finally {
+      if (started !== undefined) await started.close();
+      else await deps.close();
+    }
+  });
+
+  it('honors options.hostname in non-desktop mode and keeps desktop bind locked to loopback', async () => {
+    const lockedDir = tempDir('desktop-host-locked-');
+    const lockedConfig = await createDesktopConfig({ dataDir: lockedDir, port: 0 });
+    await expect(
+      startControlPlaneServer({ config: lockedConfig, hostname: '0.0.0.0' }),
+    ).rejects.toThrow(/desktop mode must bind 127\.0\.0\.1/u);
+
+    const dataDir = tempDir('desktop-host-override-');
+    const webRoot = join(dataDir, 'web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, 'index.html'), '<html><body>desktop</body></html>');
+    const config: ServerConfig = await createDesktopConfig({ dataDir, webRoot, port: 0 });
+    const deps = await createDependencies(config);
+    delete config.desktop;
+    config.host = '0.0.0.0';
+    config.modules = undefined;
+
+    let started: Awaited<ReturnType<typeof startControlPlaneServer>> | undefined;
+    try {
+      started = await startControlPlaneServer({ config, deps, hostname: '127.0.0.1' });
+      expect(started.host).toBe('127.0.0.1');
+      expect(started.port).toBeGreaterThan(0);
+      const health = await fetch(`${started.url}/healthz`);
+      expect(health.status).toBe(200);
+      // Effective listen hostname is loopback, so strict global Origin hardening is active
+      // even though config.host was 0.0.0.0.
+      const rejectedRoot = await rawHttp(started.port, '/', {
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(rejectedRoot.status).toBe(403);
+      expect(varyIncludesOrigin(rejectedRoot.headers)).toBe(true);
+      expect(JSON.parse(rejectedRoot.body)).toEqual({ error: 'forbidden_origin' });
+    } finally {
+      if (started !== undefined) await started.close();
+      else await deps.close();
+    }
   });
 });

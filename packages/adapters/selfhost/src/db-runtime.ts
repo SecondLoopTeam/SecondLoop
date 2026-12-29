@@ -206,10 +206,38 @@ async function runMigrations(
   });
 }
 
+/**
+ * Validate PostgreSQL URLs without ever echoing the raw URL or attaching a parser error as
+ * `cause`: Node's URL TypeError carries `.input` (and potentially the userinfo password), and
+ * startup/shutdown logging serialises causes. Only safe, fixed diagnostics leave this function.
+ */
+function parsePostgresUrl(raw: string): URL {
+  if (typeof raw !== 'string' || !/^postgres(?:ql)?:\/\//u.test(raw)) {
+    throw new Error('postgres-js runtime requires a postgres:// or postgresql:// url');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error('invalid postgres database url (malformed format or invalid port)');
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error('unsupported database target protocol (expected postgres:// or postgresql://)');
+  }
+  return parsed;
+}
+
+/** Extract only an RFC-3986 scheme label; never include userinfo/path/query in diagnostics. */
+function safeSchemeLabel(raw: string): string | undefined {
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/u.exec(raw);
+  return match?.[1]?.toLowerCase();
+}
+
 function createPostgresRuntime(
   databaseUrl: string,
   options: PostgresRuntimeOptions = {},
 ): DatabaseRuntime {
+  parsePostgresUrl(databaseUrl);
   const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
   const client = postgres(databaseUrl, {
     // Same pool shape as the legacy createDatabase: few concurrent statements on a
@@ -495,6 +523,9 @@ export async function createPgliteDatabaseRuntime(
  * / `postgresql://` URL selects postgres-js. Unknown URL schemes fail closed instead of being
  * misinterpreted as a PGlite directory name. The string form stays additive so existing
  * callers of `createDatabase` keep their synchronous signature.
+ *
+ * URL validation errors deliberately carry no raw URL, no userinfo and no parser cause so a
+ * startup runner logging the error cannot leak database passwords.
  */
 export async function createDatabaseRuntime(
   target: DatabaseRuntimeTarget,
@@ -502,21 +533,7 @@ export async function createDatabaseRuntime(
 ): Promise<DatabaseRuntime> {
   if (typeof target === 'object' && target !== null) {
     if (target.kind === 'postgres-js') {
-      if (
-        typeof target.url !== 'string' ||
-        !/^postgres(?:ql)?:\/\//u.test(target.url)
-      ) {
-        throw new Error('postgres-js runtime requires a postgres:// or postgresql:// url');
-      }
-      let parsed: URL;
-      try {
-        parsed = new URL(target.url);
-      } catch (error) {
-        throw new Error(`invalid postgres database url: ${target.url}`, { cause: error });
-      }
-      if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-        throw new Error(`unsupported database target protocol: ${parsed.protocol}`);
-      }
+      parsePostgresUrl(target.url);
       const migrationsDir = target.migrationsDir ?? options.migrationsDir;
       return createPostgresDatabaseRuntime(
         target.url,
@@ -542,15 +559,7 @@ export async function createDatabaseRuntime(
   }
 
   if (target.startsWith('postgres://') || target.startsWith('postgresql://')) {
-    let parsed: URL;
-    try {
-      parsed = new URL(target);
-    } catch (error) {
-      throw new Error(`invalid postgres database url: ${target}`, { cause: error });
-    }
-    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-      throw new Error(`unsupported database target protocol: ${parsed.protocol}`);
-    }
+    parsePostgresUrl(target);
     return createPostgresDatabaseRuntime(target, options);
   }
 
@@ -572,7 +581,12 @@ export async function createDatabaseRuntime(
   const hasUrlScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(target);
   const hasOpaqueScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(target);
   if (hasUrlScheme || (hasOpaqueScheme && !looksLikeWindowsDrivePath)) {
-    throw new Error(`unsupported database target protocol: ${target}`);
+    const scheme = safeSchemeLabel(target);
+    throw new Error(
+      scheme === undefined
+        ? 'unsupported database target protocol'
+        : `unsupported database target protocol: ${scheme}`,
+    );
   }
 
   return await createPgliteDatabaseRuntime({

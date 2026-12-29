@@ -161,8 +161,9 @@ function openSecretReadFd(keyPath: string): number {
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw notRegularFileError(keyPath);
     if (isPosix()) {
-      // Tighten a loose mode through the already-opened descriptor; a symlink swap cannot
-      // redirect this to another file. If permissions still expose group/other bits, fail.
+      // Self-heal a loose mode only after lstat rejected symlinks, open used O_NOFOLLOW, and
+      // fstat confirmed this descriptor is a regular file. fchmod operates on that verified
+      // descriptor, so a path swap cannot redirect the chmod to a different target.
       fchmodSync(fd, 0o600);
       const mode = fstatSync(fd).mode & 0o777;
       if ((mode & 0o077) !== 0) {
@@ -173,7 +174,14 @@ function openSecretReadFd(keyPath: string): number {
     }
     return fd;
   } catch (error) {
-    closeSync(fd);
+    try {
+      closeSync(fd);
+    } catch (closeError) {
+      throw new AggregateError(
+        [error, closeError],
+        'failed to validate secret key file descriptor and close it',
+      );
+    }
     throw error;
   }
 }
@@ -208,8 +216,13 @@ function createTempSecretFile(keyPath: string, secret: string): string {
   mkdirSync(dirname(keyPath), { recursive: true });
   const tempPath = `${keyPath}.${String(process.pid)}.${randomBytes(6).toString('hex')}.tmp`;
   let fd: number | undefined;
+  let ownsTempFile = false;
   try {
     fd = openSync(tempPath, 'wx', 0o600);
+    // Only after this exclusive create succeeded do we own `tempPath` and may remove it on
+    // failure. If openSync itself fails (EEXIST/EACCES/...), the path belongs to someone else
+    // or never existed, so it must never be unlinked.
+    ownsTempFile = true;
     writeFileSync(fd, secret, 'utf8');
     fsyncSync(fd);
     if (isPosix()) fchmodSync(fd, 0o600);
@@ -221,27 +234,38 @@ function createTempSecretFile(keyPath: string, secret: string): string {
     }
     return tempPath;
   } catch (error) {
+    const cleanupErrors: unknown[] = [];
     if (fd !== undefined) {
       try {
         closeSync(fd);
-      } catch {
-        // best effort
+      } catch (closeError) {
+        cleanupErrors.push(closeError);
       }
     }
-    try {
-      unlinkSync(tempPath);
-    } catch {
-      // temp may not exist
+    if (ownsTempFile) {
+      try {
+        removeOwnedTempFile(tempPath);
+      } catch (unlinkError) {
+        cleanupErrors.push(unlinkError);
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...cleanupErrors],
+        `failed to create temporary secret key file and clean up: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
     throw error;
   }
 }
 
-function discardTempFile(tempPath: string): void {
+/** Remove a temp path this process exclusively created; only ENOENT is ignored. */
+function removeOwnedTempFile(tempPath: string): void {
   try {
     unlinkSync(tempPath);
-  } catch {
-    // best effort
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw error;
   }
 }
 
@@ -261,7 +285,7 @@ function writeSecretExclusive(keyPath: string, secret: string): 'created' | 'exi
       );
     }
   } finally {
-    discardTempFile(tempPath);
+    removeOwnedTempFile(tempPath);
   }
 }
 
@@ -272,7 +296,7 @@ function writeSecretOverwrite(keyPath: string, secret: string): void {
   try {
     renameSync(tempPath, keyPath);
   } finally {
-    discardTempFile(tempPath);
+    removeOwnedTempFile(tempPath);
   }
   verifyPublishedPermissions(keyPath);
 }
