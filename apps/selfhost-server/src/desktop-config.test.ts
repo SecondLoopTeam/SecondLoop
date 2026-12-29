@@ -121,7 +121,7 @@ describe('desktop config', () => {
     expect(config.inngest.serveUrl).toBe('http://127.0.0.1:0/inngest');
     expect(config.desktop?.autoMigrate).toBe(true);
     expect(config.desktop?.migrationsDir).toBeUndefined();
-    expect(config.modules?.scheduler?.adapter).toBe('inngest');
+    expect(config.modules?.scheduler?.adapter).toBe('local');
     expect(config.modules?.sandbox?.adapter).toBe('local-process');
     expect(config.modules?.browser?.adapter).toBe('docker');
     if (process.platform !== 'win32') {

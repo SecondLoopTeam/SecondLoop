@@ -125,6 +125,11 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       'skill_version_samples',
       'browser_antibot_settings',
       'step_edit_events',
+      'workflow_events',
+      'workflow_runs',
+      'workflow_steps',
+      'workflow_waits',
+      'workflow_cron_ticks',
     ]) {
       expect(tableNames.has(expected), `table ${expected} should exist`).toBe(true);
     }
@@ -145,6 +150,13 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       'agent_interaction_cards_live_key_idx',
       'sandbox_results_attempt_idx',
       'step_edit_tasks_active_node_idx',
+      'workflow_events_name_ts_idx',
+      'workflow_events_undispatched_ts_idx',
+      'workflow_runs_status_next_idx',
+      'workflow_runs_fn_concurrency_idx',
+      'workflow_runs_fn_trigger_event_idx',
+      'workflow_waits_status_event_idx',
+      'workflow_waits_status_expires_idx',
     ]) {
       expect(indexNames.has(expected), `index ${expected} should exist`).toBe(true);
     }

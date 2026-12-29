@@ -246,14 +246,18 @@ export async function createControlPlaneApp(
   // SDK derives the origin from the incoming register request's Host header, which in a
   // containerised stack is `localhost:3080` from Inngest's point of view — every step then
   // fails with "connection refused" while the event still looks delivered).
-  await deps.scheduler?.mountRoutes(app, {
-    functions: [runFunction, createSkillEvolveFunction(deps)].concat(
-      createSkillTrialDeadlineFunction(deps) as unknown as ReturnType<
-        typeof createSkillEvolveFunction
-      >,
-    ),
+  const workflowFunctions = [
+    runFunction,
+    createSkillEvolveFunction(deps),
+    createSkillTrialDeadlineFunction(deps),
+  ] as unknown as Parameters<NonNullable<typeof deps.scheduler>['runtime']['registerServe']>[0]['functions'];
+  const schedulerRegistration = {
+    functions: workflowFunctions,
     serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
-  });
+  };
+  if (deps.scheduler !== undefined) {
+    await deps.scheduler.mountRoutes(app, schedulerRegistration as never);
+  }
 
   // Signed storage URLs: the canvas loads artifacts straight from here, so this must be
   // served before the SPA fallback or every image would return index.html.

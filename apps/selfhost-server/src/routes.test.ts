@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
 import { GraphInterpreter } from '@secondloop/core';
 import type {
   ArtifactEnvelope,
@@ -29,7 +30,10 @@ import {
   runItems,
   runNodeAutoRelease,
   runs,
+  workflowRuns,
+  workflowWaits,
 } from '@secondloop/db/schema';
+import { createPgliteDatabaseRuntime } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
 import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
 
@@ -902,6 +906,7 @@ describe('GET /runs/:runId run-data derivations', () => {
   function chainFor(rows: unknown[]) {
     const chain = {
       from: () => chain,
+      innerJoin: () => chain,
       where: () => chain,
       orderBy: () => chain,
       limit: () => Promise.resolve(rows),
@@ -1614,6 +1619,7 @@ describe('run status across the history list and the detail view', () => {
   function chainFor(rows: unknown[]) {
     const chain = {
       from: () => chain,
+      innerJoin: () => chain,
       where: () => chain,
       orderBy: () => chain,
       limit: () => chain,
@@ -5921,4 +5927,162 @@ describe('GET /runs/:runId/nodes/:nodeId/items — browser queue state derivatio
     }
   });
 });
+});
+
+
+describe('GET /runs stale queued guard with workflow waits', () => {
+  it('atomically preserves waiting, matched/pending, running and concurrent terminal runs while failing unattached stale queued runs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sl-runs-guard-'));
+    const database = await createPgliteDatabaseRuntime({ dataDir: dir });
+    await database.connect();
+    await database.migrate();
+    try {
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      const snapshot = {
+        graphId: 'g-1',
+        version: 1,
+        blackboardSchemaVersion: 1,
+        nodes: [],
+        edges: [],
+      };
+      const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+      await database.db.insert(runs).values([
+        {
+          id: 'blocked-waiting',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'blocked-matched-pending',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'blocked-running',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'stale-run',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+        {
+          id: 'concurrent-aborted',
+          workspaceId: 'ws-test',
+          graphId: 'g-1',
+          graphVersion: 1,
+          graphSnapshot: snapshot,
+          blackboardSnapshot: blackboard,
+          status: 'queued',
+          createdAt: old,
+          updatedAt: old,
+        },
+      ]);
+      await database.db.insert(workflowRuns).values([
+        {
+          id: 'wf-waiting',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-waiting' },
+          status: 'waiting',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 'wf-matched-pending',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-matched-pending' },
+          status: 'pending',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 'wf-running',
+          functionId: 'run-fn',
+          triggerEventName: 'secondloop/run.requested',
+          eventData: { runId: 'blocked-running' },
+          status: 'running',
+          nextRunAt: new Date(),
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]);
+      await database.db.insert(workflowWaits).values([
+        {
+          runId: 'wf-waiting',
+          stepId: 'approval',
+          eventName: 'secondloop/approval.submitted',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          status: 'waiting',
+          createdAt: new Date(),
+        },
+        {
+          runId: 'wf-matched-pending',
+          stepId: 'approval',
+          eventName: 'secondloop/approval.submitted',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          status: 'matched',
+          matchedEventId: 'evt-approval',
+          matchedEvent: { name: 'secondloop/approval.submitted', data: {} },
+          createdAt: new Date(),
+        },
+      ]);
+      const deps = {
+        config: { workspaceId: 'ws-test', signingSecret: 'secret' },
+        db: database.db,
+        auth: { verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-test', role: 'owner' }) },
+        eventBus: { replayAfterSeq: async () => [] },
+        workflows: { latest: async () => ({ graphId: 'g-1' }) },
+      } as unknown as Dependencies;
+      const app = createApiRoutes(deps);
+
+      // Race an abort write against the GET guard; whichever transaction runs first, the
+      // terminal aborted state must survive.
+      const guardPromise = app.request(new Request('http://127.0.0.1/runs?graphId=g-1&limit=10'));
+      const abortPromise = database.db
+        .update(runs)
+        .set({ status: 'aborted', updatedAt: new Date() })
+        .where(eq(runs.id, 'concurrent-aborted'));
+      const [response] = await Promise.all([guardPromise, abortPromise]);
+      expect(response.status).toBe(200);
+      const rows = await database.db.select().from(runs);
+      const byId = new Map(rows.map((row) => [row.id, row.status]));
+      expect(byId.get('blocked-waiting')).toBe('queued');
+      expect(byId.get('blocked-matched-pending')).toBe('queued');
+      expect(byId.get('blocked-running')).toBe('queued');
+      expect(byId.get('concurrent-aborted')).toBe('aborted');
+      expect(byId.get('stale-run')).toBe('failed');
+    } finally {
+      await database.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 30_000);
 });

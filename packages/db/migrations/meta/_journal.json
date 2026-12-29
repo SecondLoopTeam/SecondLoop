@@ -239,6 +239,13 @@
 			"when": 1796321600000,
 			"tag": "0033_browser_max_concurrency",
 			"breakpoints": true
+		},
+		{
+			"idx": 34,
+			"version": "7",
+			"when": 1796325200000,
+			"tag": "0034_local_workflow_runtime",
+			"breakpoints": true
 		}
 	]
 }

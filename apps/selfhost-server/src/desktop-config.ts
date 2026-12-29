@@ -153,7 +153,7 @@ export async function createDesktopConfig(
   const signingSecret = rootSecret.secret;
 
   const modules: DeploymentModulesConfig = {
-    scheduler: { adapter: 'inngest', ...options.modules?.scheduler },
+    scheduler: { adapter: 'local', ...options.modules?.scheduler },
     // Desktop runs skills as a child of the control plane: no Docker daemon is assumed.
     sandbox: { adapter: 'local-process', ...options.modules?.sandbox },
     browser: { adapter: 'docker', ...options.modules?.browser },

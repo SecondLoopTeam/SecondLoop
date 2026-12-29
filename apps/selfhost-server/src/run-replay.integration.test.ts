@@ -255,7 +255,7 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
   let handlerRef: ((args: { event: { name: string; data: unknown }; step: unknown }) => Promise<unknown>) | undefined;
   const durableRunner: SelfhostDurableRunner = createSelfhostDurableRunner({
     db: db as never,
-    inngest: inngest as never,
+    eventSink: { send: async (event) => await inngest.send(event as never) },
   });
   // A real local object store: run-function's list hydration reads a genuine file from it
   // (no stub hydrator), which is what these integration tests exercise.
@@ -285,6 +285,26 @@ function makeHarness(db: PgDatabase<any>, sqlClient: SqlClient) {
       },
     },
     inngest,
+    scheduler: {
+      kind: 'test',
+      runtime: {
+        kind: 'local',
+        defineFunction: (_config: unknown, handler: unknown) => {
+          handlerRef = handler as typeof handlerRef;
+          return { id: 'run', config: _config, handler };
+        },
+        send: async (event: unknown) => {
+          sentEvents.push(event as SentEvent);
+          return { ids: ['evt'] };
+        },
+        start: async () => {},
+        stop: async () => {},
+        registerServe: () => () => new Response('{}'),
+      },
+      mountRoutes: () => {},
+      start: () => {},
+      stop: () => {},
+    },
     durableRunner,
     skillConfigDefaults: async () => new Map(),
     recordArtifact: async (artifact: ArtifactEnvelope) => {
@@ -589,6 +609,44 @@ describe('mounted-MCP skill cache policy (Issue #93 1A)', () => {
 
 /* ------------------------------------------------ list artifact hydration wiring (real storage) */
 
+function parallelMcpAndSandboxGraph(): GraphIR {
+  const artifact = (id: string): ArtifactNode => ({
+    id, nodeType: 'artifact', label: id, dataType: { ...MD },
+  });
+  const mcp: StepNode = {
+    id: 's-mcp',
+    nodeType: 'step',
+    label: 'mcp',
+    kind: 'mcp',
+    executionTier: 'fast',
+    mcp: { serverId: 'srv-a', toolName: 'do-work', arguments: {} },
+    inputs: [port('input')],
+    outputs: [port('output')],
+    config: {},
+    budget: { maxTokens: 128 },
+  };
+  const sandbox = skillStep('s-sandbox');
+  return {
+    graphId: 'graph-parallel-mcp-sandbox',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      artifact('a-in-mcp'),
+      mcp,
+      artifact('a-out-mcp'),
+      artifact('a-in-sandbox'),
+      sandbox,
+      artifact('a-out-sandbox'),
+    ],
+    edges: [
+      into('e-mcp-in', 'a-in-mcp', 's-mcp'),
+      produced('e-mcp-out', 's-mcp', 'a-out-mcp'),
+      into('e-sandbox-in', 'a-in-sandbox', 's-sandbox'),
+      produced('e-sandbox-out', 's-sandbox', 'a-out-sandbox'),
+    ],
+  };
+}
+
 function listFanGraph(): GraphIR {
   const list: DataTypeSpec = {
     media: 'json',
@@ -645,6 +703,81 @@ function findSandboxResultEvent(
 }
 
 describe('list artifact hydration wiring (real LocalStorage)', () => {
+  it('memoizes a slow MCP branch recorded after a sibling sandbox branch suspends', async () => {
+    await withDb(async (db, sqlClient) => {
+      const runId = `run-parallel-mcp-${randomUUID()}`;
+      const graph = parallelMcpAndSandboxGraph();
+      await insertRun(sqlClient, runId, graph);
+      await sqlClient`
+        INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes)
+        VALUES
+          (${`in-mcp-${runId}`}, 'ws-replay', ${runId}, 'a-in-mcp', 1, ${`in-mcp-hash-${runId}`}, 'text', 'mcp input', 'sl://in/mcp', 1),
+          (${`in-sandbox-${runId}`}, 'ws-replay', ${runId}, 'a-in-sandbox', 1, ${`in-sandbox-hash-${runId}`}, 'text', 'sandbox input', 'sl://in/sandbox', 1)`;
+      const h = makeHarness(db, sqlClient);
+      let releaseMcp!: () => void;
+      const mcpGate = new Promise<void>((resolve) => {
+        releaseMcp = resolve;
+      });
+      let mcpStarted = false;
+      let mcpCalls = 0;
+      (h.deps as unknown as { mcpExecution: unknown }).mcpExecution = {
+        async call() {
+          mcpCalls += 1;
+          mcpStarted = true;
+          await mcpGate;
+          return { content: [{ type: 'text', text: 'mcp output' }], isError: false };
+        },
+      };
+      const driver = new DurableStepDriver();
+      const trigger = { name: 'secondloop/run.requested', data: { runId, workspaceId: 'ws-replay' } };
+      const inflight = driver.invoke(h.handler, trigger);
+      const startedAt = Date.now();
+      while (!mcpStarted) {
+        if (Date.now() - startedAt > 5_000) throw new Error('MCP branch never started');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(await inflight).toBe('suspended');
+      releaseMcp();
+      const mcpArtifact = await (async () => {
+        const end = Date.now() + 5_000;
+        while (Date.now() < end) {
+          const found = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-out-mcp');
+          if (found !== undefined) return found;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error('MCP artifact was not recorded');
+      })();
+      expect(mcpArtifact.summary).toBe('mcp output');
+
+      await h.durableRunner.runner.sendSandboxResult({
+        runId,
+        nodeId: 's-sandbox',
+        attempt: 1,
+        idempotencyKey: `sandbox-result:${runId}:s-sandbox:1`,
+        status: 'succeeded',
+        artifacts: [{
+          artifactId: `artifact-${runId}-sandbox`,
+          runId,
+          nodeId: 'a-out-sandbox',
+          attempt: 1,
+          inputHash: 'pending',
+          type: 'markdown',
+          summary: 'sandbox output',
+          storageUri: `sl://local/runs/${runId}/sandbox.md`,
+          sizeBytes: 4,
+        }],
+        usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+      });
+      driver.delivered.push({
+        name: 'secondloop/sandbox.result',
+        data: findSandboxResultEvent(h, runId, 's-sandbox').data,
+      });
+      expect(await driver.invoke(h.handler, trigger)).toBe('completed');
+      expect(mcpCalls).toBe(1);
+      expect(h.recordedArtifacts.filter((artifact) => artifact.nodeId === 'a-out-mcp')).toHaveLength(1);
+    });
+  }, 30_000);
+
   it('hydrates a sandbox list producer from the real file and fans out exactly one trial item', async () => {
     await withDb(async (db, sqlClient) => {
       const runId = `run-list-${randomUUID()}`;
@@ -711,4 +844,131 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
       expect(await runStatus(sqlClient, runId)).toBe('succeeded');
     });
   });
+  it('applies a seeded revision instruction once on an item-aware graph', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = listFanGraph();
+      let capturedSeedInstructionArrays: string[][] = [];
+      const runWith = async (
+        suffix: string,
+        revisionInstruction?: string,
+      ): Promise<{ inputHash: string; instructionArrays: string[][] }> => {
+        const runId = `run-seeded-revision-${suffix}-${randomUUID()}`;
+        capturedSeedInstructionArrays = [];
+        const h = makeHarness(db, sqlClient);
+        const blackboard: BlackboardSnapshot = {
+          version: 1,
+          contentHash: 'h',
+          entries: {},
+          assetUris: {},
+        };
+        const seedBytes = Buffer.from('source topic', 'utf8');
+        const seedUri = await h.storage.putObject(
+          `runs/${runId}/topic.txt`,
+          seedBytes.buffer.slice(seedBytes.byteOffset, seedBytes.byteOffset + seedBytes.byteLength),
+          'text/plain',
+        );
+        await sqlClient`
+          INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes)
+          VALUES (${`seed-${runId}`}, 'ws-replay', ${runId}, 'a-topic', 1, ${'seed-hash-fixed'}, 'text', 'topic', ${seedUri}, ${seedBytes.length})`;
+        await sqlClient`
+          INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, start_node_ids, status)
+          VALUES (${runId}, 'ws-replay', ${graph.graphId}, ${graph.version},
+            ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb,
+            ${JSON.stringify(['s-collect'])}::jsonb, 'queued')`;
+        const driver = new DurableStepDriver();
+        const trigger = {
+          name: 'secondloop/run.requested',
+          data: {
+            runId,
+            workspaceId: 'ws-replay',
+            ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+          },
+        };
+        expect(await driver.invoke(h.handler, trigger)).toBe('suspended');
+        expect(h.dispatches.filter((dispatch) => dispatch.nodeId === 's-collect')).toEqual([
+          { nodeId: 's-collect', attempt: 1 },
+        ]);
+        const listBytes = Buffer.from('[]', 'utf8');
+        const listUri = await h.storage.putObject(
+          `runs/${runId}/videos.json`,
+          listBytes.buffer.slice(listBytes.byteOffset, listBytes.byteOffset + listBytes.byteLength),
+          'application/json',
+        );
+        await h.durableRunner.runner.sendSandboxResult({
+          runId,
+          nodeId: 's-collect',
+          attempt: 1,
+          idempotencyKey: `sandbox-result:${runId}:s-collect:1`,
+          status: 'succeeded',
+          artifacts: [
+            {
+              artifactId: `artifact-${runId}-videos`,
+              runId,
+              nodeId: 'a-videos',
+              attempt: 1,
+              inputHash: 'pending',
+              type: 'json',
+              summary: 'videos.json',
+              storageUri: listUri,
+              sizeBytes: listBytes.length,
+            },
+          ],
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+        });
+        driver.delivered.push({
+          name: 'secondloop/sandbox.result',
+          data: findSandboxResultEvent(h, runId, 's-collect').data,
+        });
+        await driver.invoke(h.handler, trigger);
+        const videos = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-videos');
+        if (videos === undefined) throw new Error('a-videos was not recorded');
+        const inputHash = videos.inputHash;
+        await sqlClient`DELETE FROM artifacts WHERE workspace_id = 'ws-replay'`;
+        return { inputHash, instructionArrays: capturedSeedInstructionArrays.slice() };
+      };
+
+      // The same upstream seed must hash identically across runs: the only thing that may
+      // change the seeded step is the instruction, folded exactly once. A missing fold makes
+      // the revised hash equal the plain one; the old fixture changed the seed per run, so it
+      // passed even when the fold was lost.
+      const originalMapGet = Map.prototype.get;
+      Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
+        const value = originalMapGet.call(this, key);
+        if (
+          key === 's-collect' &&
+          Array.isArray(value) &&
+          value.includes('seed revision note')
+        ) {
+          capturedSeedInstructionArrays.push(value.map((entry) => String(entry)));
+        }
+        return value;
+      };
+      try {
+        const plainA = await runWith('plain-a');
+        const plainB = await runWith('plain-b');
+        const revisedA = await runWith('revised-a', 'seed revision note');
+        const revisedB = await runWith('revised-b', 'seed revision note');
+        expect(plainB.inputHash).toBe(plainA.inputHash);
+        expect(revisedB.inputHash).toBe(revisedA.inputHash);
+        expect(revisedA.inputHash).not.toBe(plainA.inputHash);
+        expect(plainA.instructionArrays).toEqual([]);
+        expect(plainB.instructionArrays.every((array) => array.length === 0)).toBe(true);
+        expect(revisedA.instructionArrays.length).toBeGreaterThan(0);
+        expect(revisedB.instructionArrays.length).toBeGreaterThan(0);
+        expect(
+          revisedA.instructionArrays.every(
+            (array) => array.length === 1 && array[0] === 'seed revision note',
+          ),
+        ).toBe(true);
+        expect(
+          revisedB.instructionArrays.every(
+            (array) => array.length === 1 && array[0] === 'seed revision note',
+          ),
+        ).toBe(true);
+      } finally {
+        Map.prototype.get = originalMapGet;
+      }
+    });
+  }, 30_000);
+
 });

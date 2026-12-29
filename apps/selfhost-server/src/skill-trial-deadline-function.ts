@@ -1,4 +1,5 @@
 import type { Dependencies } from './deps.js';
+import { defineDepsWorkflowFunction } from './factories/scheduler.js';
 import {
   reconcileActiveTrials,
   reconcileTrialProgress,
@@ -15,7 +16,8 @@ import {
 export const SKILL_TRIAL_DEADLINE_EVENT = 'secondloop/skill.trial.deadline';
 
 export function createSkillTrialDeadlineFunction(deps: Dependencies) {
-  return deps.inngest.createFunction(
+  return defineDepsWorkflowFunction(
+    deps,
     {
       id: 'skill-trial-deadline',
       concurrency: { limit: 1, key: '"skill-trial-deadline"' },
@@ -32,8 +34,7 @@ export function createSkillTrialDeadlineFunction(deps: Dependencies) {
         }
         return await fn();
       };
-      try {
-        return await runStep(async () => {
+      return await runStep(async () => {
           const rawTrialId = event?.data?.trialId;
           const trialId =
             typeof rawTrialId === 'string' && rawTrialId !== '' ? rawTrialId : undefined;
@@ -53,15 +54,6 @@ export function createSkillTrialDeadlineFunction(deps: Dependencies) {
             updated: result.updated,
           };
         });
-      } catch (error) {
-        console.error(
-          `[skill-trial-deadline] failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return {
-          status: 'failed',
-          message: error instanceof Error ? error.message : String(error),
-        };
-      }
     },
   );
 }

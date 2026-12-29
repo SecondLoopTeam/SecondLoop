@@ -105,7 +105,7 @@ function harness(options: { baseSnapshot?: RunMcpSnapshotV1; skillTools?: Array<
 
   const runner = createSelfhostDurableRunner({
     db,
-    inngest: { send } as unknown as Inngest,
+    eventSink: { send: async () => await send() },
     mcpStore: mcpStore as never,
     mcpCatalog: mcpCatalog as never,
   }).runner;

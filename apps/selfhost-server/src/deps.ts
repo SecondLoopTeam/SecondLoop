@@ -8,6 +8,8 @@ import {
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
+  clearRunSecrets,
+  scrubAnyRunText,
   createCredentialResolver,
   createModelTransport,
   createSelfhostModelCatalog,
@@ -60,6 +62,7 @@ import {
   createSelfhostMcpGatewayPort,
   createSelfhostMcpOAuthStore,
   createMcpOAuthClient,
+  RUN_REQUESTED_EVENT,
   type SelfhostMcpServerStore,
   type SelfhostMcpExecutionAdapter,
   type SelfhostMcpCatalog,
@@ -118,7 +121,13 @@ import {
   sanitizeAuthWallEvidence,
 } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
-import { activeJobs, artifacts, proxyNodes, runs } from '@secondloop/db/schema';
+import {
+  activeJobs,
+  artifacts,
+  proxyNodes,
+  runs,
+  skillEvolutionAbsorbPool,
+} from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
 import { resolveTargetRemoteDns } from './executors.js';
 import { createAuthWallAdjudicator } from './auth-wall-adjudicator.js';
@@ -201,6 +210,7 @@ import { createStepEditInteractionResponder } from './step-fix-apply.js';
 import {
   defaultSchedulerFactory,
   type SchedulerFactory,
+  type SchedulerFactoryContext,
   type SchedulerRuntime,
 } from './factories/scheduler.js';
 import { defaultSandboxFactory, type SandboxFactory } from './factories/sandbox.js';
@@ -329,7 +339,8 @@ export interface Dependencies {
   mcpOAuth?: McpOAuthClient;
   /** Scheduler runtime seam: route mount and lifecycle hooks live here, not in main.ts. */
   scheduler?: SchedulerRuntime;
-  inngest: Inngest;
+  /** Legacy Inngest client, present only when the removed Inngest adapter is still injected. */
+  inngest?: Inngest;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
   /** Verify the job token a sandbox presents; null on any defect or revoked job. */
@@ -2063,12 +2074,60 @@ export async function createDependencies(
     stepControl.dispose();
   });
 
-  const scheduler = (factories.scheduler ?? defaultSchedulerFactory)(config);
+  const schedulerCleanupRun = async (context: {
+    functionId?: string;
+    runId: string;
+    triggerEvent?: { name?: string; data?: unknown };
+  }): Promise<void> => {
+    // Background functions (skill evolution, trial deadline) also carry the main business
+    // runId in their event. Only the run orchestrator owns that run's secrets/stdio.
+    if (
+      context.functionId !== 'secondloop-run' &&
+      context.triggerEvent?.name !== RUN_REQUESTED_EVENT
+    ) {
+      return;
+    }
+    const payload = context.triggerEvent?.data;
+    const businessRunId =
+      payload !== null &&
+      typeof payload === 'object' &&
+      typeof (payload as Record<string, unknown>)['runId'] === 'string' &&
+      (payload as Record<string, unknown>)['runId'] !== ''
+        ? ((payload as Record<string, unknown>)['runId'] as string)
+        : context.runId;
+    // Cancellation always invokes onTerminalCleanup after onCancel, so registering this only
+    // as the terminal hook releases the run once without retaining historical business ids.
+    await mcpExecution?.closeStdioForRun?.(businessRunId).catch(() => undefined);
+    clearRunSecrets(businessRunId);
+  };
+  const schedulerOnRecoverStuckState = async (): Promise<void> => {
+    await db
+      .update(skillEvolutionAbsorbPool)
+      .set({ status: 'pending', updatedAt: new Date() })
+      .where(eq(skillEvolutionAbsorbPool.status, 'absorbing'));
+  };
+  const schedulerScrubError = (message: string): string => scrubAnyRunText(message);
+  const schedulerContext: SchedulerFactoryContext = {
+    db,
+    localOptions: {
+      onTerminalCleanup: schedulerCleanupRun,
+      onRecoverStuckState: schedulerOnRecoverStuckState,
+      scrubError: schedulerScrubError,
+    },
+  };
+  const scheduler = (factories.scheduler ?? defaultSchedulerFactory)(config, schedulerContext);
+  if (scheduler === null || scheduler === undefined || scheduler.runtime === undefined || scheduler.runtime === null) {
+    throw new Error('scheduler factory must return a runtime');
+  }
+  const schedulerRuntime = scheduler.runtime;
   registerCleanup('scheduler', () => scheduler.stop());
-  // Wave 0 function builders still target the Inngest client; Wave 1 will switch them to
-  // the scheduler runtime's WorkflowRuntime port.
-  const inngest = scheduler.client as Inngest;
-  const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog, mcpStore: mcpServerStore, mcpCatalog });
+  const durableRunner = createSelfhostDurableRunner({
+    db,
+    eventSink: schedulerRuntime,
+    catalog,
+    mcpStore: mcpServerStore,
+    mcpCatalog,
+  });
 
   const auth = createSelfhostAuth({
     db,
@@ -2195,7 +2254,6 @@ export async function createDependencies(
     mcpOAuthStore,
     mcpOAuth,
     scheduler,
-    inngest,
     durableRunner,
     auth,
     close: () => {

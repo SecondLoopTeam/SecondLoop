@@ -31,6 +31,7 @@ import type {
   TrialScope,
 } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { sendDepsWorkflowEvent } from './factories/scheduler.js';
 import {
   evaluateTrialSafety,
 } from './skill-trial-safety.js';
@@ -348,13 +349,9 @@ async function abortTrialRuns(
   }
   const ids = abortedIds.length > 0 ? abortedIds : [];
   if (ids.length === 0) return;
-  const inngest = deps.inngest as unknown as
-    | { send?: (event: { name: string; data: Record<string, unknown> }) => Promise<unknown> }
-    | undefined;
-  if (inngest === undefined || typeof inngest.send !== 'function') return;
   for (const runId of ids) {
     try {
-      await inngest.send.call(inngest, { name: RUN_ABORTED_EVENT, data: { runId } });
+      await sendDepsWorkflowEvent(deps, { name: RUN_ABORTED_EVENT, data: { runId } });
     } catch {
       // Best-effort abort notification: the run row is already marked aborted.
     }
@@ -1013,18 +1010,8 @@ async function scheduleTrialDeadline(
   trialId: string,
   delayMs: number,
 ): Promise<void> {
-  const inngest = deps.inngest as unknown as
-    | {
-        send?: (event: {
-          name: string;
-          data: Record<string, unknown>;
-          ts?: number;
-        }) => Promise<unknown>;
-      }
-    | undefined;
-  if (inngest === undefined || typeof inngest.send !== 'function') return;
   try {
-    await inngest.send.call(inngest, {
+    await sendDepsWorkflowEvent(deps, {
       name: SKILL_TRIAL_DEADLINE_EVENT_NAME,
       data: { trialId },
       ts: Date.now() + Math.max(0, delayMs),

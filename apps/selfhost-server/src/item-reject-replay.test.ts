@@ -190,7 +190,7 @@ async function rejectionRow(params: {
   } as unknown as RepositoryDb;
   const runner = createSelfhostDurableRunner({
     db,
-    inngest: { send: async () => undefined } as unknown as Inngest,
+    eventSink: { send: async () => undefined },
   }).runner;
   await runner.sendHumanSignal(
     'run-1',

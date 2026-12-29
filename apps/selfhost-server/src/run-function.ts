@@ -17,6 +17,7 @@ import {
   clearRunSecrets,
   isModelUnavailableAtRuntimeError,
   scrubRunText,
+  trackWorkflowWork,
   type ApprovalSubmittedData,
   type RunRequestedData,
   type SandboxResultData,
@@ -37,6 +38,7 @@ import {
   type ItemRevisionFold,
   type NodeExecutionContext,
   type NodeOutcome,
+  type RecordRunItemParams,
   type TrialScope,
   type UsageReport,
 } from '@secondloop/core';
@@ -61,6 +63,7 @@ import {
   skillEvolveNodeKey,
 } from './skill-run-insights.js';
 import { loadNodeFrozenState } from './skill-evolve-runtime.js';
+import { defineDepsWorkflowFunction, depsWorkflowSender } from './factories/scheduler.js';
 import {
   autoRollback,
   resolveEvolutionBaseline,
@@ -135,7 +138,8 @@ export async function awaitSandboxResult(params: {
  */
 
 export function createRunFunction(deps: Dependencies) {
-  return deps.inngest.createFunction(
+  return defineDepsWorkflowFunction(
+    deps,
     {
       id: 'secondloop-run',
       // One run must never overlap itself: a second in-flight execution would replay the
@@ -150,6 +154,7 @@ export function createRunFunction(deps: Dependencies) {
     async ({ event, step }) => {
       const data = event.data as RunRequestedData;
       const runId = data.runId;
+      const tracked = <T>(work: () => Promise<T>): Promise<T> => trackWorkflowWork(step, work);
       // Read off the event rather than the run row: `scope` describes this one delivery,
       // and Inngest replays the same payload on every step, so it is as stable as a frozen
       // column would be without a migration for a value that never changes after trigger.
@@ -223,7 +228,7 @@ export function createRunFunction(deps: Dependencies) {
       //
       // `loadExistingArtifacts` below is read inline for the same reason, and it is the
       // precedent this follows.
-      const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
+      const priorEvents = await tracked(() => deps.eventBus.replayAfterSeq(runId, 0));
       const highestSeq = priorEvents.reduce((max, item) => Math.max(max, item.seq), 0);
       // What this run already published, as once-only lifecycle keys. A replay re-runs this
       // body and `interpreter.run` re-emits every step's `node_queued`/`node_started` under a
@@ -264,18 +269,15 @@ export function createRunFunction(deps: Dependencies) {
       // Everything a durable replay needs to re-enter the item pipeline without losing the
       // attempt or the rejection correction (review P0-1). Read inline, never in a step: these
       // are rows this same run keeps writing.
-      const approvalRows = await deps.db
-        .select()
-        .from(approvals)
-        .where(eq(approvals.runId, runId));
-      const resultRows = await deps.db
-        .select()
-        .from(sandboxResults)
-        .where(eq(sandboxResults.runId, runId));
-      const runItemRows = await deps.db
-        .select()
-        .from(runItemsTable)
-        .where(eq(runItemsTable.runId, runId));
+      const approvalRows = await tracked(() =>
+        deps.db.select().from(approvals).where(eq(approvals.runId, runId)),
+      );
+      const resultRows = await tracked(() =>
+        deps.db.select().from(sandboxResults).where(eq(sandboxResults.runId, runId)),
+      );
+      const runItemRows = await tracked(() =>
+        deps.db.select().from(runItemsTable).where(eq(runItemsTable.runId, runId)),
+      );
       const replayState = replayAttemptState({
         graph,
         approvalRows,
@@ -287,12 +289,84 @@ export function createRunFunction(deps: Dependencies) {
       // The step a partial re-run was seeded at. A revision instruction belongs to the node
       // being re-run, which is the first (and, for a rerun, only) start node.
       const seedStepId = (row.startNodeIds ?? data.startNodeIds ?? [])[0];
+      // Wave-based graphs read rejection corrections from `revisionInstructionsByNode`; the
+      // item pipeline reads them per item. Passing the wave map on an item-aware graph would
+      // fold each correction twice for item tasks, so it is only built for wave-based runs.
+      const itemAware =
+        graph.edges.some((edge) => edge.fanout === 'element') ||
+        graph.edges.some((edge) => edge.lineageInherit === true) ||
+        row.trialScope !== null && row.trialScope !== undefined ||
+        (row.retryItemKeys !== null &&
+          row.retryItemKeys !== undefined &&
+          row.retryItemKeys.length > 0) ||
+        Object.keys(row.frozenArtifacts).length > 0;
+      const waveRevisionInstructions = new Map<string, string[]>();
+      // A partial re-run's seeded instruction applies to every graph shape. Only the extra
+      // fold of historical approval rows is wave-specific; the item pipeline already seeds
+      // those per item and would otherwise fold the same correction twice.
+      if (revisionInstruction !== undefined && seedStepId !== undefined) {
+        waveRevisionInstructions.set(seedStepId, [revisionInstruction]);
+      }
+      if (!itemAware) {
+        for (const [key, folds] of itemRevisionInstructionsByItem) {
+          const isStepNode = graph.nodes.some(
+            (node) => node.id === key && node.nodeType === 'step',
+          );
+          if (!isStepNode) continue;
+          const existing = waveRevisionInstructions.get(key) ?? [];
+          waveRevisionInstructions.set(key, [
+            ...existing,
+            ...folds.map((fold) => fold.instruction),
+          ]);
+        }
+      }
+
+      // A rejected whole-step artifact must never be served from the cache merely because
+      // the operator left the revision instruction empty or omitted it (F01). The wrapper
+      // only hides the rejected row; the replacement attempt's own row remains cacheable.
+      const rejectedApprovals = approvalRows.filter(
+        (row) => row.decision === 'reject',
+      );
+      const repositoryForRun = {
+        ...deps.repository,
+        async findCachedArtifactByInputHash(workspaceId: string, inputHash: string) {
+          const cached = await tracked(() =>
+            deps.repository.findCachedArtifactByInputHash(workspaceId, inputHash),
+          );
+          if (cached === null || cached.runId !== runId) return cached;
+          const itemKey = cached.itemKey ?? '';
+          const rejected = rejectedApprovals.some(
+            (row) =>
+              row.nodeId === cached.nodeId &&
+              row.attempt === cached.attempt &&
+              (row.itemKey ?? '') === itemKey,
+          );
+          return rejected ? null : cached;
+        },
+        ...(deps.repository.listRunItems === undefined
+          ? {}
+          : {
+              listRunItems: (targetRunId: string, nodeId?: string) =>
+                tracked(() => deps.repository.listRunItems!(targetRunId, nodeId)),
+            }),
+        ...(deps.repository.recordRunItem === undefined
+          ? {}
+          : {
+              recordRunItem: (params: RecordRunItemParams) =>
+                tracked(() => deps.repository.recordRunItem!(params)),
+            }),
+      };
+      const eventBusForRun = {
+        ...deps.eventBus,
+        publish: (targetRunId: string, event: CanvasStreamEvent) =>
+          tracked(() => deps.eventBus.publish(targetRunId, event)),
+      };
 
       const interpreter = new GraphInterpreter({
         sandbox: deps.sandbox,
-        eventBus: deps.eventBus,
-        repository: deps.repository,
-        recordArtifact: (artifact) => deps.recordArtifact(artifact),
+        eventBus: eventBusForRun,
+        repository: repositoryForRun,
+        recordArtifact: (artifact) => tracked(() => deps.recordArtifact(artifact)),
         // A cached list artifact from before the item dimension was wired (or an old DB row
         // with `items = NULL`) is backfilled from its stored body so a cache-hit trial can
         // still fan out one item without forcing the operator to clear the cache.
@@ -319,7 +393,7 @@ export function createRunFunction(deps: Dependencies) {
         });
 
         if (path === 'builtin_transform') {
-          const outcome = await executeBuiltinTransform(deps, context);
+          const outcome = await tracked(() => executeBuiltinTransform(deps, context));
           if (outcome.status === 'succeeded') {
             // The attempt is part of the step id (review P0-1): a rejection re-runs this node as
             // attempt 2, and without it the retry replayed attempt 1's memoized step — returning
@@ -338,42 +412,38 @@ export function createRunFunction(deps: Dependencies) {
         }
 
         if (path === 'mcp') {
-          // A deterministic MCP step runs in-process (zero model tokens, no container). Its
-          // artifact is recorded exactly like a builtin transform so the cache lookup and the
-          // downstream fan-in see the same row shape; a failure returns `failed` and lands on
-          // `node_failed` with the adapter's Chinese message (single-step retry reuses it).
-          const outcome = await executeMcpStep(deps, context);
-          if (outcome.status === 'succeeded') {
+          // A deterministic MCP step runs in-process (zero model tokens, no container). The
+          // external call and its artifact row are ONE memoized step: if a sibling branch
+          // suspends while this call is in flight, the drain waits for this step and the row
+          // is already persisted before suspension, so a replay never calls the tool twice.
+          const computeId = stepId('compute', context.outputArtifact.id, itemKey, context.attempt);
+          const outcome = await step.run(computeId, async (): Promise<NodeOutcome> => {
+            const result = await executeMcpStep(deps, context);
+            if (result.status !== 'succeeded') return result;
             const artifact = await hydrateListArtifactItems(
               deps,
               context.outputArtifact,
-              stampedForRecord(outcome.artifact),
+              stampedForRecord(result.artifact),
             );
-            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, artifact);
-            });
-            return { ...outcome, artifact };
-          }
+            await recordScrubbedArtifact(deps, context.runId, artifact);
+            return { ...result, artifact };
+          });
           return outcome;
         }
 
         if (path === 'fast') {
-          const outcome = await executeFastStep(deps, context);
-          // Record the row the cache lookup reads. Without it every run recomputes every
-          // fast step, and the "unchanged input is a 100% cache hit" criterion can never
-          // hold no matter how correct the input hash is.
-          if (outcome.status === 'succeeded') {
-            // Attempt-scoped for the same reason as `builtin_transform` above (review P0-1).
+          const computeId = stepId('compute', context.outputArtifact.id, itemKey, context.attempt);
+          const outcome = await step.run(computeId, async (): Promise<NodeOutcome> => {
+            const result = await executeFastStep(deps, context);
+            if (result.status !== 'succeeded') return result;
             const artifact = await hydrateListArtifactItems(
               deps,
               context.outputArtifact,
-              stampedForRecord(outcome.artifact),
+              stampedForRecord(result.artifact),
             );
-            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, artifact);
-            });
-            return { ...outcome, artifact };
-          }
+            await recordScrubbedArtifact(deps, context.runId, artifact);
+            return { ...result, artifact };
+          });
           return outcome;
         }
 
@@ -636,7 +706,7 @@ export function createRunFunction(deps: Dependencies) {
                   policy: DEFAULT_EVOLUTION_POLICY,
                 });
                 if (decision.action === 'propose' && insights.triggerReason !== null) {
-                  await requestSkillEvolutionForAttempt(deps.inngest, {
+                  await requestSkillEvolutionForAttempt(depsWorkflowSender(deps), {
                     runId: context.runId,
                     nodeId: stepNode.id,
                     attempt: context.attempt,
@@ -679,11 +749,13 @@ export function createRunFunction(deps: Dependencies) {
           stepNode.skillRef !== undefined
         ) {
           // Issue #108 L5: async best-effort degradation monitor — never blocks or fails the run.
-          void autoRollback(deps, {
-            workspaceId: row.workspaceId,
-            graphId: graph.graphId,
-            nodeId: stepNode.id,
-          }).catch((error: unknown) => {
+          void tracked(() =>
+            autoRollback(deps, {
+              workspaceId: row.workspaceId,
+              graphId: graph.graphId,
+              nodeId: stepNode.id,
+            }),
+          ).catch((error: unknown) => {
             console.error(
               `[skill-evolve] degradation monitor failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
                 error instanceof Error ? error.message : String(error)
@@ -701,19 +773,21 @@ export function createRunFunction(deps: Dependencies) {
         nodeId: string,
         itemKey: string,
       ): Promise<ArtifactEnvelope | undefined> => {
-        const rows = await deps.db
-          .select()
-          .from(artifactsTable)
-          .where(
-            and(
-              eq(artifactsTable.runId, targetRunId),
-              eq(artifactsTable.nodeId, nodeId),
-              eq(artifactsTable.itemKey, itemKey),
-            ),
+        return await tracked(async () => {
+          const rows = await deps.db
+            .select()
+            .from(artifactsTable)
+            .where(
+              and(
+                eq(artifactsTable.runId, targetRunId),
+                eq(artifactsTable.nodeId, nodeId),
+                eq(artifactsTable.itemKey, itemKey),
+              ),
+            );
+          return pickArtifactRow(
+            rows.map((row) => toEnvelope(row)).filter((row) => row.origin === 'manual'),
           );
-        return pickArtifactRow(
-          rows.map((row) => toEnvelope(row)).filter((row) => row.origin === 'manual'),
-        );
+        });
       };
 
       // Per-item approvals (Issue #52 stage B review P0-5). One run-level waiter serves every
@@ -759,9 +833,13 @@ export function createRunFunction(deps: Dependencies) {
               // whenever the decision is recovered from the row. A still-unanswered checkpoint
               // returns `null` unchanged, so the wait is not short-circuited.
               loadApproval: async (targetRunId, nodeId, attempt, key) => {
-                const decided = await loadApprovalDecision(deps, targetRunId, nodeId, attempt, key);
+                const decided = await tracked(() =>
+                  loadApprovalDecision(deps, targetRunId, nodeId, attempt, key),
+                );
                 if (decided === null) return null;
-                return withApprovedManualArtifact(deps, targetRunId, nodeId, decided);
+                return await tracked(() =>
+                  withApprovedManualArtifact(deps, targetRunId, nodeId, decided),
+                );
               },
             },
           );
@@ -778,12 +856,8 @@ export function createRunFunction(deps: Dependencies) {
         // steps is bounded by the number of decisions — not by however long the operator takes.
         const key = `${request.nodeId}#${itemKey}:${request.attempt}`;
         const load = async (): Promise<ApprovalPayload | null> => {
-          const decided = await loadApprovalDecision(
-            deps,
-            runId,
-            request.nodeId,
-            request.attempt,
-            itemKey,
+          const decided = await tracked(() =>
+            loadApprovalDecision(deps, runId, request.nodeId, request.attempt, itemKey),
           );
           if (decided === null) return null;
           if (decided.decision !== 'approve') return decided;
@@ -811,14 +885,16 @@ export function createRunFunction(deps: Dependencies) {
       // recomputes, but everything upstream of it is *not* being redone, so its bytes have to
       // come from the ancestor chain (Issue #68 D1). Reading only this run's rows made the seed
       // dispatch with an empty upstream.
-      const baseRunIds = await resolveBaseRunChain(deps, runId);
-      const seedArtifacts = await loadExistingArtifacts(deps, runId, baseRunIds);
+      const baseRunIds = await tracked(() => resolveBaseRunChain(deps, runId));
+      const seedArtifacts = await tracked(() =>
+        loadExistingArtifacts(deps, runId, baseRunIds),
+      );
       const itemConcurrency = parseItemConcurrency(process.env['SECONDLOOP_ITEM_CONCURRENCY']);
 
       // Persisted per-node auto-release (Issue #52 stage B, WP-B3): a toggled node releases its
       // items without a checkpoint. Read inline (not a step) so a toggle that lands mid-run is
       // honoured on the next replay; a step memo would freeze the value from the first pass.
-      const autoReleaseNodes = await loadAutoReleaseNodes(deps, runId, graph);
+      const autoReleaseNodes = await tracked(() => loadAutoReleaseNodes(deps, runId, graph));
 
       const result = await interpreter.run({
         runId,
@@ -832,7 +908,7 @@ export function createRunFunction(deps: Dependencies) {
         ...(itemRevisionInstructionsByItem.length === 0
           ? {}
           : { itemRevisionInstructionsByItem: new Map(itemRevisionInstructionsByItem) }),
-        configDefaultsBySkill: await deps.skillConfigDefaults(),
+        configDefaultsBySkill: await tracked(() => deps.skillConfigDefaults()),
         ...(row.trialScope === null || row.trialScope === undefined
           ? {}
           : { trialScope: row.trialScope as TrialScope }),
@@ -849,7 +925,10 @@ export function createRunFunction(deps: Dependencies) {
         // never touches the ones already running.
         ...(deps.resolveRunNodeVariantOverride === undefined
           ? {}
-          : { resolveVariantOverride: deps.resolveRunNodeVariantOverride }),
+          : {
+              resolveVariantOverride: (targetRunId: string, nodeId: string) =>
+                tracked(() => deps.resolveRunNodeVariantOverride!(targetRunId, nodeId)),
+            }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         ...(effectiveForceExecuteNodeIds === undefined
           ? {}
@@ -858,8 +937,8 @@ export function createRunFunction(deps: Dependencies) {
         // `stale` skips, which is how the canvas knows to show them out of date without
         // this run having paid to recompute them.
         scope,
-        ...(revisionInstruction !== undefined && seedStepId !== undefined
-          ? { revisionInstructionsByNode: new Map([[seedStepId, [revisionInstruction]]]) }
+        ...(waveRevisionInstructions.size > 0
+          ? { revisionInstructionsByNode: waveRevisionInstructions }
           : {}),
         executeNode,
         requestApproval,
@@ -884,10 +963,11 @@ export function createRunFunction(deps: Dependencies) {
         // remote HTTP/SSE connections). Suspended replays keep them for the live containers.
         if (runSettled) {
           await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+          // Issue #33 WP5: only a settled business finish clears secrets here. A suspended
+          // replay must keep them for later callbacks, and a thrown attempt keeps them until
+          // the runtime has scrubbed `last_error` and its terminal cleanup hook runs.
+          clearRunSecrets(runId);
         }
-        // Issue #33 WP5: the run is over (succeeded, failed or threw) — drop every decrypted
-        // plaintext it registered so nothing lingers in memory beyond the run.
-        clearRunSecrets(runId);
       }
     },
   );
@@ -1178,11 +1258,11 @@ export function replayAttemptState(params: {
  * best effort: a transport failure is logged and must never fail the run or its downstream.
  */
 export async function requestSkillEvolutionForAttempt(
-  inngest: Dependencies['inngest'],
+  sender: { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> },
   params: { runId: string; nodeId: string; attempt: number; itemKey?: string },
 ): Promise<boolean> {
   try {
-    await inngest.send({
+    await sender.send({
       id: skillEvolveEventId(params.runId, params.nodeId, params.attempt, params.itemKey),
       name: SKILL_EVOLVE_REQUESTED_EVENT,
       // `nodeKey` is the Inngest concurrency key: evolution is serialized per `(run, node)`, so

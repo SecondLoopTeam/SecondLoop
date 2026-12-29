@@ -420,7 +420,29 @@ export {
   type DurableRunnerProbe,
   type SelfhostDurableRunner,
   type SelfhostDurableRunnerOptions,
+  type WorkflowEventSink,
 } from './durable/runner.js';
+
+export {
+  createLocalWorkflowRuntime,
+  evaluateConditionExpression,
+  evaluateKeyExpression,
+  parseDurationMs,
+  parseCronExpression,
+  nextCronSlotMs,
+  computeRetryBackoffMs,
+  encodeStepOutput,
+  decodeStepOutput,
+  WORKFLOW_TRACK_WORK,
+  trackWorkflowWork,
+  type WorkflowTrackableStepTools,
+  type LocalWorkflowLogger,
+  type LocalWorkflowCancelContext,
+  type LocalWorkflowTerminalContext,
+  type LocalWorkflowRuntimeOptions,
+  type ParsedCronExpression,
+  type EncodedStepOutput,
+} from './durable/local-runtime.js';
 
 export {
   awaitApproval,

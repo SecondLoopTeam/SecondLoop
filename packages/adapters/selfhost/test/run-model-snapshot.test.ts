@@ -111,7 +111,11 @@ function runnerFor(catalog: SelfhostModelCatalog) {
     },
   } as unknown as Inngest;
   return {
-    runner: createSelfhostDurableRunner({ db: database.db, inngest, catalog }).runner,
+    runner: createSelfhostDurableRunner({
+      db: database.db,
+      eventSink: { send: async (event) => await inngest.send(event as never) },
+      catalog,
+    }).runner,
     sent,
   };
 }
