@@ -864,6 +864,21 @@ export function createLocalWorkflowRuntime(
     inv: InvocationState,
     work: () => Promise<T>,
   ): Promise<T> {
+    const parent = stepRunContext.getStore();
+    if (
+      parent !== undefined &&
+      parent.invocationId === inv.invocationId &&
+      (parent.stepIds.size > 0 || parent.inTrackedWork)
+    ) {
+      // This work is already inside a finite step.run/tracked-work execution that belongs to
+      // the invocation drain set. Registering it a second time can return a forever-pending
+      // promise while stopping and leave the outer execution unable to finish (F05). Run it
+      // directly; if the invocation is already halting, reject so the outer step can unwind.
+      if (isSuspendedOrHalted(inv)) {
+        return Promise.reject(new Error('workflow invocation is stopping'));
+      }
+      return work();
+    }
     if (isSuspendedOrHalted(inv)) return pendingForever<T>();
     const execution = Promise.resolve().then(() =>
       stepRunContext.run(trackedContext(inv), work),

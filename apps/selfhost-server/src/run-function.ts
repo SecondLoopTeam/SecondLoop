@@ -38,6 +38,7 @@ import {
   type ItemRevisionFold,
   type NodeExecutionContext,
   type NodeOutcome,
+  type RecordRunItemParams,
   type TrialScope,
   type UsageReport,
 } from '@secondloop/core';
@@ -342,11 +343,28 @@ export function createRunFunction(deps: Dependencies) {
           );
           return rejected ? null : cached;
         },
+        ...(deps.repository.listRunItems === undefined
+          ? {}
+          : {
+              listRunItems: (targetRunId: string, nodeId?: string) =>
+                tracked(() => deps.repository.listRunItems!(targetRunId, nodeId)),
+            }),
+        ...(deps.repository.recordRunItem === undefined
+          ? {}
+          : {
+              recordRunItem: (params: RecordRunItemParams) =>
+                tracked(() => deps.repository.recordRunItem!(params)),
+            }),
+      };
+      const eventBusForRun = {
+        ...deps.eventBus,
+        publish: (targetRunId: string, event: CanvasStreamEvent) =>
+          tracked(() => deps.eventBus.publish(targetRunId, event)),
       };
 
       const interpreter = new GraphInterpreter({
         sandbox: deps.sandbox,
-        eventBus: deps.eventBus,
+        eventBus: eventBusForRun,
         repository: repositoryForRun,
         recordArtifact: (artifact) => deps.recordArtifact(artifact),
         // A cached list artifact from before the item dimension was wired (or an old DB row
@@ -924,13 +942,6 @@ export function createRunFunction(deps: Dependencies) {
           : {}),
         executeNode,
         requestApproval,
-        checkpointResolved: (nodeId: string, attempt: number, itemKey?: string) =>
-          approvalRows.some(
-            (row) =>
-              row.nodeId === nodeId &&
-              row.attempt === attempt &&
-              (row.itemKey ?? '') === (itemKey ?? ''),
-          ),
       });
 
       await step.run('finish', async () => {

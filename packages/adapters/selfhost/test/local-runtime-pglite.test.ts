@@ -1856,7 +1856,14 @@ describe('local workflow runtime on PGlite', () => {
   }, 30_000);
 
   it('recovers a waiting run whose wake requeue update fails, without an unhandled rejection', async () => {
-    const harness = await createHarness();
+    const errors: string[] = [];
+    const harness = await createHarness({
+      logger: {
+        error: (...args: unknown[]) => {
+          errors.push(args.map((arg) => String(arg)).join(' '));
+        },
+      },
+    });
     let releaseSlow!: () => void;
     let constrained = false;
     try {
@@ -1890,7 +1897,12 @@ describe('local workflow runtime on PGlite', () => {
       );
       constrained = true;
       await harness.runtime.send({ name: 'test/n06-wake', data: {} });
-      await delay(300);
+      // Let the slow step finish first: the requeue UPDATE runs only after the drain, and the
+      // CHECK constraint must still be present when it fails.
+      releaseSlow();
+      await waitFor(async () => {
+        return errors.some((line) => line.includes('failed to requeue run')) ? true : null;
+      }, 'requeue failure logged');
       const stillWaiting = await runRows(harness.database, eq(workflowRuns.functionId, 'n06-fn'));
       expect(stillWaiting[0]?.status).toBe('waiting');
 
@@ -1898,7 +1910,6 @@ describe('local workflow runtime on PGlite', () => {
         sql.raw('ALTER TABLE workflow_runs DROP CONSTRAINT n06_requeue_fail'),
       );
       constrained = false;
-      releaseSlow();
       const finished = await waitFor(async () => {
         const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'n06-fn'));
         return rows[0]?.status === 'succeeded' ? rows[0] : null;

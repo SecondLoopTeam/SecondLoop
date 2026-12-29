@@ -148,12 +148,6 @@ export interface RunGraphParams {
   scope?: RerunScope;
   executeNode: NodeExecutor;
   requestApproval?: ApprovalRequester;
-  /**
-   * Whether a human decision is already persisted for this checkpoint identity. A cache hit
-   * means the compute result is reusable, not that the approval gate was satisfied; hosts
-   * that can read the approvals log pass this so a crashed attempt does not skip its gate.
-   */
-  checkpointResolved?: (nodeId: string, attempt: number, itemKey?: string) => boolean;
   /** Soft-steer instructions per step, already applied before the run starts. */
   revisionInstructionsByNode?: ReadonlyMap<string, readonly string[]>;
   /**
@@ -313,11 +307,6 @@ export function onceOnlyEventKey(
       : `${nodeId}#${itemKey}:${attempt}:${kind}`;
   }
   return undefined;
-}
-
-/** The attempt a cached artifact belongs to; the current planned attempt for a fresh row. */
-function attemptedAttempt(artifact: ArtifactEnvelope, fallback: number): number {
-  return artifact.attempt > 0 ? artifact.attempt : fallback;
 }
 
 export class GraphInterpreter {
@@ -618,41 +607,6 @@ export class GraphInterpreter {
           fromCache: !sameRunReplay,
           ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
-        // A reusable result does not mean the human gate was satisfied. When this node
-        // requires approval and the cached row is reused before the checkpoint row exists
-        // (e.g. the replacement attempt was written but the process died before waiting),
-        // resume the checkpoint instead of releasing downstream on an unapproved artifact.
-        if (
-          outputArtifact.requiresApproval === true &&
-          params.autoReleaseNodes?.has(step.id) !== true &&
-          params.requestApproval !== undefined &&
-          params.checkpointResolved !== undefined &&
-          params.checkpointResolved(outputArtifact.id, attemptedAttempt(hydrated, attempt)) !== true
-        ) {
-          await emit(outputArtifact.id, attemptedAttempt(hydrated, attempt), 'checkpoint_waiting', {});
-          const decision = await params.requestApproval({
-            runId,
-            nodeId: outputArtifact.id,
-            attempt: attemptedAttempt(hydrated, attempt),
-            planned,
-            artifact: hydrated,
-          });
-          if (decision && decision.decision === 'reject') {
-            artifactsByNode.delete(outputArtifact.id);
-            await emit(outputArtifact.id, attemptedAttempt(hydrated, attempt), 'node_failed', {
-              reason: 'rejected',
-            });
-            return decision;
-          }
-          if (decision?.artifact !== undefined) {
-            artifactsByNode.set(outputArtifact.id, {
-              ...decision.artifact,
-              nodeId: outputArtifact.id,
-              attempt: attemptedAttempt(hydrated, attempt),
-            });
-          }
-          return decision ?? null;
-        }
         return null;
       }
 
@@ -1602,27 +1556,6 @@ export class GraphInterpreter {
           },
           itemKey,
         );
-        if (
-          outputArtifact.requiresApproval === true &&
-          !autoReleases(step.id) &&
-          existing?.origin !== 'manual' &&
-          params.checkpointResolved !== undefined &&
-          params.checkpointResolved(outputArtifact.id, attempt, itemKey) !== true
-        ) {
-          await recordItem({
-            runId,
-            nodeId: step.id,
-            itemKey,
-            lineageId,
-            attempt,
-            state: 'awaiting_approval',
-            variantHash,
-            inputHash: planned.inputHash,
-          });
-          await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {}, itemKey);
-          startItemApproval(planned, attempt, { ...chosen, nodeId: outputArtifact.id, itemKey }, cacheKey, outputArtifact);
-          return;
-        }
         return;
       }
 
@@ -2023,50 +1956,6 @@ export class GraphInterpreter {
           fromCache: !sameRunReplay,
           ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
         });
-        if (
-          outputArtifact.requiresApproval === true &&
-          !autoReleases(step.id) &&
-          params.requestApproval !== undefined &&
-          params.checkpointResolved !== undefined &&
-          params.checkpointResolved(outputArtifact.id, attemptedAttempt(hydrated, attempt)) !== true
-        ) {
-          await emit(outputArtifact.id, attemptedAttempt(hydrated, attempt), 'checkpoint_waiting', {});
-          const decision = await params.requestApproval({
-            runId,
-            nodeId: outputArtifact.id,
-            attempt: attemptedAttempt(hydrated, attempt),
-            planned,
-            artifact: hydrated,
-          });
-          if (decision && decision.decision === 'reject') {
-            if (decision.revisionInstruction !== undefined) {
-              revisionInstructions.set(step.id, [
-                ...(revisionInstructions.get(step.id) ?? []),
-                decision.revisionInstruction,
-              ]);
-            }
-            attempted.delete(step.id);
-            artifactsByNode.delete(outputArtifact.id);
-            await emit(outputArtifact.id, attemptedAttempt(hydrated, attempt), 'node_failed', {
-              reason: 'rejected',
-            });
-            return;
-          }
-          if (decision?.artifact !== undefined) {
-            artifactsByNode.set(outputArtifact.id, {
-              ...decision.artifact,
-              nodeId: outputArtifact.id,
-              attempt: attemptedAttempt(hydrated, attempt),
-            });
-          }
-          if (
-            decision != null &&
-            decision.decision === 'branch_select' &&
-            decision.selectedBranchNodeId !== undefined
-          ) {
-            selectedBranchNodeId = decision.selectedBranchNodeId;
-          }
-        }
         return;
       }
 

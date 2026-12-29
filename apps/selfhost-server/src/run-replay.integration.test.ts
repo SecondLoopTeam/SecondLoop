@@ -847,8 +847,13 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
   it('applies a seeded revision instruction once on an item-aware graph', async () => {
     await withDb(async (db, sqlClient) => {
       const graph = listFanGraph();
-      const runWith = async (suffix: string, revisionInstruction?: string): Promise<string> => {
+      let capturedSeedInstructionArrays: string[][] = [];
+      const runWith = async (
+        suffix: string,
+        revisionInstruction?: string,
+      ): Promise<{ inputHash: string; instructionArrays: string[][] }> => {
         const runId = `run-seeded-revision-${suffix}-${randomUUID()}`;
+        capturedSeedInstructionArrays = [];
         const h = makeHarness(db, sqlClient);
         const blackboard: BlackboardSnapshot = {
           version: 1,
@@ -919,20 +924,50 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
         if (videos === undefined) throw new Error('a-videos was not recorded');
         const inputHash = videos.inputHash;
         await sqlClient`DELETE FROM artifacts WHERE workspace_id = 'ws-replay'`;
-        return inputHash;
+        return { inputHash, instructionArrays: capturedSeedInstructionArrays.slice() };
       };
 
       // The same upstream seed must hash identically across runs: the only thing that may
       // change the seeded step is the instruction, folded exactly once. A missing fold makes
       // the revised hash equal the plain one; the old fixture changed the seed per run, so it
       // passed even when the fold was lost.
-      const plainA = await runWith('plain-a');
-      const plainB = await runWith('plain-b');
-      const revisedA = await runWith('revised-a', 'seed revision note');
-      const revisedB = await runWith('revised-b', 'seed revision note');
-      expect(plainB).toBe(plainA);
-      expect(revisedB).toBe(revisedA);
-      expect(revisedA).not.toBe(plainA);
+      const originalMapGet = Map.prototype.get;
+      Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
+        const value = originalMapGet.call(this, key);
+        if (
+          key === 's-collect' &&
+          Array.isArray(value) &&
+          value.includes('seed revision note')
+        ) {
+          capturedSeedInstructionArrays.push(value.map((entry) => String(entry)));
+        }
+        return value;
+      };
+      try {
+        const plainA = await runWith('plain-a');
+        const plainB = await runWith('plain-b');
+        const revisedA = await runWith('revised-a', 'seed revision note');
+        const revisedB = await runWith('revised-b', 'seed revision note');
+        expect(plainB.inputHash).toBe(plainA.inputHash);
+        expect(revisedB.inputHash).toBe(revisedA.inputHash);
+        expect(revisedA.inputHash).not.toBe(plainA.inputHash);
+        expect(plainA.instructionArrays).toEqual([]);
+        expect(plainB.instructionArrays.every((array) => array.length === 0)).toBe(true);
+        expect(revisedA.instructionArrays.length).toBeGreaterThan(0);
+        expect(revisedB.instructionArrays.length).toBeGreaterThan(0);
+        expect(
+          revisedA.instructionArrays.every(
+            (array) => array.length === 1 && array[0] === 'seed revision note',
+          ),
+        ).toBe(true);
+        expect(
+          revisedB.instructionArrays.every(
+            (array) => array.length === 1 && array[0] === 'seed revision note',
+          ),
+        ).toBe(true);
+      } finally {
+        Map.prototype.get = originalMapGet;
+      }
     });
   }, 30_000);
 
