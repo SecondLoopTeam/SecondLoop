@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +34,10 @@ const METRICS = {
 };
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'skill-runner-output-'));
+  // Canonicalise the temp root the same way `fs.realpath` does in production, so macOS
+  // `/var` -> `/private/var` and Windows 8.3 short paths match the collected absolutePath.
+  const mkdtempRoot = await mkdtemp(join(tmpdir(), 'skill-runner-output-'));
+  root = (realpathSync.native ?? realpathSync)(mkdtempRoot);
   outputDir = join(root, 'workspace', 'output');
   outsideDir = join(root, 'outside');
   await mkdir(outputDir, { recursive: true });
