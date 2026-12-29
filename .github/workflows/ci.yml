@@ -99,7 +99,7 @@ jobs:
       - name: Core graph interpreter / checkpoint / item-pipeline (pure in-memory)
         run: pnpm --filter @secondloop/core exec vitest run src/graph/interpreter.test.ts src/graph/checkpoint-replan.test.ts src/graph/item-pipeline.test.ts --retry 0
       - name: PGlite migrations, reopen/idempotency and PG feature probes
-        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts --retry 0
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts test/artifact-invalidation-pglite.test.ts --retry 0
       - name: Local workflow scheduler engine (no Docker)
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run src/durable/local-runtime.test.ts test/local-runtime-pglite.test.ts --retry 0
       - name: Desktop root-secret store security

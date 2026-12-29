@@ -37,16 +37,22 @@ function fakeApprovalDb(opts?: { workspaceId?: string; artifactId?: string }): {
   const inserted: Array<Record<string, unknown>> = [];
   const updated: Array<Record<string, unknown>> = [];
   const make = () => {
+    const rowsFor = (table: unknown): Array<Record<string, unknown>> => {
+      if (table === runs) return [{ workspaceId: opts?.workspaceId ?? 'ws' }];
+      if (table === artifacts) {
+        return opts?.artifactId ? [{ id: opts.artifactId, origin: 'run' }] : [];
+      }
+      return [];
+    };
     const select = (_cols: unknown) => ({
       from: (table: unknown) => ({
-        where: (_cond: unknown) => ({
-          limit: async () => {
-            if (table === runs) return [{ workspaceId: opts?.workspaceId ?? 'ws' }];
-            if (table === artifacts) return opts?.artifactId ? [{ id: opts.artifactId }] : [];
-            return [];
-          },
-          orderBy: async (_dir: unknown) => [] as Array<Record<string, unknown>>,
-        }),
+        where: (_cond: unknown) => {
+          const resolve = async () => rowsFor(table);
+          return {
+            limit: resolve,
+            orderBy: (_dir: unknown) => resolve(),
+          };
+        },
       }),
     });
     const insert = (_table: unknown) => ({
@@ -61,9 +67,12 @@ function fakeApprovalDb(opts?: { workspaceId?: string; artifactId?: string }): {
     });
     const update = (_table: unknown) => ({
       set: (values: Record<string, unknown>) => ({
-        where: async () => {
-          updated.push(values);
-        },
+        where: (_cond: unknown) => ({
+          returning: async () => {
+            updated.push(values);
+            return [{ id: opts?.artifactId ?? 'a' }];
+          },
+        }),
       }),
     });
     return { select, insert, update };

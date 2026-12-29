@@ -3720,3 +3720,139 @@ describe('Issue #191 S10: parked per-item replay heals missing ready/waiting eve
     expect(ready[0]?.attempt).toBe(1);
   }, 10_000);
 });
+
+/**
+ * Issue #191 [P0] S9: a MIXED graph (element fanout forces the item pipeline, plus a
+ * whole-step branch selection handled by `runWholeTask`) hitting a cached `requiresApproval`
+ * selection must fail closed on a corrupt `branch_select` (missing chosen branch) — never
+ * silently succeed and feed the fanout both branches.
+ */
+describe('Issue #191 S9: mixed-graph cache hit with corrupt branch_select fails closed', () => {
+  function mixedBranchGraph(): GraphIR {
+    const nodes: GraphNode[] = [
+      artifactNode('a-topic', JSON_SINGLE),
+      stepNode('s-brief', {
+        inputs: [port('topic', JSON_SINGLE)],
+        outputs: [port('out', JSON_SINGLE)],
+      }),
+      artifactNode('a-brief', JSON_SINGLE),
+      stepNode('s-va', {
+        inputs: [port('brief', JSON_SINGLE)],
+        outputs: [port('out', JSON_SINGLE)],
+      }),
+      stepNode('s-vb', {
+        inputs: [port('brief', JSON_SINGLE)],
+        outputs: [port('out', JSON_SINGLE)],
+      }),
+      artifactNode('a-va', JSON_SINGLE),
+      artifactNode('a-vb', JSON_SINGLE),
+      stepNode('s-pick', {
+        inputs: [port('candidateA', JSON_SINGLE), port('candidateB', JSON_SINGLE)],
+        outputs: [port('out', JSON_SINGLE)],
+      }),
+      { ...artifactNode('a-selection', JSON_SINGLE), requiresApproval: true } as GraphNode,
+      stepNode('s-fan', {
+        inputs: [port('item', JSON_SINGLE)],
+        outputs: [port('out', JSON_LIST)],
+      }),
+      artifactNode('a-out', JSON_LIST),
+    ];
+    const edges: BipartiteEdge[] = [
+      { id: 'e-topic', source: 'a-topic', target: 's-brief', direction: 'artifact_to_step', slot: 'topic', kind: 'data' },
+      { id: 'e-brief', source: 's-brief', target: 'a-brief', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-brief-va', source: 'a-brief', target: 's-va', direction: 'artifact_to_step', slot: 'brief', kind: 'data' },
+      { id: 'e-brief-vb', source: 'a-brief', target: 's-vb', direction: 'artifact_to_step', slot: 'brief', kind: 'data' },
+      { id: 'e-va', source: 's-va', target: 'a-va', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-vb', source: 's-vb', target: 'a-vb', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-pick-a', source: 'a-va', target: 's-pick', direction: 'artifact_to_step', slot: 'candidateA', kind: 'data' },
+      { id: 'e-pick-b', source: 'a-vb', target: 's-pick', direction: 'artifact_to_step', slot: 'candidateB', kind: 'data' },
+      { id: 'e-selection', source: 's-pick', target: 'a-selection', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+      { id: 'e-branch-a', source: 's-pick', target: 'a-va', direction: 'step_to_artifact', slot: 'choice', kind: 'branch' },
+      { id: 'e-branch-b', source: 's-pick', target: 'a-vb', direction: 'step_to_artifact', slot: 'choice', kind: 'branch' },
+      { id: 'e-fan', source: 'a-selection', target: 's-fan', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+      { id: 'e-out', source: 's-fan', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    ];
+    return { graphId: 'g-s9-mixed', version: 1, blackboardSchemaVersion: 1, nodes, edges };
+  }
+
+  it('never runs the downstream fanout or reports success on a corrupt cached branch_select', async () => {
+    const repo = createItemRepo();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: createEventBus(),
+      repository: repo,
+      recordArtifact: async (artifact) => {
+        repo.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = mixedBranchGraph();
+    const topic: ArtifactEnvelope = {
+      artifactId: 'entry-topic',
+      runId: 'seed-run',
+      nodeId: 'a-topic',
+      attempt: 1,
+      inputHash: 'topic-hash',
+      type: 'json',
+      summary: 'topic',
+      storageUri: 'artifacts/topic.json',
+      sizeBytes: 3,
+    };
+    const first = await interpreter.run({
+      runId: 'run-s9-a',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-topic', topic]]),
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: {
+          ...itemEnvelope(context.planned.node.id, context.itemKey ?? '', context.planned.inputHash),
+          nodeId: context.planned.node.id,
+          runId: 'run-s9-a',
+        },
+      }),
+      requestApproval: async () => ({
+        decision: 'branch_select',
+        selectedBranchNodeId: 'a-va',
+        actorId: 'operator',
+        idempotencyKey: 'ik-s9-a',
+      }),
+    });
+    for (const [nodeId, artifact] of first.artifactsByNode) {
+      if (nodeId.includes('a-out')) continue; // keep the fanout output uncached
+      repo.cache.set(artifact.inputHash, artifact);
+    }
+
+    const executed: string[] = [];
+    const second = await interpreter.run({
+      runId: 'run-s9-b',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws',
+      seedArtifacts: new Map([['a-topic', topic]]),
+      // Host gates the cached selection whose durable branch decision is corrupt.
+      pendingApprovalArtifactIds: new Set(['a-selection']),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...itemEnvelope(context.planned.node.id, context.itemKey ?? '', context.planned.inputHash),
+            nodeId: context.planned.node.id,
+            runId: 'run-s9-b',
+          },
+        };
+      },
+      // Corrupt historical decision: branch_select with no chosen branch.
+      requestApproval: async () => ({
+        decision: 'branch_select',
+        actorId: 'operator',
+        idempotencyKey: 'ik-s9-b-corrupt',
+      }),
+    });
+    expect(second.status).toBe('failed');
+    expect(second.errors.some((entry) => /branch_select/i.test(entry.error))).toBe(true);
+    expect(executed).not.toContain('s-fan');
+    expect(second.artifactsByNode.get('a-out')).toBeUndefined();
+  }, 10_000);
+});

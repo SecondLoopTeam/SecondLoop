@@ -889,6 +889,9 @@ export function createRunFunction(deps: Dependencies) {
                 eq(artifactsTable.runId, targetRunId),
                 eq(artifactsTable.nodeId, nodeId),
                 eq(artifactsTable.itemKey, itemKey),
+                // Issue #191 [P0] R2-P1-1 (S4): a rejected manual edit must never override a
+                // newer attempt's valid AI artifact when the operator approves.
+                eq(artifactsTable.invalidated, false),
               ),
             );
           return pickArtifactRow(
@@ -1006,17 +1009,13 @@ export function createRunFunction(deps: Dependencies) {
       // Issue #191 [P0] F04/INV-4: re-inject the operator's branch_select across a restart. A
       // real selection prunes the losing branch before planning; a corrupt historical row with
       // no chosen branch is left unselected and its artifact kept gated (fail-closed below).
-      // S9: read the CURRENT valid attempt first (descending), never an unsorted `find` that lets
-      // an older selection shadow a newer one.
-      const branchSelectRows = approvalRows
-        .filter((entry) => entry.decision === 'branch_select')
-        .slice()
-        .sort((a, b) => b.attempt - a.attempt);
-      const validBranchRow = branchSelectRows.find(
-        (entry) =>
-          typeof entry.selectedBranchNodeId === 'string' && entry.selectedBranchNodeId !== '',
+      // S9: per node, ONLY the newest decision row is authoritative — an older valid row must
+      // never shadow a newer corrupt one, and an older corrupt row must never poison a newer
+      // repaired one.
+      const branchDecision = selectBranchDecisions(
+        approvalRows.filter((entry) => entry.decision === 'branch_select'),
       );
-      const selectedBranchNodeId = validBranchRow?.selectedBranchNodeId ?? undefined;
+      const selectedBranchNodeId = branchDecision.selectedBranchNodeId;
       const pendingApprovalArtifactIds = new Set<string>();
       // Issue #191 [P0] S3: only an artifact THIS run already produced (same-run recovery / the
       // N01 crash window) and has not approved AT THAT EXACT ATTEMPT is pending. Matching by
@@ -1033,6 +1032,20 @@ export function createRunFunction(deps: Dependencies) {
             edge.kind === 'data',
         )?.source;
         if (producer !== undefined && autoReleaseNodes.has(producer)) continue;
+        // Issue #191 [P0] R2-P0-1 (S8): a per-item element producer's aggregate artifact is
+        // gated by `run_items` (逐条审批), never by the whole-step pending set. Adding it here
+        // locks the aggregate forever on a persistent replay (no whole-step path clears it).
+        if (
+          producer !== undefined &&
+          graph.edges.some(
+            (edge) =>
+              edge.target === producer &&
+              edge.direction === 'artifact_to_step' &&
+              edge.fanout === 'element',
+          )
+        ) {
+          continue;
+        }
         const approvedThisAttempt = approvalRows.some(
           (row) =>
             row.nodeId === artifactId &&
@@ -1043,12 +1056,10 @@ export function createRunFunction(deps: Dependencies) {
         if (approvedThisAttempt) continue;
         pendingApprovalArtifactIds.add(artifactId);
       }
-      // A corrupt (historical) branch_select row with no chosen branch must fail closed: its
+      // A corrupt (latest) branch_select row with no chosen branch must fail closed: its
       // artifact stays gated so downstream never silently runs against both branches (S9).
-      for (const corrupt of branchSelectRows) {
-        if (typeof corrupt.selectedBranchNodeId !== 'string' || corrupt.selectedBranchNodeId === '') {
-          pendingApprovalArtifactIds.add(corrupt.nodeId);
-        }
+      for (const corruptNodeId of branchDecision.corruptNodeIds) {
+        pendingApprovalArtifactIds.add(corruptNodeId);
       }
 
       const result = await interpreter.run({
@@ -1607,6 +1618,41 @@ export async function resolveBaseRunChain(
     current = parent;
   }
   return chain;
+}
+
+export interface BranchSelectRowLike {
+  nodeId: string;
+  attempt: number;
+  selectedBranchNodeId: string | null;
+}
+
+/**
+ * Issue #191 [P0] S9: decide the branch selection from the CURRENT decision row per node.
+ *
+ * For each node ONLY its newest `branch_select` attempt is authoritative: an older valid row
+ * must never shadow a newer corrupt one, and an older corrupt row must never poison a newer
+ * repaired one. Returns the newest valid branch id (if any) and the nodes whose newest row is
+ * corrupt (missing/empty `selectedBranchNodeId`), which the caller keeps gated fail-closed.
+ */
+export function selectBranchDecisions(rows: readonly BranchSelectRowLike[]): {
+  selectedBranchNodeId: string | undefined;
+  corruptNodeIds: string[];
+} {
+  const latest = new Map<string, BranchSelectRowLike>();
+  for (const row of rows) {
+    const prev = latest.get(row.nodeId);
+    if (prev === undefined || row.attempt > prev.attempt) latest.set(row.nodeId, row);
+  }
+  const ordered = [...latest.values()].sort((a, b) => b.attempt - a.attempt);
+  const valid = ordered.find(
+    (row) => typeof row.selectedBranchNodeId === 'string' && row.selectedBranchNodeId !== '',
+  );
+  const corruptNodeIds = ordered
+    .filter(
+      (row) => typeof row.selectedBranchNodeId !== 'string' || row.selectedBranchNodeId === '',
+    )
+    .map((row) => row.nodeId);
+  return { selectedBranchNodeId: valid?.selectedBranchNodeId ?? undefined, corruptNodeIds };
 }
 
 /**

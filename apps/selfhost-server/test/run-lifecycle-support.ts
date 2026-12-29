@@ -61,8 +61,9 @@ export const DDL = [
     "invalidated" boolean DEFAULT false NOT NULL,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL
   )`,
-  // Matches `artifacts_cache_idx` in packages/db/src/schema.ts: the cache upsert targets it.
-  `CREATE UNIQUE INDEX "artifacts_cache_idx" ON "artifacts" ("workspace_id", "input_hash")`,
+  // Matches `artifacts_cache_idx` in packages/db/src/schema.ts / migration 0035: a NON-unique
+  // partial index over currently valid rows (artifacts are immutable per id).
+  `CREATE INDEX "artifacts_cache_idx" ON "artifacts" ("workspace_id", "input_hash") WHERE "invalidated" = false`,
   `CREATE TABLE "sandbox_results" (
     "run_id" text NOT NULL, "node_id" text NOT NULL, "item_key" text DEFAULT '' NOT NULL, "attempt" integer NOT NULL,
     "idempotency_key" text NOT NULL, "status" text NOT NULL, "artifacts" jsonb DEFAULT '[]' NOT NULL,

@@ -8,11 +8,13 @@ import {
   createLocalStorage,
   createLocalWorkflowRuntime,
   createPgliteDatabaseRuntime,
+  createSelfhostDurableRunner,
   createSelfhostRepository,
 } from '@secondloop/adapters-selfhost';
 import {
   approvals,
   artifacts as artifactsTable,
+  canvasEvents,
   runItems,
   runs as runsTable,
   sandboxResults,
@@ -170,6 +172,7 @@ interface Harness {
   recorded: ArtifactEnvelope[];
   events: CanvasStreamEvent[];
   dispatches: Array<{ nodeId: string; attempt: number; itemKey?: string }>;
+  dispatchEvents: Array<{ runId: string; nodeId: string; attempt: number; itemKey?: string }>;
   close: () => Promise<void>;
 }
 
@@ -204,9 +207,28 @@ async function createHarness(
   };
   const recorded: ArtifactEnvelope[] = [];
   const dispatches: Array<{ nodeId: string; attempt: number; itemKey?: string }> = [];
+  const dispatchEvents: Array<{
+    runId: string;
+    nodeId: string;
+    attempt: number;
+    itemKey?: string;
+  }> = [];
   const sandbox = {
-    async dispatchSkillJob(payload: { nodeId: string; attempt: number; itemKey?: string }) {
+    async dispatchSkillJob(payload: {
+      runId: string;
+      nodeId: string;
+      attempt: number;
+      itemKey?: string;
+    }) {
       dispatches.push({
+        nodeId: payload.nodeId,
+        attempt: payload.attempt,
+        ...(payload.itemKey === undefined || payload.itemKey === ''
+          ? {}
+          : { itemKey: payload.itemKey }),
+      });
+      dispatchEvents.push({
+        runId: payload.runId,
         nodeId: payload.nodeId,
         attempt: payload.attempt,
         ...(payload.itemKey === undefined || payload.itemKey === ''
@@ -306,6 +328,7 @@ async function createHarness(
     recorded,
     events,
     dispatches,
+    dispatchEvents,
     close: async () => {
       await runtime.stop();
       await database.close();
@@ -512,12 +535,13 @@ async function decideApproval(
   runId: string,
   itemKey: string,
   decision: 'approve' | 'reject',
-  extra: { attempt?: number; revisionInstruction?: string } = {},
+  extra: { attempt?: number; revisionInstruction?: string; nodeId?: string } = {},
 ): Promise<void> {
   const attempt = extra.attempt ?? 1;
+  const nodeId = extra.nodeId ?? 'a-out';
   await h.database.db.insert(approvals).values({
     runId,
-    nodeId: 'a-out',
+    nodeId,
     itemKey,
     attempt,
     decision,
@@ -525,19 +549,19 @@ async function decideApproval(
     annotations: null,
     revisionInstruction: extra.revisionInstruction ?? null,
     actorId: 'operator',
-    idempotencyKey: `ik-${runId}-${itemKey}-${String(attempt)}-${decision}`,
+    idempotencyKey: `ik-${runId}-${nodeId}-${itemKey}-${String(attempt)}-${decision}`,
   });
   await h.runtime.send({
-    id: `approval-${runId}-${itemKey}-${String(attempt)}-${decision}`,
+    id: `approval-${runId}-${nodeId}-${itemKey}-${String(attempt)}-${decision}`,
     name: APPROVAL_EVENT,
     data: {
       runId,
-      nodeId: 'a-out',
+      nodeId,
       itemKey,
       attempt,
       decision,
       actorId: 'operator',
-      idempotencyKey: `ik-${runId}-${itemKey}-${String(attempt)}-${decision}`,
+      idempotencyKey: `ik-${runId}-${nodeId}-${itemKey}-${String(attempt)}-${decision}`,
       ...(extra.revisionInstruction === undefined
         ? {}
         : { revisionInstruction: extra.revisionInstruction }),
@@ -1037,4 +1061,396 @@ describe('Issue #181 real run function with multi-item approval on local workflo
     }
   }, 30_000);
 
+});
+
+/**
+ * Issue #191 [P1] R2-P0-1 (S8): a per-item producer's aggregate artifact is gated by
+ * `run_items`, NEVER by the whole-step `pendingApprovalArtifactIds`. A persistent replay
+ * (Pass 2) after both items were approved must still run the downstream whole step `s-b`
+ * and produce `a-out`.
+ */
+function s8ReplayGraph(): GraphIR {
+  const source: ArtifactNode = { id: 'a-src', nodeType: 'artifact', label: 'source', dataType: JSON_LIST };
+  const element: StepNode = {
+    id: 's-a',
+    nodeType: 'step',
+    label: 'element',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: {
+      mode: 'builtin_transform',
+      transformOp: 'format_transform',
+      transformConfig: { as: 'markdown' },
+    },
+    inputs: [port('item', JSON_SINGLE)],
+    outputs: [port('out', MD_SINGLE)],
+    config: {},
+  };
+  const mid: ArtifactNode = {
+    id: 'a-mid',
+    nodeType: 'artifact',
+    label: 'mid',
+    dataType: MD_SINGLE,
+    requiresApproval: true,
+  };
+  const whole: StepNode = {
+    id: 's-b',
+    nodeType: 'step',
+    label: 'whole',
+    kind: 'light',
+    executionTier: 'fast',
+    lightSpec: {
+      mode: 'builtin_transform',
+      transformOp: 'format_transform',
+      transformConfig: { as: 'markdown' },
+    },
+    inputs: [port('in', MD_SINGLE)],
+    outputs: [port('out', MD_SINGLE)],
+    config: {},
+  };
+  const out: ArtifactNode = { id: 'a-out', nodeType: 'artifact', label: 'out', dataType: MD_SINGLE };
+  const edges: BipartiteEdge[] = [
+    { id: 'e-src-a', source: 'a-src', target: 's-a', direction: 'artifact_to_step', slot: 'item', kind: 'data', fanout: 'element' },
+    { id: 'e-a-mid', source: 's-a', target: 'a-mid', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+    { id: 'e-mid-b', source: 'a-mid', target: 's-b', direction: 'artifact_to_step', slot: 'in', kind: 'data' },
+    { id: 'e-b-out', source: 's-b', target: 'a-out', direction: 'step_to_artifact', slot: 'out', kind: 'data' },
+  ];
+  return { graphId: 'g-s8-replay', version: 1, blackboardSchemaVersion: 1, nodes: [source, element, mid, whole, out], edges };
+}
+
+async function seedRunForGraph(
+  h: Harness,
+  runId: string,
+  graph: GraphIR,
+  entries: Array<Record<string, unknown>>,
+): Promise<void> {
+  const blackboard: BlackboardSnapshot = { version: 1, contentHash: 'bb', entries: {}, assetUris: {} };
+  await h.database.db.insert(runsTable).values({
+    id: runId,
+    workspaceId: WORKSPACE,
+    graphId: graph.graphId,
+    graphVersion: graph.version,
+    graphSnapshot: graph,
+    blackboardSnapshot: blackboard,
+    status: 'queued',
+  });
+  const body = Buffer.from(JSON.stringify(entries), 'utf8');
+  const uri = await h.deps.storage.putObject(
+    `seed/${runId}.json`,
+    new Uint8Array(body).buffer,
+    'application/json',
+  );
+  await h.database.db.insert(artifactsTable).values({
+    id: `seed-list-${runId}`,
+    workspaceId: WORKSPACE,
+    runId,
+    nodeId: 'a-src',
+    attempt: 1,
+    inputHash: `seed-hash-${runId}`,
+    type: 'json',
+    summary: 'seed list',
+    storageUri: uri,
+    sizeBytes: body.byteLength,
+    origin: 'run',
+    itemKey: '',
+    items: entries.map((entry, index) => ({
+      elementId: index === 0 ? 'item-a' : 'item-b',
+      inline: entry,
+    })),
+  });
+}
+
+describe('Issue #191 S8: persistent replay does not gate downstream on per-item aggregate artifacts', () => {
+  it('runs the whole-step s-b and produces a-out after Pass 2 replay', async () => {
+    const h = await createHarness();
+    const runId = `run-s8-${randomUUID()}`;
+    const triggerId = `trigger-s8-${runId}`;
+    try {
+      await seedRunForGraph(h, runId, s8ReplayGraph(), [{ text: 'one' }, { text: 'two' }]);
+      await h.runtime.send({
+        id: triggerId,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId, workspaceId: WORKSPACE },
+      });
+      // Item approvals are processed one at a time: one parks and suspends the workflow, the
+      // next runs after that approval event resumes it.
+      const approvedKeys: string[] = [];
+      for (let i = 0; i < 2; i += 1) {
+        const next = await waitForValue(async () => {
+          const rows = await h.database.db.select().from(runItems).where(eq(runItems.runId, runId));
+          return (
+            rows.find(
+              (row) => row.state === 'awaiting_approval' && !approvedKeys.includes(row.itemKey),
+            ) ?? null
+          );
+        }, 'S8 item awaiting approval');
+        approvedKeys.push(next.itemKey);
+        await decideApproval(h, runId, next.itemKey, 'approve', {
+          attempt: next.attempt,
+          nodeId: 'a-mid',
+        });
+      }
+      const aOutWhere = and(
+        eq(artifactsTable.runId, runId),
+        eq(artifactsTable.nodeId, 'a-out'),
+        eq(artifactsTable.itemKey, ''),
+      );
+      await waitForValue(async () => {
+        const rows = await h.database.db.select().from(artifactsTable).where(aOutWhere);
+        return rows.length > 0 ? rows : null;
+      }, 'S8 pass 1 a-out produced');
+
+      // Simulate the crash window between a-mid's aggregate row existing and s-b recording
+      // a-out: remove a-out, then trigger a persistent replay (Pass 2).
+      await h.database.db.delete(artifactsTable).where(aOutWhere);
+      // A terminal business run is never re-launched by the runtime; reset it so the replay is
+      // actually executed (the crash window is before the run settled).
+      await h.database.db
+        .update(runsTable)
+        .set({ status: 'queued' })
+        .where(eq(runsTable.id, runId));
+      const replayTrigger = `trigger-s8-replay-${runId}`;
+      await h.runtime.send({
+        id: replayTrigger,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId, workspaceId: WORKSPACE },
+      });
+      await waitForValue(async () => {
+        const rows = await h.database.db.select().from(artifactsTable).where(aOutWhere);
+        return rows.length > 0 ? rows : null;
+      }, 'S8 pass 2 a-out re-produced');
+      const replayWorkflow = await workflowRunForTrigger(h, replayTrigger);
+      await waitForValue(async () => {
+        const rows = await h.database.db
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.id, replayWorkflow.id));
+        return rows[0]?.status === 'succeeded' ? true : null;
+      }, 'S8 replay workflow succeeded');
+      const aOutRows = await h.database.db.select().from(artifactsTable).where(aOutWhere);
+      expect(aOutRows.length).toBeGreaterThan(0);
+    } finally {
+      await h.close().catch(() => undefined);
+    }
+  }, 45_000);
+});
+
+async function seedSharedSourceAgenticRun(
+  h: Harness,
+  runId: string,
+  shared: { inputHash: string; storageUri: string; sizeBytes: number },
+): Promise<void> {
+  const graph = agenticApprovalGraph();
+  const blackboard: BlackboardSnapshot = { version: 1, contentHash: 'bb', entries: {}, assetUris: {} };
+  await h.database.db.insert(runsTable).values({
+    id: runId,
+    workspaceId: WORKSPACE,
+    graphId: graph.graphId,
+    graphVersion: graph.version,
+    graphSnapshot: graph,
+    blackboardSnapshot: blackboard,
+    status: 'queued',
+  });
+  await h.database.db.insert(artifactsTable).values({
+    id: `seed-source-${runId}`,
+    workspaceId: WORKSPACE,
+    runId,
+    nodeId: 'a-src',
+    attempt: 1,
+    inputHash: shared.inputHash,
+    type: 'markdown',
+    summary: 'seed source',
+    storageUri: shared.storageUri,
+    sizeBytes: shared.sizeBytes,
+    origin: 'run',
+    itemKey: '',
+    items: null,
+  });
+}
+
+/**
+ * Issue #191 [P0] F01 end-to-end (real PGlite + local workflow runtime + run-function):
+ * A explicitly approves its requiresApproval artifact → B reuses it免审 with no dispatch;
+ * rejecting B with NO revision instruction invalidates the borrowed source artifact; both
+ * a replay of B and a fresh C must therefore re-execute (not reuse the rejected bytes).
+ */
+describe('Issue #191 F01 end-to-end: cross-run reuse needs source approval; reject with no opinion invalidates', () => {
+  it('A approved → B reuses; reject B with no opinion → B replay and C re-dispatch', async () => {
+    const h = await createHarness();
+    const suffix = randomUUID().slice(0, 8);
+    const runA = `run-f01-a-${suffix}`;
+    const runB = `run-f01-b-${suffix}`;
+    const runC = `run-f01-c-${suffix}`;
+    try {
+      const bytes = Buffer.from('# shared source brief', 'utf8');
+      const storageUri = await h.deps.storage.putObject(
+        `seed/f01-shared-${suffix}.md`,
+        new Uint8Array(bytes).buffer,
+        'text/markdown',
+      );
+      const shared = {
+        inputHash: `f01-shared-src-${suffix}`,
+        storageUri,
+        sizeBytes: bytes.byteLength,
+      };
+      const runner = createSelfhostDurableRunner({
+        db: h.database.db,
+        eventSink: { send: async (event) => { await h.runtime.send(event as never); } },
+      }).runner;
+      const reportResult = async (
+        runId: string,
+        attempt: number,
+        artifactId: string,
+      ): Promise<void> => {
+        const artifact: ArtifactEnvelope = {
+          artifactId,
+          runId,
+          nodeId: 'a-out',
+          attempt,
+          inputHash: 'sandbox-input',
+          type: 'markdown',
+          summary: `agent output ${runId}#${String(attempt)}`,
+          storageUri: `sl://local/${runId}/${String(attempt)}.md`,
+          sizeBytes: 12,
+          origin: 'run',
+        };
+        await h.database.db.insert(sandboxResults).values({
+          runId,
+          nodeId: 's-agent',
+          itemKey: '',
+          attempt,
+          idempotencyKey: `${runId}:${String(attempt)}`,
+          status: 'succeeded',
+          artifacts: [artifact],
+          error: null,
+        });
+        await h.runtime.send({
+          id: `sandbox-result-${runId}-${String(attempt)}`,
+          name: SANDBOX_RESULT_EVENT,
+          data: { runId, nodeId: 's-agent', attempt, idempotencyKey: `${runId}:${String(attempt)}`, status: 'succeeded' },
+        });
+      };
+      const waitWorkflowStatus = async (triggerId: string, status: string) => {
+        const wf = await workflowRunForTrigger(h, triggerId);
+        return await waitForValue(async () => {
+          const rows = await h.database.db
+            .select()
+            .from(workflowRuns)
+            .where(eq(workflowRuns.id, wf.id));
+          return rows[0]?.status === status ? rows[0] : null;
+        }, `workflow ${triggerId} ${status}`);
+      };
+
+      // --- A: dispatch → sandbox result → explicit approve → succeeded ---
+      await seedSharedSourceAgenticRun(h, runA, shared);
+      const triggerA = `trigger-f01-a-${suffix}`;
+      await h.runtime.send({
+        id: triggerA,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId: runA, workspaceId: WORKSPACE },
+      });
+      await waitForValue(
+        async () =>
+          h.dispatchEvents.some((entry) => entry.runId === runA && entry.nodeId === 's-agent')
+            ? true
+            : null,
+        'F01 A dispatched',
+      );
+      const artAId = `art-f01-a-${suffix}`;
+      await reportResult(runA, 1, artAId);
+      await waitForValue(
+        async () =>
+          h.recorded.some(
+            (artifact) => artifact.runId === runA && artifact.nodeId === 'a-out' && artifact.attempt === 1,
+          )
+            ? true
+            : null,
+        'F01 A recorded a-out',
+      );
+      await runner.sendHumanSignal(runA, 'a-out', 1, {
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: `ik-f01-a-${suffix}`,
+      });
+      await waitWorkflowStatus(triggerA, 'succeeded');
+
+      // --- B: same source hash → reuses A's explicitly approved artifact免审, no dispatch ---
+      await seedSharedSourceAgenticRun(h, runB, shared);
+      const triggerB = `trigger-f01-b-${suffix}`;
+      await h.runtime.send({
+        id: triggerB,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId: runB, workspaceId: WORKSPACE },
+      });
+      await waitWorkflowStatus(triggerB, 'succeeded');
+      expect(h.dispatchEvents.filter((entry) => entry.runId === runB)).toEqual([]);
+
+      // B's durable log persisted its borrowed artifact_ready (the harness event bus is in
+      // memory only, so write the canvas_events row production would have persisted).
+      await h.database.db.insert(canvasEvents).values({
+        runId: runB,
+        seq: 1,
+        nodeId: 'a-out',
+        attempt: 1,
+        itemKey: null,
+        ts: Date.now(),
+        kind: 'artifact_ready',
+        payload: { artifactId: artAId, fromCache: true, sourceRunId: runA },
+      });
+
+      // --- Reject B with NO revision instruction → invalidates the borrowed artA ---
+      await runner.sendHumanSignal(runB, 'a-out', 1, {
+        decision: 'reject',
+        actorId: 'operator',
+        idempotencyKey: `ik-f01-b-reject-${suffix}`,
+      });
+      const artARow = (
+        await h.database.db.select().from(artifactsTable).where(eq(artifactsTable.id, artAId))
+      )[0];
+      expect(artARow?.invalidated).toBe(true);
+      const artAKept = (
+        await h.database.db.select().from(artifactsTable).where(eq(artifactsTable.id, artAId))
+      )[0];
+      expect(artAKept).toBeDefined(); // historical preview/download stays readable
+
+      // --- B replay: rejected source must not be reused → re-dispatch ---
+      // A terminal business run is never re-launched by the runtime; simulate a durable replay
+      // of an in-flight B (status reset out of terminal) after the reject invalidated artA.
+      await h.database.db
+        .update(runsTable)
+        .set({ status: 'queued' })
+        .where(eq(runsTable.id, runB));
+      const replayTriggerB = `trigger-f01-b-replay-${suffix}`;
+      await h.runtime.send({
+        id: replayTriggerB,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId: runB, workspaceId: WORKSPACE },
+      });
+      await waitForValue(
+        async () =>
+          h.dispatchEvents.some((entry) => entry.runId === runB && entry.nodeId === 's-agent')
+            ? true
+            : null,
+        'F01 B replay re-dispatched',
+      );
+
+      // --- C: fresh run with same source hash must NOT reuse the rejected artifact ---
+      await seedSharedSourceAgenticRun(h, runC, shared);
+      const triggerC = `trigger-f01-c-${suffix}`;
+      await h.runtime.send({
+        id: triggerC,
+        name: RUN_REQUESTED_EVENT,
+        data: { runId: runC, workspaceId: WORKSPACE },
+      });
+      await waitForValue(
+        async () =>
+          h.dispatchEvents.some((entry) => entry.runId === runC && entry.nodeId === 's-agent')
+            ? true
+            : null,
+        'F01 C re-dispatched (did not reuse)',
+      );
+    } finally {
+      await h.close().catch(() => undefined);
+    }
+  }, 60_000);
 });

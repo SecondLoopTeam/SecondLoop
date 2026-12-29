@@ -5,7 +5,7 @@ import type {
   RecordRunItemParams,
   RunItemRecord,
 } from '@secondloop/core';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
 import { activeJobs, artifacts, nodeExecutions, runItems, runs } from './schema.js';
 
@@ -102,6 +102,10 @@ export function createCasRepository(db: RepositoryDb) {
             eq(artifacts.invalidated, false),
           ),
         )
+        // Issue #191 [P0] S2/S7: multiple valid rows can share one (workspace, input_hash) when
+        // two runs recompute the same unapproved hash. Pick the newest valid row deterministically
+        // so the result never depends on physical row order.
+        .orderBy(desc(artifacts.createdAt), desc(artifacts.id))
         .limit(1);
       const row = rows[0];
       if (!row) return null;

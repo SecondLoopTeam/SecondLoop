@@ -165,7 +165,15 @@ export async function withApprovedManualArtifact(
   const rows = await deps.db
     .select()
     .from(artifactsTable)
-    .where(and(eq(artifactsTable.runId, runId), eq(artifactsTable.nodeId, nodeId)));
+    .where(
+      and(
+        eq(artifactsTable.runId, runId),
+        eq(artifactsTable.nodeId, nodeId),
+        // Issue #191 [P0] R2-P1-1 (S4): a rejected (invalidated) manual edit must never be
+        // attached to a later approval over a newer valid AI artifact.
+        eq(artifactsTable.invalidated, false),
+      ),
+    );
   const manual = pickArtifactRow(
     rows.map(toEnvelope).filter((row) => row.origin === 'manual'),
   );
@@ -260,8 +268,7 @@ export function registerArtifactRoutes(api: Hono, deps: Dependencies): void {
       );
 
     const manualId = randomUUID();
-    // Its own namespace, so it can never collide with a real cache key and
-    // `artifacts_cache_idx` stays a plain unique index.
+    // Its own namespace, so it can never collide with a real cache key.
     const inputHash = manualInputHash(aiRow?.id ?? base.id, 1);
     await deps.db.insert(artifactsTable).values({
       id: manualId,

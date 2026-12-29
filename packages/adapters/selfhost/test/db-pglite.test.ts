@@ -790,7 +790,8 @@ describe('Issue #191 migration 0035: rejected artifacts are invalidated, never d
       );
       expect(Number(kept[0]?.count)).toBe(1);
 
-      // A fresh legitimate re-execution of the same hash resets the flag (seedArtifact).
+      // A fresh legitimate re-execution of the same hash inserts a NEW valid row (new id); the
+      // invalidated historical row is never resurrected (invalidated is monotonic).
       await seed.seedArtifact(workspaceId, { ...artifact, artifactId: `art-0035b-${suffix}` });
       expect(await repository.findCachedArtifactByInputHash(workspaceId, inputHash)).not.toBeNull();
     } finally {

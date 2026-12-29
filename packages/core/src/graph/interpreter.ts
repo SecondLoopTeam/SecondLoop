@@ -680,15 +680,10 @@ export class GraphInterpreter {
           );
         }
         if (chosen.origin !== 'manual' && !sameRunReplay) cacheHits.push(outputArtifact.id);
-        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
-        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
-          artifactId: chosen.artifactId,
-          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
-          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
-        });
         if (!needsApproval) {
-          // S5: a cross-run branch_select hit must prune the losing branch before the join is
-          // planned; the host resolves the exact source decision for this cached row.
+          // S5: resolve the source run's branch selection BEFORE exposing the artifact to the
+          // map / awaiting any emit, so a concurrent sibling cannot plan the join with both
+          // branches before the selection is applied.
           if (chosen.runId !== runId && outputArtifact.requiresApproval === true) {
             const branchId = await params.resolveCrossRunBranchSelection?.(
               chosen.runId,
@@ -697,8 +692,14 @@ export class GraphInterpreter {
             );
             if (branchId !== undefined) selectedBranchNodeId = branchId;
           }
-          return null;
         }
+        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
+        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
+          artifactId: chosen.artifactId,
+          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
+          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
+        });
+        if (!needsApproval) return null;
         const { decision } = await settleWholeApproval(
           outputArtifact,
           step.id,
@@ -2139,13 +2140,10 @@ export class GraphInterpreter {
           );
         }
         if (chosen.origin !== 'manual' && !sameRunReplay) cacheHits.push(outputArtifact.id);
-        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
-        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
-          artifactId: chosen.artifactId,
-          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
-          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
-        });
         if (!needsApproval) {
+          // S5/S9: resolve the source run's branch selection BEFORE exposing the artifact to the
+          // map / awaiting any emit, so a concurrent sibling cannot plan the join with both
+          // branches before the selection is applied.
           if (chosen.runId !== runId && outputArtifact.requiresApproval === true) {
             const branchId = await params.resolveCrossRunBranchSelection?.(
               chosen.runId,
@@ -2154,8 +2152,14 @@ export class GraphInterpreter {
             );
             if (branchId !== undefined) selectedBranchNodeId = branchId;
           }
-          return;
         }
+        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
+        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
+          artifactId: chosen.artifactId,
+          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
+          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
+        });
+        if (!needsApproval) return;
         const { decision: cachedDecision } = await settleWholeApproval(
           outputArtifact,
           step.id,
@@ -3056,7 +3060,8 @@ function isBranchSelection(
   return (
     decision !== null &&
     decision.decision === 'branch_select' &&
-    typeof decision.selectedBranchNodeId === 'string'
+    typeof decision.selectedBranchNodeId === 'string' &&
+    decision.selectedBranchNodeId !== ''
   );
 }
 

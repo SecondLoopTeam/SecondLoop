@@ -368,10 +368,12 @@ describe('approval recovery across a restart', () => {
     expect(second.attemptsByNode.get('a-selection')).toBe(3);
   });
 
-  it('does not re-ask the human when the checkpoint artifact is already produced', async () => {
+  it('reuses a cross-run checkpoint artifact免审 when its source run explicitly approved it', async () => {
     const { interpreter, repository } = harness();
     const graph = divergenceGraph();
 
+    // Source run records an explicit approving decision (production `run-function.ts` only
+    // lets a cross-run requiresApproval hit skip re-approval in this case).
     const first = await interpreter.run({
       runId: 'run-resume-1',
       graph,
@@ -381,30 +383,40 @@ describe('approval recovery across a restart', () => {
         status: 'succeeded',
         artifact: envelope(context.planned.node.id, context.planned.inputHash),
       }),
-      requestApproval: async () => null,
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'idem-approve-source',
+      }),
     });
     for (const artifact of first.artifactsByNode.values()) {
       repository.cache.set(artifact.inputHash, artifact);
     }
 
     let approvals = 0;
+    const executed: string[] = [];
     const second = await interpreter.run({
       runId: 'run-resume-2',
       graph,
       blackboard: blackboard(),
       workspaceId: 'ws-divergence',
       nextAttemptByNode: first.attemptsByNode,
-      executeNode: async (context) => ({
-        status: 'succeeded',
-        artifact: envelope(context.planned.node.id, context.planned.inputHash),
-      }),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
       requestApproval: async () => {
         approvals += 1;
         return null;
       },
     });
 
+    // Same inputs + explicitly approved source → cache hits, no re-approval, no re-execution.
     expect(approvals).toBe(0);
+    expect(executed).toEqual([]);
     expect(second.executed).toEqual([]);
     expect(second.cacheHits).toContain('a-selection');
     // The decision made before the restart is still in force, so the join keeps its inputs.
@@ -588,17 +600,27 @@ describe('Issue #191 N01: produced-but-unapproved artifact re-enters approval on
     expect(approvals).toBe(0);
   });
 
-  it('re-asks when a cross-run cache hit represents an UNAPPROVED (missing) source', async () => {
-    // The host marks an artifact pending when its source run produced it but never approved it
-    // (裁决 2): such a hit must be re-reviewed, never silently reused. This is the mirror of the
-    // approved-source sample above.
-    const repository = cacheRepository();
+  it('recomputes a cross-run hit whose source has NO approving decision (missing), matching run-function', async () => {
+    // Production `run-function.ts` wrapper: a cross-run requiresApproval artifact is only
+    //免审-reused when the source run recorded an explicit approving decision; a `missing`
+    // source makes `findCachedArtifactByInputHash` return null so the step re-executes and
+    // re-enters approval. Model that wrapper here rather than hand-setting pending state.
+    const base = cacheRepository();
+    let consumerRunId = '';
     const interpreter = new GraphInterpreter({
       sandbox: noopSandbox,
       eventBus: recordingBus(),
-      repository,
+      repository: {
+        ...base,
+        async findCachedArtifactByInputHash(workspaceId, inputHash) {
+          const cached = await base.findCachedArtifactByInputHash(workspaceId, inputHash);
+          if (cached === null) return null;
+          if (cached.runId !== consumerRunId && cached.nodeId === 'a-x') return null;
+          return cached;
+        },
+      },
       recordArtifact: async (artifact) => {
-        repository.cache.set(artifact.inputHash, artifact);
+        base.cache.set(artifact.inputHash, artifact);
       },
     });
     const graph = singleApprovalGraph();
@@ -618,28 +640,32 @@ describe('Issue #191 N01: produced-but-unapproved artifact re-enters approval on
       requestApproval: async () => null,
     });
     const fromSource = first.artifactsByNode.get('a-x');
-    repository.cache.set(fromSource!.inputHash, fromSource!);
+    base.cache.set(fromSource!.inputHash, fromSource!);
 
+    consumerRunId = 'run-consumer-missing';
     let approvals = 0;
     let executed = 0;
     await interpreter.run({
-      runId: 'run-consumer-missing',
+      runId: consumerRunId,
       graph,
       blackboard: blackboard(),
       workspaceId: 'ws-n01',
       seedArtifacts: seeded,
-      pendingApprovalArtifactIds: new Set(['a-x']),
-      executeNode: async () => {
+      executeNode: async (context) => {
         executed += 1;
-        throw new Error('a missing-approval source must be re-reviewed, not reused as released');
+        return {
+          status: 'succeeded',
+          artifact: { ...entryArtifact('a-x', context.planned.inputHash, consumerRunId) },
+        };
       },
       requestApproval: async () => {
         approvals += 1;
         return null;
       },
     });
+    // Missing source is not免审: the step re-executes and re-enters approval.
+    expect(executed).toBe(1);
     expect(approvals).toBeGreaterThanOrEqual(1);
-    expect(executed).toBe(0);
   });
 });
 
@@ -714,7 +740,11 @@ describe('Issue #191 S5: cross-run branch_select prunes the loser', () => {
         idempotencyKey: 'idem-s5',
       }),
     });
-    for (const artifact of first.artifactsByNode.values()) {
+    // Cache everything EXCEPT a-final so s-join actually executes in the second run and its
+    // upstream input list is observed (caching a-final would skip s-join entirely and make the
+    // assertion below vacuous).
+    for (const [nodeId, artifact] of first.artifactsByNode) {
+      if (nodeId === 'a-final') continue;
       repository.cache.set(artifact.inputHash, artifact);
     }
 
@@ -731,7 +761,9 @@ describe('Issue #191 S5: cross-run branch_select prunes the loser', () => {
       requestApproval: async () => null,
     });
     expect(second.status).toBe('succeeded');
-    expect(upstream.get('s-join') ?? []).not.toContain('a-variant-b');
+    expect(second.executed).toContain('s-join');
+    // Real assertion: s-join's upstream is exactly the selection + the winning candidate.
+    expect([...(upstream.get('s-join') ?? [])].sort()).toEqual(['a-selection', 'a-variant-a']);
   });
 });
 
