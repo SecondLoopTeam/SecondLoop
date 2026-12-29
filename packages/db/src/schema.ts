@@ -186,10 +186,25 @@ export const artifacts = pgTable(
     items: jsonb('items').$type<ArtifactItem[] | null>(),
     /** True when the artifact covers only part of its source list (trial / partial failure). */
     partial: boolean('partial').notNull().default(false),
+    /**
+     * True when this cached row's bytes were rejected (Issue #191 [P0] F01). Rejected rows are
+     * kept so `/artifacts/:id/preview` / downloads never 404, but are excluded from cache
+     * lookups: a rejected artifact must never be reused cross-run or as a免审 checkpoint.
+     * Monotonic: once true it never flips back. A fresh legitimate re-execution of the same
+     * hash inserts a brand-new row (new id) instead of reviving this one.
+     */
+    invalidated: boolean('invalidated').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    uniqueIndex('artifacts_cache_idx').on(table.workspaceId, table.inputHash),
+    index('artifacts_cache_idx')
+      .on(table.workspaceId, table.inputHash)
+      // Issue #191 [P0] F01/S1/S2/S7: NOT unique. Artifacts are immutable per id — a valid
+      // and an invalidated row (or two valid rows from distinct runs recomputing the same
+      // unapproved hash) may coexist for lookup; `seedArtifact` inserts with ON CONFLICT (id)
+      // DO NOTHING and `findCachedArtifactByInputHash` deterministically picks the newest
+      // valid row, so a recompute never overwrites/destroys another run's artifact identity.
+      .where(sql`${table.invalidated} = false`),
     index('artifacts_run_idx').on(table.runId, table.nodeId),
     index('artifacts_run_node_item_idx').on(table.runId, table.nodeId, table.itemKey),
   ],
@@ -227,6 +242,13 @@ export const approvals = pgTable(
     actorId: text('actor_id').notNull(),
     /** Replaying the same key must not produce a second decision. */
     idempotencyKey: text('idempotency_key').notNull(),
+    /**
+     * Issue #191 [P0] S1/S2: the exact artifact row a `reject` invalidates, bound when the
+     * signal is written (scoped to the trusted run's workspace) instead of a broad (node, item,
+     * attempt) UPDATE that could hit another workspace's identically-named node. Non-reject
+     * decisions and legacy rows carry null.
+     */
+    artifactId: text('artifact_id'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

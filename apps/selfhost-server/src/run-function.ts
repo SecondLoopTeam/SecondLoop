@@ -327,21 +327,128 @@ export function createRunFunction(deps: Dependencies) {
       const rejectedApprovals = approvalRows.filter(
         (row) => row.decision === 'reject',
       );
+
+      // ----- Issue #191 [P0] approval-gate derivation (N01 / F01 / F03 / F04) -----
+      // Decisions that mean "a human approved this artifact": a cross-run hit may only be
+      // reused免审 when the source run recorded one of these (裁决 2, INV-2).
+      const APPROVING_DECISIONS = new Set(['approve', 'branch_select', 'exclude', 'adopt']);
+      // Artifact-node ids whose graph node requires approval (the whole-step list producer or a
+      // per-item output). Used to decide whether a cross-run hit needs a source approval.
+      const requiresApprovalArtifactIds = new Set<string>();
+      for (const node of graph.nodes) {
+        if (node.nodeType === 'artifact' && node.requiresApproval === true) {
+          requiresApprovalArtifactIds.add(node.id);
+        }
+      }
+      // Source-run approval rows, memoized by exact (run,node,item,attempt). A cross-run hit is
+      // only免审 when the source explicitly approved; a `branch_select` additionally requires a
+      // non-empty chosen branch (S5: an empty/id-less source selection is NOT a valid approval).
+      const sourceApprovalMemo = new Map<
+        string,
+        Array<{ decision: string; selectedBranchNodeId: string | null }>
+      >();
+      const sourceApprovalRows = async (
+        sourceRunId: string,
+        nodeId: string,
+        sourceItemKey: string,
+        sourceAttempt: number,
+      ): Promise<Array<{ decision: string; selectedBranchNodeId: string | null }>> => {
+        const memoKey = `${sourceRunId}\u0000${nodeId}\u0000${sourceItemKey}\u0000${String(sourceAttempt)}`;
+        const hit = sourceApprovalMemo.get(memoKey);
+        if (hit !== undefined) return hit;
+        const rows = await tracked(() =>
+          deps.db
+            .select({
+              decision: approvals.decision,
+              selectedBranchNodeId: approvals.selectedBranchNodeId,
+            })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.runId, sourceRunId),
+                eq(approvals.nodeId, nodeId),
+                eq(approvals.itemKey, sourceItemKey),
+                eq(approvals.attempt, sourceAttempt),
+              ),
+            ),
+        );
+        sourceApprovalMemo.set(memoKey, rows);
+        return rows;
+      };
+      // A source decision authorises免审 reuse only if it is an approving decision, and a
+      // `branch_select` must name a branch (S5). `missing`/`reject`/`branch_select(null)` never do.
+      const sourceDecisionAuthorisesReuse = (
+        rows: Array<{ decision: string; selectedBranchNodeId: string | null }>,
+      ): boolean =>
+        rows.some(
+          (r) =>
+            r.decision === 'approve' ||
+            r.decision === 'exclude' ||
+            r.decision === 'adopt' ||
+            (r.decision === 'branch_select' &&
+              typeof r.selectedBranchNodeId === 'string' &&
+              r.selectedBranchNodeId !== ''),
+        );
+      const sourceApprovalMemoBool = new Map<string, boolean>();
+      const sourceHasApprovingDecision = async (
+        sourceRunId: string,
+        nodeId: string,
+        sourceItemKey: string,
+        sourceAttempt: number,
+      ): Promise<boolean> => {
+        const memoKey = `${sourceRunId}\u0000${nodeId}\u0000${sourceItemKey}\u0000${String(sourceAttempt)}`;
+        const hit = sourceApprovalMemoBool.get(memoKey);
+        if (hit !== undefined) return hit;
+        const rows = await sourceApprovalRows(sourceRunId, nodeId, sourceItemKey, sourceAttempt);
+        const value = sourceDecisionAuthorisesReuse(rows);
+        sourceApprovalMemoBool.set(memoKey, value);
+        return value;
+      };
+      // S5: the chosen branch of a source `branch_select`, for pruning the loser cross-run.
+      const resolveSourceBranchSelection = async (
+        sourceRunId: string,
+        nodeId: string,
+        sourceAttempt: number,
+      ): Promise<string | undefined> => {
+        const rows = await sourceApprovalRows(sourceRunId, nodeId, '', sourceAttempt);
+        const branch = rows.find(
+          (r) =>
+            r.decision === 'branch_select' &&
+            typeof r.selectedBranchNodeId === 'string' &&
+            r.selectedBranchNodeId !== '',
+        );
+        return branch?.selectedBranchNodeId ?? undefined;
+      };
       const repositoryForRun = {
         ...deps.repository,
         async findCachedArtifactByInputHash(workspaceId: string, inputHash: string) {
           const cached = await tracked(() =>
             deps.repository.findCachedArtifactByInputHash(workspaceId, inputHash),
           );
-          if (cached === null || cached.runId !== runId) return cached;
+          if (cached === null) return cached;
           const itemKey = cached.itemKey ?? '';
-          const rejected = rejectedApprovals.some(
-            (row) =>
-              row.nodeId === cached.nodeId &&
-              row.attempt === cached.attempt &&
-              (row.itemKey ?? '') === itemKey,
+          if (cached.runId === runId) {
+            // Same-run durable replay: hide rows this run already rejected (the invalidation
+            // flag is the durable belt; this is the in-memory Braces for a same-slice replay).
+            const rejected = rejectedApprovals.some(
+              (row) =>
+                row.nodeId === cached.nodeId &&
+                row.attempt === cached.attempt &&
+                (row.itemKey ?? '') === itemKey,
+            );
+            return rejected ? null : cached;
+          }
+          // Cross-run hit (裁决 2 / INV-2): a requiresApproval artifact may be reused免审 ONLY
+          // when its source run recorded an explicit approving decision. `missing` or `reject`
+          // must not be免审-reused — return null so the step re-executes and re-enters approval.
+          if (!requiresApprovalArtifactIds.has(cached.nodeId)) return cached;
+          const approved = await sourceHasApprovingDecision(
+            cached.runId,
+            cached.nodeId,
+            itemKey,
+            cached.attempt,
           );
-          return rejected ? null : cached;
+          return approved ? cached : null;
         },
         ...(deps.repository.listRunItems === undefined
           ? {}
@@ -782,6 +889,9 @@ export function createRunFunction(deps: Dependencies) {
                 eq(artifactsTable.runId, targetRunId),
                 eq(artifactsTable.nodeId, nodeId),
                 eq(artifactsTable.itemKey, itemKey),
+                // Issue #191 [P0] R2-P1-1 (S4): a rejected manual edit must never override a
+                // newer attempt's valid AI artifact when the operator approves.
+                eq(artifactsTable.invalidated, false),
               ),
             );
           return pickArtifactRow(
@@ -896,6 +1006,62 @@ export function createRunFunction(deps: Dependencies) {
       // honoured on the next replay; a step memo would freeze the value from the first pass.
       const autoReleaseNodes = await tracked(() => loadAutoReleaseNodes(deps, runId, graph));
 
+      // Issue #191 [P0] F04/INV-4: re-inject the operator's branch_select across a restart. A
+      // real selection prunes the losing branch before planning; a corrupt historical row with
+      // no chosen branch is left unselected and its artifact kept gated (fail-closed below).
+      // S9: per node, ONLY the newest decision row is authoritative — an older valid row must
+      // never shadow a newer corrupt one, and an older corrupt row must never poison a newer
+      // repaired one.
+      const branchDecision = selectBranchDecisions(
+        approvalRows.filter((entry) => entry.decision === 'branch_select'),
+      );
+      const selectedBranchNodeId = branchDecision.selectedBranchNodeId;
+      const pendingApprovalArtifactIds = new Set<string>();
+      // Issue #191 [P0] S3: only an artifact THIS run already produced (same-run recovery / the
+      // N01 crash window) and has not approved AT THAT EXACT ATTEMPT is pending. Matching by
+      // (node, '', attempt) — never a bare node — so another attempt's approval or a sibling
+      // item's release cannot leave a fresh version ungated. A cross-run artifact borrowed from
+      // an approved source is absent here (it belongs to another run) so it stays免审.
+      for (const artifactId of requiresApprovalArtifactIds) {
+        const seeded = seedArtifacts.get(artifactId);
+        if (seeded === undefined || seeded.runId !== runId) continue;
+        const producer = graph.edges.find(
+          (edge) =>
+            edge.target === artifactId &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        )?.source;
+        if (producer !== undefined && autoReleaseNodes.has(producer)) continue;
+        // Issue #191 [P0] R2-P0-1 (S8): a per-item element producer's aggregate artifact is
+        // gated by `run_items` (逐条审批), never by the whole-step pending set. Adding it here
+        // locks the aggregate forever on a persistent replay (no whole-step path clears it).
+        if (
+          producer !== undefined &&
+          graph.edges.some(
+            (edge) =>
+              edge.target === producer &&
+              edge.direction === 'artifact_to_step' &&
+              edge.fanout === 'element',
+          )
+        ) {
+          continue;
+        }
+        const approvedThisAttempt = approvalRows.some(
+          (row) =>
+            row.nodeId === artifactId &&
+            (row.itemKey ?? '') === '' &&
+            row.attempt === seeded.attempt &&
+            APPROVING_DECISIONS.has(row.decision),
+        );
+        if (approvedThisAttempt) continue;
+        pendingApprovalArtifactIds.add(artifactId);
+      }
+      // A corrupt (latest) branch_select row with no chosen branch must fail closed: its
+      // artifact stays gated so downstream never silently runs against both branches (S9).
+      for (const corruptNodeId of branchDecision.corruptNodeIds) {
+        pendingApprovalArtifactIds.add(corruptNodeId);
+      }
+
       const result = await interpreter.run({
         runId,
         graph,
@@ -905,6 +1071,14 @@ export function createRunFunction(deps: Dependencies) {
         startSeq: highestSeq,
         alreadyEmitted,
         nextAttemptByNode: new Map(nextAttemptByNode),
+        ...(selectedBranchNodeId === undefined ? {} : { selectedBranchNodeId }),
+        // S6: in production a configured requester that times out (`null`) is not approval.
+        approvalTimeoutFailsClosed: true,
+        // S5: prune a cross-run branch_select's losing branch before planning the join.
+        resolveCrossRunBranchSelection: resolveSourceBranchSelection,
+        ...(pendingApprovalArtifactIds.size === 0
+          ? {}
+          : { pendingApprovalArtifactIds }),
         ...(itemRevisionInstructionsByItem.length === 0
           ? {}
           : { itemRevisionInstructionsByItem: new Map(itemRevisionInstructionsByItem) }),
@@ -1446,6 +1620,41 @@ export async function resolveBaseRunChain(
   return chain;
 }
 
+export interface BranchSelectRowLike {
+  nodeId: string;
+  attempt: number;
+  selectedBranchNodeId: string | null;
+}
+
+/**
+ * Issue #191 [P0] S9: decide the branch selection from the CURRENT decision row per node.
+ *
+ * For each node ONLY its newest `branch_select` attempt is authoritative: an older valid row
+ * must never shadow a newer corrupt one, and an older corrupt row must never poison a newer
+ * repaired one. Returns the newest valid branch id (if any) and the nodes whose newest row is
+ * corrupt (missing/empty `selectedBranchNodeId`), which the caller keeps gated fail-closed.
+ */
+export function selectBranchDecisions(rows: readonly BranchSelectRowLike[]): {
+  selectedBranchNodeId: string | undefined;
+  corruptNodeIds: string[];
+} {
+  const latest = new Map<string, BranchSelectRowLike>();
+  for (const row of rows) {
+    const prev = latest.get(row.nodeId);
+    if (prev === undefined || row.attempt > prev.attempt) latest.set(row.nodeId, row);
+  }
+  const ordered = [...latest.values()].sort((a, b) => b.attempt - a.attempt);
+  const valid = ordered.find(
+    (row) => typeof row.selectedBranchNodeId === 'string' && row.selectedBranchNodeId !== '',
+  );
+  const corruptNodeIds = ordered
+    .filter(
+      (row) => typeof row.selectedBranchNodeId !== 'string' || row.selectedBranchNodeId === '',
+    )
+    .map((row) => row.nodeId);
+  return { selectedBranchNodeId: valid?.selectedBranchNodeId ?? undefined, corruptNodeIds };
+}
+
 /**
  * Every artifact already recorded for this run and its ancestor chain, keyed by artifact-node id.
  *
@@ -1474,9 +1683,15 @@ export async function loadExistingArtifacts(
     .select()
     .from(artifactsTable)
     .where(
-      chain.length === 1
-        ? eq(artifactsTable.runId, runId)
-        : inArray(artifactsTable.runId, chain),
+      and(
+        chain.length === 1
+          ? eq(artifactsTable.runId, runId)
+          : inArray(artifactsTable.runId, chain),
+        // Issue #191 [P0] S4: a rejected (invalidated) row must never seed an execution replay —
+        // otherwise an old rejected manual shadows the fresh AI. Historical preview/download read
+        // the full table (by id) and stay visible; only execution dispatch excludes it.
+        eq(artifactsTable.invalidated, false),
+      ),
     );
 
   // Group by node *and* chain distance, then let the shared rule pick inside the nearest

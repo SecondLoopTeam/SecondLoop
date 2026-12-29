@@ -702,6 +702,7 @@ const DDL = [
     "revision_instruction" text,
     "actor_id" text NOT NULL,
     "idempotency_key" text NOT NULL,
+    "artifact_id" text,
     "created_at" timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT "approvals_run_id_node_id_item_key_attempt_pk" PRIMARY KEY("run_id","node_id","item_key","attempt")
   )`,

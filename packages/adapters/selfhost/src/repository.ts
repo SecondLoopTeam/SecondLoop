@@ -94,45 +94,33 @@ export function createSelfhostRepository(
     },
 
     async seedArtifact(workspaceId, artifact): Promise<void> {
-      await db
-        .insert(artifacts)
-        .values({
-          id: artifact.artifactId,
-          workspaceId,
-          runId: artifact.runId,
-          nodeId: artifact.nodeId,
-          attempt: artifact.attempt,
-          inputHash: artifact.inputHash,
-          type: artifact.type,
-          summary: artifact.summary,
-          storageUri: artifact.storageUri,
-          sizeBytes: artifact.sizeBytes,
-          manifestUri: artifact.manifestUri ?? null,
-          previewMeta: artifact.previewMeta ?? null,
-          origin: artifact.origin ?? 'run',
-          itemKey: artifact.itemKey ?? '',
-          items: artifact.items ?? null,
-          partial: artifact.partial === true,
-        })
-        .onConflictDoUpdate({
-          target: [artifacts.workspaceId, artifacts.inputHash],
-          set: {
-            id: artifact.artifactId,
-            runId: artifact.runId,
-            nodeId: artifact.nodeId,
-            attempt: artifact.attempt,
-            type: artifact.type,
-            summary: artifact.summary,
-            storageUri: artifact.storageUri,
-            sizeBytes: artifact.sizeBytes,
-            manifestUri: artifact.manifestUri ?? null,
-            previewMeta: artifact.previewMeta ?? null,
-            origin: artifact.origin ?? 'run',
-            itemKey: artifact.itemKey ?? '',
-            items: artifact.items ?? null,
-            partial: artifact.partial === true,
-          },
-        });
+      // Issue #191 [P0] S2/S7: artifacts are immutable per id. `ON CONFLICT (id) DO NOTHING`
+      // guarantees:
+      //  - a same-hash recompute never overwrites another run's / another id's row (each
+      //    historical identity stays readable; neither reject nor recompute destroys the other);
+      //  - `invalidated` is monotonic: replaying an old write whose id was rejected hits the
+      //    existing invalidated row and never resurrects it;
+      //  - concurrent duplicate seeds of the same id are idempotent (no 23505 primary-key race).
+      const values = {
+        id: artifact.artifactId,
+        workspaceId,
+        runId: artifact.runId,
+        nodeId: artifact.nodeId,
+        attempt: artifact.attempt,
+        inputHash: artifact.inputHash,
+        type: artifact.type,
+        summary: artifact.summary,
+        storageUri: artifact.storageUri,
+        sizeBytes: artifact.sizeBytes,
+        manifestUri: artifact.manifestUri ?? null,
+        previewMeta: artifact.previewMeta ?? null,
+        origin: artifact.origin ?? 'run',
+        itemKey: artifact.itemKey ?? '',
+        items: artifact.items ?? null,
+        partial: artifact.partial === true,
+        invalidated: false,
+      };
+      await db.insert(artifacts).values(values).onConflictDoNothing();
     },
 
     async readNodeExecution(runId, nodeId): Promise<NodeExecutionRecord | null> {

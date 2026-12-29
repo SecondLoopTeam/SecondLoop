@@ -23,6 +23,7 @@ import {
   type ApprovalPumpStep,
   loadExistingArtifacts,
   replayOnceOnlyKeys,
+  selectBranchDecisions,
   replayAttemptState,
   stepId,
   awaitSandboxResult,
@@ -387,13 +388,16 @@ function envelopeOf(nodeId: string, inputHash: string): ArtifactEnvelope {
 }
 
 describe('replayOnceOnlyKeys', () => {
-  it('collects the queued/started keys a run already published', () => {
+  it('collects the queued/started/artifact_ready keys a run already published', () => {
     const keys = replayOnceOnlyKeys([
       { runId: 'r', nodeId: 's1', attempt: 1, seq: 1, ts: 0, kind: 'node_queued', payload: {} },
       { runId: 'r', nodeId: 's1', attempt: 1, seq: 2, ts: 0, kind: 'node_started', payload: {} },
       { runId: 'r', nodeId: 'a1', attempt: 1, seq: 3, ts: 0, kind: 'artifact_ready', payload: {} },
     ]);
-    expect([...keys].sort()).toEqual(['s1:1:node_queued', 's1:1:node_started']);
+    // Issue #191 [P0] S10: `artifact_ready` is now a once-only terminal event per
+    // (node, item, attempt), so a replay re-publishes a missing one idempotently and never
+    // duplicates one the durable log already holds.
+    expect([...keys].sort()).toEqual(['a1:1:artifact_ready', 's1:1:node_queued', 's1:1:node_started']);
   });
 
   it('keys per-item lifecycle events by their item (review P2-1)', () => {
@@ -1108,10 +1112,11 @@ const noopSandbox: SandboxPort = {
 /**
  * Issue #68 D1: a forced re-run must produce a NEW artifact row.
  *
- * `artifacts_cache_idx` is `(workspace_id, input_hash)` and `seedArtifact` upserts on it. If a
- * forced execution reused the old hash it would rewrite the old row's `id`/`run_id`, breaking
- * the source run's `artifact_ready.artifactId` link. Folding `forcedRerunToken` into the forced
- * step's hash keeps the old row intact and inserts a distinct new one.
+ * `findCachedArtifactByInputHash` looks up by `(workspace_id, input_hash)` and picks the newest
+ * valid row. A forced execution must produce its own artifact row rather than reuse the old
+ * hash, otherwise it would shadow the source run's `artifact_ready.artifactId` link. Folding
+ * `forcedRerunToken` into the forced step's hash keeps the old row intact and inserts a distinct
+ * new one.
  */
 describe('forced re-run artifact row isolation', () => {
   it('writes a new artifact row and leaves the old row id/run_id unchanged', async () => {
@@ -1370,5 +1375,33 @@ describe('resolveLatestVariantScriptCount', () => {
         params,
       ),
     ).toEqual({ existingScriptCount: 1, snapshotScriptCount: 1 });
+  });
+});
+
+describe('Issue #191 S9: per-node newest branch_select row is authoritative', () => {
+  it('does not fall back to an older valid row when the newest row is corrupt', () => {
+    const result = selectBranchDecisions([
+      { nodeId: 'a-selection', attempt: 1, selectedBranchNodeId: 'a-variant-a' },
+      { nodeId: 'a-selection', attempt: 2, selectedBranchNodeId: null },
+    ]);
+    expect(result.selectedBranchNodeId).toBeUndefined();
+    expect(result.corruptNodeIds).toEqual(['a-selection']);
+  });
+
+  it('does not let an older corrupt row poison a newer repaired row', () => {
+    const result = selectBranchDecisions([
+      { nodeId: 'a-selection', attempt: 1, selectedBranchNodeId: null },
+      { nodeId: 'a-selection', attempt: 2, selectedBranchNodeId: 'a-variant-b' },
+    ]);
+    expect(result.selectedBranchNodeId).toBe('a-variant-b');
+    expect(result.corruptNodeIds).toEqual([]);
+  });
+
+  it('treats an empty-string choice as corrupt', () => {
+    const result = selectBranchDecisions([
+      { nodeId: 'a-selection', attempt: 1, selectedBranchNodeId: '' },
+    ]);
+    expect(result.selectedBranchNodeId).toBeUndefined();
+    expect(result.corruptNodeIds).toEqual(['a-selection']);
   });
 });

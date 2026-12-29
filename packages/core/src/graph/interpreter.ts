@@ -176,6 +176,37 @@ export interface RunGraphParams {
    */
   selectedBranchNodeId?: string;
   /**
+   * Artifact node ids that have been produced but not yet approved for this run, derived by the
+   * host from `graph.requiresApproval` plus the `approvals` log (Issue #191 [P0] N01/F03).
+   *
+   * A cache hit for one of these is NOT a released artifact: the interpreter re-enters the
+   * approval checkpoint (same-run crash window) and `artifactStatus` reports it `waiting` so a
+   * downstream element fan-out cannot consume bytes the operator has not approved yet. A
+   * cross-run hit that the host did not filter out (because the source run explicitly approved
+   * it) is deliberately absent here, so it stays a免审 reuse.
+   */
+  pendingApprovalArtifactIds?: ReadonlySet<string>;
+  /**
+   * Production approval semantics (Issue #191 [P0] S6). When a *real* `requestApproval` is
+   * configured, a `null` can mean the 7-day durable wait elapsed with no decision on disk — not
+   * "nobody is attached". Setting this true makes the interpreter treat such a `null` as a
+   * fail-closed checkpoint (keep gated, fail the step) instead of releasing downstream. Test /
+   * unattended hosts that pass `requestApproval: async () => null` leave it false, preserving
+   * the existing "null = unattended approval" behaviour.
+   */
+  approvalTimeoutFailsClosed?: boolean;
+  /**
+   * Issue #191 [P0] S5: resolve a cross-run, already-approved `branch_select`'s chosen branch for
+   * a reused artifact, so the losing branch is pruned BEFORE the join is planned. The interpreter
+   * knows the cached row's source run/attempt; the host resolves the exact source decision. Returns
+   * undefined when the source did not select a branch (then it must not be免审-reused upstream).
+   */
+  resolveCrossRunBranchSelection?: (
+    sourceRunId: string,
+    nodeId: string,
+    attempt: number,
+  ) => Promise<string | undefined>;
+  /**
    * Highest `seq` already published for this run. A resumed run must continue numbering:
    * `canvas_events` is keyed by (runId, seq), so reusing a value silently drops the new
    * event and the canvas never sees it.
@@ -301,7 +332,19 @@ export function onceOnlyEventKey(
   kind: CanvasStreamEventKind,
   itemKey?: string,
 ): string | undefined {
-  if (kind === 'node_queued' || kind === 'node_started') {
+  if (
+    kind === 'node_queued' ||
+    kind === 'node_started' ||
+    // Issue #191 [P0] N01: a same-run replay that re-enters a checkpoint must not re-publish
+    // `checkpoint_waiting` on every slice. Keyed per attempt (and per item) so a genuine
+    // attempt+1 / item still emits its own waiting event.
+    kind === 'checkpoint_waiting' ||
+    // Issue #191 [P0] S10: `artifact_ready` is a terminal result per (node, item, attempt).
+    // Keying it lets a replay that re-enters a parked/partial item re-publish a *missing*
+    // `artifact_ready` idempotently (the S10 crash window) without duplicating one already in
+    // the durable log. Loop iterations and retries use a fresh attempt, so they still emit.
+    kind === 'artifact_ready'
+  ) {
     return itemKey === undefined || itemKey === ''
       ? `${nodeId}:${attempt}:${kind}`
       : `${nodeId}#${itemKey}:${attempt}:${kind}`;
@@ -414,6 +457,9 @@ export class GraphInterpreter {
     // artifact map grows monotonically, so a step that has not run yet always resolves to
     // the same `inputHash`.
     let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    // Issue #191 [P0] N01/F03: a mutable copy so an approval resolved *during* this pass
+    // releases the artifact's downstream gate immediately (the host's snapshot is static).
+    const pendingApproval = new Set<string>(params.pendingApprovalArtifactIds ?? []);
     const buildPlan = (selection: string | null): ExecutionPlan =>
       planExecution({
         graph,
@@ -518,6 +564,32 @@ export class GraphInterpreter {
         return seeded?.origin === 'human_relay' && seeded.runId === runId;
       });
 
+    const settleWholeApproval = (
+      outputArtifact: ArtifactNode,
+      stepId: string,
+      attempt: number,
+      planned: PlannedStep,
+      envelope: ArtifactEnvelope,
+    ) =>
+      runApprovalCheckpoint({
+        requestApproval: params.requestApproval,
+        approvalTimeoutFailsClosed: params.approvalTimeoutFailsClosed,
+        emit,
+        runId,
+        artifactsByNode,
+        pendingApproval,
+        errors,
+        failedSteps,
+        setSelectedBranch: (id) => {
+          selectedBranchNodeId = id;
+        },
+        outputArtifact,
+        stepId,
+        attempt,
+        planned,
+        envelope,
+      });
+
     const runOne = async (
       planned: PlannedStep,
       attempt: number,
@@ -576,38 +648,66 @@ export class GraphInterpreter {
         cachedRow !== null && forcedStep(step.id) && cachedRow.runId !== runId
           ? null
           : cachedRow;
-      if (cached !== null) {
-        // A manual row outranks the cache hit. The cache key describes what the *AI* step
-        // produced, so a hit here means "the model's draft is unchanged" — it says nothing
-        // about a version the operator saved over it. Overwriting with `cached` put the AI
-        // draft back into the map the downstream steps read from, and because this branch
-        // returns before the checkpoint block, the swapped-in manual artifact was never
-        // re-applied on the replay that follows an approval: the card showed the edit while
-        // the next step consumed the original.
+      // F07-B: a cache row for a *different* artifact node is cross-talk; never reuse it.
+      if (cached !== null && cached.nodeId === outputArtifact.id) {
+        // A manual row outranks the cache hit (its key describes what the *AI* produced, not a
+        // version the operator saved over it). Issue #191 [P0] S4: the manual version is chosen
+        // as the display/consumption version, but it is STILL gated below when the node requires
+        // approval — a saved edit is not an approval, and skipping the checkpoint left a stalled
+        // `pending` with no thaw.
         const existing = artifactsByNode.get(outputArtifact.id);
-        if (existing?.origin === 'manual') {
-          cacheHits.push(outputArtifact.id);
-          await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
-            artifactId: existing.artifactId,
-            fromCache: true,
-            sourceRunId: existing.runId,
-          });
-          return null;
-        }
         // A historical list row may predate the item-dimension wiring and carry no `items`;
         // backfill them from the stored body so a re-used list can still fan out.
         const hydrated = await this.hydrateCachedArtifact(outputArtifact, cached);
-        artifactsByNode.set(outputArtifact.id, hydrated);
-        // A row written by this same run is a durable-replay hit, not a cache hit from an
-        // earlier run: it must not be reported as `fromCache` (P0-4).
-        const sameRunReplay = hydrated.runId === runId;
-        if (!sameRunReplay) cacheHits.push(outputArtifact.id);
-        await emit(outputArtifact.id, hydrated.attempt, 'artifact_ready', {
-          artifactId: hydrated.artifactId,
-          fromCache: !sameRunReplay,
-          ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
+        const chosen = existing?.origin === 'manual' ? existing : hydrated;
+        const sameRunReplay = chosen.runId === runId;
+        const requires =
+          outputArtifact.requiresApproval === true &&
+          params.autoReleaseNodes?.has(step.id) !== true;
+        // Re-enter the checkpoint for a produced-but-unapproved artifact this run owns, OR a
+        // manual version that still needs sign-off. A cross-run hit the host left here was
+        // verified approved upstream, so it stays a免审 reuse (absent from `pendingApproval`).
+        const needsApproval =
+          requires &&
+          (sameRunReplay || chosen.origin === 'manual' || pendingApproval.has(outputArtifact.id));
+        // S3: gate synchronously BEFORE the map is exposed or any `await emit` yields, so a
+        // sibling completing mid-publish cannot let downstream consume unreviewed bytes.
+        if (needsApproval) {
+          pendingApproval.add(outputArtifact.id);
+          attemptsByNode.set(
+            outputArtifact.id,
+            Math.max(attemptsByNode.get(outputArtifact.id) ?? 0, chosen.attempt),
+          );
+        }
+        if (chosen.origin !== 'manual' && !sameRunReplay) cacheHits.push(outputArtifact.id);
+        if (!needsApproval) {
+          // S5: resolve the source run's branch selection BEFORE exposing the artifact to the
+          // map / awaiting any emit, so a concurrent sibling cannot plan the join with both
+          // branches before the selection is applied.
+          if (chosen.runId !== runId && outputArtifact.requiresApproval === true) {
+            const branchId = await params.resolveCrossRunBranchSelection?.(
+              chosen.runId,
+              outputArtifact.id,
+              chosen.attempt,
+            );
+            if (branchId !== undefined) selectedBranchNodeId = branchId;
+          }
+        }
+        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
+        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
+          artifactId: chosen.artifactId,
+          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
+          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
         });
-        return null;
+        if (!needsApproval) return null;
+        const { decision } = await settleWholeApproval(
+          outputArtifact,
+          step.id,
+          chosen.attempt,
+          planned,
+          { ...chosen, nodeId: outputArtifact.id },
+        );
+        return decision;
       }
 
       await emit(step.id, attempt, 'node_started', { inputHash: planned.inputHash });
@@ -633,6 +733,12 @@ export class GraphInterpreter {
           nodeId: outputArtifact.id,
           attempt,
         };
+        const requires =
+          outputArtifact.requiresApproval === true &&
+          params.autoReleaseNodes?.has(step.id) !== true;
+        // S3: gate synchronously BEFORE the map is exposed or any `await emit` yields, so a
+        // parallel sibling completing mid-publish cannot let downstream fan-out run early.
+        if (requires) pendingApproval.add(outputArtifact.id);
         artifactsByNode.set(outputArtifact.id, envelope);
         attemptsByNode.set(outputArtifact.id, attempt);
         executed.push(step.id);
@@ -645,46 +751,18 @@ export class GraphInterpreter {
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
 
-        // A run-scoped auto-release node (sample trial / operator override) skips the
-        // checkpoint and leaves the produced bytes as a terminal succeeded step.
-        if (
-          outputArtifact.requiresApproval !== true ||
-          params.autoReleaseNodes?.has(step.id) === true
-        ) {
-          return null;
-        }
+        // A run-scoped auto-release node (sample trial / operator override) skips the checkpoint.
+        if (!requires) return null;
 
-        await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
-        const decision = await params.requestApproval?.({
-          runId,
-          nodeId: outputArtifact.id,
+        // Issue #191 [P0] E3: the fresh and cached paths share exactly one approval block.
+        const { decision } = await settleWholeApproval(
+          outputArtifact,
+          step.id,
           attempt,
           planned,
-          artifact: envelope,
-        });
-        // `null` means nobody is attached; treat it as approval rather than hang.
-        if (decision && decision.decision === 'reject') {
-          // The rejected artifact must not stay in the map: the retry re-runs this step, and a
-          // downstream fan-in or a cached lookup would otherwise consume the very bytes the
-          // operator rejected. A rejection is a request to redo, not a terminal failure, so it
-          // pushes no error — otherwise a retry that succeeds still fails the whole run
-          // (mirrors the per-item path, review 复审 #4).
-          artifactsByNode.delete(outputArtifact.id);
-          await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
-          return decision;
-        }
-
-        // "Save edits and release" approves with the manual row the save wrote. Swap the AI
-        // draft the interpreter is holding for that row, or every downstream step keeps
-        // consuming the AI original and the edit silently does nothing in a real run.
-        if (decision?.artifact !== undefined) {
-          artifactsByNode.set(outputArtifact.id, {
-            ...decision.artifact,
-            nodeId: outputArtifact.id,
-            attempt,
-          });
-        }
-        return decision ?? null;
+          envelope,
+        );
+        return decision;
       }
 
       // An aborted or failed attempt produced no usable artifact; drop any it left behind so a
@@ -789,7 +867,8 @@ export class GraphInterpreter {
         const artifactId = outputArtifactOf(planned.node)?.id ?? planned.node.id;
         const attempt = (attemptsByNode.get(artifactId) ?? 0) + 1;
         const decision = await runOne(planned, attempt);
-        if (isBranchSelection(decision)) selectedBranchNodeId = decision.selectedBranchNodeId;
+        // Branch selection / corrupt-branch fail-closed are applied inside the shared
+        // checkpoint (`runApprovalCheckpoint`); here we only handle the retry bookkeeping.
         if (decision != null && decision.decision === 'reject') {
           // A rejection means "redo this step with the instruction". The instruction is
           // folded into the input hash so the retry misses the cache, and the step is
@@ -1012,6 +1091,9 @@ export class GraphInterpreter {
     };
 
     let selectedBranchNodeId = params.selectedBranchNodeId ?? null;
+    // Issue #191 [P0] N01/F03: a mutable copy so an approval resolved *during* this pass
+    // releases the artifact's downstream gate immediately (the host's snapshot is static).
+    const pendingApproval = new Set<string>(params.pendingApprovalArtifactIds ?? []);
     const buildPlan = (selection: string | null): ExecutionPlan =>
       planExecution({
         graph,
@@ -1426,6 +1508,25 @@ export class GraphInterpreter {
         if (persisted.state === 'awaiting_approval') {
           const parked = itemArtifacts.get(cacheKey);
           if (parked !== undefined) {
+            // Issue #191 [P0] S10: heal both crash windows idempotently. Both emits are keyed
+            // per (node,item,attempt) via `onceOnlyEventKey`, so a crash between artifact-write
+            // and the first `artifact_ready`, or between `awaiting_approval` and
+            // `checkpoint_waiting`, publishes only the missing event — never a duplicate — and
+            // uses THIS run's attempt (`persisted.attempt`), not a source row's.
+            await emit(
+              outputArtifact.id,
+              persisted.attempt,
+              'artifact_ready',
+              { artifactId: parked.artifactId, fromCache: false },
+              itemKey,
+            );
+            await emit(
+              outputArtifact.id,
+              persisted.attempt,
+              'checkpoint_waiting',
+              { artifactId: parked.artifactId },
+              itemKey,
+            );
             startItemApproval(planned, persisted.attempt, parked, cacheKey, outputArtifact);
             return;
           }
@@ -1530,24 +1631,72 @@ export class GraphInterpreter {
         // silently resume downstream on the unedited original.
         const existing = itemArtifacts.get(cacheKey);
         const chosen = existing?.origin === 'manual' ? existing : cached;
-        // Same-run replay of the AI row is not a cache hit from an earlier run.
-        const sameRunReplay = chosen.origin !== 'manual' && chosen.runId === runId;
+        // Same-run replay of the AI row is not a cache hit from an earlier run. A manual version
+        // is likewise re-reviewed below (S4), not treated as released.
+        const sameRunReplay = chosen.runId === runId;
+        // Issue #191 [P0] F02/N01/S8: a requiresApproval item hit this run produced but has not
+        // approved re-enters the per-item checkpoint (never a bare `succeeded`). The per-item
+        // gate is the item's own `runItems`/`itemArtifacts` state — it must NOT consult or write
+        // the whole-step `pendingApproval` set (S8: that poisoned downstream whole-step tasks).
+        // A cross-run hit the host left here was verified approved upstream → a免审 reuse. INV-3:
+        // the record attempt is this run's, never the cache row's, and never below what this run
+        // already persisted.
+        const reuseAttempt = Math.max(attempt, persisted?.attempt ?? 0, attemptsByNode.get(cacheKey) ?? 0);
+        const needsApproval =
+          outputArtifact.requiresApproval === true &&
+          !autoReleases(step.id) &&
+          (sameRunReplay || chosen.origin === 'manual');
+        if (needsApproval) {
+          const envelope: ArtifactEnvelope = { ...chosen, nodeId: outputArtifact.id, itemKey };
+          itemArtifacts.set(cacheKey, envelope);
+          attemptsByNode.set(cacheKey, reuseAttempt);
+          // S10: re-publish a possibly-missing `artifact_ready` idempotently (keyed per
+          // node/item/attempt) using THIS run's attempt, before parking on the checkpoint.
+          await emit(
+            outputArtifact.id,
+            reuseAttempt,
+            'artifact_ready',
+            { artifactId: chosen.artifactId, fromCache: false },
+            itemKey,
+          );
+          await recordItem({
+            runId,
+            nodeId: step.id,
+            itemKey,
+            lineageId,
+            attempt: reuseAttempt,
+            state: 'awaiting_approval',
+            variantHash,
+            inputHash: planned.inputHash,
+          });
+          await emit(
+            outputArtifact.id,
+            reuseAttempt,
+            'checkpoint_waiting',
+            { artifactId: envelope.artifactId },
+            itemKey,
+          );
+          startItemApproval(planned, reuseAttempt, envelope, cacheKey, outputArtifact);
+          return;
+        }
         itemArtifacts.set(cacheKey, { ...chosen, nodeId: outputArtifact.id, itemKey });
-        attemptsByNode.set(cacheKey, chosen.attempt);
+        attemptsByNode.set(cacheKey, reuseAttempt);
         await recordItem({
           runId,
           nodeId: step.id,
           itemKey,
           lineageId,
-          attempt: chosen.attempt,
+          attempt: reuseAttempt,
           state: 'succeeded',
           variantHash,
           inputHash: planned.inputHash,
         });
         if (!sameRunReplay) cacheHits.push(cacheKey);
+        // S10: the release `artifact_ready` uses THIS run's attempt (not the cache row's), so a
+        // lower-attempt source row never mislabels the emitted event identity.
         await emit(
           outputArtifact.id,
-          chosen.attempt,
+          reuseAttempt,
           'artifact_ready',
           {
             artifactId: chosen.artifactId,
@@ -1645,7 +1794,10 @@ export class GraphInterpreter {
         );
         // A checkpoint parks this item and releases the compute slot immediately: the wait is
         // tracked separately so the other items of the node can register their pending state
-        // concurrently instead of waiting behind this one in the pool.
+        // concurrently instead of waiting behind this one in the pool. Issue #191 [P0] S8: the
+        // per-item gate lives in `runItems`/`itemArtifacts`, NEVER in the whole-step
+        // `pendingApproval` set (writing the bare node id there gated unrelated whole-step tasks
+        // and let downstream report success without running).
         if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
           await recordItem({
             runId,
@@ -1657,7 +1809,13 @@ export class GraphInterpreter {
             variantHash,
             inputHash: planned.inputHash,
           });
-          await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {}, itemKey);
+          await emit(
+            outputArtifact.id,
+            attempt,
+            'checkpoint_waiting',
+            { artifactId: envelope.artifactId },
+            itemKey,
+          );
           startItemApproval(planned, attempt, envelope, cacheKey, outputArtifact);
           return;
         }
@@ -1888,6 +2046,32 @@ export class GraphInterpreter {
       });
     }
 
+    const settleWholeApproval = (
+      outputArtifact: ArtifactNode,
+      stepId: string,
+      attempt: number,
+      planned: PlannedStep,
+      envelope: ArtifactEnvelope,
+    ) =>
+      runApprovalCheckpoint({
+        requestApproval: params.requestApproval,
+        approvalTimeoutFailsClosed: params.approvalTimeoutFailsClosed,
+        emit,
+        runId,
+        artifactsByNode,
+        pendingApproval,
+        errors,
+        failedSteps,
+        setSelectedBranch: (id) => {
+          selectedBranchNodeId = id;
+        },
+        outputArtifact,
+        stepId,
+        attempt,
+        planned,
+        envelope,
+      });
+
     const runWholeTask = async (plannedIn: PlannedStep, attempt: number): Promise<void> => {
       const wholeRevisionInstructions = revisionInstructions.get(plannedIn.node.id) ?? [];
       // A whole step is a task too: it inherits the newest applied variant at its own start
@@ -1936,26 +2120,64 @@ export class GraphInterpreter {
           ? null
           : cachedRow;
       if (cached !== null && cached.nodeId === outputArtifact.id) {
+        // S4: choose the manual version when present (manual precedence) but still gate it; a
+        // saved edit is not an approval.
         const existing = artifactsByNode.get(outputArtifact.id);
-        if (existing?.origin === 'manual') {
-          cacheHits.push(outputArtifact.id);
-          await emit(outputArtifact.id, cached.attempt, 'artifact_ready', {
-            artifactId: existing.artifactId,
-            fromCache: true,
-            sourceRunId: existing.runId,
-          });
-          return;
-        }
         // Backfill a historical list row's `items` from its body before it fans out.
         const hydrated = await this.hydrateCachedArtifact(outputArtifact, cached);
-        artifactsByNode.set(outputArtifact.id, hydrated);
-        const sameRunReplay = hydrated.runId === runId;
-        if (!sameRunReplay) cacheHits.push(outputArtifact.id);
-        await emit(outputArtifact.id, hydrated.attempt, 'artifact_ready', {
-          artifactId: hydrated.artifactId,
-          fromCache: !sameRunReplay,
-          ...(sameRunReplay ? {} : { sourceRunId: hydrated.runId }),
+        const chosen = existing?.origin === 'manual' ? existing : hydrated;
+        const sameRunReplay = chosen.runId === runId;
+        const requires = outputArtifact.requiresApproval === true && !autoReleases(step.id);
+        const needsApproval =
+          requires &&
+          (sameRunReplay || chosen.origin === 'manual' || pendingApproval.has(outputArtifact.id));
+        // S3: gate synchronously before exposing the map / awaiting any emit.
+        if (needsApproval) {
+          pendingApproval.add(outputArtifact.id);
+          attemptsByNode.set(
+            outputArtifact.id,
+            Math.max(attemptsByNode.get(outputArtifact.id) ?? 0, chosen.attempt),
+          );
+        }
+        if (chosen.origin !== 'manual' && !sameRunReplay) cacheHits.push(outputArtifact.id);
+        if (!needsApproval) {
+          // S5/S9: resolve the source run's branch selection BEFORE exposing the artifact to the
+          // map / awaiting any emit, so a concurrent sibling cannot plan the join with both
+          // branches before the selection is applied.
+          if (chosen.runId !== runId && outputArtifact.requiresApproval === true) {
+            const branchId = await params.resolveCrossRunBranchSelection?.(
+              chosen.runId,
+              outputArtifact.id,
+              chosen.attempt,
+            );
+            if (branchId !== undefined) selectedBranchNodeId = branchId;
+          }
+        }
+        artifactsByNode.set(outputArtifact.id, { ...chosen, nodeId: outputArtifact.id });
+        await emit(outputArtifact.id, chosen.attempt, 'artifact_ready', {
+          artifactId: chosen.artifactId,
+          fromCache: chosen.origin !== 'manual' && !sameRunReplay,
+          ...(chosen.origin === 'manual' || sameRunReplay ? {} : { sourceRunId: chosen.runId }),
         });
+        if (!needsApproval) return;
+        const { decision: cachedDecision } = await settleWholeApproval(
+          outputArtifact,
+          step.id,
+          chosen.attempt,
+          planned,
+          { ...chosen, nodeId: outputArtifact.id },
+        );
+        // Retry bookkeeping for a rejection (the shared checkpoint already dropped the bytes /
+        // emitted node_failed); fold the correction and re-open the step.
+        if (cachedDecision != null && cachedDecision.decision === 'reject') {
+          if (cachedDecision.revisionInstruction !== undefined) {
+            revisionInstructions.set(step.id, [
+              ...(revisionInstructions.get(step.id) ?? []),
+              cachedDecision.revisionInstruction,
+            ]);
+          }
+          attempted.delete(step.id);
+        }
         return;
       }
 
@@ -2000,6 +2222,9 @@ export class GraphInterpreter {
           attempt,
           ...(planned.partial ? { partial: true } : {}),
         };
+        const requires = outputArtifact.requiresApproval === true && !autoReleases(step.id);
+        // S3: gate synchronously before exposing the map or awaiting any emit.
+        if (requires) pendingApproval.add(outputArtifact.id);
         artifactsByNode.set(outputArtifact.id, envelope);
         attemptsByNode.set(outputArtifact.id, attempt);
         executed.push(step.id);
@@ -2008,53 +2233,25 @@ export class GraphInterpreter {
           fromCache: false,
           ...(outcome.usage === undefined ? {} : { usage: outcome.usage }),
         });
-        if (outputArtifact.requiresApproval === true && !autoReleases(step.id)) {
-          await emit(outputArtifact.id, attempt, 'checkpoint_waiting', {});
-          const decision = await params.requestApproval?.({
-            runId,
-            nodeId: outputArtifact.id,
-            attempt,
-            planned,
-            artifact: envelope,
-          });
-          if (decision != null && decision.aborted === true) {
-            // An explicit abort is never "nobody is attached": it must stop the step with a
-            // terminal state instead of falling through to the approved path (review P0-5).
-            errors.push({ nodeId: outputArtifact.id, error: 'aborted while awaiting approval' });
-            failedSteps.add(step.id);
-            await emit(outputArtifact.id, attempt, 'node_aborted', {
-              error: 'aborted while awaiting approval',
-            });
-            return;
+        if (!requires) return;
+        // Issue #191 [P0] E3: fresh and cached paths share exactly one approval block.
+        const { decision } = await settleWholeApproval(
+          outputArtifact,
+          step.id,
+          attempt,
+          planned,
+          envelope,
+        );
+        // Retry bookkeeping for a rejection (the shared checkpoint already dropped the bytes and
+        // emitted `node_failed`): fold the correction and re-open the step.
+        if (decision != null && decision.decision === 'reject') {
+          if (decision.revisionInstruction !== undefined) {
+            revisionInstructions.set(step.id, [
+              ...(revisionInstructions.get(step.id) ?? []),
+              decision.revisionInstruction,
+            ]);
           }
-          if (decision && decision.decision === 'reject') {
-            // The retry must actually happen: fold the correction in and re-open the step.
-            // This used to sit *after* the `return` below and was dead code (review P0-1), so
-            // a whole-step rejection was recorded as a failure and never re-ran.
-            if (decision.revisionInstruction !== undefined) {
-              revisionInstructions.set(step.id, [
-                ...(revisionInstructions.get(step.id) ?? []),
-                decision.revisionInstruction,
-              ]);
-            }
-            attempted.delete(step.id);
-            // Same as `runWholeTask` (review 复审 #4): a rejection re-runs, so it must drop the
-            // rejected bytes and not record a terminal error that would fail the run even when
-            // the retry succeeds.
-            artifactsByNode.delete(outputArtifact.id);
-            await emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
-            return;
-          }
-          if (decision?.artifact !== undefined) {
-            artifactsByNode.set(outputArtifact.id, {
-              ...decision.artifact,
-              nodeId: outputArtifact.id,
-              attempt,
-            });
-          }
-          if (decision != null && decision.decision === 'branch_select' && decision.selectedBranchNodeId !== undefined) {
-            selectedBranchNodeId = decision.selectedBranchNodeId;
-          }
+          attempted.delete(step.id);
         }
         return;
       }
@@ -2457,6 +2654,10 @@ export class GraphInterpreter {
 
       type GateStatus = 'ready' | 'waiting' | 'blocked_upstream_failed' | 'blocked_excluded';
       const artifactStatus = (artifactId: string, itemKey?: string): GateStatus => {
+        // Issue #191 [P0] F03: an artifact that is produced but still awaiting approval is not
+        // `ready` — a downstream element fan-out must not consume bytes the operator has not
+        // approved. Checked before the `has` branch because the seeded row is already present.
+        if (pendingApproval.has(artifactId)) return 'waiting';
         if (artifactsByNode.has(artifactId)) return 'ready';
         if (entryIds.has(artifactId)) return 'ready';
         const producer = producerStepOfArtifactNode(artifactId);
@@ -2859,6 +3060,121 @@ function isBranchSelection(
   return (
     decision !== null &&
     decision.decision === 'branch_select' &&
-    typeof decision.selectedBranchNodeId === 'string'
+    typeof decision.selectedBranchNodeId === 'string' &&
+    decision.selectedBranchNodeId !== ''
   );
+}
+
+/** A `branch_select` whose chosen branch id is absent/empty — a corrupt historical decision. */
+function branchSelectionMissing(decision: ApprovalPayload | null | undefined): boolean {
+  return (
+    decision != null &&
+    decision.decision === 'branch_select' &&
+    (typeof decision.selectedBranchNodeId !== 'string' || decision.selectedBranchNodeId === '')
+  );
+}
+
+export type CheckpointSettled = 'resolved' | 'rejected' | 'aborted' | 'timedout' | 'reselect';
+
+export interface ApprovalCheckpointDeps {
+  requestApproval?: ApprovalRequester;
+  approvalTimeoutFailsClosed?: boolean;
+  emit: (
+    nodeId: string,
+    attempt: number,
+    kind: CanvasStreamEventKind,
+    payload: Record<string, unknown>,
+    itemKey?: string,
+  ) => Promise<void>;
+  runId: string;
+  artifactsByNode: Map<string, ArtifactEnvelope>;
+  pendingApproval: Set<string>;
+  errors: Array<{ nodeId: string; error: string }>;
+  failedSteps: Set<string>;
+  setSelectedBranch: (branchId: string) => void;
+  outputArtifact: ArtifactNode;
+  stepId: string;
+  attempt: number;
+  planned: PlannedStep;
+  envelope: ArtifactEnvelope;
+}
+
+/**
+ * The single whole-step approval checkpoint shared by a cache hit and a fresh execution
+ * (Issue #191 [P0] E3): resolve one human decision and apply every consequence in one place,
+ * so the two paths can never diverge (S9's one-fails-one-succeeds came from exactly that
+ * duplication). The caller has already added the artifact to `pendingApproval` *before* exposing
+ * it (S3) and emitted its `artifact_ready`.
+ */
+export async function runApprovalCheckpoint(
+  deps: ApprovalCheckpointDeps,
+): Promise<{ decision: ApprovalPayload | null; settled: CheckpointSettled }> {
+  const { outputArtifact, stepId, attempt, planned, envelope } = deps;
+  await deps.emit(outputArtifact.id, attempt, 'checkpoint_waiting', {
+    artifactId: envelope.artifactId,
+  });
+  const decision =
+    (await deps.requestApproval?.({
+      runId: deps.runId,
+      nodeId: outputArtifact.id,
+      attempt,
+      planned,
+      artifact: { ...envelope, nodeId: outputArtifact.id },
+    })) ?? null;
+
+  if (decision != null && decision.aborted === true) {
+    deps.errors.push({ nodeId: outputArtifact.id, error: 'aborted while awaiting approval' });
+    deps.failedSteps.add(stepId);
+    await deps.emit(outputArtifact.id, attempt, 'node_aborted', {
+      error: 'aborted while awaiting approval',
+    });
+    return { decision, settled: 'aborted' };
+  }
+
+  if (decision && decision.decision === 'reject') {
+    // A rejection is a request to redo, not a terminal failure: drop the rejected bytes so a
+    // fan-in/cache lookup cannot consume them, and let the caller re-open the step.
+    deps.artifactsByNode.delete(outputArtifact.id);
+    await deps.emit(outputArtifact.id, attempt, 'node_failed', { reason: 'rejected' });
+    return { decision, settled: 'rejected' };
+  }
+
+  // S6: a configured *real* requester timing out (`null` with no decision on disk) must never be
+  // read as "nobody attached". Keep the artifact gated and fail the step closed.
+  if (decision == null && deps.approvalTimeoutFailsClosed === true) {
+    deps.errors.push({
+      nodeId: outputArtifact.id,
+      error: 'approval timed out and was not decided',
+    });
+    deps.failedSteps.add(stepId);
+    await deps.emit(outputArtifact.id, attempt, 'node_failed', { reason: 'approval_timeout' });
+    return { decision: null, settled: 'timedout' };
+  }
+
+  if (decision?.artifact !== undefined) {
+    deps.artifactsByNode.set(outputArtifact.id, {
+      ...decision.artifact,
+      nodeId: outputArtifact.id,
+      attempt,
+    });
+  }
+  if (isBranchSelection(decision)) deps.setSelectedBranch(decision.selectedBranchNodeId);
+
+  // S9: a `branch_select` with no chosen branch is corrupt. Keep the artifact produced but
+  // gated, and fail closed loudly — never release downstream and never silently succeed.
+  if (branchSelectionMissing(decision)) {
+    deps.errors.push({
+      nodeId: outputArtifact.id,
+      error:
+        'branch_select decision is missing selectedBranchNodeId; refusing to keep both branches',
+    });
+    deps.failedSteps.add(stepId);
+    await deps.emit(outputArtifact.id, attempt, 'node_failed', {
+      reason: 'branch_reselect_required',
+    });
+    return { decision, settled: 'reselect' };
+  }
+
+  deps.pendingApproval.delete(outputArtifact.id);
+  return { decision: decision ?? null, settled: 'resolved' };
 }

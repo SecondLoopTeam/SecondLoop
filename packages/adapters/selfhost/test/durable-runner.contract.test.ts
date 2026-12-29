@@ -6,6 +6,8 @@ import { createInngestClient } from '../src/durable/inngest.js';
 import { createSelfhostDurableRunner } from '../src/durable/runner.js';
 import { awaitApproval, type CheckpointHost } from '../src/durable/checkpoint.js';
 import { createTestDatabase, type TestDatabase } from './support/db.js';
+import { artifacts, runs } from '@secondloop/db/schema';
+import { eq } from 'drizzle-orm';
 
 /**
  * The durable runner against a real self-hosted Inngest and a real Postgres.
@@ -86,6 +88,25 @@ describe.skipIf(!reachable)('selfhost durable runner', () => {
     const { runner, probe } = await fixture();
     const runId = `run-decide-${Date.now().toString(36)}`;
     await runner.triggerRun(makeTriggerRunParams({ runId }));
+    // S1/S2: a reject binds to an exact artifact row (scoped to this run's workspace). Seed the
+    // produced artifact the reject is about, as a real run would have written it.
+    const runRow = await database!.db
+      .select({ workspaceId: runs.workspaceId })
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    await database!.db.insert(artifacts).values({
+      id: `art-${runId}`,
+      workspaceId: runRow[0]!.workspaceId,
+      runId,
+      nodeId: 'node-a',
+      attempt: 1,
+      inputHash: `h-${runId}`,
+      type: 'markdown',
+      summary: 'produced',
+      storageUri: `sl://local/${runId}.md`,
+      sizeBytes: 1,
+    });
 
     await runner.sendHumanSignal(
       runId,

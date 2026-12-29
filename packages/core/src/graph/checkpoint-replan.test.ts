@@ -368,10 +368,12 @@ describe('approval recovery across a restart', () => {
     expect(second.attemptsByNode.get('a-selection')).toBe(3);
   });
 
-  it('does not re-ask the human when the checkpoint artifact is already produced', async () => {
+  it('reuses a cross-run checkpoint artifact免审 when its source run explicitly approved it', async () => {
     const { interpreter, repository } = harness();
     const graph = divergenceGraph();
 
+    // Source run records an explicit approving decision (production `run-function.ts` only
+    // lets a cross-run requiresApproval hit skip re-approval in this case).
     const first = await interpreter.run({
       runId: 'run-resume-1',
       graph,
@@ -381,30 +383,40 @@ describe('approval recovery across a restart', () => {
         status: 'succeeded',
         artifact: envelope(context.planned.node.id, context.planned.inputHash),
       }),
-      requestApproval: async () => null,
+      requestApproval: async () => ({
+        decision: 'approve',
+        actorId: 'operator',
+        idempotencyKey: 'idem-approve-source',
+      }),
     });
     for (const artifact of first.artifactsByNode.values()) {
       repository.cache.set(artifact.inputHash, artifact);
     }
 
     let approvals = 0;
+    const executed: string[] = [];
     const second = await interpreter.run({
       runId: 'run-resume-2',
       graph,
       blackboard: blackboard(),
       workspaceId: 'ws-divergence',
       nextAttemptByNode: first.attemptsByNode,
-      executeNode: async (context) => ({
-        status: 'succeeded',
-        artifact: envelope(context.planned.node.id, context.planned.inputHash),
-      }),
+      executeNode: async (context) => {
+        executed.push(context.planned.node.id);
+        return {
+          status: 'succeeded',
+          artifact: envelope(context.planned.node.id, context.planned.inputHash),
+        };
+      },
       requestApproval: async () => {
         approvals += 1;
         return null;
       },
     });
 
+    // Same inputs + explicitly approved source → cache hits, no re-approval, no re-execution.
     expect(approvals).toBe(0);
+    expect(executed).toEqual([]);
     expect(second.executed).toEqual([]);
     expect(second.cacheHits).toContain('a-selection');
     // The decision made before the restart is still in force, so the join keeps its inputs.
@@ -433,5 +445,390 @@ describe('event sequence continuity', () => {
     expect(eventBus.events[0]?.seq).toBe(42);
     const seqs = eventBus.events.map((event) => event.seq);
     expect(new Set(seqs).size).toBe(seqs.length);
+  });
+});
+
+/**
+ * Issue #191 [P0] N01: a requiresApproval artifact this run produced but never had approved
+ * (crash between the artifact write and the checkpoint) must re-enter approval on a same-run
+ * replay — never be released downstream as a cache hit.
+ */
+function singleApprovalGraph(): GraphIR {
+  return {
+    graphId: 'g-n01',
+    version: 1,
+    nodes: [
+      artifactNode('a-src'),
+      stepNode('s-x', { executionTier: 'fast', inputs: [port('src')], outputs: [port('out')] }),
+      artifactNode('a-x', { requiresApproval: true }),
+    ],
+    edges: [
+      into('e-src', 'a-src', 's-x', 'src'),
+      produced('e-x', 's-x', 'a-x', 'out'),
+    ],
+    blackboardSchemaVersion: 1,
+  };
+}
+
+function entryArtifact(nodeId: string, inputHash: string, runId = 'seed-run'): ArtifactEnvelope {
+  return {
+    artifactId: `artifact-${nodeId}`,
+    runId,
+    nodeId,
+    attempt: 1,
+    inputHash,
+    type: 'markdown',
+    summary: `${nodeId} entry`,
+    storageUri: `artifacts/${nodeId}.md`,
+    sizeBytes: 3,
+  };
+}
+
+describe('Issue #191 N01: produced-but-unapproved artifact re-enters approval on replay', () => {
+  it('re-asks (parks) instead of releasing a same-run cache hit downstream', async () => {
+    const repository = cacheRepository();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: recordingBus(),
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = singleApprovalGraph();
+    const seeded = new Map<string, ArtifactEnvelope>([
+      ['a-src', entryArtifact('a-src', 'src-hash')],
+    ]);
+
+    // First pass: produce a-x at attempt 1, approve unattended.
+    let executed = 0;
+    const first = await interpreter.run({
+      runId: 'run-n01',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      executeNode: async (context) => {
+        executed += 1;
+        return {
+          status: 'succeeded',
+          artifact: {
+            ...entryArtifact('a-x', context.planned.inputHash, 'run-n01'),
+          },
+        };
+      },
+      requestApproval: async () => null,
+    });
+    expect(executed).toBe(1);
+    const produced = first.artifactsByNode.get('a-x');
+    expect(produced).toBeDefined();
+    // The row is cached under this run's id (a provisional write, no approval row).
+    repository.cache.set(produced!.inputHash, produced!);
+
+    // Replay the SAME run with the artifact already recorded but NO approval decision: the
+    // crash window. The step must NOT be released as a cache hit — it must park on approval.
+    let approvals = 0;
+    let replayExecuted = 0;
+    const second = await interpreter.run({
+      runId: 'run-n01',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      pendingApprovalArtifactIds: new Set(['a-x']),
+      executeNode: async () => {
+        replayExecuted += 1;
+        throw new Error('must not execute during N01 replay');
+      },
+      requestApproval: async () => {
+        approvals += 1;
+        return null;
+      },
+    });
+
+    expect(approvals).toBeGreaterThanOrEqual(1);
+    expect(replayExecuted).toBe(0);
+    expect(second.status).toBe('succeeded');
+  });
+
+  it('does NOT re-ask when a cross-run cache hit is NOT pending (approved upstream reuse)', async () => {
+    const repository = cacheRepository();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: recordingBus(),
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = singleApprovalGraph();
+    const seeded = new Map<string, ArtifactEnvelope>([
+      ['a-src', entryArtifact('a-src', 'src-hash')],
+    ]);
+    // Precompute the exact input hash by running once (no cache), then move the artifact to
+    // an EARLIER run so the replay is a cross-run reuse.
+    let approvals = 0;
+    const first = await interpreter.run({
+      runId: 'run-source',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: { ...entryArtifact('a-x', context.planned.inputHash, 'run-source') },
+      }),
+      requestApproval: async () => null,
+    });
+    const fromSource = first.artifactsByNode.get('a-x');
+    repository.cache.set(fromSource!.inputHash, fromSource!);
+
+    await interpreter.run({
+      runId: 'run-consumer',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      executeNode: async () => {
+        throw new Error('cross-run approved reuse must not execute');
+      },
+      requestApproval: async () => {
+        approvals += 1;
+        return null;
+      },
+    });
+    expect(approvals).toBe(0);
+  });
+
+  it('recomputes a cross-run hit whose source has NO approving decision (missing), matching run-function', async () => {
+    // Production `run-function.ts` wrapper: a cross-run requiresApproval artifact is only
+    //免审-reused when the source run recorded an explicit approving decision; a `missing`
+    // source makes `findCachedArtifactByInputHash` return null so the step re-executes and
+    // re-enters approval. Model that wrapper here rather than hand-setting pending state.
+    const base = cacheRepository();
+    let consumerRunId = '';
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: recordingBus(),
+      repository: {
+        ...base,
+        async findCachedArtifactByInputHash(workspaceId, inputHash) {
+          const cached = await base.findCachedArtifactByInputHash(workspaceId, inputHash);
+          if (cached === null) return null;
+          if (cached.runId !== consumerRunId && cached.nodeId === 'a-x') return null;
+          return cached;
+        },
+      },
+      recordArtifact: async (artifact) => {
+        base.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = singleApprovalGraph();
+    const seeded = new Map<string, ArtifactEnvelope>([
+      ['a-src', entryArtifact('a-src', 'src-hash')],
+    ]);
+    const first = await interpreter.run({
+      runId: 'run-source-unapproved',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: { ...entryArtifact('a-x', context.planned.inputHash, 'run-source-unapproved') },
+      }),
+      requestApproval: async () => null,
+    });
+    const fromSource = first.artifactsByNode.get('a-x');
+    base.cache.set(fromSource!.inputHash, fromSource!);
+
+    consumerRunId = 'run-consumer-missing';
+    let approvals = 0;
+    let executed = 0;
+    await interpreter.run({
+      runId: consumerRunId,
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-n01',
+      seedArtifacts: seeded,
+      executeNode: async (context) => {
+        executed += 1;
+        return {
+          status: 'succeeded',
+          artifact: { ...entryArtifact('a-x', context.planned.inputHash, consumerRunId) },
+        };
+      },
+      requestApproval: async () => {
+        approvals += 1;
+        return null;
+      },
+    });
+    // Missing source is not免审: the step re-executes and re-enters approval.
+    expect(executed).toBe(1);
+    expect(approvals).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('Issue #191 F04: corrupt branch_select fails closed', () => {
+  it('fails the run rather than silently keeping both branches', async () => {
+    const { interpreter } = harness();
+    const { executeNode } = recorder();
+    const result = await interpreter.run({
+      runId: 'run-branch-corrupt',
+      graph: divergenceGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      executeNode,
+      // branch_select with no chosen branch — a corrupt historical row.
+      requestApproval: async () => ({
+        decision: 'branch_select',
+        actorId: 'operator',
+        idempotencyKey: 'idem-corrupt',
+      }),
+    });
+    expect(result.status).toBe('failed');
+    expect(result.errors.some((entry) => /branch_select/.test(entry.error))).toBe(true);
+  });
+});
+
+/**
+ * Issue #191 [P0] S6: a production `requestApproval` that times out (`null`, no decision row)
+ * must NOT be treated as unattended approval — the artifact stays gated and the run fails closed.
+ */
+describe('Issue #191 S6: production approval timeout fails closed', () => {
+  it('does not release the join when a configured requester times out', async () => {
+    const { interpreter } = harness();
+    const { executeNode, ran } = recorder();
+    const result = await interpreter.run({
+      runId: 'run-s6',
+      graph: divergenceGraph(),
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      approvalTimeoutFailsClosed: true,
+      executeNode,
+      // A real requester whose 7-day durable wait elapsed with nothing on disk returns null.
+      requestApproval: async () => null,
+    });
+    expect(result.status).toBe('failed');
+    expect(result.errors.some((entry) => /timed out|not decided/.test(entry.error))).toBe(true);
+    // The join consumes a-selection; it must never run against unreviewed bytes.
+    expect(ran).not.toContain('s-join');
+  });
+});
+
+/**
+ * Issue #191 [P0] S5: a cross-run, already-approved `branch_select` must carry its chosen branch
+ * so the losing candidate is pruned from the join's upstream (INV-4), never both.
+ */
+describe('Issue #191 S5: cross-run branch_select prunes the loser', () => {
+  it('drops the unselected candidate when a cross-run a-selection is reused', async () => {
+    const { interpreter, repository } = harness();
+    const graph = divergenceGraph();
+    const first = await interpreter.run({
+      runId: 'run-s5-a',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: envelope(context.planned.node.id, context.planned.inputHash),
+      }),
+      requestApproval: async () => ({
+        decision: 'branch_select',
+        selectedBranchNodeId: 'a-variant-a',
+        actorId: 'op',
+        idempotencyKey: 'idem-s5',
+      }),
+    });
+    // Cache everything EXCEPT a-final so s-join actually executes in the second run and its
+    // upstream input list is observed (caching a-final would skip s-join entirely and make the
+    // assertion below vacuous).
+    for (const [nodeId, artifact] of first.artifactsByNode) {
+      if (nodeId === 'a-final') continue;
+      repository.cache.set(artifact.inputHash, artifact);
+    }
+
+    const { executeNode, upstream } = recorder();
+    const second = await interpreter.run({
+      runId: 'run-s5-b',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-divergence',
+      // The host resolves the source run's exact selection for the reused a-selection row.
+      resolveCrossRunBranchSelection: async (_sourceRunId, nodeId) =>
+        nodeId === 'a-selection' ? 'a-variant-a' : undefined,
+      executeNode,
+      requestApproval: async () => null,
+    });
+    expect(second.status).toBe('succeeded');
+    expect(second.executed).toContain('s-join');
+    // Real assertion: s-join's upstream is exactly the selection + the winning candidate.
+    expect([...(upstream.get('s-join') ?? [])].sort()).toEqual(['a-selection', 'a-variant-a']);
+  });
+});
+
+/**
+ * Issue #191 [P0] S4: a manual (operator-edited) version is NOT an approval. When the node
+ * requires approval, the manual version must still pass the checkpoint — never be silently
+ * released just because `source === 'manual'`.
+ */
+describe('Issue #191 S4: a manual seed does not skip the checkpoint', () => {
+  it('requests approval for a manual version instead of releasing it', async () => {
+    const repository = cacheRepository();
+    const interpreter = new GraphInterpreter({
+      sandbox: noopSandbox,
+      eventBus: recordingBus(),
+      repository,
+      recordArtifact: async (artifact) => {
+        repository.cache.set(artifact.inputHash, artifact);
+      },
+    });
+    const graph = singleApprovalGraph();
+    const seededEntry = new Map<string, ArtifactEnvelope>([
+      ['a-src', entryArtifact('a-src', 'src-hash')],
+    ]);
+    const first = await interpreter.run({
+      runId: 'run-s4-a',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-s4',
+      seedArtifacts: seededEntry,
+      executeNode: async (context) => ({
+        status: 'succeeded',
+        artifact: { ...entryArtifact('a-x', context.planned.inputHash, 'run-s4-a') },
+      }),
+      requestApproval: async () => null,
+    });
+    const ai = first.artifactsByNode.get('a-x');
+    repository.cache.set(ai!.inputHash, ai!);
+
+    // This run carries the operator's manual edit for the same node/hash.
+    const manual: ArtifactEnvelope = {
+      ...entryArtifact('a-x', ai!.inputHash, 'run-s4-b'),
+      artifactId: 'manual-a-x',
+      origin: 'manual',
+    };
+    let approvals = 0;
+    let executed = 0;
+    await interpreter.run({
+      runId: 'run-s4-b',
+      graph,
+      blackboard: blackboard(),
+      workspaceId: 'ws-s4',
+      seedArtifacts: new Map<string, ArtifactEnvelope>([
+        ['a-src', entryArtifact('a-src', 'src-hash')],
+        ['a-x', manual],
+      ]),
+      executeNode: async () => {
+        executed += 1;
+        throw new Error('a manual cache hit must not re-execute');
+      },
+      requestApproval: async () => {
+        approvals += 1;
+        return { decision: 'approve', actorId: 'op', idempotencyKey: 'idem-s4' };
+      },
+    });
+    expect(approvals).toBeGreaterThanOrEqual(1);
+    expect(executed).toBe(0);
   });
 });

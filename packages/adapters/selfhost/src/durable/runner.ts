@@ -19,8 +19,8 @@ import {
   type RunMcpSnapshotServer,
   type RunMcpSnapshotV1,
 } from '@secondloop/core';
-import { approvals, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
-import { and, eq, sql } from 'drizzle-orm';
+import { approvals, artifacts, canvasEvents, runs, sandboxResults, workflowEvents } from '@secondloop/db/schema';
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import type { RepositoryDb } from '@secondloop/db';
 import {
   APPROVAL_SUBMITTED_EVENT,
@@ -379,18 +379,6 @@ export function createSelfhostDurableRunner(
       itemKey?: string,
     ): Promise<void> {
       const approvalKey = itemKey ?? '';
-      const approvalValues = {
-        runId,
-        nodeId,
-        itemKey: approvalKey,
-        attempt,
-        decision: decision.decision,
-        selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
-        annotations: decision.annotations ?? null,
-        revisionInstruction: decision.revisionInstruction ?? null,
-        actorId: decision.actorId,
-        idempotencyKey: decision.idempotencyKey,
-      };
       const event: WorkflowEvent = {
         id: `approval:${decision.idempotencyKey}`,
         name: APPROVAL_SUBMITTED_EVENT,
@@ -412,26 +400,145 @@ export function createSelfhostDurableRunner(
         }),
       };
 
+      // Issue #191 [P0] S1/S2/S7: resolve the EXACT artifact(s) this decision is about, inside
+      // the trusted run's own workspace, never a value supplied by the request. Returns every
+      // target id + the primary/display id to record on the approval row; null when nothing can
+      // be bound → the caller fails closed rather than silently skipping (no wide match).
+      const resolveArtifactTargets = async (
+        executor: RepositoryDb,
+      ): Promise<{ primaryId: string; allIds: string[]; workspaceId: string } | null> => {
+        const runRows = await executor
+          .select({ workspaceId: runs.workspaceId })
+          .from(runs)
+          .where(eq(runs.id, runId))
+          .limit(1);
+        const workspaceId = runRows[0]?.workspaceId;
+        if (workspaceId === undefined) return null;
+        // 1) ALL rows this run owns for exactly (node, item, attempt). One attempt can hold both
+        //    an `origin='manual'` edit and the `origin='ai'`/`run` draft; every one of them must
+        //    be invalidated (`limit(1)` would leave the other selectable, letting a rejected
+        //    version shadow the fresh AI artifact).
+        const direct = await executor
+          .select({ id: artifacts.id, origin: artifacts.origin })
+          .from(artifacts)
+          .where(
+            and(
+              eq(artifacts.workspaceId, workspaceId),
+              eq(artifacts.runId, runId),
+              eq(artifacts.nodeId, nodeId),
+              eq(artifacts.itemKey, approvalKey),
+              eq(artifacts.attempt, attempt),
+            ),
+          )
+          .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
+        if (direct.length > 0) {
+          const primary = direct.find((row) => row.origin !== 'manual') ?? direct[0]!;
+          return { primaryId: primary.id, allIds: direct.map((row) => row.id), workspaceId };
+        }
+        // 2) A borrowed artifact: this run published an `artifact_ready` / `checkpoint_waiting`
+        //    event naming the source artifact id. Whole-step lookups MUST filter
+        //    `item_key IS NULL`, otherwise a whole-step reject could match a per-item
+        //    (`itemKey='e1'`) event and invalidate an unrelated item artifact.
+        const evRows = await executor
+          .select({
+            kind: canvasEvents.kind,
+            payload: canvasEvents.payload,
+            attempt: canvasEvents.attempt,
+          })
+          .from(canvasEvents)
+          .where(
+            and(
+              eq(canvasEvents.runId, runId),
+              eq(canvasEvents.nodeId, nodeId),
+              approvalKey === ''
+                ? isNull(canvasEvents.itemKey)
+                : eq(canvasEvents.itemKey, approvalKey),
+            ),
+          )
+          .orderBy(desc(canvasEvents.seq));
+        const named = evRows
+          .filter((row) => row.kind === 'artifact_ready' || row.kind === 'checkpoint_waiting')
+          .map((row) => {
+            const payload = row.payload as Record<string, unknown> | null;
+            const id = payload?.['artifactId'];
+            return typeof id === 'string' && id !== '' ? { attempt: row.attempt, id } : null;
+          })
+          .filter((entry): entry is { attempt: number; id: string } => entry !== null);
+        // Exact-attempt match first. Only when there is no event for this attempt AND no newer
+        // attempt event do we fall back to the newest event; a late reject for an old attempt
+        // must never match (and poison) a newer valid attempt's artifact.
+        const sameAttempt = named.find((entry) => entry.attempt === attempt);
+        const hasNewerAttempt = named.some((entry) => entry.attempt > attempt);
+        const chosen = sameAttempt ?? (hasNewerAttempt ? undefined : named[0]);
+        if (chosen === undefined) return null;
+        // Verify the borrowed id really belongs to the trusted run's workspace (S1 depth).
+        const src = await executor
+          .select({ id: artifacts.id })
+          .from(artifacts)
+          .where(and(eq(artifacts.id, chosen.id), eq(artifacts.workspaceId, workspaceId)))
+          .limit(1);
+        if (src.length === 0) return null;
+        return { primaryId: chosen.id, allIds: [chosen.id], workspaceId };
+      };
+
       let inserted = false;
-      if (enqueueEventInTx !== undefined) {
-        await db.transaction(async (tx) => {
-          const rows = await tx
-            .insert(approvals)
-            .values(approvalValues)
-            .onConflictDoNothing()
-            .returning({ idempotencyKey: approvals.idempotencyKey });
-          inserted = rows.length > 0;
-          if (inserted) await enqueueEventInTx(tx, event);
-        });
-      } else {
-        inserted = await insertOnce(() =>
-          db
-            .insert(approvals)
-            .values(approvalValues)
-            .onConflictDoNothing()
-            .returning({ idempotencyKey: approvals.idempotencyKey }),
-        );
-      }
+      // The approval row and (for a reject) the artifact invalidation commit in ONE transaction:
+      // a crash can never leave a stored reject whose artifact stays cacheable. The invalidation
+      // is monotonic (true never flips back) and scoped to the exact id(s) + trusted workspace, so
+      // a rejected row's historical identity survives for preview/download while never being reused.
+      await db.transaction(async (tx) => {
+        let artifactId: string | null = null;
+        let allIds: string[] = [];
+        let boundWorkspaceId: string | null = null;
+        if (decision.decision === 'reject') {
+          const targets = await resolveArtifactTargets(tx);
+          if (targets === null) {
+            // Fail closed: an unresolvable reject must not be silently accepted, and must never
+            // fall back to a broad UPDATE. Throwing rolls the approval row back with it.
+            throw new Error(
+              `cannot bind reject to an artifact (run=${runId} node=${nodeId} item=${approvalKey} attempt=${attempt})`,
+            );
+          }
+          artifactId = targets.primaryId;
+          allIds = targets.allIds;
+          boundWorkspaceId = targets.workspaceId;
+        }
+        const approvalValues = {
+          runId,
+          nodeId,
+          itemKey: approvalKey,
+          attempt,
+          decision: decision.decision,
+          selectedBranchNodeId: decision.selectedBranchNodeId ?? null,
+          annotations: decision.annotations ?? null,
+          revisionInstruction: decision.revisionInstruction ?? null,
+          actorId: decision.actorId,
+          idempotencyKey: decision.idempotencyKey,
+          artifactId,
+        };
+        const rows = await tx
+          .insert(approvals)
+          .values(approvalValues)
+          .onConflictDoNothing()
+          .returning({ idempotencyKey: approvals.idempotencyKey });
+        inserted = rows.length > 0;
+        if (inserted && allIds.length > 0 && boundWorkspaceId !== null) {
+          const updated = await tx
+            .update(artifacts)
+            .set({ invalidated: true })
+            .where(and(inArray(artifacts.id, allIds), eq(artifacts.workspaceId, boundWorkspaceId)))
+            .returning({ id: artifacts.id });
+          if (updated.length !== allIds.length) {
+            // Fail closed: the invalidation did not hit every bound row in this workspace.
+            throw new Error(
+              `cannot invalidate bound artifacts (run=${runId} node=${nodeId} item=${approvalKey} attempt=${attempt} expected=${String(allIds.length)} actual=${String(updated.length)})`,
+            );
+          }
+        }
+        if (inserted && enqueueEventInTx !== undefined) {
+          await enqueueEventInTx(tx, event);
+        }
+      });
 
       if (!inserted) {
         // The row's primary key — not the retry request's freshly generated key — identifies
@@ -450,6 +557,32 @@ export function createSelfhostDurableRunner(
           .limit(1);
         const existing = existingRows[0];
         if (existing === undefined) return;
+        // A stored reject must have its bound artifact invalidated. Re-applying it here heals a
+        // pre-atomic row (written before this change) and is idempotent; it never revives bytes
+        // because invalidation is monotonic.
+        if (existing.decision === 'reject' && existing.artifactId != null) {
+          const wsRows = await db
+            .select({ workspaceId: runs.workspaceId })
+            .from(runs)
+            .where(eq(runs.id, runId))
+            .limit(1);
+          const wsId = wsRows[0]?.workspaceId;
+          if (wsId === undefined) {
+            throw new Error(
+              `cannot heal reject: run ${runId} workspace unknown (artifactId=${existing.artifactId})`,
+            );
+          }
+          const healed = await db
+            .update(artifacts)
+            .set({ invalidated: true })
+            .where(and(eq(artifacts.id, existing.artifactId), eq(artifacts.workspaceId, wsId)))
+            .returning({ id: artifacts.id });
+          if (healed.length === 0) {
+            throw new Error(
+              `cannot heal reject: artifact ${existing.artifactId} not found in workspace ${wsId}`,
+            );
+          }
+        }
         const recoveryEvent = approvalEventFromRow(existing);
         const stored = await storedEvent(recoveryEvent.id ?? '');
         if (stored !== undefined && stored.dispatchedAt !== null) return;

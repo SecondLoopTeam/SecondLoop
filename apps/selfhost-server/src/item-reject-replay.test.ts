@@ -20,7 +20,70 @@ import { GraphInterpreter } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
 import type { Inngest } from 'inngest';
 import { createSelfhostDurableRunner } from '@secondloop/adapters-selfhost';
+import { artifacts, runs } from '@secondloop/db/schema';
 import { replayAttemptState } from './run-function.js';
+
+/**
+ * A transaction-aware in-memory stand-in for the durable runner's DB, enough to drive
+ * `sendHumanSignal` end-to-end here (the real PGlite boundary coverage lives in the adapter
+ * test `artifact-invalidation-pglite.test.ts`). `select` resolves a trusted run workspace and
+ * an owning artifact row so a reject can bind an exact artifact id.
+ */
+function fakeApprovalDb(opts?: { workspaceId?: string; artifactId?: string }): {
+  db: RepositoryDb;
+  inserted: Array<Record<string, unknown>>;
+  updated: Array<Record<string, unknown>>;
+} {
+  const inserted: Array<Record<string, unknown>> = [];
+  const updated: Array<Record<string, unknown>> = [];
+  const make = () => {
+    const rowsFor = (table: unknown): Array<Record<string, unknown>> => {
+      if (table === runs) return [{ workspaceId: opts?.workspaceId ?? 'ws' }];
+      if (table === artifacts) {
+        return opts?.artifactId ? [{ id: opts.artifactId, origin: 'run' }] : [];
+      }
+      return [];
+    };
+    const select = (_cols: unknown) => ({
+      from: (table: unknown) => ({
+        where: (_cond: unknown) => {
+          const resolve = async () => rowsFor(table);
+          return {
+            limit: resolve,
+            orderBy: (_dir: unknown) => resolve(),
+          };
+        },
+      }),
+    });
+    const insert = (_table: unknown) => ({
+      values: (values: Record<string, unknown>) => ({
+        onConflictDoNothing: () => ({
+          returning: async () => {
+            inserted.push(values);
+            return [{ idempotencyKey: 'k' }];
+          },
+        }),
+      }),
+    });
+    const update = (_table: unknown) => ({
+      set: (values: Record<string, unknown>) => ({
+        where: (_cond: unknown) => ({
+          returning: async () => {
+            updated.push(values);
+            return [{ id: opts?.artifactId ?? 'a' }];
+          },
+        }),
+      }),
+    });
+    return { select, insert, update };
+  };
+  const exec = make();
+  const db = {
+    ...exec,
+    transaction: async (cb: (tx: typeof exec) => Promise<unknown>) => cb(exec),
+  };
+  return { db: db as unknown as RepositoryDb, inserted, updated };
+}
 
 /**
  * Issue #52 stage B review 复审 #3: a per-item rejection must fold its correction exactly once.
@@ -175,19 +238,7 @@ async function rejectionRow(params: {
   itemKey: string;
   instruction: string;
 }): Promise<{ nodeId: string; itemKey: string; attempt: number; decision: string; revisionInstruction: string | null }> {
-  const written: Array<Record<string, unknown>> = [];
-  const db = {
-    insert: () => ({
-      values: (values: Record<string, unknown>) => ({
-        onConflictDoNothing: () => ({
-          returning: async () => {
-            written.push(values);
-            return [{ idempotencyKey: 'k' }];
-          },
-        }),
-      }),
-    }),
-  } as unknown as RepositoryDb;
+  const { db, inserted } = fakeApprovalDb({ workspaceId: 'ws', artifactId: `artifact-a-draft-${params.itemKey}` });
   const runner = createSelfhostDurableRunner({
     db,
     eventSink: { send: async () => undefined },
@@ -204,8 +255,8 @@ async function rejectionRow(params: {
     },
     params.itemKey,
   );
-  expect(written).toHaveLength(1);
-  const row = written[0] as Record<string, unknown>;
+  expect(inserted).toHaveLength(1);
+  const row = inserted[0] as Record<string, unknown>;
   return {
     nodeId: row['nodeId'] as string,
     itemKey: row['itemKey'] as string,

@@ -25,6 +25,7 @@ import {
   type DatabaseRuntime,
 } from '../src/db-runtime.js';
 import { createSelfhostEventBus } from '../src/event-bus.js';
+import { createSelfhostRepository } from '../src/repository.js';
 import {
   claimNextAbsorbEntry,
   enqueueAbsorbEntry,
@@ -740,4 +741,62 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
     }
     assertSanitized(directCaught);
   });
+});
+
+describe('Issue #191 migration 0035: rejected artifacts are invalidated, never deleted', () => {
+  it('excludes an invalidated row from cache lookups but keeps it for preview, and resets on a fresh write', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pglite-0035-'));
+    const rt = await createPgliteDatabaseRuntime({ dataDir: dir });
+    try {
+      await rt.connect();
+      await rt.migrate();
+      const cols = await rawRows<{ column_name: string }>(
+        rt,
+        `SELECT column_name FROM information_schema.columns WHERE table_name = 'artifacts' AND column_name = 'invalidated'`,
+      );
+      expect(cols).toHaveLength(1);
+
+      const suffix = randomUUID().slice(0, 8);
+      const workspaceId = `ws-0035-${suffix}`;
+      const inputHash = `h-0035-${suffix}`;
+      const { repository, seed } = createSelfhostRepository({ db: rt.db, workspaceId });
+      const artifact = {
+        artifactId: `art-0035-${suffix}`,
+        runId: 'run-0035',
+        nodeId: 'a-out',
+        attempt: 1,
+        inputHash,
+        type: 'markdown' as const,
+        summary: 'rejected bytes',
+        storageUri: `sl://local/${suffix}.md`,
+        sizeBytes: 5,
+        origin: 'run' as const,
+      };
+      await seed.seedArtifact(workspaceId, artifact);
+
+      // Valid row is a cache hit.
+      expect(await repository.findCachedArtifactByInputHash(workspaceId, inputHash)).not.toBeNull();
+
+      // A rejection invalidates it (what `sendHumanSignal` writes).
+      await rt.db.execute(
+        sql`UPDATE "artifacts" SET "invalidated" = true WHERE "id" = ${artifact.artifactId}`,
+      );
+      // No longer a cache hit...
+      expect(await repository.findCachedArtifactByInputHash(workspaceId, inputHash)).toBeNull();
+      // ...but the row is retained (preview/download by id never 404s).
+      const kept = await rawRows<{ count: string | number }>(
+        rt,
+        `SELECT count(*) AS count FROM "artifacts" WHERE "id" = '${artifact.artifactId}'`,
+      );
+      expect(Number(kept[0]?.count)).toBe(1);
+
+      // A fresh legitimate re-execution of the same hash inserts a NEW valid row (new id); the
+      // invalidated historical row is never resurrected (invalidated is monotonic).
+      await seed.seedArtifact(workspaceId, { ...artifact, artifactId: `art-0035b-${suffix}` });
+      expect(await repository.findCachedArtifactByInputHash(workspaceId, inputHash)).not.toBeNull();
+    } finally {
+      await rt.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
