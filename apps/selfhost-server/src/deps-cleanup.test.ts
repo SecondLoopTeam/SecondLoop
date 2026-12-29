@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { clearRunSecrets, knownRunSecrets, registerRunSecret } from '@secondloop/adapters-selfhost';
 import { createDependencies } from './deps.js';
 import { createDesktopConfig } from './desktop-config.js';
+import { defaultSchedulerFactory, type SchedulerFactoryContext } from './factories/scheduler.js';
 
 const createDatabaseRuntimeMock = vi.hoisted(() => vi.fn());
 
@@ -87,4 +89,42 @@ describe('dependency lifecycle cleanup', () => {
     expect(sandboxCleanupCalled).toBe(true);
     expect(closeCalls).toBe(1);
   });
+  it('only clears the main run resources from a background function terminal event', async () => {
+    const dataDir = tempDir('deps-secret-scope-');
+    const config = await createDesktopConfig({ dataDir, port: 0 });
+    let localOptions: SchedulerFactoryContext['localOptions'];
+    const deps = await createDependencies(config, {
+      scheduler: (factoryConfig, context) => {
+        localOptions = context?.localOptions;
+        return defaultSchedulerFactory(factoryConfig, context);
+      },
+    });
+    try {
+      registerRunSecret('business-run-scope', 'scope-secret-value');
+      await localOptions?.onTerminalCleanup?.({
+        functionId: 'secondloop-skill-evolve',
+        runId: 'workflow-skill-run',
+        reason: 'failed',
+        triggerEvent: {
+          name: 'secondloop/skill.evolve.requested',
+          data: { runId: 'business-run-scope' },
+        },
+      });
+      expect(knownRunSecrets('business-run-scope')).toContain('scope-secret-value');
+      await localOptions?.onTerminalCleanup?.({
+        functionId: 'secondloop-run',
+        runId: 'workflow-main-run',
+        reason: 'failed',
+        triggerEvent: {
+          name: 'secondloop/run.requested',
+          data: { runId: 'business-run-scope' },
+        },
+      });
+      expect(knownRunSecrets('business-run-scope')).toEqual([]);
+    } finally {
+      clearRunSecrets('business-run-scope');
+      await deps.close();
+    }
+  });
+
 });

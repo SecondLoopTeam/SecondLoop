@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   and,
   asc,
@@ -92,6 +93,27 @@ export interface LocalWorkflowRuntimeOptions {
 interface ConditionContext {
   async?: unknown;
   event?: unknown;
+}
+
+/** Hidden side-channel the local engine attaches to its step tools for tracked non-memo work. */
+export const WORKFLOW_TRACK_WORK = Symbol('secondloop.workflow.trackWork');
+
+/** A step tool that can also register non-memo work with the invocation drain set. */
+export type WorkflowTrackableStepTools = WorkflowStepTools & {
+  [WORKFLOW_TRACK_WORK]?: <T>(work: () => Promise<T>) => Promise<T>;
+};
+
+/** Track non-memo business I/O with the current invocation when the engine supports it. */
+export function trackWorkflowWork<T>(
+  step: WorkflowStepTools,
+  work: () => Promise<T>,
+): Promise<T> {
+  const tracker = (step as WorkflowTrackableStepTools)[WORKFLOW_TRACK_WORK];
+  return tracker === undefined ? work() : tracker(work);
+}
+
+interface StepRunContext {
+  stepId: string;
 }
 
 type ParsedOperand =
@@ -372,7 +394,11 @@ export function evaluateKeyExpression(expression: string, triggerEvent: Workflow
 }
 
 function keyToString(value: unknown): string | null {
-  if (value === MISSING_FIELD || value === undefined || value === null) return null;
+  // A concurrency key must not collapse "the field is absent" into "the field is null":
+  // they are different scope buckets (F12/R1-11).
+  if (value === MISSING_FIELD) return '__secondloop_missing_field__';
+  if (value === undefined) return '__secondloop_undefined_field__';
+  if (value === null) return null;
   return typeof value === 'string' ? value : String(value);
 }
 
@@ -611,6 +637,8 @@ interface InvocationState {
   heartbeat: ReturnType<typeof setInterval> | undefined;
   readonly inFlightSteps: Set<Promise<unknown>>;
   readonly stepMissInflight: Map<string, Promise<unknown>>;
+  /** A wait matched while this invocation was still draining an in-flight sibling. */
+  replayRequested: boolean;
 }
 
 interface StartupRecovery {
@@ -733,6 +761,7 @@ export function createLocalWorkflowRuntime(
   const mutex = new AsyncMutex();
   const parsedCronCache = new Map<string, ParsedCronExpression>();
   const inFlightOps = new Set<Promise<unknown>>();
+  const stepRunContext = new AsyncLocalStorage<StepRunContext>();
 
   let stopping = false;
   let started = false;
@@ -811,6 +840,20 @@ export function createLocalWorkflowRuntime(
       const current = [...inv.inFlightSteps];
       await Promise.allSettled(current);
     }
+  }
+
+  function trackInvocationWork<T>(
+    inv: InvocationState,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    if (isSuspendedOrHalted(inv)) return pendingForever<T>();
+    const execution = Promise.resolve().then(work);
+    inv.inFlightSteps.add(execution);
+    const remove = (): void => {
+      inv.inFlightSteps.delete(execution);
+    };
+    void execution.then(remove, remove);
+    return execution;
   }
 
   async function notifyCancel(notice: CancelNotice): Promise<void> {
@@ -1027,21 +1070,32 @@ export function createLocalWorkflowRuntime(
         )
         .returning({ runId: workflowWaits.runId });
       if (updatedWait.length === 0) continue;
-      await tx
-        .update(workflowRuns)
-        .set({
-          status: 'pending',
-          nextRunAt: eventDate,
-          updatedAt: eventDate,
-          leaseOwner: null,
-          leaseExpiresAt: null,
-        })
-        .where(
-          and(
-            eq(workflowRuns.id, entry.run.id),
-            inArray(workflowRuns.status, ['waiting', 'pending']),
-          ),
-        );
+      const activeInvocation = active.get(entry.run.id);
+      if (
+        activeInvocation !== undefined &&
+        !activeInvocation.aborted &&
+        !stopping
+      ) {
+        // The parked invocation may still be draining a sibling step. Keep its lease and
+        // row intact so that sibling can memoize; finishInvocation moves it to pending.
+        activeInvocation.replayRequested = true;
+      } else {
+        await tx
+          .update(workflowRuns)
+          .set({
+            status: 'pending',
+            nextRunAt: eventDate,
+            updatedAt: eventDate,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .where(
+            and(
+              eq(workflowRuns.id, entry.run.id),
+              inArray(workflowRuns.status, ['waiting', 'pending']),
+            ),
+          );
+      }
     }
 
     // 3. Trigger matching event-triggered functions.
@@ -1072,6 +1126,34 @@ export function createLocalWorkflowRuntime(
       .where(and(eq(workflowEvents.id, eventRow.id), isNull(workflowEvents.dispatchedAt)));
 
     return cancellations;
+  }
+
+  /** Persist an event in the caller's transaction without dispatching it (transactional outbox). */
+  async function enqueueEventInTransaction(
+    tx: RepositoryDb,
+    event: WorkflowEvent,
+  ): Promise<void> {
+    if (event === null || typeof event !== 'object') {
+      throw new Error('workflow event must be an object');
+    }
+    if (typeof event.name !== 'string' || event.name.trim() === '') {
+      throw new Error('workflow event name must be a non-empty string');
+    }
+    const nowMs = now();
+    const tsMs = normalizeEventTimestamp(event.ts, nowMs);
+    const eventId = event.id ?? randomUUID();
+    await tx
+      .insert(workflowEvents)
+      .values({
+        id: eventId,
+        name: event.name,
+        data: normalizeEventData(event.data),
+        ts: tsMs,
+        dedupeKey: event.id ?? null,
+        createdAt: dateAt(nowMs),
+        dispatchedAt: null,
+      })
+      .onConflictDoNothing();
   }
 
   async function dispatchStoredEvent(eventRowId: string, nowMs: number): Promise<CancelNotice[]> {
@@ -1130,6 +1212,15 @@ export function createLocalWorkflowRuntime(
           )
           .returning({ runId: workflowWaits.runId });
         if (updated.length === 0) return;
+        const activeInvocation = active.get(wait.runId);
+        if (
+          activeInvocation !== undefined &&
+          !activeInvocation.aborted &&
+          !stopping
+        ) {
+          activeInvocation.replayRequested = true;
+          return;
+        }
         await tx
           .update(workflowRuns)
           .set({
@@ -1483,6 +1574,7 @@ export function createLocalWorkflowRuntime(
       heartbeat: undefined,
       inFlightSteps: new Set(),
       stepMissInflight: new Map(),
+      replayRequested: false,
     };
   }
 
@@ -1495,6 +1587,7 @@ export function createLocalWorkflowRuntime(
 
   async function claimRuns(nowMs: number): Promise<InvocationState[]> {
     const claimed: InvocationState[] = [];
+    try {
     let runningCount = (
       await db
         .select({ id: workflowRuns.id })
@@ -1576,6 +1669,12 @@ export function createLocalWorkflowRuntime(
       if (!claimedInPass) break;
     }
     return claimed;
+    } catch (error) {
+      // Every registered invocation is already in `claimed`; return it so the caller can
+      // launch or finish it instead of leaving an orphaned `inv.done` that deadlocks stop().
+      logError('[local-workflow] claimRuns failed after registering invocations', error);
+      return claimed;
+    }
   }
 
   async function refreshLease(runId: string): Promise<void> {
@@ -1588,7 +1687,7 @@ export function createLocalWorkflowRuntime(
         .where(
           and(
             eq(workflowRuns.id, runId),
-            eq(workflowRuns.status, 'running'),
+            inArray(workflowRuns.status, ['running', 'waiting']),
             eq(workflowRuns.leaseOwner, instanceId),
           ),
         );
@@ -1598,8 +1697,14 @@ export function createLocalWorkflowRuntime(
 
   function createStepTools(inv: InvocationState): WorkflowStepTools {
     const runRow = inv.runRow;
-    return {
+    const tools: WorkflowTrackableStepTools = {
+      [WORKFLOW_TRACK_WORK]: <T>(work: () => Promise<T>): Promise<T> =>
+        trackInvocationWork(inv, work),
       async run<T>(stepId: string, fn: () => Promise<T> | T): Promise<T> {
+        const activeStep = stepRunContext.getStore();
+        if (activeStep !== undefined && activeStep.stepId === stepId) {
+          throw new Error(`workflow step.run(${stepId}) called recursively inside itself`);
+        }
         if (isSuspendedOrHalted(inv)) return pendingForever<T>();
         type StepDecision =
           | { kind: 'pending' }
@@ -1647,11 +1752,12 @@ export function createLocalWorkflowRuntime(
                   resolveBase(undefined);
                   return;
                 }
-                const result = await fn();
+                const result = await stepRunContext.run({ stepId }, async () => await fn());
                 // Write the memo only after the side effect completed and while the run is
                 // still ours: cancelled/stopped/expired invocations must not leave a cache hit.
                 await mutex.run(async () => {
                   if (isHalted(inv)) return;
+                  if (active.get(runRow.id) !== inv) return;
                   const rows = await db
                     .select({
                       status: workflowRuns.status,
@@ -1706,6 +1812,9 @@ export function createLocalWorkflowRuntime(
           if?: string;
         },
       ): Promise<WorkflowEvent<TData> | null> {
+        if (stepRunContext.getStore() !== undefined) {
+          throw new Error('workflow step.waitForEvent cannot be nested inside step.run');
+        }
         if (isSuspendedOrHalted(inv)) return pendingForever<WorkflowEvent<TData> | null>();
         type WaitDecision =
           | { kind: 'pending' }
@@ -1793,6 +1902,7 @@ export function createLocalWorkflowRuntime(
         return pendingForever<WorkflowEvent<TData> | null>();
       },
     };
+    return tools;
   }
 
   async function handleRunFailure(inv: InvocationState, error: unknown): Promise<void> {
@@ -1862,14 +1972,39 @@ export function createLocalWorkflowRuntime(
     });
   }
 
-  function finishInvocation(inv: InvocationState): void {
+  async function finishInvocation(inv: InvocationState): Promise<void> {
     if (inv.heartbeat !== undefined) {
       clearInterval(inv.heartbeat);
       inv.heartbeat = undefined;
     }
-    if (active.get(inv.runRow.id) === inv) active.delete(inv.runRow.id);
-    inv.resolveDone();
-    if (!stopping) requestTick(true);
+    try {
+      if (inv.replayRequested && !stopping && !inv.aborted) {
+        await mutex.run(async () => {
+          if (active.get(inv.runRow.id) !== inv) return;
+          const nowMs = now();
+          await db
+            .update(workflowRuns)
+            .set({
+              status: 'pending',
+              nextRunAt: dateAt(nowMs),
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              updatedAt: dateAt(nowMs),
+            })
+            .where(
+              and(
+                eq(workflowRuns.id, inv.runRow.id),
+                inArray(workflowRuns.status, ['running', 'waiting']),
+                eq(workflowRuns.leaseOwner, instanceId),
+              ),
+            );
+        });
+      }
+    } finally {
+      if (active.get(inv.runRow.id) === inv) active.delete(inv.runRow.id);
+      inv.resolveDone();
+      if (!stopping) requestTick(true);
+    }
   }
 
   function launch(inv: InvocationState): void {
@@ -1877,7 +2012,7 @@ export function createLocalWorkflowRuntime(
     inv.launched = true;
     const fn = functions.get(inv.runRow.functionId);
     if (fn === undefined) {
-      finishInvocation(inv);
+      void finishInvocation(inv);
       return;
     }
     const heartbeatMs = Math.max(10, Math.min(Math.floor(leaseMs / 3), 5_000));
@@ -1956,7 +2091,7 @@ export function createLocalWorkflowRuntime(
         logError(`[local-workflow] run ${inv.runRow.id} failed unexpectedly`, error);
       } finally {
         await drainInFlightSteps(inv);
-        finishInvocation(inv);
+        await finishInvocation(inv);
       }
     })();
   }
@@ -2054,8 +2189,14 @@ export function createLocalWorkflowRuntime(
     );
   }
 
-  const runtime: WorkflowRuntime = {
+  const runtime: WorkflowRuntime & {
+    enqueueEventInTx(tx: RepositoryDb, event: WorkflowEvent): Promise<void>;
+  } = {
     kind: 'local',
+
+    async enqueueEventInTx(tx: RepositoryDb, event: WorkflowEvent): Promise<void> {
+      await enqueueEventInTransaction(tx, event);
+    },
 
     defineFunction<TEventData = unknown, TOutput = unknown>(
       config: WorkflowFunctionConfig,
@@ -2090,6 +2231,8 @@ export function createLocalWorkflowRuntime(
             : [events as WorkflowEvent];
           const acceptedIds: string[] = [];
           const cancellations: CancelNotice[] = [];
+          let dispatchTouched = false;
+          try {
           await mutex.run(async () => {
             if (stopping) throw new Error('workflow runtime is stopping; cannot send events');
             const nowMs = now();
@@ -2141,6 +2284,7 @@ export function createLocalWorkflowRuntime(
                   existingRow.dispatchedAt === null &&
                   existingRow.ts <= nowMs
                 ) {
+                  dispatchTouched = true;
                   eventCancels.push(
                     ...(await dispatchEventInTransaction(tx, existingRow, nowMs)),
                   );
@@ -2150,8 +2294,12 @@ export function createLocalWorkflowRuntime(
               cancellations.push(...eventCancels);
             }
           });
-          await notifyCancellations(cancellations);
-          if (acceptedIds.length > 0) requestTick(true);
+          } finally {
+            // A later event in the same batch may fail; notices already produced by earlier
+            // committed events (and their cancellations) still have to run.
+            await notifyCancellations(cancellations);
+            if (acceptedIds.length > 0 || dispatchTouched) requestTick(true);
+          }
           return { ids: acceptedIds };
         })(),
       );

@@ -1733,23 +1733,16 @@ export function createSkillEvolveFunction(deps: Dependencies) {
         console.error('[skill-evolve] ignored evolution event with invalid data');
         return { status: 'skipped', reason: 'invalid-event-data' } satisfies SkillEvolutionRunResult;
       }
-      try {
-        return (await step.run('skill-evolve', async () => {
-          const result = await executeSkillEvolution(deps, request);
-          // `repair_brake` is a normal domain stop; every other failed result came from an
-          // unexpected exception and must throw inside the step so the engine does not memoize
-          // the failure and `retries` applies.
-          if (result.status === 'failed' && result.reason !== 'repair_brake') {
-            throw new Error(result.reason ?? 'skill evolution failed');
-          }
-          return result;
-        })) as SkillEvolutionRunResult;
-      } catch (error) {
-        console.error(
-          `[skill-evolve] durable wrapper failed for ${request.runId}/${request.nodeId}#${request.attempt}: ${errorMessage(error)}`,
-        );
-        throw error;
-      }
+      return (await step.run('skill-evolve', async () => {
+        const result = await executeSkillEvolution(deps, request);
+        // `repair_brake` is a normal domain stop; every other failed result came from an
+        // unexpected exception and must throw inside the step so the engine does not memoize
+        // the failure and `retries` applies.
+        if (result.status === 'failed' && result.reason !== 'repair_brake') {
+          throw new Error(result.reason ?? 'skill evolution failed');
+        }
+        return result;
+      })) as SkillEvolutionRunResult;
     },
   );
 }

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  approvals as approvalsTable,
   runs as runsTable,
   skillEvolutionAbsorbPool,
   workflowCronTicks,
@@ -18,12 +19,14 @@ import {
 import type { WorkflowRuntime } from '@secondloop/core';
 import {
   createLocalWorkflowRuntime,
+  trackWorkflowWork,
   type LocalWorkflowCancelContext,
   type LocalWorkflowRuntimeOptions,
   type LocalWorkflowTerminalContext,
 } from '../src/durable/local-runtime.js';
 import { clearRunSecrets, registerRunSecret } from '../src/secret-registry.js';
 import { createPgliteDatabaseRuntime, type DatabaseRuntime } from '../src/db-runtime.js';
+import { createSelfhostDurableRunner } from '../src/durable/runner.js';
 import { RUN_REQUESTED_EVENT } from '../src/durable/inngest.js';
 
 function delay(ms: number): Promise<void> {
@@ -741,15 +744,16 @@ describe('local workflow runtime on PGlite', () => {
         const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'branch-fn'));
         return rows[0]?.status === 'waiting' ? rows[0] : null;
       }, 'branch run waiting');
-      // The blocked sibling step is still in flight, so the active invocation holds its slot.
-      await delay(40);
+      // Wake the parked branch while the sibling step is still blocked. The active
+      // invocation must keep its lease so that sibling can memoize once it is released.
       expect(bCalls).toBe(1);
-      releaseB();
-      await delay(40);
       await harness.runtime.send({
         name: 'test/branch-approve',
         data: { runId: 'branch-run' },
       });
+      await delay(40);
+      expect(bCalls).toBe(1);
+      releaseB();
       const finished = await waitFor(async () => {
         const rows = await harness.database.db
           .select()
@@ -762,6 +766,11 @@ describe('local workflow runtime on PGlite', () => {
         b: { b: 'b-value' },
       });
       expect(bCalls).toBe(1);
+      const cachedB = await harness.database.db
+        .select()
+        .from(workflowSteps)
+        .where(eq(workflowSteps.runId, run.id));
+      expect(cachedB.filter((step) => step.stepId === 'b-step')).toHaveLength(1);
       const failed = await runRows(harness.database, eq(workflowRuns.status, 'failed'));
       expect(failed).toHaveLength(0);
       expect(afterCancelCalls).toBe(0);
@@ -770,8 +779,9 @@ describe('local workflow runtime on PGlite', () => {
     }
   }, 30_000);
 
-  it('dispatches 101 events without external ids without starving any of them', async () => {
-    const harness = await createHarness({ pollIntervalMs: 5 });
+  it('dispatches 101 delayed events without external ids across scan pages', async () => {
+    let nowMs = Date.parse('2025-02-01T00:00:00.000Z');
+    const harness = await createHarness({ pollIntervalMs: 5, now: () => nowMs });
     try {
       let handled = 0;
       harness.runtime.defineFunction(
@@ -784,13 +794,23 @@ describe('local workflow runtime on PGlite', () => {
       );
       await harness.runtime.start();
       for (let index = 0; index < 101; index += 1) {
-        const result = await harness.runtime.send({ name: 'test/many', data: { index } });
+        const result = await harness.runtime.send({
+          name: 'test/many',
+          data: { index },
+          ts: nowMs + 60_000,
+        });
         expect(result?.ids).toHaveLength(1);
       }
+      await delay(30);
+      expect(
+        await runRows(harness.database, eq(workflowRuns.functionId, 'many-fn')),
+      ).toHaveLength(0);
+      // One clock jump makes all 101 due; the scanner must page past its 100-row limit.
+      nowMs += 60_000;
       await waitFor(async () => {
         const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'many-fn'));
         return rows.length === 101 && rows.every((row) => row.status === 'succeeded') ? true : null;
-      }, 'all 101 runs succeeded', 15_000);
+      }, 'all 101 delayed runs succeeded', 15_000);
       expect(handled).toBe(101);
       const events = await harness.database.db
         .select()
@@ -803,11 +823,25 @@ describe('local workflow runtime on PGlite', () => {
     }
   }, 30_000);
 
-  it('does not deliver a pre-restart historical event to a newly registered wait', async () => {
+  it('does not deliver a pre-restart historical event to a wait registered before restart', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'local-workflow-historical-'));
     cleanupDirs.push(dir);
+    const defineHistorical = (runtime: WorkflowRuntime): void => {
+      runtime.defineFunction(
+        { id: 'historical-fn', triggers: [{ event: 'test/historical-start' }] },
+        async ({ step }) => {
+          const matched = await step.waitForEvent('wait', {
+            event: 'test/historical-approval',
+            timeout: '7d',
+            if: 'async.data.runId == "new-run"',
+          });
+          return { matched: matched === null ? null : matched.data };
+        },
+      );
+    };
     const first = await createHarness({}, dir);
     try {
+      defineHistorical(first.runtime);
       await first.runtime.start();
       await first.runtime.send({
         id: 'old-approval-event',
@@ -819,29 +853,29 @@ describe('local workflow runtime on PGlite', () => {
         .from(workflowEvents)
         .where(eq(workflowEvents.id, 'old-approval-event'));
       expect(stored[0]?.dispatchedAt).not.toBeNull();
+      // Register the new wait in this same process, after the old signal was dispatched.
+      await first.runtime.send({ name: 'test/historical-start', data: {} });
+      const waiting = await waitFor(async () => {
+        const rows = await runRows(first.database, eq(workflowRuns.functionId, 'historical-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'historical wait registered before restart');
+      const waitingRows = await first.database.db
+        .select()
+        .from(workflowWaits)
+        .where(eq(workflowWaits.runId, waiting.id));
+      expect(waitingRows[0]?.status).toBe('waiting');
     } finally {
       await first.close();
     }
 
     const second = await createHarness({}, dir);
     try {
-      second.runtime.defineFunction(
-        { id: 'historical-fn', triggers: [{ event: 'test/historical-start' }] },
-        async ({ step }) => {
-          const matched = await step.waitForEvent('wait', {
-            event: 'test/historical-approval',
-            timeout: '7d',
-            if: 'async.data.runId == "new-run"',
-          });
-          return { matched: matched === null ? null : matched.data };
-        },
-      );
+      defineHistorical(second.runtime);
       await second.runtime.start();
-      await second.runtime.send({ name: 'test/historical-start', data: {} });
       const waiting = await waitFor(async () => {
         const rows = await runRows(second.database, eq(workflowRuns.functionId, 'historical-fn'));
         return rows[0]?.status === 'waiting' ? rows[0] : null;
-      }, 'historical wait registered');
+      }, 'historical wait survived restart');
       await delay(80);
       const waitRows = await second.database.db
         .select()
@@ -1388,6 +1422,324 @@ describe('local workflow runtime on PGlite', () => {
     }
   }, 30_000);
 
+
+  it('commits approval and its outbox event together and dispatches after restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'local-workflow-outbox-'));
+    cleanupDirs.push(dir);
+    const defineOutbox = (runtime: WorkflowRuntime): void => {
+      runtime.defineFunction(
+        { id: 'outbox-fn', triggers: [{ event: 'test/outbox-start' }] },
+        async ({ event, step }) => {
+          const runId = (event.data as { runId: string }).runId;
+          const matched = await step.waitForEvent('approval', {
+            event: 'secondloop/approval.submitted',
+            timeout: '7d',
+            if: `async.data.runId == ${JSON.stringify(runId)}`,
+          });
+          return { approved: matched !== null };
+        },
+      );
+    };
+    const first = await createHarness({}, dir);
+    try {
+      defineOutbox(first.runtime);
+      await first.runtime.start();
+      await first.runtime.send({ name: 'test/outbox-start', data: { runId: 'outbox-run' } });
+      await waitFor(async () => {
+        const rows = await runRows(first.database, eq(workflowRuns.functionId, 'outbox-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'outbox run waiting');
+      const outboxRuntime = first.runtime as unknown as {
+        enqueueEventInTx(tx: unknown, event: unknown): Promise<void>;
+      };
+      let sends = 0;
+      const runner = createSelfhostDurableRunner({
+        db: first.database.db,
+        eventSink: {
+          async send() {
+            sends += 1;
+            throw new Error('simulated crash before send');
+          },
+          enqueueEventInTx: (tx, event) => outboxRuntime.enqueueEventInTx(tx, event),
+        },
+      });
+      await first.runtime.stop();
+      await expect(
+        runner.runner.sendHumanSignal('outbox-run', 'node-1', 1, {
+          decision: 'approve',
+          actorId: 'operator',
+          idempotencyKey: 'ik-outbox',
+        }),
+      ).rejects.toThrow(/simulated crash before send/u);
+      expect(sends).toBe(1);
+      const storedApproval = await first.database.db
+        .select()
+        .from(approvalsTable)
+        .where(eq(approvalsTable.idempotencyKey, 'ik-outbox'));
+      expect(storedApproval).toHaveLength(1);
+      const storedEvent = await first.database.db
+        .select()
+        .from(workflowEvents)
+        .where(eq(workflowEvents.dedupeKey, 'approval:ik-outbox'));
+      expect(storedEvent).toHaveLength(1);
+      expect(storedEvent[0]?.dispatchedAt).toBeNull();
+
+      // A duplicate trigger for a terminal business run must not restart it with new params.
+      await first.database.db.insert(runsTable).values({
+        id: 'terminal-run',
+        workspaceId: 'workspace-selfhost',
+        graphId: 'graph-terminal',
+        graphVersion: 1,
+        graphSnapshot: {},
+        blackboardSnapshot: {},
+        status: 'succeeded',
+      });
+      await runner.runner.triggerRun({
+        runId: 'terminal-run',
+        graphSnapshot: { graphId: 'other-graph', version: 99, blackboardSchemaVersion: 1, nodes: [], edges: [] },
+        blackboardSnapshot: { version: 1, contentHash: 'new', entries: {}, assetUris: {} },
+        scope: 'single',
+        revisionInstruction: 'must not replace the finished run',
+      });
+      const terminal = await first.database.db
+        .select()
+        .from(runsTable)
+        .where(eq(runsTable.id, 'terminal-run'));
+      expect(terminal[0]?.status).toBe('succeeded');
+      expect(terminal[0]?.graphId).toBe('graph-terminal');
+      expect(
+        await first.database.db
+          .select()
+          .from(workflowEvents)
+          .where(eq(workflowEvents.dedupeKey, 'run:terminal-run')),
+      ).toHaveLength(0);
+    } finally {
+      await first.close();
+    }
+
+    const second = await createHarness({}, dir);
+    try {
+      defineOutbox(second.runtime);
+      await second.runtime.start();
+      const finished = await waitFor(async () => {
+        const rows = await runRows(second.database, eq(workflowRuns.functionId, 'outbox-fn'));
+        return rows[0]?.status === 'succeeded' ? rows[0] : null;
+      }, 'outbox approval consumed after restart');
+      expect(finished.output).toEqual({ approved: true });
+    } finally {
+      await second.close();
+    }
+  }, 30_000);
+
+  it('waits for tracked non-step work before stop resolves', async () => {
+    const harness = await createHarness();
+    try {
+      let releaseWork!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseWork = resolve;
+      });
+      let entered = false;
+      let workCompleted = 0;
+      harness.runtime.defineFunction(
+        { id: 'tracked-work-fn', triggers: [{ event: 'test/tracked-work' }] },
+        async ({ step }) => {
+          await trackWorkflowWork(step, async () => {
+            entered = true;
+            await gate;
+            workCompleted += 1;
+          });
+          return 'done';
+        },
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/tracked-work', data: {} });
+      await waitFor(async () => (entered ? true : null), 'tracked work entered');
+      let stopSettled = false;
+      const stopPromise = harness.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await delay(80);
+      expect(stopSettled).toBe(false);
+      releaseWork();
+      await stopPromise;
+      expect(stopSettled).toBe(true);
+      expect(workCompleted).toBe(1);
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+  it('fast-fails nested waitForEvent and same-id recursive step.run', async () => {
+    const harness = await createHarness();
+    try {
+      harness.runtime.defineFunction(
+        { id: 'nested-wait-fn', retries: 0, triggers: [{ event: 'test/nested-wait' }] },
+        async ({ step }) => {
+          await step.run('outer', async () => {
+            await step.waitForEvent('inner', { event: 'test/never', timeout: '7d' });
+          });
+          return 'never';
+        },
+      );
+      harness.runtime.defineFunction(
+        { id: 'recursive-step-fn', retries: 0, triggers: [{ event: 'test/recursive-step' }] },
+        async ({ step }) => {
+          await step.run('same', async () => step.run('same', async () => 'inner'));
+          return 'never';
+        },
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/nested-wait', data: {} });
+      await harness.runtime.send({ name: 'test/recursive-step', data: {} });
+      await waitFor(async () => {
+        const rows = await runRows(harness.database);
+        return rows.length === 2 && rows.every((row) => row.status === 'failed') ? true : null;
+      }, 'both invalid step shapes failed');
+      const waits = await harness.database.db.select().from(workflowWaits);
+      expect(waits).toHaveLength(0);
+      let stopSettled = false;
+      const stopPromise = harness.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await delay(100);
+      await stopPromise;
+      expect(stopSettled).toBe(true);
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+  it('drains committed cancellation notices when a later batch event fails', async () => {
+    const cancels: LocalWorkflowCancelContext[] = [];
+    const harness = await createHarness({
+      onCancel: (context) => {
+        cancels.push(context);
+      },
+    });
+    try {
+      harness.runtime.defineFunction(
+        {
+          id: 'f11-cancel-fn',
+          triggers: [{ event: 'test/f11-start' }],
+          cancelOn: [{ event: 'test/f11-cancel', if: 'async.data.runId == event.data.runId' }],
+        },
+        async ({ step }) => {
+          await step.waitForEvent('wait', { event: 'test/f11-never', timeout: '7d' });
+          return 'never';
+        },
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/f11-start', data: { runId: 'f11-run' } });
+      await waitFor(async () => {
+        const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'f11-cancel-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'f11 run waiting');
+      await expect(
+        harness.runtime.send([
+          { name: 'test/f11-cancel', data: { runId: 'f11-run' } },
+          { name: '', data: {} },
+        ]),
+      ).rejects.toThrow(/non-empty string/u);
+      await waitFor(async () => (cancels.length === 1 ? true : null), 'cancellation notice drained');
+      const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'f11-cancel-fn'));
+      expect(rows[0]?.status).toBe('cancelled');
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+
+  it('finishes already-claimed work when a later claim query throws', async () => {
+    const harness = await createHarness({ pollIntervalMs: 100000 });
+    const originalSelect = harness.database.db.select.bind(harness.database.db);
+    try {
+      harness.runtime.defineFunction(
+        { id: 'claim-error-fn', triggers: [{ event: 'test/claim-error' }] },
+        async ({ step }) => {
+          await step.run('work', () => 'ok');
+          return 'ok';
+        },
+      );
+      const now = new Date();
+      await harness.database.db.insert(workflowRuns).values([
+        {
+          id: 'claim-error-a',
+          functionId: 'claim-error-fn',
+          triggerEventName: 'test/claim-error',
+          eventData: {},
+          status: 'pending',
+          attempts: 0,
+          maxRetries: 2,
+          nextRunAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 'claim-error-b',
+          functionId: 'claim-error-fn',
+          triggerEventName: 'test/claim-error',
+          eventData: {},
+          status: 'pending',
+          attempts: 0,
+          maxRetries: 2,
+          nextRunAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      let armed = false;
+      let fromWorkflowRuns = 0;
+      harness.database.db.select = ((...args: Parameters<typeof originalSelect>) => {
+        const query = originalSelect(...args);
+        if (!armed) return query;
+        return new Proxy(query, {
+          get(target, property, receiver) {
+            if (property === 'from') {
+              return (table: unknown) => {
+                if (armed && table === workflowRuns) {
+                  fromWorkflowRuns += 1;
+                  if (fromWorkflowRuns === 5) {
+                    armed = false;
+                    throw new Error('injected claim query failure');
+                  }
+                }
+                return (target.from as (value: unknown) => unknown)(table);
+              };
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      }) as typeof harness.database.db.select;
+      await harness.runtime.start();
+      armed = true;
+      await waitFor(async () => {
+        const rows = await runRows(harness.database);
+        return rows.some((row) => row.status === 'succeeded') ? true : null;
+      }, 'first claimed invocation completed', 5_000);
+      const rows = await runRows(harness.database);
+      expect(rows.find((row) => row.id === 'claim-error-a')?.status).toBe('succeeded');
+      await waitFor(async () => {
+        const all = await runRows(harness.database);
+        return all.every((row) => row.status === 'succeeded') ? true : null;
+      }, 'second invocation recovered on the next tick', 5_000);
+      let stopSettled = false;
+      const stopPromise = harness.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await Promise.race([
+        stopPromise,
+        delay(2_000).then(() => {
+          throw new Error('stop did not settle after a claim failure');
+        }),
+      ]);
+      expect(stopSettled).toBe(true);
+    } finally {
+      harness.database.db.select = originalSelect;
+      await harness.close();
+    }
+  }, 30_000);
+
   it('recovers a SIGKILLed child process with waiting, stuck and terminal runs intact', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'local-workflow-restart-'));
     cleanupDirs.push(dataDir);
@@ -1486,6 +1838,39 @@ const waitUntil = async (probe, label) => {
   }
 };
 if (mode === 'prime') {
+  const residualNow = Date.now();
+  // Seed residual state only after start() ran, so the first process cannot have repaired it.
+  await db.insert(workflowRuns).values({
+    id: 'wf-aborted',
+    functionId: 'approval-fn',
+    triggerEventId: 'seed-aborted-event',
+    triggerEventName: 'secondloop/run.requested',
+    eventData: { runId: 'aborted-run' },
+    status: 'waiting',
+    attempts: 0,
+    maxRetries: 2,
+    nextRunAt: new Date(residualNow),
+    createdAt: new Date(residualNow),
+    updatedAt: new Date(residualNow),
+  });
+  await db.insert(workflowWaits).values({
+    runId: 'wf-aborted',
+    stepId: 'approval',
+    eventName: 'secondloop/approval.submitted',
+    expiresAt: new Date(residualNow + 600_000),
+    status: 'waiting',
+    createdAt: new Date(residualNow),
+  });
+  await db.insert(skillEvolutionAbsorbPool).values({
+    runId: 'approval-run',
+    nodeId: 'node-1',
+    itemKey: '',
+    attempt: 1,
+    status: 'absorbing',
+    fingerprint: 'fp-1',
+    createdAt: new Date(residualNow),
+    updatedAt: new Date(residualNow),
+  });
   await runtime.send({
     id: 'approval-start',
     name: 'secondloop/run.requested',
@@ -1511,12 +1896,18 @@ if (mode === 'prime') {
     .select()
     .from(workflowWaits)
     .where(and(eq(workflowWaits.runId, waitingRun.id), eq(workflowWaits.status, 'waiting')));
+  const residualAbortedWorkflow = (await db.select().from(workflowRuns).where(eq(workflowRuns.id, 'wf-aborted')))[0];
+  const residualAbortedWait = (await db.select().from(workflowWaits).where(eq(workflowWaits.runId, 'wf-aborted')))[0];
+  const residualAbsorb = (await db.select().from(skillEvolutionAbsorbPool))[0];
   console.log('READY:' + JSON.stringify({
     stuckStatus: stuck?.status,
     stuckAttempts: stuck?.attempts,
     stuckLeaseOwner: stuck?.leaseOwner ?? null,
     approvalStatus: waitingRun?.status,
     approvalWaitCount: waitingWaits.length,
+    abortedWorkflowStatus: residualAbortedWorkflow?.status,
+    abortedWaitStatus: residualAbortedWait?.status,
+    absorbStatus: residualAbsorb?.status,
   }));
   setInterval(() => {}, 1000);
 } else {
@@ -1614,38 +2005,7 @@ if (mode === 'prime') {
         createdAt: new Date(now),
         updatedAt: new Date(now),
       },
-      {
-        id: 'wf-aborted',
-        functionId: 'approval-fn',
-        triggerEventId: 'seed-aborted-event',
-        triggerEventName: RUN_REQUESTED_EVENT,
-        eventData: { runId: 'aborted-run' },
-        status: 'pending',
-        attempts: 0,
-        maxRetries: 2,
-        nextRunAt: new Date(now),
-        createdAt: new Date(now),
-        updatedAt: new Date(now),
-      },
     ]);
-    await db.insert(workflowWaits).values({
-      runId: 'wf-aborted',
-      stepId: 'approval',
-      eventName: 'secondloop/approval.submitted',
-      expiresAt: new Date(now + 600_000),
-      status: 'waiting',
-      createdAt: new Date(now),
-    });
-    await db.insert(skillEvolutionAbsorbPool).values({
-      runId: 'approval-run',
-      nodeId: 'node-1',
-      itemKey: '',
-      attempt: 1,
-      status: 'absorbing',
-      fingerprint: 'fp-1',
-      createdAt: new Date(now),
-      updatedAt: new Date(now),
-    });
     await database.close();
 
     function spawnChild(mode: 'prime' | 'resume'): {
@@ -1749,8 +2109,12 @@ if (mode === 'prime') {
       expect(typeof readyState.stuckLeaseOwner).toBe('string');
       expect(readyState.approvalStatus).toBe('waiting');
       expect(readyState.approvalWaitCount).toBe(1);
+      expect(readyState.abortedWorkflowStatus).toBe('waiting');
+      expect(readyState.abortedWaitStatus).toBe('waiting');
+      expect(readyState.absorbStatus).toBe('absorbing');
     } catch (error) {
       first.child.kill('SIGKILL');
+      await waitClosed(first, 'prime child after READY failure').catch(() => undefined);
       throw error;
     }
     expect(first.child.kill('SIGKILL')).toBe(true);

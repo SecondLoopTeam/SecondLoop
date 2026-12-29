@@ -102,4 +102,4 @@ jobs:
       - name: Desktop root-secret store security
         run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts test/secret-key-store-ownership.test.ts --retry 0
       - name: Desktop config and loopback CORS security
-        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts --retry 0
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts src/deps-cleanup.test.ts src/run-function-approval.integration.test.ts --retry 0

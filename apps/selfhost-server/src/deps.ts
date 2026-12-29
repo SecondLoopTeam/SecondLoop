@@ -62,6 +62,7 @@ import {
   createSelfhostMcpGatewayPort,
   createSelfhostMcpOAuthStore,
   createMcpOAuthClient,
+  RUN_REQUESTED_EVENT,
   type SelfhostMcpServerStore,
   type SelfhostMcpExecutionAdapter,
   type SelfhostMcpCatalog,
@@ -2073,10 +2074,20 @@ export async function createDependencies(
     stepControl.dispose();
   });
 
+  const cleanedBusinessRuns = new Set<string>();
   const schedulerCleanupRun = async (context: {
+    functionId?: string;
     runId: string;
-    triggerEvent?: { data?: unknown };
+    triggerEvent?: { name?: string; data?: unknown };
   }): Promise<void> => {
+    // Background functions (skill evolution, trial deadline) also carry the main business
+    // runId in their event. Only the run orchestrator owns that run's secrets/stdio.
+    if (
+      context.functionId !== 'secondloop-run' &&
+      context.triggerEvent?.name !== RUN_REQUESTED_EVENT
+    ) {
+      return;
+    }
     const payload = context.triggerEvent?.data;
     const businessRunId =
       payload !== null &&
@@ -2085,6 +2096,10 @@ export async function createDependencies(
       (payload as Record<string, unknown>)['runId'] !== ''
         ? ((payload as Record<string, unknown>)['runId'] as string)
         : context.runId;
+    // The cancel path installs the same hook as onCancel and onTerminalCleanup; release the
+    // run's resources once, not twice.
+    if (cleanedBusinessRuns.has(businessRunId)) return;
+    cleanedBusinessRuns.add(businessRunId);
     await mcpExecution?.closeStdioForRun?.(businessRunId).catch(() => undefined);
     clearRunSecrets(businessRunId);
   };

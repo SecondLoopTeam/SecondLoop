@@ -731,4 +731,86 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
       expect(await runStatus(sqlClient, runId)).toBe('succeeded');
     });
   });
+  it('applies a seeded revision instruction once on an item-aware graph', async () => {
+    await withDb(async (db, sqlClient) => {
+      const graph = listFanGraph();
+      const runWith = async (suffix: string, revisionInstruction?: string): Promise<string> => {
+        const runId = `run-seeded-revision-${suffix}-${randomUUID()}`;
+        const h = makeHarness(db, sqlClient);
+        const blackboard: BlackboardSnapshot = {
+          version: 1,
+          contentHash: 'h',
+          entries: {},
+          assetUris: {},
+        };
+        const seedBytes = Buffer.from('source topic', 'utf8');
+        const seedUri = await h.storage.putObject(
+          `runs/${runId}/topic.txt`,
+          seedBytes.buffer.slice(seedBytes.byteOffset, seedBytes.byteOffset + seedBytes.byteLength),
+          'text/plain',
+        );
+        await sqlClient`
+          INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes)
+          VALUES (${`seed-${runId}`}, 'ws-replay', ${runId}, 'a-topic', 1, ${`seed-hash-${runId}`}, 'text', 'topic', ${seedUri}, ${seedBytes.length})`;
+        await sqlClient`
+          INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, start_node_ids, status)
+          VALUES (${runId}, 'ws-replay', ${graph.graphId}, ${graph.version},
+            ${JSON.stringify(graph)}::jsonb, ${JSON.stringify(blackboard)}::jsonb,
+            ${JSON.stringify(['s-collect'])}::jsonb, 'queued')`;
+        const driver = new DurableStepDriver();
+        const trigger = {
+          name: 'secondloop/run.requested',
+          data: {
+            runId,
+            workspaceId: 'ws-replay',
+            ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+          },
+        };
+        expect(await driver.invoke(h.handler, trigger)).toBe('suspended');
+        expect(h.dispatches.filter((dispatch) => dispatch.nodeId === 's-collect')).toEqual([
+          { nodeId: 's-collect', attempt: 1 },
+        ]);
+        const listBytes = Buffer.from('[]', 'utf8');
+        const listUri = await h.storage.putObject(
+          `runs/${runId}/videos.json`,
+          listBytes.buffer.slice(listBytes.byteOffset, listBytes.byteOffset + listBytes.byteLength),
+          'application/json',
+        );
+        await h.durableRunner.runner.sendSandboxResult({
+          runId,
+          nodeId: 's-collect',
+          attempt: 1,
+          idempotencyKey: `sandbox-result:${runId}:s-collect:1`,
+          status: 'succeeded',
+          artifacts: [
+            {
+              artifactId: `artifact-${runId}-videos`,
+              runId,
+              nodeId: 'a-videos',
+              attempt: 1,
+              inputHash: 'pending',
+              type: 'json',
+              summary: 'videos.json',
+              storageUri: listUri,
+              sizeBytes: listBytes.length,
+            },
+          ],
+          usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+        });
+        driver.delivered.push({
+          name: 'secondloop/sandbox.result',
+          data: findSandboxResultEvent(h, runId, 's-collect').data,
+        });
+        await driver.invoke(h.handler, trigger);
+        const videos = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-videos');
+        if (videos === undefined) throw new Error('a-videos was not recorded');
+        return videos.inputHash;
+      };
+
+      const plainHash = await runWith('plain');
+      const revisedHash = await runWith('revised', 'seed revision note');
+      expect(revisedHash).not.toBe(plainHash);
+    });
+  }, 30_000);
+
 });

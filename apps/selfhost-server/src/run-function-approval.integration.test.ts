@@ -431,6 +431,131 @@ async function decideApproval(
   });
 }
 
+
+async function runWholeStepRejectScenario(revisionInstruction: string | undefined): Promise<void> {
+  const h = await createHarness();
+  const runId = `run-reject-${randomUUID()}`;
+  const triggerId = `trigger-${runId}`;
+  const reportSandboxResult = async (
+    nodeId: string,
+    attempt: number,
+    idempotencyKey: string,
+  ): Promise<void> => {
+    const artifactId = `artifact-${runId}-a-out-${String(attempt)}`;
+    const artifact: ArtifactEnvelope = {
+      artifactId,
+      runId,
+      nodeId: 'a-out',
+      attempt,
+      inputHash: `sandbox-input-${String(attempt)}`,
+      type: 'markdown',
+      summary: `agent output ${String(attempt)}`,
+      storageUri: `sl://local/runs/${runId}/attempt-${String(attempt)}.md`,
+      sizeBytes: 15,
+      origin: 'run',
+    };
+    await h.database.db.insert(sandboxResults).values({
+      runId,
+      nodeId,
+      itemKey: '',
+      attempt,
+      idempotencyKey,
+      status: 'succeeded',
+      artifacts: [artifact],
+      error: null,
+    });
+    await h.runtime.send({
+      id: `sandbox-result-${idempotencyKey}`,
+      name: SANDBOX_RESULT_EVENT,
+      data: { runId, nodeId, attempt, idempotencyKey, status: 'succeeded' },
+    });
+  };
+  try {
+    await seedRun(h, runId, { agentic: true });
+    await h.runtime.send({
+      id: triggerId,
+      name: RUN_REQUESTED_EVENT,
+      data: { runId, workspaceId: WORKSPACE },
+    });
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      return rows[0]?.status === 'waiting' && h.dispatches.length === 1 ? rows[0] : null;
+    }, 'sandbox wait after first dispatch');
+    expect(h.dispatches[0]).toMatchObject({ nodeId: 's-agent', attempt: 1 });
+
+    await reportSandboxResult('s-agent', 1, `${runId}:1`);
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowWaits)
+        .where(eq(workflowWaits.eventName, APPROVAL_EVENT));
+      return rows.some((row) => row.status === 'waiting') &&
+        h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 1)
+        ? true
+        : null;
+    }, 'whole-step approval waiting after sandbox result');
+
+    await decideApproval(h, runId, '', 'reject', {
+      attempt: 1,
+      ...(revisionInstruction === undefined ? {} : { revisionInstruction }),
+    });
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      const dispatch2 = h.dispatches.some(
+        (entry) => entry.nodeId === 's-agent' && entry.attempt === 2,
+      );
+      return rows[0]?.status === 'waiting' && dispatch2 ? rows[0] : null;
+    }, 'rejected attempt re-dispatched and suspended on sandbox wait');
+    const afterReject = (
+      await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId))
+    )[0];
+    expect(afterReject?.status).toBe('waiting');
+    expect(afterReject?.lastError).toBeNull();
+    expect(afterReject?.attempts).toBe(0);
+    expect(h.dispatches.filter((entry) => entry.nodeId === 's-agent')).toEqual([
+      { nodeId: 's-agent', attempt: 1 },
+      { nodeId: 's-agent', attempt: 2 },
+    ]);
+    expect(
+      await h.database.db.select().from(workflowRuns).where(eq(workflowRuns.status, 'failed')),
+    ).toHaveLength(0);
+    expect(
+      await h.database.db.select().from(runItems).where(eq(runItems.state, 'failed')),
+    ).toHaveLength(0);
+
+    await reportSandboxResult('s-agent', 2, `${runId}:2`);
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      return rows[0]?.status === 'waiting' &&
+        h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 2)
+        ? rows[0]
+        : null;
+    }, 'attempt 2 checkpoint waiting again');
+    const afterAttempt2 = (
+      await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId))
+    )[0];
+    expect(afterAttempt2?.status).toBe('waiting');
+    expect(afterAttempt2?.lastError).toBeNull();
+  } finally {
+    await h.close();
+  }
+}
+
 describe('Issue #181 real run function with multi-item approval on local workflow runtime', () => {
   it('pauses items without failing the run, survives two consecutive approvals, and resumes after restart', async () => {
     const h = await createHarness();
@@ -537,145 +662,14 @@ describe('Issue #181 real run function with multi-item approval on local workflo
     }
   }, 45_000);
 
-  it('rejecting a checkpoint re-dispatches the sandbox and keeps the run waiting, not failed', async () => {
-    const h = await createHarness();
-    const runId = `run-reject-${randomUUID()}`;
-    const triggerId = `trigger-${runId}`;
-    const reportSandboxResult = async (
-      nodeId: string,
-      attempt: number,
-      idempotencyKey: string,
-    ): Promise<void> => {
-      const artifactId = `artifact-${runId}-a-out-${String(attempt)}`;
-      const artifact: ArtifactEnvelope = {
-        artifactId,
-        runId,
-        nodeId: 'a-out',
-        attempt,
-        inputHash: `sandbox-input-${String(attempt)}`,
-        type: 'markdown',
-        summary: `agent output ${String(attempt)}`,
-        storageUri: `sl://local/runs/${runId}/attempt-${String(attempt)}.md`,
-        sizeBytes: 15,
-        origin: 'run',
-      };
-      await h.database.db.insert(sandboxResults).values({
-        runId,
-        nodeId,
-        itemKey: '',
-        attempt,
-        idempotencyKey,
-        status: 'succeeded',
-        artifacts: [artifact],
-        error: null,
-      });
-      await h.runtime.send({
-        id: `sandbox-result-${idempotencyKey}`,
-        name: SANDBOX_RESULT_EVENT,
-        data: {
-          runId,
-          nodeId,
-          attempt,
-          idempotencyKey,
-          status: 'succeeded',
-        },
-      });
-    };
-    try {
-      await seedRun(h, runId, { agentic: true });
-      await h.runtime.send({
-        id: triggerId,
-        name: RUN_REQUESTED_EVENT,
-        data: { runId, workspaceId: WORKSPACE },
-      });
-      await waitForValue(async () => {
-        const rows = await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId));
-        return rows[0]?.status === 'waiting' && h.dispatches.length === 1 ? rows[0] : null;
-      }, 'sandbox wait after first dispatch');
-      expect(h.dispatches[0]).toMatchObject({ nodeId: 's-agent', attempt: 1 });
-
-      await reportSandboxResult('s-agent', 1, `${runId}:1`);
-      await waitForValue(async () => {
-        const rows = await h.database.db
-          .select()
-          .from(workflowWaits)
-          .where(eq(workflowWaits.eventName, APPROVAL_EVENT));
-        return rows.some((row) => row.status === 'waiting') &&
-          h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 1)
-          ? true
-          : null;
-      }, 'whole-step approval waiting after sandbox result');
-      const workflowBefore = (
-        await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId))
-      )[0];
-      expect(workflowBefore?.status).toBe('waiting');
-
-      await decideApproval(h, runId, '', 'reject', {
-        attempt: 1,
-        revisionInstruction: 'please revise the draft',
-      });
-      await waitForValue(async () => {
-        const rows = await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId));
-        const dispatch2 = h.dispatches.some(
-          (entry) => entry.nodeId === 's-agent' && entry.attempt === 2,
-        );
-        return rows[0]?.status === 'waiting' && dispatch2 ? rows[0] : null;
-      }, 'rejected attempt re-dispatched and suspended on sandbox wait');
-      const afterReject = (
-        await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId))
-      )[0];
-      expect(afterReject?.status).toBe('waiting');
-      expect(afterReject?.lastError).toBeNull();
-      expect(afterReject?.attempts).toBe(0);
-      expect(h.dispatches.filter((entry) => entry.nodeId === 's-agent')).toEqual([
-        { nodeId: 's-agent', attempt: 1 },
-        { nodeId: 's-agent', attempt: 2 },
-      ]);
-      const failedRuns = await h.database.db
-        .select()
-        .from(workflowRuns)
-        .where(eq(workflowRuns.status, 'failed'));
-      expect(failedRuns).toHaveLength(0);
-      const failedItems = await h.database.db
-        .select()
-        .from(runItems)
-        .where(eq(runItems.state, 'failed'));
-      expect(failedItems).toHaveLength(0);
-
-      await reportSandboxResult('s-agent', 2, `${runId}:2`);
-      await waitForValue(async () => {
-        const rows = await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId));
-        return rows[0]?.status === 'waiting' &&
-          h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 2)
-          ? rows[0]
-          : null;
-      }, 'attempt 2 checkpoint waiting again');
-      const afterAttempt2 = (
-        await h.database.db
-          .select()
-          .from(workflowRuns)
-          .where(eq(workflowRuns.triggerEventId, triggerId))
-      )[0];
-      expect(afterAttempt2?.status).toBe('waiting');
-      expect(afterAttempt2?.lastError).toBeNull();
-    } finally {
-      await h.close();
-    }
-  }, 45_000);
+  for (const variant of [
+    { label: 'with a revision instruction', revisionInstruction: 'please revise the draft' },
+    { label: 'without a revision instruction', revisionInstruction: undefined },
+    { label: 'with an empty revision instruction', revisionInstruction: '' },
+  ] as const) {
+    it(`rejecting a checkpoint ${variant.label} re-dispatches the sandbox and keeps the run waiting`, async () => {
+      await runWholeStepRejectScenario(variant.revisionInstruction);
+    }, 45_000);
+  }
 
 });

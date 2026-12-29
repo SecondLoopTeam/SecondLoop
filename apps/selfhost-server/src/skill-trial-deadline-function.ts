@@ -34,8 +34,7 @@ export function createSkillTrialDeadlineFunction(deps: Dependencies) {
         }
         return await fn();
       };
-      try {
-        return await runStep(async () => {
+      return await runStep(async () => {
           const rawTrialId = event?.data?.trialId;
           const trialId =
             typeof rawTrialId === 'string' && rawTrialId !== '' ? rawTrialId : undefined;
@@ -55,12 +54,6 @@ export function createSkillTrialDeadlineFunction(deps: Dependencies) {
             updated: result.updated,
           };
         });
-      } catch (error) {
-        console.error(
-          `[skill-trial-deadline] failed: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        throw error;
-      }
     },
   );
 }
