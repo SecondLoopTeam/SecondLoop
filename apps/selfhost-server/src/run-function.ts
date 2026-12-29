@@ -329,9 +329,8 @@ export function createRunFunction(deps: Dependencies) {
       const repositoryForRun = {
         ...deps.repository,
         async findCachedArtifactByInputHash(workspaceId: string, inputHash: string) {
-          const cached = await deps.repository.findCachedArtifactByInputHash(
-            workspaceId,
-            inputHash,
+          const cached = await tracked(() =>
+            deps.repository.findCachedArtifactByInputHash(workspaceId, inputHash),
           );
           if (cached === null || cached.runId !== runId) return cached;
           const itemKey = cached.itemKey ?? '';
@@ -395,42 +394,38 @@ export function createRunFunction(deps: Dependencies) {
         }
 
         if (path === 'mcp') {
-          // A deterministic MCP step runs in-process (zero model tokens, no container). Its
-          // artifact is recorded exactly like a builtin transform so the cache lookup and the
-          // downstream fan-in see the same row shape; a failure returns `failed` and lands on
-          // `node_failed` with the adapter's Chinese message (single-step retry reuses it).
-          const outcome = await tracked(() => executeMcpStep(deps, context));
-          if (outcome.status === 'succeeded') {
+          // A deterministic MCP step runs in-process (zero model tokens, no container). The
+          // external call and its artifact row are ONE memoized step: if a sibling branch
+          // suspends while this call is in flight, the drain waits for this step and the row
+          // is already persisted before suspension, so a replay never calls the tool twice.
+          const computeId = stepId('compute', context.outputArtifact.id, itemKey, context.attempt);
+          const outcome = await step.run(computeId, async (): Promise<NodeOutcome> => {
+            const result = await executeMcpStep(deps, context);
+            if (result.status !== 'succeeded') return result;
             const artifact = await hydrateListArtifactItems(
               deps,
               context.outputArtifact,
-              stampedForRecord(outcome.artifact),
+              stampedForRecord(result.artifact),
             );
-            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, artifact);
-            });
-            return { ...outcome, artifact };
-          }
+            await recordScrubbedArtifact(deps, context.runId, artifact);
+            return { ...result, artifact };
+          });
           return outcome;
         }
 
         if (path === 'fast') {
-          const outcome = await tracked(() => executeFastStep(deps, context));
-          // Record the row the cache lookup reads. Without it every run recomputes every
-          // fast step, and the "unchanged input is a 100% cache hit" criterion can never
-          // hold no matter how correct the input hash is.
-          if (outcome.status === 'succeeded') {
-            // Attempt-scoped for the same reason as `builtin_transform` above (review P0-1).
+          const computeId = stepId('compute', context.outputArtifact.id, itemKey, context.attempt);
+          const outcome = await step.run(computeId, async (): Promise<NodeOutcome> => {
+            const result = await executeFastStep(deps, context);
+            if (result.status !== 'succeeded') return result;
             const artifact = await hydrateListArtifactItems(
               deps,
               context.outputArtifact,
-              stampedForRecord(outcome.artifact),
+              stampedForRecord(result.artifact),
             );
-            await step.run(recordId(context.outputArtifact.id, context.attempt), async () => {
-              await recordScrubbedArtifact(deps, context.runId, artifact);
-            });
-            return { ...outcome, artifact };
-          }
+            await recordScrubbedArtifact(deps, context.runId, artifact);
+            return { ...result, artifact };
+          });
           return outcome;
         }
 
@@ -736,11 +731,13 @@ export function createRunFunction(deps: Dependencies) {
           stepNode.skillRef !== undefined
         ) {
           // Issue #108 L5: async best-effort degradation monitor — never blocks or fails the run.
-          void autoRollback(deps, {
-            workspaceId: row.workspaceId,
-            graphId: graph.graphId,
-            nodeId: stepNode.id,
-          }).catch((error: unknown) => {
+          void tracked(() =>
+            autoRollback(deps, {
+              workspaceId: row.workspaceId,
+              graphId: graph.graphId,
+              nodeId: stepNode.id,
+            }),
+          ).catch((error: unknown) => {
             console.error(
               `[skill-evolve] degradation monitor failed for ${context.runId}/${stepNode.id}#${context.attempt}: ${
                 error instanceof Error ? error.message : String(error)
@@ -758,19 +755,21 @@ export function createRunFunction(deps: Dependencies) {
         nodeId: string,
         itemKey: string,
       ): Promise<ArtifactEnvelope | undefined> => {
-        const rows = await deps.db
-          .select()
-          .from(artifactsTable)
-          .where(
-            and(
-              eq(artifactsTable.runId, targetRunId),
-              eq(artifactsTable.nodeId, nodeId),
-              eq(artifactsTable.itemKey, itemKey),
-            ),
+        return await tracked(async () => {
+          const rows = await deps.db
+            .select()
+            .from(artifactsTable)
+            .where(
+              and(
+                eq(artifactsTable.runId, targetRunId),
+                eq(artifactsTable.nodeId, nodeId),
+                eq(artifactsTable.itemKey, itemKey),
+              ),
+            );
+          return pickArtifactRow(
+            rows.map((row) => toEnvelope(row)).filter((row) => row.origin === 'manual'),
           );
-        return pickArtifactRow(
-          rows.map((row) => toEnvelope(row)).filter((row) => row.origin === 'manual'),
-        );
+        });
       };
 
       // Per-item approvals (Issue #52 stage B review P0-5). One run-level waiter serves every
@@ -816,9 +815,13 @@ export function createRunFunction(deps: Dependencies) {
               // whenever the decision is recovered from the row. A still-unanswered checkpoint
               // returns `null` unchanged, so the wait is not short-circuited.
               loadApproval: async (targetRunId, nodeId, attempt, key) => {
-                const decided = await loadApprovalDecision(deps, targetRunId, nodeId, attempt, key);
+                const decided = await tracked(() =>
+                  loadApprovalDecision(deps, targetRunId, nodeId, attempt, key),
+                );
                 if (decided === null) return null;
-                return withApprovedManualArtifact(deps, targetRunId, nodeId, decided);
+                return await tracked(() =>
+                  withApprovedManualArtifact(deps, targetRunId, nodeId, decided),
+                );
               },
             },
           );
@@ -835,12 +838,8 @@ export function createRunFunction(deps: Dependencies) {
         // steps is bounded by the number of decisions — not by however long the operator takes.
         const key = `${request.nodeId}#${itemKey}:${request.attempt}`;
         const load = async (): Promise<ApprovalPayload | null> => {
-          const decided = await loadApprovalDecision(
-            deps,
-            runId,
-            request.nodeId,
-            request.attempt,
-            itemKey,
+          const decided = await tracked(() =>
+            loadApprovalDecision(deps, runId, request.nodeId, request.attempt, itemKey),
           );
           if (decided === null) return null;
           if (decided.decision !== 'approve') return decided;
@@ -908,7 +907,10 @@ export function createRunFunction(deps: Dependencies) {
         // never touches the ones already running.
         ...(deps.resolveRunNodeVariantOverride === undefined
           ? {}
-          : { resolveVariantOverride: deps.resolveRunNodeVariantOverride }),
+          : {
+              resolveVariantOverride: (targetRunId: string, nodeId: string) =>
+                tracked(() => deps.resolveRunNodeVariantOverride!(targetRunId, nodeId)),
+            }),
         ...(row.startNodeIds === undefined ? {} : { startNodeIds: row.startNodeIds }),
         ...(effectiveForceExecuteNodeIds === undefined
           ? {}
@@ -922,6 +924,13 @@ export function createRunFunction(deps: Dependencies) {
           : {}),
         executeNode,
         requestApproval,
+        checkpointResolved: (nodeId: string, attempt: number, itemKey?: string) =>
+          approvalRows.some(
+            (row) =>
+              row.nodeId === nodeId &&
+              row.attempt === attempt &&
+              (row.itemKey ?? '') === (itemKey ?? ''),
+          ),
       });
 
       await step.run('finish', async () => {

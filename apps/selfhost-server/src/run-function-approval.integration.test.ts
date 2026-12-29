@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import {
   createLocalStorage,
@@ -556,6 +556,168 @@ async function runWholeStepRejectScenario(revisionInstruction: string | undefine
   }
 }
 
+
+async function runCrashBeforeApprovalScenario(rejectFirst: boolean): Promise<void> {
+  const h = await createHarness();
+  const runId = `run-crash-gate-${randomUUID()}`;
+  const triggerId = `trigger-${runId}`;
+  const reportSandboxResult = async (attempt: number): Promise<void> => {
+    const artifactId = `artifact-${runId}-a-out-${String(attempt)}`;
+    const artifact: ArtifactEnvelope = {
+      artifactId,
+      runId,
+      nodeId: 'a-out',
+      attempt,
+      inputHash: `sandbox-input-${String(attempt)}`,
+      type: 'markdown',
+      summary: `agent output ${String(attempt)}`,
+      storageUri: `sl://local/runs/${runId}/attempt-${String(attempt)}.md`,
+      sizeBytes: 15,
+      origin: 'run',
+    };
+    await h.database.db.insert(sandboxResults).values({
+      runId,
+      nodeId: 's-agent',
+      itemKey: '',
+      attempt,
+      idempotencyKey: `${runId}:${String(attempt)}`,
+      status: 'succeeded',
+      artifacts: [artifact],
+      error: null,
+    });
+    await h.runtime.send({
+      id: `sandbox-result-${runId}-${String(attempt)}`,
+      name: SANDBOX_RESULT_EVENT,
+      data: { runId, nodeId: 's-agent', attempt, idempotencyKey: `${runId}:${String(attempt)}`, status: 'succeeded' },
+    });
+  };
+  try {
+    await seedRun(h, runId, { agentic: true });
+    await h.runtime.send({
+      id: triggerId,
+      name: RUN_REQUESTED_EVENT,
+      data: { runId, workspaceId: WORKSPACE },
+    });
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      const workflowRun = rows[0];
+      if (workflowRun === undefined || h.dispatches.length !== 1) return null;
+      const waits = await h.database.db
+        .select()
+        .from(workflowWaits)
+        .where(eq(workflowWaits.runId, workflowRun.id));
+      return waits.some((wait) => wait.eventName === SANDBOX_RESULT_EVENT && wait.status === 'waiting')
+        ? workflowRun
+        : null;
+    }, 'first dispatch and sandbox wait');
+    await reportSandboxResult(1);
+    const workflowRunId = await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      const workflowRun = rows[0];
+      if (workflowRun === undefined) return null;
+      const waits = await h.database.db
+        .select()
+        .from(workflowWaits)
+        .where(eq(workflowWaits.runId, workflowRun.id));
+      return rows.length > 0 &&
+        waits.some((row) => row.status === 'waiting') &&
+        h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 1)
+        ? workflowRun.id
+        : null;
+    }, 'first checkpoint waiting');
+
+    let targetAttempt = 1;
+    if (rejectFirst) {
+      await decideApproval(h, runId, '', 'reject', { attempt: 1 });
+      await waitForValue(async () => {
+        const rows = await h.database.db
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.triggerEventId, triggerId));
+        return rows[0]?.status === 'waiting' &&
+          h.dispatches.some((entry) => entry.nodeId === 's-agent' && entry.attempt === 2)
+          ? rows[0]
+          : null;
+      }, 'attempt 2 dispatched');
+      await reportSandboxResult(2);
+      await waitForValue(async () => {
+        const rows = await h.database.db
+          .select()
+          .from(workflowWaits)
+          .where(eq(workflowWaits.runId, workflowRunId));
+        return rows.some((row) => row.status === 'waiting') &&
+          h.recorded.some((artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 2)
+          ? true
+          : null;
+      }, 'attempt 2 checkpoint waiting');
+      // Production `recordArtifact` upserts on (workspace_id, input_hash), so the
+      // replacement attempt overwrites the rejected row in place. The in-memory test
+      // repository inserts instead; emulate the upsert for the cache-hit path.
+      const replacement = h.recorded.find(
+        (artifact) => artifact.nodeId === 'a-out' && artifact.attempt === 2,
+      );
+      if (replacement === undefined) throw new Error('replacement artifact was not recorded');
+      await h.database.db
+        .update(artifactsTable)
+        .set({
+          id: replacement.artifactId,
+          runId: replacement.runId,
+          nodeId: replacement.nodeId,
+          attempt: replacement.attempt,
+          type: replacement.type,
+          summary: replacement.summary,
+          storageUri: replacement.storageUri,
+          sizeBytes: replacement.sizeBytes,
+          origin: replacement.origin ?? 'run',
+          itemKey: replacement.itemKey ?? '',
+          items: replacement.items ?? null,
+          partial: replacement.partial === true,
+        })
+        .where(
+          and(
+            eq(artifactsTable.workspaceId, WORKSPACE),
+            eq(artifactsTable.inputHash, replacement.inputHash),
+          ),
+        );
+      targetAttempt = 2;
+    }
+
+    // Simulate the process dying after the replacement row was persisted but before the
+    // checkpoint wait registration: stop, drop every wait row, then restart on the same DB.
+    await h.runtime.stop();
+    await h.database.db.delete(workflowWaits).where(eq(workflowWaits.runId, workflowRunId));
+    await h.runtime.start();
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      return rows[0]?.status === 'waiting' ? rows[0] : null;
+    }, 'restarted checkpoint waiting');
+    const sandboxDispatches = h.dispatches
+      .filter((entry) => entry.nodeId === 's-agent')
+      .map((entry) => entry.attempt);
+    expect(sandboxDispatches).toEqual(rejectFirst ? [1, 2] : [1]);
+
+    await decideApproval(h, runId, '', 'approve', { attempt: targetAttempt });
+    await waitForValue(async () => {
+      const rows = await h.database.db
+        .select()
+        .from(workflowRuns)
+        .where(eq(workflowRuns.triggerEventId, triggerId));
+      return rows[0]?.status === 'succeeded' ? rows[0] : null;
+    }, 'checkpoint approved and run completed');
+  } finally {
+    await h.close();
+  }
+}
+
 describe('Issue #181 real run function with multi-item approval on local workflow runtime', () => {
   it('pauses items without failing the run, survives two consecutive approvals, and resumes after restart', async () => {
     const h = await createHarness();
@@ -671,5 +833,120 @@ describe('Issue #181 real run function with multi-item approval on local workflo
       await runWholeStepRejectScenario(variant.revisionInstruction);
     }, 45_000);
   }
+
+  it('keeps stop pending until an approval lookup finishes and issues no query after stop returns', async () => {
+    const h = await createHarness();
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    let approvalsSelects = 0;
+    let armed = false;
+    const originalSelect = h.database.db.select.bind(h.database.db);
+    try {
+      const runId = `run-stop-approval-${randomUUID()}`;
+      const triggerId = `trigger-${runId}`;
+      await seedRun(h, runId, { agentic: true });
+      await h.runtime.send({ id: triggerId, name: RUN_REQUESTED_EVENT, data: { runId, workspaceId: WORKSPACE } });
+      await waitForValue(async () => {
+        const rows = await h.database.db
+          .select()
+          .from(workflowRuns)
+          .where(eq(workflowRuns.triggerEventId, triggerId));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'sandbox wait before approval lookup');
+
+      const wrapQuery = (query: unknown): unknown =>
+        new Proxy(query as object, {
+          get(target, property, receiver) {
+            if (property === 'then') {
+              return (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+                lookupGate.then(() =>
+                  (target as PromiseLike<unknown>).then(resolve, reject),
+                );
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === 'function'
+              ? (...args: unknown[]) => wrapQuery((value as (...a: unknown[]) => unknown).apply(target, args))
+              : value;
+          },
+        });
+      h.database.db.select = ((...args: Parameters<typeof originalSelect>) => {
+        const query = originalSelect(...args);
+        if (!armed) return query;
+        return new Proxy(query, {
+          get(target, property, receiver) {
+            if (property === 'from') {
+              return (table: unknown) => {
+                const builder = (target.from as (value: unknown) => unknown)(table);
+                if (armed && table === approvals) {
+                  approvalsSelects += 1;
+                  armed = false;
+                  return wrapQuery(builder);
+                }
+                return builder;
+              };
+            }
+            const value = Reflect.get(target, property, receiver);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      }) as typeof h.database.db.select;
+
+      await h.database.db.insert(sandboxResults).values({
+        runId,
+        nodeId: 's-agent',
+        itemKey: '',
+        attempt: 1,
+        idempotencyKey: `${runId}:1`,
+        status: 'succeeded',
+        artifacts: [{
+          artifactId: `artifact-${runId}-a-out-1`,
+          runId,
+          nodeId: 'a-out',
+          attempt: 1,
+          inputHash: `sandbox-input-1`,
+          type: 'markdown',
+          summary: 'agent output',
+          storageUri: `sl://local/runs/${runId}/attempt-1.md`,
+          sizeBytes: 12,
+          origin: 'run',
+        }],
+        error: null,
+      });
+      armed = true;
+      await h.runtime.send({
+        id: `sandbox-result-${runId}-1`,
+        name: SANDBOX_RESULT_EVENT,
+        data: { runId, nodeId: 's-agent', attempt: 1, idempotencyKey: `${runId}:1`, status: 'succeeded' },
+      });
+      await waitForValue(async () => (approvalsSelects >= 1 ? true : null), 'approval lookup blocked');
+
+      let stopSettled = false;
+      const stopPromise = h.runtime.stop().then(() => {
+        stopSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(stopSettled).toBe(false);
+      const beforeRelease = approvalsSelects;
+      releaseLookup();
+      await stopPromise;
+      expect(stopSettled).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(approvalsSelects).toBe(beforeRelease);
+    } finally {
+      releaseLookup();
+      h.database.db.select = originalSelect;
+      await h.close();
+    }
+  }, 30_000);
+
+  it('resumes the approval gate after a crash between the replacement write and checkpoint registration', async () => {
+    await runCrashBeforeApprovalScenario(true);
+  }, 45_000);
+
+  it('resumes the approval gate after a crash between the first write and checkpoint registration', async () => {
+    await runCrashBeforeApprovalScenario(false);
+  }, 45_000);
 
 });

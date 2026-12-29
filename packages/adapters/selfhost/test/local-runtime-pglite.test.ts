@@ -1588,13 +1588,31 @@ describe('local workflow runtime on PGlite', () => {
           return 'never';
         },
       );
+      harness.runtime.defineFunction(
+        { id: 'indirect-recursion-fn', retries: 0, triggers: [{ event: 'test/indirect-recursion' }] },
+        async ({ step }) => {
+          await step.run('a', async () => step.run('b', async () => step.run('a', async () => 'loop')));
+          return 'never';
+        },
+      );
+      harness.runtime.defineFunction(
+        { id: 'tracked-wait-fn', retries: 0, triggers: [{ event: 'test/tracked-wait' }] },
+        async ({ step }) => {
+          await trackWorkflowWork(step, async () => {
+            await step.waitForEvent('inside', { event: 'test/never', timeout: '7d' });
+          });
+          return 'never';
+        },
+      );
       await harness.runtime.start();
       await harness.runtime.send({ name: 'test/nested-wait', data: {} });
       await harness.runtime.send({ name: 'test/recursive-step', data: {} });
+      await harness.runtime.send({ name: 'test/indirect-recursion', data: {} });
+      await harness.runtime.send({ name: 'test/tracked-wait', data: {} });
       await waitFor(async () => {
         const rows = await runRows(harness.database);
-        return rows.length === 2 && rows.every((row) => row.status === 'failed') ? true : null;
-      }, 'both invalid step shapes failed');
+        return rows.length === 4 && rows.every((row) => row.status === 'failed') ? true : null;
+      }, 'all invalid step shapes failed');
       const waits = await harness.database.db.select().from(workflowWaits);
       expect(waits).toHaveLength(0);
       let stopSettled = false;
@@ -1737,6 +1755,279 @@ describe('local workflow runtime on PGlite', () => {
     } finally {
       harness.database.db.select = originalSelect;
       await harness.close();
+    }
+  }, 30_000);
+
+
+  it('consumes a stale run.requested outbox event without starting an aborted business run', async () => {
+    const harness = await createHarness();
+    try {
+      let handlerCalls = 0;
+      harness.runtime.defineFunction(
+        { id: 'n02-fn', triggers: [{ event: RUN_REQUESTED_EVENT }] },
+        async () => {
+          handlerCalls += 1;
+          return 'should not run';
+        },
+      );
+      await harness.database.db.insert(runsTable).values({
+        id: 'n02-aborted-business',
+        workspaceId: 'workspace-selfhost',
+        graphId: 'graph-n02',
+        graphVersion: 1,
+        graphSnapshot: {},
+        blackboardSnapshot: {},
+        status: 'aborted',
+      });
+      await harness.database.db.insert(workflowEvents).values({
+        id: 'n02-stale-trigger',
+        name: RUN_REQUESTED_EVENT,
+        data: { runId: 'n02-aborted-business', workspaceId: 'workspace-selfhost' },
+        ts: Date.now(),
+        dedupeKey: 'run:n02-aborted-business',
+      });
+      await harness.runtime.start();
+      await waitFor(async () => {
+        const events = await harness.database.db
+          .select()
+          .from(workflowEvents)
+          .where(eq(workflowEvents.id, 'n02-stale-trigger'));
+        return events[0]?.dispatchedAt !== null ? true : null;
+      }, 'stale trigger consumed');
+      await delay(80);
+      expect(handlerCalls).toBe(0);
+      const runs = await runRows(harness.database);
+      expect(runs).toHaveLength(0);
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+  it('does not leak step.run context into a workflow triggered from inside it', async () => {
+    const harness = await createHarness();
+    try {
+      let releaseA!: () => void;
+      const aGate = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      let bCompleted = false;
+      harness.runtime.defineFunction(
+        { id: 'n03-a', triggers: [{ event: 'test/n03-a' }] },
+        async ({ step }) => {
+          await step.run('sender', async () => {
+            await harness.runtime.send({ name: 'test/n03-b', data: {} });
+            await aGate;
+            return 'a-run';
+          });
+          return 'a-done';
+        },
+      );
+      harness.runtime.defineFunction(
+        { id: 'n03-b', triggers: [{ event: 'test/n03-b' }] },
+        async ({ step }) => {
+          const matched = await step.waitForEvent('wait', {
+            event: 'test/n03-b-wake',
+            timeout: '7d',
+          });
+          await step.run('sender', async () => 'b-run');
+          bCompleted = matched !== null;
+          return 'b-done';
+        },
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/n03-a', data: {} });
+      await waitFor(async () => {
+        const waits = await harness.database.db
+          .select()
+          .from(workflowWaits)
+          .where(eq(workflowWaits.eventName, 'test/n03-b-wake'));
+        return waits.some((wait) => wait.status === 'waiting') ? true : null;
+      }, 'n03 B reached top-level wait');
+      await harness.runtime.send({ name: 'test/n03-b-wake', data: {} });
+      await waitFor(async () => (bCompleted ? true : null), 'n03 B completed');
+      releaseA();
+      await waitFor(async () => {
+        const rows = await runRows(harness.database);
+        return rows.length === 2 && rows.every((row) => row.status === 'succeeded') ? true : null;
+      }, 'n03 both runs succeeded');
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+  it('recovers a waiting run whose wake requeue update fails, without an unhandled rejection', async () => {
+    const harness = await createHarness();
+    let releaseSlow!: () => void;
+    let constrained = false;
+    try {
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      harness.runtime.defineFunction(
+        { id: 'n06-fn', triggers: [{ event: 'test/n06-start' }] },
+        async ({ step }) => {
+          const slow = step.run('slow', async () => {
+            await slowGate;
+            return 'slow-done';
+          });
+          const matched = await step.waitForEvent('wait', { event: 'test/n06-wake', timeout: '7d' });
+          await slow;
+          return { matched: matched !== null };
+        },
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/n06-start', data: {} });
+      const waitingRun = await waitFor(async () => {
+        const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'n06-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'n06 run waiting');
+
+      // A transient SQL failure on the wake requeue: the row cannot transition to pending.
+      await harness.database.db.execute(
+        sql.raw(
+          `ALTER TABLE workflow_runs ADD CONSTRAINT n06_requeue_fail CHECK (NOT (id = '${waitingRun.id}' AND status = 'pending'))`,
+        ),
+      );
+      constrained = true;
+      await harness.runtime.send({ name: 'test/n06-wake', data: {} });
+      await delay(300);
+      const stillWaiting = await runRows(harness.database, eq(workflowRuns.functionId, 'n06-fn'));
+      expect(stillWaiting[0]?.status).toBe('waiting');
+
+      await harness.database.db.execute(
+        sql.raw('ALTER TABLE workflow_runs DROP CONSTRAINT n06_requeue_fail'),
+      );
+      constrained = false;
+      releaseSlow();
+      const finished = await waitFor(async () => {
+        const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'n06-fn'));
+        return rows[0]?.status === 'succeeded' ? rows[0] : null;
+      }, 'n06 recovered on a later tick');
+      expect(finished.output).toEqual({ matched: true });
+    } finally {
+      releaseSlow();
+      if (constrained) {
+        await harness.database.db
+          .execute(sql.raw('ALTER TABLE workflow_runs DROP CONSTRAINT IF EXISTS n06_requeue_fail'))
+          .catch(() => undefined);
+      }
+      await harness.close();
+    }
+  }, 30_000);
+
+
+  it('drains a delayed-scan cancellation when a later due event fails (tick)', async () => {
+    const cancels: LocalWorkflowCancelContext[] = [];
+    const harness = await createHarness({
+      onCancel: (context) => {
+        cancels.push(context);
+      },
+    });
+    try {
+      harness.runtime.defineFunction(
+        {
+          id: 'n08-cancel-fn',
+          triggers: [{ event: 'test/n08-start' }],
+          cancelOn: [{ event: 'test/n08-cancel', if: 'async.data.runId == event.data.runId' }],
+        },
+        async ({ step }) => {
+          await step.waitForEvent('wait', { event: 'test/n08-never', timeout: '7d' });
+          return 'never';
+        },
+      );
+      harness.runtime.defineFunction(
+        { id: 'n08-boom-fn', triggers: [{ event: RUN_REQUESTED_EVENT }] },
+        async () => 'unreachable',
+      );
+      await harness.runtime.start();
+      await harness.runtime.send({ name: 'test/n08-start', data: { runId: 'n08-run' } });
+      await waitFor(async () => {
+        const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'n08-cancel-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'n08 run waiting');
+      const now = Date.now();
+      // The second row's jsonb `null` makes its workflow-run insert fail after the first
+      // event's cancellation has already committed in its own transaction.
+      await harness.database.db.execute(
+        sql.raw(
+          `INSERT INTO workflow_events (id, name, data, ts, dedupe_key) VALUES ` +
+            `('n08-cancel-event', 'test/n08-cancel', '{"runId":"n08-run"}'::jsonb, ${String(now)}, 'n08-cancel-event'), ` +
+            `('n08-boom-event', '${RUN_REQUESTED_EVENT}', 'null'::jsonb, ${String(now + 1)}, 'n08-boom-event')`,
+        ),
+      );
+      await waitFor(async () => (cancels.length === 1 ? true : null), 'n08 cancellation drained');
+      const rows = await runRows(harness.database, eq(workflowRuns.functionId, 'n08-cancel-fn'));
+      expect(rows[0]?.status).toBe('cancelled');
+    } finally {
+      await harness.close();
+    }
+  }, 30_000);
+
+  it('drains a delayed-scan cancellation when a later due event fails (start)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'local-workflow-n08-'));
+    cleanupDirs.push(dir);
+    const first = await createHarness({}, dir);
+    try {
+      first.runtime.defineFunction(
+        {
+          id: 'n08-cancel-fn',
+          triggers: [{ event: 'test/n08-start' }],
+          cancelOn: [{ event: 'test/n08-cancel', if: 'async.data.runId == event.data.runId' }],
+        },
+        async ({ step }) => {
+          await step.waitForEvent('wait', { event: 'test/n08-never', timeout: '7d' });
+          return 'never';
+        },
+      );
+      await first.runtime.start();
+      await first.runtime.send({ name: 'test/n08-start', data: { runId: 'n08-run' } });
+      await waitFor(async () => {
+        const rows = await runRows(first.database, eq(workflowRuns.functionId, 'n08-cancel-fn'));
+        return rows[0]?.status === 'waiting' ? rows[0] : null;
+      }, 'n08 start run waiting');
+    } finally {
+      await first.close();
+    }
+
+    const cancels: LocalWorkflowCancelContext[] = [];
+    const second = await createHarness(
+      {
+        onCancel: (context) => {
+          cancels.push(context);
+        },
+      },
+      dir,
+    );
+    try {
+      second.runtime.defineFunction(
+        {
+          id: 'n08-cancel-fn',
+          triggers: [{ event: 'test/n08-start' }],
+          cancelOn: [{ event: 'test/n08-cancel', if: 'async.data.runId == event.data.runId' }],
+        },
+        async ({ step }) => {
+          await step.waitForEvent('wait', { event: 'test/n08-never', timeout: '7d' });
+          return 'never';
+        },
+      );
+      second.runtime.defineFunction(
+        { id: 'n08-boom-fn', triggers: [{ event: RUN_REQUESTED_EVENT }] },
+        async () => 'unreachable',
+      );
+      const now = Date.now();
+      await second.database.db.execute(
+        sql.raw(
+          `INSERT INTO workflow_events (id, name, data, ts, dedupe_key) VALUES ` +
+            `('n08-start-cancel-event', 'test/n08-cancel', '{"runId":"n08-run"}'::jsonb, ${String(now)}, 'n08-start-cancel-event'), ` +
+            `('n08-start-boom-event', '${RUN_REQUESTED_EVENT}', 'null'::jsonb, ${String(now + 1)}, 'n08-start-boom-event')`,
+        ),
+      );
+      await expect(second.runtime.start()).rejects.toThrow(/null value|not-null|Failed query/u);
+      await waitFor(async () => (cancels.length === 1 ? true : null), 'n08 start cancellation drained');
+      const rows = await runRows(second.database, eq(workflowRuns.functionId, 'n08-cancel-fn'));
+      expect(rows[0]?.status).toBe('cancelled');
+    } finally {
+      await second.close();
     }
   }, 30_000);
 

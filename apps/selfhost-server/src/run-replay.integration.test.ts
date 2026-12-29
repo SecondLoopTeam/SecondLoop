@@ -609,6 +609,44 @@ describe('mounted-MCP skill cache policy (Issue #93 1A)', () => {
 
 /* ------------------------------------------------ list artifact hydration wiring (real storage) */
 
+function parallelMcpAndSandboxGraph(): GraphIR {
+  const artifact = (id: string): ArtifactNode => ({
+    id, nodeType: 'artifact', label: id, dataType: { ...MD },
+  });
+  const mcp: StepNode = {
+    id: 's-mcp',
+    nodeType: 'step',
+    label: 'mcp',
+    kind: 'mcp',
+    executionTier: 'fast',
+    mcp: { serverId: 'srv-a', toolName: 'do-work', arguments: {} },
+    inputs: [port('input')],
+    outputs: [port('output')],
+    config: {},
+    budget: { maxTokens: 128 },
+  };
+  const sandbox = skillStep('s-sandbox');
+  return {
+    graphId: 'graph-parallel-mcp-sandbox',
+    version: 1,
+    blackboardSchemaVersion: 1,
+    nodes: [
+      artifact('a-in-mcp'),
+      mcp,
+      artifact('a-out-mcp'),
+      artifact('a-in-sandbox'),
+      sandbox,
+      artifact('a-out-sandbox'),
+    ],
+    edges: [
+      into('e-mcp-in', 'a-in-mcp', 's-mcp'),
+      produced('e-mcp-out', 's-mcp', 'a-out-mcp'),
+      into('e-sandbox-in', 'a-in-sandbox', 's-sandbox'),
+      produced('e-sandbox-out', 's-sandbox', 'a-out-sandbox'),
+    ],
+  };
+}
+
 function listFanGraph(): GraphIR {
   const list: DataTypeSpec = {
     media: 'json',
@@ -665,6 +703,81 @@ function findSandboxResultEvent(
 }
 
 describe('list artifact hydration wiring (real LocalStorage)', () => {
+  it('memoizes a slow MCP branch recorded after a sibling sandbox branch suspends', async () => {
+    await withDb(async (db, sqlClient) => {
+      const runId = `run-parallel-mcp-${randomUUID()}`;
+      const graph = parallelMcpAndSandboxGraph();
+      await insertRun(sqlClient, runId, graph);
+      await sqlClient`
+        INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes)
+        VALUES
+          (${`in-mcp-${runId}`}, 'ws-replay', ${runId}, 'a-in-mcp', 1, ${`in-mcp-hash-${runId}`}, 'text', 'mcp input', 'sl://in/mcp', 1),
+          (${`in-sandbox-${runId}`}, 'ws-replay', ${runId}, 'a-in-sandbox', 1, ${`in-sandbox-hash-${runId}`}, 'text', 'sandbox input', 'sl://in/sandbox', 1)`;
+      const h = makeHarness(db, sqlClient);
+      let releaseMcp!: () => void;
+      const mcpGate = new Promise<void>((resolve) => {
+        releaseMcp = resolve;
+      });
+      let mcpStarted = false;
+      let mcpCalls = 0;
+      (h.deps as unknown as { mcpExecution: unknown }).mcpExecution = {
+        async call() {
+          mcpCalls += 1;
+          mcpStarted = true;
+          await mcpGate;
+          return { content: [{ type: 'text', text: 'mcp output' }], isError: false };
+        },
+      };
+      const driver = new DurableStepDriver();
+      const trigger = { name: 'secondloop/run.requested', data: { runId, workspaceId: 'ws-replay' } };
+      const inflight = driver.invoke(h.handler, trigger);
+      const startedAt = Date.now();
+      while (!mcpStarted) {
+        if (Date.now() - startedAt > 5_000) throw new Error('MCP branch never started');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(await inflight).toBe('suspended');
+      releaseMcp();
+      const mcpArtifact = await (async () => {
+        const end = Date.now() + 5_000;
+        while (Date.now() < end) {
+          const found = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-out-mcp');
+          if (found !== undefined) return found;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error('MCP artifact was not recorded');
+      })();
+      expect(mcpArtifact.summary).toBe('mcp output');
+
+      await h.durableRunner.runner.sendSandboxResult({
+        runId,
+        nodeId: 's-sandbox',
+        attempt: 1,
+        idempotencyKey: `sandbox-result:${runId}:s-sandbox:1`,
+        status: 'succeeded',
+        artifacts: [{
+          artifactId: `artifact-${runId}-sandbox`,
+          runId,
+          nodeId: 'a-out-sandbox',
+          attempt: 1,
+          inputHash: 'pending',
+          type: 'markdown',
+          summary: 'sandbox output',
+          storageUri: `sl://local/runs/${runId}/sandbox.md`,
+          sizeBytes: 4,
+        }],
+        usage: { promptTokens: 1, completionTokens: 1, sandboxSeconds: 1, modelCalls: 1 },
+      });
+      driver.delivered.push({
+        name: 'secondloop/sandbox.result',
+        data: findSandboxResultEvent(h, runId, 's-sandbox').data,
+      });
+      expect(await driver.invoke(h.handler, trigger)).toBe('completed');
+      expect(mcpCalls).toBe(1);
+      expect(h.recordedArtifacts.filter((artifact) => artifact.nodeId === 'a-out-mcp')).toHaveLength(1);
+    });
+  }, 30_000);
+
   it('hydrates a sandbox list producer from the real file and fans out exactly one trial item', async () => {
     await withDb(async (db, sqlClient) => {
       const runId = `run-list-${randomUUID()}`;
@@ -751,7 +864,7 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
         );
         await sqlClient`
           INSERT INTO artifacts (id, workspace_id, run_id, node_id, attempt, input_hash, type, summary, storage_uri, size_bytes)
-          VALUES (${`seed-${runId}`}, 'ws-replay', ${runId}, 'a-topic', 1, ${`seed-hash-${runId}`}, 'text', 'topic', ${seedUri}, ${seedBytes.length})`;
+          VALUES (${`seed-${runId}`}, 'ws-replay', ${runId}, 'a-topic', 1, ${'seed-hash-fixed'}, 'text', 'topic', ${seedUri}, ${seedBytes.length})`;
         await sqlClient`
           INSERT INTO runs (id, workspace_id, graph_id, graph_version, graph_snapshot, blackboard_snapshot, start_node_ids, status)
           VALUES (${runId}, 'ws-replay', ${graph.graphId}, ${graph.version},
@@ -804,12 +917,22 @@ describe('list artifact hydration wiring (real LocalStorage)', () => {
         await driver.invoke(h.handler, trigger);
         const videos = h.recordedArtifacts.find((artifact) => artifact.nodeId === 'a-videos');
         if (videos === undefined) throw new Error('a-videos was not recorded');
-        return videos.inputHash;
+        const inputHash = videos.inputHash;
+        await sqlClient`DELETE FROM artifacts WHERE workspace_id = 'ws-replay'`;
+        return inputHash;
       };
 
-      const plainHash = await runWith('plain');
-      const revisedHash = await runWith('revised', 'seed revision note');
-      expect(revisedHash).not.toBe(plainHash);
+      // The same upstream seed must hash identically across runs: the only thing that may
+      // change the seeded step is the instruction, folded exactly once. A missing fold makes
+      // the revised hash equal the plain one; the old fixture changed the seed per run, so it
+      // passed even when the fold was lost.
+      const plainA = await runWith('plain-a');
+      const plainB = await runWith('plain-b');
+      const revisedA = await runWith('revised-a', 'seed revision note');
+      const revisedB = await runWith('revised-b', 'seed revision note');
+      expect(plainB).toBe(plainA);
+      expect(revisedB).toBe(revisedA);
+      expect(revisedA).not.toBe(plainA);
     });
   }, 30_000);
 

@@ -100,6 +100,9 @@ describe('dependency lifecycle cleanup', () => {
       },
     });
     try {
+      // The runtime invokes onTerminalCleanup after every cancellation, so the default
+      // wiring must not also register the release as onCancel.
+      expect(localOptions?.onCancel).toBeUndefined();
       registerRunSecret('business-run-scope', 'scope-secret-value');
       await localOptions?.onTerminalCleanup?.({
         functionId: 'secondloop-skill-evolve',

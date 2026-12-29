@@ -2074,7 +2074,6 @@ export async function createDependencies(
     stepControl.dispose();
   });
 
-  const cleanedBusinessRuns = new Set<string>();
   const schedulerCleanupRun = async (context: {
     functionId?: string;
     runId: string;
@@ -2096,10 +2095,8 @@ export async function createDependencies(
       (payload as Record<string, unknown>)['runId'] !== ''
         ? ((payload as Record<string, unknown>)['runId'] as string)
         : context.runId;
-    // The cancel path installs the same hook as onCancel and onTerminalCleanup; release the
-    // run's resources once, not twice.
-    if (cleanedBusinessRuns.has(businessRunId)) return;
-    cleanedBusinessRuns.add(businessRunId);
+    // Cancellation always invokes onTerminalCleanup after onCancel, so registering this only
+    // as the terminal hook releases the run once without retaining historical business ids.
     await mcpExecution?.closeStdioForRun?.(businessRunId).catch(() => undefined);
     clearRunSecrets(businessRunId);
   };
@@ -2113,7 +2110,6 @@ export async function createDependencies(
   const schedulerContext: SchedulerFactoryContext = {
     db,
     localOptions: {
-      onCancel: schedulerCleanupRun,
       onTerminalCleanup: schedulerCleanupRun,
       onRecoverStuckState: schedulerOnRecoverStuckState,
       scrubError: schedulerScrubError,
