@@ -1,8 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import {
   activeJobs,
@@ -12,7 +9,7 @@ import {
   sandboxResults,
   skillRunInsights,
 } from './schema.js';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase } from './test-support.js';
 
 /**
  * The Issue #52 stage-B item dimension must agree with its migration.
@@ -118,26 +115,9 @@ describe('item-dimension schema (Issue #52 stage B)', () => {
 
 describe('item-dimension migration on a fresh empty database', () => {
   it('migrates a brand-new database and exposes run_items + the widened item columns/keys', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `secondloop_item_test_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    let created = false;
-    const sql = (() => {
-      const target = new URL(adminUrl.toString());
-      target.pathname = `/${dbName}`;
-      return postgres(target.toString(), { max: 1 });
-    })();
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-
-      const db = drizzle(sql);
-      await migrate(db, {
-        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
-      });
-
       const runItemColumns = await sql<{ column_name: string; is_nullable: string }[]>`
         select column_name, is_nullable
         from information_schema.columns
@@ -251,9 +231,7 @@ describe('item-dimension migration on a fresh empty database', () => {
         expect(byName.get(name)).toContain('item_key');
       }
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 60_000);
 });
@@ -276,19 +254,9 @@ describe('absorb-pool item-key upgrade on a populated database', () => {
   }
 
   it('applies 0015–0018 onto the base schema, keeps a legacy pool row, then widens its key', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `secondloop_upgrade_test_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    let created = false;
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
+    const testDb = await createTestDatabase({ migrate: false });
+    const { sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-
       // Base schema (0000–0014) is what the previous milestones already installed.
       const baseFolder = fileURLToPath(new URL('../migrations', import.meta.url));
       const baseFiles = readdirSync(baseFolder)
@@ -358,9 +326,7 @@ describe('absorb-pool item-key upgrade on a populated database', () => {
       >`SELECT item_key FROM run_items WHERE run_id = 'run-legacy'`;
       expect(runItem[0]?.item_key).toBe('e1');
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 60_000);
 });

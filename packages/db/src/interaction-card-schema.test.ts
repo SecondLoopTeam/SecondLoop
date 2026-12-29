@@ -1,8 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import type { InteractionCardV1 } from '@secondloop/core';
 import {
@@ -20,7 +16,7 @@ import {
   listInteractionCards,
 } from './interaction-cards.js';
 import { agentInteractionCards } from './schema.js';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase } from './test-support.js';
 
 /**
  * Issue #95 WP0 migration 0029: `agent_interaction_cards` + the `step_edit_tasks` failure-diagnosis
@@ -106,18 +102,9 @@ describe('interaction card schema (Issue #95 WP0)', () => {
   });
 
   it('migrates a fresh database and enforces the live-card / awaiting_input constraints', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `secondloop_cards_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
-    const db = drizzle(sql);
-    let created = false;
+    const testDb = await createTestDatabase();
+    const { db, sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-      await migrate(db, { migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)) });
 
       // (1) The live-key partial unique index rejects a second live card for the same key.
       const insertCard = (id: string, status: string) => sql`
@@ -256,9 +243,7 @@ describe('interaction card schema (Issue #95 WP0)', () => {
       const ws1All = await listInteractionCards(db, { workspaceId: 'ws-1', status: 'all' }, 9002);
       expect(ws1All.length).toBeGreaterThanOrEqual(1);
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 60_000);
 });

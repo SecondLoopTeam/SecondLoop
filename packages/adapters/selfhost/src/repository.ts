@@ -4,13 +4,18 @@ import type {
   GraphIR,
   RepositoryPort,
 } from '@secondloop/core';
-import type { NodeExecutionRecord, RepositoryPortFixture, RepositorySeed } from '@secondloop/adapter-tests';
 import { and, eq } from 'drizzle-orm';
 import { artifacts, nodeExecutions, runs } from '@secondloop/db/schema';
 // `@secondloop/db`'s package.json exports only "." and "./schema", and "." points at a
 // src/index.ts that does not exist yet, so the CAS implementation is reached relatively.
 // Replacing this with '@secondloop/db/repository' needs one export entry in that package.
-import { createCasRepository, type RepositoryDb } from '@secondloop/db';
+import {
+  createCasRepository,
+  type NodeExecutionRecord,
+  type RepositoryDb,
+  type RepositoryPortFixture,
+  type RepositorySeed,
+} from '@secondloop/db';
 
 /**
  * `RepositoryPort` over the shared Drizzle CAS repository, plus the seeding hooks the
@@ -18,8 +23,8 @@ import { createCasRepository, type RepositoryDb } from '@secondloop/db';
  *
  * The port is deliberately narrow: it exposes CAS transitions and reads, but no writer for
  * run rows, node executions or artifacts. The control plane writes those elsewhere, so the
- * suite's fixture has to be able to seed them — hence `RepositorySeed` lives here, in the
- * adapter, rather than in `packages/db`.
+ * suite's fixture has to be able to seed them — the contract types live in
+ * `@secondloop/db` (`repository-types.ts`), re-exported by the adapter-tests suite.
  */
 
 export interface SelfhostRepositoryOptions {

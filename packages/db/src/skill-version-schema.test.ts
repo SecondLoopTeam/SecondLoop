@@ -1,8 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import {
   skillVersionEvents,
@@ -22,7 +18,7 @@ import {
   SKILL_VERSION_TRIAL_STATUSES,
   computeSkillVersionId,
 } from '@secondloop/core';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase } from './test-support.js';
 
 /**
  * Issue #107 Wave 0 migration 0030: immutable versions, pointer, long-term samples, trials and
@@ -259,21 +255,11 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
   });
 
   it('migrates a fresh database twice idempotently and aggregates the stats view', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `sl_versions_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
-    const db = drizzle(sql);
-    let created = false;
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-      const migrationsFolder = fileURLToPath(new URL('../migrations', import.meta.url));
-      await migrate(db, { migrationsFolder });
       // A second migrate over the same database must be a no-op, not an error.
-      await migrate(db, { migrationsFolder });
+      await testDb.migrate();
 
       // Nullable legacy-compat path: version/hash/metrics all null inserts fine.
       await sql`
@@ -342,21 +328,13 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
       const totalRows = await sql`select count(*)::integer as n from skill_version_stats`;
       expect(totalRows[0]!.n).toBe(1);
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 120_000);
 
   it('0032 cleans duplicate active rows, reruns idempotently and enforces the single-active index', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `sl_0032_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
-    const db = drizzle(sql);
-    let created = false;
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
     const runSqlFile = async (text: string): Promise<void> => {
       for (const statement of text.split('--> statement-breakpoint')) {
         const trimmed = statement.trim();
@@ -365,10 +343,6 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
       }
     };
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-      const migrationsFolder = fileURLToPath(new URL('../migrations', import.meta.url));
-      await migrate(db, { migrationsFolder });
 
       // Simulate a pre-0032 forked database: drop the guard index, then seed a pointer that
       // names one active row plus two newer duplicate `active` rows on the same node.
@@ -407,9 +381,7 @@ describe('skill version schema (Issue #107 Wave 0)', () => {
         `,
       ).rejects.toMatchObject({ code: '23505' });
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 120_000);
 });

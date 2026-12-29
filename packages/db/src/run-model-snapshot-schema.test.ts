@@ -1,11 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import { runs } from './schema.js';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase } from './test-support.js';
 
 /**
  * Issue #64 (Ticket 3) migration 0024: the nullable `runs.model_snapshot` jsonb column and its
@@ -39,21 +35,9 @@ describe('run model snapshot schema (Issue #64)', () => {
   });
 
   it('migrates a brand-new database through 0022 with runs.model_snapshot present', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `secondloop_run_snapshot_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
-    let created = false;
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-      await migrate(drizzle(sql), {
-        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
-      });
       const columns = await sql<{ column_name: string; is_nullable: string; data_type: string }[]>`
         select column_name, is_nullable, data_type
         from information_schema.columns
@@ -63,9 +47,7 @@ describe('run model snapshot schema (Issue #64)', () => {
         { column_name: 'model_snapshot', is_nullable: 'YES', data_type: 'jsonb' },
       ]);
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 60_000);
 });

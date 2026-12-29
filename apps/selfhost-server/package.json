@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "build": "tsc --noEmit -p tsconfig.json",
-    "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.js --external:hono --external:@hono/* --external:@electric-sql/pglite --external:drizzle-orm/pglite --external:postgres --external:drizzle-orm --external:playwright-core --external:chromium-bidi --external:ws --external:@napi-rs/canvas --banner:js=\"import { createRequire as __secondloopCreateRequire } from 'node:module'; const require = __secondloopCreateRequire(import.meta.url);\""
+    "bundle": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/server.js --external:hono --external:@hono/* --external:@electric-sql/pglite --external:drizzle-orm/pglite --external:drizzle-orm --external:playwright-core --external:chromium-bidi --external:ws --external:@napi-rs/canvas --banner:js=\"import { createRequire as __secondloopCreateRequire } from 'node:module'; const require = __secondloopCreateRequire(import.meta.url);\""
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.120",
@@ -33,7 +33,6 @@
     "drizzle-orm": "0.45.4",
     "hono": "4.13.23",
     "playwright-core": "1.55.0",
-    "postgres": "4.2.0",
     "ws": "8.18.3",
     "zod": "4.6.7"
   },

@@ -232,9 +232,6 @@ importers:
       playwright-core:
         specifier: 1.55.0
         version: 1.55.0
-      postgres:
-        specifier: 4.2.0
-        version: 4.2.0
       ws:
         specifier: 8.18.3
         version: 8.18.3
@@ -315,6 +312,9 @@ importers:
       '@secondloop/core':
         specifier: workspace:*
         version: link:../core
+      '@secondloop/db':
+        specifier: workspace:*
+        version: link:../db
     devDependencies:
       '@types/node':
         specifier: 26.6.11
@@ -364,9 +364,6 @@ importers:
       playwright-core:
         specifier: 1.55.0
         version: 1.55.0
-      postgres:
-        specifier: 4.2.0
-        version: 4.2.0
     devDependencies:
       '@earendil-works/pi-mcp':
         specifier: 1.7.0
@@ -392,15 +389,15 @@ importers:
 
   packages/db:
     dependencies:
+      '@electric-sql/pglite':
+        specifier: 0.3.16
+        version: 0.3.16
       '@secondloop/core':
         specifier: workspace:*
         version: link:../core
       drizzle-orm:
         specifier: 0.45.4
         version: 0.45.4(@electric-sql/pglite@0.3.16)(@opentelemetry/api@1.10.0)(@types/pg@8.15.6)(postgres@4.2.0)
-      postgres:
-        specifier: 4.2.0
-        version: 4.2.0
     devDependencies:
       drizzle-kit:
         specifier: 0.31.11
@@ -5464,7 +5461,8 @@ snapshots:
       xtend: 4.0.2
     optional: true
 
-  postgres@4.2.0: {}
+  postgres@4.2.0:
+    optional: true
 
   property-information@7.2.0: {}
 

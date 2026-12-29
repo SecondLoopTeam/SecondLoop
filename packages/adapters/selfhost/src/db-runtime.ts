@@ -3,17 +3,14 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { drizzle as drizzlePostgres } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
 import type { RepositoryDb } from '@secondloop/db';
 
 /**
- * Database runtimes for the self-hosted control plane.
+ * Database runtime for the self-hosted control plane.
  *
- * The embedded PGlite runtime is the default and needs no database server or container;
- * `postgres-js` remains supported for existing deployments. Both implementations expose the
- * same `DatabaseRuntime` seam and the same programmatic SQL migrator, backed by Drizzle's own
- * `drizzle.__drizzle_migrations` ledger.
+ * Only the embedded PGlite runtime is supported: it needs no database server or container.
+ * The runtime exposes the shared `DatabaseRuntime` seam and a programmatic SQL migrator
+ * backed by Drizzle's own `drizzle.__drizzle_migrations` ledger.
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -37,11 +34,10 @@ function resolveDefaultMigrationsDir(): string {
 
 export const DEFAULT_MIGRATIONS_DIR = resolveDefaultMigrationsDir();
 
-const MIGRATION_LOCK_CHANNEL = 4_912_027;
 const MIGRATIONS_SCHEMA = 'drizzle';
 const MIGRATIONS_TABLE = '__drizzle_migrations';
 
-export type DatabaseRuntimeKind = 'postgres-js' | 'pglite';
+export type DatabaseRuntimeKind = 'pglite';
 
 export interface MigrationFile {
   idx: number;
@@ -62,17 +58,12 @@ export interface MigrationResult {
 export interface DatabaseRuntime {
   readonly kind: DatabaseRuntimeKind;
   readonly db: RepositoryDb;
-  /** Establish the connection (idempotent; postgres-js already connects lazily). */
+  /** Establish the connection (idempotent). */
   connect(): Promise<void>;
-  /** Close the underlying client/embedded database (idempotent). */
+  /** Close the underlying embedded database (idempotent). */
   close(): Promise<void>;
   /** Apply every pending migration from the journal in order (idempotent). */
   migrate(): Promise<MigrationResult>;
-}
-
-export interface PostgresRuntimeOptions {
-  /** Override the migration directory (defaults to the repo's packages/db/migrations). */
-  migrationsDir?: string;
 }
 
 export interface PgliteRuntimeOptions {
@@ -89,8 +80,7 @@ export interface DatabaseRuntimeOptions {
 
 export type DatabaseRuntimeTarget =
   | string
-  | { kind: 'pglite'; dataDir: string; migrationsDir?: string }
-  | { kind: 'postgres-js'; url: string; migrationsDir?: string };
+  | { kind: 'pglite'; dataDir: string; migrationsDir?: string };
 
 interface JournalEntry {
   idx: number;
@@ -177,24 +167,17 @@ const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS "${MIGRATIONS_SCHEMA}"."${M
 /**
  * Drizzle-compatible programmatic migration runner.
  *
- * Every migration is validated and applied inside one transaction. On pooled Postgres the
- * advisory lock uses the transaction-scoped `pg_advisory_xact_lock` on that same transaction,
- * so lock acquisition, ledger validation and migration execution are guaranteed to share one
- * backend session (a session-level lock through a pool could unlock on a different
- * connection). No migration in the journal uses a statement that cannot run inside a
+ * Every migration is validated and applied inside one transaction against the embedded
+ * database. No migration in the journal uses a statement that cannot run inside a
  * transaction (verified: no `CREATE INDEX CONCURRENTLY`, `VACUUM`, `CREATE DATABASE`, etc.).
  */
 async function runMigrations(
   driver: MigrationDriver,
   migrationsDir: string,
-  useTransactionAdvisoryLock: boolean,
 ): Promise<MigrationResult> {
   const migrations = await loadMigrationFiles(migrationsDir);
 
   return await driver.transaction(async (tx) => {
-    if (useTransactionAdvisoryLock) {
-      await tx.query(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK_CHANNEL})`);
-    }
     await tx.query(CREATE_SCHEMA_SQL);
     await tx.query(CREATE_TABLE_SQL);
     const rows = await tx.query<{ created_at: string | number | bigint | null }>(
@@ -220,111 +203,10 @@ async function runMigrations(
   });
 }
 
-/**
- * Validate PostgreSQL URLs without ever echoing the raw URL or attaching a parser error as
- * `cause`: Node's URL TypeError carries `.input` (and potentially the userinfo password), and
- * startup/shutdown logging serialises causes. Only safe, fixed diagnostics leave this function.
- */
-function parsePostgresUrl(raw: string): URL {
-  if (typeof raw !== 'string' || !/^postgres(?:ql)?:\/\//u.test(raw)) {
-    throw new Error('postgres-js runtime requires a postgres:// or postgresql:// url');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error('invalid postgres database url (malformed format or invalid port)');
-  }
-  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
-    throw new Error('unsupported database target protocol (expected postgres:// or postgresql://)');
-  }
-  return parsed;
-}
-
 /** Extract only an RFC-3986 scheme label; never include userinfo/path/query in diagnostics. */
 function safeSchemeLabel(raw: string): string | undefined {
   const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/u.exec(raw);
   return match?.[1]?.toLowerCase();
-}
-
-function createPostgresRuntime(
-  databaseUrl: string,
-  options: PostgresRuntimeOptions = {},
-): DatabaseRuntime {
-  parsePostgresUrl(databaseUrl);
-  const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
-  const client = postgres(databaseUrl, {
-    // Same pool shape as the legacy createDatabase: few concurrent statements on a
-    // single-operator control plane, leaving connection slots for sandbox queries.
-    max: 10,
-    onnotice: () => {},
-  });
-  const db = drizzlePostgres(client) as unknown as RepositoryDb;
-  let connected = false;
-  let connectPromise: Promise<void> | undefined;
-  let closed = false;
-  let migrateTail: Promise<unknown> = Promise.resolve();
-
-  const runtime: DatabaseRuntime = {
-    kind: 'postgres-js',
-    db,
-    async connect(): Promise<void> {
-      if (closed) throw new Error('postgres database runtime is closed');
-      if (connected) return;
-      connectPromise ??= (async () => {
-        await client`select 1`;
-        connected = true;
-      })();
-      try {
-        await connectPromise;
-      } catch (error) {
-        connectPromise = undefined;
-        throw error;
-      }
-    },
-    async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      await client.end({ timeout: 5 });
-    },
-    async migrate(): Promise<MigrationResult> {
-      const next = migrateTail.then(async () => {
-        if (closed) throw new Error('postgres database runtime is closed');
-        const driver: MigrationDriver = {
-          async transaction<T>(fn: (connection: MigrationConnection) => Promise<T>): Promise<T> {
-            return (await client.begin(async (tx) => {
-              const connection: MigrationConnection = {
-                async exec(sql: string): Promise<void> {
-                  await tx.unsafe(sql);
-                },
-                async query<Row extends Record<string, unknown>>(
-                  sql: string,
-                  params: unknown[] = [],
-                ): Promise<Array<Row>> {
-                  return (await tx.unsafe(sql, params as never[])) as unknown as Array<Row>;
-                },
-              };
-              return await fn(connection);
-            })) as T;
-          },
-        };
-        // Serialize concurrent calls from one process; `pg_advisory_xact_lock` also protects
-        // against another process sharing the database, scoped to the single transaction
-        // above so the lock and migration statements run on the same reserved connection.
-        return await runMigrations(driver, migrationsDir, true);
-      });
-      migrateTail = next.catch(() => undefined);
-      return await next;
-    },
-  };
-  return runtime;
-}
-
-export function createPostgresDatabaseRuntime(
-  databaseUrl: string,
-  options?: PostgresRuntimeOptions,
-): DatabaseRuntime {
-  return createPostgresRuntime(databaseUrl, options);
 }
 
 // Minimal structural boundaries for the PGlite packages so the bundled server can keep them
@@ -519,7 +401,7 @@ export async function createPgliteDatabaseRuntime(
               });
             },
           };
-          return await runMigrations(driver, migrationsDir, false);
+          return await runMigrations(driver, migrationsDir);
         })();
         migrateTail = current.catch(() => undefined);
         return await current;
@@ -530,10 +412,9 @@ export async function createPgliteDatabaseRuntime(
 
 /**
  * Convenience factory for a `DatabaseRuntime` selected by string URL or an explicit runtime
- * descriptor. `pglite:<dataDir>` (or a plain filesystem path) selects PGlite; a `postgres://`
- * / `postgresql://` URL selects postgres-js. Unknown URL schemes fail closed instead of being
- * misinterpreted as a PGlite directory name. The string form stays additive so existing
- * callers of `createDatabase` keep their synchronous signature.
+ * descriptor. `pglite:<dataDir>` (or a plain filesystem path) selects PGlite; postgres URLs
+ * are rejected because only embedded PGlite is supported. Unknown URL schemes fail closed
+ * instead of being misinterpreted as a PGlite directory name.
  *
  * URL validation errors deliberately carry no raw URL, no userinfo and no parser cause so a
  * startup runner logging the error cannot leak database passwords.
@@ -543,14 +424,6 @@ export async function createDatabaseRuntime(
   options: DatabaseRuntimeOptions = {},
 ): Promise<DatabaseRuntime> {
   if (typeof target === 'object' && target !== null) {
-    if (target.kind === 'postgres-js') {
-      parsePostgresUrl(target.url);
-      const migrationsDir = target.migrationsDir ?? options.migrationsDir;
-      return createPostgresDatabaseRuntime(
-        target.url,
-        migrationsDir === undefined ? {} : { migrationsDir },
-      );
-    }
     if (target.kind === 'pglite') {
       if (typeof target.dataDir !== 'string' || target.dataDir.trim() === '') {
         throw new Error('pglite runtime descriptor requires a non-empty dataDir');
@@ -570,8 +443,9 @@ export async function createDatabaseRuntime(
   }
 
   if (target.startsWith('postgres://') || target.startsWith('postgresql://')) {
-    parsePostgresUrl(target);
-    return createPostgresDatabaseRuntime(target, options);
+    throw new Error(
+      'postgres:// and postgresql:// database URLs are no longer supported; the self-hosted runtime only supports embedded PGlite',
+    );
   }
 
   if (target.startsWith('pglite:')) {

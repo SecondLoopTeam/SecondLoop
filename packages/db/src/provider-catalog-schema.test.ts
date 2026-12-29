@@ -1,8 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import {
   clampReasoningEffort,
@@ -10,7 +7,7 @@ import {
   resolveModelReasoning,
 } from '@secondloop/core';
 import { models, providers, workspaceModelDefaults } from './schema.js';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase, type TestSql } from './test-support.js';
 
 /**
  * The Issue #62 provider/model centre schema must agree with migration 0021, both statically
@@ -139,36 +136,22 @@ function statementsOf(sql: string): string[] {
 }
 
 async function withTempDatabase(
-  label: string,
-  run: (sql: postgres.Sql) => Promise<void>,
+  _label: string,
+  run: (sql: TestSql) => Promise<void>,
 ): Promise<void> {
-  const adminUrl = new URL(testDatabaseUrl());
-  const dbName = `secondloop_${label}_${Date.now().toString(36)}_${Math.random()
-    .toString(36)
-    .slice(2, 8)}`;
-  const admin = postgres(adminUrl.toString(), { max: 1 });
-  const target = new URL(adminUrl.toString());
-  target.pathname = `/${dbName}`;
-  const sql = postgres(target.toString(), { max: 1 });
-  let created = false;
+  const testDb = await createTestDatabase({ migrate: false });
   try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-    created = true;
-    await run(sql);
+    await run(testDb.sql);
   } finally {
-    await sql.end({ timeout: 5 });
-    if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-    await admin.end({ timeout: 5 });
+    await testDb.close();
   }
 }
 
 describe('provider catalogue migration on a fresh empty database', () => {
   it('migrates a brand-new database through 0021 without error', async () => {
-    await withTempDatabase('provider_fresh', async (sql) => {
-      const db = drizzle(sql);
-      await migrate(db, {
-        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
-      });
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
+    try {
       const tables = await sql<{ table_name: string }[]>`
         select table_name from information_schema.tables
         where table_schema = 'public'
@@ -183,7 +166,9 @@ describe('provider catalogue migration on a fresh empty database', () => {
       // An empty legacy table must leave the new tables empty and not raise.
       const providerCount = await sql<{ count: string }[]>`select count(*)::text as count from providers`;
       expect(providerCount[0]?.count).toBe('0');
-    });
+    } finally {
+      await testDb.close();
+    }
   }, 60_000);
 });
 
@@ -303,7 +288,7 @@ describe('provider catalogue migration on a populated legacy database', () => {
             (workspace_id, provider, protocol, base_url, api_key_ciphertext, default_model, supports_vision, advanced_params_json)
           VALUES
             (${row.workspaceId}, ${row.provider}, ${row.protocol}, ${row.baseUrl}, ${row.ciphertext},
-             ${row.defaultModel}, ${row.supportsVision}, ${sql.json(JSON.parse(row.advanced))})
+             ${row.defaultModel}, ${row.supportsVision}, ${row.advanced}::jsonb)
         `;
       }
 
@@ -413,7 +398,7 @@ describe('provider catalogue migration on a populated legacy database', () => {
  * ------------------------------------------------------------------------- */
 
 /** Apply migrations 0000–0020 so `provider_credentials` exists, exactly as an upgrade starts. */
-async function applyBaseMigrations(sql: postgres.Sql): Promise<void> {
+async function applyBaseMigrations(sql: TestSql): Promise<void> {
   const migrationsFolder = fileURLToPath(new URL('../migrations', import.meta.url));
   const baseFiles = readdirSync(migrationsFolder)
     .filter((name) => /^\d{4}_.*\.sql$/u.test(name) && Number(name.slice(0, 4)) <= 20)
@@ -439,7 +424,7 @@ interface LegacyRow {
   advanced?: string;
 }
 
-async function insertLegacy(sql: postgres.Sql, row: LegacyRow): Promise<void> {
+async function insertLegacy(sql: TestSql, row: LegacyRow): Promise<void> {
   await sql`
     INSERT INTO provider_credentials
       (workspace_id, provider, protocol, base_url, api_key_ciphertext, default_model,
@@ -447,11 +432,11 @@ async function insertLegacy(sql: postgres.Sql, row: LegacyRow): Promise<void> {
     VALUES
       (${row.workspaceId}, ${row.provider}, ${row.protocol}, ${row.baseUrl}, ${row.ciphertext},
        ${row.defaultModel}, ${row.inheritAgent ?? false}, ${row.supportsVision ?? 'unknown'},
-       ${sql.json(JSON.parse(row.advanced ?? '{}'))})
+       ${row.advanced ?? '{}'}::jsonb)
   `;
 }
 
-async function runMigration(sql: postgres.Sql, statements: string[]): Promise<void> {
+async function runMigration(sql: TestSql, statements: string[]): Promise<void> {
   for (const statement of statements) {
     await sql.unsafe(statement);
   }
