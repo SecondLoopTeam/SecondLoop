@@ -61,6 +61,7 @@ import {
   skillEvolveNodeKey,
 } from './skill-run-insights.js';
 import { loadNodeFrozenState } from './skill-evolve-runtime.js';
+import { defineDepsWorkflowFunction, depsWorkflowSender } from './factories/scheduler.js';
 import {
   autoRollback,
   resolveEvolutionBaseline,
@@ -135,7 +136,8 @@ export async function awaitSandboxResult(params: {
  */
 
 export function createRunFunction(deps: Dependencies) {
-  return deps.inngest.createFunction(
+  return defineDepsWorkflowFunction(
+    deps,
     {
       id: 'secondloop-run',
       // One run must never overlap itself: a second in-flight execution would replay the
@@ -636,7 +638,7 @@ export function createRunFunction(deps: Dependencies) {
                   policy: DEFAULT_EVOLUTION_POLICY,
                 });
                 if (decision.action === 'propose' && insights.triggerReason !== null) {
-                  await requestSkillEvolutionForAttempt(deps.inngest, {
+                  await requestSkillEvolutionForAttempt(depsWorkflowSender(deps), {
                     runId: context.runId,
                     nodeId: stepNode.id,
                     attempt: context.attempt,
@@ -1178,11 +1180,14 @@ export function replayAttemptState(params: {
  * best effort: a transport failure is logged and must never fail the run or its downstream.
  */
 export async function requestSkillEvolutionForAttempt(
-  inngest: Dependencies['inngest'],
+  sender:
+    | { send(event: { id?: string; name: string; data: Record<string, unknown> }): Promise<unknown> }
+    | undefined,
   params: { runId: string; nodeId: string; attempt: number; itemKey?: string },
 ): Promise<boolean> {
+  if (sender === undefined) return false;
   try {
-    await inngest.send({
+    await sender.send({
       id: skillEvolveEventId(params.runId, params.nodeId, params.attempt, params.itemKey),
       name: SKILL_EVOLVE_REQUESTED_EVENT,
       // `nodeKey` is the Inngest concurrency key: evolution is serialized per `(run, node)`, so

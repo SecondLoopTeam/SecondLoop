@@ -11,6 +11,7 @@ import {
   type RunModelSnapshotV1,
   type SendSandboxResultParams,
   type TriggerRunParams,
+  type WorkflowEvent,
   mcpToolListHash,
   mcpToolSchemaSignature,
   type McpCatalogPort,
@@ -51,9 +52,16 @@ export interface DurableRunnerProbe {
   countHumanSignals(runId: string, nodeId: string, attempt: number): Promise<number>;
 }
 
+export interface WorkflowEventSink {
+  send(event: WorkflowEvent): Promise<unknown>;
+}
+
 export interface SelfhostDurableRunnerOptions {
   db: RepositoryDb;
-  inngest: Inngest;
+  /** Legacy Inngest delivery sink; `eventSink` takes precedence when both are supplied. */
+  inngest?: Inngest;
+  /** Issue #181: engine-agnostic event delivery (local scheduler runtime in desktop mode). */
+  eventSink?: WorkflowEventSink;
   /**
    * Issue #64 (Ticket 3): the workspace model catalogue used to freeze `runs.model_snapshot`
    * in the same insert as `graph_snapshot`. Optional so historical unit doubles that only test
@@ -87,7 +95,19 @@ export interface SelfhostDurableRunner {
 export function createSelfhostDurableRunner(
   options: SelfhostDurableRunnerOptions,
 ): SelfhostDurableRunner {
-  const { db, inngest, catalog, mcpStore, mcpCatalog } = options;
+  const { db, inngest, eventSink, catalog, mcpStore, mcpCatalog } = options;
+
+  async function sendEvent(event: WorkflowEvent): Promise<void> {
+    if (eventSink !== undefined) {
+      await eventSink.send(event);
+      return;
+    }
+    if (inngest !== undefined) {
+      await inngest.send(event as Parameters<Inngest['send']>[0]);
+      return;
+    }
+    throw new Error('durable runner has no workflow event sink configured');
+  }
 
   /**
    * `onConflictDoNothing()` with no explicit target catches *any* unique violation,
@@ -194,7 +214,7 @@ export function createSelfhostDurableRunner(
       // the workflow engine has already been told about it.
       if (!inserted) return;
 
-      await inngest.send({
+      await sendEvent({
         // A stable id makes the send itself idempotent for the server's dedupe window.
         id: `run:${runId}`,
         name: RUN_REQUESTED_EVENT,
@@ -248,7 +268,7 @@ export function createSelfhostDurableRunner(
 
       if (!inserted) return;
 
-      await inngest.send({
+      await sendEvent({
         id: `approval:${decision.idempotencyKey}`,
         name: APPROVAL_SUBMITTED_EVENT,
         data: toApprovalEventData({
@@ -323,7 +343,7 @@ export function createSelfhostDurableRunner(
 
       if (!inserted) return;
 
-      await inngest.send({
+      await sendEvent({
         id: `sandbox-result:${idempotencyKey}`,
         name: SANDBOX_RESULT_EVENT,
         data: {

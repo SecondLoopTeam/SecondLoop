@@ -1,4 +1,5 @@
 import type { Dependencies } from './deps.js';
+import { defineDepsWorkflowFunction } from './factories/scheduler.js';
 import {
   reconcileActiveTrials,
   reconcileTrialProgress,
@@ -15,7 +16,8 @@ import {
 export const SKILL_TRIAL_DEADLINE_EVENT = 'secondloop/skill.trial.deadline';
 
 export function createSkillTrialDeadlineFunction(deps: Dependencies) {
-  return deps.inngest.createFunction(
+  return defineDepsWorkflowFunction(
+    deps,
     {
       id: 'skill-trial-deadline',
       concurrency: { limit: 1, key: '"skill-trial-deadline"' },

@@ -8,6 +8,9 @@ import {
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
+  createLocalWorkflowRuntime,
+  clearRunSecrets,
+  scrubAnyRunText,
   createCredentialResolver,
   createModelTransport,
   createSelfhostModelCatalog,
@@ -110,6 +113,7 @@ import type {
   SecretVaultPort,
   SkillVariantApplySummary,
   StallReport,
+  WorkflowRuntime,
 } from '@secondloop/core';
 import {
   matchSharedAssetByFileName,
@@ -118,7 +122,13 @@ import {
   sanitizeAuthWallEvidence,
 } from '@secondloop/core';
 import { and, eq } from 'drizzle-orm';
-import { activeJobs, artifacts, proxyNodes, runs } from '@secondloop/db/schema';
+import {
+  activeJobs,
+  artifacts,
+  proxyNodes,
+  runs,
+  skillEvolutionAbsorbPool,
+} from '@secondloop/db/schema';
 import type { ServerConfig } from './config.js';
 import { resolveTargetRemoteDns } from './executors.js';
 import { createAuthWallAdjudicator } from './auth-wall-adjudicator.js';
@@ -200,7 +210,9 @@ import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
 import { createStepEditInteractionResponder } from './step-fix-apply.js';
 import {
   defaultSchedulerFactory,
+  isBindableLocalRuntime,
   type SchedulerFactory,
+  type SchedulerFactoryContext,
   type SchedulerRuntime,
 } from './factories/scheduler.js';
 import { defaultSandboxFactory, type SandboxFactory } from './factories/sandbox.js';
@@ -329,7 +341,8 @@ export interface Dependencies {
   mcpOAuth?: McpOAuthClient;
   /** Scheduler runtime seam: route mount and lifecycle hooks live here, not in main.ts. */
   scheduler?: SchedulerRuntime;
-  inngest: Inngest;
+  /** Legacy Inngest client, present only when the removed Inngest adapter is still injected. */
+  inngest?: Inngest;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
   /** Verify the job token a sandbox presents; null on any defect or revoked job. */
@@ -2063,12 +2076,68 @@ export async function createDependencies(
     stepControl.dispose();
   });
 
-  const scheduler = (factories.scheduler ?? defaultSchedulerFactory)(config);
+  const schedulerOnCancel = async (context: {
+    runId: string;
+    triggerEvent?: { data?: unknown };
+  }): Promise<void> => {
+    const payload = context.triggerEvent?.data;
+    const businessRunId =
+      payload !== null &&
+      typeof payload === 'object' &&
+      typeof (payload as Record<string, unknown>)['runId'] === 'string' &&
+      (payload as Record<string, unknown>)['runId'] !== ''
+        ? ((payload as Record<string, unknown>)['runId'] as string)
+        : context.runId;
+    await mcpExecution?.closeStdioForRun?.(businessRunId).catch(() => undefined);
+    clearRunSecrets(businessRunId);
+  };
+  const schedulerOnRecoverStuckState = async (): Promise<void> => {
+    await db
+      .update(skillEvolutionAbsorbPool)
+      .set({ status: 'pending', updatedAt: new Date() })
+      .where(eq(skillEvolutionAbsorbPool.status, 'absorbing'));
+  };
+  const schedulerScrubError = (message: string): string => scrubAnyRunText(message);
+  const schedulerContext: SchedulerFactoryContext = {
+    db,
+    localOptions: {
+      onCancel: schedulerOnCancel,
+      onRecoverStuckState: schedulerOnRecoverStuckState,
+      scrubError: schedulerScrubError,
+    },
+    onCancel: schedulerOnCancel,
+    onRecoverStuckState: schedulerOnRecoverStuckState,
+    scrubError: schedulerScrubError,
+  };
+  const scheduler = (factories.scheduler ?? defaultSchedulerFactory)(config, schedulerContext);
+  if (
+    isBindableLocalRuntime(scheduler.runtime) &&
+    !scheduler.runtime.isLocalRuntimeBound()
+  ) {
+    scheduler.runtime.bindLocalRuntime(
+      createLocalWorkflowRuntime({ db, ...schedulerContext.localOptions }),
+    );
+  }
   registerCleanup('scheduler', () => scheduler.stop());
-  // Wave 0 function builders still target the Inngest client; Wave 1 will switch them to
-  // the scheduler runtime's WorkflowRuntime port.
-  const inngest = scheduler.client as Inngest;
-  const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog, mcpStore: mcpServerStore, mcpCatalog });
+  let schedulerRuntime = (scheduler as { runtime?: WorkflowRuntime }).runtime;
+  if (schedulerRuntime === undefined) {
+    schedulerRuntime = createLocalWorkflowRuntime({ db, ...schedulerContext.localOptions });
+    try {
+      (scheduler as { runtime?: WorkflowRuntime }).runtime = schedulerRuntime;
+    } catch {
+      // Custom harness froze its scheduler object; the runner still uses schedulerRuntime.
+    }
+  }
+  const inngest =
+    scheduler.kind === 'inngest' ? (scheduler.client as Inngest | undefined) : undefined;
+  const durableRunner = createSelfhostDurableRunner({
+    db,
+    eventSink: schedulerRuntime,
+    ...(inngest === undefined ? {} : { inngest }),
+    catalog,
+    mcpStore: mcpServerStore,
+    mcpCatalog,
+  });
 
   const auth = createSelfhostAuth({
     db,
@@ -2195,7 +2264,7 @@ export async function createDependencies(
     mcpOAuthStore,
     mcpOAuth,
     scheduler,
-    inngest,
+    ...(inngest === undefined ? {} : { inngest }),
     durableRunner,
     auth,
     close: () => {

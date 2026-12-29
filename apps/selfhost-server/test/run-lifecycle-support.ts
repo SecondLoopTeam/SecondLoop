@@ -156,6 +156,52 @@ export const DDL = [
     "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT "run_retention_settings_pk" PRIMARY KEY ("workspace_id", "graph_id")
   )`,
+  // Issue #181: in-process workflow scheduler persistence.
+  `CREATE TABLE "workflow_events" (
+    "id" text PRIMARY KEY NOT NULL, "name" text NOT NULL, "data" jsonb NOT NULL,
+    "ts" bigint NOT NULL, "dedupe_key" text UNIQUE,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  )`,
+  `CREATE INDEX "workflow_events_name_ts_idx" ON "workflow_events" ("name", "ts")`,
+  `CREATE TABLE "workflow_runs" (
+    "id" text PRIMARY KEY NOT NULL, "function_id" text NOT NULL,
+    "trigger_event_id" text, "trigger_event_name" text NOT NULL,
+    "event_data" jsonb NOT NULL, "concurrency_key" text,
+    "status" text NOT NULL, "attempts" integer DEFAULT 0 NOT NULL,
+    "max_retries" integer DEFAULT 2 NOT NULL,
+    "next_run_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "lease_owner" text, "lease_expires_at" timestamp with time zone,
+    "last_error" text, "cancel_reason" text, "output" jsonb,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "finished_at" timestamp with time zone
+  )`,
+  `CREATE INDEX "workflow_runs_status_next_idx" ON "workflow_runs" ("status", "next_run_at")`,
+  `CREATE INDEX "workflow_runs_fn_concurrency_idx" ON "workflow_runs" ("function_id", "concurrency_key", "status")`,
+  `CREATE UNIQUE INDEX "workflow_runs_fn_trigger_event_idx" ON "workflow_runs" ("function_id", "trigger_event_id") WHERE "trigger_event_id" IS NOT NULL`,
+  `CREATE TABLE "workflow_steps" (
+    "run_id" text NOT NULL, "step_id" text NOT NULL,
+    "output" jsonb NOT NULL, "status" text DEFAULT 'completed' NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "workflow_steps_run_id_step_id_pk" PRIMARY KEY ("run_id", "step_id")
+  )`,
+  `CREATE TABLE "workflow_waits" (
+    "run_id" text NOT NULL, "step_id" text NOT NULL,
+    "event_name" text NOT NULL, "condition_if" text,
+    "expires_at" timestamp with time zone NOT NULL, "status" text NOT NULL,
+    "matched_event_id" text, "matched_event" jsonb,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "resolved_at" timestamp with time zone,
+    CONSTRAINT "workflow_waits_run_id_step_id_pk" PRIMARY KEY ("run_id", "step_id")
+  )`,
+  `CREATE INDEX "workflow_waits_status_event_idx" ON "workflow_waits" ("status", "event_name")`,
+  `CREATE INDEX "workflow_waits_status_expires_idx" ON "workflow_waits" ("status", "expires_at")`,
+  `CREATE TABLE "workflow_cron_ticks" (
+    "function_id" text NOT NULL, "cron_expr" text NOT NULL,
+    "last_slot_ts" bigint NOT NULL, "next_slot_ts" bigint NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT "workflow_cron_ticks_function_id_cron_expr_pk" PRIMARY KEY ("function_id", "cron_expr")
+  )`,
 ];
 
 export async function withDb<T>(

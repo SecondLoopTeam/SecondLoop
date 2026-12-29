@@ -1880,3 +1880,114 @@ export const skillVersionEvents = pgTable(
     index('skill_version_events_version_created_idx').on(table.versionId, table.createdAt),
   ],
 );
+
+/** Issue #181: durable events consumed by the in-process workflow scheduler. */
+export const workflowEvents = pgTable(
+  'workflow_events',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    data: jsonb('data').$type<unknown>().notNull(),
+    ts: bigint('ts', { mode: 'number' }).notNull(),
+    dedupeKey: text('dedupe_key').unique(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('workflow_events_name_ts_idx').on(table.name, table.ts)],
+);
+
+/** Issue #181: one invocation of a registered workflow function. */
+export const workflowRuns = pgTable(
+  'workflow_runs',
+  {
+    id: text('id').primaryKey(),
+    functionId: text('function_id').notNull(),
+    triggerEventId: text('trigger_event_id'),
+    triggerEventName: text('trigger_event_name').notNull(),
+    eventData: jsonb('event_data').$type<unknown>().notNull(),
+    concurrencyKey: text('concurrency_key'),
+    status: text('status').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    maxRetries: integer('max_retries').notNull().default(2),
+    nextRunAt: timestamp('next_run_at', { withTimezone: true }).notNull().defaultNow(),
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    lastError: text('last_error'),
+    cancelReason: text('cancel_reason'),
+    output: jsonb('output').$type<unknown>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('workflow_runs_status_next_idx').on(table.status, table.nextRunAt),
+    index('workflow_runs_fn_concurrency_idx').on(
+      table.functionId,
+      table.concurrencyKey,
+      table.status,
+    ),
+    uniqueIndex('workflow_runs_fn_trigger_event_idx')
+      .on(table.functionId, table.triggerEventId)
+      .where(sql`${table.triggerEventId} IS NOT NULL`),
+  ],
+);
+
+/** Issue #181: memoized `step.run` outputs, scoped to one workflow run. */
+export const workflowSteps = pgTable(
+  'workflow_steps',
+  {
+    runId: text('run_id').notNull(),
+    stepId: text('step_id').notNull(),
+    output: jsonb('output').$type<unknown>().notNull(),
+    status: text('status').notNull().default('completed'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'workflow_steps_run_id_step_id_pk',
+      columns: [table.runId, table.stepId],
+    }),
+  ],
+);
+
+/** Issue #181: durable `step.waitForEvent` registrations. */
+export const workflowWaits = pgTable(
+  'workflow_waits',
+  {
+    runId: text('run_id').notNull(),
+    stepId: text('step_id').notNull(),
+    eventName: text('event_name').notNull(),
+    conditionIf: text('condition_if'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    status: text('status').notNull(),
+    matchedEventId: text('matched_event_id'),
+    matchedEvent: jsonb('matched_event').$type<unknown>(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({
+      name: 'workflow_waits_run_id_step_id_pk',
+      columns: [table.runId, table.stepId],
+    }),
+    index('workflow_waits_status_event_idx').on(table.status, table.eventName),
+    index('workflow_waits_status_expires_idx').on(table.status, table.expiresAt),
+  ],
+);
+
+/** Issue #181: cron schedule state, one row per `(function, expression)`. */
+export const workflowCronTicks = pgTable(
+  'workflow_cron_ticks',
+  {
+    functionId: text('function_id').notNull(),
+    cronExpr: text('cron_expr').notNull(),
+    lastSlotTs: bigint('last_slot_ts', { mode: 'number' }).notNull(),
+    nextSlotTs: bigint('next_slot_ts', { mode: 'number' }).notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({
+      name: 'workflow_cron_ticks_function_id_cron_expr_pk',
+      columns: [table.functionId, table.cronExpr],
+    }),
+  ],
+);

@@ -46,6 +46,7 @@ import {
   type SkillEvolveFailureCluster,
 } from './skill-evolve-prompt.js';
 import { loadVersionStats } from './skill-run-insights.js';
+import { defineDepsWorkflowFunction, sendDepsWorkflowEvent } from './factories/scheduler.js';
 import {
   EVOLUTION_BRAKE_FAILURE_THRESHOLD,
   EVOLUTION_MIN_INTERVAL_MS,
@@ -913,8 +914,7 @@ async function drainAbsorbPool(
       runId: request.runId,
       nodeId: request.nodeId,
     });
-    const inngest = deps.inngest as Dependencies['inngest'] | undefined;
-    if (oldest !== null && inngest !== undefined) {
+    if (oldest !== null) {
       const continuation = {
         // Deterministic on the entry it answers: a replayed drain re-sends the same id and the
         // server's dedupe window absorbs it, while the next oldest entry differs.
@@ -929,7 +929,7 @@ async function drainAbsorbPool(
         },
       };
       try {
-        await inngest.send(continuation);
+        await sendDepsWorkflowEvent(deps, continuation);
       } catch (error) {
         console.error(
           `[skill-evolve] failed to re-queue the absorb pool for ${request.runId}/${request.nodeId}: ${errorMessage(error)}`,
@@ -1714,7 +1714,8 @@ async function runSkillEvolutionOnce(
  * caught and returned as a serializable result; the main run is never coupled to this work.
  */
 export function createSkillEvolveFunction(deps: Dependencies) {
-  return deps.inngest.createFunction(
+  return defineDepsWorkflowFunction(
+    deps,
     {
       id: 'secondloop-skill-evolve',
       // Serialize per `(run, node)` — the step, not the whole run (Issue #52 stage B, strategy

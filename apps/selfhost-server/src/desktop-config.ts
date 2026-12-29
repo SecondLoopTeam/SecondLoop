@@ -153,7 +153,7 @@ export async function createDesktopConfig(
   const signingSecret = rootSecret.secret;
 
   const modules: DeploymentModulesConfig = {
-    scheduler: { adapter: 'inngest', ...options.modules?.scheduler },
+    scheduler: { adapter: 'local', ...options.modules?.scheduler },
     sandbox: { adapter: 'docker', ...options.modules?.sandbox },
     browser: { adapter: 'docker', ...options.modules?.browser },
   };

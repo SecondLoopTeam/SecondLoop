@@ -1286,7 +1286,8 @@ describe('skill evolution wiring', () => {
   it('wires the evolution function into main.ts inngestServe functions', async () => {
     const source = await readFile(new URL('./main.ts', import.meta.url), 'utf8');
     expect(source).toContain("import { createSkillEvolveFunction } from './skill-evolve-function.js';");
-    expect(source).toContain('functions: [runFunction, createSkillEvolveFunction(deps)]');
+    expect(source).toContain('createSkillEvolveFunction(deps)');
+    expect(source).toContain('deps.scheduler.runtime.registerServe');
   });
 });
 

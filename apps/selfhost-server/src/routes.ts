@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
-import { and, desc, eq, inArray, isNotNull, lte, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, lte, notExists, notInArray, sql } from 'drizzle-orm';
 import {
   activeJobs,
   approvals,
@@ -12,9 +12,12 @@ import {
   runs,
   sandboxResults,
   skillRunInsights,
+  workflowRuns,
+  workflowWaits,
 } from '@secondloop/db/schema';
 import {
   RUN_ABORTED_EVENT,
+  RUN_REQUESTED_EVENT,
   SANDBOX_SIGNATURE_HEADER,
   clearRunSecrets,
   describeMcpFailureForOperator,
@@ -1070,6 +1073,19 @@ export function createApiRoutes(deps: Dependencies): Hono {
           eq(runs.graphId, graphId),
           eq(runs.status, 'queued'),
           lte(runs.createdAt, stalledBefore),
+          notExists(
+            deps.db
+              .select({ one: sql`1` })
+              .from(workflowWaits)
+              .innerJoin(workflowRuns, eq(workflowRuns.id, workflowWaits.runId))
+              .where(
+                and(
+                  eq(workflowWaits.status, 'waiting'),
+                  eq(workflowRuns.triggerEventName, RUN_REQUESTED_EVENT),
+                  sql`${workflowRuns.eventData}->>'runId' = ${runs.id}`,
+                ),
+              ),
+          ),
         ),
       );
     if (stalled.length > 0) {
@@ -2798,7 +2814,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     }
 
     // Broadcast the cancel event the function's `cancelOn` matches on.
-    await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+    if (deps.scheduler?.runtime !== undefined) {
+      await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+    } else {
+      await deps.inngest?.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+    }
 
     // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
     // run's stdio children here; remote HTTP/SSE connections and other runs stay untouched.
@@ -2945,7 +2965,11 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (itemKey === undefined && !hasOtherLiveNodes) {
       // Interrupt the orchestration itself. Without this `cancelOn` never fires and
       // `awaitSandboxResult` spins to the node's whole budget before reporting `timed_out`.
-      await deps.inngest.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+      if (deps.scheduler?.runtime !== undefined) {
+        await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+      } else {
+        await deps.inngest?.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+      }
     }
 
     return c.json({ ok: true });
