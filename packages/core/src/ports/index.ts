@@ -651,3 +651,7 @@ export * from './proxy.js';
 export * from './proxy-rules.js';
 export * from './catalog.js';
 export * from './mcp.js';
+export * from './workflow-runtime.js';
+export * from './local-sandbox.js';
+export * from './desktop-browser.js';
+export * from './desktop-bridge.js';

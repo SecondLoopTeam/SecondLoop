@@ -1,97 +1,27 @@
-import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import type { RepositoryDb } from '../../../../db/src/repository.js';
+import { loadMigrationFiles, type MigrationFile } from '../../src/db-runtime.js';
 
 /**
  * Test database bootstrap.
  *
  * The contract suites need real tables, and the schema has exactly one source of truth: the
- * generated migration. Applying that file — rather than a hand-copied `CREATE TABLE` block
- * here — is what keeps the tests honest when the schema moves.
+ * generated migrations listed in `packages/db/migrations/meta/_journal.json`. Deriving the
+ * apply order from the journal means a future `0034_*` migration is picked up automatically
+ * with no second hand-maintained list.
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = join(HERE, '../../../../db/migrations');
 
 /**
- * Migrations in application order. Listed explicitly rather than globbed so that a
- * new file cannot be silently picked up half-written during a parallel edit.
+ * Migrations in application order, derived from the Drizzle journal.
  */
-const MIGRATIONS = [
-  '0000_lonely_umar.sql',
-  '0001_sandbox_results.sql',
-  '0002_workbench_drafts.sql',
-  '0003_bipartite_workbench.sql',
-  '0004_multi_workflow.sql',
-  '0005_rerun_base_run.sql',
-  '0006_browser_profiles.sql',
-  '0007_browser_local_access.sql',
-  '0008_provider_vision.sql',
-  '0009_shared_secret_vault.sql',
-  '0011_skill_evolution.sql',
-  // 0012 extends `browser_profiles` with the Issue #47 named-account columns; the drizzle
-  // insert references them, so the harness must apply it alongside 0006.
-  '0012_environment_management.sql',
-  // Issue #52 stage A: runs.favorite/locked_at, sandbox_results.logs, run_retention_settings.
-  '0013_run_lifecycle.sql',
-  // Issue #52 follow-up: non-destructive auto_prune_enabled opt-in column.
-  '0014_run_retention_auto_prune.sql',
-  // Issue #52 stage B: item dimension (run_items + item_key on the run/result/approval/job/
-  // insight/event tables). The runtime insert references item_key, so the harness must apply it.
-  '0015_item_dimension.sql',
-  // Issue #52 stage B: trial scope, frozen lists and the item-dimension artifact columns.
-  '0016_item_pipeline_trial_freeze.sql',
-  // Issue #52 stage B (WP-B4): hot-inheritance variant overrides, the per-node evolution
-  // lease/absorb queue and the proposal evidence fingerprint. Independent of 0017, which only
-  // adds the auto-release toggle those suites create on demand.
-  '0018_skill_evolve_hot_inherit.sql',
-  // Issue #57 M1: seven proxy / anti-bot tables (nodes, pools, members, rules, bindings, probes,
-  // plus the workspace-level browser_antibot_settings singleton).
-  '0020_proxy_and_antibot.sql',
-  // Issue #62 provider/model centre: `providers`, `models`, `workspace_model_defaults` plus the
-  // legacy `provider_credentials` copy. The catalogue suite reads the real migration, so it must
-  // be applied here like every other schema source.
-  '0021_provider_catalog.sql',
-  // Issue #68: evolution attempt records plus proposal read/fingerprint/base-variant columns.
-  // Registered here so parallel workers' shared test database has the table and columns.
-  '0022_skill_evolution_records.sql',
-  // Issue #68: read marker on `skill_evolution_attempts`, so a failed attempt can be
-  // acknowledged like a proposal record.
-  '0023_skill_evolution_attempts_ack.sql',
-  // Issue #64 T3-0: runs.model_snapshot (nullable jsonb) added by migration 0024.
-  '0024_run_model_snapshot.sql',
-  // Issue #82 WP0: step_edit_tasks + step_edit_events (Agent single-step edit). Registered here
-  // so every adapter suite bootstrapping this shared schema gets the tables.
-  '0025_step_edit_tasks.sql',
-  // Issue #83 1B+2A: linkage options + script patches columns on step_edit_tasks.
-  '0026_step_edit_linkage.sql',
-  // Issue #89 WP0: mcp_servers / mcp_server_credentials / mcp_tools + runs.mcp_snapshot
-  // (nullable jsonb). Registered here so every adapter suite bootstrapping this shared schema
-  // gets the MCP tables and the snapshot column.
-  '0027_mcp_servers.sql',
-  // Issue #89 R1: `mcp_server_credentials.env_key` for stdio alias env bindings.
-  '0028_mcp_env_alias.sql',
-  // Issue #95 WP0: agent_interaction_cards (standard interaction cards) + step_edit_tasks
-  // failure-diagnosis columns + rebuilt active-node index (awaiting_input). Registered here so
-  // every adapter suite bootstrapping this shared schema gets the table and columns.
-  '0029_interaction_cards_and_failure_diagnosis.sql',
-  // Issue #107 Wave 0: immutable skill versions / pointers / long-term samples / trials /
-  // events + the read-only skill_version_stats view. Registered so every adapter suite
-  // bootstrapping this shared schema gets the tables.
-  '0030_skill_evolution_versions.sql',
-  // Issue #107 Wave 0: browser_sessions.auth_wall_evidence (nullable jsonb) for the unified
-  // login-intercept evidence column.
-  '0031_authwall_evidence.sql',
-  // Issue #146 (Wave 1): proposal/version source isolation columns + single-active partial
-  // unique index. Registered so every adapter suite bootstrapping this shared schema gets them.
-  '0032_skill_lifecycle_origin.sql',
-  // Issue #158: workspace-configurable browser concurrency ceiling (nullable integer).
-  '0033_browser_max_concurrency.sql',
-];
+const MIGRATIONS: MigrationFile[] = await loadMigrationFiles(MIGRATIONS_DIR);
 
 export interface TestDatabase {
   db: RepositoryDb;
@@ -122,6 +52,7 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   // session-level advisory lock makes the check-then-create atomic across workers.
   await client`select pg_advisory_lock(${MIGRATION_LOCK_KEY})`;
   try {
+    await ensureMigrationLedger(client);
     for (const migration of MIGRATIONS) {
       await applyIfNeeded(client, migration);
     }
@@ -141,11 +72,14 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 }
 
 /**
- * Each migration is guarded by what it is responsible for, so applying an
+ * Each legacy migration is guarded by what it is responsible for, so applying an
  * already-applied file is a no-op rather than an error. Most files create a table;
  * a file that only adds a column to an existing table is guarded by that column. A
  * multi-object migration lists every object so a partially applied file is re-run (each
  * statement is idempotent) instead of being wrongly skipped.
+ *
+ * New migrations need no entry here: they are guarded automatically through the Drizzle
+ * migration ledger (`drizzle.__drizzle_migrations`), which every successful apply records.
  */
 type GuardCheck =
   | string
@@ -174,7 +108,9 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   '0008_provider_vision.sql': { table: 'provider_credentials', column: 'supports_vision' },
   // 0009 creates the encrypted shared secret vault.
   '0009_shared_secret_vault.sql': 'shared_secret_vault',
-  // 0010 adds `sandbox_results.process_summary` and then creates the insight and proposal
+  // 0010 creates the background build job + build event tables.
+  '0010_build_jobs.sql': 'build_jobs',
+  // 0011 adds `sandbox_results.process_summary` and then creates the insight and proposal
   // tables with `IF NOT EXISTS`. Guarding on the column the file adds (as 0005/0008 do) keeps
   // a re-run of the whole file a no-op.
   '0011_skill_evolution.sql': { table: 'sandbox_results', column: 'process_summary' },
@@ -197,6 +133,8 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   // 0016 adds trial/frozen-list columns, `frozen_lists` and the item-dimension artifact
   // columns. Guard on `artifacts.item_key` so a re-run of the whole file is a no-op.
   '0016_item_pipeline_trial_freeze.sql': { table: 'artifacts', column: 'item_key' },
+  // 0017 creates the persisted per-node auto-release gate.
+  '0017_run_node_auto_release.sql': 'run_node_auto_release',
   // 0018 creates the hot-inheritance tables and adds `insight_fingerprint` to the proposal
   // table. Guard on the `skill_evolution_proposals.insight_fingerprint` column so a re-run of
   // the whole file (every statement is IF NOT EXISTS / idempotent) is a no-op.
@@ -204,14 +142,19 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
     table: 'skill_evolution_proposals',
     column: 'insight_fingerprint',
   },
+  // 0019 widens the absorb-pool primary key to include `item_key`.
+  '0019_skill_evolve_item_key.sql': {
+    table: 'skill_evolution_absorb_pool',
+    column: 'item_key',
+  },
   // 0020 creates the seven proxy/anti-bot tables; guard on the LAST one (browser_antibot_settings)
   // so a database that already built the first six still gets the seventh on a re-run.
   '0020_proxy_and_antibot.sql': 'browser_antibot_settings',
   // 0021 creates the provider catalogue tables; guard on `providers`.
   '0021_provider_catalog.sql': 'providers',
   // 0022 creates `skill_evolution_attempts` and adds four columns to
-  // `skill_evolution_proposals`. Guard on the new table (every statement is IF NOT EXISTS) so
-  // a re-run of the whole file is a no-op and the shared suite database gets the table.
+  // `skill_evolution_proposals`. Guard on the new table (every statement is IF NOT EXISTS) so a
+  // re-run of the whole file is a no-op and the shared suite database gets the table.
   '0022_skill_evolution_records.sql': 'skill_evolution_attempts',
   // 0023 adds the attempts read marker; guard on the column so a re-run of the whole file is a
   // no-op and the shared suite database gets it.
@@ -259,6 +202,31 @@ const MIGRATION_GUARDS: Record<string, MigrationGuard> = {
   },
 };
 
+const LEDGER_SCHEMA = 'drizzle';
+const LEDGER_TABLE = '__drizzle_migrations';
+
+async function ensureMigrationLedger(client: Sql): Promise<void> {
+  await client.unsafe(`CREATE SCHEMA IF NOT EXISTS "${LEDGER_SCHEMA}"`);
+  await client.unsafe(
+    `CREATE TABLE IF NOT EXISTS "${LEDGER_SCHEMA}"."${LEDGER_TABLE}" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at bigint)`,
+  );
+}
+
+async function ledgerHasMigration(client: Sql, migration: MigrationFile): Promise<boolean> {
+  const rows = await client`
+    select 1 from drizzle.__drizzle_migrations where created_at = ${migration.when} limit 1
+  `;
+  return rows.length > 0;
+}
+
+async function recordMigration(client: Sql, migration: MigrationFile): Promise<void> {
+  if (await ledgerHasMigration(client, migration)) return;
+  await client`
+    insert into drizzle.__drizzle_migrations (hash, created_at)
+    values (${migration.hash}, ${migration.when})
+  `;
+}
+
 async function guardPresent(client: Sql, guard: GuardCheck): Promise<boolean> {
   if (typeof guard === 'string') {
     const rows = await client`
@@ -283,10 +251,20 @@ async function guardPresent(client: Sql, guard: GuardCheck): Promise<boolean> {
   return rows.length > 0;
 }
 
-async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
-  const guard = MIGRATION_GUARDS[fileName];
+async function applyFiles(client: Sql, migration: MigrationFile): Promise<void> {
+  for (const statement of migration.statements) {
+    await client.unsafe(statement);
+  }
+  await recordMigration(client, migration);
+}
+
+async function applyIfNeeded(client: Sql, migration: MigrationFile): Promise<void> {
+  const guard = MIGRATION_GUARDS[migration.fileName];
   if (guard === undefined) {
-    throw new Error(`migration ${fileName} has no guard; add it to MIGRATION_GUARDS`);
+    // Automated guard for new migrations: the Drizzle ledger is the single source of truth.
+    if (await ledgerHasMigration(client, migration)) return;
+    await applyFiles(client, migration);
+    return;
   }
 
   const checks = Array.isArray(guard) ? guard : [guard];
@@ -297,17 +275,11 @@ async function applyIfNeeded(client: Sql, fileName: string): Promise<void> {
       break;
     }
   }
-  if (allPresent) return;
-
-  const raw = await readFile(join(MIGRATIONS_DIR, fileName), 'utf8');
-  for (const statement of splitStatements(raw)) {
-    await client.unsafe(statement);
+  if (allPresent) {
+    // Legacy database restored before the ledger existed: reconcile it so future migrations
+    // can rely on the ledger.
+    await recordMigration(client, migration);
+    return;
   }
-}
-
-function splitStatements(raw: string): string[] {
-  return raw
-    .split('--> statement-breakpoint')
-    .map((statement) => statement.trim())
-    .filter((statement) => statement !== '');
+  await applyFiles(client, migration);
 }

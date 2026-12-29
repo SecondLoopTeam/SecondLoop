@@ -1,12 +1,17 @@
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import type { Server as HttpServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { serve as inngestServe } from 'inngest/hono';
-import { loadConfig } from './config.js';
-import { createDependencies } from './deps.js';
+import { loadConfig, type ServerConfig } from './config.js';
+import {
+  createDependencies,
+  type DependencyFactories,
+  type Dependencies,
+} from './deps.js';
 import { createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
@@ -20,14 +25,559 @@ import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
 import { createSkillTrialDeadlineFunction } from './skill-trial-deadline-function.js';
 
+const EXTENSION_KEYS = ['scheduler', 'sandbox', 'browser'] as const;
+
+export interface ControlPlaneRouteContext {
+  config: ServerConfig;
+  deps: Dependencies;
+  /** Actual bound port (resolved after `listen`, including when the requested port was 0). */
+  getPort(): number;
+  /** `http://<bound-host>:<actual-port>` convenience for extension routes/hooks. */
+  getOrigin(): string;
+}
+
+export interface ControlPlaneExtensionGroup {
+  startup?: ReadonlyArray<(context: ControlPlaneRouteContext) => void | Promise<void>>;
+  shutdown?: ReadonlyArray<(context: ControlPlaneRouteContext) => void | Promise<void>>;
+  mountRoutes?: ReadonlyArray<
+    (app: Hono, context: ControlPlaneRouteContext) => void | Promise<void>
+  >;
+}
+
 /**
- * The self-hosted control plane: one Node process serving the workbench, the API, the
- * model proxy and the Inngest endpoint.
- *
- * They live in one process because they share the same secrets and the same database
- * handle, and splitting them would mean three deployments to keep in step for no
- * isolation the single-operator case needs.
+ * Three independent extension groups reserved for Wave 1 (scheduler / sandbox / browser).
+ * Every hook/mount point defaults to an empty list, so the Wave 0 control plane behaves
+ * exactly as before.
  */
+export interface ControlPlaneExtensions {
+  scheduler?: ControlPlaneExtensionGroup;
+  sandbox?: ControlPlaneExtensionGroup;
+  browser?: ControlPlaneExtensionGroup;
+}
+
+export function isLoopbackBindHost(host: string | undefined): boolean {
+  if (host === undefined || host.trim() === '') return false;
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized === '[::1]'
+  );
+}
+
+/**
+ * True only for an HTTP origin on a loopback hostname using the exact actual bound port.
+ * Credentials are never paired with a reflected arbitrary Origin in desktop/loopback mode.
+ */
+export function isLoopbackOriginAllowed(origin: string, actualPort: number): boolean {
+  if (!Number.isInteger(actualPort) || actualPort <= 0 || actualPort > 65535) return false;
+  // Exact string match only: localhost, IPv6 loopback, https, trailing paths, `null` and any
+  // other port are all distinct origins and must not inherit the desktop origin's trust.
+  return origin === originForHostPort('127.0.0.1', actualPort);
+}
+
+function resolveListenHostname(config: ServerConfig, requested?: string): string | undefined {
+  const desktop = config.desktop !== undefined;
+  if (desktop) {
+    if (config.host !== undefined && config.host !== '127.0.0.1') {
+      throw new Error(`desktop mode must bind 127.0.0.1, got ${JSON.stringify(config.host)}`);
+    }
+    if (requested !== undefined && requested !== '127.0.0.1') {
+      throw new Error(`desktop mode must bind 127.0.0.1, got ${JSON.stringify(requested)}`);
+    }
+    return '127.0.0.1';
+  }
+  return requested ?? config.host;
+}
+
+function originForHostPort(host: string, port: number): string {
+  const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${bracketed}:${String(port)}`;
+}
+
+/**
+ * Build the control-plane Hono app without binding a socket. Exposed so integration tests can
+ * exercise CORS/extension mount points and `main` stays a thin lifecycle wrapper.
+ */
+export async function createControlPlaneApp(
+  config: ServerConfig,
+  deps: Dependencies,
+  options: {
+    extensions?: ControlPlaneExtensions;
+    getActualPort?: () => number;
+    /** Effective listen hostname resolved by `startControlPlaneServer` (desktop stays locked). */
+    hostname?: string;
+  } = {},
+): Promise<{
+  app: Hono;
+  browserRoutes: ReturnType<typeof createBrowserRoutes>;
+}> {
+  const extensions = options.extensions ?? {};
+  const getActualPort = options.getActualPort ?? (() => config.port);
+  const runFunction = createRunFunction(deps);
+
+  const app = new Hono();
+  const effectiveHostname =
+    config.desktop !== undefined ? '127.0.0.1' : (options.hostname ?? config.host);
+  const loopbackMode = config.desktop !== undefined || isLoopbackBindHost(effectiveHostname);
+
+  if (loopbackMode) {
+    // DNS-rebinding guard: every route (HTML shell, token injection, storage and API) only
+    // accepts the exact loopback Host header for the actual bound port. A false Host is
+    // rejected before any handler can return HTML or API data.
+    app.use('*', async (c, next) => {
+      const expectedHost = `127.0.0.1:${String(getActualPort())}`;
+      if (c.req.header('host') !== expectedHost) {
+        return new Response(JSON.stringify({ error: 'forbidden_host' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json; charset=UTF-8', vary: 'Origin' },
+        });
+      }
+      await next();
+    });
+    // Desktop / loopback deployments only accept their own exact origin on the actual bound
+    // port. This runs globally (`*`), not just under `/api/*`, so the SPA shell/token
+    // injection, static assets and extension routes reject a foreign Origin before any
+    // handler runs. Attach `Vary: Origin` to every response, including denials, so shared
+    // caches cannot mix allowed and denied variants.
+    app.use('*', async (c, next) => {
+      const origin = c.req.header('origin');
+      const expectedOrigin = originForHostPort('127.0.0.1', getActualPort());
+      if (origin !== undefined && origin !== expectedOrigin) {
+        return new Response(JSON.stringify({ error: 'forbidden_origin' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json; charset=UTF-8', vary: 'Origin' },
+        });
+      }
+      if (c.req.method === 'OPTIONS') {
+        const headers = new Headers({ Vary: 'Origin' });
+        if (origin === expectedOrigin) {
+          headers.set('Access-Control-Allow-Origin', expectedOrigin);
+          headers.set('Access-Control-Allow-Credentials', 'true');
+          headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+          headers.set('Access-Control-Allow-Headers', 'authorization, content-type');
+        }
+        return new Response(null, { status: 204, headers });
+      }
+      await next();
+      c.header('Vary', 'Origin', { append: true });
+      if (origin === expectedOrigin) {
+        c.header('Access-Control-Allow-Origin', expectedOrigin);
+        c.header('Access-Control-Allow-Credentials', 'true');
+      }
+    });
+  } else {
+    // Existing Docker behavior is byte-for-byte unchanged: lone `pnpm dev` Vite on 5173
+    // needs the reflected origin, and self-hosted has no cookie/browser session to steal.
+    // The canvas is served from this origin, so CORS is only for the `pnpm dev` case where
+    // the browser runs on Vite's port. Credentials are allowed but no wildcard: the
+    // operator token is a bearer header, and `*` with credentials is rejected by browsers.
+    app.use(
+      '/api/*',
+      cors({
+        origin: (origin) => origin ?? 'http://127.0.0.1:5173',
+        credentials: true,
+        allowHeaders: ['authorization', 'content-type'],
+        allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      }),
+    );
+  }
+
+  /**
+   * The model proxy. A sandbox presents its short-lived job token and the gateway
+   * exchanges it for real upstream traffic, enforcing the node's token budget on the way
+   * through. The real API key never enters a container.
+   */
+  app.post('/api/llm/proxy', async (c) =>
+    (deps.llmGateway as unknown as { handleProxyRequest(request: Request): Promise<Response> })
+      .handleProxyRequest(c.req.raw),
+  );
+
+  /** Image egress for the same job token; see `handleImageRequest`. */
+  app.post('/api/llm/proxy/images', async (c) =>
+    (deps.llmGateway as unknown as { handleImageRequest(request: Request): Promise<Response> })
+      .handleImageRequest(c.req.raw),
+  );
+
+  app.route('/api', createApiRoutes(deps));
+  app.route('/api', createBuildRoutes(deps));
+  app.route('/api', createStepEditRoutes(deps));
+  // Issue #95 WP1: interaction cards (chat + step-edit respond surface).
+  app.route('/api', createInteractionCardRoutes(deps));
+  // The provider/model centre (Issue #62) is its own module: one registration point here,
+  // injected with the same catalogue `createDependencies` already built for the runtime.
+  app.route('/api', createModelRoutes(deps));
+
+  // Issue #89 MCP settings centre API (`/api/mcp/...`).
+  const mcpApi = new Hono();
+  registerMcpRoutes(mcpApi, deps);
+  app.route('/api', mcpApi);
+
+  // Issue #93 MCP runtime gateway (`POST /api/mcp/gateway`). Self-authenticating with a
+  // job-scoped token, so — like `/api/browser/mcp` — it stays outside the operator guard.
+  const mcpGatewayApi = new Hono();
+  registerMcpGatewayRoutes(mcpGatewayApi, deps);
+  app.route('/api', mcpGatewayApi);
+
+  // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
+  // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with
+  // a job-scoped token rather than the operator identity.
+  const browserRoutes = createBrowserRoutes(deps);
+  app.route('/api/browser', browserRoutes.api);
+
+  const routeContext: ControlPlaneRouteContext = {
+    config,
+    deps,
+    getPort: () => getActualPort(),
+    getOrigin: () => originForHostPort(effectiveHostname ?? '127.0.0.1', getActualPort()),
+  };
+  // Reserved route mount points for the three independent Wave 1 extension groups; default
+  // empty, and mounted before the SPA/static fallbacks so extension routes are reachable.
+  for (const key of EXTENSION_KEYS) {
+    for (const mount of extensions[key]?.mountRoutes ?? []) {
+      await mount(app, routeContext);
+    }
+  }
+
+  // Scheduler route mounting is supplied by the scheduler runtime seam; `main.ts` never
+  // imports the Inngest handler implementation directly. The default factory mounts the same
+  // `/inngest` callback with `serveOrigin` (the callback base Inngest stores; without it the
+  // SDK derives the origin from the incoming register request's Host header, which in a
+  // containerised stack is `localhost:3080` from Inngest's point of view — every step then
+  // fails with "connection refused" while the event still looks delivered).
+  await deps.scheduler?.mountRoutes(app, {
+    functions: [runFunction, createSkillEvolveFunction(deps)].concat(
+      createSkillTrialDeadlineFunction(deps) as unknown as ReturnType<
+        typeof createSkillEvolveFunction
+      >,
+    ),
+    serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
+  });
+
+  // Signed storage URLs: the canvas loads artifacts straight from here, so this must be
+  // served before the SPA fallback or every image would return index.html.
+  //
+  // `all`, not `get`: the same handler serves both the download path and the upload path,
+  // and an upload is a PUT. Registering only `get` made every browser upload answer 404 —
+  // the signed target was minted, the PUT reached the server, and nothing wrote the bytes.
+  app.all('/storage/*', async (c) => deps.storage.handleHttpRequest(c.req.raw));
+
+  app.get('/healthz', (c) => c.json({ ok: true }));
+
+  /**
+   * The SPA shell, with the operator token injected.
+   *
+   * Registered *before* `serveStatic`, because that middleware also matches `/` and
+   * would otherwise serve the built `index.html` verbatim — leaving every API call
+   * unauthorized with no way forward in the browser.
+   *
+   * Self-hosted has one operator and the token *is* the deployment secret, so the page
+   * that the operator already loaded over their own origin is the right place to hand it
+   * over: no login form, and nothing to paste.
+   */
+  app.get('*', async (c, next) => {
+    // The shell only: a path with a file extension is a built asset and must be served by
+    // `serveStatic` below, or the JS bundle would be answered with HTML. `next()` is
+    // required here — returning a 404 ends the chain instead of falling through.
+    if (c.req.path.includes('.')) {
+      await next();
+      return;
+    }
+
+    const shell = await readFile(join(config.webRoot, 'index.html'), 'utf8').catch(() => null);
+    if (shell === null) {
+      await next();
+      return;
+    }
+    const injected = shell.replace(
+      '</head>',
+      `<script>globalThis.__SECONDLOOP_TOKEN__=${JSON.stringify(config.signingSecret)};</script></head>`,
+    );
+    return c.html(injected);
+  });
+
+  // Static assets last: `serveStatic` matches every path, so anything registered after it
+  // is unreachable.
+  app.use('/*', serveStatic({ root: config.webRoot }));
+
+  return { app, browserRoutes };
+}
+
+export interface StartControlPlaneOptions {
+  config: ServerConfig;
+  /** Pre-built dependencies (main) or let this helper create them (tests/desktop). */
+  deps?: Dependencies;
+  factories?: DependencyFactories;
+  extensions?: ControlPlaneExtensions;
+  /** Docker default: omit to preserve the existing Node bind. Desktop mode is locked to 127.0.0.1. */
+  hostname?: string;
+  /** Install SIGINT/SIGTERM graceful-shutdown handlers (main does; tests do not). */
+  handleSignals?: boolean;
+}
+
+export interface StartedControlPlane {
+  app: Hono;
+  browserRoutes: ReturnType<typeof createBrowserRoutes>;
+  server: HttpServer;
+  host: string;
+  /** Actual bound port, resolved from `server.address()` even when config.port was 0. */
+  port: number;
+  url: string;
+  close(): Promise<void>;
+}
+
+/** Replace a placeholder `:0` port in a URL with the listener's actual bound port. */
+function rewriteUrlForActualPort(raw: string, actualPort: number): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return raw;
+  }
+  if (parsed.protocol !== 'http:' || parsed.port !== '0') return raw;
+  const pathname = parsed.pathname === '/' ? '' : parsed.pathname;
+  return `http://${parsed.hostname}:${String(actualPort)}${pathname}${parsed.search}${parsed.hash}`;
+}
+
+/**
+ * Fill port-dependent desktop callback/CORS URLs from the listener's real port. Called only
+ * after `serve()` has bound the socket while it is still held open, so there is no
+ * probe-then-release TOCTOU window and dependencies are built against the final address.
+ */
+function applyActualPortToConfig(config: ServerConfig, actualPort: number): void {
+  config.port = actualPort;
+  config.publicBaseUrl = rewriteUrlForActualPort(config.publicBaseUrl, actualPort);
+  config.controlBaseUrl = rewriteUrlForActualPort(config.controlBaseUrl, actualPort);
+  config.inngest = {
+    ...config.inngest,
+    serveUrl: rewriteUrlForActualPort(config.inngest.serveUrl, actualPort),
+  };
+  if (config.desktop !== undefined) {
+    config.desktop = { ...config.desktop, actualPort };
+  }
+}
+
+/**
+ * Bind the explicit hostname/port and manage lifecycle hooks.
+ *
+ * `serve` is passed an explicit `hostname` whenever one is resolved (always `127.0.0.1` for
+ * desktop configs; optional for legacy Docker configs). Startup hooks run after the listener
+ * is bound and the actual port is known; shutdown hooks run before the HTTP listener and
+ * dependencies close. All three extension groups default to no-ops.
+ */
+export async function startControlPlaneServer(
+  options: StartControlPlaneOptions,
+): Promise<StartedControlPlane> {
+  const config = options.config;
+  const extensions = options.extensions ?? {};
+  const hostname = resolveListenHostname(config, options.hostname);
+  const requestedPort = config.port;
+
+  let deps = options.deps;
+  let ownsDeps = false;
+  let actualPort = requestedPort;
+  let server: ReturnType<typeof serve> | undefined;
+  let app: Hono | undefined;
+  let browserRoutes: ReturnType<typeof createBrowserRoutes> | undefined;
+  let ready = false;
+
+  // Every request accepts the listener only after dependencies, scheduler and all extension
+  // startup hooks have completed. During initialization the socket stays bound (needed for
+  // ephemeral port 0, where the actual port is known by listening) but answers 503 immediately
+  // instead of either queueing forever or exposing a half-started app.
+  const gatedFetch = async (request: Request): Promise<Response> => {
+    const activeApp = app;
+    if (!ready || activeApp === undefined) {
+      return new Response(JSON.stringify({ error: 'starting' }), {
+        status: 503,
+        headers: {
+          'content-type': 'application/json; charset=UTF-8',
+          vary: 'Origin',
+          'cache-control': 'no-store',
+        },
+      });
+    }
+    return await activeApp.fetch(request);
+  };
+
+  const routeContext = (): ControlPlaneRouteContext => {
+    if (deps === undefined) throw new Error('control plane dependencies are not initialized');
+    return {
+      config,
+      deps,
+      getPort: () => actualPort,
+      getOrigin: () => originForHostPort(hostname ?? config.host ?? '127.0.0.1', actualPort),
+    };
+  };
+
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    if (closing !== undefined) return closing;
+    closing = (async () => {
+      if (app !== undefined && deps !== undefined) {
+        const context = routeContext();
+        const shutdownHooks = [...EXTENSION_KEYS]
+          .reverse()
+          .flatMap((key) => extensions[key]?.shutdown ?? []);
+        for (const hook of shutdownHooks) {
+          try {
+            await hook(context);
+          } catch (error: unknown) {
+            console.error(
+              '[extensions] shutdown hook failed',
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+      }
+      if (server !== undefined) {
+        await new Promise<void>((resolveClose) => {
+          const timer = setTimeout(() => resolveClose(), 2_000);
+          timer.unref?.();
+          server?.close(() => {
+            clearTimeout(timer);
+            resolveClose();
+          });
+          const withForce = server as unknown as { closeAllConnections?: () => void };
+          withForce.closeAllConnections?.();
+        });
+      }
+      if (deps !== undefined) {
+        await deps.close().catch((error: unknown) => {
+          console.error(
+            '[shutdown] dependency close failed',
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      }
+    })();
+    return closing;
+  };
+
+  const listen = (fetchHandler: (request: Request) => Response | Promise<Response>): Promise<void> =>
+    new Promise<void>((resolveListen, rejectListen) => {
+      let settled = false;
+      const fail = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        rejectListen(error);
+      };
+      try {
+        server = serve(
+          {
+            fetch: fetchHandler,
+            port: requestedPort,
+            ...(hostname === undefined ? {} : { hostname }),
+          },
+          (info) => {
+            if (settled) return;
+            settled = true;
+            actualPort = info.port;
+            resolveListen();
+          },
+        );
+        server.once('error', fail);
+      } catch (error) {
+        fail(error);
+      }
+    });
+
+  try {
+    if (requestedPort === 0) {
+      // For an ephemeral port the listener is held continuously while we derive the real port
+      // and build dependencies/app against it (no probe-then-release TOCTOU). Pre-built deps
+      // (e.g. non-desktop SECONDLOOP_PORT=0 in main) remain supported and are reused here.
+      await listen(gatedFetch);
+      applyActualPortToConfig(config, actualPort);
+      if (deps === undefined) {
+        deps = await createDependencies(config, options.factories);
+        ownsDeps = true;
+      }
+      const built = await createControlPlaneApp(config, deps, {
+        extensions,
+        getActualPort: () => actualPort,
+        hostname,
+      });
+      app = built.app;
+      browserRoutes = built.browserRoutes;
+    } else {
+      if (deps === undefined) {
+        deps = await createDependencies(config, options.factories);
+        ownsDeps = true;
+      }
+      const built = await createControlPlaneApp(config, deps, {
+        extensions,
+        getActualPort: () => actualPort,
+        hostname,
+      });
+      app = built.app;
+      browserRoutes = built.browserRoutes;
+      await listen(gatedFetch);
+      applyActualPortToConfig(config, actualPort);
+    }
+
+    if (deps === undefined || app === undefined || browserRoutes === undefined) {
+      throw new Error('control plane server did not initialize');
+    }
+    const activeDeps = deps;
+    const activeBrowserRoutes = browserRoutes;
+    const activeServer = server as unknown as HttpServer;
+
+    await activeDeps.scheduler?.start();
+
+    const context = routeContext();
+    for (const key of EXTENSION_KEYS) {
+      for (const hook of extensions[key]?.startup ?? []) {
+        await hook(context);
+      }
+    }
+
+    // The Live View WebSocket shares the HTTP listener: its upgrade is consumed here only for
+    // `/api/browser/sessions/:id/cast`, everything else is left untouched. Attach it and open
+    // the readiness gate only after every startup hook has completed.
+    activeBrowserRoutes.attachWebSocket(activeServer);
+    ready = true;
+
+    const address = activeServer.address();
+    const boundHost =
+      hostname ??
+      (typeof address === 'object' && address !== null && address.address !== '::'
+        ? address.address
+        : '127.0.0.1');
+    const url = originForHostPort(boundHost, actualPort);
+
+    if (options.handleSignals === true) {
+      const shutdown = (signal: string): void => {
+        console.log(`received ${signal}, shutting down`);
+        void close()
+          .then(() => process.exit(0))
+          .catch((error: unknown) => {
+            console.error(error);
+            process.exit(1);
+          });
+      };
+      process.once('SIGINT', () => shutdown('SIGINT'));
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
+    }
+
+    return {
+      app,
+      browserRoutes,
+      server: activeServer,
+      host: boundHost,
+      port: actualPort,
+      url,
+      close,
+    };
+  } catch (error) {
+    if (ownsDeps || server !== undefined) {
+      await close().catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   const deps = await createDependencies(config);
@@ -102,148 +652,20 @@ async function main(): Promise<void> {
   }, 60 * 60 * 1000);
   retentionPruneTimer.unref?.();
 
-  const runFunction = createRunFunction(deps);
-
-  const app = new Hono();
-
-  // The canvas is served from this origin, so CORS is only for the `pnpm dev` case where
-  // the browser runs on Vite's port. Credentials are allowed but no wildcard: the
-  // operator token is a bearer header, and `*` with credentials is rejected by browsers.
-  app.use(
-    '/api/*',
-    cors({
-      origin: (origin) => origin ?? 'http://127.0.0.1:5173',
-      credentials: true,
-      allowHeaders: ['authorization', 'content-type'],
-      allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    }),
-  );
-
-  /**
-   * The model proxy. A sandbox presents its short-lived job token and the gateway
-   * exchanges it for real upstream traffic, enforcing the node's token budget on the way
-   * through. The real API key never enters a container.
-   */
-  app.post('/api/llm/proxy', async (c) =>
-    (deps.llmGateway as unknown as { handleProxyRequest(request: Request): Promise<Response> })
-      .handleProxyRequest(c.req.raw),
-  );
-
-  /** Image egress for the same job token; see `handleImageRequest`. */
-  app.post('/api/llm/proxy/images', async (c) =>
-    (deps.llmGateway as unknown as { handleImageRequest(request: Request): Promise<Response> })
-      .handleImageRequest(c.req.raw),
-  );
-
-  app.route('/api', createApiRoutes(deps));
-  app.route('/api', createBuildRoutes(deps));
-  app.route('/api', createStepEditRoutes(deps));
-  // Issue #95 WP1: interaction cards (chat + step-edit respond surface).
-  app.route('/api', createInteractionCardRoutes(deps));
-  // The provider/model centre (Issue #62) is its own module: one registration point here,
-  // injected with the same catalogue `createDependencies` already built for the runtime.
-  app.route('/api', createModelRoutes(deps));
-
-  // Issue #89 MCP settings centre API (`/api/mcp/...`).
-  const mcpApi = new Hono();
-  registerMcpRoutes(mcpApi, deps);
-  app.route('/api', mcpApi);
-
-  // Issue #93 MCP runtime gateway (`POST /api/mcp/gateway`). Self-authenticating with a
-  // job-scoped token, so — like `/api/browser/mcp` — it stays outside the operator guard.
-  const mcpGatewayApi = new Hono();
-  registerMcpGatewayRoutes(mcpGatewayApi, deps);
-  app.route('/api', mcpGatewayApi);
-
-  // Browser Use surface: profile CRUD, pre-login sessions, Live View embed + WebSocket, and
-  // the zero-key MCP gateway. Mounted separately because its MCP endpoint authenticates with
-  // a job-scoped token rather than the operator identity.
-  const browserRoutes = createBrowserRoutes(deps);
-  app.route('/api/browser', browserRoutes.api);
-
-  // `serveOrigin` is what inngest stores as this app's callback base. Without it the SDK
-  // derives the origin from the incoming register request's Host header, which in a
-  // containerised stack is `localhost:3080` from inngest's own point of view — every
-  // step then fails with "connection refused" while the event still looks delivered.
-  app.use(
-    '/inngest',
-    inngestServe({
-      client: deps.inngest,
-      functions: [runFunction, createSkillEvolveFunction(deps)].concat(
-        createSkillTrialDeadlineFunction(deps) as unknown as ReturnType<
-          typeof createSkillEvolveFunction
-        >,
-      ),
-      serveOrigin: new URL(deps.config.inngest.serveUrl).origin,
-    }),
-  );
-  app.get('/inngest', (c) => c.text('secondloop inngest endpoint'));
-
-  // Signed storage URLs: the canvas loads artifacts straight from here, so this must be
-  // served before the SPA fallback or every image would return index.html.
-  //
-  // `all`, not `get`: the same handler serves both the download path and the upload path,
-  // and an upload is a PUT. Registering only `get` made every browser upload answer 404 —
-  // the signed target was minted, the PUT reached the server, and nothing wrote the bytes.
-  app.all('/storage/*', async (c) => deps.storage.handleHttpRequest(c.req.raw));
-
-  app.get('/healthz', (c) => c.json({ ok: true }));
-
-  /**
-   * The SPA shell, with the operator token injected.
-   *
-   * Registered *before* `serveStatic`, because that middleware also matches `/` and
-   * would otherwise serve the built `index.html` verbatim — leaving every API call
-   * unauthorized with no way forward in the browser.
-   *
-   * Self-hosted has one operator and the token *is* the deployment secret, so the page
-   * that the operator already loaded over their own origin is the right place to hand it
-   * over: no login form, and nothing to paste.
-   */
-  app.get('*', async (c, next) => {
-    // The shell only: a path with a file extension is a built asset and must be served by
-    // `serveStatic` below, or the JS bundle would be answered with HTML. `next()` is
-    // required here — returning a 404 ends the chain instead of falling through.
-    if (c.req.path.includes('.')) {
-      await next();
-      return;
-    }
-
-    const shell = await readFile(join(config.webRoot, 'index.html'), 'utf8').catch(() => null);
-    if (shell === null) {
-      await next();
-      return;
-    }
-    const injected = shell.replace(
-      '</head>',
-      `<script>globalThis.__SECONDLOOP_TOKEN__=${JSON.stringify(config.signingSecret)};</script></head>`,
-    );
-    return c.html(injected);
+  const started = await startControlPlaneServer({
+    config,
+    deps,
+    handleSignals: true,
   });
-
-  // Static assets last: `serveStatic` matches every path, so anything registered after it
-  // is unreachable.
-  app.use('/*', serveStatic({ root: config.webRoot }));
-
-  const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
-    console.log(`secondloop control plane listening on http://127.0.0.1:${info.port}`);
-  });
-
-  // The Live View WebSocket shares the HTTP listener: its upgrade is consumed here only for
-  // `/api/browser/sessions/:id/cast`, everything else is left untouched.
-  browserRoutes.attachWebSocket(server as unknown as import('node:http').Server);
-
-  const shutdown = async (signal: string): Promise<void> => {
-    console.log(`received ${signal}, shutting down`);
-    server.close();
-    await deps.close();
-    process.exit(0);
-  };
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  console.log(`secondloop control plane listening on ${started.url}`);
 }
 
-main().catch((error: unknown) => {
-  console.error(error);
-  process.exit(1);
-});
+const isMainModule =
+  process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  main().catch((error: unknown) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

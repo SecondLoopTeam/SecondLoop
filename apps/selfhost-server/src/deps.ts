@@ -1,10 +1,10 @@
+import type { Inngest } from 'inngest';
 import { mkdir } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { basename } from 'node:path';
 import {
-  createDatabase,
+  createDatabaseRuntime,
   createDockerEngine,
-  createInngestClient,
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
@@ -16,11 +16,9 @@ import {
   createSelfhostEventBus,
   createSelfhostLlmGateway,
   createSelfhostRepository,
-  createSelfhostSandbox,
   DEFAULT_BROWSER_PROFILE_TTL_DAYS,
   createSelfhostBrowserProfileStore,
   createSelfhostLocalAccessGrantStore,
-  createSelfhostBrowserProvider,
   createSelfhostSecretVault,
   createBrowserMcpGateway,
   resolveBrowserCrashFailThreshold,
@@ -30,6 +28,7 @@ import {
   type LocalStorage,
   type SandboxProxyTokenClaims,
   type SelfhostBrowserProfileStore,
+  type SelfhostBrowserProviderOptions,
   type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
   type SelfhostSandbox,
@@ -199,6 +198,13 @@ import type { AgentEventRateLimits } from './routes.js';
 import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
 import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
 import { createStepEditInteractionResponder } from './step-fix-apply.js';
+import {
+  defaultSchedulerFactory,
+  type SchedulerFactory,
+  type SchedulerRuntime,
+} from './factories/scheduler.js';
+import { defaultSandboxFactory, type SandboxFactory } from './factories/sandbox.js';
+import { defaultBrowserFactory, type BrowserFactory } from './factories/browser.js';
 
 /**
  * One wiring point, created once at startup.
@@ -321,7 +327,9 @@ export interface Dependencies {
   mcpOAuthStore?: SelfhostMcpOAuthStore;
   /** Issue #89: OAuth 2.1 PKCE/DCR/refresh client used by the routes + runtime. */
   mcpOAuth?: McpOAuthClient;
-  inngest: ReturnType<typeof createInngestClient>;
+  /** Scheduler runtime seam: route mount and lifecycle hooks live here, not in main.ts. */
+  scheduler?: SchedulerRuntime;
+  inngest: Inngest;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
   /** Verify the job token a sandbox presents; null on any defect or revoked job. */
@@ -965,11 +973,54 @@ export function browserSessionStartedEvent(info: {
   } as CanvasStreamEvent;
 }
 
-export async function createDependencies(config: ServerConfig): Promise<Dependencies> {
+export interface DependencyFactories {
+  scheduler?: SchedulerFactory;
+  sandbox?: SandboxFactory;
+  browser?: BrowserFactory;
+}
+
+export async function createDependencies(
+  config: ServerConfig,
+  factories: DependencyFactories = {},
+): Promise<Dependencies> {
   await mkdir(config.workdirRoot, { recursive: true });
   await mkdir(config.storageRoot, { recursive: true });
 
-  const database = createDatabase(config.databaseUrl);
+  const database = await createDatabaseRuntime(
+    config.databaseUrl,
+    config.desktop?.migrationsDir === undefined
+      ? {}
+      : { migrationsDir: config.desktop.migrationsDir },
+  );
+  const cleanups: Array<{ name: string; cleanup: () => Promise<void> | void }> = [];
+  const registerCleanup = (name: string, cleanup: () => Promise<void> | void): void => {
+    cleanups.push({ name, cleanup });
+  };
+  const runCleanups = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    for (const entry of [...cleanups].reverse()) {
+      try {
+        await entry.cleanup();
+      } catch (error) {
+        errors.push(
+          new Error(
+            `dependency cleanup failed for ${entry.name}: ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+          ),
+        );
+      }
+    }
+    if (errors.length > 0) {
+      throw new AggregateError(errors, `dependency cleanup failed (${errors.length} resource(s))`);
+    }
+  };
+  let closePromise: Promise<void> | undefined;
+  registerCleanup('database', () => database.close());
+
+  try {
+    if (config.desktop?.autoMigrate === true) {
+      await database.migrate();
+    }
   const db = database.db;
 
   const storage = createLocalStorage({
@@ -1111,25 +1162,13 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     isJobActive,
   });
 
-  const sandbox = createSelfhostSandbox({
-    docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
-    workdirRoot: config.workdirRoot,
-    image: config.sandboxImage,
-    limits: config.sandboxLimits,
-    ...(config.sandboxNetwork === '' ? {} : { network: config.sandboxNetwork }),
-    publicBaseUrl: config.publicBaseUrl,
-    // Keep the container's MCP client timeout above a long attended takeover instead of the
-    // old 6-minute default (there is no server-side auto-stop timer any more; Issue #30).
-    browserMcpTimeoutMs: 2_400_000,
-    // Left empty on purpose: the sandbox names no model, so the proxy resolves the agent
-    // role at call time. Pinning `config.llm.defaultModel` here is what made a model saved
-    // in the settings dialog invisible to every agentic step until the process restarted.
-    imageModelRef: config.imageModel,
+  const sandbox = (factories.sandbox ?? defaultSandboxFactory)({
+    config,
     storage,
-    skillsRoot: config.skillsRoot,
     resolveArtifactDownloadUrl: async (artifact) =>
       storage.getDownloadUrl(artifact.storageUri.slice('sl://local/'.length)),
   });
+  registerCleanup('sandbox', () => sandbox.cleanup());
   pausedMsByRun = (runId, nodeId, attempt, itemKey) =>
     sandbox.pausedMsByRun(runId, nodeId, attempt, itemKey);
   // --- Browser Use: encrypted login-state store, session runtime and the zero-key gateway ---
@@ -1166,6 +1205,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     },
     downloadFile: createTunnelDownloader((input, init) => globalThis.fetch(input, init)),
   });
+  registerCleanup('egressTunnelManager', () => egressTunnelManager.dispose());
   // Issue #57 M3b-2 wiring: only `device.<domain>` subjects own device-trust rows, and every
   // profile call is scoped by `(workspaceId, actorId, profileKey)`.
   const deviceTrust = createEgressDeviceTrustHooks({
@@ -1284,6 +1324,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     onUnauthorized: (server) => mcpOAuth.markNeedsAuth(server),
     blockedPorts: blockedLocalPorts,
   });
+  registerCleanup('mcpExecution', () => mcpExecution.close());
   const mcpCatalog = createSelfhostMcpCatalog({
     db,
     store: mcpServerStore,
@@ -1355,6 +1396,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       console.log(formatEgressEventLine(event));
     },
   });
+  registerCleanup('egressRelay', () => egressRelay.close());
   // Issue #158: boot from the workspace's persisted browser ceiling when present, falling back
   // to the deployment env/default on any read failure — a DB hiccup must never block startup.
   let initialBrowserMaxConcurrency = config.browserMaxConcurrency;
@@ -1407,7 +1449,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       console.error(`[browser] failed to publish ${kind}`, error);
     }
   };
-  const browserProvider = createSelfhostBrowserProvider({
+  const browserProviderOptions: SelfhostBrowserProviderOptions = {
     docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
     image: config.browserImage,
     // Issue #57 M2 + UX R1 P1-3: resolve per new session from the workspace setting
@@ -1505,7 +1547,13 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         );
       }
     },
+  };
+  const browserProvider = (factories.browser ?? defaultBrowserFactory)({
+    config,
+    db,
+    options: browserProviderOptions,
   });
+  registerCleanup('browserProvider', () => browserProvider.dispose());
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
   await browserProvider.reapOrphans().catch(() => 0);
@@ -1878,6 +1926,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   );
   const browserGateway = createBrowserMcpGateway(browserGatewayOptions);
   browserGatewayRef = browserGateway;
+  registerCleanup('browserGateway', () => browserGateway.cleanup());
 
   // --- Step-internal control hub (Issue #23 WP2) ---
   // Publishes the `stalled` checkpoint lifecycle and drives pause/resume/stop of the live
@@ -2010,8 +2059,15 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     },
   });
   const stepControl = stepControlRef;
+  registerCleanup('stepControl', () => {
+    stepControl.dispose();
+  });
 
-  const inngest = createInngestClient(config.inngest);
+  const scheduler = (factories.scheduler ?? defaultSchedulerFactory)(config);
+  registerCleanup('scheduler', () => scheduler.stop());
+  // Wave 0 function builders still target the Inngest client; Wave 1 will switch them to
+  // the scheduler runtime's WorkflowRuntime port.
+  const inngest = scheduler.client as Inngest;
   const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog, mcpStore: mcpServerStore, mcpCatalog });
 
   const auth = createSelfhostAuth({
@@ -2138,22 +2194,26 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     mcpGateway,
     mcpOAuthStore,
     mcpOAuth,
+    scheduler,
     inngest,
     durableRunner,
     auth,
-    close: async () => {
-      stepControl.dispose();
-      await mcpExecution.close().catch(() => undefined);
-      await egressRelay.close().catch(() => undefined);
-      await egressTunnelManager.dispose().catch(() => undefined);
-      await browserGateway.cleanup().catch(() => undefined);
-      await browserProvider.dispose().catch(() => undefined);
-      await sandbox.cleanup();
-      await database.close();
+    close: () => {
+      closePromise ??= runCleanups();
+      return closePromise;
     },
   };
   // Issue #95 WP2 seam: the step-edit respond handler needs the assembled object, so bind it
   // after the literal exists (two-phase wiring; a self-reference inside the literal cannot type).
   deps.stepEditInteractionResponder = createStepEditInteractionResponder(deps);
   return deps;
+  } catch (error) {
+    await runCleanups().catch((cleanupError: unknown) => {
+      console.error(
+        '[deps] cleanup after initialization failure failed',
+        cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      );
+    });
+    throw error;
+  }
 }

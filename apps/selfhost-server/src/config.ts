@@ -126,9 +126,63 @@ export interface BrowserLimits {
   shmSizeMb: number;
 }
 
+/**
+ * Reserved Wave 1 module sections. Wave 0 only carries them through config and factories; the
+ * default factories still build the existing Inngest / Docker / Docker-browser implementations.
+ */
+export interface SchedulerModuleConfig {
+  /** `inngest` (default). A local scheduler adapter is reserved for Wave 1. */
+  adapter?: string;
+  options?: Record<string, unknown>;
+}
+
+export interface SandboxModuleConfig {
+  /** `docker` (default). A local-process sandbox adapter is reserved for Wave 1. */
+  adapter?: string;
+  options?: Record<string, unknown>;
+}
+
+export interface BrowserModuleConfig {
+  /** `docker` (default). A desktop-window browser adapter is reserved for Wave 1. */
+  adapter?: string;
+  options?: Record<string, unknown>;
+}
+
+export interface DeploymentModulesConfig {
+  scheduler?: SchedulerModuleConfig;
+  sandbox?: SandboxModuleConfig;
+  browser?: BrowserModuleConfig;
+}
+
+/** Desktop-only runtime metadata. Docker `loadConfig()` leaves this undefined. */
+export interface DesktopRuntimeConfig {
+  dataDir: string;
+  /** Requested port from the desktop config builder (0 means an ephemeral OS-assigned bind). */
+  requestedPort: number;
+  /** Actual port assigned after the HTTP server binds (filled in by the server bootstrap). */
+  actualPort?: number;
+  /** Absolute path of the persisted root key (`<dataDir>/secret.key`). */
+  secretKeyPath: string;
+  /** Apply pending SQL migrations when `createDependencies` opens the embedded database. */
+  autoMigrate: boolean;
+  /** Optional explicit migration directory (needed when the server runs from a bundle). */
+  migrationsDir?: string;
+  /** Reserved module sections (scheduler / sandbox / browser). */
+  modules: DeploymentModulesConfig;
+}
+
 export interface ServerConfig extends SelfhostConfig {
   /** Port the HTTP server listens on. */
   port: number;
+  /**
+   * Explicit listen host. Docker `loadConfig()` leaves this undefined so the existing Node
+   * default bind is unchanged; desktop configs set `127.0.0.1`.
+   */
+  host?: string;
+  /** Optional reserved module sections (scheduler / sandbox / browser). */
+  modules?: DeploymentModulesConfig;
+  /** Present only for desktop configs; used by CORS tightening and embedded-DB auto-migrate. */
+  desktop?: DesktopRuntimeConfig;
   /** Origin this process uses to reach *itself*; never a sandbox-facing address. */
   controlBaseUrl: string;
   /** Directory holding `skill://<name>` packages. */
