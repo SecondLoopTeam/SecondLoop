@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createImageTool } from './image-tool.js';
@@ -130,7 +130,7 @@ describe('generate_image tool', () => {
 
       expect(result.isError).toBeUndefined();
       const body = seen[0]?.body as { referencePaths?: string[] };
-      expect(body.referencePaths).toEqual([join(sharedDir, 'Logo.png')]);
+      expect(body.referencePaths).toEqual([await realpath(join(sharedDir, 'Logo.png'))]);
       // The proxy body uses real host paths, but the model-facing result must only see aliases.
       const details = result.details as { referencePaths?: string[] };
       expect(details.referencePaths).toEqual(['/workspace/input/shared/Logo.png']);
@@ -261,7 +261,7 @@ describe('generate_image tool — Chinese reference asset name', () => {
 
       expect(result.isError).toBeUndefined();
       const body = seen[0]?.body as { referencePaths?: string[] };
-      expect(body.referencePaths).toEqual([join(sharedDir, diskName)]);
+      expect(body.referencePaths).toEqual([await realpath(join(sharedDir, diskName))]);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -384,7 +384,9 @@ describe('image reference aliases under a symlinked root ancestor (Issue #182 R4
 
       expect(result.isError).toBeUndefined();
       const body = seen[0]?.body as { referencePaths?: string[] };
-      expect(body.referencePaths).toEqual([join(realBase, 'ws', 'input', 'shared', 'Logo.png')]);
+      expect(body.referencePaths).toEqual([
+        await realpath(join(realBase, 'ws', 'input', 'shared', 'Logo.png')),
+      ]);
       const details = result.details as { path?: string; referencePaths?: string[] };
       expect(details.referencePaths).toEqual(['/workspace/input/shared/Logo.png']);
       expect(details.path).toBe('/workspace/output/generated.png');

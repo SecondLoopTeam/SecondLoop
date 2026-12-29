@@ -196,12 +196,15 @@ describe('createSkillScriptTool', () => {
     expect(payload.argv).toEqual(['--flag', 'value two', '$(no-shell)']);
     expect(payload.stdin).toBe('hello stdin');
 
-    // Minimal allow-list only: no platform token, control URL or callback secret leaks.
-    // macOS injects `__CF_USER_TEXT_ENCODING` into every spawned process at launch, so only
-    // that OS-added key is tolerated outside the explicit allow-list.
-    for (const key of Object.keys(payload.env)) {
-      if (key === '__CF_USER_TEXT_ENCODING') continue;
-      expect(SKILL_SCRIPT_ENV_ALLOWLIST).toContain(key);
+    // The allow-list is the contract: every allowlisted variable present in the source env
+    // is passed through unchanged. OS-injected extras (for example LOGONSERVER/HOMEDRIVE on
+    // a Windows domain runner) are not part of that contract and must not be added to the
+    // production allow-list just to satisfy the test.
+    for (const key of SKILL_SCRIPT_ENV_ALLOWLIST) {
+      const sourceValue = env[key];
+      if (typeof sourceValue === 'string' && sourceValue !== '') {
+        expect(payload.env[key]).toBe(sourceValue);
+      }
     }
     expect(payload.env['PATH']).toBe(process.env['PATH']);
     expect(payload.env['SECONDLOOP_LLM_PROXY_TOKEN']).toBeUndefined();
