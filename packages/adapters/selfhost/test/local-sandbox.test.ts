@@ -11,7 +11,7 @@ import {
   createLocalProcessSandbox,
   type LocalProcessSandbox,
 } from '../src/local-sandbox.js';
-import { artifactReadTestHooks, assertWorkspaceSubrootsSafe, collectWorkspaceArtifacts, scrubHostPaths, SANDBOX_SIGNATURE_HEADER } from '../src/sandbox.js';
+import { artifactReadTestHooks, assertWorkspaceSubrootsSafe, collectWorkspaceArtifacts, scrubHostPaths, SANDBOX_SIGNATURE_HEADER } from '../src/sandbox-shared.js';
 import { captureJobDirIdentity, getSharedProcessRegistry, isProcessAlive, ProcessRegistry } from '../src/local-process-tree.js';
 import { createLocalSkillSelfTest } from '../src/local-skill-selftest.js';
 

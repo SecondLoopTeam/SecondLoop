@@ -18,7 +18,6 @@ import type {
 } from '@secondloop/core';
 import { GraphInterpreter } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
-import type { Inngest } from 'inngest';
 import { createSelfhostDurableRunner } from '@secondloop/adapters-selfhost';
 import { artifacts, runs } from '@secondloop/db/schema';
 import { replayAttemptState } from './run-function.js';

@@ -14,7 +14,7 @@ nodejs = ">=22.19"
 cmd = "node scripts/dev-deps.mjs"
 
 [tasks.dev-local]
-# One command for the whole local environment: containers, API, SPA.
+# One command for the whole local environment: PGlite database, local sandbox/browser, API, SPA.
 depends-on = ["setup"]
 cmd = "node scripts/dev-local.mjs"
 

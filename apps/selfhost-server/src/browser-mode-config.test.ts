@@ -23,7 +23,6 @@ afterEach(() => {
     'SECONDLOOP_EGRESS_TUNNEL_DIR',
     'SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY',
     'SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA',
-    'SECONDLOOP_EGRESS_RELAY_BIND',
     'SECONDLOOP_BROWSER_SCREEN',
     'SECONDLOOP_BROWSER_LOCALE',
     'SECONDLOOP_BROWSER_TIMEZONE',
@@ -63,23 +62,6 @@ describe('BROWSER_MODE and egress tunnel config (Issue #57 M2/M3)', () => {
     expect(overridden.egressTunnelDir).toBe('/opt/secondloop/tunnels');
     expect(overridden.egressTunnelBinXray).toBe('/usr/local/bin/xray');
     expect(overridden.egressTunnelBinHysteria).toBe('/usr/local/bin/hysteria');
-  });
-});
-
-
-describe('SECONDLOOP_EGRESS_RELAY_BIND (Issue #57 R4 P1-1)', () => {
-  it('parses comma-separated extra bind addresses and omits empty entries', () => {
-    delete process.env['SECONDLOOP_EGRESS_RELAY_BIND'];
-    expect(loadConfig().egressRelayBind).toBeUndefined();
-    process.env['SECONDLOOP_EGRESS_RELAY_BIND'] = ' 192.168.50.10 , , 172.30.0.1 ';
-    expect(loadConfig().egressRelayBind).toEqual(['192.168.50.10', '172.30.0.1']);
-  });
-
-  it('refuses wildcard bind addresses with a Chinese error', () => {
-    for (const wildcard of ['0.0.0.0', '::', '*']) {
-      process.env['SECONDLOOP_EGRESS_RELAY_BIND'] = `127.0.0.1,${wildcard}`;
-      expect(() => loadConfig()).toThrow(/SECONDLOOP_EGRESS_RELAY_BIND.*通配地址/u);
-    }
   });
 });
 

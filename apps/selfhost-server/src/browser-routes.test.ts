@@ -2537,11 +2537,12 @@ describe('deployment network helpers (P1-2)', () => {
     const ports = deploymentBlockedLocalPorts({
       port: 4321,
       databaseUrl: 'postgres://u:p@db.example:6543/x',
-      inngest: { baseUrl: 'http://127.0.0.1:9999' },
     });
     expect(ports).toEqual(
-      expect.arrayContaining([3000, 3080, 3099, 5174, 5432, 55432, 8288, 9222, 9223, 4321, 6543, 9999]),
+      expect.arrayContaining([3000, 3080, 3099, 5174, 5432, 9222, 9223, 4321, 6543]),
     );
+    expect(ports).not.toContain(8288);
+    expect(ports).not.toContain(55432);
   });
 
   it('explicitProfileKeyForCheckpoint drops implicit auto.* keys only', () => {

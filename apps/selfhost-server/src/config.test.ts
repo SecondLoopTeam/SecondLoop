@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { STALLED_QUEUED_RUN_TIMEOUT_SEC, loadConfig } from '../src/config.js';
 
@@ -15,7 +16,6 @@ import { STALLED_QUEUED_RUN_TIMEOUT_SEC, loadConfig } from '../src/config.js';
 const REQUIRED = {
   SECONDLOOP_DATABASE_URL: 'postgres://secondloop@127.0.0.1:5432/secondloop',
   SECONDLOOP_SIGNING_KEY: 'test-signing-key',
-  SECONDLOOP_EVENT_KEY: 'test-event-key',
 } as const;
 
 /** Model settings. Cleared for every case so a developer's shell cannot colour a result. */
@@ -26,13 +26,8 @@ const MODEL_VARS = [
   'SECONDLOOP_IMAGE_MODEL',
 ] as const;
 
-const BROWSER_VARS = [
-  'SECONDLOOP_BROWSER_MAX_CONCURRENCY',
-  'SECONDLOOP_BROWSER_MEMORY_MB',
-  'SECONDLOOP_BROWSER_CPUS',
-  'SECONDLOOP_BROWSER_PIDS_LIMIT',
-  'SECONDLOOP_BROWSER_SHM_SIZE_MB',
-] as const;
+const BROWSER_VARS = ['SECONDLOOP_BROWSER_MAX_CONCURRENCY'] as const;
+const DATA_DIR_VARS = ['SECONDLOOP_DATA_DIR', 'SECONDLOOP_STORAGE_ROOT'] as const;
 
 const saved: Record<string, string | undefined> = {};
 
@@ -41,14 +36,14 @@ beforeEach(() => {
     saved[key] = process.env[key];
     process.env[key] = value;
   }
-  for (const key of [...MODEL_VARS, ...BROWSER_VARS]) {
+  for (const key of [...MODEL_VARS, ...BROWSER_VARS, ...DATA_DIR_VARS]) {
     saved[key] = process.env[key];
     delete process.env[key];
   }
 });
 
 afterEach(() => {
-  for (const key of [...Object.keys(REQUIRED), ...MODEL_VARS, ...BROWSER_VARS]) {
+  for (const key of [...Object.keys(REQUIRED), ...MODEL_VARS, ...BROWSER_VARS, ...DATA_DIR_VARS]) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
   }
@@ -62,8 +57,8 @@ describe('loadConfig', () => {
   });
 
   it('names the missing variable instead of failing later', () => {
-    delete process.env['SECONDLOOP_EVENT_KEY'];
-    expect(() => loadConfig()).toThrow(/SECONDLOOP_EVENT_KEY/u);
+    delete process.env['SECONDLOOP_SIGNING_KEY'];
+    expect(() => loadConfig()).toThrow(/SECONDLOOP_SIGNING_KEY/u);
   });
 
   it('boots without any model credentials', () => {
@@ -96,48 +91,47 @@ describe('loadConfig', () => {
     }
   });
 
-  it('keeps the sandbox-facing origin separate from the Inngest callback URL', () => {
-    // These two addresses are deliberately different: a container reaches the host by
-    // host.docker.internal, while Inngest reaches this app from its own container.
+  it('supplies writable top-level data directories without constructing desktop config', () => {
+    const config = loadConfig();
+    expect(config.desktop).toBeUndefined();
+    expect(config.dataDir).toBe(join(config.storageRoot, 'local-runtime'));
+    expect(config.browserDataDir).toBe(join(config.storageRoot, 'browser-runtime'));
+  });
+
+  it('treats SECONDLOOP_DATA_DIR as a plain writable path, never desktop loopback mode', () => {
+    const dataDir = '/tmp/secondloop-dev-data';
+    process.env['SECONDLOOP_DATA_DIR'] = dataDir;
+    const config = loadConfig();
+    expect(config.desktop).toBeUndefined();
+    expect(config.modules).toBeUndefined();
+    expect(config.host).toBeUndefined();
+    expect(config.dataDir).toBe(dataDir);
+    expect(config.browserDataDir).toBe(dataDir);
+  });
+
+  it('defaults both callback and control URLs to loopback on the configured port', () => {
     process.env['SECONDLOOP_PUBLIC_BASE_URL'] = 'http://192.168.1.10:3099';
     try {
       const config = loadConfig();
       expect(config.publicBaseUrl).toBe('http://192.168.1.10:3099');
-      expect(config.inngest.serveUrl).not.toBe(config.publicBaseUrl);
-      expect(config.inngest.serveUrl).toContain('/inngest');
+      expect(config.controlBaseUrl).toBe('http://127.0.0.1:3000');
     } finally {
       delete process.env['SECONDLOOP_PUBLIC_BASE_URL'];
     }
   });
 });
 
-describe('browser concurrency and container resource config (Issue #52 B-2)', () => {
-  it('defaults to 2 concurrent sessions and the unchanged container resources', () => {
+describe('browser concurrency config (Issue #52 B-2)', () => {
+  it('defaults to 2 concurrent sessions', () => {
     const config = loadConfig();
     expect(config.browserMaxConcurrency).toBe(2);
-    expect(config.browserLimits).toEqual({
-      memoryMb: 2048,
-      cpus: 1,
-      pidsLimit: 1024,
-      shmSizeMb: 512,
-    });
   });
 
-  it('reads the concurrency ceiling and container resources from the environment', () => {
+  it('reads the concurrency ceiling from the environment', () => {
     process.env['SECONDLOOP_BROWSER_MAX_CONCURRENCY'] = '4';
-    process.env['SECONDLOOP_BROWSER_MEMORY_MB'] = '2048';
-    process.env['SECONDLOOP_BROWSER_CPUS'] = '2';
-    process.env['SECONDLOOP_BROWSER_PIDS_LIMIT'] = '512';
-    process.env['SECONDLOOP_BROWSER_SHM_SIZE_MB'] = '1024';
 
     const config = loadConfig();
     expect(config.browserMaxConcurrency).toBe(4);
-    expect(config.browserLimits).toEqual({
-      memoryMb: 2048,
-      cpus: 2,
-      pidsLimit: 512,
-      shmSizeMb: 1024,
-    });
   });
 
   it('rejects a concurrency ceiling outside 1..8 or not an integer, naming the variable', () => {

@@ -1,6 +1,5 @@
 import {
   createLocalBrowserProvider,
-  createSelfhostBrowserProvider,
   LocalBrowserRuntime,
   type SelfhostBrowserProvider,
   type SelfhostBrowserProviderOptions,
@@ -10,26 +9,20 @@ import type { RepositoryDb } from '@secondloop/db';
 import type { ServerConfig } from '../config.js';
 
 /**
- * Browser provider factory. Default returns the existing Docker-backed browser provider with
- * the options assembled by `createDependencies` (zero behaviour change). Issue #183 adds an
- * `adapter: 'local'` branch that reuses the same provider through the local launcher seam, so a
- * desktop install runs an isolated headed local Chromium/Chrome/Edge instead of a container.
- * `docker` stays the default so `#187`'s existing container tests keep their behaviour.
+ * Browser provider factory. The only supported adapter is `local` (also the default): the
+ * provider launches an isolated local Chromium/Chrome/Edge through the local launcher seam.
  */
 export interface BrowserFactoryContext {
   config: ServerConfig;
   db: RepositoryDb;
-  options: SelfhostBrowserProviderOptions;
+  options: Omit<SelfhostBrowserProviderOptions, 'localLauncher'>;
 }
 
 export type BrowserFactory = (context: BrowserFactoryContext) => SelfhostBrowserProvider;
 
 /** Build the local runtime from config. Shared by the provider factory and the install seam. */
 function buildLocalRuntime(config: ServerConfig): LocalBrowserRuntime {
-  const dataDir = config.desktop?.dataDir;
-  if (dataDir === undefined) {
-    throw new Error('browser adapter "local" requires config.desktop.dataDir');
-  }
+  const dataDir = config.desktop?.dataDir ?? config.browserDataDir ?? config.dataDir;
   return new LocalBrowserRuntime({
     dataDir,
     ...(config.browserExecutablePath === undefined
@@ -42,16 +35,13 @@ function buildLocalRuntime(config: ServerConfig): LocalBrowserRuntime {
 }
 
 export const defaultBrowserFactory: BrowserFactory = ({ config, options }) => {
-  const adapter = config.modules?.browser?.adapter;
-  if (adapter === 'local') {
-    return createLocalBrowserProvider({ ...options, runtime: buildLocalRuntime(config) });
-  }
-  if (adapter !== undefined && adapter !== 'docker') {
+  const adapter = config.modules?.browser?.adapter ?? 'local';
+  if (adapter !== 'local') {
     throw new Error(
-      `browser adapter ${JSON.stringify(adapter)} is not available in Wave 1 (supported: docker, local)`,
+      `browser adapter ${JSON.stringify(adapter)} is not supported (supported: local)`,
     );
   }
-  return createSelfhostBrowserProvider(options);
+  return createLocalBrowserProvider({ ...options, runtime: buildLocalRuntime(config) });
 };
 
 /**

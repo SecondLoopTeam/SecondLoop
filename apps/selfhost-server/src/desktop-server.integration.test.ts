@@ -98,7 +98,6 @@ describe('desktop control plane integration', () => {
     expect(config.port).toBe(0);
     expect(config.publicBaseUrl).toBe('http://127.0.0.1:0');
     expect(config.controlBaseUrl).toBe('http://127.0.0.1:0');
-    expect(config.inngest.serveUrl).toBe('http://127.0.0.1:0/inngest');
 
     const ciphertext = encryptSecret(config.signingSecret, 'persisted-provider-secret');
     const events: string[] = [];
@@ -164,7 +163,6 @@ describe('desktop control plane integration', () => {
       expect(config.port).toBe(started.port);
       expect(config.publicBaseUrl).toBe(started.url);
       expect(config.controlBaseUrl).toBe(started.url);
-      expect(config.inngest.serveUrl).toBe(`${started.url}/inngest`);
       expect(config.desktop?.actualPort).toBe(started.port);
       expect(events).toEqual([
         'scheduler:mountRoutes',

@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BlackboardSnapshot, GraphIR, TriggerRunParams } from '@secondloop/core';
 import { makeGraphIR, makeStepNode } from '@secondloop/adapter-tests';
-import type { Inngest } from 'inngest';
 import type { RepositoryDb } from '@secondloop/db';
 import { createSelfhostDurableRunner } from './runner.js';
 import { RUN_REQUESTED_EVENT } from './inngest.js';

@@ -12,8 +12,8 @@ import type {
   SerializedBrowserState,
 } from '@secondloop/core';
 import { createLocalBrowserProvider } from '../src/local-browser-runtime.js';
-import { LocalBrowserRuntime } from '../src/local-browser-runtime.js';
 import type { SelfhostBrowserProviderOptions } from '../src/browser-provider.js';
+import { LocalBrowserRuntime } from '../src/local-browser-runtime.js';
 import { createBrowserMcpGateway } from '../src/browser-mcp-gateway.js';
 import { createSelfhostBrowserProfileStore } from '../src/browser-profile-store.js';
 import { createLiveViewBridge, createSessionStallMonitor } from '../src/browser-live-view.js';
@@ -113,14 +113,10 @@ async function startServer(): Promise<void> {
 }
 
 function browserOptions(): {
-  docker: SelfhostBrowserProviderOptions['docker'];
-  image: string;
   signingSecret: string;
   extraAllowedInternalHosts: Array<{ host: string; port: number }>;
 } {
   return {
-    docker: { listContainersByLabel: async () => [] } as unknown as SelfhostBrowserProviderOptions['docker'],
-    image: 'unused-local',
     signingSecret: SECRET,
     extraAllowedInternalHosts: [{ host: '127.0.0.1', port }],
   };

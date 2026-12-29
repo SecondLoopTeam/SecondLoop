@@ -6,7 +6,6 @@ import type {
   RunMcpSnapshotV1,
   TriggerRunParams,
 } from '@secondloop/core';
-import type { Inngest } from 'inngest';
 import type { RepositoryDb } from '@secondloop/db';
 import { createSelfhostDurableRunner } from './runner.js';
 

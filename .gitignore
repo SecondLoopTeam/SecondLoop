@@ -8,7 +8,7 @@ dist/
 docs/*
 !docs/environment-management.md
 
-# Local secrets; see docker/.env.example.
+# Local secrets (optional); dev-local generates a 0600 signing secret under .secondloop/dev/.
 .env
 
 # Runtime state: sandbox workdirs, uploaded artifacts, local storage.

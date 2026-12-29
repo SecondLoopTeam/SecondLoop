@@ -2804,8 +2804,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
     // Broadcast the cancel event the function's `cancelOn` matches on.
     if (deps.scheduler?.runtime !== undefined) {
       await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
-    } else {
-      await deps.inngest?.send({ name: RUN_ABORTED_EVENT, data: { runId } });
     }
 
     // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
@@ -2955,8 +2953,6 @@ export function createApiRoutes(deps: Dependencies): Hono {
       // `awaitSandboxResult` spins to the node's whole budget before reporting `timed_out`.
       if (deps.scheduler?.runtime !== undefined) {
         await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
-      } else {
-        await deps.inngest?.send({ name: RUN_ABORTED_EVENT, data: { runId } });
       }
     }
 

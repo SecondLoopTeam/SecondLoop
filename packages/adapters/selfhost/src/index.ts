@@ -1,4 +1,4 @@
-export type { InngestConfig, LlmConfig, SandboxLimits, SelfhostConfig } from './config.js';
+export type { LlmConfig, SandboxLimits, SelfhostConfig } from './config.js';
 
 export {
   createDatabase,
@@ -123,7 +123,6 @@ export { createPassthroughMetering } from './metering.js';
 
 export {
   SANDBOX_SIGNATURE_HEADER,
-  createSelfhostSandbox,
   composeJobPrompt,
   collectWorkspaceArtifacts,
   prepareWorkspace,
@@ -133,12 +132,10 @@ export {
   type SandboxContainerOutput,
   type SandboxJobCallbackBody,
   type SelfhostSandbox,
-  type SelfhostSandboxOptions,
   type WorkspaceMaterializeOptions,
-} from './sandbox.js';
+} from './sandbox-shared.js';
 
 export {
-  createSelfhostSkillSelfTest,
   isSafeSelfTestScriptPath,
   selftestEntrypointSource,
   parseSelfTestOutput,
@@ -148,8 +145,7 @@ export {
   type SkillSelfTestRequest,
   type SkillSelfTestResult,
   type SkillSelfTestRunner,
-  type SelfhostSkillSelfTestOptions,
-} from './skill-selftest.js';
+} from './skill-selftest-shared.js';
 
 export {
   createLocalProcessSandbox,
@@ -189,17 +185,6 @@ export {
   type ReconcileSummary,
   type JobDirIdentity,
 } from './local-process-tree.js';
-
-export {
-  createDockerEngine,
-  demuxDockerStream,
-  DockerApiError,
-  type ContainerMount,
-  type ContainerRuntimeInfo,
-  type ContainerSpec,
-  type ContainerState,
-  type DockerEngine,
-} from './docker.js';
 
 export { deriveSecret, equalText, hmacSha256Base64Url, hmacSha256Hex } from './signing.js';
 
@@ -259,36 +244,10 @@ export {
 } from './browser-provider.js';
 
 export {
-  createEgressRelay,
-  createUnimplementedEgressDialer,
-  EGRESS_DIALER_UNIMPLEMENTED_MESSAGE,
-  formatEgressEventLine,
   routingForSession,
-  type EgressDialer,
-  type EgressDialRequest,
-  type EgressDialResult,
-  type EgressRelay,
-  type EgressRelayEvent,
-  type EgressProbeRequest,
-  type EgressProbeResult,
-  type EgressProbeStage,
-  type EgressRelayOptions,
-  type EgressSessionPolicy,
-} from './egress-relay.js';
-
-export {
-  EGRESS_DEFAULT_CONTAINER_PORT,
-  EGRESS_DEFAULT_RELAY_HOST,
-  EGRESS_DEFAULT_RELAY_PORT,
-  EGRESS_HANDSHAKE_MAGIC,
-  EGRESS_HANDSHAKE_MAX_BYTES,
-  EGRESS_HOST_GATEWAY_ENTRY,
-  formatEgressHandshake,
-  parseEgressHandshake,
-  type EgressHandshake,
-  type EgressHandshakeParse,
   type EgressMode,
   type EgressPolicySnapshot,
+  type EgressSessionPolicy,
 } from './egress-protocol.js';
 
 export {
@@ -408,7 +367,6 @@ export {
   RUN_REQUESTED_EVENT,
   RUN_ABORTED_EVENT,
   SANDBOX_RESULT_EVENT,
-  createInngestClient,
   toApprovalEventData,
   type ApprovalSubmittedData,
   type RunRequestedData,
@@ -460,6 +418,12 @@ export {
   type DialerDeps,
   type DialerNodeConfig,
   type DialerPoolResolution,
+  type EgressDialer,
+  type EgressDialRequest,
+  type EgressDialResult,
+  type EgressProbeRequest,
+  type EgressProbeResult,
+  type EgressProbeStage,
   type SelfhostEgressDialer,
   type SelfhostEgressDialerOptions,
 } from './egress-dialer.js';

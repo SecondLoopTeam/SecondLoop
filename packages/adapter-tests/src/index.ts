@@ -47,18 +47,11 @@ export { createInMemorySecretVault, describeSecretVaultPortContract } from './se
 
 export {
   FAKE_UPSTREAM_API_KEY,
-  contentDigest,
   makeApprovalPayload,
-  makeArtifactEnvelope,
-  makeBlackboardSnapshot,
   makeCanvasStreamEvent,
-  makeArtifactNode,
-  makeBipartiteEdge,
   makeDispatchSkillJobParams,
   makeGraphIR,
-  makeNodeBudget,
   makeSendSandboxResultParams,
   makeStepNode,
   makeTriggerRunParams,
-  makeUsageReport,
 } from './fixtures.js';

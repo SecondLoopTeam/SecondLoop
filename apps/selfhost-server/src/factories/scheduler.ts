@@ -17,24 +17,20 @@ import type { ServerConfig } from '../config.js';
 /**
  * Scheduler runtime seam.
  *
- * Issue #181 replaces the Inngest default with the in-process local workflow runtime. The
- * control plane mounts scheduler routes and runs its lifecycle exclusively through this
- * interface; the default factory returns a runtime that is bound and owned by the same
- * scheduler lifecycle from construction.
+ * The in-process local workflow runtime is the only scheduler. The control plane mounts
+ * scheduler routes and runs its lifecycle exclusively through this interface.
  */
 export interface SchedulerRouteRegistration {
   /** Workflow function definitions to serve. */
   functions: readonly unknown[];
   /** Origin the engine uses to call this control plane back (e.g. `http://127.0.0.1:3099`). */
   serveOrigin: string;
-  /** Route path, defaulting to `/inngest`. */
+  /** Route path, defaulting to `/workflow`. */
   path?: string;
 }
 
 export interface SchedulerRuntime {
   readonly kind: string;
-  /** Engine-specific client retained for legacy callers; for local it is the WorkflowRuntime. */
-  readonly client?: unknown;
   /** Issue #181: engine-agnostic workflow contract used by function builders and sends. */
   readonly runtime: WorkflowRuntime;
   mountRoutes(app: Hono, registration: SchedulerRouteRegistration): void | Promise<void>;
@@ -73,10 +69,9 @@ export const defaultSchedulerFactory: SchedulerFactory = (config, context) => {
   const boundRuntime = runtime;
   return {
     kind: 'local',
-    client: boundRuntime,
     runtime: boundRuntime,
     mountRoutes(app, registration) {
-      const path = registration.path ?? '/inngest';
+      const path = registration.path ?? '/workflow';
       const handler = boundRuntime.registerServe({
         functions: registration.functions as WorkflowServeRegistration['functions'],
         serveOrigin: registration.serveOrigin,

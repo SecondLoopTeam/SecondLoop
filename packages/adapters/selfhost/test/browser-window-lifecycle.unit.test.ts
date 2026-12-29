@@ -6,6 +6,7 @@ import type {
   CreateBrowserSessionParams,
   DesktopBrowserWindowPort,
   SerializedBrowserState,
+  ProxyRuleView,
 } from '@secondloop/core';
 import {
   createFrameStallDetector,
@@ -318,10 +319,6 @@ function makeLocalProvider(options: {
     },
   };
   const provider = createSelfhostBrowserProvider({
-    docker: {
-      listContainersByLabel: async () => [],
-    } as unknown as SelfhostBrowserProviderOptions['docker'],
-    image: 'unused',
     signingSecret: 'test-secret',
     localLauncher: launcher,
     ...(options.maxConcurrency === undefined ? {} : { maxConcurrency: options.maxConcurrency }),
@@ -510,18 +507,10 @@ describe('gateway isInteractiveAllowed / hasToolInFlight', () => {
   });
 });
 
-describe('local reapOrphans never touches Docker (R1 01)', () => {
-  it('delegates to the local launcher reap and skips Docker enumeration entirely', async () => {
-    let dockerListCalls = 0;
+describe('local reapOrphans delegates to the launcher (R1 01)', () => {
+  it('delegates to the local launcher reap', async () => {
     let localReapCalls = 0;
     const provider = createSelfhostBrowserProvider({
-      docker: {
-        listContainersByLabel: async () => {
-          dockerListCalls += 1;
-          return ['some-other-workspace-container'];
-        },
-      } as unknown as SelfhostBrowserProviderOptions['docker'],
-      image: 'unused',
       signingSecret: 'test-secret',
       localLauncher: {
         async launch() {
@@ -536,7 +525,6 @@ describe('local reapOrphans never touches Docker (R1 01)', () => {
     const removed = await provider.reapOrphans();
     expect(removed).toBe(2);
     expect(localReapCalls).toBe(1);
-    expect(dockerListCalls).toBe(0);
     await provider.dispose();
   });
 });
@@ -1644,8 +1632,6 @@ describe('top-level ensureMinimized confirmation (R3 12)', () => {
     const browser = new FakeBrowser(context);
     const win = fakeWindow({});
     const provider = createSelfhostBrowserProvider({
-      docker: { listContainersByLabel: async () => [] } as unknown as SelfhostBrowserProviderOptions['docker'],
-      image: 'unused',
       signingSecret: 'test-secret',
       localLauncher: {
         async launch() {
@@ -1678,19 +1664,14 @@ describe('top-level ensureMinimized confirmation (R3 12)', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('local launch consults the workspace rules callback (R3 14)', () => {
-  function providerWithRules(rules: () => Promise<readonly unknown[]>): {
+  function providerWithRules(rules: () => Promise<readonly ProxyRuleView[]>): {
     provider: SelfhostBrowserProvider;
     launches: { count: number };
   } {
     const launches = { count: 0 };
     const provider = createSelfhostBrowserProvider({
-      docker: { listContainersByLabel: async () => [] } as unknown as SelfhostBrowserProviderOptions['docker'],
-      image: 'unused',
       signingSecret: 'test-secret',
-      egressRelay: {
-        relay: {} as never,
-        rules,
-      } as unknown as SelfhostBrowserProviderOptions['egressRelay'],
+      egressRelay: { rules },
       localLauncher: {
         async launch() {
           launches.count += 1;
@@ -1702,7 +1683,7 @@ describe('local launch consults the workspace rules callback (R3 14)', () => {
   }
 
   it('refuses to launch when the workspace has non-empty site rules', async () => {
-    const { provider, launches } = providerWithRules(async () => [{ id: 'r1' }]);
+    const { provider, launches } = providerWithRules(async () => [{ id: 'r1' } as unknown as ProxyRuleView]);
     await expect(provider.createSession(params())).rejects.toThrow(/站点|代理|规则|本机/);
     expect(launches.count).toBe(0);
     await provider.dispose();

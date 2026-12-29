@@ -1198,7 +1198,7 @@ export async function createLocalWindowController(params: {
 
 export type CftPlatform = 'mac-arm64' | 'mac-x64' | 'win64';
 
-/** CfT version this repo pins (matches `apps/browser-image/Dockerfile`). */
+/** CfT version this repo pins for managed local browser downloads. */
 export const CFT_VERSION = '159.0.8154.112';
 
 /**
@@ -3058,7 +3058,7 @@ export class LocalBrowserRuntime {
   }
 }
 
-export interface CreateLocalBrowserProviderOptions extends SelfhostBrowserProviderOptions {
+export interface CreateLocalBrowserProviderOptions extends Omit<SelfhostBrowserProviderOptions, 'localLauncher'> {
   runtime: LocalBrowserRuntime;
 }
 

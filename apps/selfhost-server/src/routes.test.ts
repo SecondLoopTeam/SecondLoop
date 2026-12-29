@@ -520,7 +520,7 @@ function terminalHarness(status: 'succeeded' | 'failed' | 'aborted') {
         published.push({ nodeId: event.nodeId, kind: event.kind });
       },
     },
-    inngest: { send: async () => undefined },
+    scheduler: { kind: 'local', runtime: { send: async () => undefined } },
     sandbox: { abortJob: async () => {}, killJob: async () => {} },
     durableRunner: { runner: { sendHumanSignal: async () => {} } },
     repository: { getActiveJobId: async () => null },
@@ -575,7 +575,7 @@ describe('POST /runs/:runId/abort', () => {
           published.push({ nodeId: event.nodeId, kind: event.kind });
         },
       },
-      inngest: { send: async () => undefined },
+      scheduler: { kind: 'local', runtime: { send: async () => undefined } },
       sandbox: { abortJob: async () => {}, killJob: async () => {} },
       mcpExecution: { closeStdioForRun: vi.fn(async () => {}) },
       durableRunner: { runner: { sendHumanSignal: async () => {} } },
@@ -2496,14 +2496,14 @@ describe('POST /runs/:runId/nodes/:nodeId/relay', () => {
   });
 
   it('compensates the relay row and the orphan queued run when the trigger fails', async () => {
-    const { app, inserts, deletes } = harness({ triggerError: new Error('inngest down') });
+    const { app, inserts, deletes } = harness({ triggerError: new Error('workflow trigger failed') });
     const response = await app.request(relayRequest('a-draft'));
 
     expect(response.status).toBe(500);
     // The row was written, then deleted, because the run it belonged to never started.
     expect(inserts).toHaveLength(1);
     // Two compensations: the relay artifact row, and the `queued` run row `triggerRun`
-    // inserted before the Inngest send that failed. The second would otherwise leave an
+    // inserted before the event send that failed. The second would otherwise leave an
     // orphan run in the history that never ran.
     expect(deletes).toHaveLength(2);
     expect(deletes[0]!['table']).toBe(artifactsTable);
@@ -3417,9 +3417,12 @@ describe('POST /runs/:runId/nodes/:nodeId/abort (Cap5)', () => {
           published.push(event);
         },
       },
-      inngest: {
-        send: async (message: { name: string; data: unknown }) => {
-          sent.push(message);
+      scheduler: {
+        kind: 'local',
+        runtime: {
+          send: async (message: { name: string; data: unknown }) => {
+            sent.push(message);
+          },
         },
       },
       sandbox: {
@@ -3709,9 +3712,12 @@ describe('POST /runs/:runId/abort finalisation (Cap5)', () => {
           published.push(event);
         },
       },
-      inngest: {
-        send: async (message: { name: string; data: unknown }) => {
-          sent.push(message);
+      scheduler: {
+        kind: 'local',
+        runtime: {
+          send: async (message: { name: string; data: unknown }) => {
+            sent.push(message);
+          },
         },
       },
       sandbox: {
@@ -3884,9 +3890,12 @@ describe('abort records SIGTERM-flushed container usage', () => {
           published.push(event);
         },
       },
-      inngest: {
-        send: async (message: { name: string; data: unknown }) => {
-          sent.push(message);
+      scheduler: {
+        kind: 'local',
+        runtime: {
+          send: async (message: { name: string; data: unknown }) => {
+            sent.push(message);
+          },
         },
       },
       sandbox: {
@@ -4194,7 +4203,7 @@ describe('POST /internal/agent-event vision_downgraded', () => {
       durableRunner: { runner: { sendHumanSignal: async () => {} } },
       sandbox: { abortJob: async () => {}, killJob: async () => {} },
       repository: { getActiveJobId: async () => null },
-      inngest: { send: async () => undefined },
+      scheduler: { kind: 'local', runtime: { send: async () => undefined } },
     } as unknown as Dependencies;
 
     const app = createApiRoutes(deps);

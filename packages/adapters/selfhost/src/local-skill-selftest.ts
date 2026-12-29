@@ -23,7 +23,7 @@ import {
   isSafeSelfTestScriptPath,
   parseSelfTestOutput,
   selftestEntrypointSource,
-} from './skill-selftest.js';
+} from './skill-selftest-shared.js';
 
 /**
  * Local (no-Docker) skill self-test runner (Issue #182).

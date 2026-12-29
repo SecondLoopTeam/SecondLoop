@@ -12,7 +12,7 @@ import {
   SIDECAR_PROTOCOL_MESSAGE,
   type DialerNodeConfig,
 } from '../src/egress-dialer.js';
-import type { EgressDialRequest } from '../src/egress-relay.js';
+import type { EgressDialRequest } from '../src/egress-dialer.js';
 import { createEgressPoolResolver } from '../src/egress-pool.js';
 
 const TLS_CERT = `-----BEGIN CERTIFICATE-----

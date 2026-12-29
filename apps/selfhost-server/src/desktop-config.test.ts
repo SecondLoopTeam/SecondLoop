@@ -10,15 +10,11 @@ import { decryptSecret, encryptSecret } from '@secondloop/adapters-selfhost';
 const ENV_KEYS = [
   'SECONDLOOP_DATABASE_URL',
   'SECONDLOOP_SIGNING_KEY',
-  'SECONDLOOP_EVENT_KEY',
   'SECONDLOOP_PORT',
   'SECONDLOOP_STORAGE_ROOT',
   'SECONDLOOP_WORKDIR_ROOT',
   'SECONDLOOP_SKILLS_ROOT',
   'SECONDLOOP_WEB_ROOT',
-  'SECONDLOOP_SANDBOX_IMAGE',
-  'SECONDLOOP_BROWSER_IMAGE',
-  'SECONDLOOP_BROWSER_NETWORK',
   'SECONDLOOP_BROWSER_MAX_CONCURRENCY',
   'SECONDLOOP_LLM_BASE_URL',
   'SECONDLOOP_LLM_API_KEY',
@@ -49,12 +45,11 @@ function withEnv(
 }
 
 describe('desktop config', () => {
-  it('keeps the existing Docker loadConfig() shape and defaults unchanged', () => {
+  it('keeps the existing loadConfig() shape and defaults unchanged', () => {
     withEnv(
       {
         SECONDLOOP_DATABASE_URL: 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop',
         'SECONDLOOP_SIGNING_KEY': 'test-signing-key',
-        SECONDLOOP_EVENT_KEY: 'test-event-key',
       },
       () => {
         const config = loadConfig();
@@ -63,7 +58,6 @@ describe('desktop config', () => {
         );
         expect(config.port).toBe(3000);
         expect(config.signingSecret).toBe('test-signing-key');
-        expect(config.inngest.eventKey).toBe('test-event-key');
         expect(config.desktop).toBeUndefined();
         expect(config.modules).toBeUndefined();
         expect(config.host).toBeUndefined();
@@ -87,8 +81,6 @@ describe('desktop config', () => {
         SECONDLOOP_SKILLS_ROOT: '/ambient/skills',
         SECONDLOOP_WEB_ROOT: '/ambient/web',
         'SECONDLOOP_SIGNING_KEY': 'ambient-secret',
-        SECONDLOOP_SANDBOX_IMAGE: 'ambient/sandbox:tag',
-        SECONDLOOP_BROWSER_IMAGE: 'ambient/browser:tag',
         SECONDLOOP_BROWSER_MAX_CONCURRENCY: '7',
       },
       () =>
@@ -113,17 +105,14 @@ describe('desktop config', () => {
     expect(config.databaseUrl).toBe(`pglite:${join(dataDir, 'database')}`);
     expect(config.signingSecret).not.toBe('ambient-secret');
     expect(config.signingSecret).toMatch(/^[0-9a-f]{64}$/u);
-    expect(config.sandboxImage).toContain('sandbox:dev');
-    expect(config.browserImage).toContain('browser-image:dev');
     expect(config.browserMaxConcurrency).toBe(2);
     expect(config.publicBaseUrl).toBe('http://127.0.0.1:0');
     expect(config.controlBaseUrl).toBe('http://127.0.0.1:0');
-    expect(config.inngest.serveUrl).toBe('http://127.0.0.1:0/inngest');
     expect(config.desktop?.autoMigrate).toBe(true);
     expect(config.desktop?.migrationsDir).toBeUndefined();
     expect(config.modules?.scheduler?.adapter).toBe('local');
     expect(config.modules?.sandbox?.adapter).toBe('local-process');
-    expect(config.modules?.browser?.adapter).toBe('docker');
+    expect(config.modules?.browser?.adapter).toBe('local');
     if (process.platform !== 'win32') {
       expect(statSync(config.desktop!.secretKeyPath).mode & 0o777).toBe(0o600);
     }

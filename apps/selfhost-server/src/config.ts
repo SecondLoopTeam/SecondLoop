@@ -1,16 +1,15 @@
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
  * Repository root, derived from this file's location.
  *
- * The server is started both from the repo root (dev) and from inside a container
- * (prod), so any default path resolved against `process.cwd()` would point somewhere
- * different in each. Two levels up from `src/` is the app directory, three is the repo.
+ * The server is started both from the repo root (dev) and from a bundled dist layout, so
+ * any default path resolved against `process.cwd()` would point somewhere different in each.
+ * Two levels up from `src/` is the app directory, three is the repo.
  */
 const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(APP_DIR, '../..');
-import { EGRESS_DEFAULT_RELAY_PORT } from '@secondloop/adapters-selfhost';
 import type { SelfhostConfig } from '@secondloop/adapters-selfhost';
 
 /**
@@ -118,32 +117,21 @@ function parseBrowserTimezone(raw: string | undefined): string {
   return value;
 }
 
-export interface BrowserLimits {
-  memoryMb: number;
-  cpus: number;
-  pidsLimit: number;
-  /** `/dev/shm` size in MiB for the browser container. */
-  shmSizeMb: number;
-}
-
-/**
- * Reserved Wave 1 module sections. Wave 0 only carries them through config and factories; the
- * default factories still build the existing Inngest / Docker / Docker-browser implementations.
- */
+/** Reserved module sections (scheduler / sandbox / browser). */
 export interface SchedulerModuleConfig {
-  /** `inngest` (default). A local scheduler adapter is reserved for Wave 1. */
+  /** Defaults to `local` (in-process durable runtime). */
   adapter?: string;
   options?: Record<string, unknown>;
 }
 
 export interface SandboxModuleConfig {
-  /** `docker` (default). A local-process sandbox adapter is reserved for Wave 1. */
+  /** Defaults to `local-process`. */
   adapter?: string;
   options?: Record<string, unknown>;
 }
 
 export interface BrowserModuleConfig {
-  /** `docker` (default). A desktop-window browser adapter is reserved for Wave 1. */
+  /** Defaults to `local`. */
   adapter?: string;
   options?: Record<string, unknown>;
 }
@@ -154,7 +142,7 @@ export interface DeploymentModulesConfig {
   browser?: BrowserModuleConfig;
 }
 
-/** Desktop-only runtime metadata. Docker `loadConfig()` leaves this undefined. */
+/** Desktop-only runtime metadata. Plain `loadConfig()` leaves this undefined. */
 export interface DesktopRuntimeConfig {
   dataDir: string;
   /** Requested port from the desktop config builder (0 means an ephemeral OS-assigned bind). */
@@ -174,11 +162,15 @@ export interface DesktopRuntimeConfig {
 export interface ServerConfig extends SelfhostConfig {
   /** Port the HTTP server listens on. */
   port: number;
-  /**
-   * Explicit listen host. Docker `loadConfig()` leaves this undefined so the existing Node
-   * default bind is unchanged; desktop configs set `127.0.0.1`.
-   */
+  /** Explicit listen host; desktop configs set `127.0.0.1`. */
   host?: string;
+  /**
+   * Writable application data directory, independent of the Electron desktop runtime.
+   * `loadConfig()` always supplies a controlled default; desktop configs set it explicitly.
+   */
+  dataDir: string;
+  /** Writable directory reserved for local browser runtime state (profiles/user-data). */
+  browserDataDir: string;
   /** Optional reserved module sections (scheduler / sandbox / browser). */
   modules?: DeploymentModulesConfig;
   /** Present only for desktop configs; used by CORS tightening and embedded-DB auto-migrate. */
@@ -191,12 +183,6 @@ export interface ServerConfig extends SelfhostConfig {
   webRoot: string;
   /** Model the image channel sends; its endpoint and key are the `llm` slice's. */
   imageModel: string;
-  /** Docker network for sandbox jobs. Empty keeps the engine default (bridge). */
-  sandboxNetwork: string;
-  /** Docker Engine socket the sandbox adapter talks to. */
-  dockerSocketPath: string;
-  /** Browser runtime image tag (built from apps/browser-image). */
-  browserImage: string;
   /**
    * Issue #183: desktop local browser (no Docker). When `modules.browser.adapter === 'local'`
    * these select the system browser; an unavailable/too-old browser offers a CfT download
@@ -208,10 +194,6 @@ export interface ServerConfig extends SelfhostConfig {
   browserCftVersion?: string;
   /** Global concurrent browser-session ceiling (1..8). */
   browserMaxConcurrency: number;
-  /** Browser container resource limits (env-configurable; defaults unchanged). */
-  browserLimits: BrowserLimits;
-  /** Dedicated Docker network the browser container lives on (isolates it from Skill sandboxes). */
-  browserNetwork: string;
   /** Lifetime of one sandbox job's model-proxy token (fallback when no active job is found). */
   proxyTokenTtlSec: number;
   /**
@@ -223,13 +205,6 @@ export interface ServerConfig extends SelfhostConfig {
    * the site may already distrust".
    */
   browserDeviceTrustTtlSec: number;
-  /**
-   * Port the control-plane egress relay listens on (Issue #57 M3a).
-   *
-   * The browser container dials it at `host.docker.internal:<port>`; nothing else does. Kept
-   * off the default set of infrastructure ports so a deployment can move it.
-   */
-  egressRelayPort: number;
   /**
    * Directory the optional non-GPL sidecar binaries live under (Issue #57 M3b-2).
    *
@@ -248,37 +223,16 @@ export interface ServerConfig extends SelfhostConfig {
   browserLocale: string;
   /** Emulated IANA timezone (`SECONDLOOP_BROWSER_TIMEZONE`, default Asia/Shanghai). */
   browserTimezone: string;
-  /**
-   * Browser container presentation mode (`SECONDLOOP_BROWSER_MODE`: `headless` | `headful`).
-   *
-   * `headful` (default, Issue #57 UX R1 P1-3) presents the window on the image's Xvfb display;
-   * `headless` runs Chrome with `--headless=new`. The workspace setting
-   * `headfulModeAck` overrides this per new session. Only these two closed values are accepted —
-   * the value is projected into the container env and must never be an arbitrary flag carrier.
-   */
+  /** Browser presentation mode (`SECONDLOOP_BROWSER_MODE`: `headless` | `headful`). */
   browserMode: 'headless' | 'headful';
-  /**
-   * Extra addresses the egress relay may bind (`SECONDLOOP_EGRESS_RELAY_BIND`, comma-separated).
-   * Undefined keeps the default: loopback (plus the Linux Docker bridge on Linux). The wildcard
-   * `0.0.0.0` / `::` is refused at load time.
-   */
-  egressRelayBind?: string[];
 }
 
 export function loadConfig(): ServerConfig {
-  const publicBaseUrl = process.env.SECONDLOOP_PUBLIC_BASE_URL ?? 'http://host.docker.internal:3000';
-  // Where *this process* reaches itself. Distinct from `publicBaseUrl` on purpose: that one is
-  // the address a sandbox container uses, and `host.docker.internal` resolves only inside a
-  // container. Reusing it for calls the control plane makes to itself sent every sandbox
-  // callback to an unresolvable name, so the callback silently never arrived and its node
-  // reported `running` until the budget ran out.
-  //
-  // The port is taken from `publicBaseUrl` so the two can never drift apart when the dev
-  // runner moves the stack off its default port: the container address and the loopback
-  // address must reach the same listener.
-  // Defaults to loopback on the same port the server listens on; `SECONDLOOP_CONTROL_BASE_URL`
-  // overrides it for a deployment that reaches itself through a proxy.
   const port = optionalNumber('SECONDLOOP_PORT', 3000);
+  const publicBaseUrl =
+    process.env.SECONDLOOP_PUBLIC_BASE_URL ?? `http://127.0.0.1:${String(port)}`;
+  // Where *this process* reaches itself; overridable for a deployment that reaches itself
+  // through a proxy. The dev runner rewrites both URLs when the port is overridden.
   const controlBaseUrl =
     process.env.SECONDLOOP_CONTROL_BASE_URL ?? `http://127.0.0.1:${String(port)}`;
   const browserMaxConcurrency = optionalNumber('SECONDLOOP_BROWSER_MAX_CONCURRENCY', 2);
@@ -292,6 +246,13 @@ export function loadConfig(): ServerConfig {
     );
   }
   const storageRoot = resolve(REPO_ROOT, process.env.SECONDLOOP_STORAGE_ROOT ?? '.secondloop/storage');
+  const dataDirRaw = optionalString('SECONDLOOP_DATA_DIR');
+  // P0-1: a data directory is just a writable path. It must NEVER imply Electron desktop
+  // semantics (`config.desktop` / single-port loopback locking); only createDesktopConfig()
+  // constructs `desktop`. Relative values resolve against the repo root like storageRoot.
+  const explicitDataDir = dataDirRaw === undefined ? undefined : resolve(REPO_ROOT, dataDirRaw);
+  const dataDir = explicitDataDir ?? join(storageRoot, 'local-runtime');
+  const browserDataDir = explicitDataDir ?? join(storageRoot, 'browser-runtime');
   const egressTunnelDirRaw = optionalString('SECONDLOOP_EGRESS_TUNNEL_DIR');
   const egressTunnelBinXray = optionalString('SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY');
   const egressTunnelBinHysteria = optionalString('SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA');
@@ -301,50 +262,25 @@ export function loadConfig(): ServerConfig {
       `SECONDLOOP_BROWSER_MODE 只能是 headless 或 headful，当前为 ${JSON.stringify(process.env.SECONDLOOP_BROWSER_MODE)}`,
     );
   }
-  const rawEgressRelayBind = (process.env.SECONDLOOP_EGRESS_RELAY_BIND ?? '')
-    .split(',')
-    .map((entry) => entry.trim())
-    .filter((entry) => entry !== '');
-  for (const address of rawEgressRelayBind) {
-    if (address === '0.0.0.0' || address === '::' || address === '::0' || address === '*') {
-      throw new Error(
-        `SECONDLOOP_EGRESS_RELAY_BIND 不允许绑定通配地址 ${JSON.stringify(address)}`,
-      );
-    }
-  }
   const browserMode: 'headless' | 'headful' = rawBrowserMode;
   const browserScreen = parseBrowserScreen(optionalString('SECONDLOOP_BROWSER_SCREEN'));
   const browserLocale = parseBrowserLocale(optionalString('SECONDLOOP_BROWSER_LOCALE'));
   const browserTimezone = parseBrowserTimezone(optionalString('SECONDLOOP_BROWSER_TIMEZONE'));
-
   return {
     databaseUrl: required('SECONDLOOP_DATABASE_URL'),
     workspaceId: process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost',
     actorId: process.env.SECONDLOOP_ACTOR_ID ?? 'local-operator',
     workdirRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_WORKDIR_ROOT ?? '.secondloop/workdirs'),
     storageRoot,
+    dataDir,
+    browserDataDir,
     publicBaseUrl,
     controlBaseUrl,
     signingSecret: required('SECONDLOOP_SIGNING_KEY'),
-    sandboxImage: process.env.SECONDLOOP_SANDBOX_IMAGE ?? 'secondloop-sandbox:dev',
     sandboxLimits: {
       memoryMb: optionalNumber('SECONDLOOP_SANDBOX_MEMORY_MB', 1024),
       cpus: optionalNumber('SECONDLOOP_SANDBOX_CPUS', 1),
       pidsLimit: optionalNumber('SECONDLOOP_SANDBOX_PIDS_LIMIT', 256),
-    },
-    inngest: {
-      baseUrl: process.env.SECONDLOOP_INNGEST_BASE_URL ?? 'http://127.0.0.1:8288',
-      appId: process.env.SECONDLOOP_INNGEST_APP_ID ?? 'secondloop',
-      eventKey: required('SECONDLOOP_EVENT_KEY'),
-      signingKey: required('SECONDLOOP_SIGNING_KEY'),
-      // Where Inngest reaches this app's function endpoint.
-      //
-      // Not `publicBaseUrl`: that one is the origin a *sandbox container* uses, and the
-      // two are not the same address. Inngest runs in its own container, so a
-      // `localhost` value makes it call itself ("connection refused" against its own
-      // 127.0.0.1) while the event still looks delivered.
-      serveUrl:
-        process.env.SECONDLOOP_INNGEST_SERVE_URL ?? new URL('/inngest', publicBaseUrl).href,
     },
     llm: {
       baseUrl: process.env.SECONDLOOP_LLM_BASE_URL ?? '',
@@ -356,32 +292,8 @@ export function loadConfig(): ServerConfig {
     skillsRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_SKILLS_ROOT ?? 'skills'),
     webRoot: resolve(REPO_ROOT, process.env.SECONDLOOP_WEB_ROOT ?? 'apps/web-ui/dist'),
     imageModel: process.env.SECONDLOOP_IMAGE_MODEL ?? 'gpt-image-2',
-    sandboxNetwork: process.env.SECONDLOOP_SANDBOX_NETWORK ?? '',
-    dockerSocketPath: process.env.SECONDLOOP_DOCKER_SOCKET ?? '/var/run/docker.sock',
-    browserImage: process.env.SECONDLOOP_BROWSER_IMAGE ?? 'secondloop-browser-image:dev',
     browserMaxConcurrency,
-    browserLimits: {
-      // Headful Chrome 159 + Xvfb + SwiftShader on a heavy SPA (douyin home -> /jingxuan
-      // redirect, account profile, video detail, back) peaked at the old 1 GiB cap and the
-      // kernel OOM-killed the renderer (`container oom`, `memory.peak=1073741824`), which
-      // Playwright then reported as `Target crashed`. 2048 leaves headroom for that flow.
-      memoryMb: optionalNumber('SECONDLOOP_BROWSER_MEMORY_MB', 2048),
-      cpus: optionalNumber('SECONDLOOP_BROWSER_CPUS', 1),
-      // Issue #57 switched the browser image to Chrome for Testing 159 in headful mode
-      // (Xvfb + crashpad + GPU/SwiftShader + network/storage/audio services). That baseline
-      // is ~185 tasks before any page loads and ~260-280 with a heavy page (douyin) plus a
-      // second tab/screenshot; 256 left no headroom, so renderer forks failed with EAGAIN
-      // (`Zygote could not fork`) and Playwright reported `Target crashed`. 1024 restores
-      // the headroom Chromium needs without changing any product capability.
-      pidsLimit: optionalNumber('SECONDLOOP_BROWSER_PIDS_LIMIT', 1024),
-      shmSizeMb: optionalNumber('SECONDLOOP_BROWSER_SHM_SIZE_MB', 512),
-    },
-    // A dedicated network keeps the browser off the Skill sandbox's network. Empty falls back
-    // to the engine default (bridge), which is fine for a single-operator dev box but shared
-    // with sandbox containers — production should leave this set so the two never touch.
-    browserNetwork: process.env.SECONDLOOP_BROWSER_NETWORK ?? 'secondloop-browser-net',
     proxyTokenTtlSec: optionalNumber('SECONDLOOP_PROXY_TOKEN_TTL_SEC', 3600),
-    egressRelayPort: optionalNumber('SECONDLOOP_EGRESS_RELAY_PORT', EGRESS_DEFAULT_RELAY_PORT),
     browserDeviceTrustTtlSec:
       optionalNumber('SECONDLOOP_BROWSER_DEVICE_TRUST_TTL_DAYS', DEFAULT_DEVICE_TRUST_TTL_DAYS) *
       24 *
@@ -395,6 +307,5 @@ export function loadConfig(): ServerConfig {
     browserScreen,
     browserLocale,
     browserTimezone,
-    ...(rawEgressRelayBind.length === 0 ? {} : { egressRelayBind: rawEgressRelayBind }),
   };
 }

@@ -1,25 +1,21 @@
 import { join, resolve } from 'node:path';
-import {
-  EGRESS_DEFAULT_RELAY_PORT,
-  loadOrCreateSecretKey,
-} from '@secondloop/adapters-selfhost';
+import { loadOrCreateSecretKey } from '@secondloop/adapters-selfhost';
 import {
   BROWSER_SCREEN_MAX,
   BROWSER_SCREEN_MIN,
   DEFAULT_BROWSER_LOCALE,
   DEFAULT_BROWSER_TIMEZONE,
   DEFAULT_DEVICE_TRUST_TTL_DAYS,
-  type BrowserLimits,
   type DeploymentModulesConfig,
   type DesktopRuntimeConfig,
   type ServerConfig,
 } from './config.js';
-import type { InngestConfig, LlmConfig } from '@secondloop/adapters-selfhost';
+import type { LlmConfig } from '@secondloop/adapters-selfhost';
 
 /**
  * Desktop-mode configuration builder (Wave 0).
  *
- * Unlike the Docker `loadConfig()`, this path never reads `process.env` and never resolves
+ * Unlike `loadConfig()`, this path never reads `process.env` and never resolves
  * assets relative to the repository. Every mutable location is explicit (or defaults under the
  * supplied `dataDir`), the root secret is loaded/created through `secret-key-store`, and the
  * listen host is locked to `127.0.0.1`. The server can therefore start from an Electron main
@@ -53,14 +49,8 @@ export interface DesktopConfigOptions {
   controlBaseUrl?: string;
   llm?: Partial<LlmConfig>;
   imageModel?: string;
-  sandboxImage?: string;
   sandboxLimits?: Partial<{ memoryMb: number; cpus: number; pidsLimit: number }>;
-  sandboxNetwork?: string;
-  dockerSocketPath?: string;
-  browserImage?: string;
   browserMaxConcurrency?: number;
-  browserLimits?: Partial<BrowserLimits>;
-  browserNetwork?: string;
   browserMode?: 'headless' | 'headful';
   /** Issue #183: local (no-Docker) browser selection. */
   browserExecutablePath?: string;
@@ -72,11 +62,9 @@ export interface DesktopConfigOptions {
   browserTimezone?: string;
   proxyTokenTtlSec?: number;
   signedUrlTtlSec?: number;
-  egressRelayPort?: number;
   egressTunnelDir?: string;
   /** Defaults to `pglite:<dataDir>/database`; a `postgres://` URL is also accepted. */
   desktopAutoMigrate?: boolean;
-  inngest?: Partial<InngestConfig>;
 }
 
 export interface DesktopServerConfig extends ServerConfig {
@@ -159,22 +147,13 @@ export async function createDesktopConfig(
 
   const modules: DeploymentModulesConfig = {
     scheduler: { adapter: 'local', ...options.modules?.scheduler },
-    // Desktop runs skills as a child of the control plane: no Docker daemon is assumed.
     sandbox: { adapter: 'local-process', ...options.modules?.sandbox },
-    browser: { adapter: 'docker', ...options.modules?.browser },
+    browser: { adapter: 'local', ...options.modules?.browser },
   };
 
   const databaseUrl = options.databaseUrl ?? `pglite:${join(dataDir, 'database')}`;
   const publicBaseUrl = options.publicBaseUrl ?? `http://${LOOPBACK_HOST}:${String(port)}`;
   const controlBaseUrl = options.controlBaseUrl ?? `http://${LOOPBACK_HOST}:${String(port)}`;
-  const inngest: InngestConfig = {
-    baseUrl: options.inngest?.baseUrl ?? 'http://127.0.0.1:8288',
-    appId: options.inngest?.appId ?? 'secondloop',
-    eventKey: options.inngest?.eventKey ?? 'desktop-local-event-key',
-    signingKey: options.inngest?.signingKey ?? signingSecret,
-    serveUrl: options.inngest?.serveUrl ?? `http://${LOOPBACK_HOST}:${String(port)}/inngest`,
-  };
-
   const desktop: DesktopRuntimeConfig = {
     dataDir,
     requestedPort,
@@ -196,16 +175,16 @@ export async function createDesktopConfig(
     actorId: options.actorId ?? 'local-operator',
     workdirRoot,
     storageRoot,
+    dataDir,
+    browserDataDir: dataDir,
     publicBaseUrl,
     controlBaseUrl,
     signingSecret,
-    sandboxImage: options.sandboxImage ?? 'secondloop-sandbox:dev',
     sandboxLimits: {
       memoryMb: options.sandboxLimits?.memoryMb ?? 1024,
       cpus: options.sandboxLimits?.cpus ?? 1,
       pidsLimit: options.sandboxLimits?.pidsLimit ?? 256,
     },
-    inngest,
     llm: {
       baseUrl: options.llm?.baseUrl ?? '',
       apiKey: options.llm?.apiKey ?? '',
@@ -215,11 +194,6 @@ export async function createDesktopConfig(
     skillsRoot,
     webRoot,
     imageModel: options.imageModel ?? 'gpt-image-2',
-    sandboxNetwork: options.sandboxNetwork ?? '',
-    // A desktop install must never discover a host daemon from ambient defaults; callers can
-    // opt into Docker explicitly. Wave 1 swaps in the local sandbox/browser factories instead.
-    dockerSocketPath: options.dockerSocketPath ?? join(dataDir, 'docker.sock'),
-    browserImage: options.browserImage ?? 'secondloop-browser-image:dev',
     ...(options.browserExecutablePath === undefined
       ? {}
       : { browserExecutablePath: resolve(options.browserExecutablePath) }),
@@ -231,16 +205,8 @@ export async function createDesktopConfig(
       ? {}
       : { browserCftVersion: options.browserCftVersion }),
     browserMaxConcurrency,
-    browserLimits: {
-      memoryMb: options.browserLimits?.memoryMb ?? 2048,
-      cpus: options.browserLimits?.cpus ?? 1,
-      pidsLimit: options.browserLimits?.pidsLimit ?? 1024,
-      shmSizeMb: options.browserLimits?.shmSizeMb ?? 512,
-    },
-    browserNetwork: options.browserNetwork ?? 'secondloop-browser-net',
     proxyTokenTtlSec: options.proxyTokenTtlSec ?? 3600,
     browserDeviceTrustTtlSec: DEFAULT_DEVICE_TRUST_TTL_DAYS * 24 * 60 * 60,
-    egressRelayPort: options.egressRelayPort ?? EGRESS_DEFAULT_RELAY_PORT,
     egressTunnelDir: resolve(options.egressTunnelDir ?? join(storageRoot, 'egress-tunnels')),
     browserMode: options.browserMode ?? 'headful',
     browserScreen: { ...browserScreen },

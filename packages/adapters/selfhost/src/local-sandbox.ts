@@ -28,7 +28,7 @@ import {
   usageFrom,
   type SandboxJobCallbackBody,
   type SelfhostSandbox,
-} from './sandbox.js';
+} from './sandbox-shared.js';
 import { scrubProcessSummary } from './process-summary-scrub.js';
 import {
   ProcessRegistry,
@@ -184,7 +184,7 @@ function resolveLoopbackOrigin(raw: string): string {
   }
   if (host !== '127.0.0.1') {
     throw new Error(
-      `本机进程沙箱的 publicBaseUrl 必须是 127.0.0.1（当前为 ${JSON.stringify(host)}）；如需容器或远程地址请改用 docker 适配器。`,
+      `本机进程沙箱的 publicBaseUrl 必须指向 127.0.0.1（当前为 ${JSON.stringify(host)}）。`,
     );
   }
   // P2-08: WHATWG clears `.port` for default ports (`:80`), so explicit-port presence is

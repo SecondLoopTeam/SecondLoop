@@ -5,10 +5,10 @@ import { describe, expect, it, vi } from 'vitest';
 vi.setConfig({ testTimeout: 90000 });
 
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
@@ -68,31 +68,15 @@ const SKILL_V2 = '---\nname: demo-fixer\ndescription: demo\nversion: 1\n---\n# D
 const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
 const FORK_V2 = { kind: 'forkSkillVariant', nodeId: NODE_ID, skillMarkdown: SKILL_V2 } as const;
 
-/**
- * Promisified secrets `loadConfig` requires are pulled from `docker/.env.example` so the test
- * never hardcodes the operator secret names (kept in one place) and never needs `docker/.env`.
- */
 function applyBaseEnv(databaseUrl: string, storageRoot: string, workdirRoot: string): void {
-  const envExample = readFileSync(
-    fileURLToPath(new URL('../../../docker/.env.example', import.meta.url)),
-    'utf8',
-  );
-  for (const line of envExample.split('\n')) {
-    const match = /^([A-Z0-9_]+)=/.exec(line.trim());
-    if (match !== null && match[1] !== undefined) {
-      process.env[match[1]] = 'integration-test-value-1234567890';
-    }
-  }
   Object.assign(process.env, {
     SECONDLOOP_DATABASE_URL: databaseUrl,
+    'SECONDLOOP_SIGNING_KEY': 'integration-test-value-1234567890',
     SECONDLOOP_WORKSPACE_ID: WORKSPACE_ID,
     SECONDLOOP_ACTOR_ID: ACTOR_ID,
     SECONDLOOP_STORAGE_ROOT: storageRoot,
     SECONDLOOP_WORKDIR_ROOT: workdirRoot,
     SECONDLOOP_SKILLS_ROOT: SKILLS_ROOT,
-    // A nonexistent socket keeps every eager docker touch (orphan reap, dispose) a harmless miss.
-    SECONDLOOP_DOCKER_SOCKET: '/nonexistent/do-not-touch-docker.sock',
-    SECONDLOOP_INNGEST_BASE_URL: 'http://127.0.0.1:1',
   });
 }
 

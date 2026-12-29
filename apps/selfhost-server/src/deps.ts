@@ -1,10 +1,8 @@
-import type { Inngest } from 'inngest';
 import { mkdir } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { basename } from 'node:path';
 import {
   createDatabaseRuntime,
-  createDockerEngine,
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
@@ -42,10 +40,8 @@ import {
   type SelfhostStepEditEventBus,
   createSelfhostAuditStore,
   createSelfhostEnvironmentStore,
-  createEgressRelay,
   createSelfhostProxyStore,
   createSelfhostEgressDialer,
-  formatEgressEventLine,
   createEgressPoolResolver,
   createEgressTunnelManager,
   createTunnelDownloader,
@@ -339,8 +335,6 @@ export interface Dependencies {
   mcpOAuth?: McpOAuthClient;
   /** Scheduler runtime seam: route mount and lifecycle hooks live here, not in main.ts. */
   scheduler?: SchedulerRuntime;
-  /** Legacy Inngest client, present only when the removed Inngest adapter is still injected. */
-  inngest?: Inngest;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
   /** Verify the job token a sandbox presents; null on any defect or revoked job. */
@@ -479,28 +473,20 @@ function urlPort(raw: unknown): number | undefined {
  */
 const STATIC_BLOCKED_LOCAL_PORTS: readonly number[] = [
   3000, // control plane API default
-  3080, // compose app
+  3080, // legacy compose app
   3099, // dev API
   5174, // Vite dev web
   5432, // Postgres default
-  55432, // dev Postgres
-  8288, // Inngest default
-  9222, // Chromium CDP inside the container
-  9223, // CDP forwarder inside the container
-  1080, // in-container egress SOCKS5 entry (Issue #57 R4 P1-2)
+  9222, // Chromium CDP default
+  9223, // CDP forwarder default
 ];
 
-type LocalPortConfig = Partial<
-  Pick<ServerConfig, 'port' | 'databaseUrl' | 'egressRelayPort'> & {
-    inngest?: { baseUrl?: string };
-  }
->;
+type LocalPortConfig = Partial<Pick<ServerConfig, 'port' | 'databaseUrl'>>;
 
 /**
  * Infrastructure ports that must never be reachable through the browser: the adapter's static
- * defaults, this deployment's own control-plane / Postgres / Inngest ports, the egress relay
- * port (Issue #57 R4 P1-2: a page must not re-originate its own CONNECTs against the relay),
- * and anything the operator appended via `SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS`.
+ * defaults, this deployment's own control-plane / Postgres ports, and anything the operator
+ * appended via `SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS`.
  */
 export function deploymentBlockedLocalPorts(config: LocalPortConfig | undefined): number[] {
   const ports = new Set<number>(STATIC_BLOCKED_LOCAL_PORTS);
@@ -509,16 +495,6 @@ export function deploymentBlockedLocalPorts(config: LocalPortConfig | undefined)
   }
   const dbPort = urlPort(config?.databaseUrl);
   if (dbPort !== undefined) ports.add(dbPort);
-  const inngestPort = urlPort(config?.inngest?.baseUrl);
-  if (inngestPort !== undefined) ports.add(inngestPort);
-  if (
-    typeof config?.egressRelayPort === 'number' &&
-    Number.isInteger(config.egressRelayPort) &&
-    config.egressRelayPort > 0 &&
-    config.egressRelayPort <= 65535
-  ) {
-    ports.add(config.egressRelayPort);
-  }
   for (const raw of (process.env.SECONDLOOP_BROWSER_BLOCKED_LOCAL_PORTS ?? '').split(',')) {
     const port = Number(raw.trim());
     if (Number.isInteger(port) && port > 0 && port <= 65535) ports.add(port);
@@ -559,56 +535,6 @@ export function collectHostInterfaceIps(
     }
   }
   return [...ips].sort();
-}
-
-/**
- * Linux interfaces a Docker container reaches the host through when `host.docker.internal`
- * does not exist (native Docker): the default bridge `docker0` or a user-defined `br-*` bridge.
- */
-function isDockerBridgeInterface(name: string): boolean {
-  return name === 'docker0' || name.startsWith('br-');
-}
-
-/**
- * Addresses the control-plane egress relay may listen on (Issue #57 M3a / R4 P1-1).
- *
- * Loopback only on macOS / Windows: OrbStack and Docker Desktop forward
- * `host.docker.internal` to host loopback, and a LAN or public NIC must never expose the
- * relay. On Linux the Docker bridge interface addresses are added too, because the container
- * reaches the host through the bridge gateway instead. Explicit addresses from
- * `SECONDLOOP_EGRESS_RELAY_BIND` are appended, while the wildcard `0.0.0.0` / `::` is always
- * refused. `hostInterfaceIps` stays a separate list for SSRF checks only.
- */
-export function egressRelayBindAddresses(params: {
-  platform?: NodeJS.Platform;
-  interfaces?: ReturnType<typeof networkInterfaces>;
-  extra?: readonly string[];
-} = {}): string[] {
-  const platform = params.platform ?? process.platform;
-  const interfaces = params.interfaces ?? networkInterfaces();
-  const addresses = new Set<string>(['127.0.0.1']);
-  if (platform === 'linux') {
-    for (const [name, entries] of Object.entries(interfaces)) {
-      if (!isDockerBridgeInterface(name)) continue;
-      for (const entry of entries ?? []) {
-        if (entry.internal === true) continue;
-        const family = String(entry.family);
-        if (family !== 'IPv4' && family !== '4') continue;
-        const address = entry.address.trim().toLowerCase();
-        if (address === '' || isLoopbackAddress(address)) continue;
-        addresses.add(address);
-      }
-    }
-  }
-  for (const raw of params.extra ?? []) {
-    const address = raw.trim().toLowerCase();
-    if (address === '') continue;
-    if (address === '0.0.0.0' || address === '::' || address === '::0' || address === '*') {
-      throw new Error(`SECONDLOOP_EGRESS_RELAY_BIND 不允许绑定通配地址 ${JSON.stringify(raw)}`);
-    }
-    addresses.add(address);
-  }
-  return [...addresses];
 }
 
 /**
@@ -1029,7 +955,10 @@ export async function createDependencies(
   registerCleanup('database', () => database.close());
 
   try {
-    if (config.desktop?.autoMigrate === true) {
+    // PGlite databases are embedded and boot-owned, so migrate them by default; an explicit
+    // `autoMigrate: false` opts out. Postgres deployments keep manual/explicit migration.
+    const autoMigrate = config.desktop?.autoMigrate ?? database.kind === 'pglite';
+    if (autoMigrate) {
       await database.migrate();
     }
   const db = database.db;
@@ -1383,31 +1312,6 @@ export async function createDependencies(
       );
     },
   });
-  // Issue #57 M3a: the single egress decision point for proxied browser sessions.
-  //
-  // Bound to loopback, plus only the Linux Docker bridge addresses native containers reach
-  // the host through — never `0.0.0.0` and never a LAN/public NIC (Issue #57 R4 P1-1).
-  // `hostInterfaceIps` above stays an SSRF-only list and is never reused as a bind list.
-  const egressRelayBind = egressRelayBindAddresses({
-    interfaces: networkInterfaces(),
-    ...(config.egressRelayBind === undefined ? {} : { extra: config.egressRelayBind }),
-  });
-  const egressRelay = createEgressRelay({
-    port: config.egressRelayPort,
-    bindAddresses: egressRelayBind,
-    // Issue #57 R4 P0-1: the real protocol dialer must be injected here; without it every
-    // node / pool CONNECT fell back to the unimplemented stub and no proxy could dial.
-    dialer: egressDialer,
-    // Issue #57 R4 P0-2: the relay applies the same lexical SSRF gate as the page guard
-    // (infrastructure ports, host NICs, metadata/internal names) to every CONNECT target.
-    blockedPorts: blockedLocalPorts,
-    hostInterfaceIps,
-    onEvent: (event) => {
-      // Never a URL body or a credential: host + port + decision + source/tier/remoteDns only.
-      console.log(formatEgressEventLine(event));
-    },
-  });
-  registerCleanup('egressRelay', () => egressRelay.close());
   // Issue #158: boot from the workspace's persisted browser ceiling when present, falling back
   // to the deployment env/default on any read failure — a DB hiccup must never block startup.
   let initialBrowserMaxConcurrency = config.browserMaxConcurrency;
@@ -1460,14 +1364,7 @@ export async function createDependencies(
       console.error(`[browser] failed to publish ${kind}`, error);
     }
   };
-  const browserProviderOptions: SelfhostBrowserProviderOptions = {
-    docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
-    image: config.browserImage,
-    // Issue #57 M2 + UX R1 P1-3: resolve per new session from the workspace setting
-    // (`headfulModeAck`), falling back to SECONDLOOP_BROWSER_MODE when the read fails. The
-    // provider writes the result to the container's BROWSER_MODE env; no process cache, so a
-    // switch applies to the next session immediately.
-    browserMode: () => resolveNewSessionBrowserMode(proxy, config),
+  const browserProviderOptions: Omit<SelfhostBrowserProviderOptions, 'localLauncher'> = {
     // Issue #57 M6B: the one default device profile. Callers may still override any field per
     // session (the provider shallow-merges, caller wins), but no caller has to remember it.
     deviceProfile: resolveDefaultDeviceProfile(config),
@@ -1536,23 +1433,15 @@ export async function createDependencies(
         .deleteSessionSnapshot({ workspaceId, ownerActorId, sessionId })
         .catch(() => undefined);
     },
-    memoryMb: config.browserLimits.memoryMb,
-    cpus: config.browserLimits.cpus,
-    pidsLimit: config.browserLimits.pidsLimit,
-    shmSizeMb: config.browserLimits.shmSizeMb,
-    ...(config.browserNetwork === '' ? {} : { network: config.browserNetwork }),
     db,
     // Self-hosted local mode: loopback/LAN targets pause for an explicit operator grant.
     localNetworkMode: 'selfhost',
     // Infrastructure ports derived from this deployment's config, on top of the adapter's
-    // static defaults, so a custom control-plane/DB/Inngest port is hard-blocked too.
+    // static defaults, so a custom control-plane/DB port is hard-blocked too.
     blockedLocalPorts,
-    // Issue #57 M3a: a proxied session's container gets the SOCKS5 entry and is registered on
-    // the relay with its frozen policy plus the workspace's site rules, so routing stays
-    // per-hostname without a PAC file or a Chromium restart.
+    // Workspace site rules are consulted before a local session launches; any non-direct rule
+    // fails closed because the local browser cannot enforce per-host proxy routing.
     egressRelay: {
-      relay: egressRelay,
-      port: config.egressRelayPort,
       // Issue #57 R4 P1-8 (fail-closed): a failed rules read must abort session creation —
       // swallowing it to `[]` would silently run the step direct and leak the host's egress IP.
       rules: async (workspaceId) => {
@@ -1625,8 +1514,8 @@ export async function createDependencies(
     options: browserProviderOptions,
   });
   registerCleanup('browserProvider', () => browserProvider.dispose());
-  // Reap browser containers a previous crash left behind (they carry the browser-session
-  // label). Best effort: a missing image or an unreachable daemon must not block boot.
+  // Reap orphaned local browser user-data dirs a previous crash left behind. Best effort:
+  // a cleanup failure must not block boot.
   await browserProvider.reapOrphans().catch(() => 0);
   // Issue #183 R2 N3: physically drop any `__session_tmp__:` snapshot a previous run left past
   // its TTL (they are internal reopen state, never user accounts). Best effort on boot.
