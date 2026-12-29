@@ -602,3 +602,13 @@ export {
   type SelfhostMcpOAuthStore,
   type SelfhostMcpOAuthStoreOptions,
 } from './mcp-oauth.js';
+
+// ---------------------------------------------------------------------------
+// Issue #183: local (no-Docker) browser runtime & desktop window control.
+// Appended as an independent block so a parallel branch touching the barrel only
+// produces adjacent-line conflicts, never a reordering of existing exports.
+// ---------------------------------------------------------------------------
+export {
+  LocalBrowserRuntime,
+  createLocalBrowserProvider,
+} from './local-browser-runtime.js';

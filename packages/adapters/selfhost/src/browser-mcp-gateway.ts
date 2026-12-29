@@ -750,6 +750,29 @@ export interface BrowserMcpGateway {
   /** Refresh the attended-takeover idle clock on a user input event (keyboard/mouse). */
   recordUserInput(sessionId: string): void;
   /**
+   * Issue #183: true when interactive input (native window show-with-focus, interactive Live
+   * View ticket) is safe for this session — i.e. it is parked on a human-wait (operator
+   * takeover, browser_login, challenge, account_selection, local_network_access,
+   * sensitive_action) OR the gateway does not track it at all (a settings-page `human_login`
+   * pre-login session, which has no AI tool running). A tracked session with no parked wait
+   * returns false, so an interactive ticket cannot race a running AI tool.
+   */
+  isInteractiveAllowed(sessionId: string): boolean;
+  /** Issue #183: true while a browser tool call is in flight for this session. */
+  hasToolInFlight(sessionId: string): boolean;
+  /**
+   * Issue #183 护栏 4: resolve every pending interruption/takeover wait of a session that the
+   * browser ended unexpectedly (OS close/crash), so no awaiting Promise is left hanging, and
+   * forget the gateway session.
+   */
+  abortSessionInterruptions(sessionId: string, reason: string): void;
+  /**
+   * Issue #183 R2 02: a closed local session was reopened under the same id. Forget the
+   * "closed" bookkeeping so a subsequent tool call re-binds to the now-live provider session
+   * (the identity→sessionId mapping and any human-wait flags are preserved, no privilege gain).
+   */
+  markSessionReopened(sessionId: string): void;
+  /**
    * Mark a live session's challenge watch level (Issue #57 M3b-2 wiring). A sticky pool
    * exit-node switch upgrades the affected session to `aggressive`; returns false for an
    * unknown or already released session.
@@ -832,6 +855,10 @@ export interface BrowserMcpGateway {
 interface GatewaySession {
   sessionId: string;
   claims: BrowserMcpTokenClaims;
+  /** Session mode from the provider handle; fail-closed interactive checks only exempt human_login. */
+  mode: 'automation' | 'human_login';
+  /** Provider session expiry (epoch ms) when reported; gates recovery bindings against expiry. */
+  expiresAtMs?: number;
   createdAtMs: number;
   /** Set by `requestOperatorTakeover`; the next browser tool boundary parks on it. */
   pauseRequested: boolean;
@@ -899,6 +926,14 @@ interface GatewaySession {
   authWallVisionUnsupported?: boolean;
   /** Consecutive crash-class tool failures on this page; reset by any non-crash outcome. */
   consecutiveCrashErrors: number;
+  /** Number of browser tool calls currently executing for this session (Issue #183). */
+  toolInFlightCount: number;
+  /** Number of tools currently parked in a human wait (excluded from executable in-flight, R1 06). */
+  waitingToolCount: number;
+  /** Shared outcome of an active operator-takeover wait so a concurrent parker joins it (R1 06). */
+  operatorWaitPromise?: Promise<'resumed' | 'stopped'>;
+  /** Set once this session is terminated/closed (abort, release, crash, cleanup; R1 07). */
+  closed?: boolean;
   /** Set once a crash-class failure proved the renderer/page is dead. */
   pageCrashed?: boolean;
 }
@@ -1018,10 +1053,16 @@ interface GatewayProviderExtras {
   ): Promise<{ base64: string; mimeType: string }>;
   /** Record user activity so the provider does not reap an attended session (touch). */
   noteUserActivity?(sessionId: string): void;
+  /**
+   * Apply a serialized storage state before a first navigation. `preserveRootContext` is
+   * always passed by the gateway: a local persistent (launchPersistentContext) session must be
+   * hydrated in place instead of recreating/closing its root context (Issue #183 R2 03; the
+   * provider side must honor this flag / `record.localCleanup` in Wave 3B).
+   */
   injectState(
     sessionId: string,
     state: SerializedBrowserState,
-    options?: { targetUrl?: string },
+    options?: { targetUrl?: string; preserveRootContext?: boolean },
   ): Promise<void>;
   snapshot(
     sessionId: string,
@@ -2296,6 +2337,51 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
   /** Claims of sessions still being created, so a local-access pause during creation finds them. */
   const creatingClaims = new Map<string, BrowserMcpTokenClaims>();
   const pendingInterruptions = new Map<string, PendingInterruption>();
+  /**
+   * Issue #183 R2 06: human-pause fence independent of the session mutation lock. Registered
+   * synchronously before a parked tool releases the mutation lock and kept until that original
+   * continuation re-acquires the lock and validates its session identity + abort epoch. Any
+   * ordinary AI browser tool arriving while a fence is active fails fast instead of calling the
+   * provider or jumping ahead of the parked continuation.
+   */
+  const humanPauseFences = new Map<
+    string,
+    Map<symbol, { sessionId: string; kind: BrowserCheckpointKind | 'operator_takeover' }>
+  >();
+  /**
+   * Issue #183 R2 02: bindings of sessions torn down by an OS-level browser disconnect, kept so
+   * an explicit `markSessionReopened(sessionId)` can atomically re-bind the same session id.
+   * Explicit releases/cleanup delete the entry so a reopen can never resurrect a released session.
+   */
+  interface RecoverableGatewayBinding {
+    identity: string;
+    sessionId: string;
+    claims: BrowserMcpTokenClaims;
+    mode: 'automation' | 'human_login';
+    expiresAtMs?: number;
+    pauseInfo: { pauseRequested: boolean; operatorWaitActive: boolean };
+    runContext: { runId: string; nodeId: string; attempt: number; itemKey?: string };
+  }
+  const recoverableBindings = new Map<string, RecoverableGatewayBinding>();
+  /**
+   * Issue #183 R2 N5: monotonic per-identity transition generation bumped on every park, resume
+   * and close. Async park steps re-check both the current GatewaySession object identity and
+   * this generation after every await, discarding a late park that lost the race to a decision,
+   * hand-back or close.
+   */
+  const sessionTransitionGenerations = new Map<string, number>();
+  /** Per-session mutation lock (claim identity is 1:1 with a session; R1 06). */
+  const sessionMutationStates = new Map<string, { locked: boolean; waiters: Array<() => void> }>();
+  /**
+   * The lock handle currently owned by the running tool of a session. A tool that parks in a
+   * human checkpoint wait releases this handle for the duration of the wait (see
+   * `parkOutsideSessionMutationLock`) and swaps in the re-acquired handle when it resumes.
+   */
+  const sessionMutationHandles = new Map<string, { release: () => void }>();
+  /** Sessions terminated while an async path still references them; cleared when a new session reuses the id. */
+  const closedSessionIds = new Set<string>();
+  /** Monotonic per-identity abort epoch so a queued tool cannot outlive an aborted session (R1 07). */
+  const sessionAbortEpochs = new Map<string, number>();
   /** Per-session approved sensitive actions (from request_sensitive_action). */
   const sensitiveApprovals = new Map<string, Array<{ action: string; keywords: string[] }>>();
   /** Per-session registrable domains already lazily injected. */
@@ -2326,7 +2412,9 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     session.pageCrashed = true;
     session.consecutiveCrashErrors += 1;
     if (session.consecutiveCrashErrors < crashFailThreshold) return undefined;
+    markSessionClosed(identity, session);
     sessions.delete(identity);
+    recoverableBindings.delete(session.sessionId);
     options.clearAuthWallAdjudicatorSession?.(session.sessionId);
     plainEnvByJob.delete(identity);
     for (const [key, pending] of [...pendingInterruptions.entries()]) {
@@ -2430,6 +2518,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     if (existing !== undefined) {
       const handle = await provider.getSession(existing.sessionId);
       if (handle !== null) return existing;
+      markSessionClosed(identity, existing);
       sessions.delete(identity);
       plainEnvByJob.delete(identity);
       options.clearAuthWallAdjudicatorSession?.(existing.sessionId);
@@ -2529,9 +2618,12 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
             .catch(() => undefined);
           throw new Error('browser session creation aborted');
         }
+        const parsedExpiresAtMs = Date.parse(handle.expiresAt);
         const session: GatewaySession = {
           sessionId: handle.sessionId,
           claims,
+          mode: handle.mode,
+          ...(Number.isFinite(parsedExpiresAtMs) ? { expiresAtMs: parsedExpiresAtMs } : {}),
           createdAtMs: Date.now(),
           pauseRequested: false,
           operatorWaitActive: false,
@@ -2539,11 +2631,17 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
           lastCaptures: new Map(),
           keyShots: [],
           consecutiveCrashErrors: 0,
+          toolInFlightCount: 0,
+          waitingToolCount: 0,
           ...(initialTrustCookieDomains.length === 0
             ? {}
             : { trustCookieDomainsApplied: initialTrustCookieDomains }),
         };
         sessions.set(identity, session);
+        // A fresh session reuses the provider id space: it is no longer closed.
+        closedSessionIds.delete(handle.sessionId);
+        // Any recoverable binding of this identity is superseded by the new live session.
+        deleteRecoverableBindingsForJob((bindingClaims) => claimIdentity(bindingClaims) === identity);
         // "即建即见" (Issue #23 WP3): announce the brand-new session so the canvas can open a
         // read-only Live Watch before any checkpoint appears. Best-effort: an observability
         // failure must never fail the step that just got its browser.
@@ -2633,6 +2731,215 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     return undefined;
   }
 
+  function sessionMutationState(identity: string): { locked: boolean; waiters: Array<() => void> } {
+    let state = sessionMutationStates.get(identity);
+    if (state === undefined) {
+      state = { locked: false, waiters: [] };
+      sessionMutationStates.set(identity, state);
+    }
+    return state;
+  }
+
+  function acquireSessionMutation(identity: string): Promise<{ release: () => void }> {
+    const state = sessionMutationState(identity);
+    return new Promise((resolve) => {
+      const grant = (): void => {
+        let released = false;
+        resolve({
+          release: () => {
+            if (released) return;
+            released = true;
+            const next = state.waiters.shift();
+            if (next !== undefined) next();
+            else state.locked = false;
+          },
+        });
+      };
+      if (!state.locked) {
+        state.locked = true;
+        grant();
+      } else {
+        state.waiters.push(grant);
+      }
+    });
+  }
+
+  /** Serialize browser tool calls per session (identity is 1:1 with a GatewaySession). */
+  async function withSessionMutationLock<T>(identity: string, fn: () => Promise<T>): Promise<T> {
+    const handle = await acquireSessionMutation(identity);
+    sessionMutationHandles.set(identity, handle);
+    try {
+      return await fn();
+    } finally {
+      if (sessionMutationHandles.get(identity) === handle) sessionMutationHandles.delete(identity);
+      handle.release();
+    }
+  }
+
+  /**
+   * Run a human checkpoint wait without holding the per-session write lock. A parked tool is not
+   * an executable write: other tool calls must be free to reach the single-flight diagnosis (and
+   * fail fast) instead of queueing behind the pause and each creating a duplicate checkpoint
+   * (Issue #183 regression: concurrent obscured clicks deadlocked for 45s). The lock is
+   * re-acquired before the tool continues, so ordinary writes stay serialized.
+   */
+  async function parkOutsideSessionMutationLock<T>(
+    identity: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const handle = sessionMutationHandles.get(identity);
+    if (handle === undefined) return await fn();
+    sessionMutationHandles.delete(identity);
+    handle.release();
+    try {
+      return await fn();
+    } finally {
+      const reacquired = await acquireSessionMutation(identity);
+      handle.release = reacquired.release;
+      sessionMutationHandles.set(identity, handle);
+    }
+  }
+
+  /** True once a session has been terminated/closed and no newer session reused its id. */
+  function isSessionClosed(sessionId: string): boolean {
+    if (closedSessionIds.has(sessionId)) return true;
+    const session = findSessionBySessionId(sessionId);
+    return session?.closed === true;
+  }
+
+  function transitionGenerationOf(identity: string): number {
+    return sessionTransitionGenerations.get(identity) ?? 0;
+  }
+
+  function bumpTransitionGeneration(identity: string): number {
+    const next = transitionGenerationOf(identity) + 1;
+    sessionTransitionGenerations.set(identity, next);
+    return next;
+  }
+
+  function registerHumanPauseFence(
+    identity: string,
+    sessionId: string,
+    kind: BrowserCheckpointKind | 'operator_takeover',
+  ): symbol {
+    const token = Symbol(kind);
+    let fences = humanPauseFences.get(identity);
+    if (fences === undefined) {
+      fences = new Map();
+      humanPauseFences.set(identity, fences);
+    }
+    fences.set(token, { sessionId, kind });
+    return token;
+  }
+
+  function releaseHumanPauseFence(identity: string, token: symbol): void {
+    const fences = humanPauseFences.get(identity);
+    if (fences === undefined) return;
+    fences.delete(token);
+    if (fences.size === 0) humanPauseFences.delete(identity);
+  }
+
+  function hasActiveHumanPauseFence(identity: string): boolean {
+    const fences = humanPauseFences.get(identity);
+    return fences !== undefined && fences.size > 0;
+  }
+
+  function clearHumanPauseFencesForSession(sessionId: string): void {
+    for (const [identity, fences] of [...humanPauseFences.entries()]) {
+      for (const [token, fence] of [...fences.entries()]) {
+        if (fence.sessionId === sessionId) fences.delete(token);
+      }
+      if (fences.size === 0) humanPauseFences.delete(identity);
+    }
+  }
+
+  /**
+   * True when a parked continuation may still touch its original session: the exact
+   * GatewaySession object (when it existed at wait start) is still current, the id is not
+   * closed, and no replacement session took over the identity.
+   */
+  function isOriginalSessionCurrent(
+    identity: string,
+    original: GatewaySession | undefined,
+    sessionId: string,
+  ): boolean {
+    if (isSessionClosed(sessionId)) return false;
+    const current = sessions.get(identity);
+    if (original !== undefined) return current === original && original.closed !== true;
+    return current === undefined || (current.closed !== true && current.sessionId === sessionId);
+  }
+
+  function deleteRecoverableBindingsForJob(
+    matches: (claims: BrowserMcpTokenClaims) => boolean,
+  ): void {
+    for (const [sessionId, binding] of [...recoverableBindings.entries()]) {
+      if (matches(binding.claims)) recoverableBindings.delete(sessionId);
+    }
+  }
+
+  /** Mark a terminated session closed and bump its identity abort epoch + transition generation. */
+  function markSessionClosed(identity: string, session: GatewaySession): void {
+    session.closed = true;
+    closedSessionIds.add(session.sessionId);
+    sessionAbortEpochs.set(identity, (sessionAbortEpochs.get(identity) ?? 0) + 1);
+    bumpTransitionGeneration(identity);
+    // Closing is terminal for any pending park on this session: queued tools are cancelled by
+    // the abort epoch check and a future identity reuse must never see a stale fence.
+    clearHumanPauseFencesForSession(session.sessionId);
+  }
+
+  /**
+   * Issue #183 R2 02: atomically re-bind the original session id after an OS disconnect reopen.
+   * Only a binding saved by the unexpected-close path can be restored; an explicit release or
+   * cleanup removes it, so a reopen can never resurrect a released session or widen privileges.
+   */
+  function markSessionReopenedImpl(sessionId: string): void {
+    const binding = recoverableBindings.get(sessionId);
+    if (binding === undefined) return;
+    recoverableBindings.delete(sessionId);
+    // Expired provider sessions cannot be reopened; drop the binding instead of reviving it.
+    if (binding.expiresAtMs !== undefined && binding.expiresAtMs <= Date.now()) return;
+    const existing = sessions.get(binding.identity);
+    if (existing !== undefined && existing.sessionId !== sessionId && existing.closed !== true) {
+      // The identity already moved on to a different live session; never clobber it.
+      return;
+    }
+    const restored: GatewaySession = {
+      sessionId,
+      claims: binding.claims,
+      mode: binding.mode,
+      ...(binding.expiresAtMs === undefined ? {} : { expiresAtMs: binding.expiresAtMs }),
+      createdAtMs: Date.now(),
+      pauseRequested: binding.pauseInfo.pauseRequested || binding.pauseInfo.operatorWaitActive,
+      operatorWaitActive: false,
+      pageVersion: 0,
+      lastCaptures: new Map(),
+      keyShots: [],
+      consecutiveCrashErrors: 0,
+      toolInFlightCount: 0,
+      waitingToolCount: 0,
+    };
+    sessions.set(binding.identity, restored);
+    closedSessionIds.delete(sessionId);
+    // Reopen starts with fresh per-session approvals/domain marks (never amplified by recovery).
+    sensitiveApprovals.delete(sessionId);
+    injectedDomains.delete(sessionId);
+    bumpTransitionGeneration(binding.identity);
+  }
+
+  /** Track a tool parked in a human wait so `hasToolInFlight` does not count it as executable. */
+  function enterHumanWait(sessionId: string): () => void {
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return () => undefined;
+    session.waitingToolCount += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      session.waitingToolCount = Math.max(0, session.waitingToolCount - 1);
+    };
+  }
+
   function findSessionForLocalAccess(
     request: LocalAccessRequest,
   ): { sessionId: string; claims: BrowserMcpTokenClaims } | undefined {
@@ -2694,63 +3001,143 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     /** Candidate profile keys when this pause is an `account_selection` (Issue #47 3A). */
     candidateProfileKeys?: readonly string[];
   }): Promise<InterruptionResult> {
+    const sessionId = params.session.sessionId;
     const checkpointId = randomUUID();
     const checkpoint = params.build(checkpointId);
-    await options.onCheckpointWaiting?.(checkpoint);
-    const sessionId = params.session.sessionId;
-    await provider.setSessionStatus(sessionId, 'awaiting_human_login').catch(() => undefined);
     const key = `${sessionId}:${checkpointId}`;
-    const result = await new Promise<InterruptionResult>((resolve) => {
+    // R1 07: never register a wait on a session that is already closed/terminated.
+    if (isSessionClosed(sessionId)) {
+      return {
+        outcome: params.abortOutcome,
+        message: '浏览器会话已关闭，已取消本次等待。',
+      };
+    }
+    const identity = claimIdentity(params.session.claims);
+    const originalSession =
+      sessions.get(identity) === params.session
+        ? (params.session as GatewaySession)
+        : undefined;
+    const epochAtWaitStart = sessionAbortEpochs.get(identity) ?? 0;
+    // R2 06: establish the identity-level human-pause fence synchronously before publishing or
+    // releasing the mutation lock, so concurrent AI tools fail fast instead of sneaking in.
+    const parkGeneration = bumpTransitionGeneration(identity);
+    const fenceToken = registerHumanPauseFence(identity, sessionId, checkpoint.checkpointKind);
+    try {
+      const leaveWait = enterHumanWait(sessionId);
       let settled = false;
       let onAbort: (() => void) | undefined;
-      const finish = (value: InterruptionResult): void => {
-        if (settled) return;
-        settled = true;
-        if (onAbort !== undefined) params.signal?.removeEventListener('abort', onAbort);
-        pendingInterruptions.delete(key);
-        resolve(value);
-      };
-      const notifyResolved = async (): Promise<void> => {
-        if (checkpoint.checkpointKind === 'browser_login') return;
-        try {
-          await options.onCheckpointResolved?.(
-            checkpointId,
-            checkpoint.checkpointKind,
-            params.abortOutcome,
-          );
-        } catch {
-          // The pause is already answered; a notification failure must not fail the tool.
+      let finish!: (value: InterruptionResult) => void;
+      const resultPromise = new Promise<InterruptionResult>((resolve) => {
+        finish = (value: InterruptionResult): void => {
+          if (settled) return;
+          settled = true;
+          // A decision/hand-back advances the transition generation so any late park step that
+          // was awaiting the provider/callback can detect it lost the race and must be discarded.
+          bumpTransitionGeneration(identity);
+          if (onAbort !== undefined) params.signal?.removeEventListener('abort', onAbort);
+          pendingInterruptions.delete(key);
+          leaveWait();
+          resolve(value);
+        };
+        const notifyResolved = async (): Promise<void> => {
+          if (checkpoint.checkpointKind === 'browser_login') return;
+          try {
+            await options.onCheckpointResolved?.(
+              checkpointId,
+              checkpoint.checkpointKind,
+              params.abortOutcome,
+            );
+          } catch {
+            // The pause is already answered; a notification failure must not fail the tool.
+          }
+        };
+        onAbort = () => {
+          if (settled) return;
+          pendingInterruptions.delete(key);
+          void (async () => {
+            await notifyResolved();
+            finish({
+              outcome: params.abortOutcome,
+              message: '导航已结束，已自动取消本次等待。',
+            });
+          })();
+        };
+        // R1 06: register the pending entry synchronously BEFORE publishing the checkpoint, so a
+        // consumer reacting to the event already sees the wait and isInteractiveAllowed is true.
+        pendingInterruptions.set(key, {
+          kind: checkpoint.checkpointKind,
+          checkpointId,
+          sessionId,
+          resolve: finish,
+          ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
+          ...(params.candidateProfileKeys === undefined
+            ? {}
+            : { candidateProfileKeys: params.candidateProfileKeys }),
+        });
+        if (params.signal !== undefined) {
+          if (params.signal.aborted) onAbort();
+          else params.signal.addEventListener('abort', onAbort, { once: true });
         }
-      };
-      onAbort = () => {
-        if (settled) return;
-        pendingInterruptions.delete(key);
-        void (async () => {
-          await notifyResolved();
+        // Post-registration closed check (session may have closed before this call).
+        if (isSessionClosed(sessionId)) {
           finish({
             outcome: params.abortOutcome,
-            message: '导航已结束，已自动取消本次等待。',
+            message: '浏览器会话已关闭，已取消本次等待。',
           });
-        })();
-      };
-      pendingInterruptions.set(key, {
-        kind: checkpoint.checkpointKind,
-        checkpointId,
-        sessionId,
-        resolve: finish,
-        ...(checkpoint.currentUrl === undefined ? {} : { currentUrl: checkpoint.currentUrl }),
-        ...(params.candidateProfileKeys === undefined
-          ? {}
-          : { candidateProfileKeys: params.candidateProfileKeys }),
+        }
       });
-      if (params.signal !== undefined) {
-        if (params.signal.aborted) onAbort();
-        else params.signal.addEventListener('abort', onAbort, { once: true });
+      const parkIsCurrent = (): boolean =>
+        transitionGenerationOf(identity) === parkGeneration &&
+        isOriginalSessionCurrent(identity, originalSession, sessionId);
+      const discardStalePark = (): void => {
+        if (!settled && !parkIsCurrent()) {
+          finish({
+            outcome: params.abortOutcome,
+            message: '浏览器会话状态已变化，已取消本次等待。',
+          });
+        }
+      };
+      // Publish only after the wait is registered; a closed session never publishes.
+      if (!settled && !isSessionClosed(sessionId)) {
+        try {
+          await options.onCheckpointWaiting?.(checkpoint);
+        } catch {
+          // Observability must never break the pause.
+        }
+        discardStalePark();
       }
-    });
-    // A release (operator abort or cleanup) may already have torn the session down.
-    await provider.setSessionStatus(sessionId, 'active').catch(() => undefined);
-    return result;
+      if (!settled && !isSessionClosed(sessionId)) {
+        await provider.setSessionStatus(sessionId, 'awaiting_human_login').catch(() => undefined);
+        discardStalePark();
+      } else if (!settled && isSessionClosed(sessionId)) {
+        finish({
+          outcome: params.abortOutcome,
+          message: '浏览器会话已关闭，已取消本次等待。',
+        });
+      }
+      // The wait is a human pause, not a write: give up the session mutation lock while parked so
+      // concurrent tool calls can reach the single-flight diagnosis and fail fast.
+      const result = await parkOutsideSessionMutationLock(identity, () => resultPromise);
+      // R2 06: the continuation is back under the write lock. Only touch the provider if the
+      // original session object is still current and no abort epoch advanced while parked.
+      const epochNow = sessionAbortEpochs.get(identity) ?? 0;
+      const stillOriginal =
+        epochNow === epochAtWaitStart &&
+        isOriginalSessionCurrent(identity, originalSession, sessionId);
+      if (stillOriginal) {
+        await provider.setSessionStatus(sessionId, 'active').catch(() => undefined);
+      }
+      return result;
+    } finally {
+      releaseHumanPauseFence(identity, fenceToken);
+    }
+  }
+
+  function hasPendingInterruptionForSession(sessionId: string): boolean {
+    for (const entry of pendingInterruptions.values()) {
+      if (entry.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   function pendingLoginEntries(sessionId: string): PendingInterruption[] {
@@ -2817,6 +3204,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (session !== undefined) {
           session.pauseRequested = false;
           session.operatorWaitActive = false;
+          bumpTransitionGeneration(claimIdentity(session.claims));
         }
       }
       return false;
@@ -2856,67 +3244,136 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
    * decision or the job ends/aborts.
    */
   async function awaitOperatorTakeover(session: GatewaySession): Promise<'resumed' | 'stopped'> {
+    // A concurrent parker joins the already-active wait instead of returning null and proceeding
+    // to mutate the page while the operator is using it (Issue #183 R1 06).
+    if (session.operatorWaitActive === true) {
+      return session.operatorWaitPromise ?? 'stopped';
+    }
+    // R1 07: a closed session never parks on a wait.
+    if (session.closed === true || isSessionClosed(session.sessionId)) {
+      return 'stopped';
+    }
     const claims = session.claims;
+    const identity = claimIdentity(claims);
     const checkpointId = randomUUID();
-    session.operatorWaitActive = true;
-    let currentUrl: string | undefined;
+    const parkGeneration = bumpTransitionGeneration(identity);
+    const fenceToken = registerHumanPauseFence(identity, session.sessionId, 'operator_takeover');
     try {
-      currentUrl = await extras.currentUrl?.(session.sessionId);
-    } catch {
-      currentUrl = undefined;
-    }
-    const siteDomain = domainFromUrl(currentUrl);
-    const profileKey = explicitProfileKey(claims);
-    const checkpoint: OperatorTakeoverCheckpoint = {
-      checkpointKind: 'operator_takeover',
-      checkpointId,
-      browserSessionId: session.sessionId,
-      runId: claims.runId,
-      nodeId: claims.nodeId,
-      attempt: claims.attempt,
-      ...checkpointItemKey(claims),
-      reason: '用户请求暂停并接管浏览器，等待人工操作完成',
-      ...(profileKey === undefined ? {} : { profileKey }),
-      ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
-      ...(siteDomain === undefined ? {} : { siteDomain }),
-    };
-    try {
-      await options.onOperatorTakeoverWaiting?.(checkpoint);
-    } catch {
-      // Observability must never break the pause.
-    }
-    await provider.setSessionStatus(session.sessionId, 'awaiting_human_login').catch(() => undefined);
-    const key = `${session.sessionId}:${checkpointId}`;
-    return await new Promise<'resumed' | 'stopped'>((resolve) => {
+      session.operatorWaitActive = true;
+      session.pauseRequested = true;
+      const key = `${session.sessionId}:${checkpointId}`;
+      const leaveWait = enterHumanWait(session.sessionId);
       let settled = false;
+      let resolveWait!: (outcome: 'resumed' | 'stopped') => void;
+      const waitPromise = new Promise<'resumed' | 'stopped'>((resolve) => {
+        resolveWait = resolve;
+      });
+      session.operatorWaitPromise = waitPromise;
       const finish = (outcome: 'resumed' | 'stopped'): void => {
         if (settled) return;
         settled = true;
+        bumpTransitionGeneration(identity);
         pendingInterruptions.delete(key);
         session.operatorWaitActive = false;
         session.pauseRequested = false;
+        if (session.operatorWaitPromise === waitPromise) session.operatorWaitPromise = undefined;
+        leaveWait();
+        if (isSessionClosed(session.sessionId)) {
+          resolveWait(outcome);
+          return;
+        }
         void provider
           .setSessionStatus(session.sessionId, 'active')
           .catch(() => undefined)
-          .finally(() => resolve(outcome));
+          .finally(() => resolveWait(outcome));
       };
-      const pending: PendingInterruption = {
+      const parkIsCurrent = (): boolean =>
+        transitionGenerationOf(identity) === parkGeneration &&
+        sessions.get(identity) === session &&
+        session.closed !== true &&
+        !isSessionClosed(session.sessionId);
+      const discardStalePark = (): void => {
+        if (!settled && !parkIsCurrent()) finish('stopped');
+      };
+      // Register the pending entry synchronously BEFORE publishing the waiting event (R1 06), so
+      // the callback already sees isInteractiveAllowed === true and a resolve decision is not lost.
+      pendingInterruptions.set(key, {
         kind: 'operator_takeover',
         checkpointId,
         sessionId: session.sessionId,
         resolve: (result) => finish(result.outcome === 'resumed' ? 'resumed' : 'stopped'),
-        ...(currentUrl === undefined ? {} : { currentUrl }),
+      });
+      let currentUrl: string | undefined;
+      try {
+        currentUrl = await extras.currentUrl?.(session.sessionId);
+      } catch {
+        currentUrl = undefined;
+      }
+      discardStalePark();
+      const pendingEntry = pendingInterruptions.get(key);
+      if (pendingEntry !== undefined && currentUrl !== undefined) {
+        pendingEntry.currentUrl = currentUrl;
+      }
+      const siteDomain = domainFromUrl(currentUrl);
+      const profileKey = explicitProfileKey(claims);
+      const checkpoint: OperatorTakeoverCheckpoint = {
+        checkpointKind: 'operator_takeover',
+        checkpointId,
+        browserSessionId: session.sessionId,
+        runId: claims.runId,
+        nodeId: claims.nodeId,
+        attempt: claims.attempt,
+        ...checkpointItemKey(claims),
+        reason: '用户请求暂停并接管浏览器，等待人工操作完成',
+        ...(profileKey === undefined ? {} : { profileKey }),
+        ...(currentUrl === undefined || currentUrl === '' ? {} : { currentUrl }),
+        ...(siteDomain === undefined ? {} : { siteDomain }),
       };
-      pendingInterruptions.set(key, pending);
-    });
+      if (!settled && !isSessionClosed(session.sessionId)) {
+        try {
+          await options.onOperatorTakeoverWaiting?.(checkpoint);
+        } catch {
+          // Observability must never break the pause.
+        }
+        discardStalePark();
+        if (!settled && !isSessionClosed(session.sessionId)) {
+          await provider
+            .setSessionStatus(session.sessionId, 'awaiting_human_login')
+            .catch(() => undefined);
+          discardStalePark();
+          // A decision taken while the awaiting-status write was in flight must not be
+          // overwritten by that late park write; re-assert active on the same live object.
+          if (
+            settled &&
+            sessions.get(identity) === session &&
+            !session.closed &&
+            !isSessionClosed(session.sessionId)
+          ) {
+            await provider.setSessionStatus(session.sessionId, 'active').catch(() => undefined);
+          }
+        }
+      }
+      if (!settled && isSessionClosed(session.sessionId)) {
+        finish('stopped');
+      }
+      return await waitPromise;
+    } finally {
+      releaseHumanPauseFence(identity, fenceToken);
+    }
   }
 
   async function parkForOperatorTakeover(
     claims: BrowserMcpTokenClaims,
   ): Promise<'resumed' | 'stopped' | null> {
     const session = sessions.get(claimIdentity(claims));
-    if (session === undefined || session.pauseRequested !== true) return null;
-    if (session.operatorWaitActive) return null;
+    if (session === undefined || session.closed === true) return null;
+    // An active wait must never let a second tool bypass the pause and mutate the page (R1 06).
+    if (session.operatorWaitActive === true) {
+      return session.operatorWaitPromise !== undefined
+        ? await session.operatorWaitPromise
+        : 'stopped';
+    }
+    if (session.pauseRequested !== true) return null;
     return await awaitOperatorTakeover(session);
   }
 
@@ -2931,6 +3388,76 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     const session = findSessionBySessionId(sessionId);
     if (session === undefined) return;
     extras.noteUserActivity?.(session.sessionId);
+  }
+
+  function isInteractiveAllowedImpl(sessionId: string): boolean {
+    // Issue #183 R2 05: strict fail-closed. Unknown/untracked sessions, closed sessions, and a
+    // session whose wait was already decided/handed back all return false. Only a tracked
+    // human_login session or a tracked session with a live pending/operator wait is exempt.
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return false;
+    if (session.closed === true || isSessionClosed(sessionId)) return false;
+    if (session.mode === 'human_login') return true;
+    if (session.operatorWaitActive === true && session.operatorWaitPromise !== undefined) {
+      return true;
+    }
+    for (const pending of pendingInterruptions.values()) {
+      if (pending.sessionId !== sessionId) continue;
+      if (
+        pending.kind === 'operator_takeover' ||
+        pending.kind === 'browser_login' ||
+        pending.kind === 'challenge' ||
+        pending.kind === 'account_selection' ||
+        pending.kind === 'local_network_access' ||
+        pending.kind === 'sensitive_action'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasToolInFlightImpl(sessionId: string): boolean {
+    const session = findSessionBySessionId(sessionId);
+    if (session === undefined) return false;
+    // A tool parked in a human wait is not an executable in-flight write (R1 06).
+    return session.toolInFlightCount > session.waitingToolCount;
+  }
+
+  function abortSessionInterruptionsImpl(sessionId: string, reason: string): void {
+    closedSessionIds.add(sessionId);
+    for (const [identity, session] of [...sessions.entries()]) {
+      if (session.sessionId !== sessionId) continue;
+      // R2 02: this is the unexpected OS-close/crash path (not an explicit release), so keep a
+      // recoverable binding for a subsequent explicit reopen of the same session id.
+      recoverableBindings.set(sessionId, {
+        identity,
+        sessionId,
+        claims: session.claims,
+        mode: session.mode,
+        ...(session.expiresAtMs === undefined ? {} : { expiresAtMs: session.expiresAtMs }),
+        pauseInfo: {
+          pauseRequested: session.pauseRequested || session.operatorWaitActive,
+          operatorWaitActive: session.operatorWaitActive,
+        },
+        runContext: {
+          runId: session.claims.runId,
+          nodeId: session.claims.nodeId,
+          attempt: session.claims.attempt,
+          ...(session.claims.itemKey === undefined ? {} : { itemKey: session.claims.itemKey }),
+        },
+      });
+      markSessionClosed(identity, session);
+      sessions.delete(identity);
+      plainEnvByJob.delete(identity);
+    }
+    for (const [key, pending] of [...pendingInterruptions.entries()]) {
+      if (pending.sessionId !== sessionId) continue;
+      pendingInterruptions.delete(key);
+      pending.resolve({ outcome: 'suspended_for_later', message: reason });
+    }
+    sensitiveApprovals.delete(sessionId);
+    injectedDomains.delete(sessionId);
   }
 
   function markChallengeWatchImpl(
@@ -3241,7 +3768,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         `当前浏览器提供方不支持注入所选网站账号 ${profileKey} 的登录态，已中止本次导航。`,
       );
     }
-    await extras.injectState(session.sessionId, loaded.state, { targetUrl: url });
+    await extras.injectState(session.sessionId, loaded.state, {
+      targetUrl: url,
+      preserveRootContext: true,
+    });
     bumpPageVersion(session);
   }
 
@@ -3334,7 +3864,10 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
     if (resolved === null) return;
     try {
-      await extras.injectState(session.sessionId, resolved.state, { targetUrl: url });
+      await extras.injectState(session.sessionId, resolved.state, {
+        targetUrl: url,
+        preserveRootContext: true,
+      });
       // Injecting a remembered site session may change the visible page state.
       bumpPageVersion(session);
     } catch {
@@ -3371,7 +3904,45 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     }
   }
 
+  /**
+   * Per-session write serialization (Issue #183 R1 06): two mutable browser tool calls for the
+   * same session never overlap; a call queued behind a session that gets aborted is cancelled
+   * instead of recreating a session and running against a closed page (R1 07).
+   */
   async function executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    claims: BrowserMcpTokenClaims,
+    toolCallId?: string,
+  ): Promise<Record<string, unknown>> {
+    const identity = claimIdentity(claims);
+    const epochAtStart = sessionAbortEpochs.get(identity) ?? 0;
+    return await withSessionMutationLock(identity, async () => {
+      const epochNow = sessionAbortEpochs.get(identity) ?? 0;
+      if (epochNow !== epochAtStart) {
+        return toolResult({
+          status: 'suspended_for_later',
+          message: '浏览器会话已关闭，本次工具调用已取消。',
+        });
+      }
+      // R2 06: the human-pause fence is independent of the write lock; a second tool arriving
+      // while a wait is parked fails fast here, before ensureSession/provider.* can run.
+      if (hasActiveHumanPauseFence(identity)) {
+        return toolResult(
+          {
+            status: 'human_wait_active',
+            reason: 'human_wait_active',
+            message:
+              '当前浏览器会话正在等待人工操作，已拒绝并发的工具调用；请等待人工处理完成后再重试。',
+          },
+          true,
+        );
+      }
+      return await executeToolBody(name, args, claims, toolCallId);
+    });
+  }
+
+  async function executeToolBody(
     name: string,
     args: Record<string, unknown>,
     claims: BrowserMcpTokenClaims,
@@ -3416,7 +3987,16 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         endDetail = '人工接管已停止';
         return toolResult({ status: 'operator_takeover_stopped', message: '人工接管已结束并停止了该步骤。' });
       }
-      const rawResult = await runTool(name, args, claims);
+      const inflightSession = sessions.get(claimIdentity(claims));
+      if (inflightSession !== undefined) inflightSession.toolInFlightCount += 1;
+      let rawResult: Record<string, unknown>;
+      try {
+        rawResult = await runTool(name, args, claims);
+      } finally {
+        if (inflightSession !== undefined) {
+          inflightSession.toolInFlightCount = Math.max(0, inflightSession.toolInFlightCount - 1);
+        }
+      }
       const result = scrubToolResultValue(rawResult, claims.runId) as Record<string, unknown>;
       // Capture the landed page URL from a navigation result so the `end` event can carry
       // `currentUrl` and the Live Watch top bar tracks the real page (P1-3).
@@ -4216,29 +4796,40 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       ) {
         bumpPageVersion(session);
       }
-      const decision: 'challenge_solved_trust' | 'challenge_solved_once' | 'stopped' =
-        result.outcome === 'challenge_solved_trust'
-          ? 'challenge_solved_trust'
-          : result.outcome === 'stopped' || result.outcome === 'aborted'
-            ? 'stopped'
-            : 'challenge_solved_once';
       session.lastAuthWallCheckAtMs = undefined;
       session.lastAuthWallCheckKey = undefined;
-      if (decision === 'challenge_solved_trust') {
-        session.deviceTrustPersisted = true;
-      } else {
-        session.suppressDeviceTrustExport = true;
-      }
-      try {
-        await options.onChallengeResolution?.({
-          sessionId: session.sessionId,
-          method: 'human',
-          decision,
-          trustSaved: decision === 'challenge_solved_trust',
-          ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
-        });
-      } catch {
-        // Observability must never break the resume.
+      // R1 07: a suspended/terminated challenge wait (page/session closed, navigation aborted) is
+      // NOT a human resolution and must never be reported as `challenge_solved_once` telemetry.
+      const challengeOutcome = result.outcome;
+      const challengeResolved =
+        challengeOutcome === 'challenge_solved_trust' ||
+        challengeOutcome === 'challenge_solved_once' ||
+        challengeOutcome === 'resumed' ||
+        challengeOutcome === 'stopped' ||
+        challengeOutcome === 'aborted';
+      if (challengeResolved) {
+        const decision: 'challenge_solved_trust' | 'challenge_solved_once' | 'stopped' =
+          challengeOutcome === 'challenge_solved_trust'
+            ? 'challenge_solved_trust'
+            : challengeOutcome === 'stopped' || challengeOutcome === 'aborted'
+              ? 'stopped'
+              : 'challenge_solved_once';
+        if (decision === 'challenge_solved_trust') {
+          session.deviceTrustPersisted = true;
+        } else {
+          session.suppressDeviceTrustExport = true;
+        }
+        try {
+          await options.onChallengeResolution?.({
+            sessionId: session.sessionId,
+            method: 'human',
+            decision,
+            trustSaved: decision === 'challenge_solved_trust',
+            ...(authWall.vendor === undefined ? {} : { vendor: authWall.vendor }),
+          });
+        } catch {
+          // Observability must never break the resume.
+        }
       }
       return {
         kind: 'paused',
@@ -4705,8 +5296,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     } = {},
   ): Promise<AuthWallFlow> {
     // P1-2: a session runs at most one block diagnosis/park at a time, so concurrent tool
-    // calls cannot both pass the per-candidate cap or publish duplicate checkpoints.
+    // calls cannot both pass the per-candidate cap or publish duplicate checkpoints. A wait
+    // that is already parked (e.g. a browser_login checkpoint) also suppresses a second park:
+    // the duplicate call should fail its action fast rather than queue another human wait.
     if (session.authWallDiagnosisInFlight === true) return { kind: 'none' };
+    if (hasPendingInterruptionForSession(session.sessionId)) return { kind: 'none' };
     session.authWallDiagnosisInFlight = true;
     try {
       return await diagnoseAuthWallOnBlockImpl(session, claims, trigger, detail);
@@ -5942,6 +6536,22 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       recordUserInputImpl(sessionId);
     },
 
+    isInteractiveAllowed(sessionId: string) {
+      return isInteractiveAllowedImpl(sessionId);
+    },
+
+    hasToolInFlight(sessionId: string) {
+      return hasToolInFlightImpl(sessionId);
+    },
+
+    abortSessionInterruptions(sessionId: string, reason: string) {
+      abortSessionInterruptionsImpl(sessionId, reason);
+    },
+
+    markSessionReopened(sessionId: string) {
+      markSessionReopenedImpl(sessionId);
+    },
+
     markChallengeWatch(sessionId: string, watch: 'normal' | 'aggressive' = 'aggressive') {
       return markChallengeWatchImpl(sessionId, watch);
     },
@@ -5974,6 +6584,11 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         if (!matchesJob(entry.claims, true)) continue;
         plainEnvByJob.delete(identity);
       }
+      // R2 02: an explicit release invalidates any recoverable OS-close binding of the job too,
+      // so a later markSessionReopened cannot resurrect the released session.
+      deleteRecoverableBindingsForJob((bindingClaims) =>
+        matchesJob(bindingClaims, itemKey !== undefined),
+      );
       // A create still waiting in the concurrency queue for this job must stop instead of
       // starting a container after the job has already ended.
       for (const [identity, controller] of [...creatingAborts.entries()]) {
@@ -5988,6 +6603,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
         // they derive the attempt from an event log that can lag the live job, and leaking a
         // container is worse than a permissive match.
         if (!matchesJob(session.claims, itemKey !== undefined)) continue;
+        markSessionClosed(identity, session);
         sessions.delete(identity);
         options.clearAuthWallAdjudicatorSession?.(session.sessionId);
         plainEnvByJob.delete(identity);
@@ -6062,6 +6678,7 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
     },
 
     async cleanup() {
+      for (const [identity, session] of [...sessions.entries()]) markSessionClosed(identity, session);
       for (const pending of pendingInterruptions.values()) {
         pending.resolve({
           outcome: 'suspended_for_later',
@@ -6079,6 +6696,8 @@ export function createBrowserMcpGateway(options: BrowserMcpGatewayOptions): Brow
       plainEnvByJob.clear();
       sensitiveApprovals.clear();
       injectedDomains.clear();
+      recoverableBindings.clear();
+      humanPauseFences.clear();
     },
   };
 }

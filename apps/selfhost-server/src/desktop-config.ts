@@ -62,6 +62,11 @@ export interface DesktopConfigOptions {
   browserLimits?: Partial<BrowserLimits>;
   browserNetwork?: string;
   browserMode?: 'headless' | 'headful';
+  /** Issue #183: local (no-Docker) browser selection. */
+  browserExecutablePath?: string;
+  preferBrowser?: 'chrome' | 'msedge' | 'auto';
+  browserAutoDownload?: boolean;
+  browserCftVersion?: string;
   browserScreen?: { width: number; height: number };
   browserLocale?: string;
   browserTimezone?: string;
@@ -215,6 +220,16 @@ export async function createDesktopConfig(
     // opt into Docker explicitly. Wave 1 swaps in the local sandbox/browser factories instead.
     dockerSocketPath: options.dockerSocketPath ?? join(dataDir, 'docker.sock'),
     browserImage: options.browserImage ?? 'secondloop-browser-image:dev',
+    ...(options.browserExecutablePath === undefined
+      ? {}
+      : { browserExecutablePath: resolve(options.browserExecutablePath) }),
+    ...(options.preferBrowser === undefined ? {} : { preferBrowser: options.preferBrowser }),
+    ...(options.browserAutoDownload === undefined
+      ? {}
+      : { browserAutoDownload: options.browserAutoDownload }),
+    ...(options.browserCftVersion === undefined
+      ? {}
+      : { browserCftVersion: options.browserCftVersion }),
     browserMaxConcurrency,
     browserLimits: {
       memoryMb: options.browserLimits?.memoryMb ?? 2048,

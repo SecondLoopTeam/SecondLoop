@@ -197,6 +197,15 @@ export interface ServerConfig extends SelfhostConfig {
   dockerSocketPath: string;
   /** Browser runtime image tag (built from apps/browser-image). */
   browserImage: string;
+  /**
+   * Issue #183: desktop local browser (no Docker). When `modules.browser.adapter === 'local'`
+   * these select the system browser; an unavailable/too-old browser offers a CfT download
+   * rather than silently downloading it (`browserAutoDownload` defaults to false).
+   */
+  browserExecutablePath?: string;
+  preferBrowser?: 'chrome' | 'msedge' | 'auto';
+  browserAutoDownload?: boolean;
+  browserCftVersion?: string;
   /** Global concurrent browser-session ceiling (1..8). */
   browserMaxConcurrency: number;
   /** Browser container resource limits (env-configurable; defaults unchanged). */

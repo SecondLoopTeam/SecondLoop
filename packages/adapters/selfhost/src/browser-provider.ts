@@ -36,6 +36,10 @@ import type {
   BrowserSnapshotCard as CoreBrowserSnapshotCard,
   CreateBrowserSessionParams,
   DeviceProfileParams,
+  BrowserWindowLifecycleState,
+  BrowserWindowState,
+  DesktopBrowserWindowPort,
+  ShowBrowserWindowOptions,
   IssueLiveViewTicketParams,
   ProxyEgressSelection,
   ProxyRuleView,
@@ -51,7 +55,7 @@ import {
 } from '@secondloop/core';
 import type { RepositoryDb } from '@secondloop/db';
 import { browserSessions } from '@secondloop/db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, and, gt, sql } from 'drizzle-orm';
 import type { DockerEngine, ContainerSpec } from './docker.js';
 import {
   createLocalAccessController,
@@ -85,8 +89,15 @@ import {
 import { routingForSession, type EgressRelay, type EgressSessionPolicy } from './egress-relay.js';
 import {
   createLiveViewTicketAuthority,
+  createSessionStallMonitor,
+  createCdpStallProbe,
+  type CdpProbeSender,
+  type FrameStallState,
+  type LiveViewFrameHealth,
   type LiveViewTicketAuthority,
   type LiveViewTicketClaims,
+  type SessionStallMonitor,
+  type StallWindowState,
 } from './browser-live-view.js';
 import {
   accumulateFrameOffsets,
@@ -316,8 +327,48 @@ export function buildRemoteDnsFor(
   };
 }
 
-export type BrowserWaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+/**
+ * Issue #183 R1/R2 14: reject a frozen egress policy the local seam cannot honour BEFORE launch.
+ *
+ * A local Chromium runs on the host network with no in-container relay, so it cannot route
+ * through a node/pool proxy, resolve DNS at a remote proxy, or apply workspace per-site proxy
+ * rules. Silently ignoring those and connecting direct would leak the host's real egress IP.
+ * Pure `direct` with no remote DNS / no unsupported rules stays fully usable.
+ */
+export function assertLocalEgressSupported(
+  egress: CreateBrowserSessionParams['egress'],
+): void {
+  if (egress === undefined) return;
+  if (egress.kind !== 'direct') {
+    throw new Error(
+      '本机（local）浏览器不支持冻结的代理出口策略（node/pool）；请改用 docker 适配器或设置 direct 出口后重试',
+    );
+  }
+  const snapshot = egress as {
+    kind?: string;
+    remoteDns?: boolean;
+    mode?: string;
+    rules?: readonly unknown[];
+    ruleSetVersion?: string;
+  };
+  if (egress.remoteDns === true) {
+    throw new Error(
+      '本机（local）浏览器不支持远程 DNS 解析的代理出口策略；请改用 docker 适配器或保持 direct 直连后重试',
+    );
+  }
+  if (snapshot.mode === 'relay') {
+    throw new Error(
+      '本机（local）浏览器不支持按站点规则分流的代理出口（relay）；请改用 docker 适配器或保持 direct 直连后重试',
+    );
+  }
+  if (Array.isArray(snapshot.rules) && snapshot.rules.length > 0) {
+    throw new Error(
+      '本机（local）浏览器不支持工作区代理/站点出口规则；请改用 docker 适配器或清空站点规则后重试',
+    );
+  }
+}
 
+export type BrowserWaitUntil = 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
 export interface BrowserTabInfo {
   tabId: string;
   url: string;
@@ -642,10 +693,130 @@ export async function resolveBrowserRuntimeModeForSession(
   return resolveBrowserRuntimeMode(mode);
 }
 
+/**
+ * Local (no-Docker) browser launch request (Issue #183).
+ *
+ * The seam lets the existing provider reuse every non-Docker concern — the 19 MCP tools,
+ * Auth-Wall L1-L3b, the concurrency pool, encrypted `storageState`, the Live View bridge and
+ * the route/egress guard — while a desktop launch supplies a real, isolated, headed local
+ * Chromium/Chrome/Edge instead of a container. The Docker path is untouched when this is
+ * absent, so `#187`'s existing container tests keep their byte-for-byte behaviour.
+ */
+export interface LocalBrowserLaunchRequest {
+  sessionId: string;
+  workspaceId: string;
+  ownerActorId: string;
+  viewport: { width: number; height: number };
+  initialState?: SerializedBrowserState;
+  allowedDomains: readonly string[];
+  deviceProfile?: DeviceProfileParams;
+  initialUrl?: string;
+  /**
+   * Issue #183 R3 09: resolver for the page the provider considers the operator's foreground page.
+   * The window controller asks this when every physical page reads hidden (e.g. just after a
+   * minimize), so `show`/`bringToFront` returns to the tab the human left in front — not the
+   * initial first tab.
+   */
+  getActivePage?: () => Page | null | undefined;
+  /** Issue #183 R3 09: notified when the controller observes a new real foreground page. */
+  onActivePageChange?: (page: Page) => void;
+}
+
+export interface LocalBrowserLaunchResult {
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  /** Opaque reference persisted as `providerSessionRef` (e.g. the isolated user-data dir). */
+  providerSessionRef: string;
+  /**
+   * Optional per-session window controller implementing the desktop window contract. R4-A also
+   * hangs `ensureMinimized()` on this controller (Issue #183 R3 12), so the provider confirms the
+   * first-navigation minimize through the same object it drives show/hide on.
+   */
+  window?:
+    | (DesktopBrowserWindowPort & {
+        ensureMinimized?: () => Promise<BrowserWindowState> | BrowserWindowState;
+      })
+    | undefined;
+  /** Optional top-level minimize confirmation (Issue #183 R3 12; tolerated alongside `window`). */
+  ensureMinimized?: () => Promise<BrowserWindowState> | BrowserWindowState;
+  /** Best-effort teardown: close the browser and delete the isolated user-data dir. */
+  cleanup(): Promise<void>;
+}
+
+export interface LocalBrowserLauncherSeam {
+  launch(request: LocalBrowserLaunchRequest): Promise<LocalBrowserLaunchResult>;
+  /**
+   * Reclaim orphaned local user-data directories left by a crash (Issue #183 R1 01). When present
+   * the provider's `reapOrphans()` MUST delegate here and never enumerate Docker containers.
+   */
+  reapOrphans?(): Promise<number>;
+}
+
 export interface SelfhostBrowserProviderOptions {
   docker: DockerEngine;
   /** Browser image tag, e.g. `secondloop-browser-image:dev`. */
   image: string;
+  /**
+   * Optional local (no-Docker) browser launcher (Issue #183). When present, `createSession`
+   * launches a real headed local Chromium/Chrome/Edge instead of a Docker container. The
+   * container-specific egress relay and container teardown paths are skipped; the route guard,
+   * tools, auth-wall, encrypted state and Live View are reused unchanged.
+   */
+  localLauncher?: LocalBrowserLauncherSeam;
+  /**
+   * Called when a local browser session's window/connection ends unexpectedly (OS close, browser
+   * crash). The provider has already persisted `closed`/released the slot and notified
+   * `onSessionReleased`; this lets the server layer publish `browser_window_state { closed }` and
+   * resolve any pending interruption/takeover promise. Best-effort; never throws.
+   */
+  onUnexpectedSessionClose?: (sessionId: string, reason: string) => void | Promise<void>;
+  /**
+   * Called whenever a desktop local browser window's lifecycle changes (show/hide/reopen/OS
+   * close). The server layer publishes it as the run-scoped `browser_window_state` event; a
+   * settings-page session (`runId === null`) has no run SSE and is simply skipped there.
+   */
+  onWindowStateChanged?: (info: {
+    sessionId: string;
+    state: BrowserWindowLifecycleState;
+    available: boolean;
+    visible: boolean;
+    platform?: string;
+    reason?: string;
+    frameStalled?: boolean;
+    stalledSinceMs?: number;
+  }) => void | Promise<void>;
+  /**
+   * Issue #183 R2 02: incremental encrypted snapshot sink for a local session. Wired by the
+   * server to the existing `browser-profile-store` (gzip + AES-256-GCM + AAD + state_version
+   * CAS). Called at human-wait entry, after a key navigation, before hand-back, and best-effort
+   * on disconnect. When absent, snapshots are simply not persisted (Docker path unchanged).
+   */
+  saveLocalSessionSnapshot?: (params: {
+    workspaceId: string;
+    ownerActorId: string;
+    sessionId: string;
+    profileId?: string;
+    profileKey?: string;
+    state: SerializedBrowserState;
+    expiresAt?: string;
+    /** Issue #183 R4 N3: the reopen generation captured before the export started. */
+    expectedGeneration?: number;
+  }) => Promise<void>;
+  /** Load the encrypted snapshot for a local session (explicit profile, else session temp key). */
+  loadLocalSessionSnapshot?: (params: {
+    workspaceId: string;
+    ownerActorId: string;
+    sessionId: string;
+    profileId?: string;
+    profileKey?: string;
+  }) => Promise<SerializedBrowserState | null>;
+  /** Delete the session-private temporary snapshot (anonymous sessions only, on explicit release). */
+  deleteLocalSessionSnapshot?: (params: {
+    workspaceId: string;
+    ownerActorId: string;
+    sessionId: string;
+  }) => Promise<void>;
   /**
    * Browser presentation mode (Issue #57 M2): `headless` runs Chrome with `--headless=new`,
    * `headful` presents the window on the image's Xvfb display. A resolver is invoked once per
@@ -800,6 +971,49 @@ export interface SuspendedBrowserSession {
   currentUrl?: string;
 }
 
+/**
+ * Issue #183 R2 02: the DB-backed state of a *closed* local session, used by the window routes to
+ * decide whether an OS-closed window can be reopened under the same `sessionId`.
+ */
+export interface RecoverableSessionRecord {
+  sessionId: string;
+  workspaceId: string;
+  ownerActorId: string;
+  mode: BrowserSessionMode;
+  status: string;
+  profileId?: string;
+  runContext?: { runId: string; nodeId: string; attempt: number; itemKey?: string };
+  allowedDomains: string[];
+  closeReason?: string;
+  lastUrl?: string;
+  /** Issue #183 R2 N4: the persisted reopen generation to bump from, so it never resets to 1. */
+  reopenGeneration?: number;
+  expiresAt: string;
+  /** True only for a closed local session closed by the OS/browser (not an explicit release). */
+  recoverable: boolean;
+}
+
+/**
+ * Issue #183 R2 10: a session's live position in the shared concurrency queue.
+ * `waitingAhead` is the number of not-yet-settled waiters ahead of it (0 = next in line);
+ * `queuePosition` is that count plus one (1-based). A priority resume waiter is placed before
+ * every normal waiter, so a resumed session never reports a position behind an ordinary one.
+ */
+export interface BrowserQueueInfo {
+  queued: boolean;
+  waitingAhead: number;
+  queuePosition: number;
+}
+
+/** Result of the non-blocking resume path: either already active, or queued with a `ready`. */
+export type ResumeSessionQueueResult =
+  | { status: 'resumed' }
+  | { status: 'cancelled' }
+  | { status: 'queued'; waitingAhead: number; queuePosition: number; ready: Promise<void> };
+
+/** Internal prefix for an anonymous local session's temporary encrypted snapshot profile. */
+export const LOCAL_SESSION_TEMP_PROFILE_PREFIX = '__session_tmp__:';
+
 interface SessionRecord {
   handle: BrowserSessionHandle;
   containerId: string;
@@ -818,6 +1032,68 @@ interface SessionRecord {
   /** Set while the session is parked in `awaiting_human_login` (suspended-takeover queue). */
   suspendedAtMs?: number;
   closing: boolean;
+  /**
+   * Issue #183 R2 07: the single, synchronously-claimed teardown promise for this record.
+   * `context.close`, `browser.disconnected`, an initial-navigation failure and an explicit
+   * `releaseInternal` all funnel through the same promise (keyed by object identity), so a
+   * double signal produces exactly one `onUnexpectedSessionClose`, one `closed` SSE and one
+   * slot release.
+   */
+  teardownPromise: Promise<void> | null;
+  /**
+   * Issue #183 R2 N5: monotonic per-record transition generation. Every park / resume / close
+   * bumps it synchronously; an async snapshot or tab resync re-checks it before writing so a
+   * slow earlier transition can never overwrite a newer one (e.g. a late park clobbering a
+   * fresh resume, or a late resume re-activating a closed session).
+   */
+  transitionGeneration: number;
+  /**
+   * Issue #183 R2 09: the last page the operator/agent genuinely had in front (a real
+   * `visibilityState === 'visible'` document or an explicit `switchTab`). On resume, when
+   * every page reads `hidden` (e.g. because the window was minimized), the active page is
+   * rediscovered from this instead of blindly taking the last-created tab.
+   */
+  lastForegroundPage?: Page;
+  /** Issue #183 R2 02: authorization generation (bumped on reopen; invalidates old tickets). */
+  sessionGeneration: number;
+  /**
+   * Local (no-Docker) teardown hook (Issue #183). Present only for a session launched through
+   * the local browser seam; `releaseInternal` calls this instead of the Docker stop/remove path.
+   */
+  localCleanup?: () => Promise<void>;
+  /**
+   * Issue #183 R4 02: an explicit release reason observed while an OS-disconnect teardown was
+   * already in flight (whose own reason would otherwise stay `user_closed`/recoverable). After the
+   * current teardown settles the DB row is conditionally terminalized to this reason and the
+   * session-private snapshot is deleted — a second explicit release must never be dropped.
+   */
+  explicitReleaseReason?: string;
+  /**
+   * Issue #183 R4-01: detach this record's `browser.disconnected` / `context.close` listeners.
+   * Called on teardown so a LATE event from this (already-dead) browser/context can never be
+   * mistaken for the live record that now shares the same session id (after a reopen).
+   */
+  detachGoneListeners?: () => void;
+  /** Per-session desktop window controller for a local session (Issue #183). */
+  windowController?: DesktopBrowserWindowPort;
+  /** Issue #183 R1 08: per-session Live View frame/stall monitor, created lazily. */
+  stallMonitor?: SessionStallMonitor;
+  /** Cached window lifecycle state the stall detector reasons about (kept in sync on show/hide/close). */
+  stallWindowState?: StallWindowState;
+  /** Persistent CDP session used only by the stall probe; recreated when the active page changes. */
+  stallProbeSession?: CDPSession;
+  stallProbePage?: Page;
+  /**
+   * Issue #183 R3 08: low-frequency timer that re-reads the REAL window state while a viewer is
+   * attached, so an OS manual minimize/restore (invisible to show/hide) reaches the stall monitor
+   * even when no GET ever arrives, and a restored window is never permanently suppressed.
+   */
+  windowStatePoll?: ReturnType<typeof setInterval>;
+  /**
+   * Issue #183 R3 12: the launcher's `ensureMinimized()` confirmation hook (top-level property),
+   * tolerated alongside the same method on `windowController`.
+   */
+  localEnsureMinimized?: () => Promise<BrowserWindowState> | BrowserWindowState;
   runContext?: CreateBrowserSessionParams['runContext'];
   /**
    * The device profile the context was created with, kept so a context re-created by
@@ -3297,6 +3573,40 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   /** Trusted-layer escape hatch: the live Playwright context for a session. */
   contextFor(sessionId: string): Promise<BrowserContext | null>;
   /**
+   * Issue #183: desktop local browser window control. Optional so Docker/headless fakes stay
+   * valid; the window routes return `{ available:false, state:'unavailable' }` when absent.
+   */
+  getWindowState?(sessionId: string): Promise<BrowserWindowState>;
+  showWindow?(sessionId: string, options?: ShowBrowserWindowOptions): Promise<BrowserWindowState>;
+  hideWindow?(sessionId: string): Promise<BrowserWindowState>;
+  /** Re-instantiate a local browser for an existing (closed) session id and re-hydrate state. */
+  reopenWindow?(sessionId: string, options?: ShowBrowserWindowOptions): Promise<BrowserWindowState>;
+  /**
+   * Issue #183 R2 02: the DB-backed state of a closed local session for the window routes'
+   * reopen path. Returns null for an unknown/foreign/non-local row (routes then 404/403).
+   */
+  getRecoverableSessionRecord?(sessionId: string): Promise<RecoverableSessionRecord | null>;
+  /**
+   * Issue #183 R2 02: rebuild a closed local session under the SAME `sessionId`, restoring the
+   * encrypted snapshot, re-acquiring a slot, bumping the ticket generation and clearing
+   * `closed_at`. Serialized per session id; fully rolls back on failure.
+   */
+  reopenLocalSession?(
+    sessionId: string,
+    auth: { workspaceId: string; ownerActorId: string; focus?: boolean },
+  ): Promise<{ window: BrowserWindowState; ticket?: BrowserLiveViewTicket }>;
+  /**
+   * Issue #183 R3 02: owner-verified release that also works with NO in-memory record. A known DB
+   * local `closed` row is transitioned from `user_closed` to the given terminal reason and its
+   * private snapshot deleted, so an explicit release is never reopenable. Returns true when a row
+   * was changed. Routes should prefer this over `releaseSession` when releasing a possibly-closed
+   * session.
+   */
+  releaseClosedLocalSession?(
+    sessionId: string,
+    params: { workspaceId: string; ownerActorId: string; reason: string },
+  ): Promise<boolean>;
+  /**
    * Verify + atomically consume a one-time Live View ticket, bound to this session *and* to
    * its owner. Passing the session id is what stops a read-only ticket minted for session A
    * from driving session B.
@@ -3315,6 +3625,35 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
    * a slot (waiting in queue if necessary) so the session resumes in place.
    */
   setSessionStatus(sessionId: string, status: BrowserSessionStatus): Promise<void>;
+  /**
+   * Issue #183 R2 10: the session's live position in the shared concurrency queue, or null when
+   * it is not queued. A queued resume reports `queuePosition`/`waitingAhead` here.
+   */
+  getQueueInfo?(sessionId: string): BrowserQueueInfo | null;
+  /**
+   * Issue #183 R2 10: non-blocking hand-back. Returns `{status:'resumed'}` when a slot was free
+   * (session now active), or `{status:'queued', waitingAhead, queuePosition, ready}` when the pool
+   * is full; `ready` resolves only once the session actually becomes active again.
+   */
+  resumeSessionWithQueueStatus?(sessionId: string): Promise<ResumeSessionQueueResult>;
+  /**
+   * Issue #183 R1 08: the session's Live View frame/stall monitor, created lazily. The WS layer
+   * passes it into `createLiveViewBridge` so frames feed one shared detector per session.
+   */
+  getSessionStallMonitor?(sessionId: string): SessionStallMonitor | null;
+  /**
+   * Issue #183 R1 08: real runtime telemetry for `GET /window` (frame health, active URL, tab
+   * count, live queue position). Null when the session is not live.
+   */
+  getSessionRuntimeInfo?(sessionId: string): {
+    lastFrameAtMs: number | null;
+    frameStalled: boolean;
+    stalledSinceMs: number | null;
+    activeUrl?: string;
+    tabCount: number;
+    queuePosition?: number;
+    waitingAhead?: number;
+  } | null;
   /**
    * The suspended-takeover queue: live sessions parked in `awaiting_human_login`. They keep
    * their container but hold no running slot; the Live View completion routes resume them.
@@ -3492,7 +3831,7 @@ export interface SelfhostBrowserProvider extends BrowserProviderPort {
   injectState(
     sessionId: string,
     state: SerializedBrowserState,
-    options?: { targetUrl?: string },
+    options?: { targetUrl?: string; preserveRootContext?: boolean },
   ): Promise<void>;
 }
 
@@ -4117,12 +4456,21 @@ export function createSelfhostBrowserProvider(
     onAbort?: () => void;
     /** Present only when this waiter is a real run-context session entering the queue. */
     queue?: BrowserQueueEventInfo;
+    /**
+     * Issue #183 R2 10: for a *resume* waiter, the session whose slot is being queued. Lets
+     * `getQueueInfo(sessionId)` report its live position without exposing the waiter array.
+     */
+    sessionId?: string;
   }
   const heldSlots = new Set<string>();
   const slotWaiters: SlotWaiter[] = [];
   const sessionLeases = new Map<string, SlotLease>();
   const resumingSessions = new Map<string, Promise<void>>();
   const resumeAbortControllers = new Map<string, AbortController>();
+  /** Issue #183 R2 02: per-session authorization generation (survives release/reopen). */
+  const sessionGenerations = new Map<string, number>();
+  /** Issue #183 R2 02: serializes concurrent `reopenLocalSession` calls for one session id. */
+  const reopenLocks = new Map<string, Promise<{ window: BrowserWindowState; ticket?: BrowserLiveViewTicket }>>();
   let nextSlotId = 0;
 
   function makeLease(): SlotLease {
@@ -4196,6 +4544,8 @@ export function createSelfhostBrowserProvider(
       timeoutMs?: number;
       signal?: AbortSignal;
       queue?: BrowserQueueEventInfo;
+      /** Issue #183 R2 10: the resuming session, so `getQueueInfo` can locate its waiter. */
+      sessionId?: string;
     } = {},
   ): Promise<SlotLease> {
     if (params.signal?.aborted === true) {
@@ -4212,6 +4562,7 @@ export function createSelfhostBrowserProvider(
         reject,
         ...(params.signal === undefined ? {} : { signal: params.signal }),
         ...(params.queue === undefined ? {} : { queue: params.queue }),
+        ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
       };
       const timeoutMs = params.timeoutMs;
       if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
@@ -4272,8 +4623,38 @@ export function createSelfhostBrowserProvider(
     if (pump) pumpSlotWaiters();
   }
 
+  /** Issue #183 R2 10: the session's live queue position, or null when it is not queued. */
+  function getQueueInfoImpl(sessionId: string): BrowserQueueInfo | null {
+    const index = slotWaiters.findIndex((entry) => !entry.settled && entry.sessionId === sessionId);
+    if (index < 0) return null;
+    let waitingAhead = 0;
+    for (let i = 0; i < index; i += 1) {
+      if (!slotWaiters[i]!.settled) waitingAhead += 1;
+    }
+    return { queued: true, waitingAhead, queuePosition: waitingAhead + 1 };
+  }
+
+  /** Build the run-scoped queue identity for a resume waiter, if the record has a run context. */
+  function resumeQueueInfo(
+    runContext: SessionRecord['runContext'],
+  ): BrowserQueueEventInfo | undefined {
+    if (runContext === undefined) return undefined;
+    return {
+      runId: runContext.runId,
+      nodeId: runContext.nodeId,
+      attempt: runContext.attempt,
+      ...(runContext.itemKey === undefined ? {} : { itemKey: runContext.itemKey }),
+    };
+  }
+
   function attachLease(sessionId: string, lease: SlotLease): void {
     if (!lease.released) sessionLeases.set(sessionId, lease);
+  }
+
+  /** Issue #183 R2 N5: bump and return the record's monotonic transition generation. */
+  function bumpTransition(record: SessionRecord): number {
+    record.transitionGeneration += 1;
+    return record.transitionGeneration;
   }
 
   function releaseSessionLease(sessionId: string): void {
@@ -4319,6 +4700,306 @@ export function createSelfhostBrowserProvider(
       } catch {
         // A listener must never break the tool call that changed the page.
       }
+    }
+  }
+  /** Publish a desktop window lifecycle change (Issue #183). Best-effort, never throws. */
+  function emitWindowState(
+    sessionId: string,
+    state: BrowserWindowState,
+    extra?: { frameStalled?: boolean; stalledSinceMs?: number },
+  ): void {
+    const listener = options.onWindowStateChanged;
+    if (listener === undefined) return;
+    try {
+      const result = listener({
+        sessionId,
+        state: state.state,
+        available: state.available,
+        visible: state.visible,
+        ...(state.platform === undefined ? {} : { platform: state.platform }),
+        ...(state.reason === undefined ? {} : { reason: state.reason }),
+        ...(extra?.frameStalled === undefined ? {} : { frameStalled: extra.frameStalled }),
+        ...(extra?.stalledSinceMs === undefined ? {} : { stalledSinceMs: extra.stalledSinceMs }),
+      });
+      if (result !== undefined && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch(() => undefined);
+      }
+    } catch {
+      // Observable only; never breaks the window action.
+    }
+  }
+
+  /** Issue #183 R1 08: the session's frame/stall monitor (created on first use). */
+  function ensureStallMonitor(record: SessionRecord): SessionStallMonitor {
+    if (record.stallMonitor !== undefined) return record.stallMonitor;
+    const sessionId = record.handle.sessionId;
+    const monitor = createSessionStallMonitor({
+      pollIntervalMs: 1000,
+      probeTimeoutMs: 1500,
+      windowState: record.stallWindowState ?? 'normal',
+      onStallChange: (state: FrameStallState) => {
+        const windowState = record.stallWindowState ?? 'normal';
+        emitWindowState(
+          sessionId,
+          {
+            available: record.windowController !== undefined,
+            visible: windowState === 'normal',
+            state: windowState,
+          },
+          {
+            frameStalled: state.frameStalled,
+            ...(state.stalledSinceMs === undefined
+              ? {}
+              : { stalledSinceMs: state.stalledSinceMs }),
+          },
+        );
+      },
+    });
+    // A CDP liveness probe bound to the *currently active* page; the probe recreates its CDP
+    // session when the active page switches, so it always probes the live document.
+    const probe = createCdpStallProbe(async (method, params) => {
+      const page = record.page;
+      if (record.stallProbeSession === undefined || record.stallProbePage !== page) {
+        await record.stallProbeSession?.detach().catch(() => undefined);
+        record.stallProbeSession = undefined;
+        record.stallProbePage = undefined;
+        const cdp = await record.context.newCDPSession(page);
+        record.stallProbeSession = cdp;
+        record.stallProbePage = page;
+      }
+      return (record.stallProbeSession.send as unknown as CdpProbeSender)(method, params);
+    }, 1500);
+    // Issue #183 R3 08: before each scheduled probe, read the REAL window state and feed it to the
+    // detector. A pure-WS client never issues GET /window, so without this an OS manual minimize
+    // would look like a frozen frame (probe fails on a hidden page). Updating the cached state here
+    // makes the detector's `afterWindowState !== 'normal'` check discard that probe instead of
+    // reporting a stall.
+    monitor.registerProbe(async () => {
+      await refreshObservedWindowState(record);
+      return probe();
+    });
+    record.stallMonitor = monitor;
+    // Issue #183 R3 08: while a viewer is attached, reconcile the detector with the REAL window
+    // state on a low-frequency tick. The stall probe itself only runs while the cached state says
+    // `normal`, so without this an OS manual minimize would false-report a stall (the probe keeps
+    // failing on a hidden page) and a subsequent restore would stay permanently suppressed (the
+    // detector never probes a cached-minimized window again). Reading the real state here keeps
+    // `stallWindowState` truthful for pure-WS clients that never issue GET /window.
+    if (record.windowStatePoll === undefined) {
+      const poll = setInterval(() => {
+        if ((record.stallMonitor?.getViewerCount() ?? 0) <= 0) return;
+        void refreshObservedWindowState(record);
+      }, 1000);
+      (poll as unknown as { unref?: () => void }).unref?.();
+      record.windowStatePoll = poll;
+    }
+    return monitor;
+  }
+
+  /** Keep the stall detector's window state in sync with show/hide/close (Issue #183 R1 08). */
+  function syncStallWindowState(record: SessionRecord, state: StallWindowState): void {
+    record.stallWindowState = state;
+    record.stallMonitor?.setWindowState(state);
+  }
+
+  /**
+   * Issue #183 R2 08: reconcile the detector with a freshly-read real window state. Emits a
+   * `browser_window_state` event only when the visible lifecycle state actually flips, so an OS
+   * manual minimize/restore updates the stall monitor (never false-reporting a hidden window as
+   * frozen) without spamming SSE on every read.
+   */
+  function syncObservedWindowState(record: SessionRecord, real: BrowserWindowState): void {
+    if (!real.available) return;
+    const prev = record.stallWindowState ?? 'normal';
+    if (real.state === prev) return;
+    syncStallWindowState(record, real.state as StallWindowState);
+    emitWindowState(record.handle.sessionId, real);
+  }
+
+  /**
+   * Issue #183 R3 08: read the REAL window state and reconcile the stall monitor. Returns nothing
+   * (best-effort): a controller that throws or is gone simply leaves the cached state untouched.
+   */
+  async function refreshObservedWindowState(record: SessionRecord): Promise<void> {
+    const controller = record.windowController;
+    if (controller === undefined) return;
+    try {
+      const real = await controller.getWindowState();
+      syncObservedWindowState(record, real);
+    } catch {
+      // A closed/gone window must never break the poll; the teardown path clears the monitor.
+    }
+  }
+
+  /**
+   * Issue #183 R2 12: after launch + first navigation, ask the window controller to confirm the
+   * window is actually minimized (`ensureMinimized`). Some platforms ignore the launch minimize
+   * request; this re-checks and updates the stall monitor. An `unavailable`/failed confirm is
+   * surfaced rather than silently delivering a foreground window.
+   *
+   * Issue #183 R3 12: accept the hook either on the `window` controller (R4-A) or as the launch
+   * result's top-level property, so the first-navigation re-check never silently no-ops.
+   */
+  async function confirmLocalWindowMinimized(record: SessionRecord): Promise<void> {
+    const controller = record.windowController as
+      | (DesktopBrowserWindowPort & {
+          ensureMinimized?: () => Promise<BrowserWindowState> | BrowserWindowState;
+        })
+      | undefined;
+    const ensureMinimized = controller?.ensureMinimized ?? record.localEnsureMinimized;
+    if (ensureMinimized === undefined) return;
+    try {
+      const state = await ensureMinimized();
+      if (state === undefined) return;
+      if (!state.available) {
+        // Degraded: the platform refused to minimize. Surface it instead of pretending success.
+        emitWindowState(record.handle.sessionId, state);
+        return;
+      }
+      syncObservedWindowState(record, state);
+    } catch {
+      // A window that cannot confirm minimize stays usable; never break session creation on it.
+    }
+  }
+
+  /** Terminal cleanup: stop timers, drop probes (called from releaseInternal). */
+  function disposeStallMonitor(record: SessionRecord): void {
+    if (record.windowStatePoll !== undefined) {
+      clearInterval(record.windowStatePoll);
+      record.windowStatePoll = undefined;
+    }
+    record.stallMonitor?.dispose();
+    record.stallMonitor = undefined;
+    void record.stallProbeSession?.detach().catch(() => undefined);
+    record.stallProbeSession = undefined;
+    record.stallProbePage = undefined;
+  }
+
+  /** Issue #183 R1 08: real runtime health/telemetry merged into GET /window. */
+  function getSessionRuntimeInfoImpl(sessionId: string): {
+    lastFrameAtMs: number | null;
+    frameStalled: boolean;
+    stalledSinceMs: number | null;
+    activeUrl?: string;
+    tabCount: number;
+    queuePosition?: number;
+    waitingAhead?: number;
+  } | null {
+    const record = sessions.get(sessionId);
+    if (record === undefined) return null;
+    const health: LiveViewFrameHealth | undefined = record.stallMonitor?.getFrameHealth();
+    let activeUrl: string | undefined;
+    try {
+      const url = record.page.url();
+      if (url !== '' && url !== 'about:blank') activeUrl = url;
+    } catch {
+      activeUrl = undefined;
+    }
+    let tabCount = 0;
+    for (const page of record.pages.values()) {
+      if (!page.isClosed()) tabCount += 1;
+    }
+    const queue = getQueueInfoImpl(sessionId);
+    return {
+      lastFrameAtMs: health?.lastFrameAtMs ?? null,
+      frameStalled: health?.frameStalled ?? false,
+      stalledSinceMs: health?.stalledSinceMs ?? null,
+      ...(activeUrl === undefined ? {} : { activeUrl }),
+      tabCount,
+      ...(queue === null
+        ? {}
+        : { queuePosition: queue.queuePosition, waitingAhead: queue.waitingAhead }),
+    };
+  }
+  /**
+   * Guardrail 4 (Issue #183): the local browser/window ended on its own (OS close, crash).
+   * Notify the server layer (which resolves pending interruption/takeover promises and can
+   * publish `browser_window_state`) and run the normal release path (slot, WS close, persist).
+   */
+  async function handleUnexpectedSessionClose(sessionId: string, reason: string): Promise<void> {
+    const record = sessions.get(sessionId);
+    if (record === undefined || record.closing || record.teardownPromise !== null) return;
+    // Dedupe by record identity: `context.close` and `browser.disconnected` arriving in the same
+    // tick both land here, but only the first claims `record.teardownPromise`, so the notify +
+    // snapshot + closed SSE + release run exactly once.
+    await requestTeardown(record, reason, true).catch(() => undefined);
+  }
+  /**
+   * Stage all four storage channels (cookies, localStorage, sessionStorage, IndexedDB) into an
+   * existing context BEFORE the first navigation, without replacing/closing it. This is the only
+   * path a persistent (local) context can use: Playwright's `launchPersistentContext` silently
+   * ignores `storageState`, and recreating the context would close the headed browser (Issue
+   * #183 R1 03).
+   */
+  async function applyStateToContext(
+    record: SessionRecord,
+    scoped: SerializedBrowserState,
+  ): Promise<void> {
+    const cookies = (scoped.storageState.cookies ?? []) as unknown as Parameters<
+      BrowserContext['addCookies']
+    >[0];
+    if (cookies.length > 0) await record.context.addCookies(cookies).catch(() => undefined);
+
+    const storageByOrigin: Record<
+      string,
+      {
+        localStorage: Array<{ name: string; value: string }>;
+        sessionStorage: Record<string, string>;
+      }
+    > = {};
+    for (const origin of scoped.storageState.origins ?? []) {
+      const bucket = (storageByOrigin[origin.origin] ??= { localStorage: [], sessionStorage: {} });
+      for (const entry of origin.localStorage ?? []) {
+        bucket.localStorage.push({ name: entry.name, value: entry.value });
+      }
+    }
+    for (const [origin, items] of Object.entries(scoped.sessionStorageByOrigin ?? {})) {
+      const bucket = (storageByOrigin[origin] ??= { localStorage: [], sessionStorage: {} });
+      for (const [key, value] of Object.entries(items)) bucket.sessionStorage[key] = value;
+    }
+    if (Object.keys(storageByOrigin).length > 0) {
+      await record.context.addInitScript(
+        (byOrigin: Record<
+          string,
+          {
+            localStorage: Array<{ name: string; value: string }>;
+            sessionStorage: Record<string, string>;
+          }
+        >) => {
+          try {
+            const g = globalThis as unknown as {
+              location: { origin: string };
+              localStorage: {
+                getItem(key: string): string | null;
+                setItem(key: string, value: string): void;
+              };
+              sessionStorage: {
+                getItem(key: string): string | null;
+                setItem(key: string, value: string): void;
+              };
+            };
+            const bucket = byOrigin[g.location.origin];
+            if (bucket === undefined) return;
+            for (const entry of bucket.localStorage) {
+              if (g.localStorage.getItem(entry.name) === null) {
+                g.localStorage.setItem(entry.name, entry.value);
+              }
+            }
+            for (const [key, value] of Object.entries(bucket.sessionStorage)) {
+              if (g.sessionStorage.getItem(key) === null) g.sessionStorage.setItem(key, value);
+            }
+          } catch {
+            // storage can be blocked on some origins; never break the page
+          }
+        },
+        storageByOrigin,
+      );
+    }
+
+    for (const origin of scoped.storageState.origins ?? []) {
+      const databases = origin.indexedDB as unknown;
+      if (!Array.isArray(databases) || databases.length === 0) continue;
+      await seedIndexedDb(record, origin.origin, databases).catch(() => undefined);
     }
   }
   function normalizeMaxConcurrency(value: number, fallback: number): number {
@@ -4487,6 +5168,10 @@ export function createSelfhostBrowserProvider(
   }
 
   async function ensureRelay(record: SessionRecord, port: number): Promise<void> {
+    // A local (no-Docker) session runs the browser directly on the host, so an approved loopback
+    // target is reachable as-is: never POST the container `/local-relay` endpoint (hostPort is 0
+    // for local sessions, so that request would fail or hit the wrong thing). Issue #183 R2 14.
+    if (record.hostPort <= 0) return;
     if (record.egress.mode !== 'direct') {
       // Spec §3 ban 2: a proxied session must never use the in-container loopback relay. It
       // would re-originate the connection from inside the container, i.e. from the host's own
@@ -4868,14 +5553,41 @@ export function createSelfhostBrowserProvider(
     record.pages.set(tabId, page);
     page.once('close', () => {
       if (record.pages.get(tabId) !== page) return;
+      const wasActive = record.activeTabId === tabId;
       record.pages.delete(tabId);
-      if (record.activeTabId === tabId) {
-        const next = [...record.pages.entries()].at(-1);
-        if (next !== undefined) {
-          record.activeTabId = next[0];
-          record.page = next[1];
-        }
+      if (!wasActive) return;
+      // Issue #183 护栏 2: closing the active page must resync the active page and notify Live
+      // View, instead of leaving `record.page` dangling on a closed tab. Prefer the last
+      // remaining non-bootstrap page; a new `page` event for it is not emitted by Playwright on
+      // close, so we emit explicitly.
+      const remaining = [...record.pages.entries()].filter(
+        ([, candidate]) => !candidate.isClosed() && !record.bootstrapPages.has(candidate),
+      );
+      const next = remaining.at(-1);
+      if (next !== undefined) {
+        record.activeTabId = next[0];
+        record.page = next[1];
+        emitActivePage(record, next[1]);
+        return;
       }
+      // Zero pages left: conjure a fresh blank page through the normal lifecycle rather than
+      // leaving the record pointing at a closed page. Best-effort; a torn-down context is a
+      // no-op and the disconnect/close path finishes the teardown. Never conjure a page while a
+      // teardown is in flight (Issue #183 R2 09: `closing`/`teardownPromise`) — that is an OS
+      // close, not a live context that merely lost its last tab.
+      void (async () => {
+        try {
+          if (record.closing || record.teardownPromise !== null) return;
+          const fresh = await record.context.newPage();
+          const freshTabId = registerPage(record, fresh);
+          record.activeTabId = freshTabId;
+          record.page = fresh;
+          record.lastForegroundPage = fresh;
+          emitActivePage(record, fresh);
+        } catch {
+          // context already gone; nothing left to resync
+        }
+      })();
     });
     return tabId;
   }
@@ -4895,7 +5607,178 @@ export function createSelfhostBrowserProvider(
     }
     record.activeTabId = tabId;
     record.page = page;
+    // Issue #183 R2 09: an explicit switch marks this page as the operator's real foreground.
+    record.lastForegroundPage = page;
     emitActivePage(record, page);
+  }
+
+  /**
+   * Issue #183 R2 09: before a hand-back/resume, re-point the active page to the tab the operator
+   * actually left in front. The operator may have switched or opened tabs while parked; without
+   * this the next AI tool would drive a stale (possibly background or closed) page. Emits once and
+   * invalidates the previous page's snapshot refs. A zero-live-page context is left to the
+   * close/disconnect handler (that is an OS close, not a resume).
+   */
+  /**
+   * Issue #183 R3 09: before hiding the window, record which page is genuinely visible
+   * (`document.visibilityState === 'visible'`). When the window is minimized the page's own
+   * visibility becomes `hidden`, so this is the only moment we can observe the operator's real
+   * foreground tab. `resyncActivePageOnResume` and the launcher's `getActivePage` both prefer it,
+   * so hiding on tab2 and showing again does not snap back to tab1.
+   */
+  async function captureForegroundPage(record: SessionRecord): Promise<void> {
+    for (const page of record.pages.values()) {
+      if (page.isClosed()) continue;
+      let visible = false;
+      try {
+        const candidate = page as unknown as {
+          evaluate?: (fn: () => boolean) => Promise<boolean>;
+        };
+        if (typeof candidate.evaluate === 'function') {
+          visible = await candidate.evaluate(
+            () =>
+              (globalThis as unknown as { document?: { visibilityState?: string } }).document
+                ?.visibilityState === 'visible',
+          );
+        }
+      } catch {
+        visible = false;
+      }
+      if (visible) {
+        // Issue #183 R4 09: only RECORD the foreground page here. Do NOT mutate `activeTabId`/
+        // `page` directly — that bypasses snapshot-ref invalidation and skips `emitActivePage`, so
+        // Live View subscribers (and `browser-routes` window handling) would never learn the tab
+        // changed. `resyncActivePageOnResume` re-points the active page through the normal switch
+        // path (exactly one `emitActivePage` + ref invalidation) when the operator hands back.
+        record.lastForegroundPage = page;
+        return;
+      }
+    }
+  }
+
+  async function resyncActivePageOnResume(record: SessionRecord): Promise<void> {
+    const candidates: Array<[string, Page]> = [];
+    for (const [tabId, page] of record.pages) {
+      if (page.isClosed() || record.bootstrapPages.has(page)) continue;
+      candidates.push([tabId, page]);
+    }
+    if (candidates.length === 0) return;
+    let chosen: [string, Page] | undefined;
+    for (const entry of candidates) {
+      // eslint-disable-next-line no-await-in-loop
+      let visible = false;
+      try {
+        const candidate = entry[1] as unknown as {
+          evaluate?: (fn: () => boolean) => Promise<boolean>;
+        };
+        if (typeof candidate.evaluate === 'function') {
+          visible = await candidate.evaluate(
+            () =>
+              (globalThis as unknown as { document?: { visibilityState?: string } }).document
+                ?.visibilityState === 'visible',
+          );
+        }
+      } catch {
+        visible = false;
+      }
+      if (visible) {
+        chosen = entry;
+        break;
+      }
+    }
+    if (chosen === undefined) {
+      // Every page reads hidden (window minimized / all tabs backgrounded). Prefer the page the
+      // operator genuinely had in front, then the current active page, and only then the
+      // last-created tab — never blindly take the last-created page (Issue #183 R2 09).
+      const preferred =
+        record.lastForegroundPage === undefined
+          ? undefined
+          : candidates.find(([, candidate]) => candidate === record.lastForegroundPage);
+      const current = candidates.find(([, candidate]) => candidate === record.page);
+      chosen = preferred ?? current ?? candidates.at(-1);
+    } else {
+      // A genuinely visible page is the real foreground; remember it for the next resume.
+      record.lastForegroundPage = chosen[1];
+    }
+    if (chosen === undefined) return;
+    const [tabId, page] = chosen;
+    if (record.page === page && record.activeTabId === tabId) return;
+    record.snapshotGeneration = undefined;
+    record.snapshotFrameByRef = undefined;
+    record.snapshotRefOrder = undefined;
+    record.snapshotSomLabels = undefined;
+    record.snapshotUnclickableRefs = undefined;
+    record.activeTabId = tabId;
+    record.page = page;
+    emitActivePage(record, page);
+  }
+
+  /**
+   * Issue #183 R2 10: start (or reuse) the slot-acquiring resume of a parked session. Returns
+   * whether it had to join the queue and a `ready` promise that resolves only once the session
+   * is genuinely `active` again (slot held, active tab resynced, snapshot saved). The queue
+   * identity comes from `record.runContext`, so a full pool emits the same
+   * `browser_queue_waiting` / `browser_queue_acquired` / `browser_queue_abandoned` events as a
+   * fresh create.
+   */
+  function beginResume(
+    sessionId: string,
+    record: SessionRecord,
+  ): { queued: boolean; ready: Promise<void> } {
+    const controller = new AbortController();
+    resumeAbortControllers.set(sessionId, controller);
+    const queue = resumeQueueInfo(record.runContext);
+    const fastAvailable = heldSlots.size < maxConcurrency && slotWaiters.length === 0;
+    // Issue #183 R2 N5: claim this resume as the newest transition. Any park/resume that runs
+    // after this bumps `transitionGeneration`, so the async checks below abandon a stale write.
+    const transition = bumpTransition(record);
+    const isCurrentTransition = (): boolean =>
+      sessions.get(sessionId) === record &&
+      !record.closing &&
+      record.teardownPromise === null &&
+      record.transitionGeneration === transition;
+    const task = (async () => {
+      let lease: SlotLease;
+      try {
+        lease = await acquireSlot({
+          priority: true,
+          signal: controller.signal,
+          sessionId,
+          ...(queue === undefined ? {} : { queue }),
+        });
+      } catch {
+        return;
+      }
+      if (!isCurrentTransition()) {
+        releaseLease(lease);
+        return;
+      }
+      attachLease(sessionId, lease);
+      await resyncActivePageOnResume(record);
+      // Issue #183 R2 02: snapshot the operator's final state before handing the page back.
+      await persistLocalSnapshot(record);
+      // Issue #183 R2 N5: re-check AFTER the async resync + snapshot. A close or a newer park
+      // bumped the generation meanwhile, so this late `active` write must be abandoned (never
+      // resurrect a session the operator already closed or parked again).
+      if (!isCurrentTransition()) {
+        releaseLease(lease);
+        return;
+      }
+      record.suspendedAtMs = undefined;
+      record.handle.status = 'active';
+      touch(record);
+      await persistStatus(sessionId, 'active', false);
+    })();
+    resumingSessions.set(sessionId, task);
+    void task
+      .catch(() => undefined)
+      .finally(() => {
+        if (resumingSessions.get(sessionId) === task) resumingSessions.delete(sessionId);
+        if (resumeAbortControllers.get(sessionId) === controller) {
+          resumeAbortControllers.delete(sessionId);
+        }
+      });
+    return { queued: !fastAvailable, ready: task };
   }
 
   async function listTabs(record: SessionRecord): Promise<BrowserTabInfo[]> {
@@ -5117,6 +6000,16 @@ export function createSelfhostBrowserProvider(
       .onConflictDoNothing();
   }
 
+  /** Issue #183 R3 01: delete a candidate's just-inserted row after a pre-publication disconnect. */
+  async function deleteSessionRow(sessionId: string): Promise<void> {
+    if (options.db === undefined) return;
+    try {
+      await options.db.delete(browserSessions).where(eq(browserSessions.id, sessionId));
+    } catch {
+      // Best-effort: a missing/fake db or an already-gone row leaves nothing to clean.
+    }
+  }
+
   async function persistStatus(sessionId: string, status: BrowserSessionStatus, closed: boolean): Promise<void> {
     if (options.db === undefined) return;
     await options.db
@@ -5130,21 +6023,228 @@ export function createSelfhostBrowserProvider(
       .catch(() => undefined);
   }
 
-  async function releaseInternal(sessionId: string, reason: string): Promise<void> {
-    const record = sessions.get(sessionId);
-    if (record === undefined) {
-      // A reaper or idle release may already be tearing this one down; wait for it so a
-      // caller (or process exit) does not race the container removal.
-      await releasing.get(sessionId)?.catch(() => undefined);
-      return;
+  /** Issue #183 R2 02: persist the lightweight reopen metadata in `browser_sessions.checkpoint_meta`. */
+  async function persistCheckpointMeta(
+    sessionId: string,
+    meta: Record<string, unknown>,
+  ): Promise<void> {
+    if (options.db === undefined) return;
+    await options.db
+      .update(browserSessions)
+      .set({ checkpointMeta: meta })
+      .where(eq(browserSessions.id, sessionId))
+      .catch(() => undefined);
+  }
+
+  /**
+   * Issue #183 R2 02 / R3 N4: flip a closed, unexpired, still-recoverable row back to `active` for
+   * a reopen. The WHERE validates the full recoverability contract (workspace/owner, `closed`,
+   * unexpired, `closeReason === 'user_closed'`, and the persisted generation still equals the one
+   * the caller read). A stale generation (another instance already reopened + closed it) or an
+   * explicitly released row yields ZERO affected rows, so this returns false and the caller
+   * rolls back rather than attaching a browser to / minting a ticket for a terminal row.
+   */
+  async function persistReopenRow(
+    sessionId: string,
+    reopenGeneration: number,
+    expectedGeneration: number,
+    workspaceId: string,
+    ownerActorId: string,
+  ): Promise<boolean> {
+    if (options.db === undefined) return true;
+    const rows = await options.db
+      .update(browserSessions)
+      .set({
+        status: 'active',
+        closedAt: null,
+        lastActivityAt: new Date(),
+        // Issue #183 R2 N4: write the bumped generation on the same statement that flips
+        // closed->active, so the persisted generation can never regress across a restart.
+        checkpointMeta: { runtime: 'local', reopenGeneration },
+      })
+      .where(
+        and(
+          eq(browserSessions.id, sessionId),
+          eq(browserSessions.workspaceId, workspaceId),
+          eq(browserSessions.ownerActorId, ownerActorId),
+          eq(browserSessions.status, 'closed'),
+          gt(browserSessions.expiresAt, new Date()),
+          sql`${browserSessions.checkpointMeta}->>'closeReason' = 'user_closed'`,
+          sql`COALESCE((${browserSessions.checkpointMeta}->>'reopenGeneration')::int, 0) = ${expectedGeneration}`,
+        ),
+      )
+      .returning({ id: browserSessions.id })
+      .catch(() => [] as { id: string }[]);
+    return rows.length > 0;
+  }
+
+  /** Read a closed local session row for the reopen path (Issue #183 R2 02). */
+  async function readRecoverableRecord(sessionId: string): Promise<RecoverableSessionRecord | null> {
+    if (options.db === undefined) return null;
+    const rows = await options.db
+      .select()
+      .from(browserSessions)
+      .where(eq(browserSessions.id, sessionId))
+      .limit(1);
+    const row = rows[0];
+    if (row === undefined) return null;
+    const meta = (row.checkpointMeta ?? {}) as {
+      runtime?: string;
+      closeReason?: string;
+      lastUrl?: string;
+      reopenGeneration?: number;
+    };
+    if (meta.runtime !== 'local') return null;
+    const expiresMs =
+      row.expiresAt instanceof Date ? row.expiresAt.getTime() : Date.parse(String(row.expiresAt));
+    const unexpired = Number.isFinite(expiresMs) && expiresMs > Date.now();
+    const recoverable =
+      row.status === 'closed' &&
+      unexpired &&
+      (meta.closeReason === 'user_closed' || meta.closeReason === 'browser_disconnected');
+    return {
+      sessionId: row.id,
+      workspaceId: row.workspaceId,
+      ownerActorId: row.ownerActorId,
+      mode: row.mode as BrowserSessionMode,
+      status: row.status,
+      ...(row.profileId === null || row.profileId === undefined ? {} : { profileId: row.profileId }),
+      ...(row.runId === null || row.runId === undefined
+        ? {}
+        : {
+            runContext: {
+              runId: row.runId,
+              nodeId: row.nodeId ?? '',
+              attempt: row.attempt ?? 0,
+            },
+          }),
+      allowedDomains: Array.isArray(row.allowedDomains) ? row.allowedDomains : [],
+      ...(meta.closeReason === undefined ? {} : { closeReason: meta.closeReason }),
+      ...(meta.lastUrl === undefined ? {} : { lastUrl: meta.lastUrl }),
+      ...(typeof meta.reopenGeneration === 'number'
+        ? { reopenGeneration: meta.reopenGeneration }
+        : {}),
+      expiresAt: row.expiresAt instanceof Date ? row.expiresAt.toISOString() : String(row.expiresAt),
+      recoverable,
+    };
+  }
+
+  /** Capture all four storage channels for a record, scoped exactly like `exportState`. */
+  async function captureStateForRecord(
+    record: SessionRecord,
+    exportOptions?: ExportStateOptions,
+  ): Promise<SerializedBrowserState> {
+    const storageState = (await record.context.storageState({ indexedDB: true })) as SerializedBrowserState['storageState'];
+    const sessionStorageByOrigin: Record<string, Record<string, string>> = {};
+    for (const page of record.context.pages()) {
+      let parsed: URL;
+      try {
+        parsed = new URL(page.url());
+      } catch {
+        continue;
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      try {
+        const entries = await page.evaluate(() => {
+          const g = globalThis as unknown as {
+            sessionStorage: { getItem(key: string): string | null; key(index: number): string | null; length: number };
+          };
+          const out: Record<string, string> = {};
+          for (let index = 0; index < g.sessionStorage.length; index += 1) {
+            const key = g.sessionStorage.key(index);
+            if (key !== null) out[key] = g.sessionStorage.getItem(key) ?? '';
+          }
+          return out;
+        });
+        if (Object.keys(entries).length > 0) sessionStorageByOrigin[parsed.origin] = entries;
+      } catch {
+        // A page mid-navigation can reject evaluate; skip it rather than fail the export.
+      }
     }
-    if (record.closing) {
-      await releasing.get(sessionId)?.catch(() => undefined);
-      return;
+    const raw: SerializedBrowserState = {
+      schemaVersion: 1,
+      storageState,
+      sessionStorageByOrigin,
+      capturedAt: new Date().toISOString(),
+    };
+    const allowedDomains = exportOptions?.allowedDomains ?? record.handle.allowedDomains;
+    const trustCookieDomains = exportOptions?.trustCookieDomains ?? record.trustCookieDomains;
+    const trustScope =
+      trustCookieDomains === undefined || trustCookieDomains.length === 0
+        ? {}
+        : { trustCookieDomains };
+    if (allowedDomains.length > 0) {
+      return filterBrowserStateForScope(raw, { allowedDomains, ...trustScope });
     }
+    const profileBoundStartUrl =
+      record.handle.profileId !== undefined ? record.initialUrl : undefined;
+    const targetUrl = exportOptions?.targetUrl ?? profileBoundStartUrl ?? record.page.url();
+    return filterBrowserStateForScope(raw, { targetUrl, ...trustScope });
+  }
+
+  /** Best-effort incremental encrypted snapshot for a local session (Issue #183 R2 02). */
+  async function persistLocalSnapshot(record: SessionRecord): Promise<void> {
+    const save = options.saveLocalSessionSnapshot;
+    if (save === undefined) return;
+    if (record.localCleanup === undefined || record.closing) return;
+    // Issue #183 R4 N3: capture the CURRENT reopen generation BEFORE the (potentially slow)
+    // export. A reopen advances the generation; this save must be dropped by the store if the
+    // row has since moved on, so an old generation's late ciphertext can never overwrite the new
+    // generation's snapshot.
+    const expectedGeneration = sessionGenerations.get(record.handle.sessionId) ?? 0;
+    try {
+      const state = await captureStateForRecord(record);
+      await save({
+        workspaceId: record.handle.workspaceId,
+        ownerActorId: record.handle.ownerActorId,
+        sessionId: record.handle.sessionId,
+        ...(record.handle.profileId === undefined ? {} : { profileId: record.handle.profileId }),
+        state,
+        expectedGeneration,
+        ...(record.handle.expiresAt === undefined ? {} : { expiresAt: record.handle.expiresAt }),
+      });
+    } catch {
+      // Snapshot capture is best-effort; a dead context simply keeps the previous snapshot.
+    }
+  }
+
+  /** Bounded best-effort snapshot (used at disconnect, where the context may already be gone). */
+  async function persistLocalSnapshotBounded(record: SessionRecord, timeoutMs: number): Promise<void> {
+    await Promise.race([
+      persistLocalSnapshot(record),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]).catch(() => undefined);
+  }
+
+  /**
+   * Issue #183 R2 07: perform the actual teardown of a record assumed already claimed. Sets the
+   * synchronous teardown side-effects (closing, slot free, listeners) then awaits the slower
+   * cleanup. Never re-entered directly: callers go through `requestTeardown`.
+   */
+  async function runTeardownBody(record: SessionRecord, reason: string): Promise<void> {
+    const sessionId = record.handle.sessionId;
+    // Capture the last URL before teardown so a reopen can restore the page (Issue #183 R2 02).
+    const closeLastUrl = (() => {
+      try {
+        const current = record.page.url();
+        return current !== '' && current !== 'about:blank' ? current : undefined;
+      } catch {
+        return undefined;
+      }
+    })();
     record.closing = true;
     clearClick(record);
+    // Issue #183 R4-01: detach this record's browser/context listeners now so a LATE event from
+    // this dead instance can never be routed into a reopened instance sharing the same session id.
+    record.detachGoneListeners?.();
+    record.detachGoneListeners = undefined;
     sessions.delete(sessionId);
+    // Issue #183 R1 08: stop the per-session stall monitor and drop its probe CDP session so no
+    // polling timer or CDP session outlives the released browser.
+    disposeStallMonitor(record);
     // Free the running slot immediately (before container teardown) so queued work proceeds.
     releaseSessionLease(sessionId);
     resumeAbortControllers.get(sessionId)?.abort();
@@ -5167,20 +6267,253 @@ export function createSelfhostBrowserProvider(
       // teardown must never fail on a registry that already lost the entry
     }
     record.egressUnregister = undefined;
-    const task = (async () => {
-      // Withdraw every loopback relay before the browser goes away, so a released session
-      // cannot leave a host port reachable from a container nobody is watching.
-      await revokeRelays(record).catch(() => undefined);
-      // Close the Playwright connection first so the CDP websocket drops before the container
-      // is stopped; then stop the container (graceful) and remove it.
+    // Withdraw every loopback relay before the browser goes away, so a released session cannot
+    // leave a host port reachable from a container nobody is watching.
+    await revokeRelays(record).catch(() => undefined);
+    // Close the Playwright connection first so the CDP websocket drops before the container is
+    // stopped; then stop the container (graceful) and remove it. A locally launched session
+    // (Issue #183) is torn down through its own cleanup (close browser + delete user-data dir).
+    if (record.localCleanup !== undefined) {
+      await record.localCleanup().catch(() => undefined);
+    } else {
       await record.browser.close().catch(() => undefined);
       await options.docker.stopContainer(record.containerId, 5).catch(() => undefined);
       await options.docker.removeContainer(record.containerId).catch(() => undefined);
-      await persistStatus(sessionId, 'closed', true);
-    })().finally(() => releasing.delete(sessionId));
+    }
+    // Issue #183 R2 02: record the close reason so the window routes can tell an OS/browser close
+    // (reopenable) from an explicit release/expiry (not reopenable). An explicit release of an
+    // anonymous session also drops its private temporary snapshot.
+    if (record.localCleanup !== undefined) {
+      const osClosed = reason === 'browser_disconnected';
+      await persistCheckpointMeta(sessionId, {
+        runtime: 'local',
+        closeReason: osClosed ? 'user_closed' : reason === '' ? 'release' : reason,
+        ...(closeLastUrl === undefined ? {} : { lastUrl: closeLastUrl }),
+        reopenGeneration: sessionGenerations.get(sessionId) ?? 0,
+      });
+      // Issue #183 R3 02/N3: an explicit release deletes the session-private snapshot ALWAYS —
+      // including a session bound to an explicit profile (the private snapshot is reopen state, not
+      // the account's login state). Internal failure rollbacks (`reopen_failed`/`creation_failed`)
+      // MUST NOT delete it, or a failed reopen/creation could never be retried from its snapshot.
+      const isExplicitRelease =
+        !osClosed && reason !== 'reopen_failed' && reason !== 'creation_failed';
+      if (isExplicitRelease) {
+        await options
+          .deleteLocalSessionSnapshot?.({
+            workspaceId: record.handle.workspaceId,
+            ownerActorId: record.handle.ownerActorId,
+            sessionId,
+          })
+          .catch(() => undefined);
+      }
+    }
+    await persistStatus(sessionId, 'closed', true);
+  }
+
+  /**
+   * Issue #183 R2 07: claim the single teardown for `record` (by object identity) and run it
+   * once. `unexpected` adds the OS-close prelude (notify + bounded snapshot + closed SSE) BEFORE
+   * the synchronous teardown side-effects, so the last login state is captured while the page
+   * still exists. A second concurrent signal reuses the same promise and never re-runs the
+   * prelude — so one close yields one `onUnexpectedSessionClose`, one `closed` SSE, one release.
+   */
+  function requestTeardown(record: SessionRecord, reason: string, unexpected: boolean): Promise<void> {
+    if (record.teardownPromise !== null) return record.teardownPromise;
+    const sessionId = record.handle.sessionId;
+    const task = (async () => {
+      if (unexpected) {
+        try {
+          await options.onUnexpectedSessionClose?.(sessionId, reason);
+        } catch {
+          // resolving pending waits must never block teardown
+        }
+        await persistLocalSnapshotBounded(record, 1_500);
+        syncStallWindowState(record, 'closed');
+        emitWindowState(sessionId, {
+          available: false,
+          visible: false,
+          state: 'closed',
+          reason,
+        });
+      }
+      await runTeardownBody(record, reason);
+    })().finally(() => {
+      if (releasing.get(sessionId) === task) releasing.delete(sessionId);
+    });
+    record.teardownPromise = task;
     releasing.set(sessionId, task);
-    await task;
-    void reason;
+    return task;
+  }
+
+  /**
+   * Issue #183 R3 02: convert a closed, still-recoverable local row to a terminal close reason
+   * (NOT `user_closed`) and delete its private snapshot. Conditional on `closeReason = 'user_closed'`
+   * so a concurrent reopen that already flipped the row is left untouched (0 rows -> false).
+   */
+  async function markClosedLocalSessionTerminal(
+    sessionId: string,
+    workspaceId: string,
+    ownerActorId: string,
+    reason: string,
+  ): Promise<boolean> {
+    if (options.db === undefined) return false;
+    const row = await readRecoverableRecord(sessionId);
+    if (row === null) return false;
+    if (row.workspaceId !== workspaceId || row.ownerActorId !== ownerActorId) {
+      throw new Error('forbidden');
+    }
+    // Only the recoverable (`user_closed`) state is transitioned to terminal; anything else is
+    // already terminal and needs no write.
+    if (row.closeReason !== 'user_closed' && row.closeReason !== 'browser_disconnected') {
+      return false;
+    }
+    const mergedMeta: Record<string, unknown> = {
+      runtime: 'local',
+      closeReason: reason,
+      ...(row.lastUrl === undefined ? {} : { lastUrl: row.lastUrl }),
+      reopenGeneration:
+        typeof row.reopenGeneration === 'number' ? row.reopenGeneration : 0,
+    };
+    const rows = await options.db
+      .update(browserSessions)
+      .set({ checkpointMeta: mergedMeta, lastActivityAt: new Date() })
+      .where(
+        and(
+          eq(browserSessions.id, sessionId),
+          eq(browserSessions.workspaceId, workspaceId),
+          eq(browserSessions.ownerActorId, ownerActorId),
+          eq(browserSessions.status, 'closed'),
+          sql`${browserSessions.checkpointMeta}->>'closeReason' IN ('user_closed', 'browser_disconnected')`,
+        ),
+      )
+      .returning({ id: browserSessions.id });
+    if (rows.length === 0) return false;
+    await options
+      .deleteLocalSessionSnapshot?.({
+        workspaceId,
+        ownerActorId,
+        sessionId,
+      })
+      .catch(() => undefined);
+    return true;
+  }
+
+  async function releaseInternal(
+    sessionId: string,
+    reason: string,
+    ownerCheck?: { workspaceId: string; ownerActorId: string },
+  ): Promise<void> {
+    const record = sessions.get(sessionId);
+    if (record === undefined) {
+      // No in-memory record. For an owner-verified caller releasing a known DB local `closed` row
+      // (Issue #183 R3 02), still transition it to a terminal close reason + delete its private
+      // snapshot so it can no longer be reopened. Without an owner check we only wait out an
+      // in-flight teardown — never mutate a row whose tenant we cannot prove.
+      if (ownerCheck !== undefined) {
+        await markClosedLocalSessionTerminal(
+          sessionId,
+          ownerCheck.workspaceId,
+          ownerCheck.ownerActorId,
+          reason === '' ? 'release' : reason,
+        );
+      }
+      // A reaper or idle release may already be tearing this one down; wait for it so a
+      // caller (or process exit) does not race the container removal.
+      await releasing.get(sessionId)?.catch(() => undefined);
+      return;
+    }
+    if (record.teardownPromise !== null) {
+      // Issue #183 R4 02: an explicit release arrived while a teardown (typically the OS-disconnect
+      // teardown whose reason is `browser_disconnected` -> `user_closed`) is already running. That
+      // first teardown must not swallow this second, explicit intent. Record it, wait for the
+      // running teardown, then conditionally terminalize the row to the explicit reason and delete
+      // the session-private snapshot (so the row is no longer recoverable/reopenable).
+      if (reason !== '') record.explicitReleaseReason = reason;
+      await record.teardownPromise.catch(() => undefined);
+      if (record.localCleanup !== undefined && record.explicitReleaseReason !== undefined) {
+        // Issue #183 R5 02: check the terminal write's result. A DB failure above propagates; a
+        // `false` result is only acceptable when a reliable recheck proves the row is already a
+        // non-recoverable terminal state (gone, expired, or a terminal closeReason). A row still
+        // recoverable, or one concurrently reopened to `active`, is a conflict the caller MUST see
+        // — never a silent success.
+        const applied = await markClosedLocalSessionTerminal(
+          sessionId,
+          record.handle.workspaceId,
+          record.handle.ownerActorId,
+          record.explicitReleaseReason,
+        );
+        if (!applied) {
+          const after = await readRecoverableRecord(sessionId);
+          const terminal =
+            after === null || (after.status === 'closed' && after.recoverable === false);
+          if (!terminal) {
+            const conflict = new Error(
+              'release not applied: session is still recoverable or was concurrently reopened',
+            ) as Error & { code?: string };
+            conflict.code = 'release_not_applied';
+            throw conflict;
+          }
+        }
+      }
+      return;
+    }
+    await requestTeardown(record, reason, false).catch(() => undefined);
+  }
+
+  /** Issue #183 R2 02/04: present a reopened session's window, passing the caller's focus through. */
+  async function presentReopenWindow(
+    record: SessionRecord | undefined,
+    focus: boolean | undefined,
+  ): Promise<BrowserWindowState> {
+    if (record === undefined || record.windowController === undefined) {
+      return { available: false, visible: false, state: 'unavailable', reason: 'unsupported' };
+    }
+    // Never force focus:true (Issue #183 R2 04): pass the caller's intent straight through. An
+    // omitted `focus` is forwarded as "no override" so the window controller's default applies.
+    const next = await record.windowController.show(focus === undefined ? {} : { focus });
+    syncStallWindowState(record, next.state);
+    emitWindowState(record.handle.sessionId, next);
+    return next;
+  }
+
+  /**
+   * Issue #183 R2 05: a reopened closed session is not a live human wait, so its ticket is
+   * READ-ONLY. Minting at the bumped generation still invalidates every pre-reopen ticket.
+   */
+  function mintReopenTicket(
+    row: RecoverableSessionRecord,
+    generation: number,
+  ): BrowserLiveViewTicket | undefined {
+    const minted = tickets.mint({
+      sessionId: row.sessionId,
+      actorId: row.ownerActorId,
+      workspaceId: row.workspaceId,
+      interactive: false,
+      generation,
+    });
+    return {
+      ticket: minted.ticket,
+      sessionId: row.sessionId,
+      embedUrl: `/api/browser/sessions/${encodeURIComponent(row.sessionId)}/live-view?ticket=${encodeURIComponent(minted.ticket)}`,
+      expiresAt: minted.expiresAt,
+      interactive: false,
+    };
+  }
+
+  /** Issue #183 R2 02 / R3 02: restore a closed row + previous generation (and lastUrl) after failure. */
+  async function restoreClosedAfterReopenFailure(
+    sessionId: string,
+    reopenGeneration: number,
+    closeReason: string | undefined,
+    lastUrl?: string | undefined,
+  ): Promise<void> {
+    await persistCheckpointMeta(sessionId, {
+      runtime: 'local',
+      closeReason: closeReason ?? 'user_closed',
+      ...(lastUrl === undefined ? {} : { lastUrl }),
+      reopenGeneration,
+    });
+    await persistStatus(sessionId, 'closed', true);
   }
 
   async function buildContext(
@@ -5406,6 +6739,9 @@ export function createSelfhostBrowserProvider(
     lease: SlotLease,
     signal?: AbortSignal,
   ): Promise<BrowserSessionHandle> {
+    if (options.localLauncher !== undefined) {
+      return await createLocalSessionInternal(params, lease, signal);
+    }
     const sessionId = randomUUID();
     const now = Date.now();
     // Issue #30: no in-run session lifetime cap. The container lives until the job ends or is
@@ -5539,6 +6875,9 @@ export function createSelfhostBrowserProvider(
         createdAtMs: now,
         lastActivityMs: now,
         closing: false,
+        sessionGeneration: 0,
+        teardownPromise: null,
+        transitionGeneration: 0,
         ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
         ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
         ...(params.trustCookieDomains === undefined || params.trustCookieDomains.length === 0
@@ -5592,6 +6931,278 @@ export function createSelfhostBrowserProvider(
         await sleep(30);
       }
       throw new Error('browser container did not publish a CDP host port');
+    }
+  }
+
+  /**
+   * Create a session backed by a locally launched (no-Docker) browser via the injected seam.
+   *
+   * Mirrors the tail of the Docker path — same handle, route guard, encrypted-state-scoped
+   * context and persisted row — but the launcher owns the actual browser (a real headed local
+   * Chromium/Chrome/Edge) and its isolated user-data directory. Egress relay is skipped (a local
+   * browser is direct by definition); the CDP route guard still enforces the allowlist/SSRF policy.
+   */
+  async function createLocalSessionInternal(
+    params: CreateBrowserSessionParams,
+    lease: SlotLease,
+    signal?: AbortSignal,
+    reuse?: {
+      sessionId: string;
+      generation: number;
+      expectedClosedStatus?: boolean;
+      /** The reopened generation the caller read from the DB (for the N4 conditional commit). */
+      expectedGeneration?: number;
+      /** Old recoverable metadata to restore if the candidate disconnects before publication. */
+      restoreOnFailure?: { closeReason?: string; lastUrl?: string };
+    },
+  ): Promise<BrowserSessionHandle> {
+    const launcher = options.localLauncher;
+    if (launcher === undefined) throw new Error('local browser launcher is not configured');
+    const sessionId = reuse?.sessionId ?? randomUUID();
+    const sessionGeneration = reuse?.generation ?? 0;
+    const now = Date.now();
+    const reportedExpiresAtMs = now + Math.max(1, params.maxDurationSec) * 1000;
+    const deviceProfile = resolveSessionDeviceProfile(options.deviceProfile, params.deviceProfile);
+    const viewport = params.viewport ?? DEFAULT_VIEWPORT;
+    const scopedInitialState =
+      params.initialState === undefined
+        ? undefined
+        : params.allowedDomains.length > 0
+          ? filterBrowserStateForScope(params.initialState, {
+              allowedDomains: params.allowedDomains,
+            })
+          : params.initialState;
+    const egress: SessionEgress = { mode: 'direct', relayPort: 0, tier: 'D' };
+    // A local browser cannot enforce a frozen proxy egress: refusing here prevents silently
+    // exposing the host's real egress IP (Issue #183 R1 14). Beyond node/pool, a `direct` route
+    // that still resolves DNS remotely, or a snapshot that carries unsupported workspace/proxy
+    // site rules (mode relay / non-empty rules), is also rejected — pure direct stays usable.
+    assertLocalEgressSupported(params.egress);
+    // Issue #183 R3 14: also consult the REAL workspace rules callback (same source the container
+    // path feeds the relay at L5166). A pure-direct local launch cannot honour per-host proxy/site
+    // rules, so any non-empty rule set (or a failed read) must fail closed — never silently connect
+    // from the host's own egress IP.
+    if (options.egressRelay?.rules !== undefined) {
+      let workspaceRules: readonly unknown[] | undefined;
+      try {
+        workspaceRules = await options.egressRelay.rules(params.workspaceId);
+      } catch (error) {
+        throw new Error(
+          `本机（local）浏览器读取工作区代理规则失败，已按 fail-closed 中止启动：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (workspaceRules !== undefined && workspaceRules.length > 0) {
+        const needsRemoteDns = workspaceRules.some(
+          (rule) => (rule as { remoteDns?: unknown }).remoteDns === true,
+        );
+        throw new Error(
+          needsRemoteDns
+            ? '本机（local）浏览器不支持工作区站点规则的远程 DNS 解析，已拒绝启动：请改用容器模式或移除远程解析规则'
+            : '本机（local）浏览器不支持工作区代理/站点出口规则，已拒绝启动：请改用容器模式或清空站点规则',
+        );
+      }
+    }
+    if (isSignalAborted(signal)) throw new Error('browser session creation aborted');
+    // Issue #183 R3 09: the window controller asks for the operator's real foreground page when
+    // every physical page reads hidden (e.g. right after a minimize). The record does not exist
+    // yet at launch time, so hand the controller a live resolver over a mutable holder.
+    let recordForWindow: SessionRecord | undefined;
+    const launched: LocalBrowserLaunchResult = await launcher.launch({
+      sessionId,
+      workspaceId: params.workspaceId,
+      ownerActorId: params.ownerActorId,
+      viewport,
+      ...(scopedInitialState === undefined ? {} : { initialState: scopedInitialState }),
+      allowedDomains: params.allowedDomains,
+      ...(deviceProfile === undefined ? {} : { deviceProfile }),
+      ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
+      getActivePage: () => recordForWindow?.lastForegroundPage ?? recordForWindow?.page,
+      onActivePageChange: (activePage) => {
+        if (recordForWindow !== undefined) recordForWindow.lastForegroundPage = activePage;
+      },
+    });
+    const { browser, context, page } = launched;
+    // Issue #183 R3 01: attach object-level disconnect listeners IMMEDIATELY after launch, BEFORE
+    // any critical await. A disconnect during navigation / ensureMinimized / the DB commit would
+    // otherwise be missed (the old listener was only attached after publication), leaving a zombie
+    // candidate holding a slot. Until `publishedSession` is set we only mark the candidate aborted
+    // and check that flag after every await; from publication on we route to the single teardown.
+    let candidateDisconnected = false;
+    let publishedSession = false;
+    let candidateRecord: SessionRecord | undefined;
+    const candidateGone = (): void => {
+      if (!publishedSession) {
+        candidateDisconnected = true;
+        return;
+      }
+      // Issue #183 R4-01: only tear down the record THIS closure owns. A late `disconnected`/
+      // `close` from an OLD browser/context after the id was reopened must never reach the new
+      // generation's record (`sessions.get(sessionId)` now points at the new one).
+      if (candidateRecord === undefined || sessions.get(sessionId) !== candidateRecord) return;
+      void handleUnexpectedSessionClose(sessionId, 'browser_disconnected');
+    };
+    browser.on('disconnected', candidateGone);
+    context.on('close', candidateGone);
+    const assertCandidateAlive = (): void => {
+      if (candidateDisconnected) {
+        throw new Error('browser disconnected before local session creation committed');
+      }
+    };
+    try {
+      const handle: BrowserSessionHandle = {
+        sessionId,
+        providerKind: 'selfhost_playwright',
+        workspaceId: params.workspaceId,
+        ownerActorId: params.ownerActorId,
+        ...(params.profileId === undefined ? {} : { profileId: params.profileId }),
+        mode: params.mode,
+        status: 'active',
+        allowedDomains: params.allowedDomains,
+        viewport,
+        providerSessionRef: launched.providerSessionRef,
+        createdAt: iso(now),
+        expiresAt: iso(reportedExpiresAtMs),
+      };
+      const record: SessionRecord = {
+        handle,
+        containerId: launched.providerSessionRef,
+        hostPort: 0,
+        cdpToken: '',
+        browser,
+        context,
+        page,
+        pages: new Map<string, Page>(),
+        activeTabId: '',
+        tabCounter: 0,
+        createdAtMs: now,
+        lastActivityMs: now,
+        closing: false,
+        sessionGeneration,
+        teardownPromise: null,
+        transitionGeneration: 0,
+        localCleanup: launched.cleanup,
+        ...(launched.window === undefined ? {} : { windowController: launched.window }),
+        ...(params.runContext === undefined ? {} : { runContext: params.runContext }),
+        ...(params.initialUrl === undefined ? {} : { initialUrl: params.initialUrl }),
+        ...(params.trustCookieDomains === undefined || params.trustCookieDomains.length === 0
+          ? {}
+          : { trustCookieDomains: [...params.trustCookieDomains] }),
+        ...(deviceProfile === undefined ? {} : { deviceProfile }),
+        egress,
+        relayPorts: new Set<number>(),
+        relayPromises: new Map<number, Promise<void>>(),
+        bootstrapPages: new WeakSet<Page>(),
+        bootstrapInFlight: 0,
+        ...(launched.ensureMinimized === undefined
+          ? {}
+          : { localEnsureMinimized: launched.ensureMinimized }),
+      };
+      // Issue #183 R3 09: expose the record to the launcher's getActivePage/onActivePageChange
+      // resolvers wired above.
+      recordForWindow = record;
+      // Issue #183 R4-01: bind the candidate listeners to THIS record and remember how to detach
+      // them on teardown, so a late old-instance event cannot tear down a reopened new instance.
+      candidateRecord = record;
+      record.detachGoneListeners = () => {
+        try {
+          browser.off('disconnected', candidateGone);
+        } catch {
+          // already detached / emitter gone
+        }
+        try {
+          context.off('close', candidateGone);
+        } catch {
+          // already detached / emitter gone
+        }
+      };
+      // Seed the stall detector's window state from the real controller (local windows launch
+      // minimized), so a viewer never false-positives as stalled on a hidden window.
+      if (launched.window !== undefined) {
+        const initialWindow = await launched.window.getWindowState().catch(() => undefined);
+        if (initialWindow !== undefined) record.stallWindowState = initialWindow.state;
+      }
+      assertCandidateAlive();
+      // Register the initial page through the normal tab lifecycle so it carries the same
+      // close-resync handler as later tabs (Issue #183 护栏 2 — an OS close of the only tab was
+      // previously unhandled).
+      record.activeTabId = registerPage(record, page);
+      await installRouteGuard(record);
+      if (isSignalAborted(signal)) throw new Error('browser session creation aborted');
+      assertCandidateAlive();
+      // `launchPersistentContext` ignores `storageState`, so restore cookies/localStorage/
+      // sessionStorage/IndexedDB into the persistent context before the first navigation
+      // (Issue #183 R1 03). Never recreates or closes the headed context.
+      if (scopedInitialState !== undefined) {
+        await applyStateToContext(record, scopedInitialState);
+      }
+      assertCandidateAlive();
+      if (params.initialUrl !== undefined && params.initialUrl !== '') {
+        await navigate(record, params.initialUrl);
+      }
+      assertCandidateAlive();
+      // Issue #183 R2 12: confirm the OS actually minimized the launched window at the first
+      // post-navigation checkpoint (some platforms ignore the launch minimize request).
+      await confirmLocalWindowMinimized(record);
+      assertCandidateAlive();
+      // --- Commit point (Issue #183 R2 02 / R3 01): nothing above published this session, its
+      // lease or its generation. Commit the DB row FIRST, then expose the live session. A
+      // disconnect at ANY point before publication (including inside these DB awaits) is captured
+      // by the early listeners and rolled back here, so a dead candidate never holds a slot or
+      // leaves a half-committed row. ---
+      if (reuse === undefined) {
+        await persistInsert(handle, params.runContext);
+        // Mark this row as a local session so the window routes' reopen path only accepts local
+        // rows, and seed the reopen generation.
+        await persistCheckpointMeta(sessionId, { runtime: 'local', reopenGeneration: sessionGeneration });
+        if (candidateDisconnected) {
+          // The candidate died during the commit: the row is invalid, delete it and abort.
+          await deleteSessionRow(sessionId);
+          throw new Error('browser disconnected before local session creation committed');
+        }
+      } else {
+        const expectedGeneration = reuse.expectedGeneration ?? Math.max(0, sessionGeneration - 1);
+        const updated = await persistReopenRow(
+          sessionId,
+          sessionGeneration,
+          expectedGeneration,
+          params.workspaceId,
+          params.ownerActorId,
+        );
+        if (!updated) {
+          throw new Error('reopen failed: session row is no longer closed/recoverable');
+        }
+        if (candidateDisconnected) {
+          // R3 01: restore the old closed row + generation/lastUrl so the reopen stays retryable.
+          await restoreClosedAfterReopenFailure(
+            sessionId,
+            expectedGeneration,
+            reuse.restoreOnFailure?.closeReason,
+            reuse.restoreOnFailure?.lastUrl,
+          );
+          throw new Error('browser disconnected before local session creation committed');
+        }
+      }
+      // Publish: the session is now genuinely live. Only from here can callers observe it.
+      // Setting `publishedSession` first makes a racing disconnect route to the single teardown
+      // path (Issue #183 R2 07) rather than the pre-commit abort flag.
+      publishedSession = true;
+      sessions.set(sessionId, record);
+      attachLease(sessionId, lease);
+      sessionGenerations.set(sessionId, sessionGeneration);
+      return handle;
+    } catch (error) {
+      // A failure before the commit never exposed the record; if it was already published (a
+      // post-commit await threw) tear it down via the single teardown path instead of ad-hoc
+      // cleanup, so listeners/slot/snapshot accounting stays single-owner (Issue #183 R2 02/07).
+      const published = sessions.get(sessionId);
+      if (published !== undefined) {
+        await requestTeardown(published, 'creation_failed', false).catch(() => undefined);
+      } else {
+        await launched.cleanup().catch(() => undefined);
+        releaseSessionLease(sessionId);
+        releaseLease(lease);
+      }
+      throw error;
     }
   }
 
@@ -6414,12 +8025,30 @@ export function createSelfhostBrowserProvider(
       if (record === undefined || record.closing) return;
       const previous = record.handle.status;
       if (status === 'awaiting_human_login') {
+        // A park is ALWAYS a new transition: bump synchronously (even when the status already reads
+        // `awaiting`) so any in-flight resume — including one that already holds the slot — is
+        // invalidated and cannot later flip the status back to `active` (N5).
+        const transition = bumpTransition(record);
         if (previous !== 'awaiting_human_login') {
+          // Issue #183 R2 02: snapshot state before entering a human wait.
+          await persistLocalSnapshot(record);
+          if (
+            sessions.get(sessionId) !== record ||
+            record.closing ||
+            record.teardownPromise !== null ||
+            record.transitionGeneration !== transition
+          ) {
+            // A resume/close happened during the snapshot: drop this late park write so it can
+            // never release the slot or flip the status back to awaiting after the fact (N5).
+            return;
+          }
           record.suspendedAtMs = Date.now();
           // A human wait must never hold a running slot: release it synchronously so queued
           // creations can proceed while the operator works in Live View.
           releaseSessionLease(sessionId);
         }
+        // A park wins over an in-flight resume: abort it (the generation bump above also drops any
+        // late resume write).
         resumeAbortControllers.get(sessionId)?.abort();
         resumeAbortControllers.delete(sessionId);
         record.handle.status = status;
@@ -6428,46 +8057,105 @@ export function createSelfhostBrowserProvider(
         return;
       }
       if (previous === 'awaiting_human_login' && status === 'active') {
-        for (;;) {
-          const pending = resumingSessions.get(sessionId);
-          if (pending === undefined) break;
-          await pending;
+        // Issue #183 R3 10: if a resume to the same target (`active`) is already queued/in flight,
+        // reuse its promise instead of minting a NEW transition — minting one here would bump the
+        // generation and self-cancel the earlier resume (probe 2). Only a genuinely new
+        // transition bumps, and `beginResume` does that exactly once.
+        const pending = resumingSessions.get(sessionId);
+        if (pending !== undefined) {
+          // Issue #183 R4 10: joining an existing resume ONLY waits for that same result. Capture
+          // the transition generation BEFORE awaiting; if a new park lands meanwhile it bumps the
+          // generation (and cancels the old wait), and the old promise completing must NOT then
+          // see `awaiting_human_login` and start a fresh resume that overrides the newer park.
+          const joinGeneration = record.transitionGeneration;
+          await pending.catch(() => undefined);
           const latest = sessions.get(sessionId);
-          if (latest === undefined || latest.closing || latest.handle.status === 'active') return;
-          if (latest.handle.status !== 'awaiting_human_login') return;
-        }
-        const controller = new AbortController();
-        resumeAbortControllers.set(sessionId, controller);
-        const task = (async () => {
-          let lease: SlotLease;
-          try {
-            lease = await acquireSlot({ priority: true, signal: controller.signal });
-          } catch {
+          if (
+            latest === undefined ||
+            latest !== record ||
+            latest.closing ||
+            latest.transitionGeneration !== joinGeneration ||
+            latest.handle.status !== 'awaiting_human_login'
+          ) {
             return;
           }
-          if (sessions.get(sessionId) !== record || record.closing) {
-            releaseLease(lease);
-            return;
-          }
-          attachLease(sessionId, lease);
-          record.suspendedAtMs = undefined;
-          record.handle.status = 'active';
-          touch(record);
-          await persistStatus(sessionId, 'active', false);
-        })();
-        resumingSessions.set(sessionId, task);
-        try {
-          await task;
-        } finally {
-          resumingSessions.delete(sessionId);
-          resumeAbortControllers.delete(sessionId);
+          const { ready } = beginResume(sessionId, latest);
+          await ready.catch(() => undefined);
+          return;
         }
+        const { ready } = beginResume(sessionId, record);
+        await ready.catch(() => undefined);
         return;
       }
+      // A plain status change (or `active` while not parked): claim a new transition so any
+      // in-flight park snapshot is invalidated and cannot re-park after the fact.
+      bumpTransition(record);
       record.suspendedAtMs = undefined;
       record.handle.status = status;
       touch(record);
       await persistStatus(sessionId, status, false);
+    },
+
+    getQueueInfo(sessionId: string): BrowserQueueInfo | null {
+      return getQueueInfoImpl(sessionId);
+    },
+
+    getSessionStallMonitor(sessionId: string): SessionStallMonitor | null {
+      const record = sessions.get(sessionId);
+      if (record === undefined || record.closing) return null;
+      return ensureStallMonitor(record);
+    },
+
+    getSessionRuntimeInfo(sessionId: string) {
+      return getSessionRuntimeInfoImpl(sessionId);
+    },
+
+    async resumeSessionWithQueueStatus(sessionId: string): Promise<ResumeSessionQueueResult> {
+      const record = sessions.get(sessionId);
+      if (record === undefined || record.closing) return { status: 'resumed' };
+      // Issue #183 R3 10 (probe 2): reuse an already pending resume to the same target BEFORE
+      // bumping the transition generation. A `setSessionStatus('active')` immediately followed by
+      // this call must join the same queued promise — bumping here would invalidate and cancel it.
+      const existing = resumingSessions.get(sessionId);
+      if (existing !== undefined) {
+        const info = getQueueInfoImpl(sessionId);
+        if (info !== null) {
+          return {
+            status: 'queued',
+            waitingAhead: info.waitingAhead,
+            queuePosition: info.queuePosition,
+            ready: existing,
+          };
+        }
+        await existing.catch(() => undefined);
+        const latest = sessions.get(sessionId);
+        if (latest !== undefined && !latest.closing && latest.handle.status === 'active') {
+          return { status: 'resumed' };
+        }
+        return { status: 'cancelled' };
+      }
+      if (record.handle.status !== 'awaiting_human_login') {
+        // Not parked (status reads `active` while a park snapshot is still in flight): a resume
+        // request is itself a transition, so bump to invalidate that late park write.
+        bumpTransition(record);
+        return { status: 'resumed' };
+      }
+      const { queued, ready } = beginResume(sessionId, record);
+      if (!queued) {
+        await ready.catch(() => undefined);
+        const latest = sessions.get(sessionId);
+        if (latest !== undefined && !latest.closing && latest.handle.status === 'active') {
+          return { status: 'resumed' };
+        }
+        return { status: 'cancelled' };
+      }
+      const info = getQueueInfoImpl(sessionId);
+      return {
+        status: 'queued',
+        waitingAhead: info?.waitingAhead ?? 0,
+        queuePosition: info?.queuePosition ?? 1,
+        ready,
+      };
     },
 
     listSuspendedSessions(): SuspendedBrowserSession[] {
@@ -6527,65 +8215,45 @@ export function createSelfhostBrowserProvider(
       await releaseInternal(sessionId, reason);
     },
 
+    /**
+     * Issue #183 R3 02: owner-verified release for the routes. Unlike {@link releaseSession} it can
+     * still act when no in-memory record exists: a known DB local `closed` row is transitioned from
+     * the recoverable `user_closed` state to the given terminal reason and its private snapshot is
+     * deleted, so an explicit release can never be reopened. Returns true when it changed a row.
+     */
+    async releaseClosedLocalSession(
+      sessionId: string,
+      params: { workspaceId: string; ownerActorId: string; reason: string },
+    ): Promise<boolean> {
+      const record = sessions.get(sessionId);
+      if (record !== undefined) {
+        if (
+          record.handle.workspaceId !== params.workspaceId ||
+          record.handle.ownerActorId !== params.ownerActorId
+        ) {
+          return false;
+        }
+        await releaseInternal(sessionId, params.reason, {
+          workspaceId: params.workspaceId,
+          ownerActorId: params.ownerActorId,
+        });
+        return true;
+      }
+      return await markClosedLocalSessionTerminal(
+        sessionId,
+        params.workspaceId,
+        params.ownerActorId,
+        params.reason === '' ? 'release' : params.reason,
+      );
+    },
+
     async exportState(
       sessionId: string,
       exportOptions?: ExportStateOptions,
     ): Promise<SerializedBrowserState> {
       const record = require(sessionId);
       touch(record);
-      const storageState = (await record.context.storageState({ indexedDB: true })) as SerializedBrowserState['storageState'];
-      const sessionStorageByOrigin: Record<string, Record<string, string>> = {};
-      for (const page of record.context.pages()) {
-        let parsed: URL;
-        try {
-          parsed = new URL(page.url());
-        } catch {
-          continue;
-        }
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
-        try {
-          const entries = await page.evaluate(() => {
-            const g = globalThis as unknown as {
-              sessionStorage: { getItem(key: string): string | null; key(index: number): string | null; length: number };
-            };
-            const out: Record<string, string> = {};
-            for (let index = 0; index < g.sessionStorage.length; index += 1) {
-              const key = g.sessionStorage.key(index);
-              if (key !== null) out[key] = g.sessionStorage.getItem(key) ?? '';
-            }
-            return out;
-          });
-          if (Object.keys(entries).length > 0) sessionStorageByOrigin[parsed.origin] = entries;
-        } catch {
-          // A page mid-navigation can reject evaluate; skip it rather than fail the export.
-        }
-      }
-      const raw: SerializedBrowserState = {
-        schemaVersion: 1,
-        storageState,
-        sessionStorageByOrigin,
-        capturedAt: new Date().toISOString(),
-      };
-      // P0-1: never export the whole context. An explicit profile / step scope exports only
-      // its allowedDomains; an anonymous public-open session exports only the target site's
-      // registrable domain (defaults to the active page URL the operator just logged in on).
-      const allowedDomains = exportOptions?.allowedDomains ?? record.handle.allowedDomains;
-      const trustCookieDomains =
-        exportOptions?.trustCookieDomains ?? record.trustCookieDomains;
-      const trustScope =
-        trustCookieDomains === undefined || trustCookieDomains.length === 0
-          ? {}
-          : { trustCookieDomains };
-      if (allowedDomains.length > 0) {
-        return filterBrowserStateForScope(raw, { allowedDomains, ...trustScope });
-      }
-      // A profile-bound human_login session (settings pre-login / re-login) may finish on a
-      // third-party OAuth page; its own start URL decides the site scope so the site's
-      // cookies are not lost and the OAuth page's credentials are not exported.
-      const profileBoundStartUrl =
-        record.handle.profileId !== undefined ? record.initialUrl : undefined;
-      const targetUrl = exportOptions?.targetUrl ?? profileBoundStartUrl ?? record.page.url();
-      return filterBrowserStateForScope(raw, { targetUrl, ...trustScope });
+      return captureStateForRecord(record, exportOptions);
     },
 
     async issueLiveViewTicket(params: IssueLiveViewTicketParams): Promise<BrowserLiveViewTicket> {
@@ -6603,6 +8271,7 @@ export function createSelfhostBrowserProvider(
         actorId: params.actorId,
         workspaceId: params.workspaceId,
         interactive: params.interactive,
+        generation: record.sessionGeneration,
         ...(params.ttlSec === undefined ? {} : { ttlSec: params.ttlSec }),
       });
       return {
@@ -6621,12 +8290,19 @@ export function createSelfhostBrowserProvider(
       workspaceId: string,
     ): Promise<LiveViewTicketClaims> {
       // `sessionId` is part of the expectation, so a ticket minted for session A can never
-      // drive session B even when both belong to the same actor.
-      return tickets.consume(ticket, { sessionId, actorId, workspaceId });
+      // drive session B even when both belong to the same actor. The generation pins it to the
+      // current reopen generation, so a pre-reopen ticket is refused even though its HMAC/expiry
+      // still validate (Issue #183 R2 02).
+      return tickets.consume(ticket, {
+        sessionId,
+        actorId,
+        workspaceId,
+        generation: sessionGenerations.get(sessionId) ?? 0,
+      });
     },
 
     verifyLiveViewTicket(ticket: string, sessionId: string): void {
-      tickets.verify(ticket, { sessionId });
+      tickets.verify(ticket, { sessionId, generation: sessionGenerations.get(sessionId) ?? 0 });
     },
 
     async goto(
@@ -6639,6 +8315,19 @@ export function createSelfhostBrowserProvider(
       const result = await navigate(record, url, timeoutMs, normalizeWaitUntil(waitUntil));
       // A navigation invalidates any click point taken on the previous document.
       clearClick(record);
+      // Issue #183 R2 02: a key navigation is a snapshot boundary for a local session.
+      if (record.localCleanup !== undefined) {
+        const current = (() => {
+          try {
+            return record.page.url();
+          } catch {
+            return '';
+          }
+        })();
+        if (current !== '' && current !== 'about:blank') {
+          await persistLocalSnapshot(record);
+        }
+      }
       return result;
     },
 
@@ -7463,7 +9152,7 @@ export function createSelfhostBrowserProvider(
     async injectState(
       sessionId: string,
       state: SerializedBrowserState,
-      injectOptions?: { targetUrl?: string },
+      injectOptions?: { targetUrl?: string; preserveRootContext?: boolean },
     ): Promise<void> {
       const record = require(sessionId);
       touch(record);
@@ -7476,7 +9165,14 @@ export function createSelfhostBrowserProvider(
       });
       const currentUrl = record.page.url();
       const pristine = currentUrl === '' || currentUrl === 'about:blank' || !currentUrl.startsWith('http');
-      if (pristine) {
+      // Issue #183 R2 03: a persistent local context MUST never be replaced/closed by an
+      // injection — doing so closes the headed browser (kills the persistent root). The gateway
+      // now passes `preserveRootContext: true` for the first-site injection; a local session is
+      // additionally detected by its `localCleanup`. In both cases apply state in place even on
+      // a pristine (about:blank) page.
+      const preserveRootContext =
+        injectOptions?.preserveRootContext === true || record.localCleanup !== undefined;
+      if (pristine && !preserveRootContext) {
         // Recreate the context with the scoped storage state so cookies, localStorage,
         // IndexedDB and sessionStorage are all present before the first navigation.
         const oldContext = record.context;
@@ -7502,75 +9198,9 @@ export function createSelfhostBrowserProvider(
 
       // Non-pristine (e.g. the agent first opened a search engine): the page is still on
       // another origin, so all four channels must be staged for the target origin before the
-      // next navigation.
-      const cookies = (scoped.storageState.cookies ?? []) as unknown as Parameters<BrowserContext['addCookies']>[0];
-      if (cookies.length > 0) await record.context.addCookies(cookies).catch(() => undefined);
-
-      const storageByOrigin: Record<
-        string,
-        {
-          localStorage: Array<{ name: string; value: string }>;
-          sessionStorage: Record<string, string>;
-        }
-      > = {};
-      for (const origin of scoped.storageState.origins ?? []) {
-        const bucket = (storageByOrigin[origin.origin] ??= {
-          localStorage: [],
-          sessionStorage: {},
-        });
-        for (const entry of origin.localStorage ?? []) {
-          bucket.localStorage.push({ name: entry.name, value: entry.value });
-        }
-      }
-      for (const [origin, items] of Object.entries(scoped.sessionStorageByOrigin ?? {})) {
-        const bucket = (storageByOrigin[origin] ??= {
-          localStorage: [],
-          sessionStorage: {},
-        });
-        for (const [key, value] of Object.entries(items)) bucket.sessionStorage[key] = value;
-      }
-      if (Object.keys(storageByOrigin).length > 0) {
-        await record.context.addInitScript(
-          (byOrigin: Record<
-            string,
-            {
-              localStorage: Array<{ name: string; value: string }>;
-              sessionStorage: Record<string, string>;
-            }
-          >) => {
-            try {
-              const g = globalThis as unknown as {
-                location: { origin: string };
-                localStorage: { getItem(key: string): string | null; setItem(key: string, value: string): void };
-                sessionStorage: { getItem(key: string): string | null; setItem(key: string, value: string): void };
-              };
-              const bucket = byOrigin[g.location.origin];
-              if (bucket === undefined) return;
-              for (const entry of bucket.localStorage) {
-                // Only empty slots: a value the page already wrote is newer than the snapshot.
-                if (g.localStorage.getItem(entry.name) === null) {
-                  g.localStorage.setItem(entry.name, entry.value);
-                }
-              }
-              for (const [key, value] of Object.entries(bucket.sessionStorage)) {
-                if (g.sessionStorage.getItem(key) === null) g.sessionStorage.setItem(key, value);
-              }
-            } catch {
-              // storage can be blocked on some origins; never break the page
-            }
-          },
-          storageByOrigin,
-        );
-      }
-
-      // IndexedDB: Playwright has no public API to seed an existing context, so a temporary
-      // same-origin page (synthetic HTML fulfilled locally; never a real network request)
-      // writes the records before the target page loads.
-      for (const origin of scoped.storageState.origins ?? []) {
-        const databases = origin.indexedDB as unknown;
-        if (!Array.isArray(databases) || databases.length === 0) continue;
-        await seedIndexedDb(record, origin.origin, databases).catch(() => undefined);
-      }
+      // next navigation. A pristine page on a persistent local context also lands here so the
+      // root context is preserved (Issue #183 R2 03).
+      await applyStateToContext(record, scoped);
     },
 
     async extract(params: BrowserExtractParams): Promise<{ content: string; truncated: boolean; url: string }> {
@@ -7651,6 +9281,198 @@ export function createSelfhostBrowserProvider(
       return sessions.get(sessionId)?.context ?? null;
     },
 
+    async getWindowState(sessionId: string): Promise<BrowserWindowState> {
+      const record = sessions.get(sessionId);
+      const controller = record?.windowController;
+      if (record === undefined || controller === undefined) {
+        return { available: false, visible: false, state: 'unavailable', reason: 'unsupported' };
+      }
+      const real = await controller.getWindowState();
+      // Issue #183 R2 08: an OS-level manual minimize/restore is invisible to the show/hide
+      // commands, so reconcile the stall detector with the real window whenever it is read.
+      syncObservedWindowState(record, real);
+      return real;
+    },
+
+    async showWindow(
+      sessionId: string,
+      showOptions?: ShowBrowserWindowOptions,
+    ): Promise<BrowserWindowState> {
+      const record = sessions.get(sessionId);
+      const controller = record?.windowController;
+      if (record === undefined || controller === undefined) {
+        return { available: false, visible: false, state: 'unavailable', reason: 'unsupported' };
+      }
+      const next = await controller.show(showOptions);
+      syncStallWindowState(record, next.state);
+      emitWindowState(sessionId, next);
+      return next;
+    },
+
+    async hideWindow(sessionId: string): Promise<BrowserWindowState> {
+      const record = sessions.get(sessionId);
+      const controller = record?.windowController;
+      if (record === undefined || controller === undefined) {
+        return { available: false, visible: false, state: 'unavailable', reason: 'unsupported' };
+      }
+      // Issue #183 R3 09: capture the truly visible tab BEFORE hiding — once minimized every
+      // page reads hidden and the operator's real foreground tab would be lost.
+      await captureForegroundPage(record);
+      const next = await controller.hide();
+      syncStallWindowState(record, next.state);
+      emitWindowState(sessionId, next);
+      return next;
+    },
+
+    async reopenWindow(
+      sessionId: string,
+      options?: ShowBrowserWindowOptions,
+    ): Promise<BrowserWindowState> {
+      const record = sessions.get(sessionId);
+      if (record !== undefined && record.windowController !== undefined) {
+        // Issue #183 R2 04: pass the caller's focus through instead of forcing focus:true — an
+        // operator reopening into the background must not steal focus.
+        const next = await record.windowController.show(options);
+        syncStallWindowState(record, next.state);
+        emitWindowState(sessionId, next);
+        return next;
+      }
+      // A fully closed session is re-instantiated by the local runtime before calling this
+      // (which recreates the record); reaching here means it is genuinely unavailable.
+      return { available: false, visible: false, state: 'unavailable', reason: 'closed' };
+    },
+
+    async getRecoverableSessionRecord(
+      sessionId: string,
+    ): Promise<RecoverableSessionRecord | null> {
+      return readRecoverableRecord(sessionId);
+    },
+
+    async reopenLocalSession(
+      sessionId: string,
+      auth: { workspaceId: string; ownerActorId: string; focus?: boolean },
+    ): Promise<{ window: BrowserWindowState; ticket?: BrowserLiveViewTicket }> {
+      // Serialize concurrent reopens for one id (double-click): the second call joins the first.
+      const inFlight = reopenLocks.get(sessionId);
+      if (inFlight !== undefined) return inFlight;
+      const task = (async (): Promise<{ window: BrowserWindowState; ticket?: BrowserLiveViewTicket }> => {
+        const live = sessions.get(sessionId);
+        if (live !== undefined && !live.closing) {
+          // Already live (e.g. the first of two reopens already rebuilt it): just present it,
+          // honoring the caller's focus (Issue #183 R2 04).
+          const state = await presentReopenWindow(live, auth.focus);
+          return { window: state };
+        }
+        if (options.localLauncher === undefined) {
+          throw new Error('local browser launcher is not configured');
+        }
+        const row = await readRecoverableRecord(sessionId);
+        if (row === null) throw new Error('session not found');
+        if (row.workspaceId !== auth.workspaceId || row.ownerActorId !== auth.ownerActorId) {
+          throw new Error('forbidden');
+        }
+        if (!row.recoverable) throw new Error('session is not reopenable');
+        // Wait for any in-flight teardown of the previous generation before rebuilding.
+        await releasing.get(sessionId)?.catch(() => undefined);
+
+        const remainingSec = Math.max(
+          1,
+          Math.floor((Date.parse(row.expiresAt) - Date.now()) / 1000),
+        );
+        let snapshot: SerializedBrowserState | null = null;
+        if (options.loadLocalSessionSnapshot !== undefined) {
+          snapshot = await options
+            .loadLocalSessionSnapshot({
+              workspaceId: row.workspaceId,
+              ownerActorId: row.ownerActorId,
+              sessionId,
+              ...(row.profileId === undefined ? {} : { profileId: row.profileId }),
+            })
+            .catch(() => null);
+        }
+        // Issue #183 R2 N4: bump from the PERSISTED generation so a reopen after a restart never
+        // resets to 1 (which would let a stale pre-restart ticket through).
+        const persistedGen =
+          typeof row.reopenGeneration === 'number'
+            ? row.reopenGeneration
+            : (sessionGenerations.get(sessionId) ?? 0);
+        const generation = persistedGen + 1;
+        const lease = await acquireSlot({
+          priority: true,
+          ...(row.runContext === undefined
+            ? {}
+            : {
+                queue: {
+                  runId: row.runContext.runId,
+                  nodeId: row.runContext.nodeId,
+                  attempt: row.runContext.attempt,
+                  ...(row.runContext.itemKey === undefined
+                    ? {}
+                    : { itemKey: row.runContext.itemKey }),
+                },
+              }),
+        });
+        const params: CreateBrowserSessionParams = {
+          workspaceId: row.workspaceId,
+          ownerActorId: row.ownerActorId,
+          mode: row.mode,
+          allowedDomains: row.allowedDomains,
+          maxDurationSec: remainingSec,
+          idleTimeoutSec: remainingSec,
+          ...(row.profileId === undefined ? {} : { profileId: row.profileId }),
+          ...(row.lastUrl === undefined ? {} : { initialUrl: row.lastUrl }),
+          ...(snapshot === null ? {} : { initialState: snapshot }),
+          ...(row.runContext === undefined ? {} : { runContext: row.runContext }),
+        };
+        try {
+          await createLocalSessionInternal(params, lease, undefined, {
+            sessionId,
+            generation,
+            // R3 N4: the conditional commit verifies the persisted generation still equals what we
+            // read, so a concurrent reopen+close makes this instance's commit affect 0 rows.
+            expectedGeneration: persistedGen,
+            // R3 01/02: if the candidate disconnects before publication, restore the ORIGINAL
+            // recoverable metadata (closeReason + lastUrl) so the row stays fully retryable.
+            restoreOnFailure: { closeReason: row.closeReason, lastUrl: row.lastUrl },
+          });
+        } catch (error) {
+          releaseLease(lease);
+          throw error;
+        }
+        // createLocalSessionInternal has committed (row active, session live, generation set).
+        // Any failure from here must ROLL BACK to a closed row + previous generation so the
+        // reopen is retryable and never reports a fake success (Issue #183 R2 02).
+        const record = sessions.get(sessionId);
+        try {
+          const window = await presentReopenWindow(record, auth.focus);
+          // R3 02: a window that refuses to come back (`unavailable`) is a FAILURE — roll back
+          // instead of continuing to mint a ticket for a session the operator cannot see.
+          if (window.available === false) {
+            throw new Error('reopen failed: window unavailable');
+          }
+          const ticket = mintReopenTicket(row, generation);
+          return ticket === undefined ? { window } : { window, ticket };
+        } catch (error) {
+          if (record !== undefined) {
+            await requestTeardown(record, 'reopen_failed', false).catch(() => undefined);
+          } else {
+            releaseLease(lease);
+          }
+          sessionGenerations.set(sessionId, persistedGen);
+          // R3 02: preserve the anonymous private snapshot — do NOT delete it on a rollback — so
+          // the original user_closed state + lastUrl + reopenGeneration remain retryable.
+          await restoreClosedAfterReopenFailure(sessionId, persistedGen, row.closeReason, row.lastUrl);
+          throw error;
+        }
+      })();
+      reopenLocks.set(sessionId, task);
+      try {
+        return await task;
+      } finally {
+        if (reopenLocks.get(sessionId) === task) reopenLocks.delete(sessionId);
+      }
+    },
+
     async cleanup(): Promise<void> {
       for (const sessionId of [...sessions.keys()]) {
         await releaseInternal(sessionId, 'cleanup').catch(() => undefined);
@@ -7667,6 +9489,11 @@ export function createSelfhostBrowserProvider(
     },
 
     async reapOrphans(): Promise<number> {
+      // Local adapter: only reclaim orphaned local user-data dirs, never touch Docker (a Docker
+      // reap here could stop another workspace's live browser). Issue #183 R1 01.
+      if (options.localLauncher !== undefined && options.localLauncher.reapOrphans !== undefined) {
+        return await options.localLauncher.reapOrphans();
+      }
       const ids = await options.docker.listContainersByLabel(BROWSER_ROLE_LABEL).catch(() => []);
       let removed = 0;
       for (const id of ids) {
