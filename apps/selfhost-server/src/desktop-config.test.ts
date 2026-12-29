@@ -71,7 +71,7 @@ describe('desktop config', () => {
     );
   });
 
-  it('builds explicit desktop paths, locks loopback, probes port 0 and ignores ambient env', async () => {
+  it('builds explicit desktop paths, locks loopback, keeps port 0 unprobed and ignores ambient env', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'desktop-config-'));
     const storageRoot = join(dataDir, 'explicit-storage');
     const workdirRoot = join(dataDir, 'explicit-work');
@@ -103,7 +103,7 @@ describe('desktop config', () => {
     );
 
     expect(config.host).toBe('127.0.0.1');
-    expect(config.port).toBeGreaterThan(0);
+    expect(config.port).toBe(0);
     expect(config.port).not.toBe(3099);
     expect(config.port).not.toBe(9999);
     expect(config.storageRoot).toBe(storageRoot);
@@ -116,9 +116,11 @@ describe('desktop config', () => {
     expect(config.sandboxImage).toContain('sandbox:dev');
     expect(config.browserImage).toContain('browser-image:dev');
     expect(config.browserMaxConcurrency).toBe(2);
-    expect(config.publicBaseUrl).toBe(`http://127.0.0.1:${String(config.port)}`);
-    expect(config.controlBaseUrl).toBe(`http://127.0.0.1:${String(config.port)}`);
+    expect(config.publicBaseUrl).toBe('http://127.0.0.1:0');
+    expect(config.controlBaseUrl).toBe('http://127.0.0.1:0');
+    expect(config.inngest.serveUrl).toBe('http://127.0.0.1:0/inngest');
     expect(config.desktop?.autoMigrate).toBe(true);
+    expect(config.desktop?.migrationsDir).toBeUndefined();
     expect(config.modules?.scheduler?.adapter).toBe('inngest');
     expect(config.modules?.sandbox?.adapter).toBe('docker');
     expect(config.modules?.browser?.adapter).toBe('docker');
@@ -141,6 +143,13 @@ describe('desktop config', () => {
     expect(decryptSecret(restarted.signingSecret, ciphertext)).toBe('desktop-provider-key');
   });
 
+  it('passes through an explicit migrationsDir for bundled desktop installs', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'desktop-config-migrations-'));
+    const migrationsDir = join(dataDir, 'explicit-migrations');
+    const config = await createDesktopConfig({ dataDir, migrationsDir, port: 0 });
+    expect(config.desktop?.migrationsDir).toBe(migrationsDir);
+  });
+
   it('rejects a non-loopback host rather than exposing the desktop server', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'desktop-config-host-'));
     await expect(
@@ -153,10 +162,12 @@ describe('desktop config', () => {
     expect(isLoopbackBindHost('::1')).toBe(true);
     expect(isLoopbackBindHost('0.0.0.0')).toBe(false);
     expect(isLoopbackOriginAllowed('http://127.0.0.1:41234', 41234)).toBe(true);
-    expect(isLoopbackOriginAllowed('http://localhost:41234', 41234)).toBe(true);
+    expect(isLoopbackOriginAllowed('http://localhost:41234', 41234)).toBe(false);
+    expect(isLoopbackOriginAllowed('http://[::1]:41234', 41234)).toBe(false);
     expect(isLoopbackOriginAllowed('http://127.0.0.1:41235', 41234)).toBe(false);
     expect(isLoopbackOriginAllowed('http://127.0.0.1', 80)).toBe(false);
     expect(isLoopbackOriginAllowed('https://127.0.0.1:41234', 41234)).toBe(false);
+    expect(isLoopbackOriginAllowed('null', 41234)).toBe(false);
     expect(isLoopbackOriginAllowed('https://evil.example', 41234)).toBe(false);
   });
 });

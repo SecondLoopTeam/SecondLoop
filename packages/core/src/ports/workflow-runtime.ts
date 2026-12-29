@@ -125,11 +125,25 @@ export interface WorkflowFunctionHandle<TEventData = unknown, TOutput = unknown>
   readonly backend?: unknown;
 }
 
+/**
+ * Type-erased function handle accepted by `registerServe`.
+ *
+ * A typed `WorkflowFunctionHandle<TInput, TOutput>` is assignable to this contract, so callers
+ * can pass results of `defineFunction<...>()` without casts. Keeping the erased shape separate
+ * avoids the strict-function-types variance problem of `WorkflowFunctionHandle<unknown, unknown>`.
+ */
+export interface ErasedWorkflowFunctionHandle {
+  readonly id: string;
+  readonly config: WorkflowFunctionConfig;
+  readonly handler: (context: WorkflowInvocationContext<never, never>) => unknown;
+  readonly backend?: unknown;
+}
+
 /** Standard HTTP request/response handler used by `registerServe`. */
 export type WorkflowHttpHandler = (request: Request) => Promise<Response> | Response;
 
 export interface WorkflowServeRegistration {
-  functions: readonly WorkflowFunctionHandle[];
+  functions: readonly ErasedWorkflowFunctionHandle[];
   /**
    * Origin the workflow server should use to call this app back, e.g.
    * `http://127.0.0.1:3099`. Required by Inngest to avoid the container hostname drift.

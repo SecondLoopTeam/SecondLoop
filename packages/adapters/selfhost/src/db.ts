@@ -29,6 +29,8 @@ export {
   DEFAULT_MIGRATIONS_DIR,
   loadMigrationFiles,
   type DatabaseRuntimeKind,
+  type DatabaseRuntimeOptions,
+  type DatabaseRuntimeTarget,
   type MigrationFile,
   type MigrationResult,
   type PgliteRuntimeOptions,

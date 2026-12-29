@@ -157,12 +157,16 @@ export interface DeploymentModulesConfig {
 /** Desktop-only runtime metadata. Docker `loadConfig()` leaves this undefined. */
 export interface DesktopRuntimeConfig {
   dataDir: string;
-  /** Requested port from the desktop config builder (0 means an ephemeral probe). */
+  /** Requested port from the desktop config builder (0 means an ephemeral OS-assigned bind). */
   requestedPort: number;
+  /** Actual port assigned after the HTTP server binds (filled in by the server bootstrap). */
+  actualPort?: number;
   /** Absolute path of the persisted root key (`<dataDir>/secret.key`). */
   secretKeyPath: string;
   /** Apply pending SQL migrations when `createDependencies` opens the embedded database. */
   autoMigrate: boolean;
+  /** Optional explicit migration directory (needed when the server runs from a bundle). */
+  migrationsDir?: string;
   /** Reserved module sections (scheduler / sandbox / browser). */
   modules: DeploymentModulesConfig;
 }

@@ -3,8 +3,9 @@
 // node-only package would break the cloud adapter at build time, not at runtime.
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const CORE_SRC = new URL('../packages/core/src', import.meta.url).pathname;
+const CORE_SRC = fileURLToPath(new URL('../packages/core/src', import.meta.url));
 const NODE_BUILTIN = /^(node:|assert$|buffer$|child_process$|crypto$|dgram$|dns$|events$|fs$|http$|http2$|https$|net$|os$|path$|perf_hooks$|process$|querystring$|readline$|repl$|stream$|string_decoder$|timers$|tls$|tty$|url$|util$|v8$|vm$|worker_threads$|zlib$)/;
 const IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s[^'"`]*?from\s*['"]([^'"]+)['"]/g;
 const REQUIRE_RE = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;

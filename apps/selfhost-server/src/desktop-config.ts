@@ -1,4 +1,3 @@
-import { createServer as createNetServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import {
   EGRESS_DEFAULT_RELAY_PORT,
@@ -37,8 +36,10 @@ export interface DesktopConfigOptions {
   webRoot?: string;
   /** Locked to loopback; any other value is rejected. Default `127.0.0.1`. */
   host?: '127.0.0.1';
-  /** `0` (default) probes an available loopback port; a positive port is used verbatim. */
+  /** `0` (default) asks the OS for an ephemeral loopback port at listen time; positive used verbatim. */
   port?: number;
+  /** Explicit migrations directory for bundled/desktop installs; defaults to the repo path. */
+  migrationsDir?: string;
   workspaceId?: string;
   actorId?: string;
   /** Explicit legacy root secret to import into `<dataDir>/secret.key`. */
@@ -93,30 +94,6 @@ function isAllowedBrowserScreen(screen: { width: number; height: number }): bool
   );
 }
 
-/**
- * Ask the OS for an ephemeral loopback port, then release it for the control plane to bind.
- * The kernel may race in theory, so `startControlPlaneServer` still handles an OS-assigned
- * port when config.port is explicitly 0; this probe keeps desktop URLs/proxied storage origins
- * concrete before dependency construction.
- */
-export async function findAvailablePort(host: string = LOOPBACK_HOST): Promise<number> {
-  return await new Promise<number>((resolvePort, reject) => {
-    const probe = createNetServer();
-    probe.once('error', (error) => {
-      probe.close();
-      reject(error);
-    });
-    probe.listen({ host, port: 0, exclusive: true }, () => {
-      const address = probe.address();
-      const port = typeof address === 'object' && address !== null ? address.port : 0;
-      probe.close((error) => {
-        if (error) reject(error);
-        else resolvePort(port);
-      });
-    });
-  });
-}
-
 function requirePositiveInteger(value: number, label: string, min = 1, max = 65535): number {
   if (!Number.isInteger(value) || value < min || value > max) {
     throw new Error(`${label} must be an integer between ${String(min)} and ${String(max)}`);
@@ -143,7 +120,9 @@ export async function createDesktopConfig(
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
     throw new Error(`desktop port must be an integer between 0 and 65535, got ${String(requestedPort)}`);
   }
-  const port = requestedPort === 0 ? await findAvailablePort(LOOPBACK_HOST) : requestedPort;
+  // Never probe-then-release a port here: the server binds 127.0.0.1:0 and rewrites the
+  // `:0` URLs from the actual listener address before dependencies are constructed.
+  const port = requestedPort;
 
   const browserMaxConcurrency = requirePositiveInteger(
     options.browserMaxConcurrency ?? 2,
@@ -195,6 +174,9 @@ export async function createDesktopConfig(
     requestedPort,
     secretKeyPath: rootSecret.keyPath,
     autoMigrate: options.desktopAutoMigrate ?? true,
+    ...(options.migrationsDir === undefined
+      ? {}
+      : { migrationsDir: resolve(options.migrationsDir) }),
     modules,
   };
 

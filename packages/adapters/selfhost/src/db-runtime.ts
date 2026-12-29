@@ -22,6 +22,11 @@ const MIGRATION_LOCK_CHANNEL = 4_912_027;
 const MIGRATIONS_SCHEMA = 'drizzle';
 const MIGRATIONS_TABLE = '__drizzle_migrations';
 
+// Dynamic import specifiers are kept as variables so TypeScript/bundlers do not resolve the
+// optional PGlite package at build time (Docker installs can omit optional dependencies).
+const PGLITE_MODULE_ID = '@electric-sql/pglite';
+const DRIZZLE_PGLITE_MODULE_ID = 'drizzle-orm/pglite';
+
 export type DatabaseRuntimeKind = 'postgres-js' | 'pglite';
 
 export interface MigrationFile {
@@ -62,6 +67,16 @@ export interface PgliteRuntimeOptions {
   /** Override the migration directory (defaults to the repo's packages/db/migrations). */
   migrationsDir?: string;
 }
+
+export interface DatabaseRuntimeOptions {
+  /** Override the migration directory for string targets that do not carry their own. */
+  migrationsDir?: string;
+}
+
+export type DatabaseRuntimeTarget =
+  | string
+  | { kind: 'pglite'; dataDir: string; migrationsDir?: string }
+  | { kind: 'postgres-js'; url: string; migrationsDir?: string };
 
 interface JournalEntry {
   idx: number;
@@ -135,10 +150,6 @@ interface MigrationConnection {
 }
 
 interface MigrationDriver {
-  query<T extends Record<string, unknown>>(
-    sql: string,
-    params?: unknown[],
-  ): Promise<Array<T>>;
   transaction<T>(fn: (connection: MigrationConnection) => Promise<T>): Promise<T>;
 }
 
@@ -152,24 +163,27 @@ const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS "${MIGRATIONS_SCHEMA}"."${M
 /**
  * Drizzle-compatible programmatic migration runner.
  *
- * Matches @secondloop/db/migrations semantics (pg-core dialect.migrate in drizzle-orm 0.45.4):
- * create `drizzle.__drizzle_migrations`, read the newest `created_at`, and in one transaction
- * apply each journal entry whose `when` is newer, inserting its SHA-256 hash and timestamp.
- * A second run therefore executes zero statements. `DO $$ ... $$` blocks and comments stay
- * intact because splitting only uses Drizzle's own `--> statement-breakpoint` marker.
+ * Every migration is validated and applied inside one transaction. On pooled Postgres the
+ * advisory lock uses the transaction-scoped `pg_advisory_xact_lock` on that same transaction,
+ * so lock acquisition, ledger validation and migration execution are guaranteed to share one
+ * backend session (a session-level lock through a pool could unlock on a different
+ * connection). No migration in the journal uses a statement that cannot run inside a
+ * transaction (verified: no `CREATE INDEX CONCURRENTLY`, `VACUUM`, `CREATE DATABASE`, etc.).
  */
 async function runMigrations(
   driver: MigrationDriver,
   migrationsDir: string,
-  advisoryLock = false,
+  useTransactionAdvisoryLock: boolean,
 ): Promise<MigrationResult> {
   const migrations = await loadMigrationFiles(migrationsDir);
-  const useLock = advisoryLock;
 
-  const run = async (): Promise<MigrationResult> => {
-    await driver.query(CREATE_SCHEMA_SQL);
-    await driver.query(CREATE_TABLE_SQL);
-    const rows = await driver.query<{ created_at: string | number | bigint | null }>(
+  return await driver.transaction(async (tx) => {
+    if (useTransactionAdvisoryLock) {
+      await tx.query(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK_CHANNEL})`);
+    }
+    await tx.query(CREATE_SCHEMA_SQL);
+    await tx.query(CREATE_TABLE_SQL);
+    const rows = await tx.query<{ created_at: string | number | bigint | null }>(
       `SELECT created_at FROM "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ORDER BY created_at DESC LIMIT 1`,
     );
     const lastCreatedAt = rows[0]?.created_at == null ? -1 : Number(rows[0].created_at);
@@ -178,28 +192,18 @@ async function runMigrations(
     const applied: string[] = [];
     if (pending.length === 0) return { applied, skipped };
 
-    await driver.transaction(async (tx) => {
-      for (const migration of pending) {
-        for (const statement of migration.statements) {
-          await tx.exec(statement);
-        }
-        await tx.query(
-          `INSERT INTO "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ("hash", "created_at") VALUES ($1, $2)`,
-          [migration.hash, migration.when],
-        );
-        applied.push(migration.tag);
+    for (const migration of pending) {
+      for (const statement of migration.statements) {
+        await tx.exec(statement);
       }
-    });
+      await tx.query(
+        `INSERT INTO "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ("hash", "created_at") VALUES ($1, $2)`,
+        [migration.hash, migration.when],
+      );
+      applied.push(migration.tag);
+    }
     return { applied, skipped };
-  };
-
-  if (!useLock) return run();
-  await driver.query(`SELECT pg_advisory_lock(${MIGRATION_LOCK_CHANNEL})`);
-  try {
-    return await run();
-  } finally {
-    await driver.query(`SELECT pg_advisory_unlock(${MIGRATION_LOCK_CHANNEL})`).catch(() => {});
-  }
+  });
 }
 
 function createPostgresRuntime(
@@ -245,12 +249,6 @@ function createPostgresRuntime(
       const next = migrateTail.then(async () => {
         if (closed) throw new Error('postgres database runtime is closed');
         const driver: MigrationDriver = {
-          async query<T extends Record<string, unknown>>(
-            sql: string,
-            params: unknown[] = [],
-          ): Promise<Array<T>> {
-            return (await client.unsafe(sql, params as never[])) as unknown as Array<T>;
-          },
           async transaction<T>(fn: (connection: MigrationConnection) => Promise<T>): Promise<T> {
             return (await client.begin(async (tx) => {
               const connection: MigrationConnection = {
@@ -268,8 +266,9 @@ function createPostgresRuntime(
             })) as T;
           },
         };
-        // Serialize concurrent calls from one process; Postgres advisory lock also protects
-        // against a second process sharing the database.
+        // Serialize concurrent calls from one process; `pg_advisory_xact_lock` also protects
+        // against another process sharing the database, scoped to the single transaction
+        // above so the lock and migration statements run on the same reserved connection.
         return await runMigrations(driver, migrationsDir, true);
       });
       migrateTail = next.catch(() => undefined);
@@ -286,110 +285,298 @@ export function createPostgresDatabaseRuntime(
   return createPostgresRuntime(databaseUrl, options);
 }
 
+// Minimal structural boundaries for the optional PGlite packages. These deliberately avoid
+// static `import type` references so a deployment that omits optional dependencies still
+// typechecks/builds every non-PGlite path.
+interface PgliteQueryResult<Row extends Record<string, unknown> = Record<string, unknown>> {
+  rows: Row[];
+}
+
+interface PgliteTransaction {
+  exec(sql: string): Promise<unknown>;
+  query<Row extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[],
+  ): Promise<PgliteQueryResult<Row>>;
+}
+
+interface PgliteClient {
+  query<Row extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: unknown[],
+    options?: unknown,
+  ): Promise<PgliteQueryResult<Row>>;
+  exec(sql: string): Promise<unknown>;
+  transaction<T>(fn: (tx: PgliteTransaction) => Promise<T>): Promise<T>;
+  close(): Promise<void>;
+}
+
+interface PgliteModule {
+  PGlite: { create(options: { dataDir: string }): Promise<unknown> };
+}
+
+interface DrizzlePgliteModule {
+  drizzle(client: unknown): unknown;
+}
+
 /**
  * Create the embedded PGlite runtime.
  *
- * `@electric-sql/pglite` is an optional dependency and loaded dynamically so Docker
- * deployments that never touch the embedded database do not need its WASM assets at startup.
- * PGlite is single-connection; its own transaction/query mutex serializes concurrent work so
- * concurrent `db.transaction()` calls queue rather than interleaving on one connection.
+ * `@electric-sql/pglite` is an optional dependency loaded dynamically so Docker deployments
+ * that never touch the embedded database do not need its WASM assets at startup.
+ *
+ * PGlite's `close()` synchronously shuts the WASM instance down, which can turn an in-flight
+ * operation into an `unreachable` trap. We therefore wrap the client passed to Drizzle:
+ * every top-level query/transaction is reference-counted, `close()` first marks the runtime
+ * closing (new requests reject immediately) and waits for all accepted operations to settle,
+ * and only then calls PGlite's own close.
  */
 export async function createPgliteDatabaseRuntime(
   options: PgliteRuntimeOptions,
 ): Promise<DatabaseRuntime> {
+  if (options.dataDir.trim() === '') {
+    throw new Error('PGlite runtime requires a non-empty dataDir');
+  }
   const migrationsDir = options.migrationsDir ?? DEFAULT_MIGRATIONS_DIR;
-  let pgliteModule: typeof import('@electric-sql/pglite');
+  let pgliteModule: PgliteModule;
   try {
-    pgliteModule = await import('@electric-sql/pglite');
+    pgliteModule = (await import(/* @vite-ignore */ PGLITE_MODULE_ID)) as PgliteModule;
   } catch (error) {
     throw new Error(
       'PGlite runtime requires the optional dependency @electric-sql/pglite; install it to use the embedded desktop database',
       { cause: error },
     );
   }
-  let drizzleModule: typeof import('drizzle-orm/pglite');
+  let drizzleModule: DrizzlePgliteModule;
   try {
-    drizzleModule = await import('drizzle-orm/pglite');
+    drizzleModule = (await import(
+      /* @vite-ignore */ DRIZZLE_PGLITE_MODULE_ID
+    )) as DrizzlePgliteModule;
   } catch (error) {
     throw new Error('PGlite runtime requires drizzle-orm/pglite support', { cause: error });
   }
-  const { PGlite } = pgliteModule;
-  const { drizzle } = drizzleModule;
-  const client = await PGlite.create({ dataDir: options.dataDir });
-  const db = drizzle(client) as unknown as RepositoryDb;
-  let closed = false;
+
+  const rawClient = (await pgliteModule.PGlite.create({ dataDir: options.dataDir })) as PgliteClient;
+
+  let isClosing = false;
+  let inFlight = 0;
+  const drainWaiters: Array<() => void> = [];
+
+  const beginOperation = (): (() => void) => {
+    if (isClosing) throw new Error('pglite database runtime is closed');
+    inFlight += 1;
+    let settled = false;
+    return () => {
+      if (settled) return;
+      settled = true;
+      inFlight -= 1;
+      if (inFlight === 0) {
+        for (const resolveDrain of drainWaiters.splice(0)) resolveDrain();
+      }
+    };
+  };
+
+  const runTracked = async <T>(operation: () => Promise<T> | T): Promise<T> => {
+    const end = beginOperation();
+    try {
+      return await operation();
+    } finally {
+      end();
+    }
+  };
+
+  const waitForDrain = (): Promise<void> => {
+    if (inFlight === 0) return Promise.resolve();
+    return new Promise((resolveDrain) => {
+      drainWaiters.push(resolveDrain);
+    });
+  };
+
+  const trackedClient = new Proxy(rawClient, {
+    get(target, property) {
+      if (property === 'query') {
+        return (...args: unknown[]) =>
+          runTracked(() =>
+            (target.query as (...queryArgs: unknown[]) => Promise<unknown>).apply(
+              target,
+              args,
+            ),
+          );
+      }
+      if (property === 'exec') {
+        return (...args: unknown[]) =>
+          runTracked(() =>
+            (target.exec as (...execArgs: unknown[]) => Promise<unknown>).apply(target, args),
+          );
+      }
+      if (property === 'transaction') {
+        return (...args: unknown[]) =>
+          runTracked(() =>
+            (target.transaction as (...txArgs: unknown[]) => Promise<unknown>).apply(
+              target,
+              args,
+            ),
+          );
+      }
+      const value = Reflect.get(target, property, target) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  }) as unknown as PgliteClient;
+
+  const db = drizzleModule.drizzle(trackedClient) as RepositoryDb;
   let connectPromise: Promise<void> | undefined;
   let migrateTail: Promise<unknown> = Promise.resolve();
+  let closePromise: Promise<void> | undefined;
 
   return {
     kind: 'pglite',
     db,
     async connect(): Promise<void> {
-      if (closed) throw new Error('pglite database runtime is closed');
-      connectPromise ??= (async () => {
-        await client.query('SELECT 1');
-      })();
-      await connectPromise;
+      if (isClosing) throw new Error('pglite database runtime is closed');
+      if (connectPromise !== undefined) {
+        await connectPromise;
+        return;
+      }
+      connectPromise = runTracked(async () => {
+        await rawClient.query('SELECT 1');
+      });
+      try {
+        await connectPromise;
+      } catch (error) {
+        connectPromise = undefined;
+        throw error;
+      }
     },
     async close(): Promise<void> {
-      if (closed) return;
-      closed = true;
-      await client.close();
+      if (closePromise !== undefined) return await closePromise;
+      isClosing = true;
+      closePromise = (async () => {
+        await waitForDrain();
+        await rawClient.close();
+      })();
+      return await closePromise;
     },
-    async migrate(): Promise<MigrationResult> {
-      const next = migrateTail.then(async () => {
-        if (closed) throw new Error('pglite database runtime is closed');
-        const driver: MigrationDriver = {
-          async query<T extends Record<string, unknown>>(
-            sql: string,
-            params: unknown[] = [],
-          ): Promise<Array<T>> {
-            const result = await client.query<T>(sql, params);
-            return result.rows;
-          },
-          async transaction<T>(fn: (connection: MigrationConnection) => Promise<T>): Promise<T> {
-            return await client.transaction(async (tx) => {
-              const connection: MigrationConnection = {
-                async exec(sql: string): Promise<void> {
-                  await tx.exec(sql);
-                },
-                async query<Row extends Record<string, unknown>>(
-                  sql: string,
-                  params: unknown[] = [],
-                ): Promise<Array<Row>> {
-                  const result = await tx.query<Row>(sql, params);
-                  return result.rows;
-                },
-              };
-              return await fn(connection);
-            });
-          },
-        };
-        return await runMigrations(driver, migrationsDir);
+    migrate(): Promise<MigrationResult> {
+      return runTracked(async () => {
+        const previous = migrateTail;
+        const current = (async () => {
+          await previous.catch(() => undefined);
+          const driver: MigrationDriver = {
+            async transaction<T>(fn: (connection: MigrationConnection) => Promise<T>): Promise<T> {
+              return await rawClient.transaction(async (tx) => {
+                const connection: MigrationConnection = {
+                  async exec(sql: string): Promise<void> {
+                    await tx.exec(sql);
+                  },
+                  async query<Row extends Record<string, unknown>>(
+                    sql: string,
+                    params: unknown[] = [],
+                  ): Promise<Array<Row>> {
+                    const result = await tx.query<Row>(sql, params);
+                    return result.rows;
+                  },
+                };
+                return await fn(connection);
+              });
+            },
+          };
+          return await runMigrations(driver, migrationsDir, false);
+        })();
+        migrateTail = current.catch(() => undefined);
+        return await current;
       });
-      migrateTail = next.catch(() => undefined);
-      return await next;
     },
   };
 }
 
 /**
- * Convenience factory for a `DatabaseRuntime` selected by string URL.
- *
- * `pglite:<dataDir>` (or a plain filesystem path) selects PGlite; a `postgres://` /
- * `postgresql://` URL selects postgres-js. Kept purely additive so existing callers of
- * `createDatabase` keep their synchronous signature.
+ * Convenience factory for a `DatabaseRuntime` selected by string URL or an explicit runtime
+ * descriptor. `pglite:<dataDir>` (or a plain filesystem path) selects PGlite; a `postgres://`
+ * / `postgresql://` URL selects postgres-js. Unknown URL schemes fail closed instead of being
+ * misinterpreted as a PGlite directory name. The string form stays additive so existing
+ * callers of `createDatabase` keep their synchronous signature.
  */
 export async function createDatabaseRuntime(
-  target: string,
-  options: { migrationsDir?: string } = {},
+  target: DatabaseRuntimeTarget,
+  options: DatabaseRuntimeOptions = {},
 ): Promise<DatabaseRuntime> {
+  if (typeof target === 'object' && target !== null) {
+    if (target.kind === 'postgres-js') {
+      if (
+        typeof target.url !== 'string' ||
+        !/^postgres(?:ql)?:\/\//u.test(target.url)
+      ) {
+        throw new Error('postgres-js runtime requires a postgres:// or postgresql:// url');
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(target.url);
+      } catch (error) {
+        throw new Error(`invalid postgres database url: ${target.url}`, { cause: error });
+      }
+      if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+        throw new Error(`unsupported database target protocol: ${parsed.protocol}`);
+      }
+      const migrationsDir = target.migrationsDir ?? options.migrationsDir;
+      return createPostgresDatabaseRuntime(
+        target.url,
+        migrationsDir === undefined ? {} : { migrationsDir },
+      );
+    }
+    if (target.kind === 'pglite') {
+      if (typeof target.dataDir !== 'string' || target.dataDir.trim() === '') {
+        throw new Error('pglite runtime descriptor requires a non-empty dataDir');
+      }
+      const migrationsDir = target.migrationsDir ?? options.migrationsDir;
+      return await createPgliteDatabaseRuntime({
+        dataDir: target.dataDir,
+        ...(migrationsDir === undefined ? {} : { migrationsDir }),
+      });
+    }
+    const unknownKind = (target as { kind?: unknown }).kind;
+    throw new Error(`unsupported database runtime kind: ${JSON.stringify(unknownKind)}`);
+  }
+
+  if (typeof target !== 'string' || target.trim() === '') {
+    throw new Error('database target must be a non-empty string or runtime descriptor');
+  }
+
   if (target.startsWith('postgres://') || target.startsWith('postgresql://')) {
+    let parsed: URL;
+    try {
+      parsed = new URL(target);
+    } catch (error) {
+      throw new Error(`invalid postgres database url: ${target}`, { cause: error });
+    }
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      throw new Error(`unsupported database target protocol: ${parsed.protocol}`);
+    }
     return createPostgresDatabaseRuntime(target, options);
   }
-  const dataDir = target.startsWith('pglite:') ? target.slice('pglite:'.length) : target;
-  if (dataDir === '') {
-    throw new Error('pglite database runtime requires a dataDir (pglite:<path>)');
+
+  if (target.startsWith('pglite:')) {
+    const dataDir = target.slice('pglite:'.length);
+    if (dataDir.trim() === '' || dataDir.startsWith('//')) {
+      throw new Error('pglite database runtime requires a dataDir (pglite:<path>)');
+    }
+    return await createPgliteDatabaseRuntime({
+      dataDir,
+      ...(options.migrationsDir === undefined ? {} : { migrationsDir: options.migrationsDir }),
+    });
   }
-  return await createPgliteDatabaseRuntime({ dataDir, ...options });
+
+  // Reject explicit URL/scheme forms (`mysql://`, `http://`, `file:`, ...) instead of
+  // treating them as path strings. Windows drive-letter paths (`C:\...`, `C:/...`) remain
+  // valid plain filesystem targets.
+  const looksLikeWindowsDrivePath = /^[a-zA-Z]:[\\/]/u.test(target);
+  const hasUrlScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(target);
+  const hasOpaqueScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(target);
+  if (hasUrlScheme || (hasOpaqueScheme && !looksLikeWindowsDrivePath)) {
+    throw new Error(`unsupported database target protocol: ${target}`);
+  }
+
+  return await createPgliteDatabaseRuntime({
+    dataDir: target,
+    ...(options.migrationsDir === undefined ? {} : { migrationsDir: options.migrationsDir }),
+  });
 }

@@ -9,6 +9,8 @@ export {
   loadMigrationFiles,
   type DatabaseRuntime,
   type DatabaseRuntimeKind,
+  type DatabaseRuntimeOptions,
+  type DatabaseRuntimeTarget,
   type MigrationFile,
   type MigrationResult,
   type PgliteRuntimeOptions,

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sql, type SQL } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -17,6 +18,7 @@ import {
 } from '@secondloop/db';
 import type { InteractionCardV1 } from '@secondloop/core';
 import {
+  createDatabaseRuntime,
   createPgliteDatabaseRuntime,
   loadMigrationFiles,
   type DatabaseRuntime,
@@ -26,6 +28,19 @@ import {
   claimNextAbsorbEntry,
   enqueueAbsorbEntry,
 } from '../../../../apps/selfhost-server/src/skill-evolve-runtime.js';
+
+
+interface MigrationJournal {
+  entries: Array<{ idx: number; when: number; tag: string }>;
+}
+
+const MIGRATIONS_DIR = fileURLToPath(new URL('../../../db/migrations', import.meta.url));
+const JOURNAL = JSON.parse(
+  readFileSync(join(MIGRATIONS_DIR, 'meta', '_journal.json'), 'utf8'),
+) as MigrationJournal;
+const EXPECTED_MIGRATION_COUNT = JOURNAL.entries.length;
+const EXPECTED_LATEST_TAG = JOURNAL.entries[JOURNAL.entries.length - 1]?.tag;
+const EXPECTED_LATEST_WHEN = JOURNAL.entries[JOURNAL.entries.length - 1]?.when;
 
 const CARD_PAYLOAD = {
   version: 1,
@@ -81,11 +96,11 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
     if (dataDir !== undefined) rmSync(dataDir, { recursive: true, force: true });
   });
 
-  it('applies all 34 journal migrations from an empty database', async () => {
+  it('applies all journal migrations from an empty database', async () => {
     const migrations = await loadMigrationFiles();
-    expect(migrations).toHaveLength(34);
+    expect(migrations).toHaveLength(EXPECTED_MIGRATION_COUNT);
     expect(migrations[0]?.tag).toBe('0000_lonely_umar');
-    expect(migrations[33]?.tag).toBe('0033_browser_max_concurrency');
+    expect(migrations.at(-1)?.tag).toBe(EXPECTED_LATEST_TAG);
     expect(initResult.applied).toEqual(migrations.map((m) => m.tag));
     expect(initResult.skipped).toBe(0);
     console.log(
@@ -137,8 +152,8 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       runtime,
       `SELECT count(*) AS count, max(created_at) AS last_created_at FROM drizzle.__drizzle_migrations`,
     );
-    expect(Number(ledger[0]?.count)).toBe(34);
-    expect(Number(ledger[0]?.last_created_at)).toBe(migrations[33]?.when);
+    expect(Number(ledger[0]?.count)).toBe(EXPECTED_MIGRATION_COUNT);
+    expect(Number(ledger[0]?.last_created_at)).toBe(EXPECTED_LATEST_WHEN);
   }, 120_000);
 
   it('persists to disk and re-runs migrate() strictly idempotently after reopen', async () => {
@@ -146,14 +161,14 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
     try {
       const first = await createPgliteDatabaseRuntime({ dataDir: dir });
       const firstResult = await first.migrate();
-      expect(firstResult.applied).toHaveLength(34);
+      expect(firstResult.applied).toHaveLength(EXPECTED_MIGRATION_COUNT);
       await first.db.execute(sql`INSERT INTO "workspaces" ("id", "name") VALUES ('ws-persist', 'Persisted')`);
       await first.close();
 
       const second = await createPgliteDatabaseRuntime({ dataDir: dir });
       const secondResult = await second.migrate();
       expect(secondResult.applied).toEqual([]);
-      expect(secondResult.skipped).toBe(34);
+      expect(secondResult.skipped).toBe(EXPECTED_MIGRATION_COUNT);
       const rows = await queryRows<{ name: string }>(
         second,
         sql`SELECT "name" FROM "workspaces" WHERE "id" = 'ws-persist'`,
@@ -162,7 +177,7 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       // A second migrate() in the same process is also a strict no-op.
       const thirdResult = await second.migrate();
       expect(thirdResult.applied).toEqual([]);
-      expect(thirdResult.skipped).toBe(34);
+      expect(thirdResult.skipped).toBe(EXPECTED_MIGRATION_COUNT);
       await second.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -583,6 +598,95 @@ describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
       await target.close();
     } finally {
       rmSync(targetDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('accepts descriptor targets, honors explicit migrationsDir and rejects unknown protocols', async () => {
+    await expect(createDatabaseRuntime('mysql://user@host/db')).rejects.toThrow(
+      /unsupported database target protocol/u,
+    );
+    await expect(createDatabaseRuntime('http://127.0.0.1:5432/db')).rejects.toThrow(
+      /unsupported database target protocol/u,
+    );
+    await expect(createDatabaseRuntime('file:/tmp/secondloop')).rejects.toThrow(
+      /unsupported database target protocol/u,
+    );
+    await expect(
+      createDatabaseRuntime({ kind: 'postgres-js', url: 'mysql://user@host/db' }),
+    ).rejects.toThrow(/postgres:\/\/ or postgresql:\/\//u);
+    await expect(
+      createDatabaseRuntime({ kind: 'unknown', dataDir: '/tmp/nope' } as never),
+    ).rejects.toThrow(/unsupported database runtime kind/u);
+
+    const dir = tempDataDir('pglite-descriptor');
+    try {
+      const runtime = await createDatabaseRuntime({
+        kind: 'pglite',
+        dataDir: dir,
+        migrationsDir: MIGRATIONS_DIR,
+      });
+      const result = await runtime.migrate();
+      expect(result.applied).toHaveLength(EXPECTED_MIGRATION_COUNT);
+      await runtime.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('drains queued work on close, rejects new work immediately and never traps WASM', async () => {
+    const dir = tempDataDir('pglite-drain');
+    try {
+      const drain = await createPgliteDatabaseRuntime({ dataDir: dir });
+      await drain.migrate();
+
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      const firstGate = new Promise<void>((resolveGate) => {
+        releaseFirst = resolveGate;
+      });
+      const secondGate = new Promise<void>((resolveGate) => {
+        releaseSecond = resolveGate;
+      });
+
+      const firstTx = drain.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT 1`);
+        await firstGate;
+        await tx.execute(sql`SELECT 2`);
+        return 'first';
+      });
+      const secondTx = drain.db.transaction(async (tx) => {
+        await tx.execute(sql`SELECT 3`);
+        await secondGate;
+        await tx.execute(sql`SELECT 4`);
+        return 'second';
+      });
+
+      await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+      const closePromise = drain.close();
+
+      // The closing flag rejects new work before it reaches PGlite's WASM layer. Drizzle
+      // wraps driver failures, so check the underlying message in the cause chain too.
+      const rejectionText = async (operation: Promise<unknown>): Promise<string> => {
+        try {
+          await operation;
+          return '';
+        } catch (error) {
+          const err = error as { message?: string; cause?: { message?: string } };
+          return `${err.message ?? ''} ${err.cause?.message ?? ''}`;
+        }
+      };
+      expect(await rejectionText(drain.db.execute(sql`SELECT 5`))).toMatch(/closed/u);
+      expect(await rejectionText(drain.migrate())).toMatch(/closed/u);
+      expect(await rejectionText(drain.connect())).toMatch(/closed/u);
+
+      // Already-accepted transactions are allowed to settle before the raw client closes.
+      releaseFirst();
+      releaseSecond();
+      await expect(firstTx).resolves.toBe('first');
+      await expect(secondTx).resolves.toBe('second');
+      await expect(closePromise).resolves.toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 120_000);
 });
