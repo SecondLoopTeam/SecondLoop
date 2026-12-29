@@ -1,0 +1,588 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sql, type SQL } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  createPendingInteractionCard,
+  createWorkbenchStore,
+  createWorkflowStore,
+  insertBuildJob,
+  insertStepEditTask,
+  pruneBuildJobs,
+  pruneStepEditTasks,
+  updateBuildJob,
+  updateStepEditTask,
+} from '@secondloop/db';
+import type { InteractionCardV1 } from '@secondloop/core';
+import {
+  createPgliteDatabaseRuntime,
+  loadMigrationFiles,
+  type DatabaseRuntime,
+} from '../src/db-runtime.js';
+import { createSelfhostEventBus } from '../src/event-bus.js';
+import {
+  claimNextAbsorbEntry,
+  enqueueAbsorbEntry,
+} from '../../../../apps/selfhost-server/src/skill-evolve-runtime.js';
+
+const CARD_PAYLOAD = {
+  version: 1,
+  kind: 'confirm',
+  title: '确认',
+  description: '测试卡片',
+} as InteractionCardV1;
+
+async function queryRows<T extends Record<string, unknown>>(
+  runtime: DatabaseRuntime,
+  query: SQL,
+): Promise<T[]> {
+  const result = await runtime.db.execute(query);
+  if (Array.isArray(result)) return result as T[];
+  const wrapped = result as unknown as { rows?: T[] };
+  return wrapped.rows ?? [];
+}
+
+async function rawRows<T extends Record<string, unknown>>(
+  runtime: DatabaseRuntime,
+  statement: string,
+): Promise<T[]> {
+  return await queryRows<T>(runtime, sql.raw(statement));
+}
+
+function tempDataDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), `pglite-${prefix}-`));
+}
+
+describe('PGlite embedded runtime (Wave 0 hard gate)', () => {
+  let dataDir: string;
+  let runtime: DatabaseRuntime;
+  let initResult: { applied: string[]; skipped: number };
+  let initDurationMs: number;
+  let pgliteVersion: string;
+
+  beforeAll(async () => {
+    dataDir = tempDataDir('pglite-main');
+    const started = performance.now();
+    runtime = await createPgliteDatabaseRuntime({ dataDir });
+    await runtime.connect();
+    initResult = await runtime.migrate();
+    initDurationMs = performance.now() - started;
+    const versionRows = await rawRows<{ server_version: string }>(
+      runtime,
+      'SELECT current_setting($$server_version$$) AS server_version',
+    );
+    pgliteVersion = versionRows[0]?.server_version ?? 'unknown';
+  }, 120_000);
+
+  afterAll(async () => {
+    await runtime?.close();
+    if (dataDir !== undefined) rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('applies all 34 journal migrations from an empty database', async () => {
+    const migrations = await loadMigrationFiles();
+    expect(migrations).toHaveLength(34);
+    expect(migrations[0]?.tag).toBe('0000_lonely_umar');
+    expect(migrations[33]?.tag).toBe('0033_browser_max_concurrency');
+    expect(initResult.applied).toEqual(migrations.map((m) => m.tag));
+    expect(initResult.skipped).toBe(0);
+    console.log(
+      `[pglite-probe] version=${pgliteVersion} migrations=${initResult.applied.length} initMs=${initDurationMs.toFixed(1)}`,
+    );
+
+    const tables = await rawRows<{ table_name: string }>(
+      runtime,
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+    );
+    const tableNames = new Set(tables.map((row) => row.table_name));
+    for (const expected of [
+      'runs',
+      'sandbox_results',
+      'build_jobs',
+      'step_edit_tasks',
+      'providers',
+      'models',
+      'agent_interaction_cards',
+      'skill_versions',
+      'skill_version_samples',
+      'browser_antibot_settings',
+      'step_edit_events',
+    ]) {
+      expect(tableNames.has(expected), `table ${expected} should exist`).toBe(true);
+    }
+
+    const views = await rawRows<{ table_name: string }>(
+      runtime,
+      `SELECT table_name FROM information_schema.views WHERE table_schema = 'public'`,
+    );
+    expect(views.map((row) => row.table_name)).toContain('skill_version_stats');
+
+    const indexes = await rawRows<{ indexname: string }>(
+      runtime,
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`,
+    );
+    const indexNames = new Set(indexes.map((row) => row.indexname));
+    for (const expected of [
+      'skill_versions_active_node_idx',
+      'agent_interaction_cards_live_key_idx',
+      'sandbox_results_attempt_idx',
+      'step_edit_tasks_active_node_idx',
+    ]) {
+      expect(indexNames.has(expected), `index ${expected} should exist`).toBe(true);
+    }
+
+    const ledger = await rawRows<{ count: string | number; last_created_at: string | number }>(
+      runtime,
+      `SELECT count(*) AS count, max(created_at) AS last_created_at FROM drizzle.__drizzle_migrations`,
+    );
+    expect(Number(ledger[0]?.count)).toBe(34);
+    expect(Number(ledger[0]?.last_created_at)).toBe(migrations[33]?.when);
+  }, 120_000);
+
+  it('persists to disk and re-runs migrate() strictly idempotently after reopen', async () => {
+    const dir = tempDataDir('pglite-persist');
+    try {
+      const first = await createPgliteDatabaseRuntime({ dataDir: dir });
+      const firstResult = await first.migrate();
+      expect(firstResult.applied).toHaveLength(34);
+      await first.db.execute(sql`INSERT INTO "workspaces" ("id", "name") VALUES ('ws-persist', 'Persisted')`);
+      await first.close();
+
+      const second = await createPgliteDatabaseRuntime({ dataDir: dir });
+      const secondResult = await second.migrate();
+      expect(secondResult.applied).toEqual([]);
+      expect(secondResult.skipped).toBe(34);
+      const rows = await queryRows<{ name: string }>(
+        second,
+        sql`SELECT "name" FROM "workspaces" WHERE "id" = 'ws-persist'`,
+      );
+      expect(rows[0]?.name).toBe('Persisted');
+      // A second migrate() in the same process is also a strict no-op.
+      const thirdResult = await second.migrate();
+      expect(thirdResult.applied).toEqual([]);
+      expect(thirdResult.skipped).toBe(34);
+      await second.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('probe 0015: DO $$ / pg_index / regclass widened primary keys', async () => {
+    const rows = await rawRows<{ table_name: string; has_item_key: boolean }>(
+      runtime,
+      `SELECT c.relname AS table_name, EXISTS (
+         SELECT 1 FROM pg_index i
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+         WHERE i.indrelid = c.oid AND i.indisprimary AND a.attname = 'item_key'
+       ) AS has_item_key
+       FROM pg_class c
+       WHERE c.relname IN ('approvals', 'active_jobs') ORDER BY c.relname`,
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.has_item_key)).toBe(true);
+
+    const constraints = await rawRows<{ conname: string }>(
+      runtime,
+      `SELECT conname FROM pg_constraint
+       WHERE conrelid IN ('approvals'::regclass, 'active_jobs'::regclass) AND contype = 'p'
+       ORDER BY conname`,
+    );
+    expect(constraints.map((row) => row.conname)).toEqual([
+      'active_jobs_run_id_node_id_item_key_pk',
+      'approvals_run_id_node_id_item_key_attempt_pk',
+    ]);
+
+    // Re-running 0015's statements exercises the DO $$ guard branch (no-op, no error).
+    const migration = (await loadMigrationFiles()).find((m) => m.tag === '0015_item_dimension');
+    expect(migration).toBeDefined();
+    for (const statement of migration?.statements ?? []) {
+      await runtime.db.execute(sql.raw(statement));
+    }
+  }, 60_000);
+
+  it('probe 0021: CTE + DML + jsonb_build_object migrates legacy rows', async () => {
+    await runtime.db.execute(sql`DELETE FROM "provider_credentials" WHERE "workspace_id" = 'ws-0021'`);
+    await runtime.db.execute(sql`
+      INSERT INTO "provider_credentials"
+        ("workspace_id", "provider", "protocol", "base_url", "api_key_ciphertext", "default_model", "inherit_agent", "supports_vision", "advanced_params_json")
+      VALUES
+        ('ws-0021', 'agent', 'openai-compatible', 'https://llm.example/v1', 'ct-agent', 'gpt-4o-mini', false, 'true', '{"reasoningEffort":"high","temperature":0.3}'::jsonb),
+        ('ws-0021', 'image', 'openai-compatible', 'https://llm.example/v1', 'ct-agent', 'gpt-image-2', true, 'false', '{}'::jsonb),
+        ('ws-0021', 'fast_text', 'openai-compatible', 'https://llm.example/v1', 'ct-agent', 'gpt-4o-mini', true, 'false', '{}'::jsonb)
+    `);
+    const migration = (await loadMigrationFiles()).find((m) => m.tag === '0021_provider_catalog');
+    expect(migration).toBeDefined();
+    for (const statement of migration?.statements ?? []) {
+      await runtime.db.execute(sql.raw(statement));
+    }
+
+    const providers = await queryRows<{ name: string; protocol: string }>(
+      runtime,
+      sql`SELECT "name", "protocol" FROM "providers" WHERE "workspace_id" = 'ws-0021' ORDER BY "name"`,
+    );
+    expect(providers.length).toBeGreaterThanOrEqual(1);
+    expect(providers[0]?.protocol).toBe('openai-compatible');
+
+    const models = await queryRows<{
+      model_key: string;
+      kind: string;
+      capabilities_json: unknown;
+      defaults_json: unknown;
+    }>(
+      runtime,
+      sql`SELECT "model_key", "kind", "capabilities_json", "defaults_json"
+          FROM "models" WHERE "workspace_id" = 'ws-0021' ORDER BY "kind", "model_key"`,
+    );
+    const llm = models.find((row) => row.kind === 'llm');
+    expect(llm?.model_key).toBe('gpt-4o-mini');
+    const capabilities =
+      typeof llm?.capabilities_json === 'string'
+        ? (JSON.parse(llm.capabilities_json) as Record<string, unknown>)
+        : (llm?.capabilities_json as Record<string, unknown>);
+    expect(capabilities?.['vision']).toBe('true');
+    expect(capabilities?.['reasoning']).toEqual({
+      supported: true,
+      tiers: ['off', 'low', 'medium', 'high'],
+    });
+    const defaults =
+      typeof llm?.defaults_json === 'string'
+        ? (JSON.parse(llm.defaults_json) as Record<string, unknown>)
+        : (llm?.defaults_json as Record<string, unknown>);
+    expect(defaults?.['reasoningEffort']).toBe('high');
+    expect(defaults?.['temperature']).toBe(0.3);
+
+    const defaultsRows = await queryRows<{ llm_model_id: string | null; image_model_id: string | null }>(
+      runtime,
+      sql`SELECT "llm_model_id", "image_model_id" FROM "workspace_model_defaults" WHERE "workspace_id" = 'ws-0021'`,
+    );
+    expect(defaultsRows[0]?.llm_model_id).not.toBeNull();
+    expect(defaultsRows[0]?.image_model_id).not.toBeNull();
+  }, 60_000);
+
+  it('probe 0030: CREATE OR REPLACE VIEW with FILTER aggregates correctly', async () => {
+    await runtime.db.execute(sql`
+      INSERT INTO "skill_version_samples"
+        ("id", "workspace_id", "graph_id", "node_id", "content_hash", "version_id", "run_id", "item_key", "attempt", "skill_id", "skill_version", "outcome", "duration_ms", "prompt_tokens")
+      VALUES
+        ('s-1', 'ws-0030', 'g-1', 'n-1', 'hash-a', 'v-1', 'r-1', '', 1, 'skill-a', '1.0.0', 'succeeded', 100, 10),
+        ('s-2', 'ws-0030', 'g-1', 'n-1', 'hash-a', 'v-1', 'r-2', '', 1, 'skill-a', '1.0.0', 'failed', 300, 30),
+        ('s-3', 'ws-0030', 'g-1', 'n-1', 'hash-a', 'v-1', 'r-3', '', 1, 'skill-a', '1.0.0', 'succeeded', 200, 20)
+    `);
+    const migration = (await loadMigrationFiles()).find(
+      (m) => m.tag === '0030_skill_evolution_versions',
+    );
+    const viewStatement = migration?.statements.find((statement) =>
+      statement.includes('CREATE OR REPLACE VIEW'),
+    );
+    expect(viewStatement).toBeDefined();
+    await runtime.db.execute(sql.raw(viewStatement ?? ''));
+
+    const stats = await queryRows<{
+      sample_count: number;
+      success_count: number;
+      success_rate: number;
+      avg_duration_ms: number;
+    }>(
+      runtime,
+      sql`SELECT "sample_count", "success_count", "success_rate", "avg_duration_ms"
+          FROM "skill_version_stats" WHERE "version_id" = 'v-1'`,
+    );
+    expect(Number(stats[0]?.sample_count)).toBe(3);
+    expect(Number(stats[0]?.success_count)).toBe(2);
+    expect(Number(stats[0]?.success_rate)).toBeCloseTo(2 / 3, 5);
+    expect(Number(stats[0]?.avg_duration_ms)).toBe(200);
+  }, 60_000);
+
+  it('probe 0032: window dedupe UPDATE and partial unique index raise 23505', async () => {
+    const migration = (await loadMigrationFiles()).find(
+      (m) => m.tag === '0032_skill_lifecycle_origin',
+    );
+    expect(migration).toBeDefined();
+    const updateStatement = migration?.statements.find((statement) =>
+      statement.trim().startsWith('UPDATE'),
+    );
+    const indexStatement = migration?.statements.find((statement) =>
+      statement.includes('CREATE UNIQUE INDEX'),
+    );
+    expect(updateStatement).toBeDefined();
+    expect(indexStatement).toBeDefined();
+
+    // Insert two active rows with the index temporarily absent, then run 0032's window UPDATE.
+    await runtime.db.execute(sql`DROP INDEX IF EXISTS "skill_versions_active_node_idx"`);
+    await runtime.db.execute(sql`DELETE FROM "skill_versions" WHERE "workspace_id" = 'ws-0032'`);
+    await runtime.db.execute(sql`
+      INSERT INTO "skill_versions" ("id", "workspace_id", "graph_id", "node_id", "content_hash", "status", "created_at")
+      VALUES
+        ('sv-old', 'ws-0032', 'g-1', 'n-1', 'hash-old', 'active', '2025-01-01T00:00:00Z'),
+        ('sv-new', 'ws-0032', 'g-1', 'n-1', 'hash-new', 'active', '2025-01-02T00:00:00Z')
+    `);
+    await runtime.db.execute(sql.raw(updateStatement ?? ''));
+    await runtime.db.execute(sql.raw(indexStatement ?? ''));
+
+    const activeRows = await queryRows<{ id: string; status: string }>(
+      runtime,
+      sql`SELECT "id", "status" FROM "skill_versions" WHERE "workspace_id" = 'ws-0032' ORDER BY "id"`,
+    );
+    expect(activeRows).toEqual([
+      { id: 'sv-new', status: 'active' },
+      { id: 'sv-old', status: 'retired' },
+    ]);
+
+    let uniqueCode: string | undefined;
+    try {
+      await runtime.db.execute(sql`
+        INSERT INTO "skill_versions" ("id", "workspace_id", "graph_id", "node_id", "content_hash", "status")
+        VALUES ('sv-dup', 'ws-0032', 'g-1', 'n-1', 'hash-dup', 'active')
+      `);
+    } catch (error) {
+      const wrapped = error as { code?: string; cause?: { code?: string } };
+      uniqueCode = wrapped.code ?? wrapped.cause?.code;
+    }
+    expect(uniqueCode).toBe('23505');
+
+    // A non-active row is outside the partial index and can duplicate the node key.
+    await runtime.db.execute(sql`
+      INSERT INTO "skill_versions" ("id", "workspace_id", "graph_id", "node_id", "content_hash", "status")
+      VALUES ('sv-candidate', 'ws-0032', 'g-1', 'n-1', 'hash-candidate', 'candidate')
+    `);
+  }, 60_000);
+
+  it('probe skill-evolve-runtime: FOR UPDATE SKIP LOCKED claims distinct entries', async () => {
+    await enqueueAbsorbEntry(runtime.db, {
+      runId: 'run-lock',
+      nodeId: 'n-1',
+      itemKey: 'e1',
+      attempt: 1,
+      fingerprint: 'f-1',
+    });
+    await enqueueAbsorbEntry(runtime.db, {
+      runId: 'run-lock',
+      nodeId: 'n-1',
+      itemKey: 'e2',
+      attempt: 1,
+      fingerprint: 'f-2',
+    });
+    const claimed = await Promise.all([
+      claimNextAbsorbEntry(runtime.db, { runId: 'run-lock', nodeId: 'n-1' }),
+      claimNextAbsorbEntry(runtime.db, { runId: 'run-lock', nodeId: 'n-1' }),
+    ]);
+    expect(claimed.map((entry) => entry?.itemKey).sort()).toEqual(['e1', 'e2']);
+    expect(claimed.every((entry) => entry?.status === 'absorbing')).toBe(true);
+    expect(
+      await claimNextAbsorbEntry(runtime.db, { runId: 'run-lock', nodeId: 'n-1' }),
+    ).toBeNull();
+  }, 60_000);
+
+  it('runs the three db.transaction() paths concurrently without deadlock or corruption', async () => {
+    const now = Date.now();
+
+    // 1. build-jobs.ts pruneBuildJobs: concurrent transactions deleting expired jobs + events.
+    for (let i = 0; i < 12; i += 1) {
+      const id = `bj-${i}`;
+      await insertBuildJob(
+        runtime.db,
+        id,
+        { workspaceId: 'ws-tx', graphId: 'g-tx', instruction: `job ${i}` },
+        1_000 + i,
+      );
+      await updateBuildJob(runtime.db, id, 'completed', { expiresAt: 1 }, now);
+    }
+    const buildPruned = await Promise.all([
+      pruneBuildJobs(runtime.db, now),
+      pruneBuildJobs(runtime.db, now),
+      pruneBuildJobs(runtime.db, now),
+      pruneBuildJobs(runtime.db, now),
+    ]);
+    expect(buildPruned.reduce((sum, count) => sum + count, 0)).toBe(12);
+
+    // 2. step-edit.ts pruneStepEditTasks: concurrent transactions deleting expired tasks.
+    for (let i = 0; i < 12; i += 1) {
+      const id = `se-${i}`;
+      await insertStepEditTask(
+        runtime.db,
+        id,
+        {
+          workspaceId: 'ws-tx',
+          graphId: 'g-tx',
+          nodeId: `n-${i}`,
+          instruction: `edit ${i}`,
+          baseRevision: 1,
+        },
+        1_000 + i,
+      );
+      await updateStepEditTask(runtime.db, id, 'applied', { expiresAt: 1 }, now);
+    }
+    const stepPruned = await Promise.all([
+      pruneStepEditTasks(runtime.db, now),
+      pruneStepEditTasks(runtime.db, now),
+      pruneStepEditTasks(runtime.db, now),
+      pruneStepEditTasks(runtime.db, now),
+    ]);
+    expect(stepPruned.reduce((sum, count) => sum + count, 0)).toBe(12);
+
+    // 3. interaction-cards.ts createPendingInteractionCard: concurrent transactions creating
+    //    independent cards plus a same-conversation race exercising supersede + retry.
+    const independent = await Promise.all(
+      Array.from({ length: 8 }, (_, index) =>
+        createPendingInteractionCard(
+          runtime.db,
+          {
+            workspaceId: 'ws-tx',
+            graphId: 'g-tx',
+            scope: 'chat',
+            conversationKey: `conv-${index}`,
+            payload: CARD_PAYLOAD,
+          },
+          now,
+        ),
+      ),
+    );
+    expect(new Set(independent.map((card) => card.id)).size).toBe(8);
+
+    const sameConversationResults = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        createPendingInteractionCard(
+          runtime.db,
+          {
+            workspaceId: 'ws-tx',
+            graphId: 'g-tx',
+            scope: 'chat',
+            conversationKey: 'conv-race',
+            payload: CARD_PAYLOAD,
+          },
+          now,
+        ),
+      ),
+    );
+    expect(sameConversationResults).toHaveLength(4);
+    const cardRows = await queryRows<{ status: string }>(
+      runtime,
+      sql`SELECT "status" FROM "agent_interaction_cards"
+          WHERE "workspace_id" = 'ws-tx' AND "conversation_key" = 'conv-race'`,
+    );
+    expect(cardRows.filter((row) => row.status === 'pending')).toHaveLength(1);
+    expect(cardRows.filter((row) => row.status === 'superseded')).toHaveLength(3);
+  }, 120_000);
+
+  it('reuses existing stores consistently under PGlite (event bus + workflows)', async () => {
+    const bus = createSelfhostEventBus({ db: runtime.db });
+    await bus.publish('run-store', {
+      runId: 'run-store',
+      nodeId: 'n-1',
+      attempt: 1,
+      seq: 0,
+      ts: Date.now(),
+      kind: 'node_started',
+      payload: {},
+    } as never);
+    const replayed = await bus.replayAfterSeq('run-store', 0);
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]?.seq).toBe(1);
+
+    const workspaceId = `ws-store-${randomUUID()}`;
+    const workflows = createWorkflowStore(runtime.db);
+    await workflows.create({ workspaceId, graphId: 'g-store', name: 'Store smoke' });
+    expect((await workflows.get(workspaceId, 'g-store'))?.name).toBe('Store smoke');
+    expect((await workflows.list(workspaceId)).map((row) => row.graphId)).toEqual(['g-store']);
+
+    const workbench = createWorkbenchStore(runtime.db);
+    const graph = { graphId: 'g-store', version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 };
+    const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
+    const saved = await workbench.save({
+      workspaceId,
+      graphId: 'g-store',
+      graph,
+      blackboard,
+      positions: {},
+    });
+    expect(saved.ok).toBe(true);
+    const stepped = await workbench.save({
+      workspaceId,
+      graphId: 'g-store',
+      graph: { ...graph, version: 2 },
+      blackboard,
+      positions: {},
+      baseRevision: saved.revision,
+      pushUndo: true,
+    });
+    expect(stepped.ok).toBe(true);
+    const loaded = await workbench.load(workspaceId, 'g-store');
+    expect(loaded?.revision).toBe(stepped.revision);
+    const undone = await workbench.undo({
+      workspaceId,
+      graphId: 'g-store',
+      baseRevision: stepped.revision,
+    });
+    expect(undone.ok).toBe(true);
+    bus.closeAll();
+  }, 60_000);
+
+  it('round-trips jsonb / timestamptz / uuid / text[] through SQL export into a fresh PGlite', async () => {
+    await runtime.db.execute(sql`DROP TABLE IF EXISTS "pg_compat_probe"`);
+    await runtime.db.execute(sql`
+      CREATE TABLE "pg_compat_probe" (
+        "id" text PRIMARY KEY NOT NULL,
+        "payload" jsonb NOT NULL,
+        "created_at" timestamp with time zone NOT NULL,
+        "ref" uuid NOT NULL,
+        "tags" text[] NOT NULL
+      )
+    `);
+    await runtime.db.execute(sql`
+      INSERT INTO "pg_compat_probe" ("id", "payload", "created_at", "ref", "tags")
+      VALUES (
+        'row-1',
+        '{"a":1,"b":[true,null],"中文":"值"}'::jsonb,
+        '2025-01-02T03:04:05.123Z'::timestamptz,
+        '123e4567-e89b-12d3-a456-426614174000'::uuid,
+        ARRAY['alpha','中文','quote''s']::text[]
+      )
+    `);
+
+    const dump = await rawRows<{ statement: string }>(
+      runtime,
+      `SELECT format(
+         'INSERT INTO "pg_compat_probe" ("id", "payload", "created_at", "ref", "tags") VALUES (%L, %L::jsonb, %L::timestamptz, %L::uuid, %L::text[]);',
+         "id", "payload"::text, "created_at"::text, "ref"::text, "tags"::text
+       ) AS statement
+       FROM "pg_compat_probe" ORDER BY "id"`,
+    );
+    expect(dump).toHaveLength(1);
+
+    const targetDir = tempDataDir('pglite-target');
+    try {
+      const target = await createPgliteDatabaseRuntime({ dataDir: targetDir });
+      await target.db.execute(sql`
+        CREATE TABLE "pg_compat_probe" (
+          "id" text PRIMARY KEY NOT NULL,
+          "payload" jsonb NOT NULL,
+          "created_at" timestamp with time zone NOT NULL,
+          "ref" uuid NOT NULL,
+          "tags" text[] NOT NULL
+        )
+      `);
+      for (const row of dump) {
+        await target.db.execute(sql.raw(row.statement));
+      }
+      const projection = `
+        SELECT "id", "payload"::text AS payload, "ref"::text AS ref, "tags"::text AS tags,
+          to_char("created_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at
+        FROM "pg_compat_probe" ORDER BY "id"`;
+      const sourceRows = await rawRows(runtime, projection);
+      const targetRows = await rawRows(target, projection);
+      expect(targetRows).toEqual(sourceRows);
+      expect(sourceRows[0]).toEqual({
+        id: 'row-1',
+        payload: '{"a": 1, "b": [true, null], "中文": "值"}',
+        ref: '123e4567-e89b-12d3-a456-426614174000',
+        tags: "{alpha,中文,quote's}",
+        created_at: '2025-01-02T03:04:05.123Z',
+      });
+      await target.close();
+    } finally {
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+});

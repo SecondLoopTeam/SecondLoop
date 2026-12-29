@@ -1,6 +1,20 @@
 export type { InngestConfig, LlmConfig, SandboxLimits, SelfhostConfig } from './config.js';
 
-export { createDatabase, type SelfhostDatabase } from './db.js';
+export {
+  createDatabase,
+  createDatabaseRuntime,
+  createPgliteDatabaseRuntime,
+  createPostgresDatabaseRuntime,
+  DEFAULT_MIGRATIONS_DIR,
+  loadMigrationFiles,
+  type DatabaseRuntime,
+  type DatabaseRuntimeKind,
+  type MigrationFile,
+  type MigrationResult,
+  type PgliteRuntimeOptions,
+  type PostgresRuntimeOptions,
+  type SelfhostDatabase,
+} from './db.js';
 
 export {
   createLocalStorage,
@@ -139,6 +153,19 @@ export {
 export { deriveSecret, equalText, hmacSha256Base64Url, hmacSha256Hex } from './signing.js';
 
 export { decryptSecret, encryptSecret } from './credential-crypto.js';
+
+export {
+  DEFAULT_SECRET_KEY_FILENAME,
+  GENERATED_SECRET_KEY_BYTES,
+  importSecretKey,
+  loadOrCreateSecretKey,
+  readSecretKey,
+  resolveSecretKeyPath,
+  validateRootSecret,
+  type LoadRootSecretOptions,
+  type RootSecretLocationOptions,
+  type RootSecretResult,
+} from './secret-key-store.js';
 
 export { decryptWithOptions, encryptWithOptions, type SecretCryptoOptions } from './credential-crypto.js';
 

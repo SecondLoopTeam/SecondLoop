@@ -74,3 +74,30 @@ jobs:
       - name: Stop Inngest
         if: always()
         run: docker rm -f inngest || true
+
+  desktop-no-docker:
+    name: Desktop (no Docker) / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: packages/core zero Node dependency gate
+        run: pnpm run check:core-purity
+      - run: pnpm run typecheck
+      - name: PGlite migrations, reopen/idempotency and PG feature probes
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/db-pglite.test.ts --retry 0
+      - name: Desktop root-secret store security
+        run: pnpm --filter @secondloop/adapters-selfhost exec vitest run test/secret-key-store.test.ts --retry 0
+      - name: Desktop config and loopback CORS security
+        run: pnpm --filter @secondloop/selfhost-server exec vitest run src/desktop-config.test.ts src/desktop-server.integration.test.ts --retry 0

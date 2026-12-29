@@ -2,9 +2,8 @@ import { mkdir } from 'node:fs/promises';
 import { networkInterfaces } from 'node:os';
 import { basename } from 'node:path';
 import {
-  createDatabase,
+  createDatabaseRuntime,
   createDockerEngine,
-  createInngestClient,
   createLocalStorage,
   createSelfhostAuth,
   createSelfhostDurableRunner,
@@ -16,11 +15,9 @@ import {
   createSelfhostEventBus,
   createSelfhostLlmGateway,
   createSelfhostRepository,
-  createSelfhostSandbox,
   DEFAULT_BROWSER_PROFILE_TTL_DAYS,
   createSelfhostBrowserProfileStore,
   createSelfhostLocalAccessGrantStore,
-  createSelfhostBrowserProvider,
   createSelfhostSecretVault,
   createBrowserMcpGateway,
   resolveBrowserCrashFailThreshold,
@@ -30,6 +27,7 @@ import {
   type LocalStorage,
   type SandboxProxyTokenClaims,
   type SelfhostBrowserProfileStore,
+  type SelfhostBrowserProviderOptions,
   type SelfhostLocalAccessGrantStore,
   type SelfhostBrowserProvider,
   type SelfhostSandbox,
@@ -199,6 +197,13 @@ import type { AgentEventRateLimits } from './routes.js';
 import { createRunMaintenance, type RunMaintenance } from './run-maintenance.js';
 import { createRunNodeVariantResolver } from './skill-evolve-runtime.js';
 import { createStepEditInteractionResponder } from './step-fix-apply.js';
+import {
+  defaultSchedulerFactory,
+  type SchedulerFactory,
+  type SchedulerRuntime,
+} from './factories/scheduler.js';
+import { defaultSandboxFactory, type SandboxFactory } from './factories/sandbox.js';
+import { defaultBrowserFactory, type BrowserFactory } from './factories/browser.js';
 
 /**
  * One wiring point, created once at startup.
@@ -321,7 +326,7 @@ export interface Dependencies {
   mcpOAuthStore?: SelfhostMcpOAuthStore;
   /** Issue #89: OAuth 2.1 PKCE/DCR/refresh client used by the routes + runtime. */
   mcpOAuth?: McpOAuthClient;
-  inngest: ReturnType<typeof createInngestClient>;
+  inngest: SchedulerRuntime;
   durableRunner: ReturnType<typeof createSelfhostDurableRunner>;
   auth: ReturnType<typeof createSelfhostAuth>;
   /** Verify the job token a sandbox presents; null on any defect or revoked job. */
@@ -965,11 +970,28 @@ export function browserSessionStartedEvent(info: {
   } as CanvasStreamEvent;
 }
 
-export async function createDependencies(config: ServerConfig): Promise<Dependencies> {
+export interface DependencyFactories {
+  scheduler?: SchedulerFactory;
+  sandbox?: SandboxFactory;
+  browser?: BrowserFactory;
+}
+
+export async function createDependencies(
+  config: ServerConfig,
+  factories: DependencyFactories = {},
+): Promise<Dependencies> {
   await mkdir(config.workdirRoot, { recursive: true });
   await mkdir(config.storageRoot, { recursive: true });
 
-  const database = createDatabase(config.databaseUrl);
+  const database = await createDatabaseRuntime(config.databaseUrl);
+  try {
+    if (config.desktop?.autoMigrate === true) {
+      await database.migrate();
+    }
+  } catch (error) {
+    await database.close().catch(() => undefined);
+    throw error;
+  }
   const db = database.db;
 
   const storage = createLocalStorage({
@@ -1111,22 +1133,9 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
     isJobActive,
   });
 
-  const sandbox = createSelfhostSandbox({
-    docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
-    workdirRoot: config.workdirRoot,
-    image: config.sandboxImage,
-    limits: config.sandboxLimits,
-    ...(config.sandboxNetwork === '' ? {} : { network: config.sandboxNetwork }),
-    publicBaseUrl: config.publicBaseUrl,
-    // Keep the container's MCP client timeout above a long attended takeover instead of the
-    // old 6-minute default (there is no server-side auto-stop timer any more; Issue #30).
-    browserMcpTimeoutMs: 2_400_000,
-    // Left empty on purpose: the sandbox names no model, so the proxy resolves the agent
-    // role at call time. Pinning `config.llm.defaultModel` here is what made a model saved
-    // in the settings dialog invisible to every agentic step until the process restarted.
-    imageModelRef: config.imageModel,
+  const sandbox = (factories.sandbox ?? defaultSandboxFactory)({
+    config,
     storage,
-    skillsRoot: config.skillsRoot,
     resolveArtifactDownloadUrl: async (artifact) =>
       storage.getDownloadUrl(artifact.storageUri.slice('sl://local/'.length)),
   });
@@ -1407,7 +1416,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
       console.error(`[browser] failed to publish ${kind}`, error);
     }
   };
-  const browserProvider = createSelfhostBrowserProvider({
+  const browserProviderOptions: SelfhostBrowserProviderOptions = {
     docker: createDockerEngine({ socketPath: config.dockerSocketPath }),
     image: config.browserImage,
     // Issue #57 M2 + UX R1 P1-3: resolve per new session from the workspace setting
@@ -1505,6 +1514,11 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
         );
       }
     },
+  };
+  const browserProvider = (factories.browser ?? defaultBrowserFactory)({
+    config,
+    db,
+    options: browserProviderOptions,
   });
   // Reap browser containers a previous crash left behind (they carry the browser-session
   // label). Best effort: a missing image or an unreachable daemon must not block boot.
@@ -2011,7 +2025,7 @@ export async function createDependencies(config: ServerConfig): Promise<Dependen
   });
   const stepControl = stepControlRef;
 
-  const inngest = createInngestClient(config.inngest);
+  const inngest = (factories.scheduler ?? defaultSchedulerFactory)(config);
   const durableRunner = createSelfhostDurableRunner({ db, inngest, catalog, mcpStore: mcpServerStore, mcpCatalog });
 
   const auth = createSelfhostAuth({

@@ -1,9 +1,8 @@
-import { drizzle } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
-// `@secondloop/db`'s exports map has no entry for the CAS module (and its "." target,
-// src/index.ts, does not exist), so the repository type is reached relatively. Adding
-// "./repository" to that package's exports would let this be a bare specifier.
 import type { RepositoryDb } from '@secondloop/db';
+import {
+  createPostgresDatabaseRuntime,
+  type DatabaseRuntime,
+} from './db-runtime.js';
 
 /**
  * One Postgres connection per control-plane process.
@@ -11,25 +10,27 @@ import type { RepositoryDb } from '@secondloop/db';
  * `postgres.js` is used (not a pool-per-request driver) because the self-hosted control
  * plane is a single long-lived Node process: the pool lives as long as the process, and
  * every adapter shares it rather than opening its own connections.
+ *
+ * The concrete runtime contract (including embedded PGlite and programmatic migrations) lives
+ * in `db-runtime.ts`; `createDatabase` keeps its original synchronous shape and behaviour.
  */
 
-export interface SelfhostDatabase {
-  db: RepositoryDb;
-  close(): Promise<void>;
-}
+export type SelfhostDatabase = DatabaseRuntime;
+export type { DatabaseRuntime } from './db-runtime.js';
 
 export function createDatabase(databaseUrl: string): SelfhostDatabase {
-  const client = postgres(databaseUrl, {
-    // Self-hosted deployments run few concurrent statements; a small pool keeps the
-    // server's connection slots free for the sandbox's own queries.
-    max: 10,
-    onnotice: () => {},
-  });
-  const db = drizzle(client) as unknown as RepositoryDb;
-  return {
-    db,
-    async close(): Promise<void> {
-      await client.end({ timeout: 5 });
-    },
-  };
+  return createPostgresDatabaseRuntime(databaseUrl);
 }
+
+export {
+  createDatabaseRuntime,
+  createPgliteDatabaseRuntime,
+  createPostgresDatabaseRuntime,
+  DEFAULT_MIGRATIONS_DIR,
+  loadMigrationFiles,
+  type DatabaseRuntimeKind,
+  type MigrationFile,
+  type MigrationResult,
+  type PgliteRuntimeOptions,
+  type PostgresRuntimeOptions,
+} from './db-runtime.js';
