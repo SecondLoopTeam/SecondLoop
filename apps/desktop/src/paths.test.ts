@@ -13,7 +13,7 @@ describe('desktop runtime paths', () => {
     const repoRoot = resolve('/repo');
     const appPath = join(repoRoot, 'apps', 'desktop');
     const resourcesPath = join(repoRoot, 'node_modules', 'electron', 'dist', 'resources');
-    const userDataDir = join('/Users', 'alice', 'Library', 'Application Support', 'SecondLoop');
+    const userDataDir = resolve('C:/Users/alice/Library/Application Support/SecondLoop');
 
     const paths = resolveDesktopRuntimePaths({
       isPackaged: false,
