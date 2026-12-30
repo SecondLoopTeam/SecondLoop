@@ -2307,9 +2307,11 @@ describe('Issue #184 R1 · cache path safety, failures, preference and offline m
 
   it('launches an already-installed managed CfT offline with autoDownloadFallback disabled', async () => {
     if (process.platform === 'win32') return;
+    const platform = cftPlatformFor('darwin', process.arch);
+    expect(platform).not.toBeNull();
     const sha = 'a'.repeat(64);
-    const rel = cftExecutableRelPath('mac-arm64');
-    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', 'mac-arm64');
+    const rel = cftExecutableRelPath(platform!);
+    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', platform!);
     await mkdir(join(target, ...rel.slice(0, -1)), { recursive: true });
     const executable = join(target, ...rel);
     await writeFile(executable, '#!/bin/sh\necho "Google Chrome 150.0.0.1"\n');
@@ -2318,7 +2320,7 @@ describe('Issue #184 R1 · cache path safety, failures, preference and offline m
       join(target, '.ready'),
       JSON.stringify({
         version: '1.2.3',
-        platform: 'mac-arm64',
+        platform,
         sha256: sha,
         executable: rel.join('/'),
         createdAt: new Date().toISOString(),
@@ -2349,16 +2351,18 @@ describe('Issue #184 R1 · cache path safety, failures, preference and offline m
 
   it('prefers installed managed CfT when preference is managed and system when preference is system', async () => {
     if (process.platform === 'win32') return;
+    const platform = cftPlatformFor('darwin', process.arch);
+    expect(platform).not.toBeNull();
     const sha = 'b'.repeat(64);
-    const rel = cftExecutableRelPath('mac-arm64');
-    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', 'mac-arm64');
+    const rel = cftExecutableRelPath(platform!);
+    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', platform!);
     await mkdir(join(target, ...rel.slice(0, -1)), { recursive: true });
     const executable = join(target, ...rel);
     await writeFile(executable, '#!/bin/sh\necho "Google Chrome 150.0.0.1"\n');
     await chmod(executable, 0o755);
     await writeFile(
       join(target, '.ready'),
-      JSON.stringify({ version: '1.2.3', platform: 'mac-arm64', sha256: sha }),
+      JSON.stringify({ version: '1.2.3', platform, sha256: sha }),
     );
     const systemExecutable = join(dataDir, 'system-chrome');
     await writeFile(systemExecutable, '#!/bin/sh\necho "Google Chrome 151.0.0.1"\n');

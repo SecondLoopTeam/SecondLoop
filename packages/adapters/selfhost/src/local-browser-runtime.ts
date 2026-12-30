@@ -2821,7 +2821,33 @@ function isStrictlyWithinPath(root: string, target: string): boolean {
 }
 
 function pathsOverlap(a: string, b: string): boolean {
+  if (process.platform === 'win32') {
+    const lowerA = a.toLowerCase();
+    const lowerB = b.toLowerCase();
+    return isWithinOrSamePath(lowerA, lowerB) || isWithinOrSamePath(lowerB, lowerA);
+  }
   return isWithinOrSamePath(a, b) || isWithinOrSamePath(b, a);
+}
+
+/**
+ * Resolve the longest existing prefix with `realpath` so aliases such as macOS `/var` vs
+ * `/private/var` or Windows 8.3 short temp paths compare equal to canonical cache entry paths.
+ */
+async function canonicalizePreservePath(target: string): Promise<string> {
+  const tail: string[] = [];
+  let current = target;
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const real = await realpath(current);
+      return tail.length === 0 ? real : join(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return target;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
 }
 
 /**
@@ -3015,7 +3041,7 @@ async function clearDirectoryContents(
 export async function clearManagedBrowserCache(
   options: ClearManagedBrowserCacheOptions,
 ): Promise<ClearManagedBrowserCacheResult> {
-  const preserve = options.preservePaths ?? [];
+  const preserve = await Promise.all((options.preservePaths ?? []).map(canonicalizePreservePath));
   const failures: BrowserCacheClearFailure[] = [];
   let clearedBytes = 0;
   let removedCount = 0;
