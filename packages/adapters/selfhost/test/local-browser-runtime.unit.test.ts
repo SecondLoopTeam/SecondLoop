@@ -24,6 +24,8 @@ import {
   mapCdpWindowState,
   parseBrowserVersion,
   resolveBrowserLaunch,
+  clearManagedBrowserCache,
+  dirSizeBytes,
   type WindowCdpTransport,
 } from '../src/local-browser-runtime.js';
 
@@ -2149,4 +2151,295 @@ describe('item 22 (R2) · single terminal event on every exit path', () => {
     }
   });
 
+});
+
+
+/* -------------------------------------------------------------------------- */
+/* Issue #184: desktop cache usage + safe cache clearing                      */
+/* -------------------------------------------------------------------------- */
+
+describe('managed browser cache helpers (Issue #184)', () => {
+  let dataDir: string;
+
+  beforeEach(async () => {
+    dataDir = await mkdtemp(join(tmpdir(), 'sl184-cache-'));
+  });
+  afterEach(async () => {
+    await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  it('dirSizeBytes returns 0 for missing paths and sums files without following symlinks', async () => {
+    expect(await dirSizeBytes(join(dataDir, 'missing'))).toBe(0);
+    const downloads = join(dataDir, 'browser', 'downloads');
+    await mkdir(join(downloads, 'temp-extract'), { recursive: true });
+    await writeFile(join(downloads, 'a.part'), Buffer.alloc(5));
+    await writeFile(join(downloads, 'temp-extract', 'b.bin'), Buffer.alloc(7));
+    expect(await dirSizeBytes(downloads)).toBe(12);
+
+    const outside = join(dataDir, 'outside.bin');
+    await writeFile(outside, Buffer.alloc(100));
+    if (process.platform !== 'win32') {
+      await symlink(outside, join(downloads, 'escape.bin'));
+      await symlink(dataDir, join(downloads, 'escape-dir'));
+    }
+    expect(await dirSizeBytes(downloads)).toBe(12);
+  });
+
+  it('clears download leftovers and optionally managed CfT while keeping preserved paths safe', async () => {
+    const downloads = join(dataDir, 'browser', 'downloads');
+    const managedRoot = join(dataDir, 'browser', 'chrome-for-testing');
+    const activeVersion = join(managedRoot, '1.2.3', 'mac-arm64');
+    const staleVersion = join(managedRoot, '1.1.1', 'mac-arm64');
+    await mkdir(downloads, { recursive: true });
+    await mkdir(activeVersion, { recursive: true });
+    await mkdir(staleVersion, { recursive: true });
+    await writeFile(join(downloads, 'chrome-1.2.3-mac-arm64.zip.part'), Buffer.alloc(9));
+    await writeFile(join(downloads, 'chrome-1.2.3-mac-arm64.zip.part.meta.json'), '{}');
+    await writeFile(join(activeVersion, 'chrome'), Buffer.alloc(11));
+    await writeFile(join(staleVersion, 'chrome'), Buffer.alloc(13));
+
+    const outside = join(dataDir, 'outside.txt');
+    await writeFile(outside, 'keep');
+    if (process.platform !== 'win32') {
+      await symlink(outside, join(downloads, 'escape-link'));
+    }
+
+    const downloadsOnly = await clearManagedBrowserCache({ dataDir });
+    expect(downloadsOnly.clearedBytes).toBe(11);
+    expect(await readdir(downloads)).toEqual([]);
+    expect((await stat(activeVersion)).isDirectory()).toBe(true);
+    if (process.platform !== 'win32') {
+      expect((await stat(outside)).isFile()).toBe(true);
+    }
+
+    const preserved = await clearManagedBrowserCache({
+      dataDir,
+      removeManaged: true,
+      preservePaths: [join(activeVersion, 'chrome')],
+    });
+    expect(preserved.clearedBytes).toBe(13);
+    expect((await stat(activeVersion)).isDirectory()).toBe(true);
+    expect(await stat(staleVersion).then(() => true, () => false)).toBe(false);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Issue #184 R1: cache path guard, failure accounting, preference + offline  */
+/* -------------------------------------------------------------------------- */
+
+describe('Issue #184 R1 · cache path safety, failures, preference and offline managed launch', () => {
+  let dataDir: string;
+
+  beforeEach(async () => {
+    dataDir = await mkdtemp(join(tmpdir(), 'sl184-r1-'));
+  });
+  afterEach(async () => {
+    await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  it('rejects a symlinked browser cache parent and leaves external files untouched', async () => {
+    if (process.platform === 'win32') return;
+    const external = await mkdtemp(join(tmpdir(), 'sl184-external-'));
+    try {
+      const externalDownloads = join(external, 'downloads');
+      await mkdir(externalDownloads, { recursive: true });
+      await writeFile(join(externalDownloads, 'keep.bin'), 'external-secret');
+      await symlink(external, join(dataDir, 'browser'));
+      await expect(clearManagedBrowserCache({ dataDir })).rejects.toThrow(/符号链接|重解析/u);
+      await expect(
+        dirSizeBytes(join(dataDir, 'browser', 'downloads')),
+      ).rejects.toThrow(/符号链接|重解析/u);
+      const runtime = new LocalBrowserRuntime({ dataDir });
+      await expect(runtime.cacheUsage()).rejects.toThrow(/符号链接|重解析/u);
+      expect(await readFile(join(externalDownloads, 'keep.bin'), 'utf8')).toBe('external-secret');
+      expect(await lstat(join(dataDir, 'browser')).then((info) => info.isSymbolicLink())).toBe(true);
+    } finally {
+      await rm(external, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  it('reports deletion failures without counting failed entries as cleared', async () => {
+    if (process.platform === 'win32') return;
+    const downloads = join(dataDir, 'browser', 'downloads');
+    await mkdir(downloads, { recursive: true });
+    await writeFile(join(downloads, 'good.bin'), Buffer.alloc(5));
+    const locked = join(downloads, 'locked');
+    await mkdir(locked, { recursive: true });
+    await writeFile(join(locked, 'bad.bin'), Buffer.alloc(7));
+    await chmod(locked, 0o555);
+    try {
+      const partial = await clearManagedBrowserCache({ dataDir });
+      expect(partial.clearedBytes).toBe(5);
+      expect(partial.failures?.length ?? 0).toBeGreaterThan(0);
+      expect(await readFile(join(locked, 'bad.bin')).then((b) => b.length)).toBe(7);
+    } finally {
+      await chmod(locked, 0o755);
+    }
+    await expect(clearManagedBrowserCache({ dataDir })).resolves.toMatchObject({
+      clearedBytes: 7,
+    });
+  });
+
+  it('throws when every attempted deletion fails', async () => {
+    if (process.platform === 'win32' || process.getuid?.() === 0) return;
+    const downloads = join(dataDir, 'browser', 'downloads');
+    await mkdir(downloads, { recursive: true });
+    await writeFile(join(downloads, 'only.bin'), Buffer.alloc(3));
+    await chmod(downloads, 0o555);
+    try {
+      await expect(clearManagedBrowserCache({ dataDir })).rejects.toThrow(/清理浏览器缓存失败/u);
+      expect(await readFile(join(downloads, 'only.bin')).then((b) => b.length)).toBe(3);
+    } finally {
+      await chmod(downloads, 0o755);
+    }
+  });
+
+  it('reads and atomically writes preference.json, defaulting to auto', async () => {
+    const runtime = new LocalBrowserRuntime({ dataDir });
+    expect(await runtime.getBrowserPreference()).toBe('auto');
+    await runtime.setBrowserPreference('managed');
+    expect(await runtime.getBrowserPreference()).toBe('managed');
+    const raw = JSON.parse(await readFile(join(dataDir, 'browser', 'preference.json'), 'utf8'));
+    expect(raw).toEqual({ preference: 'managed' });
+    await runtime.setBrowserPreference('system');
+    expect(await runtime.getBrowserPreference()).toBe('system');
+  });
+
+  it('launches an already-installed managed CfT offline with autoDownloadFallback disabled', async () => {
+    if (process.platform === 'win32') return;
+    const platform = cftPlatformFor('darwin', process.arch);
+    expect(platform).not.toBeNull();
+    const sha = 'a'.repeat(64);
+    const rel = cftExecutableRelPath(platform!);
+    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', platform!);
+    await mkdir(join(target, ...rel.slice(0, -1)), { recursive: true });
+    const executable = join(target, ...rel);
+    await writeFile(executable, '#!/bin/sh\necho "Google Chrome 150.0.0.1"\n');
+    await chmod(executable, 0o755);
+    await writeFile(
+      join(target, '.ready'),
+      JSON.stringify({
+        version: '1.2.3',
+        platform,
+        sha256: sha,
+        executable: rel.join('/'),
+        createdAt: new Date().toISOString(),
+      }),
+    );
+    const launchedPaths: Array<string | undefined> = [];
+    const runtime = new LocalBrowserRuntime({
+      dataDir,
+      platform: 'darwin',
+      cftVersion: '1.2.3',
+      cftSha256: sha,
+      autoDownloadFallback: false,
+      discovery: {
+        exists: () => false,
+        probeVersion: async () => null,
+      },
+      launchPersistentContext: async (_dir, opts) => {
+        launchedPaths.push(opts?.executablePath as string | undefined);
+        return makeFakeContext({ version: '150.0.0.1' }) as never;
+      },
+    });
+    expect(await runtime.selectInstalledManagedBrowser()).toBe(executable);
+    const result = await runtime.createLauncher().launch(launchRequest('sess-offline-managed'));
+    expect(launchedPaths).toEqual([executable]);
+    expect(result.providerSessionRef).toContain('sess-offline-managed');
+    await result.cleanup();
+  });
+
+  it('prefers installed managed CfT when preference is managed and system when preference is system', async () => {
+    if (process.platform === 'win32') return;
+    const platform = cftPlatformFor('darwin', process.arch);
+    expect(platform).not.toBeNull();
+    const sha = 'b'.repeat(64);
+    const rel = cftExecutableRelPath(platform!);
+    const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', platform!);
+    await mkdir(join(target, ...rel.slice(0, -1)), { recursive: true });
+    const executable = join(target, ...rel);
+    await writeFile(executable, '#!/bin/sh\necho "Google Chrome 150.0.0.1"\n');
+    await chmod(executable, 0o755);
+    await writeFile(
+      join(target, '.ready'),
+      JSON.stringify({ version: '1.2.3', platform, sha256: sha }),
+    );
+    const systemExecutable = join(dataDir, 'system-chrome');
+    await writeFile(systemExecutable, '#!/bin/sh\necho "Google Chrome 151.0.0.1"\n');
+    await chmod(systemExecutable, 0o755);
+    const runtime = new LocalBrowserRuntime({
+      dataDir,
+      platform: 'darwin',
+      cftVersion: '1.2.3',
+      cftSha256: sha,
+      discovery: {
+        exists: (path) => path === systemExecutable,
+        probeVersion: async (path) => (path === systemExecutable ? '151.0.0.1' : null),
+      },
+      launchPersistentContext: async () => makeFakeContext({ version: '151.0.0.1' }) as never,
+    });
+    await runtime.setBrowserPreference('managed');
+    const managedResult = await runtime.createLauncher().launch(launchRequest('sess-pref-managed'));
+    expect(managedResult.providerSessionRef).toContain('sess-pref-managed');
+    await managedResult.cleanup();
+    await runtime.setBrowserPreference('system');
+    const resolved = await runtime.detectBrowser();
+    expect(resolved.available).toBe(false); // no standard candidate found, only custom discovery path
+  });
+});
+
+describe('Issue #184 R3 P1-4 · system preference falls back to installed managed CfT', () => {
+  it('tries the preferred system browser first and falls back to managed CfT after launch failure', async () => {
+    if (process.platform === 'win32') return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'sl184-r3-'));
+    try {
+      const cftPlatform = process.arch === 'arm64' ? ('mac-arm64' as const) : ('mac-x64' as const);
+      const sha = 'c'.repeat(64);
+      const rel = cftExecutableRelPath(cftPlatform);
+      const target = join(dataDir, 'browser', 'chrome-for-testing', '1.2.3', cftPlatform);
+      await mkdir(join(target, ...rel.slice(0, -1)), { recursive: true });
+      const managedExecutable = join(target, ...rel);
+      await writeFile(managedExecutable, '#!/bin/sh\necho "Google Chrome 150.0.0.1"\n');
+      await chmod(managedExecutable, 0o755);
+      await writeFile(
+        join(target, '.ready'),
+        JSON.stringify({
+          version: '1.2.3',
+          platform: cftPlatform,
+          sha256: sha,
+          executable: rel.join('/'),
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      const systemPath = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+      const launchedPaths: Array<string | undefined> = [];
+      const runtime = new LocalBrowserRuntime({
+        dataDir,
+        platform: 'darwin',
+        cftVersion: '1.2.3',
+        cftSha256: sha,
+        autoDownloadFallback: false,
+        discovery: {
+          exists: (path) => path === systemPath,
+          probeVersion: async (path) => (path === systemPath ? '151.0.0.1' : null),
+        },
+        launchPersistentContext: async (_dir, opts) => {
+          const executable = opts?.executablePath as string | undefined;
+          launchedPaths.push(executable);
+          if (executable === systemPath) {
+            throw new Error('system launch failed');
+          }
+          return makeFakeContext({ version: '150.0.0.1' }) as never;
+        },
+      });
+      await runtime.setBrowserPreference('system');
+      expect(await runtime.selectInstalledManagedBrowser()).toBe(managedExecutable);
+      const result = await runtime.createLauncher().launch(launchRequest('sess-r3-fallback'));
+      expect(launchedPaths).toEqual([systemPath, managedExecutable]);
+      expect(result.providerSessionRef).toContain('sess-r3-fallback');
+      await result.cleanup();
+    } finally {
+      await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

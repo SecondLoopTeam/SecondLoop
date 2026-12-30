@@ -72,6 +72,7 @@ import {
   relaxOverlaps,
   resolveNodeSizes,
   branchCountByStep,
+  browserWindowStateForSession,
   runtimesFromRunView,
   buildArtifactFromStep,
   buildStepFromSkill,
@@ -267,8 +268,14 @@ import type { ModelReplacementDecision } from './shell/model-replace-dialog/mode
 import type { ModelCatalog } from './shell/model-badge/types.js';
 import { SettingsCenter } from './shell/SettingsCenter.js';
 import type { SettingsSection } from './shell/SettingsCenter.js';
-import { BrowserLoginDrawer } from './shell/BrowserLoginDrawer.js';
+import {
+  BrowserLoginDrawer,
+  type LoginHandbackPendingMarker,
+} from './shell/BrowserLoginDrawer.js';
 import { LiveWatchOverlay } from './shell/LiveWatchOverlay.js';
+import { isDesktopRuntime } from './desktop/bridge.js';
+import { DesktopOnboardingScreen } from './desktop/DesktopOnboardingScreen.js';
+import { DesktopManagerDrawer } from './desktop/DesktopManagerDrawer.js';
 import {
   liveWatchCollapsedHeightForFloor,
   liveWatchRightClearanceForCanvas,
@@ -850,6 +857,27 @@ export function App() {
   // node transform transition (Issue #120 §5).
   const [layoutAnimationKey, setLayoutAnimationKey] = useState(0);
   const bumpLayoutAnimation = useCallback(() => setLayoutAnimationKey((value) => value + 1), []);
+  /**
+   * One mount-scoped list request shared by the initial shell resolution effect and the
+   * bare-address workbench probe. Lazy (never in render) and only used by the first load, so
+   * an empty/failed initial list is never cached as the answer for later reloads.
+   */
+  const initialWorkflowsPromiseRef = useRef<Promise<Awaited<ReturnType<typeof listWorkflows>>> | null>(
+    null,
+  );
+  const loadInitialWorkflows = useCallback((): Promise<
+    Awaited<ReturnType<typeof listWorkflows>>
+  > => {
+    if (initialWorkflowsPromiseRef.current === null) {
+      initialWorkflowsPromiseRef.current = listWorkflows();
+    }
+    return initialWorkflowsPromiseRef.current;
+  }, []);
+  /** True while a bare-address initial list failure still needs the Retry button to re-list. */
+  const initialWorkflowListFailedRef = useRef(false);
+  /** One-shot local "no draft" answer for the next reload after an empty-list retry. */
+  const forceLocalMissingReloadRef = useRef(false);
+  const retryingInitialListRef = useRef(false);
   const workbenchLoadSeqRef = useRef(0);
   const latestWorkbenchLoadRef = useRef<{
     seq: number;
@@ -861,17 +889,45 @@ export function App() {
     rejected: boolean;
     resolvedState?: WorkbenchState;
   } | null>(null);
-  const workbenchApi = useMemo(
-    () => ({
+  const workbenchApi = useMemo(() => {
+    let initialLoadSettled = false;
+    return {
       load: (): Promise<WorkbenchState> => {
         const seq = ++workbenchLoadSeqRef.current;
         const startedInNewDraft = newDraftRef.current;
         const graphId = activeGraphIdRef.current;
         const epoch = draftEpochRef.current;
+        const useInitialEmptyProbe =
+          !initialLoadSettled && !startedInNewDraft && graphId === null;
+        const forceLocalMissing =
+          forceLocalMissingReloadRef.current && !startedInNewDraft && graphId === null;
+        if (forceLocalMissing) forceLocalMissingReloadRef.current = false;
         const request = startedInNewDraft
           ? Promise.resolve(localNewDraftWorkbench())
           : graphId === null
-            ? getWorkbench()
+            ? forceLocalMissing
+              ? Promise.reject(new ApiRequestError(404, { error: 'no draft' }))
+              : useInitialEmptyProbe
+                ? loadInitialWorkflows().then(
+                    (result) => {
+                      // Only a list that explicitly says "no workflows and no default" is the
+                      // expected empty workspace; answer from the shared list probe instead of
+                      // firing a bare GET /workbench that is guaranteed to 404.
+                      if (result.workflows.length === 0 && result.activeGraphId === null) {
+                        throw new ApiRequestError(404, { error: 'no draft' });
+                      }
+                      return getWorkbench();
+                    },
+                    (cause: unknown) => {
+                      // The hook reserves ApiRequestError 404 for "no draft"; a 404 from the
+                      // workflow list itself is a real list failure, not an empty workspace.
+                      if (cause instanceof ApiRequestError && cause.status === 404) {
+                        throw new Error(`加载工作流列表失败：${messageOf(cause)}`);
+                      }
+                      throw cause;
+                    },
+                  )
+                : getWorkbench()
             : getWorkbench(graphId);
         /** An empty state tagged with the active graph, never the graphId-less new-draft shape. */
         const emptyStateForGraph = (graphId: string): WorkbenchState => ({
@@ -997,15 +1053,16 @@ export function App() {
             record.settled = true;
             record.rejected = true;
             throw cause;
+          } finally {
+            initialLoadSettled = true;
           }
         })();
         record.promise = promise;
         return promise;
       },
       save: saveWorkbench,
-    }),
-    [],
-  );
+    };
+  }, [loadInitialWorkflows]);
   /**
    * Whether a graph-scoped request may leave the shell.
    *
@@ -1404,6 +1461,14 @@ export function App() {
     setAutoTidyingState(active);
   }, []);
   const [bootstrapping, setBootstrapping] = useState(false);
+  /**
+   * POST created the example row but a follow-up draft read failed with a non-404 error.
+   * Keeps the created UUID (never re-POST) and offers an explicit retry-read entry.
+   */
+  const [bootstrapRecovery, setBootstrapRecovery] = useState<{
+    graphId: string;
+    message: string;
+  } | null>(null);
   /** Synchronous lock for the first-node write so a double click creates only one workflow. */
   const starterNodeBusyRef = useRef(false);
   /**
@@ -1787,6 +1852,55 @@ export function App() {
   const bootstrappingGraphRef = useRef(true);
 
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
+  const [desktopManagerOpen, setDesktopManagerOpen] = useState(false);
+  const [desktopOnboardingDismissed, setDesktopOnboardingDismissed] = useState(false);
+  /** P1-12: suppress auto-closing the login drawer while its hand-back waits for a slot. */
+  const [loginHandbackQueue, setLoginHandbackQueue] = useState<{
+    sessionId: string;
+    queuePosition: number;
+  } | null>(null);
+  const loginHandbackQueueRef = useRef<{
+    sessionId: string;
+    queuePosition: number;
+  } | null>(null);
+  /** P1-2 (R3): suppress auto-close from the moment the login hand-back submit starts. */
+  const [loginHandbackPending, setLoginHandbackPending] =
+    useState<LoginHandbackPendingMarker | null>(null);
+  const loginHandbackPendingRef = useRef<LoginHandbackPendingMarker | null>(null);
+  const setLoginHandbackPendingMarker = useCallback(
+    (next: LoginHandbackPendingMarker | null): void => {
+      loginHandbackPendingRef.current = next;
+      setLoginHandbackPending(next);
+    },
+    [],
+  );
+  const setLoginHandbackQueued = useCallback((sessionId: string, queuePosition: number): void => {
+    const next = { sessionId, queuePosition };
+    loginHandbackQueueRef.current = next;
+    setLoginHandbackQueue(next);
+  }, []);
+  const clearLoginHandbackQueued = useCallback((sessionId?: string): void => {
+    const current = loginHandbackQueueRef.current;
+    if (current === null) return;
+    if (sessionId !== undefined && current.sessionId !== sessionId) return;
+    loginHandbackQueueRef.current = null;
+    setLoginHandbackQueue(null);
+  }, []);
+  const loginHandbackProtectsApproval = useCallback((entry: PendingApproval): boolean => {
+    const pending = loginHandbackPendingRef.current;
+    if (pending !== null && loginHandbackMarkerMatchesApproval(pending, entry)) return true;
+    const queued = loginHandbackQueueRef.current;
+    if (queued === null) return false;
+    if (entry.browserSessionId !== undefined && entry.browserSessionId === queued.sessionId) {
+      return true;
+    }
+    if (pending === null) return true;
+    return loginHandbackMarkerMatchesApproval(pending, entry);
+  }, []);
+  const [liveWatchHandbackQueue, setLiveWatchHandbackQueue] = useState<{
+    sessionId: string;
+    queuePosition: number;
+  } | null>(null);
 
   /** Browser login profiles, shared by the settings tab and the step's profile picker. */
   const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileSummary[]>([]);
@@ -2285,9 +2399,11 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    listWorkflows()
+    const initialBareAddress = !newDraftRef.current && readGraphIdFromUrl() === null;
+    loadInitialWorkflows()
       .then((result) => {
         if (!active) return;
+        initialWorkflowListFailedRef.current = false;
         setWorkflows(result.workflows);
         setDefaultGraphId(result.activeGraphId);
         // A reload of `?new=1` stays on the local new draft; it must not adopt the default
@@ -2313,7 +2429,11 @@ export function App() {
         bootstrappingGraphRef.current = false;
       })
       .catch((cause: unknown) => {
-        if (active) setShellError(messageOf(cause));
+        if (!active) return;
+        if (initialBareAddress && !newDraftRef.current) {
+          initialWorkflowListFailedRef.current = true;
+        }
+        setShellError(messageOf(cause));
       });
     // Templates are read alongside the workflow list so the empty canvas has its options
     // the first time it paints, not after a second round trip.
@@ -3045,6 +3165,22 @@ export function App() {
     () => deriveNodeStreams(canvasEvents, (displayGraph ?? workbench.graph) ?? undefined),
     [canvasEvents, displayGraph, workbench.graph],
   );
+  const desktopRuntime = isDesktopRuntime();
+  const desktopOnboardingBlocked = desktopRuntime && !desktopOnboardingDismissed;
+  const loginWindowStream =
+    loginDrawer === null ? undefined : streams[loginDrawer.nodeId];
+  const loginDrawerSessionId =
+    loginDrawer === null
+      ? undefined
+      : (loginDrawer.browserSessionId ?? loginWindowStream?.browserSessionId);
+  const loginDrawerWindowState =
+    loginDrawerSessionId === undefined
+      ? undefined
+      : browserWindowStateForSession(loginWindowStream, loginDrawerSessionId);
+  const loginDrawerQueued = loginWindowStream?.browserWaiting === true;
+  const loginDrawerQueuePosition = loginDrawerQueued
+    ? (loginWindowStream?.browserWaitingAhead ?? 0) + 1
+    : null;
 
   /*
    * Unify run unbinding (Issue #122): any draft write that advances the revision past the
@@ -5031,40 +5167,6 @@ export function App() {
     updatePreviewLayout,
   ]);
 
-  const handleBootstrap = useCallback(async () => {
-    const epoch = draftEpochRef.current;
-    const startedInNewDraft = newDraftRef.current;
-    const stillCurrent = (): boolean =>
-      newDraftRef.current === startedInNewDraft && draftEpochRef.current === epoch;
-    setBootstrapping(true);
-    setShellError(null);
-    try {
-      await saveWorkbench({
-        graph: starterGraph(),
-        blackboard: starterBlackboard(),
-        positions: STARTER_POSITIONS,
-        baseRevision: 0,
-        ...(activeGraphIdRef.current === null ? {} : { graphId: activeGraphIdRef.current }),
-      });
-      if (!stillCurrent()) return;
-      // The reload is what makes the bootstrap authoritative: the server may normalise the
-      // graph (ids, defaults), and the client's copy must be the saved one, not the one it
-      // just posted.
-      const state = await workbench.reload();
-      if (!stillCurrent()) return;
-      dispatch({
-        type: 'reset',
-        revision: state.revision,
-        canUndo: state.canUndo,
-        canRedo: state.canRedo,
-      });
-    } catch (cause) {
-      if (stillCurrent()) reportError(cause);
-    } finally {
-      setBootstrapping(false);
-    }
-  }, [reportError, workbench]);
-
   // Frame a graph once, when it first arrives. React Flow's `fitView` prop only runs on
   // mount, so a graph loaded after the canvas mounted could otherwise stay off-screen.
   const fittedGraphRef = useRef<string | null>(null);
@@ -5124,6 +5226,9 @@ export function App() {
    */
   const handleStartRun = useCallback(
     async (acknowledgeWarnings: boolean) => {
+      // P0-01 (R2): never run preflight or startRun while the desktop first-run trust gate
+      // is loading/downloading/unconfirmed; keyboard shortcuts also stay disabled below.
+      if (desktopOnboardingBlocked) return;
       if (graph === null) return;
       // Starting a run is a draft action; a read-only history replay must not launch one.
       if (viewingSnapshotRef.current) return;
@@ -5260,6 +5365,7 @@ export function App() {
       blackboard,
       browserProfiles,
       captureDraftScope,
+      desktopOnboardingBlocked,
       frozenLists,
       graph,
       handleRunPreflightFailure,
@@ -6697,6 +6803,200 @@ export function App() {
     return result;
   }, []);
 
+  const handleBootstrap = useCallback(async () => {
+    const epoch = draftEpochRef.current;
+    const startedInNewDraft = newDraftRef.current;
+    const startGraphId = activeGraphIdRef.current;
+    const stillCurrent = (): boolean =>
+      startedInNewDraft
+        ? newDraftRef.current && draftEpochRef.current === epoch
+        : !newDraftRef.current &&
+          draftEpochRef.current === epoch &&
+          activeGraphIdRef.current === startGraphId;
+    setBootstrapping(true);
+    setShellError(null);
+    setBootstrapRecovery(null);
+    try {
+      let created: Awaited<ReturnType<typeof createWorkflow>>;
+      try {
+        created = await createWorkflow({ name: '示例工作流', seed: 'blank' });
+      } catch (cause) {
+        if (stillCurrent()) reportError(cause);
+        return;
+      }
+      if (!stillCurrent()) {
+        // The operator switched away while the workflow row was being created; keep the row
+        // in the list but never hijack the canvas they moved to.
+        void refreshWorkflows().catch(() => undefined);
+        return;
+      }
+      const graphId = created.workflow.graphId;
+      chooseGraphId(graphId);
+      const scope = captureDraftScope();
+      if (scope === null) {
+        void refreshWorkflows().catch(() => undefined);
+        return;
+      }
+      let reloadAttempted = false;
+      try {
+        // The new workflow starts with a server-created blank draft (revision 1); read the
+        // real revision instead of assuming 0, then write the starter pipeline into it.
+        const initial = await getWorkbench(graphId);
+        if (!isDraftScopeCurrent(scope)) return;
+        const starter = starterGraph();
+        await saveWorkbench({
+          graphId,
+          graph: { ...starter, graphId },
+          blackboard: starterBlackboard(),
+          positions: STARTER_POSITIONS,
+          baseRevision: initial.revision,
+        });
+        if (!isDraftScopeCurrent(scope)) return;
+        try {
+          await refreshWorkflows();
+        } catch (cause) {
+          if (isDraftScopeCurrent(scope)) reportError(cause);
+        }
+        if (!isDraftScopeCurrent(scope)) return;
+        // Reloading makes the server copy authoritative (ids/defaults/normalisation) and
+        // resets the preview revision to the saved draft.
+        reloadAttempted = true;
+        const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        // POST already created the row and chooseGraphId already selected it in URL/ref;
+        // refresh the switcher and try to read that UUID's draft before surfacing an error.
+        try {
+          await refreshWorkflows();
+        } catch {
+          // Keep the original failure; the list refresh is only best effort.
+        }
+        if (!isDraftScopeCurrent(scope)) return;
+        const originalMessage = messageOf(cause);
+        if (reloadAttempted) {
+          reportError(cause);
+          if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+            setBootstrapRecovery({ graphId: scope.graphId, message: originalMessage });
+          }
+          return;
+        }
+        try {
+          const recovered = await workbench.reload();
+          if (!isDraftScopeCurrent(scope)) return;
+          dispatch(resetPreviewFromWorkbench(recovered));
+          // Keep the real save/read error visible on the recovered blank canvas.
+          reportError(cause);
+          return;
+        } catch (reloadCause) {
+          if (!isDraftScopeCurrent(scope)) return;
+          reportError(cause);
+          if (!(reloadCause instanceof ApiRequestError && reloadCause.status === 404)) {
+            setBootstrapRecovery({ graphId: scope.graphId, message: originalMessage });
+          }
+        }
+      }
+    } finally {
+      setBootstrapping(false);
+    }
+  }, [
+    captureDraftScope,
+    chooseGraphId,
+    isDraftScopeCurrent,
+    refreshWorkflows,
+    reportError,
+    workbench,
+  ]);
+
+  const handleRetryBootstrapRead = useCallback(
+    async (graphId: string) => {
+      if (newDraftRef.current || activeGraphIdRef.current !== graphId) return;
+      const scope = captureDraftScope();
+      if (scope === null || scope.graphId !== graphId) return;
+      setBootstrapping(true);
+      try {
+        const state = await workbench.reload();
+        if (!isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
+        setBootstrapRecovery(null);
+      } catch (cause) {
+        if (!isDraftScopeCurrent(scope)) return;
+        if (cause instanceof ApiRequestError && cause.status === 404) {
+          setBootstrapRecovery(null);
+          reportError(cause);
+        }
+        // Other read failures keep the recovery surface and the original error for retry.
+      } finally {
+        setBootstrapping(false);
+      }
+    },
+    [captureDraftScope, isDraftScopeCurrent, reportError, workbench],
+  );
+
+  const handleRetryLoad = useCallback(async () => {
+    const shouldRetryInitialList =
+      initialWorkflowListFailedRef.current &&
+      !newDraftRef.current &&
+      activeGraphIdRef.current === null &&
+      readGraphIdFromUrl() === null;
+    if (!shouldRetryInitialList) {
+      try {
+        const state = await workbench.reload();
+        dispatch(resetPreviewFromWorkbench(state));
+        setShellError(null);
+      } catch (cause) {
+        if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+          reportError(cause);
+        }
+      }
+      return;
+    }
+    if (retryingInitialListRef.current) return;
+    retryingInitialListRef.current = true;
+    try {
+      // Retry must re-list rather than fall through to a bare GET /workbench (which would
+      // pretend the workspace is empty and leave workflows/URL/draft scope unresolved).
+      const result = await listWorkflows();
+      setWorkflows(result.workflows);
+      setDefaultGraphId(result.activeGraphId);
+      setShellError(null);
+      initialWorkflowListFailedRef.current = false;
+      bootstrappingGraphRef.current = false;
+      if (result.workflows.length === 0 && result.activeGraphId === null) {
+        forceLocalMissingReloadRef.current = true;
+        try {
+          await workbench.reload();
+        } catch (cause) {
+          if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+            reportError(cause);
+          }
+        }
+        return;
+      }
+      const requested = readGraphIdFromUrl();
+      const resolution = resolveInitialGraph(requested, result.workflows, result.activeGraphId);
+      if (!resolution.requestedMissing) chooseGraphId(resolution.graphId);
+      const scope = captureDraftScope();
+      try {
+        const state = await workbench.reload();
+        if (scope !== null && !isDraftScopeCurrent(scope)) return;
+        dispatch(resetPreviewFromWorkbench(state));
+        setShellError(null);
+      } catch (cause) {
+        if (scope !== null && !isDraftScopeCurrent(scope)) return;
+        if (!(cause instanceof ApiRequestError && cause.status === 404)) {
+          reportError(cause);
+        }
+      }
+    } catch (cause) {
+      initialWorkflowListFailedRef.current = true;
+      setShellError(messageOf(cause));
+    } finally {
+      retryingInitialListRef.current = false;
+    }
+  }, [captureDraftScope, chooseGraphId, isDraftScopeCurrent, reportError, workbench]);
+
   /** The bounded name-backfill poll currently running, if any (Issue #41 timing B). */
   const nameBackfillRef = useRef<{
     graphId: string;
@@ -7937,11 +8237,13 @@ export function App() {
   }, [reloadBrowserProfiles, refreshProxyFacts, reloadModelCatalog, reloadMcpServerNames]);
 
   const closeLoginDrawer = useCallback(() => {
+    setLoginHandbackPendingMarker(null);
+    clearLoginHandbackQueued();
     setLoginDrawer((current) => {
       if (current !== null) dismissedCheckpointsRef.current.add(pendingCheckpointKey(current));
       return null;
     });
-  }, []);
+  }, [clearLoginHandbackQueued, setLoginHandbackPendingMarker]);
 
   const closeLocalAccessDialog = useCallback(() => {
     setLocalAccessDialog((current) => {
@@ -8122,6 +8424,7 @@ export function App() {
     setPendingApprovals((current) => current.filter((entry) => !matchesResolved(entry)));
     setLoginDrawer((current) => {
       if (current === null || !matchesResolved(current)) return current;
+      if (loginHandbackProtectsApproval(current)) return current;
       resolvedCheckpointsRef.current.add(pendingCheckpointKey(current));
       return null;
     });
@@ -8136,7 +8439,13 @@ export function App() {
       return null;
     });
     void refreshRun();
-  }, [stream.events, selectedRunId, refreshPendingApprovals, refreshRun]);
+  }, [
+    stream.events,
+    selectedRunId,
+    refreshPendingApprovals,
+    refreshRun,
+    loginHandbackProtectsApproval,
+  ]);
 
   /**
    * Close the login drawer once its checkpoint leaves the pending list.
@@ -8162,12 +8471,36 @@ export function App() {
       loginDrawerSeenRef.current = true;
       return;
     }
+    if (loginHandbackProtectsApproval(loginDrawer)) {
+      // P1-2/P1-12: while the hand-back submit is in flight or queued, keep the panel open
+      // until an explicit slot acquisition, manual close, or submit failure clears the guard.
+      return;
+    }
     if (loginDrawerSeenRef.current) {
       resolvedCheckpointsRef.current.add(pendingCheckpointKey(loginDrawer));
       setLoginDrawer(null);
       void refreshRun();
     }
-  }, [pendingApprovals, loginDrawer, refreshRun]);
+  }, [
+    pendingApprovals,
+    loginDrawer,
+    refreshRun,
+    loginHandbackQueue,
+    loginDrawerSessionId,
+    loginHandbackPending,
+    loginHandbackProtectsApproval,
+  ]);
+
+  useEffect(() => {
+    if (loginDrawer === null) {
+      setLoginHandbackPendingMarker(null);
+      clearLoginHandbackQueued();
+    }
+  }, [loginDrawer, clearLoginHandbackQueued, setLoginHandbackPendingMarker]);
+
+  useEffect(() => {
+    if (liveWatch === null) setLiveWatchHandbackQueue(null);
+  }, [liveWatch]);
 
   // Forget dismissals for checkpoints that left the pending list so the set stays bounded.
   useEffect(() => {
@@ -9211,7 +9544,7 @@ export function App() {
       },
     },
     {
-      enabled: graph !== null,
+      enabled: graph !== null && !desktopOnboardingBlocked,
       paletteOpen,
       tidyDisabled,
       // Every centred modal / dimming overlay owns the keyboard, Cmd+K included; otherwise
@@ -9246,6 +9579,74 @@ export function App() {
     },
     [run, runHistory],
   );
+
+  // P0 (UX R1): the desktop first-run gate must run BEFORE every workbench early return
+  // (loading, missing empty workspace, missing/deleted workflow, null graph) so a fresh
+  // userData opening `/` can never skip the onboarding trust / download surface. All hooks
+  // above have already run, so moving this early return does not change hook order.
+  if (desktopOnboardingBlocked) {
+    return (
+      <main className="relative flex h-full w-full flex-col overflow-hidden bg-canvas-bg">
+        <DesktopOnboardingScreen
+          onDone={() => setDesktopOnboardingDismissed(true)}
+          onSkip={() => setDesktopOnboardingDismissed(true)}
+        />
+      </main>
+    );
+  }
+
+  if (bootstrapRecovery !== null) {
+    return (
+      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div
+          className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow"
+          data-bootstrap-recovery="true"
+          data-bootstrap-recovery-graph-id={bootstrapRecovery.graphId}
+        >
+          <h1 className="font-headline-sm text-headline-sm text-text-primary">
+            工作流已创建，画布暂时无法读取
+          </h1>
+          <p className="mt-1.5 font-body-md text-body-md leading-relaxed text-text-secondary">
+            已保留工作流 ID：{bootstrapRecovery.graphId}。不会重复创建工作流，可以重试读取画布。
+          </p>
+          <p
+            data-bootstrap-recovery-error="true"
+            className="mt-space-sm rounded-lg bg-danger-soft/50 px-2.5 py-1.5 font-body-sm text-body-sm text-danger-ink"
+          >
+            {bootstrapRecovery.message}
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleRetryBootstrapRead(bootstrapRecovery.graphId)}
+            disabled={bootstrapping}
+            className="mt-space-md flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+          >
+            {bootstrapping ? '读取中…' : '重试读取'}
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  if (bootstrapping && activeGraphId !== null && workbench.missing) {
+    return (
+      <main
+        className="flex h-full w-full items-center justify-center bg-canvas-bg"
+        data-bootstrap-progress="true"
+      >
+        <div className="flex flex-col items-center gap-2">
+          <span className="h-5 w-5 animate-spin rounded-full border-2 border-border border-t-accent" />
+          <span className="font-body-sm text-body-sm text-text-secondary">正在创建示例工作流…</span>
+          <span
+            className="font-body-sm text-body-sm text-text-secondary"
+            data-bootstrap-progress-label="true"
+          >
+            创建中…
+          </span>
+        </div>
+      </main>
+    );
+  }
 
   if (workbench.loading) {
     return (
@@ -9341,11 +9742,11 @@ export function App() {
             <h1 className="font-title-md text-title-md text-text-primary">画布打不开</h1>
           </div>
           <p className="mt-1.5 font-body-sm text-body-sm leading-relaxed text-text-secondary">
-            {workbench.error ?? '服务端没有返回工作台状态。'}
+            {shellError ?? workbench.error ?? '服务端没有返回工作台状态。'}
           </p>
           <button
             type="button"
-            onClick={() => void workbench.reload()}
+            onClick={() => void handleRetryLoad()}
             className="mt-space-md h-8 rounded-lg border border-border bg-surface-raised px-3 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
           >
             重试
@@ -9544,6 +9945,8 @@ export function App() {
         }
         isRunning={run?.status === 'running' || starting}
         isDark={theme.isDark}
+        showDesktopButton={desktopRuntime}
+        onOpenDesktopManager={() => setDesktopManagerOpen(true)}
         tidyLabel={tidyLabel}
         tidyTitle={tidyTitle}
         tidyDisabled={tidyDisabled}
@@ -10589,6 +10992,14 @@ export function App() {
             : { waitTimeoutSec: loginDrawer.waitTimeoutSec })}
           {...(loginDrawer.deadlineAt === undefined ? {} : { deadlineAt: loginDrawer.deadlineAt })}
           {...(loginDrawer.suspended === true ? { suspended: true } : {})}
+          {...(loginDrawerWindowState === undefined
+            ? {}
+            : { windowState: loginDrawerWindowState })}
+          queued={loginDrawerQueued}
+          queuePosition={loginDrawerQueuePosition}
+          onHandbackPendingChange={setLoginHandbackPendingMarker}
+          onHandbackQueued={setLoginHandbackQueued}
+          onHandbackSettled={clearLoginHandbackQueued}
           onClose={closeLoginDrawer}
           onInPlaceResumed={() => {
             markCheckpointResolved(loginDrawer);
@@ -10618,6 +11029,10 @@ export function App() {
           }}
         />
       )}
+
+      {desktopManagerOpen && desktopRuntime ? (
+        <DesktopManagerDrawer onClose={() => setDesktopManagerOpen(false)} />
+      ) : null}
 
       {liveWatch === null
         ? null
@@ -10662,11 +11077,32 @@ export function App() {
               target.sessionId,
               Date.now(),
             );
+            const watchWindowState = browserWindowStateForSession(stream, target.sessionId);
+            const watchQueued = stream?.browserWaiting === true;
+            const watchQueuePosition = watchQueued
+              ? (stream?.browserWaitingAhead ?? 0) + 1
+              : null;
+            const watchQueuePositionForOverlay =
+              liveWatchHandbackQueue !== null &&
+              liveWatchHandbackQueue.sessionId === target.sessionId
+                ? liveWatchHandbackQueue.queuePosition
+                : watchQueuePosition;
             return (
               <LiveWatchOverlay
                 key={target.sessionId}
                 sessionId={target.sessionId}
                 stepLabel={node?.label ?? '浏览器步骤'}
+                {...(watchWindowState === undefined ? {} : { windowState: watchWindowState })}
+                queued={watchQueued}
+                queuePosition={watchQueuePositionForOverlay}
+                onHandbackQueued={(sessionId, queuePosition) =>
+                  setLiveWatchHandbackQueue({ sessionId, queuePosition })
+                }
+                onHandbackSettled={(sessionId) =>
+                  setLiveWatchHandbackQueue((current) =>
+                    current !== null && current.sessionId === sessionId ? null : current,
+                  )
+                }
                 {...(currentUrl === undefined ? {} : { currentUrl })}
                 {...(actionSummary === undefined ? {} : { actionSummary })}
                 {...(pointerHighlight === undefined ? {} : { pointerHighlight })}
@@ -11055,6 +11491,20 @@ function localNewDraftWorkbench() {
 function readRunIdFromUrl(): string | null {
   const value = new URLSearchParams(window.location.search).get('run');
   return value === null || value === '' ? null : value;
+}
+
+function loginHandbackMarkerMatchesApproval(
+  marker: LoginHandbackPendingMarker,
+  entry: PendingApproval,
+): boolean {
+  if (marker.checkpointId !== undefined && entry.checkpointId !== undefined) {
+    return marker.checkpointId === entry.checkpointId;
+  }
+  return (
+    marker.runId === entry.runId &&
+    marker.nodeId === entry.nodeId &&
+    marker.attempt === entry.attempt
+  );
 }
 
 function pendingCheckpointKey(entry: PendingApproval): string {

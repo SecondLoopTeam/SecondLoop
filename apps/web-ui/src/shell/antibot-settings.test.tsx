@@ -1494,3 +1494,156 @@ describe('设置中心 · 五个分区', () => {
     expect(onSectionChange).toHaveBeenCalledWith('proxy');
   });
 });
+describe('桌面端本地直连回退（Issue #184）', () => {
+  it('shows the local-egress notice, disables tunnel choices and resets legacy config in one click', async () => {
+    h.getProxyOverview.mockResolvedValueOnce(
+      overviewFixture({
+        localEgressOnly: true,
+        rules: [ruleFixture({ targetKind: 'pool', targetId: 'p1', enabled: true })],
+      }),
+    );
+    const container = await mountSection();
+
+    expect(
+      container.querySelector('[data-antibot-local-egress-notice="true"]')?.textContent,
+    ).toContain('检测到旧代理配置，请一键重置或清理后再运行本地浏览器');
+
+    const globalSelect = container.querySelector<HTMLSelectElement>('#antibot-global-exit');
+    expect(globalSelect?.getAttribute('data-antibot-local-only')).toBe('true');
+    expect(globalSelect?.querySelector<HTMLOptionElement>('option[value="pool:p1"]')?.disabled).toBe(
+      true,
+    );
+    expect(globalSelect?.querySelector<HTMLOptionElement>('option[value="direct"]')?.disabled).toBe(
+      false,
+    );
+
+    const ruleSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="douyin.com 出口绑定"]',
+    );
+    expect(ruleSelect?.querySelector<HTMLOptionElement>('option[value="pool:p1"]')?.disabled).toBe(
+      true,
+    );
+
+    await act(async () => {
+      buttonByText(container, '＋ 添加网站规则').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const draftSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="新规则出口绑定"]',
+    );
+    expect(draftSelect?.value).toBe('direct');
+    expect(draftSelect?.querySelector<HTMLOptionElement>('option[value="pool:p1"]')?.disabled).toBe(
+      true,
+    );
+
+    const resetButton = buttonByText(container, '一键重置为本机直连');
+    await act(async () => {
+      resetButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(h.putProxySettings).toHaveBeenCalledWith({ defaultEgress: { kind: 'direct' } });
+    expect(h.putProxyRules).toHaveBeenCalledTimes(1);
+    const savedRules = h.putProxyRules.mock.calls[0]?.[0] as Array<{
+      targetKind: string;
+      targetId: string | null;
+    }>;
+    expect(savedRules.length).toBe(1);
+    expect(savedRules[0]?.targetKind).toBe('direct');
+    expect(savedRules[0]?.targetId).toBeNull();
+
+    const headful = container.querySelector('[data-antibot-stealth-badge]');
+    expect(headful?.getAttribute('title')).toContain('以独立可见窗口模式启动，降低站点误判');
+  });
+
+  it('P1-15: one-click reset only rewrites enabled non-direct rules and preserves disabled rules', async () => {
+    h.getProxyOverview.mockResolvedValueOnce(
+      overviewFixture({
+        localEgressOnly: true,
+        rules: [
+          ruleFixture({ id: 'r-enabled', targetKind: 'pool', targetId: 'p1', enabled: true }),
+          ruleFixture({
+            id: 'r-disabled',
+            pattern: 'example.com',
+            targetKind: 'node',
+            targetId: 'n1',
+            enabled: false,
+            humanizePacing: true,
+          }),
+        ],
+      }),
+    );
+    const container = await mountSection();
+    expect(
+      container.querySelector('[data-antibot-local-egress-notice="true"]')?.textContent,
+    ).toContain('检测到旧代理配置，请一键重置或清理后再运行本地浏览器');
+    expect(container.textContent).not.toContain('自动直连');
+    await act(async () => {
+      buttonByText(container, '一键重置为本机直连').dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await flush();
+    const savedRules = h.putProxyRules.mock.calls[0]?.[0] as Array<{
+      id?: string;
+      pattern?: string;
+      targetKind: string;
+      targetId: string | null;
+      enabled?: boolean;
+      humanizePacing?: boolean;
+    }>;
+    expect(savedRules).toHaveLength(2);
+    expect(savedRules[0]).toMatchObject({ id: 'r-enabled', targetKind: 'direct', targetId: null, enabled: true });
+    expect(savedRules[1]).toMatchObject({
+      id: 'r-disabled',
+      pattern: 'example.com',
+      targetKind: 'node',
+      targetId: 'n1',
+      enabled: false,
+      humanizePacing: true,
+    });
+  });
+
+  it('hides the reset button when local-only config is already direct', async () => {
+    h.getProxyOverview.mockResolvedValueOnce(
+      overviewFixture({
+        localEgressOnly: true,
+        settings: {
+          workspaceId: 'w1',
+          defaultEgress: { kind: 'direct' as const },
+          headfulModeAck: true,
+          humanizeDefault: false,
+          updatedAt: '2026-03-01T00:00:00.000Z',
+        },
+        rules: [],
+      }),
+    );
+    const container = await mountSection();
+    expect(
+      container.querySelector('[data-antibot-local-egress-notice="true"]')?.textContent,
+    ).toContain('桌面端仅支持本机直连，代理与隧道转发已停用');
+    expect(container.querySelector('[data-antibot-reset-local-egress="true"]')).toBeNull();
+  });
+
+  it('treats the desktop preload bridge as local-egress-only even without the overview flag', async () => {
+    Object.defineProperty(window, 'secondloopDesktop', { configurable: true, value: {} });
+    try {
+      h.getProxyOverview.mockResolvedValueOnce(
+        overviewFixture({
+          settings: {
+            workspaceId: 'w1',
+            defaultEgress: { kind: 'direct' as const },
+            headfulModeAck: true,
+            humanizeDefault: false,
+            updatedAt: '2026-03-01T00:00:00.000Z',
+          },
+          rules: [],
+        }),
+      );
+      const container = await mountSection();
+      expect(
+        container.querySelector('[data-antibot-local-egress-notice="true"]')?.textContent,
+      ).toContain('桌面端仅支持本机直连，代理与隧道转发已停用');
+    } finally {
+      Reflect.deleteProperty(window, 'secondloopDesktop');
+    }
+  });
+});

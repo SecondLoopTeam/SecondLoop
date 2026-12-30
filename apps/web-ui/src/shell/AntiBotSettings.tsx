@@ -26,6 +26,7 @@ import {
 } from '../api.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import { Icon } from '../icons/Icon.js';
+import { isDesktopRuntime } from '../desktop/bridge.js';
 import { AddProxyButton, ProxyNodeCard, ProxyPoolCard } from './ProxyCard.js';
 import { ProxyNodeFormModal } from './ProxyNodeFormModal.js';
 import { ProxyPoolFormModal } from './ProxyPoolFormModal.js';
@@ -84,7 +85,10 @@ type PoolFormState = { mode: 'create' } | { mode: 'edit'; pool: ProxyPoolView };
  * dangling value therefore gets its own disabled option, and the policy bar adds a danger-toned
  * hint next to it.
  */
-function defaultEgressOptions(overview: ProxyOverviewResponse): JSX.Element {
+function defaultEgressOptions(
+  overview: ProxyOverviewResponse,
+  localOnly = false,
+): JSX.Element {
   const dangling = danglingEgressFor(
     egressOptionValue(overview.settings.defaultEgress),
     overview.nodes,
@@ -101,7 +105,11 @@ function defaultEgressOptions(overview: ProxyOverviewResponse): JSX.Element {
       {overview.nodes.length === 0 ? null : (
         <optgroup label="单个代理">
           {overview.nodes.map((node) => (
-            <option key={node.id} value={egressOptionValue({ kind: 'node', targetId: node.id })}>
+            <option
+              key={node.id}
+              value={egressOptionValue({ kind: 'node', targetId: node.id })}
+              disabled={localOnly}
+            >
               {node.name}
             </option>
           ))}
@@ -110,7 +118,11 @@ function defaultEgressOptions(overview: ProxyOverviewResponse): JSX.Element {
       {overview.pools.length === 0 ? null : (
         <optgroup label="代理池">
           {overview.pools.map((pool) => (
-            <option key={pool.id} value={egressOptionValue({ kind: 'pool', targetId: pool.id })}>
+            <option
+              key={pool.id}
+              value={egressOptionValue({ kind: 'pool', targetId: pool.id })}
+              disabled={localOnly}
+            >
               {pool.name}
             </option>
           ))}
@@ -358,6 +370,45 @@ export function AntiBotSettings(): JSX.Element {
     [run],
   );
 
+  const resetLocalOnlyEgress = useCallback(() => {
+    if (overview === null) return;
+    void run(async () => {
+      await putProxySettings({ defaultEgress: { kind: 'direct' } });
+      const domainRules = overview.rules.filter((rule) => rule.scope === 'domain');
+      if (domainRules.length > 0) {
+        // P1-15: only enabled non-direct rows are rewritten to local direct; already-disabled
+        // rules stay byte-for-byte untouched so the reset never re-enables or rewrites them.
+        let changed = false;
+        const next: ProxyRuleInput[] = domainRules.map((rule) => {
+          if (!rule.enabled || rule.targetKind === 'direct') {
+            return {
+              id: rule.id,
+              scope: rule.scope,
+              pattern: rule.pattern,
+              targetKind: rule.targetKind,
+              targetId: rule.targetId ?? null,
+              humanizePacing: rule.humanizePacing,
+              trustCookieDomains: rule.trustCookieDomains,
+              enabled: rule.enabled,
+            };
+          }
+          changed = true;
+          return {
+            id: rule.id,
+            scope: rule.scope,
+            pattern: rule.pattern,
+            targetKind: 'direct',
+            targetId: null,
+            humanizePacing: rule.humanizePacing,
+            trustCookieDomains: rule.trustCookieDomains,
+            enabled: rule.enabled,
+          };
+        });
+        if (changed) await putProxyRules(next);
+      }
+    });
+  }, [overview, run]);
+
   const confirmDelete = useCallback(async () => {
     if (pendingDelete === null) return;
     setDeleting(true);
@@ -447,6 +498,11 @@ export function AntiBotSettings(): JSX.Element {
   const visiblePools = filter === 'single' ? [] : overview.pools;
   const nothingConfigured = overview.nodes.length === 0 && overview.pools.length === 0;
   const nothingVisible = visibleNodes.length === 0 && visiblePools.length === 0;
+  const localEgressOnly = overview.localEgressOnly === true || isDesktopRuntime();
+  const legacyLocalEgress =
+    localEgressOnly &&
+    (overview.settings.defaultEgress.kind !== 'direct' ||
+      overview.rules.some((rule) => rule.enabled && rule.targetKind !== 'direct'));
 
   return (
     <div className="flex flex-col gap-space-xl pb-16" data-antibot-settings="true">
@@ -467,6 +523,34 @@ export function AntiBotSettings(): JSX.Element {
         </div>
       )}
 
+      {localEgressOnly ? (
+        <div
+          role="status"
+          data-antibot-local-egress-notice="true"
+          className="flex flex-wrap items-center justify-between gap-space-sm rounded-lg border border-border bg-accent-soft/40 px-3 py-2 font-body-sm text-body-sm text-text-secondary"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Icon name="info" size={15} className="shrink-0 text-accent-ink" />
+            <span className="min-w-0" data-antibot-local-egress-copy="true">
+              {legacyLocalEgress
+                ? '检测到旧代理配置，请一键重置或清理后再运行本地浏览器'
+                : '桌面端仅支持本机直连，代理与隧道转发已停用'}
+            </span>
+          </span>
+          {legacyLocalEgress ? (
+            <button
+              type="button"
+              data-antibot-reset-local-egress="true"
+              disabled={busy}
+              onClick={resetLocalOnlyEgress}
+              className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-accent-ink transition-colors hover:bg-surface-sunken disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              一键重置为本机直连
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* 顶部全局策略栏 */}
       <section className="flex flex-col gap-space-md" data-antibot-policy="true">
         <div className="flex flex-col gap-space-md rounded-xl border border-border bg-surface-raised px-space-lg py-space-md">
@@ -482,12 +566,15 @@ export function AntiBotSettings(): JSX.Element {
                 id="antibot-global-exit"
                 value={defaultOption}
                 disabled={busy}
-                onChange={(event) =>
-                  void saveGlobalSettings({ defaultEgress: parseEgressOption(event.target.value) })
-                }
+                data-antibot-local-only={localEgressOnly ? 'true' : undefined}
+                onChange={(event) => {
+                  const parsed = parseEgressOption(event.target.value);
+                  if (localEgressOnly && parsed.kind !== 'direct') return;
+                  void saveGlobalSettings({ defaultEgress: parsed });
+                }}
                 className={SELECT_CLASS}
               >
-                {defaultEgressOptions(overview)}
+                {defaultEgressOptions(overview, localEgressOnly)}
               </select>
               <span
                 className={`font-mono-sm text-mono-sm ${
@@ -518,7 +605,7 @@ export function AntiBotSettings(): JSX.Element {
               </span>
               <span
                 data-antibot-stealth-badge={settings.headfulModeAck ? 'on' : 'off'}
-                title="开启后，新建的浏览器会话将以真实桌面模式（Xvfb）启动；已运行会话不受影响"
+                title="开启后，新建的浏览器会话将以独立可见窗口模式启动，降低站点误判；已运行会话不受影响"
                 className={`inline-flex h-5 items-center gap-1 rounded-lg px-2 font-mono-sm text-mono-sm ${
                   settings.headfulModeAck
                     ? 'bg-success-soft/40 text-success-ink'
@@ -756,6 +843,7 @@ export function AntiBotSettings(): JSX.Element {
         trust={overview.trust}
         busy={busy}
         defaultEgress={defaultEgress}
+        localEgressOnly={localEgressOnly}
         onSaveRules={saveRules}
         onClearTrust={clearTrust}
       />

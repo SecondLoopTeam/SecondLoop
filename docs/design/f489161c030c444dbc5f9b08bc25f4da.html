@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — 浏览器实时画面双模人工接管控制条与状态规范</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary-fixed-dim": "#b4c5ff",
+            "error": "#ba1a1a",
+            "primary-fixed": "#dbe1ff",
+            "outline-variant": "#c3c6d7",
+            "secondary-fixed-dim": "#62df7d",
+            "tertiary-container": "#a65900",
+            "on-tertiary-fixed": "#2f1500",
+            "secondary": "#006e2d",
+            "on-primary-fixed-variant": "#003ea8",
+            "inverse-surface": "#283044",
+            "on-secondary": "#ffffff",
+            "on-surface-variant": "#434655",
+            "error-container": "#ffdad6",
+            "surface-bright": "#faf8ff",
+            "surface-container-low": "#f2f3ff",
+            "tertiary-fixed": "#ffdcc3",
+            "background": "#faf8ff",
+            "secondary-container": "#7cf994",
+            "on-secondary-container": "#007230",
+            "on-surface": "#131b2e",
+            "inverse-primary": "#b4c5ff",
+            "on-error": "#ffffff",
+            "surface-tint": "#0053db",
+            "on-background": "#131b2e",
+            "on-primary-container": "#eeefff",
+            "surface-container": "#eaedff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-container-lowest": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "surface-variant": "#dae2fd",
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed": "#7ffc97",
+            "outline": "#737686",
+            "surface-container-high": "#e2e7ff",
+            "inverse-on-surface": "#eef0ff",
+            "on-primary": "#ffffff",
+            "on-secondary-fixed-variant": "#005320",
+            "on-error-container": "#93000a",
+            "on-secondary-fixed": "#002109",
+            "surface-dim": "#d2d9f4",
+            "primary": "#004ac6",
+            "primary-container": "#2563eb",
+            "on-tertiary": "#ffffff",
+            "on-tertiary-container": "#ffede1",
+            "tertiary": "#824500",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface": "#faf8ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "margin": "1rem",
+            "gutter": "0.75rem",
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+      user-select: none;
+    }
+    .canvas-dark {
+      background-color: #0b0f14;
+    }
+    .modal-backdrop-scrim {
+      background-color: rgba(19, 27, 46, 0.56);
+    }
+    .dot-grid-bg {
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    @keyframes spin-slow {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .animate-spin-slow {
+      animation: spin-slow 1.6s linear infinite;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased min-h-screen flex flex-col overflow-x-hidden">
+<!-- SecondLoop Workbench TopNavBar -->
+<header class="bg-surface-container-lowest border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 z-40 sticky top-0">
+<div class="flex items-center gap-6">
+<div class="flex items-center gap-2">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary">
+<span class="material-symbols-outlined text-[16px]">hub</span>
+</div>
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface">SecondLoop</span>
+</div>
+<nav class="hidden md:flex items-center gap-1">
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150" href="#">工作台</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150" href="#">运行历史</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150" href="#">校验</a>
+<a class="px-2.5 py-1.5 rounded-lg text-label-md font-label-md text-primary font-semibold bg-primary-fixed/40 transition-all duration-150" href="#">产物审校</a>
+</nav>
+</div>
+<div class="flex items-center gap-2">
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">download</span>
+<span>导出</span>
+</button>
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-all duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">play_arrow</span>
+<span>运行</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-1"></div>
+<button aria-label="Settings" class="w-7 h-7 rounded-lg flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[18px]">settings</span>
+</button>
+</div>
+</header>
+<!-- Main Content -->
+<main class="flex-1 flex flex-col">
+<!-- Upper Section: 主弹窗视图 (1040px centered BrowserLiveViewModal over dark navy translucent backdrop) -->
+<section class="modal-backdrop-scrim dot-grid-bg py-8 px-4 md:px-8 flex flex-col items-center justify-center border-b border-outline-variant">
+<div class="w-full max-w-[1040px] mb-3 flex items-center justify-between text-inverse-on-surface">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded-lg bg-inverse-surface/80 border border-outline/40 text-label-sm font-label-sm">主弹窗视图 · BrowserLiveViewModal (1040px)</span>
+<span class="text-body-sm font-body-sm text-inverse-on-surface/80">呈现「状态 1：默认内嵌观看态」顶部控制条 + 「状态 2：独立窗口接管中态」画面覆盖层</span>
+</div>
+</div>
+<!-- BrowserLiveViewModal -->
+<div class="w-full max-w-[1040px] bg-surface-container-lowest rounded-xl border border-outline-variant shadow-2xl overflow-hidden flex flex-col">
+<!-- 1. 复用现有模态框顶栏 -->
+<div class="px-4 py-3 bg-surface-container-lowest border-b border-outline-variant flex flex-wrap items-center justify-between gap-3">
+<div class="flex flex-wrap items-center gap-2.5">
+<div class="w-8 h-8 rounded-xl bg-primary-fixed flex items-center justify-center text-primary">
+<span class="material-symbols-outlined text-[18px]">captive_portal</span>
+</div>
+<h1 class="font-title-md text-title-md text-on-surface">需要人工完成登录验证</h1>
+<span class="inline-flex items-center h-5 px-2 rounded-lg bg-surface-container-low border border-outline-variant text-label-sm font-label-sm text-on-surface-variant">
+              步骤：抓取商品评论
+            </span>
+<span class="inline-flex items-center h-5 px-2 rounded-lg bg-surface-container-low border border-outline-variant text-label-sm font-label-sm text-on-surface-variant">
+              账号：默认业务账号 · shop.example.com
+            </span>
+</div>
+<div class="flex items-center gap-2">
+<!-- 等待登录中 琥珀胶囊 -->
+<span class="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-tertiary-fixed text-on-tertiary-fixed-variant text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span>等待登录中</span>
+</span>
+<!-- 已连接 绿点胶囊 -->
+<span class="inline-flex items-center gap-1.5 h-6 px-2.5 rounded-full bg-secondary-fixed/50 text-on-secondary-fixed-variant text-label-sm font-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>已连接</span>
+</span>
+<!-- 刷新重连 -->
+<button class="h-7 px-2.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95 flex items-center gap-1" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+<span>刷新重连</span>
+</button>
+<!-- 关闭按钮 -->
+<button aria-label="关闭弹窗" class="w-7 h-7 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-all duration-150 active:scale-95 flex items-center justify-center" type="button">
+<span class="material-symbols-outlined text-[17px]">close</span>
+</button>
+</div>
+</div>
+<!-- 2. 新增紧凑双模接管工具条 (状态 1：默认内嵌观看态工具条，高约 40px) -->
+<div class="px-4 min-h-[40px] py-1.5 bg-surface-container-low border-b border-outline-variant flex flex-wrap items-center justify-between gap-3">
+<!-- 左侧温和信任提示徽标 -->
+<div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-secondary-fixed/40 text-on-secondary-fixed-variant text-label-sm font-label-sm">
+<span class="material-symbols-outlined text-[15px] text-secondary" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+<span>独立隔离窗口 · 不碰日常浏览器数据</span>
+</div>
+<!-- 中间简短场景提示 -->
+<p class="text-body-sm font-body-sm text-on-surface-variant">
+            遇到中文输入、滑块验证或文件上传不便时，可弹出真实浏览器窗口
+          </p>
+<!-- 右侧醒目主操作按钮 -->
+<span class="inline-flex items-center gap-1.5 h-7 px-3 rounded-full bg-[#dbe1ff] text-[#1d4ed8] text-label-md font-label-md shrink-0"><span class="material-symbols-outlined text-[15px]">open_in_new</span><span>独立窗口已弹出</span></span>
+</div>
+<!-- 浏览器地址栏 (紧凑辅助) -->
+<div class="px-4 py-1.5 bg-surface-container-lowest border-b border-outline-variant flex items-center gap-2">
+<div class="flex items-center gap-1 text-on-surface-variant">
+<span class="material-symbols-outlined text-[16px]">lock</span>
+</div>
+<div class="flex-1 h-7 px-2.5 rounded-lg bg-surface-container-low border border-outline-variant flex items-center text-mono-sm font-mono-sm text-on-surface-variant">
+            https://shop.example.com/passport/login?redirect=%2Fseller%2Fcomments
+          </div>
+<span class="text-label-sm font-label-sm text-on-surface-variant">实时画面同步中</span>
+</div>
+<!-- 3. 16:10 实时浏览器画面区 (深墨黑底 #0b0f14 + 状态 2 独立窗口接管中态遮罩层) -->
+<div class="relative w-full aspect-[16/10] canvas-dark overflow-hidden flex items-center justify-center">
+<!-- 模拟网页轮廓 (低对比度背景骨架，代表实时网页画面) -->
+<div class="absolute inset-0 p-8 opacity-25 pointer-events-none flex flex-col gap-5">
+<div class="h-10 w-full rounded-lg bg-surface-container-lowest/10 border border-surface-container-lowest/15 flex items-center px-4 justify-between">
+<div class="w-28 h-4 rounded bg-surface-container-lowest/20"></div>
+<div class="flex gap-3">
+<div class="w-16 h-3 rounded bg-surface-container-lowest/15"></div>
+<div class="w-16 h-3 rounded bg-surface-container-lowest/15"></div>
+</div>
+</div>
+<div class="flex-1 grid grid-cols-12 gap-6 items-center">
+<div class="col-span-7 flex flex-col gap-3">
+<div class="w-3/4 h-7 rounded bg-surface-container-lowest/15"></div>
+<div class="w-1/2 h-4 rounded bg-surface-container-lowest/10"></div>
+<div class="w-full h-36 rounded-xl bg-surface-container-lowest/10 border border-surface-container-lowest/10 mt-2"></div>
+</div>
+<div class="col-span-5 h-72 rounded-xl bg-surface-container-lowest/15 border border-surface-container-lowest/20 p-5 flex flex-col gap-4">
+<div class="w-1/2 h-5 rounded bg-surface-container-lowest/20"></div>
+<div class="w-full h-9 rounded-lg bg-surface-container-lowest/10"></div>
+<div class="w-full h-9 rounded-lg bg-surface-container-lowest/10"></div>
+<div class="w-full h-9 rounded-lg bg-primary-container/40 mt-2"></div>
+</div>
+</div>
+</div>
+<!-- 状态 2：独立窗口接管中态 轻量半透明状态遮罩层 -->
+<div class="relative z-10 w-full h-full bg-inverse-surface/65 backdrop-blur-[2px] flex items-center justify-center p-6">
+<div class="w-full max-w-[440px] bg-surface-container-lowest rounded-xl border border-outline-variant p-6 shadow-xl flex flex-col items-center text-center">
+<div class="w-11 h-11 rounded-xl bg-primary-fixed flex items-center justify-center text-primary mb-3.5">
+<span class="material-symbols-outlined text-[24px]">open_in_new</span>
+</div>
+<h2 class="font-headline-sm text-headline-sm text-on-surface mb-1.5">独立浏览器窗口已弹出</h2>
+<p class="font-body-md text-body-md text-on-surface-variant mb-5">
+                请直接在该窗口完成登录或验证（AI 已暂停操作避免冲突）
+              </p>
+<div class="flex items-center justify-center gap-2.5 w-full">
+<button class="h-8 px-4 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-all duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]">check_circle</span>
+<span>已完成接管，交回 AI</span>
+</button>
+<button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[16px]">flip_to_front</span>
+<span>重新把窗口置前</span>
+</button>
+</div>
+</div>
+</div>
+</div>
+<!-- 4. 模态框底栏 -->
+<div class="px-4 py-3 bg-surface-container-lowest border-t border-outline-variant flex flex-wrap items-center justify-between gap-3">
+<div class="flex items-center gap-2 text-body-sm font-body-sm text-on-secondary-fixed-variant">
+<span class="material-symbols-outlined text-[17px] text-secondary" style="font-variation-settings: 'FILL' 1;">shield_lock</span>
+<span>登录态仅加密保存在本机隔离目录，不接触日常浏览器数据</span>
+</div>
+<div class="flex items-center gap-2"><span class="text-body-sm font-body-sm text-on-surface-variant mr-1">接管中 · 完成后请点击画面中央交回 AI</span><button class="h-8 px-3.5 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95" type="button">取消</button></div>
+</div>
+</div>
+</section>
+<!-- Lower Section: 关键异常/过渡态组件规范区 (3 equal-width cards) -->
+<section class="bg-surface-container-low py-10 px-4 md:px-8 flex-1">
+<div class="max-w-[1280px] mx-auto">
+<div class="mb-6 flex flex-wrap items-end justify-between gap-3">
+<div>
+<h2 class="font-headline-md text-headline-md text-on-surface">关键异常 / 过渡态组件规范区</h2>
+<p class="font-body-md text-body-md text-on-surface-variant mt-1">
+              覆盖后台最小化停帧、交回 AI 槽位排队、用户手动误关窗口三种必需过渡与异常态，确保状态反馈清晰、不静默无响应。
+            </p>
+</div>
+<span class="px-2.5 py-1 rounded-lg bg-surface-container-lowest border border-outline-variant text-label-sm font-label-sm text-on-surface-variant">
+            复用 BrowserLiveViewModal 16:10 画面区与顶部状态条
+          </span>
+</div>
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+<!-- 卡片 A：状态 3 后台最小化停帧态 -->
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant overflow-hidden flex flex-col">
+<div class="px-4 py-2.5 border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded-lg bg-tertiary-fixed text-on-tertiary-fixed-variant text-label-sm font-label-sm">状态 3</span>
+<h3 class="font-title-md text-title-md text-on-surface">后台最小化停帧态</h3>
+</div>
+<span class="text-label-sm font-label-sm text-on-surface-variant">画面停帧提示</span>
+</div>
+<div class="relative aspect-[16/10] canvas-dark flex items-center justify-center p-4">
+<div class="w-full max-w-[320px] bg-surface-container-lowest/95 rounded-xl border border-outline-variant p-4 shadow-lg flex flex-col items-center text-center">
+<div class="w-9 h-9 rounded-xl bg-tertiary-fixed flex items-center justify-center text-tertiary mb-2.5">
+<span class="material-symbols-outlined text-[20px]">pause_circle</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface mb-3.5">
+                  浏览器窗口在后台已暂停刷新，点击弹出可查看实时画面
+                </p>
+<button class="h-7 px-3.5 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-all duration-150 active:scale-95 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">open_in_new</span>
+<span>弹出查看</span>
+</button>
+</div>
+</div>
+<div class="px-4 py-2.5 bg-surface-container-low border-t border-outline-variant text-body-sm font-body-sm text-on-surface-variant">
+              触发条件：独立窗口被最小化或长期置于后台，降低资源占用并明确告知用户原因。
+            </div>
+</div>
+<!-- 卡片 B：状态 4 交回 AI 槽位排队态 -->
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant overflow-hidden flex flex-col">
+<div class="px-4 py-2.5 border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded-lg bg-primary-fixed text-primary text-label-sm font-label-sm">状态 4</span>
+<h3 class="font-title-md text-title-md text-on-surface">交回 AI 槽位排队态</h3>
+</div>
+<span class="text-label-sm font-label-sm text-on-surface-variant">顶部排队横幅</span>
+</div>
+<div class="relative aspect-[16/10] canvas-dark flex flex-col justify-between overflow-hidden">
+<!-- 画面顶部排队状态横幅 -->
+<div class="w-full px-3.5 py-2.5 bg-primary-fixed border-b border-primary-fixed-dim flex items-center justify-between gap-2">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-primary animate-spin-slow shrink-0">progress_activity</span>
+<span class="font-body-sm text-body-sm text-on-primary-fixed flex-1 min-w-0 leading-snug">
+                    已保存登录态，正在等待浏览器空闲槽位继续运行…
+                  </span>
+</div>
+<span class="shrink-0 px-2 py-0.5 rounded-lg bg-surface-container-lowest text-primary border border-primary-fixed-dim text-label-sm font-label-sm whitespace-nowrap">
+                  当前排队第 1 位
+                </span>
+</div>
+<!-- 画面占位提示 -->
+<div class="flex-1 flex items-center justify-center p-4">
+<div class="px-3.5 py-2 rounded-lg bg-inverse-surface/70 border border-outline/40 text-inverse-on-surface text-body-sm font-body-sm flex items-center gap-2">
+<span class="material-symbols-outlined text-[16px] text-primary-fixed-dim">hourglass_top</span>
+<span>槽位就绪后将自动恢复执行</span>
+</div>
+</div>
+</div>
+<div class="px-4 py-2.5 bg-surface-container-low border-t border-outline-variant text-body-sm font-body-sm text-on-surface-variant">
+              触发条件：用户点击「已完成接管，交回 AI」后若并发槽位已满，立即展示排队位置。
+            </div>
+</div>
+<!-- 卡片 C：状态 5 用户手动误关窗口态 -->
+<div class="bg-surface-container-lowest rounded-xl border border-outline-variant overflow-hidden flex flex-col">
+<div class="px-4 py-2.5 border-b border-outline-variant flex items-center justify-between bg-surface-container-lowest">
+<div class="flex items-center gap-2">
+<span class="px-2 py-0.5 rounded-lg bg-error-container text-on-error-container text-label-sm font-label-sm">状态 5</span>
+<h3 class="font-title-md text-title-md text-on-surface">用户手动误关窗口态</h3>
+</div>
+<span class="text-label-sm font-label-sm text-on-surface-variant">柔和警告恢复</span>
+</div>
+<div class="relative aspect-[16/10] canvas-dark flex items-center justify-center p-4">
+<div class="w-full max-w-[330px] bg-surface-container-lowest/95 rounded-xl border border-outline-variant p-4 shadow-lg flex flex-col items-center text-center">
+<div class="w-9 h-9 rounded-xl bg-error-container flex items-center justify-center text-error mb-2.5">
+<span class="material-symbols-outlined text-[20px]">warning</span>
+</div>
+<p class="font-body-sm text-body-sm text-on-surface mb-3.5">
+                  独立浏览器窗口已关闭，当前登录态已尽量保存
+                </p>
+<div class="flex flex-wrap items-center justify-center gap-2">
+<button class="h-7 px-3 rounded-lg bg-primary-container text-on-primary text-label-md font-label-md hover:bg-primary transition-all duration-150 active:scale-95" type="button">
+                    重新打开浏览器会话
+                  </button>
+<button class="h-7 px-3 rounded-lg border border-outline-variant bg-surface-container-lowest text-on-surface text-label-md font-label-md hover:bg-surface-container-low transition-all duration-150 active:scale-95" type="button">
+                    继续内嵌查看
+                  </button>
+</div>
+</div>
+</div>
+<div class="px-4 py-2.5 bg-surface-container-low border-t border-outline-variant text-body-sm font-body-sm text-on-surface-variant">
+              触发条件：用户直接点击系统窗口关闭按钮，提供一键重开或退回内嵌模式的双重兜底。
+            </div>
+</div>
+</div>
+</div>
+</section>
+</main>
+</body></html>

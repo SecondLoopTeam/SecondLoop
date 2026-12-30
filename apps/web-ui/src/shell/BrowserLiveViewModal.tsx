@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AuthWallEvidence } from '@secondloop/core';
+import type { ProjectedBrowserWindowState } from '@secondloop/ui-canvas';
 import { Icon } from '../icons/Icon.js';
+import { isDesktopRuntime } from '../desktop/bridge.js';
+import {
+  BrowserDualModeBar,
+  BrowserDualModeOverlay,
+  resolveBrowserDualModeState,
+} from '../desktop/BrowserDualModeBar.js';
 import { AuthWallEvidenceSummary } from './AuthWallEvidenceSummary.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
 import { LIVE_VIEW_ESCAPE_SCOPE, isTopEscapeScope, pushEscapeScope } from './modal-escape-scope.js';
@@ -49,6 +56,20 @@ export interface BrowserLiveViewModalProps {
   savingLabel: string;
   /** Issue #112: desensitised auth-wall verdict summary rendered inside this modal's dialog. */
   authWallEvidence?: AuthWallEvidence;
+  /* --- Optional desktop dual-mode window controls (all optional: zero break for plain web). */
+  sessionId?: string;
+  windowState?: ProjectedBrowserWindowState | null;
+  queuePosition?: number | null;
+  queued?: boolean;
+  onPopOutWindow?(): void;
+  onHandBackToAi?(): void;
+  onFocusWindow?(): void;
+  onReopenWindow?(): void;
+  onContinueEmbedded?(): void;
+  windowActionBusy?: boolean;
+  windowActionError?: string | null;
+  /** Optional override; defaults to whether the desktop preload bridge exists (P1-9). */
+  desktopEnabled?: boolean;
   onRefresh(): void;
   onAbort(): void;
   onSave(): void;
@@ -83,6 +104,11 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
   useModalFocusTrap(dialogRef);
   const [now, setNow] = useState(() => Date.now());
   const [connected, setConnected] = useState<boolean | null>(null);
+  const [continueEmbedded, setContinueEmbedded] = useState(false);
+
+  useEffect(() => {
+    setContinueEmbedded(false);
+  }, [props.windowState?.sessionId, props.windowState?.state, props.windowState?.reason]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -139,6 +165,25 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
         ? 'disconnected'
         : 'connecting';
   const needsReconnect = state === 'disconnected' || state === 'timeout';
+  const desktopEnabled = props.desktopEnabled ?? isDesktopRuntime();
+  const dualState = resolveBrowserDualModeState({
+    windowState: desktopEnabled ? props.windowState : null,
+    queued: desktopEnabled && props.queued === true,
+    queuePosition: desktopEnabled ? props.queuePosition : null,
+    continueEmbedded,
+  });
+  const detached = desktopEnabled && dualState === 'detached';
+  const handleHandBackToAi = useCallback(() => {
+    if (!desktopEnabled) {
+      props.onSave();
+      return;
+    }
+    (props.onHandBackToAi ?? props.onSave)();
+  }, [desktopEnabled, props.onHandBackToAi, props.onSave]);
+  const handleContinueEmbedded = useCallback(() => {
+    setContinueEmbedded(true);
+    props.onContinueEmbedded?.();
+  }, [props.onContinueEmbedded]);
 
   const refresh = useCallback(() => {
     setConnected(null);
@@ -164,7 +209,10 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
         className="flex max-h-[calc(100vh-2rem)] w-full max-w-[1040px] flex-col overflow-hidden rounded-full border border-border bg-surface modal-shadow"
       >
         {/* 1. Top task-context strip */}
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-sunken/70 px-4 py-2.5">
+        <header
+          data-live-view-header="true"
+          className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface-sunken/70 px-4 py-2.5"
+        >
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent-soft/60 text-accent">
               <Icon name="hub" size={18} />
@@ -189,7 +237,7 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
               </div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
             {countdown === null ? (
               <div
                 data-live-view-wait="true"
@@ -244,6 +292,24 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
             </button>
           </div>
         </header>
+
+        {desktopEnabled ? (
+          <BrowserDualModeBar
+            state={dualState}
+            windowState={props.windowState}
+            queued={props.queued}
+            queuePosition={props.queuePosition}
+            continueEmbedded={continueEmbedded}
+            desktopEnabled={desktopEnabled}
+            busy={props.windowActionBusy === true}
+            error={props.windowActionError ?? null}
+            onPopOutWindow={props.onPopOutWindow}
+            onFocusWindow={props.onFocusWindow}
+            onReopenWindow={props.onReopenWindow}
+            onContinueEmbedded={handleContinueEmbedded}
+            onHandBackToAi={handleHandBackToAi}
+          />
+        ) : null}
 
         {/* 2. Body: visible guidance (reason + hint), read-only address bar + 16:10 viewport */}
         <div className="flex min-h-0 flex-col overflow-y-auto bg-surface-sunken/40 p-3">
@@ -317,6 +383,22 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
               className="h-full w-full border-0"
               allow="clipboard-write"
             />
+            {desktopEnabled ? (
+              <BrowserDualModeOverlay
+                state={dualState}
+                windowState={props.windowState}
+                queued={props.queued}
+                queuePosition={props.queuePosition}
+                continueEmbedded={continueEmbedded}
+                desktopEnabled={desktopEnabled}
+                busy={props.windowActionBusy === true}
+                onPopOutWindow={props.onPopOutWindow}
+                onHandBackToAi={handleHandBackToAi}
+                onFocusWindow={props.onFocusWindow}
+                onReopenWindow={props.onReopenWindow}
+                onContinueEmbedded={handleContinueEmbedded}
+              />
+            ) : null}
           </div>
         </div>
 
@@ -327,32 +409,54 @@ export function BrowserLiveViewModal(props: BrowserLiveViewModalProps) {
         )}
 
         {/* 3. Footer: privacy note + cancel + confirm */}
-        <footer className="flex shrink-0 items-center justify-between gap-space-md border-t border-border bg-surface px-4 py-3">
-          <div className="flex items-center gap-2 text-text-secondary">
-            <Icon name="verified_user" size={17} className="text-success" />
-            <span className="font-body-sm text-body-sm">
-              登录态仅加密保存在服务端，前端不会接触任何登录凭据
+        <footer
+          data-live-view-footer="true"
+          className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-space-md border-t border-border bg-surface px-4 py-3"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-text-secondary">
+            <Icon name="verified_user" size={17} className="shrink-0 text-success" />
+            <span className="min-w-0 font-body-sm text-body-sm">
+              {desktopEnabled
+                ? '登录态仅加密保存在本机隔离目录，不接触日常浏览器数据'
+                : '登录态仅加密保存在服务端，前端不会接触任何登录凭据'}
             </span>
           </div>
-          <div className="flex shrink-0 items-center gap-2.5">
-            <button
-              type="button"
-              onClick={props.onCancel}
-              className="h-8 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={props.onSave}
-              // Saving reads the *session*, not the ticket: it stays available while the
-              // session is alive, even after the handshake ticket's clock.
-              disabled={props.busy}
-              className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
-            >
-              <Icon name="check_circle" size={16} />
-              {props.busy ? '保存中…' : props.savingLabel}
-            </button>
+          <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2.5">
+            {detached ? (
+              <>
+                <span className="min-w-0 font-body-sm text-body-sm text-text-secondary">
+                  接管中 · 完成后请点击画面中央交回 AI
+                </span>
+                <button
+                  type="button"
+                  onClick={props.onCancel}
+                  className="h-8 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={props.onCancel}
+                  className="h-8 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-primary hover:bg-surface-sunken"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={props.onSave}
+                  // Saving reads the *session*, not the ticket: it stays available while the
+                  // session is alive, even after the handshake ticket's clock.
+                  disabled={props.busy}
+                  className="flex h-8 items-center gap-1.5 rounded-lg bg-accent-solid px-4 font-label-md text-label-md text-white transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
+                >
+                  <Icon name="check_circle" size={16} />
+                  {props.busy ? '保存中…' : props.savingLabel}
+                </button>
+              </>
+            )}
           </div>
         </footer>
       </div>

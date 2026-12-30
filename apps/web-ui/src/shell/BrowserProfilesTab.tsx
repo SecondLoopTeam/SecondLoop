@@ -22,6 +22,7 @@ import {
   verifyBrowserAccount,
   type BrowserLoginSession,
 } from '../api.js';
+import { useBrowserWindowControl } from '../desktop/useBrowserWindowControl.js';
 import { BrowserAccountCard, describeAccountError } from './BrowserAccountCard.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
@@ -286,15 +287,53 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
    */
   const ownedSessionRef = useRef<string | null>(null);
   const unmountedRef = useRef(false);
+  const loginGenRef = useRef(0);
+  const reopenTicketSeqRef = useRef(0);
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      loginGenRef.current += 1;
+      reopenTicketSeqRef.current += 1;
       const owned = ownedSessionRef.current;
       ownedSessionRef.current = null;
       if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
     };
   }, []);
+
+  // Desktop-only window state with 3s polling while the settings login modal is open (P1-10).
+  // Polling stops on modal close/unmount; stale reopen/refresh responses are discarded (P1-13).
+  const windowControl = useBrowserWindowControl({
+    sessionId: session?.sessionId ?? null,
+    pollIntervalMs: 3000,
+    onReopenResponse(response, reopenedSessionId) {
+      const nextSessionId = response.ticket?.sessionId ?? reopenedSessionId;
+      if (nextSessionId !== reopenedSessionId) {
+        void releaseBrowserSession(reopenedSessionId).catch(() => undefined);
+      }
+      ownedSessionRef.current = nextSessionId;
+      if (response.ticket?.embedUrl !== undefined) {
+        setSession({ sessionId: nextSessionId, embedUrl: response.ticket.embedUrl });
+        return;
+      }
+      const requestSeq = reopenTicketSeqRef.current + 1;
+      reopenTicketSeqRef.current = requestSeq;
+      void issueBrowserLiveViewTicket(reopenedSessionId)
+        .then((refreshed) => {
+          if (
+            unmountedRef.current ||
+            requestSeq !== reopenTicketSeqRef.current ||
+            ownedSessionRef.current !== reopenedSessionId
+          ) {
+            return;
+          }
+          ownedSessionRef.current = refreshed.sessionId;
+          setSession({ sessionId: refreshed.sessionId, embedUrl: refreshed.embedUrl });
+        })
+        .catch(() => undefined);
+    },
+  });
+  const runWindowAction = windowControl.runWindowAction;
 
   const focusedRef = useRef<HTMLLIElement | null>(null);
   useEffect(() => {
@@ -319,22 +358,28 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
   };
 
   async function startLogin(target: { profileKey: string; alias: string; domain?: string }) {
+    const generation = loginGenRef.current + 1;
+    loginGenRef.current = generation;
+    reopenTicketSeqRef.current += 1;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current && generation === loginGenRef.current;
     setLoginError(null);
     setLogin(target);
     setSession(null);
     setLoginBusy(true);
     try {
       const ticket = await requestBrowserAccountLogin(target.profileKey);
-      if (unmountedRef.current) {
+      if (!isCurrent()) {
         void releaseBrowserSession(ticket.sessionId).catch(() => undefined);
         return;
       }
       ownedSessionRef.current = ticket.sessionId;
       setSession({ sessionId: ticket.sessionId, embedUrl: ticket.embedUrl });
     } catch (error) {
+      if (!isCurrent()) return;
       setLoginError(describeAccountError(error));
     } finally {
-      setLoginBusy(false);
+      if (isCurrent()) setLoginBusy(false);
     }
   }
 
@@ -358,38 +403,63 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
 
   const refreshTicket = async () => {
     if (session === null) return;
+    const sessionId = session.sessionId;
+    const generation = loginGenRef.current;
+    const requestSeq = reopenTicketSeqRef.current + 1;
+    reopenTicketSeqRef.current = requestSeq;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current &&
+      generation === loginGenRef.current &&
+      requestSeq === reopenTicketSeqRef.current &&
+      ownedSessionRef.current === sessionId;
     setLoginBusy(true);
     setLoginError(null);
     try {
-      const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
+      const refreshed = await issueBrowserLiveViewTicket(sessionId);
+      if (!isCurrent()) return;
+      if (refreshed.sessionId !== sessionId) {
+        void releaseBrowserSession(sessionId).catch(() => undefined);
+      }
+      ownedSessionRef.current = refreshed.sessionId;
       setSession({ sessionId: refreshed.sessionId, embedUrl: refreshed.embedUrl });
     } catch (error) {
+      if (!isCurrent()) return;
       setLoginError(describeAccountError(error));
     } finally {
-      setLoginBusy(false);
+      if (!unmountedRef.current) setLoginBusy(false);
     }
   };
 
   const saveLogin = async () => {
     if (login === null || session === null) return;
+    const loginSnapshot = login;
+    const sessionSnapshot = session;
+    const generation = loginGenRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current && generation === loginGenRef.current;
     setLoginBusy(true);
     setLoginError(null);
     try {
-      await completeBrowserLogin(session.sessionId, login.profileKey);
+      await completeBrowserLogin(sessionSnapshot.sessionId, loginSnapshot.profileKey);
+      if (!isCurrent()) return;
       ownedSessionRef.current = null;
       setLogin(null);
       setSession(null);
       setLoginError(null);
       await refreshAccounts();
+      if (!isCurrent()) return;
       await props.onReload();
     } catch (error) {
+      if (!isCurrent()) return;
       setLoginError(describeAccountError(error));
     } finally {
-      setLoginBusy(false);
+      if (!unmountedRef.current) setLoginBusy(false);
     }
   };
 
   const cancelLogin = () => {
+    loginGenRef.current += 1;
+    reopenTicketSeqRef.current += 1;
     const owned = ownedSessionRef.current;
     ownedSessionRef.current = null;
     if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
@@ -970,6 +1040,7 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
         </div>
       ) : (
         <BrowserLiveViewModal
+          sessionId={session.sessionId}
           title={`登录「${login.alias}」`}
           accountLabel={login.alias}
           {...(login.domain === undefined ? {} : { domain: login.domain })}
@@ -979,6 +1050,21 @@ export function BrowserProfilesTab(props: BrowserProfilesTabProps) {
           busy={loginBusy}
           error={loginError}
           savingLabel="保存登录态"
+          windowState={
+            windowControl.continueEmbedded ? null : windowControl.windowState
+          }
+          queued={windowControl.windowState?.queued === true}
+          queuePosition={windowControl.windowState?.queuePosition ?? null}
+          onPopOutWindow={() => void runWindowAction('show', { focus: true })}
+          onFocusWindow={() => void runWindowAction('show', { focus: true })}
+          onReopenWindow={() => void runWindowAction('reopen')}
+          onContinueEmbedded={() => windowControl.setContinueEmbedded(true)}
+          onHandBackToAi={() => {
+            void runWindowAction('hide', { silent: true });
+            void saveLogin();
+          }}
+          windowActionBusy={windowControl.actionBusy}
+          windowActionError={windowControl.actionError}
           onRefresh={() => void refreshTicket()}
           onAbort={cancelLogin}
           onSave={() => void saveLogin()}

@@ -202,11 +202,13 @@ export { checkpointScope, useDecisionKeys } from './approval-key.js';
 export type { DecisionKeyFor } from './approval-key.js';
 
 export {
+  browserWindowStateForSession,
   deriveNodeStreams,
   formatCost,
   formatDuration,
   describeSkipReason,
   formatRunLabel,
+  readBrowserWindowState,
   readUsage,
   runtimesFromRunView,
   stepDurationMs,
@@ -215,7 +217,14 @@ export {
   cacheHitCount,
   toolActionSummary,
 } from './run-state.js';
-export type { NodeRuntime, NodeStream, NodeUsage, ToolActivity, ToolActivityStatus } from './run-state.js';
+export type {
+  NodeRuntime,
+  NodeStream,
+  NodeUsage,
+  ProjectedBrowserWindowState,
+  ToolActivity,
+  ToolActivityStatus,
+} from './run-state.js';
 
 export { useRunStream } from './useRunStream.js';
 export type { RunStreamOptions, RunStreamState } from './useRunStream.js';

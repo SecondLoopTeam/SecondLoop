@@ -306,6 +306,10 @@ interface LaunchCandidate {
   versionUnknown: boolean;
 }
 
+interface LaunchTarget extends Omit<LaunchCandidate, 'source'> {
+  source: LaunchCandidate['source'] | 'managed-cft';
+}
+
 function defaultProbeVersion(executablePath: string): Promise<string | null> {
   return new Promise((resolvePromise) => {
     execFile(executablePath, ['--version'], { timeout: 8_000 }, (error, stdout, stderr) => {
@@ -2753,6 +2757,406 @@ function createMinimizeGuardedWindow(
   return { window, ensureMinimized };
 }
 
+export interface ClearManagedBrowserCacheOptions {
+  dataDir: string;
+  /** Also remove the managed Chrome for Testing installation tree. */
+  removeManaged?: boolean;
+  /** Absolute paths that must be preserved (e.g. an executable of an in-use version). */
+  preservePaths?: readonly string[];
+}
+
+export interface BrowserCacheClearFailure {
+  path: string;
+  error: string;
+}
+
+export interface ClearManagedBrowserCacheResult {
+  clearedBytes: number;
+  /** Entries whose removal failed; clearedBytes only counts confirmed removals. */
+  failures?: BrowserCacheClearFailure[];
+}
+
+export class UnsafeBrowserCachePathError extends Error {
+  readonly code = 'unsafe_browser_cache_path';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsafeBrowserCachePathError';
+  }
+}
+
+export class BrowserCacheClearError extends Error {
+  readonly code = 'browser_cache_clear_failed';
+  readonly failures: BrowserCacheClearFailure[];
+  constructor(message: string, failures: BrowserCacheClearFailure[]) {
+    super(message);
+    this.name = 'BrowserCacheClearError';
+    this.failures = failures;
+  }
+}
+
+export type BrowserPreference = 'auto' | 'system' | 'managed';
+
+const BROWSER_PREFERENCES: readonly BrowserPreference[] = ['auto', 'system', 'managed'];
+
+function isMissingPathError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+function isWithinOrSamePath(root: string, target: string): boolean {
+  if (root === target) return true;
+  return (
+    target.startsWith(root + pathPosix.sep) ||
+    target.startsWith(root + pathWin32.sep) ||
+    target.startsWith(root + '/')
+  );
+}
+
+function isStrictlyWithinPath(root: string, target: string): boolean {
+  return target !== root && isWithinOrSamePath(root, target);
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  if (process.platform === 'win32') {
+    const lowerA = a.toLowerCase();
+    const lowerB = b.toLowerCase();
+    return isWithinOrSamePath(lowerA, lowerB) || isWithinOrSamePath(lowerB, lowerA);
+  }
+  return isWithinOrSamePath(a, b) || isWithinOrSamePath(b, a);
+}
+
+/**
+ * Resolve the longest existing prefix with `realpath` so aliases such as macOS `/var` vs
+ * `/private/var` or Windows 8.3 short temp paths compare equal to canonical cache entry paths.
+ */
+async function canonicalizePreservePath(target: string): Promise<string> {
+  const tail: string[] = [];
+  let current = target;
+  for (;;) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const real = await realpath(current);
+      return tail.length === 0 ? real : join(real, ...tail.reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return target;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/**
+ * Walk from a trusted `dataDir` down through `segments`, rejecting symlink/reparse points at
+ * every level and requiring each realpath to stay strictly inside `realpath(dataDir)`. Missing
+ * components return `null`; an unsafe component throws.
+ */
+async function resolveSafeDirectoryPath(
+  dataDir: string,
+  segments: readonly string[],
+): Promise<string | null> {
+  let baseInfo;
+  try {
+    baseInfo = await lstat(dataDir);
+  } catch (error) {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  }
+  if (baseInfo.isSymbolicLink()) {
+    throw new UnsafeBrowserCachePathError(`拒绝符号链接/重解析点：${dataDir}`);
+  }
+  if (!baseInfo.isDirectory()) {
+    throw new UnsafeBrowserCachePathError(`浏览器数据目录不是目录：${dataDir}`);
+  }
+  const baseReal = await realpath(dataDir);
+  let current = baseReal;
+  for (const segment of segments) {
+    const next = join(current, segment);
+    let info;
+    try {
+      info = await lstat(next);
+    } catch (error) {
+      if (isMissingPathError(error)) return null;
+      throw error;
+    }
+    if (info.isSymbolicLink()) {
+      throw new UnsafeBrowserCachePathError(`拒绝符号链接/重解析点：${next}`);
+    }
+    if (!info.isDirectory()) {
+      throw new UnsafeBrowserCachePathError(`缓存路径不是目录：${next}`);
+    }
+    const real = await realpath(next);
+    if (!isStrictlyWithinPath(baseReal, real)) {
+      throw new UnsafeBrowserCachePathError(`缓存路径越出数据目录边界：${next}`);
+    }
+    current = real;
+  }
+  return current;
+}
+
+async function measureDirectoryBytes(dir: string): Promise<number> {
+  let total = 0;
+  const stack = [dir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) break;
+    const entries = await readdir(current, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      // eslint-disable-next-line no-await-in-loop
+      const info = await lstat(full).catch((error: unknown) => {
+        if (isMissingPathError(error)) return null;
+        throw error;
+      });
+      if (info === null || info.isSymbolicLink()) continue;
+      if (info.isDirectory()) stack.push(full);
+      else if (info.isFile()) total += info.size;
+    }
+  }
+  return total;
+}
+
+/**
+ * Recursively measure a directory without following symlinks. A missing path reports `0`; a
+ * symlink at the root or a symlinked cache ancestor is rejected so scanning can never escape
+ * the browser data directory or inflate its accounting.
+ */
+export async function dirSizeBytes(root: string, boundaryRoot?: string): Promise<number> {
+  if (boundaryRoot !== undefined) {
+    const normalizedRoot = root.replace(/\\/gu, '/');
+    const normalizedBase = boundaryRoot.replace(/\\/gu, '/').replace(/\/$/u, '');
+    if (!normalizedRoot.startsWith(`${normalizedBase}/`)) {
+      throw new UnsafeBrowserCachePathError(`缓存路径越出数据目录边界：${root}`);
+    }
+    const segments = normalizedRoot.slice(normalizedBase.length + 1).split('/').filter(Boolean);
+    const safe = await resolveSafeDirectoryPath(boundaryRoot, segments);
+    if (safe === null) return 0;
+    return measureDirectoryBytes(safe);
+  }
+  const rootInfo = await lstat(root).catch((error: unknown) => {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  });
+  if (rootInfo === null) return 0;
+  if (rootInfo.isSymbolicLink()) {
+    throw new UnsafeBrowserCachePathError(`拒绝符号链接/重解析点：${root}`);
+  }
+  if (rootInfo.isFile()) return rootInfo.size;
+  if (!rootInfo.isDirectory()) return 0;
+  // Defense for direct callers measuring a cache path: reject a symlinked literal `browser`
+  // component even when they did not pass the `dataDir` boundary explicitly.
+  const normalized = root.replace(/\\/gu, '/');
+  const browserMarker = '/browser/';
+  const markerIndex = normalized.lastIndexOf(browserMarker);
+  if (markerIndex > 0) {
+    const browserPath = normalized.slice(0, markerIndex + '/browser'.length);
+    const browserInfo = await lstat(browserPath).catch(() => null);
+    if (browserInfo?.isSymbolicLink() === true) {
+      throw new UnsafeBrowserCachePathError(`拒绝符号链接/重解析点：${browserPath}`);
+    }
+  }
+  return measureDirectoryBytes(root);
+}
+
+async function removeEntrySafely(
+  target: string,
+  failures: BrowserCacheClearFailure[],
+): Promise<{ clearedBytes: number; removed: boolean }> {
+  let info;
+  try {
+    info = await lstat(target);
+  } catch (error) {
+    if (isMissingPathError(error)) return { clearedBytes: 0, removed: false };
+    failures.push({ path: target, error: error instanceof Error ? error.message : String(error) });
+    return { clearedBytes: 0, removed: false };
+  }
+  if (info.isSymbolicLink()) {
+    try {
+      // Remove the symlink itself, never follow it to a target outside the browser data tree.
+      await rm(target, { force: true });
+    } catch (error) {
+      failures.push({ path: target, error: error instanceof Error ? error.message : String(error) });
+      return { clearedBytes: 0, removed: false };
+    }
+    return { clearedBytes: 0, removed: true };
+  }
+  if (info.isDirectory()) {
+    let bytes = 0;
+    try {
+      bytes = await measureDirectoryBytes(target);
+      await rm(target, { recursive: true, force: true });
+    } catch (error) {
+      failures.push({ path: target, error: error instanceof Error ? error.message : String(error) });
+      return { clearedBytes: 0, removed: false };
+    }
+    return { clearedBytes: bytes, removed: true };
+  }
+  try {
+    await rm(target, { force: true });
+  } catch (error) {
+    failures.push({ path: target, error: error instanceof Error ? error.message : String(error) });
+    return { clearedBytes: 0, removed: false };
+  }
+  return { clearedBytes: info.isFile() ? info.size : 0, removed: true };
+}
+
+async function clearDirectoryContents(
+  dir: string | null,
+  shouldPreserve: (fullPath: string) => boolean,
+  failures: BrowserCacheClearFailure[],
+): Promise<{ clearedBytes: number; removedCount: number; attemptedCount: number }> {
+  if (dir === null) return { clearedBytes: 0, removedCount: 0, attemptedCount: 0 };
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    failures.push({ path: dir, error: error instanceof Error ? error.message : String(error) });
+    return { clearedBytes: 0, removedCount: 0, attemptedCount: 1 };
+  }
+  let clearedBytes = 0;
+  let removedCount = 0;
+  let attemptedCount = 0;
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (shouldPreserve(full)) continue;
+    attemptedCount += 1;
+    // eslint-disable-next-line no-await-in-loop
+    const result = await removeEntrySafely(full, failures);
+    if (result.removed) removedCount += 1;
+    clearedBytes += result.clearedBytes;
+  }
+  return { clearedBytes, removedCount, attemptedCount };
+}
+
+/**
+ * Remove interrupted download leftovers under `<dataDir>/browser/downloads`, and optionally the
+ * managed CfT install tree. Every path component is guarded against symlinks and escapes;
+ * `clearedBytes` only includes entries actually removed, and failures are returned (or thrown
+ * when no attempted entry could be removed).
+ */
+export async function clearManagedBrowserCache(
+  options: ClearManagedBrowserCacheOptions,
+): Promise<ClearManagedBrowserCacheResult> {
+  const preserve = await Promise.all((options.preservePaths ?? []).map(canonicalizePreservePath));
+  const failures: BrowserCacheClearFailure[] = [];
+  let clearedBytes = 0;
+  let removedCount = 0;
+  let attemptedCount = 0;
+  const downloadsDir = await resolveSafeDirectoryPath(options.dataDir, ['browser', 'downloads']);
+  const downloads = await clearDirectoryContents(downloadsDir, () => false, failures);
+  clearedBytes += downloads.clearedBytes;
+  removedCount += downloads.removedCount;
+  attemptedCount += downloads.attemptedCount;
+  if (options.removeManaged === true) {
+    const managedDir = await resolveSafeDirectoryPath(options.dataDir, [
+      'browser',
+      'chrome-for-testing',
+    ]);
+    const managed = await clearDirectoryContents(
+      managedDir,
+      (full) => preserve.some((path) => pathsOverlap(full, path)),
+      failures,
+    );
+    clearedBytes += managed.clearedBytes;
+    removedCount += managed.removedCount;
+    attemptedCount += managed.attemptedCount;
+  }
+  if (failures.length > 0 && attemptedCount > 0 && removedCount === 0) {
+    throw new BrowserCacheClearError(
+      `清理浏览器缓存失败：${failures.length} 个条目均未能删除（${failures[0]?.error ?? '未知错误'}）`,
+      failures,
+    );
+  }
+  return failures.length > 0 ? { clearedBytes, failures } : { clearedBytes };
+}
+
+export function isBrowserPreference(value: unknown): value is BrowserPreference {
+  return typeof value === 'string' && (BROWSER_PREFERENCES as readonly string[]).includes(value);
+}
+
+export function normalizeBrowserPreference(value: unknown): BrowserPreference {
+  return isBrowserPreference(value) ? value : 'auto';
+}
+
+/** Read `<dataDir>/browser/preference.json`; missing/corrupt files default to `auto`. */
+export async function readBrowserPreference(dataDir: string): Promise<BrowserPreference> {
+  const browserDir = await resolveSafeDirectoryPath(dataDir, ['browser']);
+  if (browserDir === null) return 'auto';
+  const target = join(browserDir, 'preference.json');
+  let info;
+  try {
+    info = await lstat(target);
+  } catch (error) {
+    if (isMissingPathError(error)) return 'auto';
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new UnsafeBrowserCachePathError(`浏览器偏好配置不是普通文件：${target}`);
+  }
+  const real = await realpath(target);
+  if (!isStrictlyWithinPath(browserDir, real)) {
+    throw new UnsafeBrowserCachePathError(`浏览器偏好配置越出数据目录边界：${target}`);
+  }
+  try {
+    const parsed = JSON.parse(await readFile(target, 'utf8')) as { preference?: unknown };
+    return normalizeBrowserPreference(parsed?.preference);
+  } catch {
+    return 'auto';
+  }
+}
+
+/** Atomically write `<dataDir>/browser/preference.json` with the selected engine preference. */
+export async function writeBrowserPreference(
+  dataDir: string,
+  preference: BrowserPreference,
+): Promise<void> {
+  if (!isBrowserPreference(preference)) {
+    throw new Error(`无效的浏览器偏好：${String(preference)}`);
+  }
+  let browserDir = await resolveSafeDirectoryPath(dataDir, ['browser']);
+  if (browserDir === null) {
+    const dataInfo = await lstat(dataDir).catch((error: unknown) => {
+      if (isMissingPathError(error)) return null;
+      throw error;
+    });
+    if (dataInfo === null) {
+      await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    }
+    const baseInfo = await lstat(dataDir);
+    if (baseInfo.isSymbolicLink() || !baseInfo.isDirectory()) {
+      throw new UnsafeBrowserCachePathError(`浏览器数据目录不安全：${dataDir}`);
+    }
+    await mkdir(join(await realpath(dataDir), 'browser'), { recursive: true, mode: 0o700 });
+    browserDir = await resolveSafeDirectoryPath(dataDir, ['browser']);
+    if (browserDir === null) {
+      throw new UnsafeBrowserCachePathError(`无法创建浏览器数据目录：${dataDir}`);
+    }
+  }
+  const target = join(browserDir, 'preference.json');
+  const existing = await lstat(target).catch((error: unknown) => {
+    if (isMissingPathError(error)) return null;
+    throw error;
+  });
+  if (existing !== null && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new UnsafeBrowserCachePathError(`浏览器偏好配置不是普通文件：${target}`);
+  }
+  const temp = join(
+    browserDir,
+    `.preference-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  try {
+    await writeFile(temp, `${JSON.stringify({ preference })}\n`, { mode: 0o600, flag: 'wx' });
+    await rename(temp, target);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 /**
  * The local (no-Docker) browser runtime: discovery, isolated user-data dirs, the launch seam and
  * the desktop window controller. All the non-Docker concerns (tools, auth-wall, storage state,
@@ -2803,11 +3207,11 @@ export class LocalBrowserRuntime {
    */
   private async launchTargets(
     getVersion: (executablePath: string) => Promise<string | null>,
-  ): Promise<LaunchCandidate[]> {
+  ): Promise<LaunchTarget[]> {
     const options = this.resolveOptions();
     const minMajor = options.minMajor ?? MIN_SUPPORTED_BROWSER_MAJOR;
     const exists = options.exists ?? defaultExists;
-    const targets: LaunchCandidate[] = [];
+    const targets: LaunchTarget[] = [];
     const explicit = options.explicitPath?.trim();
     if (explicit !== undefined && explicit !== '') {
       // An explicit path is authoritative: do not silently substitute another browser.
@@ -2825,7 +3229,28 @@ export class LocalBrowserRuntime {
       }
       return targets;
     }
-    targets.push(...(await collectInstalledCandidates(options, getVersion, minMajor)));
+    const systemTargets = await collectInstalledCandidates(options, getVersion, minMajor);
+    const preference = await this.getBrowserPreference().catch(() => 'auto' as const);
+    const managedExecutable = await this.selectInstalledManagedBrowser().catch(() => null);
+    const managedTarget: LaunchTarget | null =
+      managedExecutable === null
+        ? null
+        : {
+            source: 'managed-cft',
+            channel: channelForPath(managedExecutable),
+            executablePath: managedExecutable,
+            tooOld: false,
+            versionUnknown: false,
+          };
+    if (preference === 'managed') {
+      if (managedTarget !== null) targets.push(managedTarget);
+      targets.push(...systemTargets);
+    } else {
+      // `auto` and `system` both prefer the system browser first, then fall back to the
+      // verified installed managed CfT when the system browser is missing or fails to launch.
+      targets.push(...systemTargets);
+      if (managedTarget !== null) targets.push(managedTarget);
+    }
     const preferChannel = this.options.preferChannel ?? 'auto';
     const channels: LocalBrowserChannel[] =
       preferChannel === 'msedge' ? ['msedge', 'chrome'] : ['chrome', 'msedge'];
@@ -2865,6 +3290,125 @@ export class LocalBrowserRuntime {
     });
   }
 
+  /**
+   * Verify a resolved browser really exists and has a probed version >= the supported minimum.
+   * In particular an unverified Playwright `channel` candidate never reports available.
+   */
+  async verifyBrowserResolution(resolved: ResolvedBrowser): Promise<ResolvedBrowser> {
+    if (!resolved.available) return resolved;
+    const minMajor = resolved.minSupportedVersion ?? MIN_SUPPORTED_BROWSER_MAJOR;
+    const executable = resolved.executablePath?.trim();
+    if (resolved.source === 'channel' || executable === undefined || executable === '') {
+      return {
+        available: false,
+        ...(resolved.channel === undefined ? {} : { channel: resolved.channel }),
+        source: resolved.source,
+        code: 'browser_missing',
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        minSupportedVersion: minMajor,
+        reason: '未检测到可验证的系统浏览器（Chrome / Edge），请安装或下载托管组件',
+      };
+    }
+    const exists = this.resolveOptions().exists ?? defaultExists;
+    let fileExists = false;
+    try {
+      fileExists = await exists(executable);
+    } catch {
+      fileExists = false;
+    }
+    if (!fileExists) {
+      return {
+        available: false,
+        ...(resolved.channel === undefined ? {} : { channel: resolved.channel }),
+        source: resolved.source,
+        executablePath: executable,
+        code: 'browser_missing',
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        minSupportedVersion: minMajor,
+        reason: '浏览器可执行文件不存在，无法验证可用性',
+      };
+    }
+    const version = await this.getVersionProbe()(executable);
+    if (version === null) {
+      return {
+        available: false,
+        ...(resolved.channel === undefined ? {} : { channel: resolved.channel }),
+        source: resolved.source,
+        executablePath: executable,
+        code: 'browser_missing',
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        minSupportedVersion: minMajor,
+        versionUnknown: true,
+        reason: '无法验证浏览器版本，未将其视为可用',
+      };
+    }
+    const major = Number(version.split('.')[0]);
+    if (Number.isInteger(major) && major < minMajor) {
+      return {
+        available: false,
+        ...(resolved.channel === undefined ? {} : { channel: resolved.channel }),
+        source: resolved.source,
+        executablePath: executable,
+        version,
+        detectedVersion: version,
+        minSupportedVersion: minMajor,
+        code: 'browser_outdated',
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        tooOld: true,
+        reason: `当前浏览器版本过低（${version}），至少需要 ${minMajor}`,
+      };
+    }
+    return {
+      ...resolved,
+      available: true,
+      version,
+      detectedVersion: resolved.detectedVersion ?? version,
+      executablePath: executable,
+      minSupportedVersion: minMajor,
+    };
+  }
+
+  /** Force a fresh, verified system-browser discovery (no cache). */
+  async detectBrowser(): Promise<ResolvedBrowser> {
+    const resolved = await this.resolveBrowser();
+    return this.verifyBrowserResolution(resolved);
+  }
+
+  async getBrowserPreference(): Promise<BrowserPreference> {
+    return readBrowserPreference(this.options.dataDir);
+  }
+
+  async setBrowserPreference(preference: BrowserPreference): Promise<void> {
+    await writeBrowserPreference(this.options.dataDir, preference);
+  }
+
+  /** Byte usage of the managed CfT cache and the downloads scratch directory. */
+  async cacheUsage(): Promise<{ cacheBytes: number; downloadDirBytes: number }> {
+    const [cacheDir, downloadsDir] = await Promise.all([
+      resolveSafeDirectoryPath(this.options.dataDir, ['browser', 'chrome-for-testing']),
+      resolveSafeDirectoryPath(this.options.dataDir, ['browser', 'downloads']),
+    ]);
+    const [cacheBytes, downloadDirBytes] = await Promise.all([
+      cacheDir === null ? Promise.resolve(0) : measureDirectoryBytes(cacheDir),
+      downloadsDir === null ? Promise.resolve(0) : measureDirectoryBytes(downloadsDir),
+    ]);
+    return { cacheBytes, downloadDirBytes };
+  }
+
+  /** Clear downloads scratch (and optionally the managed CfT tree). */
+  async clearManagedBrowserCache(
+    options: Omit<ClearManagedBrowserCacheOptions, 'dataDir'> = {},
+  ): Promise<ClearManagedBrowserCacheResult> {
+    return clearManagedBrowserCache({
+      dataDir: this.options.dataDir,
+      ...options,
+    });
+  }
+
   /** Return an already-installed, marker-validated CfT executable (no network), or `null`. */
   async selectInstalledManagedBrowser(): Promise<string | null> {
     const platform = cftPlatformFor(this.options.platform ?? process.platform, process.arch);
@@ -2879,7 +3423,7 @@ export class LocalBrowserRuntime {
 
   private async launchTarget(
     request: LocalBrowserLaunchRequest,
-    target: LaunchCandidate,
+    target: LaunchTarget,
   ): Promise<LocalBrowserLaunchResult> {
     const minMajor = this.options.discovery?.minMajor ?? MIN_SUPPORTED_BROWSER_MAJOR;
     const lock = await this.userData.acquire(request.sessionId);

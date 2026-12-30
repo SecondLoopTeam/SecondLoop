@@ -81,6 +81,11 @@ import type {
   CreatePendingBrowserAccountParams,
   UpdateBrowserAccountMetadataParams,
   BrowserLiveViewTicket,
+  BrowserWindowLifecycleState,
+  DesktopBrowserInstallLogEntry,
+  DesktopBrowserInstallSnapshot,
+  DesktopBrowserStatus,
+  DesktopDownloadProgress,
   ProxyGlobalSettingsInput,
   ProxyGlobalSettingsView,
   ProxyNodeInput,
@@ -274,21 +279,33 @@ function statusMessageZh(status: number): string {
   return '请求失败，请重试';
 }
 
-async function sendJson<T>(path: string, method: string, body?: unknown): Promise<T> {
+async function sendJson<T>(
+  path: string,
+  method: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     method,
     headers: headers(body !== undefined),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal === undefined ? {} : { signal }),
   });
   if (!response.ok) throw await parseFailure(response);
   return (await response.json()) as T;
 }
 
-async function send(path: string, method: string, body?: unknown): Promise<void> {
+async function send(
+  path: string,
+  method: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<void> {
   const response = await fetch(`${BASE}${path}`, {
     method,
     headers: headers(body !== undefined),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(signal === undefined ? {} : { signal }),
   });
   if (!response.ok) throw await parseFailure(response);
 }
@@ -1425,6 +1442,157 @@ export function issueBrowserLiveViewTicket(
 }
 
 /**
+ * `GET/POST /api/browser/sessions/:id/window` — the desktop local browser window state.
+ *
+ * Mirrors the control-plane route (Issue #183): optional runtime telemetry (`frameStalled`,
+ * `activeUrl`, …) and live hand-back queue fields ride along with the lifecycle state.
+ */
+export interface BrowserSessionWindowState {
+  available: boolean;
+  visible: boolean;
+  state: BrowserWindowLifecycleState;
+  platform?: string;
+  reason?: string;
+  frameStalled?: boolean;
+  stalledSinceMs?: number;
+  lastFrameAtMs?: number | null;
+  activeUrl?: string;
+  tabCount?: number;
+  queued?: boolean;
+  waitingAhead?: number;
+  queuePosition?: number;
+}
+
+export interface BrowserSessionWindowResponse {
+  window: BrowserSessionWindowState;
+  ticket?: BrowserLiveViewTicket;
+}
+
+export type BrowserSessionWindowAction = 'show' | 'hide' | 'reopen';
+
+export interface BrowserSessionWindowActionRequest {
+  action: BrowserSessionWindowAction;
+  focus?: boolean;
+}
+
+const WINDOW_STATES: readonly BrowserWindowLifecycleState[] = [
+  'normal',
+  'minimized',
+  'hidden',
+  'closed',
+  'unavailable',
+];
+
+function normalizeBrowserSessionWindow(payload: unknown): BrowserSessionWindowResponse {
+  const record =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {};
+  const rawWindow =
+    record['window'] !== null &&
+    typeof record['window'] === 'object' &&
+    !Array.isArray(record['window'])
+      ? (record['window'] as Record<string, unknown>)
+      : record;
+  const rawState = rawWindow['state'];
+  const state = WINDOW_STATES.includes(rawState as BrowserWindowLifecycleState)
+    ? (rawState as BrowserWindowLifecycleState)
+    : 'unavailable';
+  const window: BrowserSessionWindowState = {
+    available: rawWindow['available'] === true,
+    visible: rawWindow['visible'] === true,
+    state,
+  };
+  if (typeof rawWindow['platform'] === 'string') window.platform = rawWindow['platform'];
+  if (typeof rawWindow['reason'] === 'string') window.reason = rawWindow['reason'];
+  if (typeof rawWindow['frameStalled'] === 'boolean') {
+    window.frameStalled = rawWindow['frameStalled'];
+  }
+  if (
+    typeof rawWindow['stalledSinceMs'] === 'number' &&
+    Number.isFinite(rawWindow['stalledSinceMs'])
+  ) {
+    window.stalledSinceMs = rawWindow['stalledSinceMs'];
+  }
+  if (
+    typeof rawWindow['lastFrameAtMs'] === 'number' ||
+    rawWindow['lastFrameAtMs'] === null
+  ) {
+    window.lastFrameAtMs = rawWindow['lastFrameAtMs'] as number | null;
+  }
+  if (typeof rawWindow['activeUrl'] === 'string') window.activeUrl = rawWindow['activeUrl'];
+  if (typeof rawWindow['tabCount'] === 'number' && Number.isFinite(rawWindow['tabCount'])) {
+    window.tabCount = rawWindow['tabCount'];
+  }
+  if (typeof rawWindow['queued'] === 'boolean') window.queued = rawWindow['queued'];
+  if (
+    typeof rawWindow['waitingAhead'] === 'number' &&
+    Number.isFinite(rawWindow['waitingAhead'])
+  ) {
+    window.waitingAhead = rawWindow['waitingAhead'];
+  }
+  if (
+    typeof rawWindow['queuePosition'] === 'number' &&
+    Number.isFinite(rawWindow['queuePosition'])
+  ) {
+    window.queuePosition = rawWindow['queuePosition'];
+  }
+  const rawTicket = record['ticket'];
+  const ticket =
+    rawTicket !== null && typeof rawTicket === 'object' && !Array.isArray(rawTicket)
+      ? (rawTicket as BrowserLiveViewTicket)
+      : undefined;
+  return ticket === undefined ? { window } : { window, ticket };
+}
+
+/** Read the local browser window state for one session. */
+export async function getBrowserSessionWindow(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<BrowserSessionWindowResponse> {
+  const payload = await sendJson<unknown>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/window`,
+    'GET',
+    undefined,
+    signal,
+  );
+  return normalizeBrowserSessionWindow(payload);
+}
+
+/**
+ * Drive the local browser window: `show` (optionally focused), `hide`, or `reopen` a closed
+ * session. `reopen` may return a fresh Live View `ticket` whose `embedUrl` replaces the frame.
+ */
+export async function postBrowserSessionWindow(
+  sessionId: string,
+  body: BrowserSessionWindowActionRequest,
+  signal?: AbortSignal,
+): Promise<BrowserSessionWindowResponse> {
+  const payload = await sendJson<unknown>(
+    `/browser/sessions/${encodeURIComponent(sessionId)}/window`,
+    'POST',
+    body,
+    signal,
+  );
+  return normalizeBrowserSessionWindow(payload);
+}
+
+/** Gentle operator-facing Chinese copy for a failed window action (409 not_parked / unavailable). */
+export function describeBrowserWindowActionError(error: unknown): string {
+  const code = requestFailureCode(error);
+  if (code === 'not_parked') {
+    return '当前会话尚未暂停等待人工操作，暂时不能弹出窗口接管，请等待界面提示后再试。';
+  }
+  if (code === 'window_unavailable') {
+    return '当前浏览器窗口暂不可用，可继续在内嵌画面中查看操作。';
+  }
+  if (error instanceof ApiRequestError) {
+    return error.message === '' ? '窗口操作未成功，请稍后重试。' : error.message;
+  }
+  return '窗口操作未成功，请稍后重试。';
+}
+
+/**
  * The result of asking the gateway to pause a running browser step for a human takeover
  * (Issue #23 WP4). `pausing` means the current atomic action is still finishing; the
  * `operator_takeover` checkpoint fires when it parks. `paused` comes back with a ready
@@ -1497,12 +1665,16 @@ export function completeBrowserLogin(
   resumed: boolean;
   lastVerifiedAt?: string;
   profileKey?: string;
+  queuePosition?: number;
+  waitingAhead?: number;
 }> {
   return sendJson<{
     status: string;
     resumed: boolean;
     lastVerifiedAt?: string;
     profileKey?: string;
+    queuePosition?: number;
+    waitingAhead?: number;
   }>(
     `/browser/sessions/${encodeURIComponent(sessionId)}/complete-login`,
     'POST',
@@ -1548,6 +1720,9 @@ export interface BrowserInterruptionDecisionResponse {
   decision?: string;
   lastVerifiedAt?: string;
   profileKey?: string;
+  /** Hand-back queue telemetry: present when a resume waits for a free browser slot. */
+  queuePosition?: number;
+  waitingAhead?: number;
 }
 
 /**
@@ -1901,6 +2076,8 @@ export interface ProxyOverviewResponse {
   pools: ProxyPoolView[];
   rules: ProxyRuleView[];
   trust: ProxyTrustView[];
+  /** Desktop self-host mode: tunnels are unsupported, egress is always direct. */
+  localEgressOnly?: boolean;
 }
 
 /**
@@ -2126,4 +2303,351 @@ export function putProxySettings(
 /** Forget one site's device-trust state (the encrypted blob, never the site rule). */
 export function clearProxyTrust(domain: string): Promise<void> {
   return send(`/proxy/trust/${encodeURIComponent(domain)}/clear`, 'POST', {});
+}
+
+/* -------------------------------------------------------------------------- *
+ * Desktop shell management APIs (Issue #184)
+ * -------------------------------------------------------------------------- */
+
+function normalizeDesktopBrowserStatus(payload: unknown): DesktopBrowserStatus | null {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const candidate =
+    record['status'] !== null &&
+    typeof record['status'] === 'object' &&
+    !Array.isArray(record['status'])
+      ? (record['status'] as Record<string, unknown>)
+      : record;
+  if (typeof candidate['available'] !== 'boolean' && candidate['install'] === undefined) {
+    return null;
+  }
+  return candidate as unknown as DesktopBrowserStatus;
+}
+
+function normalizeInstallSnapshot(payload: unknown): DesktopBrowserInstallSnapshot | null {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const record = payload as Record<string, unknown>;
+  const raw =
+    record['snapshot'] !== null &&
+    typeof record['snapshot'] === 'object' &&
+    !Array.isArray(record['snapshot'])
+      ? (record['snapshot'] as Record<string, unknown>)
+      : record;
+  if (
+    !('active' in raw) &&
+    !('progress' in raw) &&
+    !('logs' in raw) &&
+    !('errorCode' in raw) &&
+    !('errorMessage' in raw)
+  ) {
+    return null;
+  }
+  const rawProgress = raw['progress'];
+  const progress =
+    rawProgress !== null && typeof rawProgress === 'object' && !Array.isArray(rawProgress)
+      ? (rawProgress as DesktopDownloadProgress)
+      : null;
+  const logs = Array.isArray(raw['logs'])
+    ? (raw['logs'].filter(
+        (entry): entry is DesktopBrowserInstallLogEntry =>
+          entry !== null && typeof entry === 'object' && !Array.isArray(entry),
+      ) as DesktopBrowserInstallLogEntry[])
+    : [];
+  return {
+    active: raw['active'] === true,
+    progress,
+    speedBytesPerSec:
+      typeof raw['speedBytesPerSec'] === 'number' && Number.isFinite(raw['speedBytesPerSec'])
+        ? raw['speedBytesPerSec']
+        : null,
+    etaSeconds:
+      typeof raw['etaSeconds'] === 'number' && Number.isFinite(raw['etaSeconds'])
+        ? raw['etaSeconds']
+        : null,
+    mirrorLabel: typeof raw['mirrorLabel'] === 'string' ? raw['mirrorLabel'] : null,
+    logs,
+    resumable: raw['resumable'] !== false,
+    errorCode: typeof raw['errorCode'] === 'string' ? raw['errorCode'] : null,
+    errorMessage: typeof raw['errorMessage'] === 'string' ? raw['errorMessage'] : null,
+  };
+}
+
+/** Read the desktop browser engine status (availability, channel, cache, install snapshot). */
+export async function getDesktopBrowserStatus(): Promise<DesktopBrowserStatus> {
+  const payload = await sendJson<unknown>('/desktop/browser/status', 'GET');
+  const status = normalizeDesktopBrowserStatus(payload);
+  if (status === null) throw new Error('桌面端浏览器状态响应无效');
+  return status;
+}
+
+/** Re-run local Chrome/Edge detection. */
+export async function detectDesktopBrowser(): Promise<DesktopBrowserStatus> {
+  const payload = await sendJson<unknown>('/desktop/browser/detect', 'POST', {});
+  const status = normalizeDesktopBrowserStatus(payload);
+  if (status === null) throw new Error('桌面端浏览器检测响应无效');
+  return status;
+}
+
+/** Start (or resume) the managed isolated-browser download. */
+export async function startDesktopBrowserInstall(): Promise<DesktopBrowserStatus | null> {
+  const payload = await sendJson<unknown>('/desktop/browser/install', 'POST', {});
+  return normalizeDesktopBrowserStatus(payload);
+}
+
+export interface DesktopCancelBrowserInstallResult {
+  cancelled: boolean;
+  install: DesktopBrowserInstallSnapshot | null;
+}
+
+/** Cancel an in-flight managed browser download (returns the still-active snapshot when settling). */
+export async function cancelDesktopBrowserInstall(): Promise<DesktopCancelBrowserInstallResult> {
+  const payload = await sendJson<unknown>('/desktop/browser/install/cancel', 'POST', {});
+  const record =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {};
+  const install =
+    normalizeInstallSnapshot(record['install']) ?? normalizeInstallSnapshot(record);
+  return {
+    cancelled: record['cancelled'] === true,
+    install,
+  };
+}
+
+/** Persisted managed-browser preference (T2 contract: auto | system | managed). */
+export type DesktopBrowserEnginePreference = 'auto' | 'system' | 'managed';
+
+/**
+ * Switch which browser engine the desktop runtime prefers. T2 owns the route; this client
+ * only carries the explicit preference, never URL credentials.
+ */
+export async function selectDesktopBrowserEngine(
+  preference: DesktopBrowserEnginePreference,
+): Promise<DesktopBrowserStatus | null> {
+  const payload = await sendJson<unknown>('/desktop/browser/select', 'POST', { preference });
+  return normalizeDesktopBrowserStatus(payload);
+}
+
+export interface DesktopClearBrowserCacheFailure {
+  path?: string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface DesktopClearBrowserCacheResult {
+  ok: boolean;
+  clearedBytes: number;
+  failures: DesktopClearBrowserCacheFailure[];
+  status: DesktopBrowserStatus | null;
+}
+
+/** Clear the isolated browser cache, optionally removing the managed browser binary too. */
+export async function clearDesktopBrowserCache(
+  opts?: { removeManaged?: boolean },
+): Promise<DesktopClearBrowserCacheResult> {
+  const payload = await sendJson<unknown>('/desktop/browser/clear-cache', 'POST', {
+    removeManaged: opts?.removeManaged === true,
+  });
+  const record =
+    payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {};
+  const failures = Array.isArray(record['failures'])
+    ? record['failures'].map((failure) => {
+        if (failure !== null && typeof failure === 'object' && !Array.isArray(failure)) {
+          return failure as DesktopClearBrowserCacheFailure;
+        }
+        return { error: String(failure) };
+      })
+    : [];
+  const clearedBytes =
+    typeof record['clearedBytes'] === 'number' && Number.isFinite(record['clearedBytes'])
+      ? record['clearedBytes']
+      : 0;
+  const status = normalizeDesktopBrowserStatus(record['status']);
+  return {
+    ok: record['ok'] !== false && failures.length === 0,
+    clearedBytes,
+    failures,
+    status,
+  };
+}
+
+export interface DesktopBrowserInstallHandlers {
+  onSnapshot?(snapshot: DesktopBrowserInstallSnapshot): void;
+  onProgress?(snapshot: DesktopBrowserInstallSnapshot): void;
+  onDone?(snapshot: DesktopBrowserInstallSnapshot): void;
+  onError?(message: string): void;
+  onClose?(): void;
+}
+
+const DESKTOP_INSTALL_STREAM_PATH = '/api/desktop/browser/install/stream';
+const DESKTOP_INSTALL_MAX_RECONNECTS = 3;
+const DESKTOP_INSTALL_RECONNECT_BASE_MS = 250;
+
+function isTerminalInstallSnapshot(snapshot: DesktopBrowserInstallSnapshot): boolean {
+  const status = snapshot.progress?.status;
+  return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+/**
+ * Subscribe to the desktop browser install SSE stream.
+ *
+ * P1-3 / B2: the stream is fetched as an authenticated `fetch` body with a Bearer header — the
+ * operator token never enters the URL (unlike `EventSource`, which cannot set headers). The
+ * reader handles partial lines/chunks, stops immediately on a terminal snapshot or unsubscribe,
+ * and on an abnormal disconnect re-reads status and reconnects a bounded number of times with
+ * exponential backoff.
+ */
+export function subscribeDesktopBrowserInstall(
+  handlers: DesktopBrowserInstallHandlers,
+): () => void {
+  if (typeof fetch !== 'function') {
+    handlers.onError?.('当前环境不支持实时进度推送');
+    return () => undefined;
+  }
+  let closed = false;
+  let terminal = false;
+  let reconnectAttempts = 0;
+  let controller: AbortController | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const close = (): void => {
+    if (closed) return;
+    closed = true;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    controller?.abort();
+    controller = null;
+    handlers.onClose?.();
+  };
+
+  const emitSnapshot = (snapshot: DesktopBrowserInstallSnapshot, doneEvent: boolean): void => {
+    handlers.onSnapshot?.(snapshot);
+    handlers.onProgress?.(snapshot);
+    // P1-11 (R2): a terminal progress status alone is not enough to close a late subscriber;
+    // only the authoritative `done` event or a snapshot with `active === false` is terminal.
+    // In particular a status catch-up with `active: true, progress.status: 'completed'` must
+    // keep the stream open until the install settles.
+    const settled =
+      doneEvent || (snapshot.active === false && isTerminalInstallSnapshot(snapshot));
+    if (settled) {
+      terminal = true;
+      handlers.onDone?.(snapshot);
+      close();
+    }
+  };
+
+  const parseEventBlock = (block: string): void => {
+    let eventName = 'message';
+    const dataLines: string[] = [];
+    for (const rawLine of block.split('\n')) {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line === '' || line.startsWith(':')) continue;
+      const colon = line.indexOf(':');
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? '' : line.slice(colon + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+      if (field === 'event') eventName = value;
+      else if (field === 'data') dataLines.push(value);
+    }
+    if (dataLines.length === 0) return;
+    if (eventName !== 'progress' && eventName !== 'done' && eventName !== 'message') return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as unknown;
+    } catch {
+      return;
+    }
+    const snapshot = normalizeInstallSnapshot(parsed);
+    if (snapshot === null) return;
+    emitSnapshot(snapshot, eventName === 'done');
+  };
+
+  const consumeResponse = async (response: Response): Promise<void> => {
+    const reader = response.body?.getReader();
+    if (reader === undefined) throw new Error('响应没有可读流');
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (!closed && !terminal) {
+      const { value, done } = await reader.read();
+      if (closed || terminal) {
+        void reader.cancel().catch(() => undefined);
+        return;
+      }
+      if (done) break;
+      buffer = `${buffer}${decoder.decode(value, { stream: true })}`.replace(/\r\n/gu, '\n');
+      let separator = buffer.indexOf('\n\n');
+      while (separator !== -1) {
+        const block = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        parseEventBlock(block);
+        if (closed || terminal) {
+          void reader.cancel().catch(() => undefined);
+          return;
+        }
+        separator = buffer.indexOf('\n\n');
+      }
+    }
+    if (!closed && !terminal) throw new Error('SSE 连接已断开');
+  };
+
+  const failAfterRetries = (): void => {
+    if (closed) return;
+    handlers.onError?.('实时进度连接中断，请稍后重试。');
+    close();
+  };
+
+  const scheduleReconnect = async (): Promise<void> => {
+    if (closed || terminal) return;
+    reconnectAttempts += 1;
+    // Always refresh the authoritative status first: a terminal snapshot recovered from the
+    // status poll ends the stream cleanly even if this was the last allowed reconnect.
+    try {
+      const status = await getDesktopBrowserStatus();
+      if (closed || terminal) return;
+      const snapshot = status.install;
+      if (snapshot !== null && snapshot !== undefined) {
+        emitSnapshot(snapshot, false);
+        if (closed || terminal) return;
+      }
+    } catch {
+      if (closed || terminal) return;
+    }
+    if (closed || terminal) return;
+    if (reconnectAttempts > DESKTOP_INSTALL_MAX_RECONNECTS) {
+      failAfterRetries();
+      return;
+    }
+    const delay = DESKTOP_INSTALL_RECONNECT_BASE_MS * 2 ** (reconnectAttempts - 1);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!closed && !terminal) void connect();
+    }, delay);
+  };
+
+  const connect = async (): Promise<void> => {
+    if (closed || terminal) return;
+    controller?.abort();
+    const currentController = new AbortController();
+    controller = currentController;
+    try {
+      const response = await fetch(DESKTOP_INSTALL_STREAM_PATH, {
+        headers: { Authorization: `Bearer ${operatorToken()}` },
+        signal: currentController.signal,
+      });
+      if (closed || terminal) return;
+      if (!response.ok) throw new Error('SSE 请求失败');
+      await consumeResponse(response);
+      if (!closed && !terminal) void scheduleReconnect();
+    } catch {
+      if (closed || terminal || currentController.signal.aborted) return;
+      void scheduleReconnect();
+    }
+  };
+
+  void connect();
+  return close;
 }

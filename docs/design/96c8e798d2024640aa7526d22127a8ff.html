@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 设置中心 - 桌面端管理</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#fca5a5",
+            "secondary-fixed-dim": "#4ade80",
+            "on-primary-container": "#ffffff",
+            "primary-fixed": "#172554",
+            "tertiary-fixed-dim": "#fbbf24",
+            "surface-container": "#1e293b",
+            "outline": "#8a97a8",
+            "surface-container-high": "#1e293b",
+            "primary-fixed-dim": "#93c5fd",
+            "secondary": "#22c55e",
+            "outline-variant": "#263147",
+            "surface": "#0b0f17",
+            "on-background": "#f1f5f9",
+            "surface-container-lowest": "#111827",
+            "on-error": "#ffffff",
+            "surface-tint": "#2563eb",
+            "primary": "#2563eb",
+            "tertiary-fixed": "#2a1f10",
+            "on-tertiary": "#ffffff",
+            "tertiary-container": "#2a1f10",
+            "on-secondary-fixed": "#4ade80",
+            "on-surface": "#f1f5f9",
+            "on-tertiary-fixed": "#fbbf24",
+            "surface-variant": "#1e293b",
+            "error-container": "#2c1518",
+            "primary-container": "#2563eb",
+            "on-secondary-container": "#4ade80",
+            "on-primary-fixed-variant": "#93c5fd",
+            "on-tertiary-container": "#fbbf24",
+            "inverse-surface": "#020617",
+            "on-primary-fixed": "#93c5fd",
+            "secondary-fixed": "#0d261a",
+            "inverse-primary": "#93c5fd",
+            "on-primary": "#ffffff",
+            "surface-bright": "#1e293b",
+            "secondary-container": "#0d261a",
+            "background": "#0b0f17",
+            "surface-container-highest": "#1e293b",
+            "on-secondary-fixed-variant": "#4ade80",
+            "error": "#fca5a5",
+            "surface-dim": "#0f172a",
+            "on-secondary": "#ffffff",
+            "on-tertiary-fixed-variant": "#fbbf24",
+            "tertiary": "#f59e0b",
+            "inverse-on-surface": "#f1f5f9",
+            "on-surface-variant": "#aebccd",
+            "surface-container-low": "#0f172a"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-md": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    };
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .drawer-shadow {
+      box-shadow: -12px 0 32px rgba(2, 6, 23, 0.55);
+    }
+    .dot-grid-bg {
+      background-image: radial-gradient(rgba(138, 151, 168, 0.14) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+  </style>
+</head>
+<body class="bg-[#0b0f17] text-[#f1f5f9] font-body-md text-body-md antialiased overflow-hidden h-screen w-screen select-none">
+<div class="relative w-full h-full flex flex-col">
+<!-- 背景层：SecondLoop 设置中心 SettingsCenter -->
+<header class="h-12 w-full bg-[#111827] border-b border-[#263147] px-space-lg flex items-center justify-between shrink-0 z-10">
+<div class="flex items-center gap-space-md">
+<button class="inline-flex items-center gap-1.5 px-space-sm h-7 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors font-label-md text-label-md" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<span class="h-4 w-px bg-[#263147]"></span>
+<div class="flex items-center gap-space-sm">
+<span class="font-headline-sm text-headline-sm text-[#f1f5f9]">设置中心</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#0f172a] text-[#aebccd] font-mono-sm text-mono-sm border border-[#263147]">SecondLoop Desktop</span>
+</div>
+</div>
+<div class="flex items-center gap-space-sm text-[#aebccd] font-label-sm text-label-sm">
+<span class="inline-flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#22c55e]"></span>
+<span>本地模式</span>
+</span>
+</div>
+</header>
+<div class="flex-1 flex min-h-0 relative">
+<!-- 左侧 220px 分组导航 -->
+<aside class="w-[220px] shrink-0 bg-[#111827] border-r border-[#263147] py-space-md px-space-sm flex flex-col justify-between z-10">
+<nav aria-label="设置分组" class="space-y-1">
+<div class="px-space-sm pb-space-xs font-label-sm text-label-sm text-[#8a97a8]">工作区配置</div>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">key</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">badge</span>
+<span>网站账号</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">public</span>
+<span>网络代理与反爬</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">hub</span>
+<span>MCP 服务器</span>
+</a>
+<div class="px-space-sm pt-space-md pb-space-xs font-label-sm text-label-sm text-[#8a97a8]">系统与桌面</div>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">tune</span>
+<span>模型与外观</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">hard_drive</span>
+<span>存储与清理</span>
+</a>
+<a aria-current="page" class="flex items-center justify-between px-space-sm h-8 rounded-lg bg-[#172554] text-[#93c5fd] font-label-md text-label-md font-semibold" href="#">
+<span class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[17px]">desktop_mac</span>
+<span>桌面端管理</span>
+</span>
+<span class="w-1.5 h-1.5 rounded-full bg-[#93c5fd]"></span>
+</a>
+</nav>
+<div class="px-space-sm pt-space-md border-t border-[#1e293b]">
+<div class="font-mono-sm text-mono-sm text-[#8a97a8]">v1.2.0 · Apple Silicon</div>
+</div>
+</aside>
+<!-- 主内容区（被深黑半透明遮罩与轻微模糊覆盖） -->
+<main class="flex-1 bg-[#0b0f17] dot-grid-bg p-space-xl overflow-hidden relative">
+<div class="max-w-3xl space-y-space-lg opacity-50">
+<div class="bg-[#111827] border border-[#263147] rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-md">
+<div>
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">桌面端运行概览</h2>
+<p class="font-body-sm text-body-sm text-[#aebccd] mt-0.5">管理本机服务端口、隔离浏览器引擎与自动更新策略</p>
+</div>
+<span class="px-2 py-0.5 rounded-lg bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm">运行中</span>
+</div>
+<div class="grid grid-cols-3 gap-space-md">
+<div class="p-space-md rounded-lg bg-[#0f172a] border border-[#1e293b]">
+<div class="font-label-sm text-label-sm text-[#aebccd]">本地端口</div>
+<div class="font-mono-md text-mono-md text-[#f1f5f9] mt-1">127.0.0.1:41920</div>
+</div>
+<div class="p-space-md rounded-lg bg-[#0f172a] border border-[#1e293b]">
+<div class="font-label-sm text-label-sm text-[#aebccd]">浏览器引擎</div>
+<div class="font-mono-md text-mono-md text-[#f1f5f9] mt-1">Chrome 隔离模式</div>
+</div>
+<div class="p-space-md rounded-lg bg-[#0f172a] border border-[#1e293b]">
+<div class="font-label-sm text-label-sm text-[#aebccd]">隔离缓存</div>
+<div class="font-mono-md text-mono-md text-[#f1f5f9] mt-1">286 MB</div>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- 深黑半透明遮罩层 -->
+<div class="fixed inset-0 top-12 bg-[#020617]/55 backdrop-blur-[2px] z-20 pointer-events-auto"></div>
+<!-- 前景层：右侧全高滑出抽屉 SideFormDrawer（固定宽 460px） -->
+<aside class="fixed top-0 right-0 bottom-0 w-[460px] bg-[#111827] border-l border-[#263147] drawer-shadow z-30 flex flex-col">
+<!-- 56px 固定顶栏 -->
+<div class="h-14 px-space-lg border-b border-[#263147] flex items-center justify-between shrink-0 bg-[#111827]">
+<div class="flex items-center gap-space-sm">
+<h1 class="font-headline-sm text-headline-sm text-[#f1f5f9]">桌面端管理</h1>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-[#172554] text-[#93c5fd] font-label-sm text-label-sm">桌面端</span>
+</div>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#aebccd] hover:bg-[#1e293b] hover:text-[#f1f5f9] transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 独立滚动内容区 -->
+<div class="flex-1 overflow-y-auto px-space-lg py-space-lg space-y-space-lg">
+<!-- 分区 1：运行状态 -->
+<section class="space-y-space-md">
+<div class="flex items-center justify-between">
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">运行状态</h2>
+</div>
+<div class="flex flex-wrap items-center gap-space-sm">
+<span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-lg bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#22c55e]"></span>
+<span>本机服务运行中</span>
+</span>
+<span class="inline-flex items-center gap-1 h-6 px-2 rounded-lg bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]">shield</span>
+<span>仅限本机访问保护已开启</span>
+</span>
+</div>
+<div class="space-y-space-sm">
+<!-- 本地地址行 -->
+<div class="flex items-center justify-between gap-space-sm px-space-md py-space-sm rounded-lg bg-[#0f172a] border border-[#263147]">
+<div class="min-w-0 flex-1">
+<div class="font-label-sm text-label-sm text-[#aebccd]">本地地址</div>
+<div class="font-mono-md text-mono-md text-[#f1f5f9] truncate mt-0.5" id="local-url">http://127.0.0.1:41920</div>
+</div>
+<button class="copy-btn shrink-0 h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-md text-label-md inline-flex items-center gap-1 transition-colors" data-copy-target="local-url" type="button">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+<span>复制</span>
+</button>
+</div>
+<!-- 数据目录行 -->
+<div class="px-space-md py-space-sm rounded-lg bg-[#0f172a] border border-[#263147] space-y-space-sm">
+<div class="min-w-0">
+<div class="font-label-sm text-label-sm text-[#aebccd]">数据目录</div>
+<div class="font-mono-sm text-mono-sm text-[#f1f5f9] truncate mt-0.5" id="data-dir" title="~/Library/Application Support/SecondLoop">~/Library/Application Support/SecondLoop</div>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">folder_open</span>
+<span>打开数据目录</span>
+</button>
+<button class="copy-btn h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" data-copy-text="SecondLoop Desktop v1.2.0 | http://127.0.0.1:41920 | ~/Library/Application Support/SecondLoop" type="button">
+<span class="material-symbols-outlined text-[14px]">assignment</span>
+<span>复制诊断信息</span>
+</button>
+</div>
+</div>
+</div>
+</section>
+<hr class="border-[#1e293b]"/>
+<!-- 分区 2：浏览器引擎 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">浏览器引擎</h2>
+<div class="space-y-1.5">
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-body-md text-body-md font-medium text-[#f1f5f9]">本机 Chrome（独立隔离模式）</span>
+<span class="inline-flex items-center h-5 px-2 rounded-lg bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm shrink-0">已就绪</span>
+</div>
+<p class="font-body-sm text-body-sm text-[#8a97a8]" id="cache-note">
+                隔离数据占用 286 MB · 位于独立配置目录，不碰日常浏览记录
+              </p>
+</div>
+<div class="flex flex-wrap items-center gap-space-sm">
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" id="btn-detect" type="button">
+<span class="material-symbols-outlined text-[14px]">refresh</span>
+<span>重新检测本机浏览器</span>
+</button>
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">download</span>
+<span>下载 / 切换独立浏览器</span>
+</button>
+<button class="h-7 px-2.5 rounded-lg border font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors bg-[#2c1518] border-[#7f1d1d] text-[#fca5a5]" id="btn-clear-cache" type="button">
+<span class="material-symbols-outlined text-[14px]">cleaning_services</span>
+<span>清理缓存</span>
+</button>
+</div>
+</section>
+<hr class="border-[#1e293b]"/>
+<!-- 分区 3：版本与更新 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">版本与更新</h2>
+<div class="space-y-1">
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-mono-md text-mono-md text-[#f1f5f9]">v1.2.0 (macOS Apple Silicon)</span>
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-sm text-label-sm transition-colors" id="btn-check-update" type="button">
+                  检查更新
+                </button>
+</div>
+<p class="font-body-sm text-body-sm text-[#8a97a8]" id="update-status">
+                当前已是最新版本（今天 23:10 检查）
+              </p>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="font-body-md text-body-md text-[#f1f5f9]">启动时自动检查更新</span>
+<button aria-checked="true" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full bg-[#2563eb] transition-colors duration-150 focus:outline-none" id="auto-update-switch" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 translate-x-4 translate-y-0.5 rounded-full bg-[#ffffff] shadow-sm transition-transform duration-150"></span>
+</button>
+</div>
+</section>
+<hr class="border-[#1e293b]"/>
+<!-- 分区 4：本地安全说明 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-[#f1f5f9]">本地安全说明</h2>
+<div class="p-space-md rounded-xl bg-[#1e293b] border border-[#263147] flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-[#93c5fd] shrink-0 mt-0.5">verified_user</span>
+<p class="font-body-sm text-body-sm text-[#aebccd] leading-relaxed">工作流脚本将在本机直接运行，并默认开启仅本机访问保护与运行超时保护。请仅运行您创建或信任的工作流与技能。</p>
+</div>
+<div class="flex items-center justify-between pt-1">
+<span class="font-body-sm text-body-sm text-[#aebccd]">需要备份本机工作流与本地数据？</span>
+<button class="font-label-md text-label-md text-[#93c5fd] hover:underline inline-flex items-center gap-1" type="button">
+<span>导出本地备份</span>
+<span class="material-symbols-outlined text-[14px]">arrow_forward</span>
+</button>
+</div>
+</section>
+</div>
+<!-- 56px 固定吸底操作栏 -->
+<div class="h-14 px-space-lg border-t border-[#263147] bg-[#111827] flex items-center justify-end gap-space-sm shrink-0">
+<button class="h-8 px-3.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#f1f5f9] hover:bg-[#263147] font-label-md text-label-md transition-colors" type="button">
+            关闭
+          </button>
+<button class="h-8 px-4 rounded-lg bg-[#2563eb] text-[#ffffff] hover:bg-[#1d4ed8] font-label-md text-label-md transition-colors" type="button">
+            完成
+          </button>
+</div>
+</aside>
+</div>
+</div>
+<script>
+    // 复制按钮交互
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetId = btn.getAttribute('data-copy-target');
+        const directText = btn.getAttribute('data-copy-text');
+        const text = targetId ? document.getElementById(targetId)?.textContent?.trim() : directText;
+        if (text && navigator.clipboard) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        const labelSpan = btn.querySelector('span:last-child');
+        if (!labelSpan) return;
+        const original = labelSpan.textContent;
+        labelSpan.textContent = '已复制';
+        setTimeout(() => {
+          labelSpan.textContent = original;
+        }, 1400);
+      });
+    });
+
+    // 自动检查更新开关
+    const autoUpdateSwitch = document.getElementById('auto-update-switch');
+    autoUpdateSwitch?.addEventListener('click', () => {
+      const checked = autoUpdateSwitch.getAttribute('aria-checked') === 'true';
+      const next = !checked;
+      autoUpdateSwitch.setAttribute('aria-checked', String(next));
+      const knob = autoUpdateSwitch.querySelector('span');
+      if (next) {
+        autoUpdateSwitch.classList.remove('bg-[#263147]');
+        autoUpdateSwitch.classList.add('bg-[#2563eb]');
+        knob?.classList.remove('translate-x-0.5');
+        knob?.classList.add('translate-x-4');
+      } else {
+        autoUpdateSwitch.classList.remove('bg-[#2563eb]');
+        autoUpdateSwitch.classList.add('bg-[#263147]');
+        knob?.classList.remove('translate-x-4');
+        knob?.classList.add('translate-x-0.5');
+      }
+    });
+
+    // 检查更新按钮
+    const btnCheckUpdate = document.getElementById('btn-check-update');
+    const updateStatus = document.getElementById('update-status');
+    btnCheckUpdate?.addEventListener('click', () => {
+      btnCheckUpdate.textContent = '检查中...';
+      btnCheckUpdate.disabled = true;
+      setTimeout(() => {
+        btnCheckUpdate.textContent = '检查更新';
+        btnCheckUpdate.disabled = false;
+        if (updateStatus) {
+          updateStatus.textContent = '当前已是最新版本（刚刚检查）';
+        }
+      }, 700);
+    });
+
+    // 清理缓存按钮
+    const btnClearCache = document.getElementById('btn-clear-cache');
+    const cacheNote = document.getElementById('cache-note');
+    btnClearCache?.addEventListener('click', () => {
+      const label = btnClearCache.querySelector('span:last-child');
+      if (label) label.textContent = '清理中...';
+      setTimeout(() => {
+        if (label) label.textContent = '已清理';
+        if (cacheNote) {
+          cacheNote.textContent = '隔离数据占用 12 MB · 位于独立配置目录，不碰日常浏览记录';
+        }
+        setTimeout(() => {
+          if (label) label.textContent = '清理缓存';
+        }, 1500);
+      }, 600);
+    });
+  </script>
+</body></html>

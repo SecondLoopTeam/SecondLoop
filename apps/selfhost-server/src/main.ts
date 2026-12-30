@@ -21,6 +21,7 @@ import { createModelRoutes } from './model-routes.js';
 import { registerMcpRoutes } from './mcp-routes.js';
 import { registerMcpGatewayRoutes } from './mcp-gateway-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
+import { createDesktopRoutes } from './desktop-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
 import { createSkillTrialDeadlineFunction } from './skill-trial-deadline-function.js';
@@ -225,6 +226,17 @@ export async function createControlPlaneApp(
   // a job-scoped token rather than the operator identity.
   const browserRoutes = createBrowserRoutes(deps);
   app.route('/api/browser', browserRoutes.api);
+
+  // Desktop management surface: local browser status/detect/install/SSE/cache under `/api/desktop`.
+  // Only mounted for the desktop product or loopback-bound deployments; never exposed on a
+  // non-loopback server.
+  if (loopbackMode) {
+    app.route('/api/desktop', createDesktopRoutes(deps));
+  } else {
+    // Never let the SPA fallback answer desktop-management paths with HTML on a non-loopback
+    // server: they are not mounted and must stay explicitly unreachable.
+    app.all('/api/desktop/*', (c) => c.json({ error: 'not_found' }, 404));
+  }
 
   const routeContext: ControlPlaneRouteContext = {
     config,
@@ -666,3 +678,6 @@ if (isMainModule) {
     process.exit(1);
   });
 }
+
+export { createDesktopConfig } from './desktop-config.js';
+export type { DesktopConfigOptions, DesktopServerConfig } from './desktop-config.js';

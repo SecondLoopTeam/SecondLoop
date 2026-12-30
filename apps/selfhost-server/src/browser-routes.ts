@@ -339,7 +339,104 @@ interface JsonContext {
   json: (body: unknown, status?: BrowserErrorStatus) => Response;
 }
 
+const SAFE_DIAGNOSTIC_REASON: Readonly<Record<string, string>> = {
+  browser_missing: '未找到可用的系统浏览器，可先安装 Chrome / Edge 或下载内置独立浏览器',
+  browser_outdated: '检测到本机浏览器版本过低，请升级或下载内置独立浏览器',
+};
+const FALLBACK_UNAVAILABLE_REASON =
+  '当前浏览器环境不可用，请安装 Chrome / Edge 或下载内置独立浏览器';
+const UNAVAILABLE_DIAGNOSTIC_SOURCES: ReadonlySet<string> = new Set([
+  'explicit',
+  'standard-path',
+  'app-path',
+  'channel',
+  'none',
+  'managed',
+]);
+const UNAVAILABLE_DIAGNOSTIC_CHANNELS: ReadonlySet<string> = new Set([
+  'chrome',
+  'msedge',
+  'cft',
+]);
+const UNAVAILABLE_DIAGNOSTIC_BOOLEAN_FIELDS = [
+  'canDownloadCfT',
+  'downloadAvailable',
+  'tooOld',
+  'versionUnknown',
+] as const;
+
+function sanitizeDiagnosticVersion(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (trimmed === '' || trimmed.length > 64) return undefined;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return undefined;
+  return trimmed;
+}
+
+function unavailableDiagnosticOf(
+  error: unknown,
+): { diagnostic: Record<string, unknown>; reason: string } | null {
+  if (typeof error !== 'object' || error === null) return null;
+  const candidate = error as { name?: unknown; diagnostic?: unknown };
+  if (candidate.name !== 'BrowserUnavailableError') return null;
+  const raw =
+    'diagnostic' in candidate &&
+    typeof candidate.diagnostic === 'object' &&
+    candidate.diagnostic !== null &&
+    !Array.isArray(candidate.diagnostic)
+      ? (candidate.diagnostic as Record<string, unknown>)
+      : {};
+  const code =
+    raw['code'] === 'browser_missing' || raw['code'] === 'browser_outdated'
+      ? raw['code']
+      : undefined;
+  const reason =
+    code === undefined ? FALLBACK_UNAVAILABLE_REASON : SAFE_DIAGNOSTIC_REASON[code]!;
+  const diagnostic: Record<string, unknown> = { available: false };
+  if (code !== undefined) diagnostic['code'] = code;
+  if (
+    typeof raw['channel'] === 'string' &&
+    UNAVAILABLE_DIAGNOSTIC_CHANNELS.has(raw['channel'])
+  ) {
+    diagnostic['channel'] = raw['channel'];
+  }
+  if (
+    typeof raw['source'] === 'string' &&
+    UNAVAILABLE_DIAGNOSTIC_SOURCES.has(raw['source'])
+  ) {
+    diagnostic['source'] = raw['source'];
+  }
+  const version = sanitizeDiagnosticVersion(raw['version']);
+  if (version !== undefined) diagnostic['version'] = version;
+  const detectedVersion = sanitizeDiagnosticVersion(raw['detectedVersion']);
+  if (detectedVersion !== undefined) diagnostic['detectedVersion'] = detectedVersion;
+  if (
+    typeof raw['minSupportedVersion'] === 'number' &&
+    Number.isInteger(raw['minSupportedVersion']) &&
+    raw['minSupportedVersion'] > 0
+  ) {
+    diagnostic['minSupportedVersion'] = raw['minSupportedVersion'];
+  }
+  for (const field of UNAVAILABLE_DIAGNOSTIC_BOOLEAN_FIELDS) {
+    if (typeof raw[field] === 'boolean') diagnostic[field] = raw[field];
+  }
+  // Always replace the raw reason (which may embed local paths) with a fixed safe message.
+  diagnostic['reason'] = reason;
+  return { diagnostic, reason };
+}
+
 function fail(c: JsonContext, error: unknown): Response {
+  const unavailable = unavailableDiagnosticOf(error);
+  if (unavailable !== null) {
+    return c.json(
+      {
+        error: unavailable.reason,
+        code: 'browser_unavailable',
+        diagnostic: unavailable.diagnostic,
+      },
+      503,
+    );
+  }
   return c.json({ error: describe(error), code: 'browser_error' }, browserErrorStatus(error));
 }
 
@@ -2855,21 +2952,40 @@ export function createBrowserRoutes(deps: Dependencies): BrowserRoutes {
           409,
         );
       }
+      const resumeInfo = await beginResumeQueueStatus(sessionId);
       await publishCheckpointResolved(sessionId, {
         ...(checkpointId === undefined ? {} : { checkpointId }),
         checkpointKind: 'challenge',
         decision: outcome,
       });
-      resumeStepClockForSession(sessionId);
-      return c.json({
-        ok: true,
-        resolved: true,
-        decision: outcome,
+      const trustFields = {
         trustSaved: saveTrust && persisted?.ok === true,
         ...(persisted?.ok === true ? { profileKey: persisted.profileKey } : {}),
         ...(persisted?.ok === true && persisted.lastVerifiedAt !== undefined
           ? { lastVerifiedAt: persisted.lastVerifiedAt }
           : {}),
+      };
+      if (resumeInfo.status === 'cancelled') {
+        return c.json({ error: '会话已取消或已关闭，无法继续', code: 'resume_cancelled' }, 409);
+      }
+      if (resumeInfo.status === 'queued') {
+        resumeClockWhenActive(sessionId, resumeInfo.ready);
+        return c.json({
+          ok: true,
+          resolved: true,
+          decision: outcome,
+          status: 'queued',
+          queuePosition: resumeInfo.queuePosition,
+          waitingAhead: resumeInfo.waitingAhead,
+          ...trustFields,
+        });
+      }
+      resumeStepClockForSession(sessionId);
+      return c.json({
+        ok: true,
+        resolved: true,
+        decision: outcome,
+        ...trustFields,
       });
     } catch (error) {
       return fail(c, error);

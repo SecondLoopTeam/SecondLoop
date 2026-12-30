@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop · 设置中心 - 桌面端管理</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-error-container": "#93000a",
+            "secondary-fixed-dim": "#62df7d",
+            "on-primary-container": "#eeefff",
+            "primary-fixed": "#dbe1ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container": "#eaedff",
+            "outline": "#737686",
+            "surface-container-high": "#e2e7ff",
+            "primary-fixed-dim": "#b4c5ff",
+            "secondary": "#006e2d",
+            "outline-variant": "#c3c6d7",
+            "surface": "#faf8ff",
+            "on-background": "#131b2e",
+            "surface-container-lowest": "#ffffff",
+            "on-error": "#ffffff",
+            "surface-tint": "#0053db",
+            "primary": "#004ac6",
+            "tertiary-fixed": "#ffdcc3",
+            "on-tertiary": "#ffffff",
+            "tertiary-container": "#a65900",
+            "on-secondary-fixed": "#002109",
+            "on-surface": "#131b2e",
+            "on-tertiary-fixed": "#2f1500",
+            "surface-variant": "#dae2fd",
+            "error-container": "#ffdad6",
+            "primary-container": "#2563eb",
+            "on-secondary-container": "#007230",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-tertiary-container": "#ffede1",
+            "inverse-surface": "#283044",
+            "on-primary-fixed": "#00174b",
+            "secondary-fixed": "#7ffc97",
+            "inverse-primary": "#b4c5ff",
+            "on-primary": "#ffffff",
+            "surface-bright": "#faf8ff",
+            "secondary-container": "#7cf994",
+            "background": "#faf8ff",
+            "surface-container-highest": "#dae2fd",
+            "on-secondary-fixed-variant": "#005320",
+            "error": "#ba1a1a",
+            "surface-dim": "#d2d9f4",
+            "on-secondary": "#ffffff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "tertiary": "#824500",
+            "inverse-on-surface": "#eef0ff",
+            "on-surface-variant": "#434655",
+            "surface-container-low": "#f2f3ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "gutter": "0.75rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "title-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-md": ["Inter"]
+          },
+          "fontSize": {
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }]
+          }
+        }
+      }
+    };
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    .drawer-shadow {
+      box-shadow: -8px 0 24px rgba(19, 27, 46, 0.08);
+    }
+    .dot-grid-bg {
+      background-image: radial-gradient(rgba(115, 118, 134, 0.22) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased overflow-hidden h-screen w-screen select-none">
+<div class="relative w-full h-full flex flex-col">
+<!-- 背景层：SecondLoop 设置中心 SettingsCenter -->
+<header class="h-12 w-full bg-surface-container-lowest border-b border-outline-variant px-space-lg flex items-center justify-between shrink-0 z-10">
+<div class="flex items-center gap-space-md">
+<button class="inline-flex items-center gap-1.5 px-space-sm h-7 rounded-lg text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors font-label-md text-label-md" type="button">
+<span class="material-symbols-outlined text-[16px]">arrow_back</span>
+<span>返回工作台</span>
+</button>
+<span class="h-4 w-px bg-outline-variant"></span>
+<div class="flex items-center gap-space-sm">
+<span class="font-headline-sm text-headline-sm text-on-surface">设置中心</span>
+<span class="px-1.5 py-0.5 rounded-lg bg-surface-container-low text-on-surface-variant font-mono-sm text-mono-sm border border-outline-variant">SecondLoop Desktop</span>
+</div>
+</div>
+<div class="flex items-center gap-space-sm text-on-surface-variant font-label-sm text-label-sm">
+<span class="inline-flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>本地模式</span>
+</span>
+</div>
+</header>
+<div class="flex-1 flex min-h-0 relative">
+<!-- 左侧 220px 分组导航 -->
+<aside class="w-[220px] shrink-0 bg-surface-container-lowest border-r border-outline-variant py-space-md px-space-sm flex flex-col justify-between z-10">
+<nav aria-label="设置分组" class="space-y-1">
+<div class="px-space-sm pb-space-xs font-label-sm text-label-sm text-outline">工作区配置</div>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">key</span>
+<span>环境变量</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">badge</span>
+<span>网站账号</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">public</span>
+<span>网络代理与反爬</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">hub</span>
+<span>MCP 服务器</span>
+</a>
+<div class="px-space-sm pt-space-md pb-space-xs font-label-sm text-label-sm text-outline">系统与桌面</div>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">tune</span>
+<span>模型与外观</span>
+</a>
+<a class="flex items-center gap-2.5 px-space-sm h-8 rounded-lg text-on-surface-variant hover:bg-surface-container-low font-label-md text-label-md transition-colors" href="#">
+<span class="material-symbols-outlined text-[17px]">hard_drive</span>
+<span>存储与清理</span>
+</a>
+<a aria-current="page" class="flex items-center justify-between px-space-sm h-8 rounded-lg bg-primary-fixed text-primary font-label-md text-label-md font-semibold" href="#">
+<span class="flex items-center gap-2.5">
+<span class="material-symbols-outlined text-[17px]">desktop_mac</span>
+<span>桌面端管理</span>
+</span>
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+</a>
+</nav>
+<div class="px-space-sm pt-space-md border-t border-outline-variant/60">
+<div class="font-mono-sm text-mono-sm text-outline">v1.2.0 · Apple Silicon</div>
+</div>
+</aside>
+<!-- 主内容区（被半透明深藏青遮罩与轻微模糊覆盖） -->
+<main class="flex-1 bg-surface dot-grid-bg p-space-xl overflow-hidden relative">
+<div class="max-w-3xl space-y-space-lg opacity-50">
+<div class="bg-surface-container-lowest border border-outline-variant rounded-xl p-space-lg">
+<div class="flex items-center justify-between mb-space-md">
+<div>
+<h2 class="font-title-md text-title-md text-on-surface">桌面端运行概览</h2>
+<p class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">管理本机服务端口、隔离浏览器引擎与自动更新策略</p>
+</div>
+<span class="px-2 py-0.5 rounded-lg bg-secondary-container/40 text-secondary font-mono-sm text-mono-sm">运行中</span>
+</div>
+<div class="grid grid-cols-3 gap-space-md">
+<div class="p-space-md rounded-lg bg-surface-container-low border border-outline-variant/70">
+<div class="font-label-sm text-label-sm text-on-surface-variant">本地端口</div>
+<div class="font-mono-md text-mono-md text-on-surface mt-1">127.0.0.1:41920</div>
+</div>
+<div class="p-space-md rounded-lg bg-surface-container-low border border-outline-variant/70">
+<div class="font-label-sm text-label-sm text-on-surface-variant">浏览器引擎</div>
+<div class="font-mono-md text-mono-md text-on-surface mt-1">Chrome 隔离模式</div>
+</div>
+<div class="p-space-md rounded-lg bg-surface-container-low border border-outline-variant/70">
+<div class="font-label-sm text-label-sm text-on-surface-variant">隔离缓存</div>
+<div class="font-mono-md text-mono-md text-on-surface mt-1">286 MB</div>
+</div>
+</div>
+</div>
+</div>
+</main>
+<!-- 半透明深藏青遮罩层 -->
+<div class="fixed inset-0 top-12 bg-inverse-surface/35 backdrop-blur-[2px] z-20 pointer-events-auto"></div>
+<!-- 前景层：右侧全高滑出抽屉 SideFormDrawer（固定宽 460px） -->
+<aside class="fixed top-0 right-0 bottom-0 w-[460px] bg-surface-container-lowest border-l border-outline-variant drawer-shadow z-30 flex flex-col">
+<!-- 56px 固定顶栏 -->
+<div class="h-14 px-space-lg border-b border-outline-variant flex items-center justify-between shrink-0 bg-surface-container-lowest">
+<div class="flex items-center gap-space-sm">
+<h1 class="font-headline-sm text-headline-sm text-on-surface">桌面端管理</h1>
+<span class="inline-flex items-center px-2 py-0.5 rounded-full bg-primary-fixed text-on-primary-fixed-variant font-label-sm text-label-sm">桌面端</span>
+</div>
+<button aria-label="关闭抽屉" class="w-7 h-7 rounded-lg inline-flex items-center justify-center text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">close</span>
+</button>
+</div>
+<!-- 独立滚动内容区 -->
+<div class="flex-1 overflow-y-auto px-space-lg py-space-lg space-y-space-lg">
+<!-- 分区 1：运行状态 -->
+<section class="space-y-space-md">
+<div class="flex items-center justify-between">
+<h2 class="font-title-md text-title-md text-on-surface">运行状态</h2>
+</div>
+<div class="flex flex-wrap items-center gap-space-sm">
+<span class="inline-flex items-center gap-1.5 h-6 px-2 rounded-lg bg-secondary-container/40 text-secondary font-label-sm text-label-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+<span>本机服务运行中</span>
+</span>
+<span class="inline-flex items-center gap-1 h-6 px-2 rounded-lg bg-secondary-container/25 text-secondary font-label-sm text-label-sm">
+<span class="material-symbols-outlined text-[14px]">shield</span>
+<span>仅限本机访问保护已开启</span>
+</span>
+</div>
+<div class="space-y-space-sm">
+<!-- 本地地址行 -->
+<div class="flex items-center justify-between gap-space-sm px-space-md py-space-sm rounded-lg bg-surface-container-low border border-outline-variant/70">
+<div class="min-w-0 flex-1">
+<div class="font-label-sm text-label-sm text-on-surface-variant">本地地址</div>
+<div class="font-mono-md text-mono-md text-on-surface truncate mt-0.5" id="local-url">http://127.0.0.1:41920</div>
+</div>
+<button class="copy-btn shrink-0 h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-md text-label-md inline-flex items-center gap-1 transition-colors" data-copy-target="local-url" type="button">
+<span class="material-symbols-outlined text-[14px]">content_copy</span>
+<span>复制</span>
+</button>
+</div>
+<!-- 数据目录行 -->
+<div class="px-space-md py-space-sm rounded-lg bg-surface-container-low border border-outline-variant/70 space-y-space-sm">
+<div class="min-w-0">
+<div class="font-label-sm text-label-sm text-on-surface-variant">数据目录</div>
+<div class="font-mono-sm text-mono-sm text-on-surface truncate mt-0.5" id="data-dir" title="~/Library/Application Support/SecondLoop">~/Library/Application Support/SecondLoop</div>
+</div>
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">folder_open</span>
+<span>打开数据目录</span>
+</button>
+<button class="copy-btn h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" data-copy-text="SecondLoop Desktop v1.2.0 | http://127.0.0.1:41920 | ~/Library/Application Support/SecondLoop" type="button">
+<span class="material-symbols-outlined text-[14px]">assignment</span>
+<span>复制诊断信息</span>
+</button>
+</div>
+</div>
+</div>
+</section>
+<hr class="border-outline-variant/60"/>
+<!-- 分区 2：浏览器引擎 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">浏览器引擎</h2>
+<div class="space-y-1.5">
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-body-md text-body-md font-medium text-on-surface">本机 Chrome（独立隔离模式）</span>
+<span class="inline-flex items-center h-5 px-2 rounded-lg bg-secondary-container/40 text-secondary font-label-sm text-label-sm shrink-0">已就绪</span>
+</div>
+<p class="font-body-sm text-body-sm text-outline" id="cache-note">
+                隔离数据占用 286 MB · 位于独立配置目录，不碰日常浏览记录
+              </p>
+</div>
+<div class="flex flex-wrap items-center gap-space-sm">
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" id="btn-detect" type="button">
+<span class="material-symbols-outlined text-[14px]">refresh</span>
+<span>重新检测本机浏览器</span>
+</button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors" type="button">
+<span class="material-symbols-outlined text-[14px]">download</span>
+<span>下载 / 切换独立浏览器</span>
+</button>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border font-label-sm text-label-sm inline-flex items-center gap-1 transition-colors border-[#fecdd3] text-[#991b1b] hover:bg-[#fff1f2]" id="btn-clear-cache" type="button">
+<span class="material-symbols-outlined text-[14px]">cleaning_services</span>
+<span>清理缓存</span>
+</button>
+</div>
+</section>
+<hr class="border-outline-variant/60"/>
+<!-- 分区 3：版本与更新 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">版本与更新</h2>
+<div class="space-y-1">
+<div class="flex items-center justify-between gap-space-sm">
+<span class="font-mono-md text-mono-md text-on-surface">v1.2.0 (macOS Apple Silicon)</span>
+<button class="h-7 px-2.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-sm text-label-sm transition-colors" id="btn-check-update" type="button">
+                  检查更新
+                </button>
+</div>
+<p class="font-body-sm text-body-sm text-outline" id="update-status">
+                当前已是最新版本（今天 23:10 检查）
+              </p>
+</div>
+<div class="flex items-center justify-between py-1">
+<span class="font-body-md text-body-md text-on-surface">启动时自动检查更新</span>
+<button aria-checked="true" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full bg-primary-container transition-colors duration-150 focus:outline-none" id="auto-update-switch" role="switch" type="button">
+<span class="pointer-events-none inline-block h-4 w-4 translate-x-4 translate-y-0.5 rounded-full bg-surface-container-lowest shadow-sm transition-transform duration-150"></span>
+</button>
+</div>
+</section>
+<hr class="border-outline-variant/60"/>
+<!-- 分区 4：本地安全说明 -->
+<section class="space-y-space-md">
+<h2 class="font-title-md text-title-md text-on-surface">本地安全说明</h2>
+<div class="p-space-md rounded-xl bg-surface-container-low border border-outline-variant flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-primary shrink-0 mt-0.5">verified_user</span>
+<p class="font-body-sm text-body-sm text-on-surface-variant leading-relaxed">工作流脚本将在本机直接运行，并默认开启仅本机访问保护与运行超时保护。请仅运行您创建或信任的工作流与技能。</p>
+</div>
+<div class="flex items-center justify-between pt-1">
+<span class="font-body-sm text-body-sm text-on-surface-variant">需要备份本机工作流与本地数据？</span>
+<button class="font-label-md text-label-md text-primary hover:underline inline-flex items-center gap-1" type="button">
+<span>导出本地备份</span>
+<span class="material-symbols-outlined text-[14px]">arrow_forward</span>
+</button>
+</div>
+</section>
+</div>
+<!-- 56px 固定吸底操作栏 -->
+<div class="h-14 px-space-lg border-t border-outline-variant bg-surface-container-lowest flex items-center justify-end gap-space-sm shrink-0">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface hover:bg-surface-container-low font-label-md text-label-md transition-colors" type="button">
+            关闭
+          </button>
+<button class="h-8 px-4 rounded-lg bg-primary-container text-on-primary hover:bg-primary font-label-md text-label-md transition-colors" type="button">
+            完成
+          </button>
+</div>
+</aside>
+</div>
+</div>
+<script>
+    // 复制按钮交互
+    document.querySelectorAll('.copy-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const targetId = btn.getAttribute('data-copy-target');
+        const directText = btn.getAttribute('data-copy-text');
+        const text = targetId ? document.getElementById(targetId)?.textContent?.trim() : directText;
+        if (text && navigator.clipboard) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+        const labelSpan = btn.querySelector('span:last-child');
+        if (!labelSpan) return;
+        const original = labelSpan.textContent;
+        labelSpan.textContent = '已复制';
+        setTimeout(() => {
+          labelSpan.textContent = original;
+        }, 1400);
+      });
+    });
+
+    // 自动检查更新开关
+    const autoUpdateSwitch = document.getElementById('auto-update-switch');
+    autoUpdateSwitch?.addEventListener('click', () => {
+      const checked = autoUpdateSwitch.getAttribute('aria-checked') === 'true';
+      const next = !checked;
+      autoUpdateSwitch.setAttribute('aria-checked', String(next));
+      const knob = autoUpdateSwitch.querySelector('span');
+      if (next) {
+        autoUpdateSwitch.classList.remove('bg-outline-variant');
+        autoUpdateSwitch.classList.add('bg-primary-container');
+        knob?.classList.remove('translate-x-0.5');
+        knob?.classList.add('translate-x-4');
+      } else {
+        autoUpdateSwitch.classList.remove('bg-primary-container');
+        autoUpdateSwitch.classList.add('bg-outline-variant');
+        knob?.classList.remove('translate-x-4');
+        knob?.classList.add('translate-x-0.5');
+      }
+    });
+
+    // 检查更新按钮
+    const btnCheckUpdate = document.getElementById('btn-check-update');
+    const updateStatus = document.getElementById('update-status');
+    btnCheckUpdate?.addEventListener('click', () => {
+      btnCheckUpdate.textContent = '检查中...';
+      btnCheckUpdate.disabled = true;
+      setTimeout(() => {
+        btnCheckUpdate.textContent = '检查更新';
+        btnCheckUpdate.disabled = false;
+        if (updateStatus) {
+          updateStatus.textContent = '当前已是最新版本（刚刚检查）';
+        }
+      }, 700);
+    });
+
+    // 清理缓存按钮
+    const btnClearCache = document.getElementById('btn-clear-cache');
+    const cacheNote = document.getElementById('cache-note');
+    btnClearCache?.addEventListener('click', () => {
+      const label = btnClearCache.querySelector('span:last-child');
+      if (label) label.textContent = '清理中...';
+      setTimeout(() => {
+        if (label) label.textContent = '已清理';
+        if (cacheNote) {
+          cacheNote.textContent = '隔离数据占用 12 MB · 位于独立配置目录，不碰日常浏览记录';
+        }
+        setTimeout(() => {
+          if (label) label.textContent = '清理缓存';
+        }, 1500);
+      }, 600);
+    });
+  </script>
+</body></html>

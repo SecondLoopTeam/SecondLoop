@@ -3,6 +3,7 @@ packages:
   - 'packages/adapters/*'
   - 'apps/*'
 allowBuilds:
+  electron: true
   esbuild: true
   protobufjs: true
 minimumReleaseAgeExclude:

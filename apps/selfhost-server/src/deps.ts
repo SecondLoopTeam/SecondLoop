@@ -306,6 +306,11 @@ export interface Dependencies {
   browserLocalAccessGrantStore?: SelfhostLocalAccessGrantStore;
   /** Browser session runtime. Absent only in unit tests that build deps by hand. */
   browserProvider?: SelfhostBrowserProvider;
+  /**
+   * True when the deployment uses the local host-network browser adapter and therefore cannot
+   * honour node/pool tunnels or per-site proxy rules. Proxy writes reject those edits up front.
+   */
+  localEgressOnly?: boolean;
   /** Zero-key Browser MCP gateway. Absent only in unit tests that build deps by hand. */
   browserGateway?: BrowserMcpGateway;
   /** Issue #89: MCP server store (config/credential pointers + reference counting). */
@@ -910,6 +915,27 @@ export function browserSessionStartedEvent(info: {
   } as CanvasStreamEvent;
 }
 
+/** True for the desktop product or an explicit local browser adapter. */
+export function isLocalEgressOnly(
+  modules: ServerConfig['modules'] | undefined,
+  desktop: ServerConfig['desktop'] | undefined = undefined,
+): boolean {
+  const adapter = modules?.browser?.adapter;
+  return desktop !== undefined || adapter === 'local';
+}
+
+/**
+ * Only active rules that actually need a proxy route reach the local adapter's guardrail.
+ * Disabled rows (and pure direct rows) are configuration cleanup/no-ops, not tunnel rules.
+ */
+export function filterLocalEgressRelayRules<
+  T extends { enabled?: boolean; targetKind?: string; remoteDns?: boolean },
+>(rules: readonly T[]): T[] {
+  return rules.filter(
+    (rule) => rule.enabled !== false && (rule.targetKind !== 'direct' || rule.remoteDns === true),
+  );
+}
+
 export interface DependencyFactories {
   scheduler?: SchedulerFactory;
   sandbox?: SandboxFactory;
@@ -1450,8 +1476,9 @@ export async function createDependencies(
           // Issue #57 R6 follow-up: annotate each rule with whether its route resolves DNS at
           // the proxy, so the relay can stamp `remoteDns`/`tier` from the route a CONNECT hits.
           // Fail-closed: a node/pool read error propagates and aborts session creation.
-          return await Promise.all(
-            rules.map(async (rule) => ({
+          const enabledRules = rules.filter((rule) => rule.enabled !== false);
+          const annotated = await Promise.all(
+            enabledRules.map(async (rule) => ({
               ...rule,
               remoteDns: await resolveTargetRemoteDns(
                 proxy,
@@ -1461,6 +1488,7 @@ export async function createDependencies(
               ),
             })),
           );
+          return filterLocalEgressRelayRules(annotated);
         } catch (error) {
           throw new Error(
             `读取站点代理规则失败，已按 fail-closed 中止浏览器会话创建：${error instanceof Error ? error.message : String(error)}`,
@@ -2201,6 +2229,7 @@ export async function createDependencies(
     secretVault,
     browserProvider,
     browserGateway,
+    localEgressOnly: isLocalEgressOnly(config.modules, config.desktop),
     mcpServerStore,
     mcpCatalog,
     mcpExecution,
