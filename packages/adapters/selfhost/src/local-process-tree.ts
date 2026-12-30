@@ -876,15 +876,26 @@ function windowsPowerShellPath(): string {
  * from a `pwsh` parent (e.g. CI steps). Keeping PS7 `CimCmdlets` on PSModulePath makes
  * 5.1 fail/slow down while autoloading `Get-CimInstance`.
  */
-function windowsPowerShellEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  const modulePath = env['PSModulePath'];
-  if (modulePath !== undefined) {
-    const filtered = modulePath
+export function windowsPowerShellEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...sourceEnv };
+  const modulePathKeys = Object.keys(env).filter(
+    (key) => key.toLowerCase() === 'psmodulepath',
+  );
+  if (modulePathKeys.length > 0) {
+    const merged = modulePathKeys
+      .map((key) => env[key])
+      .filter((value): value is string => value !== undefined)
+      .join(';');
+    for (const key of modulePathKeys) delete env[key];
+    const filtered = merged
       .split(';')
-      .filter((entry) => entry !== '' && !/\\PowerShell\\7(?:-preview)?\\/iu.test(entry));
-    if (filtered.length === 0) delete env['PSModulePath'];
-    else env['PSModulePath'] = filtered.join(';');
+      .filter(
+        (entry) =>
+          entry !== '' && !/[/\\]PowerShell[/\\]7(?:-preview)?(?:[/\\]|$)/iu.test(entry),
+      );
+    if (filtered.length > 0) env['PSModulePath'] = filtered.join(';');
   }
   return env;
 }
@@ -901,6 +912,7 @@ function encodePowerShellCommand(script: string): string {
  * issues for the embedded WQL filter; JSON on stdout keeps unusual characters unambiguous.
  */
 async function queryWindowsProcess(pid: number): Promise<WindowsProcessQueryResult | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
   const script = [
     "$ErrorActionPreference = 'Stop'",
     'try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}',
@@ -925,6 +937,7 @@ async function queryWindowsProcess(pid: number): Promise<WindowsProcessQueryResu
     windowsPowerShellEnv(),
   );
   if (result === null) return null;
+  if (result.code !== 0) return null;
   const trimmed = result.stdout.trim();
   if (trimmed === '') return null;
   try {
