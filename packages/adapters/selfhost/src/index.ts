@@ -573,3 +573,39 @@ export {
   LocalBrowserRuntime,
   createLocalBrowserProvider,
 } from './local-browser-runtime.js';
+
+// ---------------------------------------------------------------------------
+// Issue #204: blind secret import for the local migration channel.
+// ---------------------------------------------------------------------------
+export {
+  SECRET_BLIND_IMPORT_MAX_FILE_BYTES,
+  SECRET_BLIND_IMPORT_MAX_KEY_LENGTH,
+  SECRET_BLIND_IMPORT_MAX_VALUE_BYTES,
+  SecretBlindImportError,
+  applySecretImportMapping,
+  createSecretPlaceholders,
+  importSecretFromClipboardText,
+  importSecretValue,
+  importSecretsFromFile,
+  inferSecretImportFormat,
+  isForbiddenSecretImportPath,
+  isSecretKeyFileName,
+  parseDotEnv,
+  parseEnvContent,
+  parseSecretImportContent,
+  parseSecretJson,
+  readSecretImportFile,
+  type BlindImportWriteOptions,
+  type BlindSecretImportResult,
+  type BlindSecretPlaceholderResult,
+  type CreateSecretPlaceholdersParams,
+  type ImportSecretValueParams,
+  type ImportSecretsFromFileParams,
+  type ParsedBlindSecretEntry,
+  type ParsedSecretImportFile,
+  type ReadSecretImportFileOptions,
+  type SecretBlindImportErrorCode,
+  type SecretImportFormat,
+  type SecretImportMapping,
+  type SecretImportPathGuardOptions,
+} from './secret-blind-import.js';

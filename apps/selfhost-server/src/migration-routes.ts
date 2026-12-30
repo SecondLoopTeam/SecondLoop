@@ -1,0 +1,2149 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Hono, type Context } from 'hono';
+import { and, eq } from 'drizzle-orm';
+import {
+  approvals,
+  artifacts as artifactsTable,
+  runs,
+  sandboxResults,
+} from '@secondloop/db/schema';
+import type {
+  BlackboardSnapshot,
+  CanvasStreamEvent,
+  EnvironmentVariableMeta,
+  GraphIR,
+  GraphMutation,
+  ImportWorkflowResult,
+  ModelView,
+  ProviderView,
+  RunModelCatalog,
+  RunModelCatalogEntry,
+  ModelReadiness,
+  ModelReadySet,
+  StartRunModelOverrides,
+  StepNode,
+  TypeDiagnostic,
+  WorkflowSummary,
+} from '@secondloop/core';
+import {
+  applyModelOverridesToSteps,
+  computeBlackboardContentHash,
+  evaluateAgenticMcpAvailability,
+  evaluateMcpPreflight,
+  evaluateModelPreflight,
+  evaluateMissingEnvBindings,
+  isArtifactNode,
+  MEDIA_EXTENSIONS,
+  normalizeBlackboard,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
+import {
+  createSecretPlaceholders,
+  importSecretValue,
+  importSecretsFromFile,
+  scrubAnyRunText,
+  scrubRunText,
+  scrubRunValue,
+  SecretBlindImportError,
+} from '@secondloop/adapters-selfhost';
+import { loadSkillManifest } from '@secondloop/skill-runner';
+import type { Dependencies } from './deps.js';
+import type { MigrationChannel } from './migration-channel.js';
+import { MigrationTrialCircuitOpenError } from './migration-channel.js';
+import { buildMigrationGuideResponse } from './migration-guide.js';
+import {
+  abortRunById,
+  applyAccountSelections,
+  applyEntryInputs,
+  encodeEntryBody,
+  failureReasonFromEvents,
+  loadMcpPreflightInput,
+  validateAccountSelections,
+} from './routes.js';
+import {
+  DraftMissing,
+  RevisionConflict,
+  assertScriptsPassStaticGates,
+  loadEnvironmentAndAccountSummaries,
+  mutateDraft,
+  reconcileSecretFilled,
+  validateBlackboardForStore,
+} from './workbench-routes.js';
+import {
+  WorkflowImportError,
+  planWorkflowImport,
+} from './workflow-export.js';
+import { SkillEvolutionGateError } from './skill-evolve-guard.js';
+import {
+  findForbiddenAgentPayload,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
+  validateStepConfigForAgent,
+} from './graph-mutation-contract.js';
+import { summarizeBrowserAccounts, summarizeEnvironmentVariables } from './agent.js';
+import { listSkills } from './skills.js';
+import { deriveRunModelStepNeeds } from './run-graph-helpers.js';
+import {
+  checkpointStatus,
+  deriveArtifactNodeState,
+  deriveRunStatus,
+  effectiveCheckpointWaits,
+  entryArtifactIdSet,
+  hasOwnTerminalEvent,
+  stateFromEvents,
+  stateFromProducedArtifacts,
+} from './run-status.js';
+
+/**
+ * Loopback migration API (Issue #204).
+ *
+ * Mounted by main.ts under `/api/migration` only in loopback mode. Every request is
+ * authenticated exclusively by the in-memory bearer token (never cookies, query params or
+ * signing-secret-derived tokens), and the network boundary pins the exact Host header and
+ * same-origin Origin. No delete/public-skill-write/model/MCP/proxy/reveal/login-state routes
+ * exist here; unknown paths/methods return structured 404 JSON.
+ */
+
+type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500 | 503;
+
+export interface MigrationRoutesOptions {
+  getPort: () => number | null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function jsonError(
+  c: Context,
+  status: ErrorStatus,
+  code: string,
+  message: string,
+  extra: Record<string, unknown> = {},
+): Response {
+  const body = {
+    code,
+    message,
+    error: code,
+    detail: { code, message, ...extra },
+    ...extra,
+  };
+  return c.json(body, status);
+}
+
+function isoDate(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string' && value !== '') return value;
+  return new Date(0).toISOString();
+}
+
+function isJsonContentType(header: string | undefined): boolean {
+  if (header === undefined) return false;
+  const media = header.split(';')[0]?.trim().toLowerCase() ?? '';
+  return media === 'application/json';
+}
+
+const BOM_HINT =
+  '请求体包含 UTF-8 BOM。请以无 BOM 的 UTF-8 保存并发送（Windows PowerShell 5.1 请用 curl.exe --data-binary @body.json，或 [System.Text.Encoding]::UTF8.GetBytes(...) 生成字节请求体）。';
+const JSON_SYNTAX_HINT =
+  '请求体不是合法 JSON。请检查多余逗号、未转义引号/换行和括号配对，并使用 UTF-8 无 BOM 编码发送。';
+
+type JsonReadResult =
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; response: Response };
+
+async function readJsonBody(c: Context): Promise<JsonReadResult> {
+  if (!isJsonContentType(c.req.header('content-type'))) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        415,
+        'unsupported_media_type',
+        '写请求必须使用 Content-Type: application/json',
+      ),
+    };
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await c.req.raw.arrayBuffer());
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', '无法读取请求体', { hint: JSON_SYNTAX_HINT }),
+    };
+  }
+  // `Request.text()` follows the WHATWG UTF-8 decode algorithm and silently strips a leading
+  // BOM, so inspect the raw bytes first; a BOM must be rejected rather than parsed.
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', '请求体包含 UTF-8 BOM', { hint: BOM_HINT }),
+    };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', '无法读取请求体', { hint: JSON_SYNTAX_HINT }),
+    };
+  }
+  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', '请求体包含 UTF-8 BOM', { hint: BOM_HINT }),
+    };
+  }
+  if (text.trim() === '') {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', '请求体不能为空', { hint: JSON_SYNTAX_HINT }),
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_json', 'JSON 语法错误', { hint: JSON_SYNTAX_HINT }),
+    };
+  }
+  if (!isPlainRecord(parsed)) {
+    return {
+      ok: false,
+      response: jsonError(c, 400, 'invalid_request', '请求体必须是 JSON 对象'),
+    };
+  }
+  return { ok: true, body: parsed };
+}
+
+function booleanField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value?: boolean } | { ok: false } {
+  const raw = body[key];
+  if (raw === undefined) return { ok: true };
+  if (typeof raw !== 'boolean') return { ok: false };
+  return { ok: true, value: raw };
+}
+
+function nonNegativeIntField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value?: number } | { ok: false } {
+  const raw = body[key];
+  if (raw === undefined) return { ok: true };
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) return { ok: false };
+  return { ok: true, value: raw };
+}
+
+function stringField(
+  body: Record<string, unknown>,
+  key: string,
+): { ok: true; value?: string } | { ok: false } {
+  const raw = body[key];
+  if (raw === undefined) return { ok: true };
+  if (typeof raw !== 'string') return { ok: false };
+  return { ok: true, value: raw };
+}
+
+const CREDENTIAL_KEYS = new Set([
+  'apikey',
+  'api_key',
+  'api-key',
+  'baseurl',
+  'base_url',
+  'base-url',
+  'authorization',
+  'password',
+  'secret',
+  'token',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+]);
+
+function stripCredentialFields<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripCredentialFields(item)) as unknown as T;
+  }
+  if (!isPlainRecord(value)) return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (CREDENTIAL_KEYS.has(key.toLowerCase())) continue;
+    out[key] = stripCredentialFields(item);
+  }
+  return out as unknown as T;
+}
+
+function emptyGraph(graphId: string): GraphIR {
+  return { graphId, version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 };
+}
+
+function emptyBlackboard(): BlackboardSnapshot {
+  return {
+    version: 1,
+    contentHash: computeBlackboardContentHash({}, {}),
+    entries: {},
+    assetUris: {},
+  };
+}
+
+function stepCountOf(graph: GraphIR): number {
+  return graph.nodes.filter((node) => node.nodeType === 'step').length;
+}
+
+/* ------------------------------- Import shape/gate helpers (mirrors #203 gates) ------------------------------ */
+
+function validateImportedDataTypeShape(value: unknown, path: string): string | null {
+  if (!isPlainRecord(value)) return `${path} 必须是对象`;
+  if (typeof value['media'] !== 'string' || value['media'].trim() === '') {
+    return `${path}.media 必须是非空字符串`;
+  }
+  if (value['cardinality'] !== 'single' && value['cardinality'] !== 'list') {
+    return `${path}.cardinality 必须是 single 或 list`;
+  }
+  if (value['requiredFields'] !== undefined && !isPlainRecord(value['requiredFields'])) {
+    return `${path}.requiredFields 必须是对象`;
+  }
+  const mediaConstraints = value['mediaConstraints'];
+  if (mediaConstraints !== undefined) {
+    if (!isPlainRecord(mediaConstraints)) return `${path}.mediaConstraints 必须是对象`;
+    if (
+      mediaConstraints['aspectRatio'] !== undefined &&
+      typeof mediaConstraints['aspectRatio'] !== 'string'
+    ) {
+      return `${path}.mediaConstraints.aspectRatio 必须是字符串`;
+    }
+    if (
+      mediaConstraints['mimeTypes'] !== undefined &&
+      !Array.isArray(mediaConstraints['mimeTypes'])
+    ) {
+      return `${path}.mediaConstraints.mimeTypes 必须是数组`;
+    }
+  }
+  if (value['elementType'] !== undefined) {
+    return validateImportedDataTypeShape(value['elementType'], `${path}.elementType`);
+  }
+  return null;
+}
+
+function validateImportedGraphShape(rawExport: unknown): string | null {
+  if (!isPlainRecord(rawExport)) return null;
+  const graphRaw = rawExport['graph'];
+  if (!isPlainRecord(graphRaw)) return null;
+  const nodesRaw = graphRaw['nodes'];
+  if (!Array.isArray(nodesRaw)) return null;
+  const edgesRaw = graphRaw['edges'];
+  if (edgesRaw !== undefined && !Array.isArray(edgesRaw)) {
+    return 'graph.edges 必须是数组';
+  }
+  for (let index = 0; index < nodesRaw.length; index += 1) {
+    const node = nodesRaw[index];
+    const where = `graph.nodes[${String(index)}]`;
+    if (!isPlainRecord(node)) return `${where} 必须是对象`;
+    const nodeId = node['id'];
+    if (typeof nodeId !== 'string' || nodeId.trim() === '') {
+      return `${where}.id 必须是非空字符串`;
+    }
+    const nodeType = node['nodeType'];
+    if (nodeType !== 'artifact' && nodeType !== 'step') {
+      return `${where}.nodeType 必须是 artifact 或 step`;
+    }
+    if (nodeType === 'artifact') {
+      const dataTypeError = validateImportedDataTypeShape(
+        node['dataType'],
+        `节点「${nodeId}」的 dataType`,
+      );
+      if (dataTypeError !== null) return dataTypeError;
+      continue;
+    }
+    for (const side of ['inputs', 'outputs'] as const) {
+      const ports = node[side];
+      if (!Array.isArray(ports)) {
+        return `节点「${nodeId}」的 ${side} 必须是数组`;
+      }
+      for (let portIndex = 0; portIndex < ports.length; portIndex += 1) {
+        const port = ports[portIndex];
+        if (!isPlainRecord(port)) {
+          return `节点「${nodeId}」的 ${side}[${String(portIndex)}] 必须是对象`;
+        }
+        if (typeof port['slot'] !== 'string') {
+          return `节点「${nodeId}」的 ${side}[${String(portIndex)}].slot 必须是字符串`;
+        }
+        const dataTypeError = validateImportedDataTypeShape(
+          port['dataType'],
+          `节点「${nodeId}」的 ${side}[${String(portIndex)}].dataType`,
+        );
+        if (dataTypeError !== null) return dataTypeError;
+      }
+    }
+  }
+  if (edgesRaw !== undefined) {
+    for (let index = 0; index < edgesRaw.length; index += 1) {
+      const edge = edgesRaw[index];
+      const where = `graph.edges[${String(index)}]`;
+      if (!isPlainRecord(edge)) return `${where} 必须是对象`;
+      for (const field of ['id', 'source', 'target', 'slot', 'direction', 'kind'] as const) {
+        const value = edge[field];
+        if (typeof value !== 'string' || value === '') {
+          return `${where}.${field} 必须是非空字符串`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const IMPORT_CREDENTIAL_KEY_PATTERN =
+  /^(api[-_]?(?:key|token)|access[-_]?token|secret[-_]?key|authorization|proxy[-_]?authorization|x-api-key|password|token)$/i;
+
+function findHardcodedCredentialField(
+  value: unknown,
+  path = '$',
+  seen = new WeakSet<object>(),
+): string | null {
+  if (value === null || typeof value !== 'object') return null;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const hit = findHardcodedCredentialField(value[index], `${path}[${String(index)}]`, seen);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      IMPORT_CREDENTIAL_KEY_PATTERN.test(key) &&
+      ((typeof item === 'string' && item.trim() !== '' && !item.includes('{{')) ||
+        typeof item === 'number' ||
+        typeof item === 'boolean')
+    ) {
+      return `${path}.${key}`;
+    }
+    const nested = findHardcodedCredentialField(item, `${path}.${key}`, seen);
+    if (nested !== null) return nested;
+  }
+  return null;
+}
+
+async function verifyImportedSecretRefs(
+  deps: Dependencies,
+  blackboard: BlackboardSnapshot,
+): Promise<string | null> {
+  const entries = Object.entries(blackboard.secretRefs ?? {});
+  if (entries.length === 0) return null;
+  const vault = deps.secretVault;
+  if (vault === undefined) {
+    return `导入文件包含共享密钥指针（${entries
+      .map(([key]) => key)
+      .join('、')}），但当前工作区无法验证这些密钥引用`;
+  }
+  for (const [key, ref] of entries) {
+    const description = await vault
+      .describe(deps.config.workspaceId, ref.vaultId)
+      .catch(() => null);
+    if (description === null) {
+      return `导入的共享密钥「${key}」指向未在当前工作区验证的密钥引用`;
+    }
+    if (ref.filled === true && description.filled !== true) {
+      return `导入的共享密钥「${key}」在当前工作区尚未填写`;
+    }
+  }
+  return null;
+}
+
+/* ------------------------------------------- Run helpers ------------------------------------------- */
+
+async function safeRows<T>(query: PromiseLike<T[]>): Promise<T[]> {
+  try {
+    return await query;
+  } catch {
+    return [];
+  }
+}
+
+interface ChainRunLite {
+  id: string;
+  graphId: string;
+  baseRunId: string | null;
+  status: string;
+  createdAt: string;
+}
+
+function normalizeChainRun(row: Record<string, unknown>): ChainRunLite | null {
+  const id = typeof row['id'] === 'string' ? row['id'] : '';
+  if (id === '') return null;
+  return {
+    id,
+    graphId: typeof row['graphId'] === 'string' ? row['graphId'] : String(row['graphId'] ?? ''),
+    baseRunId:
+      typeof row['baseRunId'] === 'string' && row['baseRunId'] !== ''
+        ? row['baseRunId']
+        : null,
+    status: typeof row['status'] === 'string' ? row['status'] : 'queued',
+    createdAt: isoDate(row['createdAt']),
+  };
+}
+
+async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
+  rootRunId: string;
+  latestRunId: string;
+  chainRunIds: string[];
+  chainRuns: ChainRunLite[];
+  adjacency: Array<{ parentRunId: string; child: ChainRunLite }>;
+}> {
+  const workspaceId = deps.config.workspaceId;
+  const allRows = await safeRows<Record<string, unknown>>(
+    deps.db
+      .select()
+      .from(runs)
+      .where(eq(runs.workspaceId, workspaceId)) as unknown as PromiseLike<
+      Record<string, unknown>[]
+    >,
+  );
+  const byId = new Map<string, ChainRunLite>();
+  for (const raw of allRows) {
+    const row = normalizeChainRun(raw);
+    if (row !== null) byId.set(row.id, row);
+  }
+  byId.set(target.id, target);
+
+  if (byId.size <= 1) {
+    // Test doubles / unusual stores may only answer targeted queries. Walk ancestors and
+    // immediate children so a resumed child still joins the chain.
+    const seen = new Set<string>([target.id]);
+    let cursor = target.baseRunId;
+    while (cursor !== null && !seen.has(cursor)) {
+      seen.add(cursor);
+      const parentRows = await safeRows<Record<string, unknown>>(
+        deps.db
+          .select()
+          .from(runs)
+          .where(and(eq(runs.id, cursor), eq(runs.workspaceId, workspaceId)))
+          .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
+      );
+      const parent = parentRows[0] === undefined ? null : normalizeChainRun(parentRows[0]);
+      if (parent === null) break;
+      byId.set(parent.id, parent);
+      cursor = parent.baseRunId;
+    }
+    const queue = [target.id];
+    const expanded = new Set<string>();
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      if (expanded.has(parentId)) continue;
+      expanded.add(parentId);
+      const childRows = await safeRows<Record<string, unknown>>(
+        deps.db
+          .select()
+          .from(runs)
+          .where(and(eq(runs.workspaceId, workspaceId), eq(runs.baseRunId, parentId))) as unknown as PromiseLike<
+          Record<string, unknown>[]
+        >,
+      );
+      for (const raw of childRows) {
+        const child = normalizeChainRun(raw);
+        if (child === null || byId.has(child.id)) continue;
+        byId.set(child.id, child);
+        queue.push(child.id);
+      }
+    }
+  }
+
+  let root = target;
+  const seenAncestors = new Set<string>([root.id]);
+  while (root.baseRunId !== null) {
+    const parent = byId.get(root.baseRunId);
+    if (parent === undefined || seenAncestors.has(parent.id)) break;
+    seenAncestors.add(parent.id);
+    root = parent;
+  }
+
+  const childrenByParent = new Map<string, ChainRunLite[]>();
+  const adjacency: Array<{ parentRunId: string; child: ChainRunLite }> = [];
+  for (const run of byId.values()) {
+    if (run.baseRunId === null) continue;
+    const list = childrenByParent.get(run.baseRunId);
+    if (list === undefined) childrenByParent.set(run.baseRunId, [run]);
+    else list.push(run);
+    adjacency.push({ parentRunId: run.baseRunId, child: run });
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort((left, right) => {
+      const time = left.createdAt.localeCompare(right.createdAt);
+      return time !== 0 ? time : left.id.localeCompare(right.id);
+    });
+  }
+
+  const ordered: ChainRunLite[] = [];
+  const seen = new Set<string>();
+  const queue = [root];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (seen.has(current.id)) continue;
+    seen.add(current.id);
+    ordered.push(current);
+    for (const child of childrenByParent.get(current.id) ?? []) queue.push(child);
+  }
+  const chainRunIds = ordered.map((run) => run.id);
+  return {
+    rootRunId: root.id,
+    latestRunId: chainRunIds.length === 0 ? root.id : chainRunIds[chainRunIds.length - 1]!,
+    chainRunIds,
+    chainRuns: ordered,
+    adjacency,
+  };
+}
+
+function deriveNodeViews(params: {
+  deps: Dependencies;
+  runId: string;
+  graph: GraphIR;
+  events: readonly CanvasStreamEvent[];
+  approvalRows: readonly { nodeId: string; attempt: number; itemKey?: string }[];
+  artifactRows: readonly Record<string, unknown>[];
+  sandboxRows: readonly Record<string, unknown>[];
+  storedStatus: string;
+}): {
+  nodeViews: Array<Record<string, unknown>>;
+  stepViews: Array<Record<string, unknown>>;
+  stateByNode: Map<string, string>;
+  status: ReturnType<typeof deriveRunStatus>;
+} {
+  const { deps, runId, graph, events, approvalRows, artifactRows, sandboxRows } = params;
+  const entryIds = entryArtifactIdSet(graph);
+  const artifactNodeIds = new Set(
+    artifactRows
+      .filter((row) => row['invalidated'] !== true && typeof row['nodeId'] === 'string')
+      .map((row) => row['nodeId'] as string),
+  );
+  const producersByArtifact = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    if (edge.direction !== 'step_to_artifact' || edge.kind !== 'data') continue;
+    const list = producersByArtifact.get(edge.target);
+    if (list === undefined) producersByArtifact.set(edge.target, [edge.source]);
+    else list.push(edge.source);
+  }
+
+  const artifactStateById = new Map<string, string>();
+  for (const node of graph.nodes) {
+    if (!isArtifactNode(node)) continue;
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
+    const producerNodeIds = producersByArtifact.get(node.id);
+    artifactStateById.set(
+      node.id,
+      deriveArtifactNodeState({
+        events,
+        nodeId: node.id,
+        awaiting,
+        answered,
+        hasRecordedArtifact: artifactNodeIds.has(node.id),
+        isEntry: entryIds.has(node.id),
+        approvals: approvalRows,
+        ...(producerNodeIds === undefined ? {} : { producerNodeIds }),
+      }),
+    );
+  }
+
+  const stateByNode = new Map<string, string>();
+  for (const node of graph.nodes) {
+    const { awaiting, answered } = checkpointStatus(events, approvalRows, node.id);
+    const ownEvents = events.filter((event) => event.nodeId === node.id);
+    if (!isArtifactNode(node) && !hasOwnTerminalEvent(events, node.id)) {
+      const producedStates = graph.edges
+        .filter(
+          (edge) =>
+            edge.source === node.id &&
+            edge.direction === 'step_to_artifact' &&
+            edge.kind === 'data',
+        )
+        .map((edge) => artifactStateById.get(edge.target))
+        .filter((value): value is string => value !== undefined);
+      if (producedStates.length > 0) {
+        stateByNode.set(node.id, stateFromProducedArtifacts(producedStates, ownEvents));
+        continue;
+      }
+    }
+    if (isArtifactNode(node)) {
+      stateByNode.set(node.id, artifactStateById.get(node.id) ?? 'queued');
+      continue;
+    }
+    stateByNode.set(
+      node.id,
+      stateFromEvents(events, node.id, awaiting, answered, artifactNodeIds.has(node.id)),
+    );
+  }
+
+  const states = graph.nodes.map((node) => stateByNode.get(node.id) ?? 'queued');
+  const status = deriveRunStatus(params.storedStatus, states);
+
+  const pendingWaits = effectiveCheckpointWaits(events, approvalRows, {
+    terminalRun: status === 'succeeded' || status === 'failed' || status === 'aborted',
+  });
+
+  const sandboxByNode = new Map<string, Record<string, unknown>[]>();
+  for (const row of sandboxRows) {
+    const nodeId = typeof row['nodeId'] === 'string' ? row['nodeId'] : '';
+    if (nodeId === '') continue;
+    const list = sandboxByNode.get(nodeId);
+    if (list === undefined) sandboxByNode.set(nodeId, [row]);
+    else list.push(row);
+  }
+
+  const scrubText = (text: string): string => scrubAnyRunText(scrubRunText(runId, text));
+
+  const nodeViews = graph.nodes.map((node) => {
+    const nodeEvents = events.filter((event) => event.nodeId === node.id);
+    const nodeSandbox = sandboxByNode.get(node.id) ?? [];
+    const attempts = [
+      1,
+      ...nodeEvents.map((event) => event.attempt ?? 1),
+      ...nodeSandbox
+        .map((row) => (typeof row['attempt'] === 'number' ? row['attempt'] : 1))
+        .filter((attempt) => Number.isFinite(attempt)),
+    ];
+    const attempt = Math.max(...attempts);
+    const rawError =
+      failureReasonFromEvents(events, node.id) ??
+      [...nodeSandbox]
+        .reverse()
+        .map((row) => (typeof row['error'] === 'string' ? row['error'] : undefined))
+        .find((value) => value !== undefined && value !== '');
+    const logs = nodeSandbox
+      .map((row) => (typeof row['logs'] === 'string' ? row['logs'] : ''))
+      .filter((text) => text !== '')
+      .join('\n');
+    const pendingHere = pendingWaits.filter((wait) => wait.nodeId === node.id);
+    const waiting = pendingHere.length > 0;
+    const view: Record<string, unknown> = {
+      nodeId: node.id,
+      nodeType: node.nodeType,
+      label: node.label,
+      state: stateByNode.get(node.id) ?? 'queued',
+      attempt,
+      ...(rawError === undefined || rawError === '' ? {} : { error: scrubText(rawError) }),
+      ...(logs === '' ? {} : { logs: scrubText(logs) }),
+      ...(waiting
+        ? {
+            awaitingApproval: {
+              attempt: pendingHere[0]!.attempt,
+              branchCandidates: [],
+            },
+            pendingCheckpointKind: (() => {
+              const mark = pendingHere[0]!;
+              const waitEvent = events.find(
+                (candidate) =>
+                  candidate.seq === mark.seq &&
+                  candidate.nodeId === mark.nodeId &&
+                  (candidate.attempt ?? 1) === mark.attempt,
+              );
+              const kind = waitEvent?.payload?.['checkpointKind'];
+              return typeof kind === 'string' ? kind : mark.checkpointKind;
+            })(),
+          }
+        : {}),
+    };
+    return view;
+  });
+
+  const stepViews = nodeViews.filter((node) => node['nodeType'] === 'step');
+  return { nodeViews, stepViews, stateByNode, status };
+}
+
+interface PendingCheckpointView extends Record<string, unknown> {
+  runId: string;
+  nodeId: string;
+  attempt: number;
+}
+
+function buildPendingCheckpoints(params: {
+  runId: string;
+  graph: GraphIR;
+  events: readonly CanvasStreamEvent[];
+  approvalRows: readonly { nodeId: string; attempt: number; itemKey?: string; decision?: string }[];
+  terminalRun: boolean;
+}): PendingCheckpointView[] {
+  const { runId, graph, events, approvalRows, terminalRun } = params;
+  const waits = effectiveCheckpointWaits(events, approvalRows, { terminalRun });
+  const scrubText = (text: string): string => scrubAnyRunText(scrubRunText(runId, text));
+  const out: PendingCheckpointView[] = [];
+  for (const wait of waits) {
+    const event = events.find(
+      (candidate) =>
+        candidate.seq === wait.seq &&
+        candidate.nodeId === wait.nodeId &&
+        (candidate.attempt ?? 1) === wait.attempt,
+    );
+    const payload = scrubRunValue(runId, (event?.payload ?? {}) as Record<string, unknown>);
+    const label = graph.nodes.find((node) => node.id === wait.nodeId)?.label;
+    const checkpointKind =
+      typeof payload['checkpointKind'] === 'string'
+        ? scrubText(payload['checkpointKind'])
+        : wait.checkpointKind;
+    const checkpointId =
+      typeof payload['checkpointId'] === 'string'
+        ? scrubText(payload['checkpointId'])
+        : wait.checkpointId;
+    const reasonRaw =
+      payload['reason'] ?? payload['stallReason'] ?? payload['message'] ?? payload['hint'];
+    const reason = typeof reasonRaw === 'string' ? scrubText(reasonRaw) : undefined;
+    const view: PendingCheckpointView = {
+      runId,
+      nodeId: wait.nodeId,
+      attempt: wait.attempt,
+      ...(wait.itemKey === undefined ? {} : { itemKey: wait.itemKey }),
+      artifactNodeId: wait.nodeId,
+      ...(checkpointKind === undefined ? {} : { checkpointKind }),
+      ...(checkpointId === undefined ? {} : { checkpointId }),
+      ...(label === undefined ? {} : { stepLabel: label }),
+      ...(reason === undefined ? {} : { reason }),
+    };
+    for (const key of [
+      'hint',
+      'browserSessionId',
+      'profileKey',
+      'loginUrl',
+      'currentUrl',
+      'profileDisplayName',
+      'siteDomain',
+      'origin',
+      'host',
+      'protocol',
+      'action',
+      'targetSite',
+      'intent',
+      'elementSummary',
+      'waitTimeoutSec',
+      'deadlineAt',
+    ] as const) {
+      const value = payload[key];
+      if (typeof value === 'string') view[key] = scrubText(value);
+      else if (typeof value === 'number' || typeof value === 'boolean') view[key] = value;
+    }
+    out.push(view);
+  }
+  return out;
+}
+
+async function buildRunResponse(
+  deps: Dependencies,
+  channel: MigrationChannel,
+  runId: string,
+): Promise<
+  | { ok: false; status: ErrorStatus; code: string; message: string }
+  | { ok: true; view: Record<string, unknown> }
+> {
+  const workspaceId = deps.config.workspaceId;
+  const runRows = await safeRows<Record<string, unknown>>(
+    deps.db
+      .select()
+      .from(runs)
+      .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
+      .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
+  );
+  const row = runRows[0];
+  if (row === undefined) {
+    return { ok: false, status: 404, code: 'not_found', message: '运行不存在' };
+  }
+  const graphId = typeof row['graphId'] === 'string' ? row['graphId'] : '';
+  if (!channel.allowsGraph(graphId)) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'scope_forbidden',
+      message: '该运行所在工作流超出当前迁移通道作用域',
+    };
+  }
+
+  const graphRaw = row['graphSnapshot'];
+  const graph: GraphIR = isPlainRecord(graphRaw)
+    ? (graphRaw as unknown as GraphIR)
+    : { graphId, version: 1, nodes: [], edges: [], blackboardSchemaVersion: 1 };
+  const storedStatus = typeof row['status'] === 'string' ? row['status'] : 'queued';
+
+  const [rawEvents, rawApprovals, rawSandbox, rawArtifacts] = await Promise.all([
+    deps.eventBus.replayAfterSeq(runId, 0).catch(() => [] as CanvasStreamEvent[]),
+    safeRows<Record<string, unknown>>(
+      deps.db
+        .select()
+        .from(approvals)
+        .where(eq(approvals.runId, runId)) as unknown as PromiseLike<Record<string, unknown>[]>,
+    ),
+    safeRows<Record<string, unknown>>(
+      deps.db
+        .select()
+        .from(sandboxResults)
+        .where(eq(sandboxResults.runId, runId)) as unknown as PromiseLike<Record<string, unknown>[]>,
+    ),
+    safeRows<Record<string, unknown>>(
+      deps.db
+        .select()
+        .from(artifactsTable)
+        .where(eq(artifactsTable.runId, runId)) as unknown as PromiseLike<
+        Record<string, unknown>[]
+      >,
+    ),
+  ]);
+  const events = [...rawEvents].sort((left, right) => left.seq - right.seq);
+  const approvalRows = rawApprovals.map((entry) => ({
+    nodeId: typeof entry['nodeId'] === 'string' ? entry['nodeId'] : '',
+    attempt: typeof entry['attempt'] === 'number' ? entry['attempt'] : 1,
+    itemKey: typeof entry['itemKey'] === 'string' ? entry['itemKey'] : '',
+    ...(typeof entry['decision'] === 'string' ? { decision: entry['decision'] } : {}),
+  }));
+
+  const derived = deriveNodeViews({
+    deps,
+    runId,
+    graph,
+    events,
+    approvalRows,
+    artifactRows: rawArtifacts,
+    sandboxRows: rawSandbox,
+    storedStatus,
+  });
+
+  const target: ChainRunLite = {
+    id: runId,
+    graphId,
+    baseRunId:
+      typeof row['baseRunId'] === 'string' && row['baseRunId'] !== ''
+        ? row['baseRunId']
+        : null,
+    status: derived.status,
+    createdAt: isoDate(row['createdAt']),
+  };
+  const chain = await loadChain(deps, target);
+  for (const edge of chain.adjacency) {
+    channel.trackChainRun(edge.parentRunId, edge.child.id, edge.child.status, edge.child.graphId);
+  }
+  channel.observeRunStatus(runId, derived.status);
+
+  const scrubText = (text: string): string => scrubAnyRunText(scrubRunText(runId, text));
+  const traceEvents = events.map((event) => ({
+    seq: event.seq,
+    nodeId: event.nodeId,
+    attempt: event.attempt,
+    ...(event.itemKey === undefined || event.itemKey === '' ? {} : { itemKey: event.itemKey }),
+    kind: event.kind,
+    ts: event.ts,
+    payload: scrubRunValue(runId, event.payload ?? {}),
+  }));
+
+  const artifacts = rawArtifacts.map((artifact) => ({
+    artifactId: typeof artifact['id'] === 'string' ? artifact['id'] : '',
+    nodeId: typeof artifact['nodeId'] === 'string' ? artifact['nodeId'] : '',
+    attempt: typeof artifact['attempt'] === 'number' ? artifact['attempt'] : 1,
+    type: typeof artifact['type'] === 'string' ? artifact['type'] : 'unknown',
+    summary:
+      typeof artifact['summary'] === 'string' ? scrubText(artifact['summary']) : '',
+    sizeBytes: typeof artifact['sizeBytes'] === 'number' ? artifact['sizeBytes'] : 0,
+    origin: typeof artifact['origin'] === 'string' ? artifact['origin'] : 'run',
+    ...(typeof artifact['itemKey'] === 'string' && artifact['itemKey'] !== ''
+      ? { itemKey: artifact['itemKey'] }
+      : {}),
+    partial: artifact['partial'] === true,
+    invalidated: artifact['invalidated'] === true,
+  }));
+
+  const pendingCheckpoints = buildPendingCheckpoints({
+    runId,
+    graph,
+    events,
+    approvalRows,
+    terminalRun:
+      derived.status === 'succeeded' ||
+      derived.status === 'failed' ||
+      derived.status === 'aborted',
+  });
+
+  const failedErrors = graph.nodes
+    .map((node) => failureReasonFromEvents(events, node.id))
+    .filter((value): value is string => value !== undefined && value !== '');
+  const sandboxErrors = rawSandbox
+    .map((entry) => (typeof entry['error'] === 'string' ? entry['error'] : ''))
+    .filter((value) => value !== '');
+  const errorCandidate =
+    derived.status === 'failed' || derived.status === 'aborted'
+      ? (failedErrors.at(-1) ?? sandboxErrors.at(-1))
+      : undefined;
+
+  const view: Record<string, unknown> = {
+    runId,
+    graphId,
+    status: derived.status,
+    storedStatus,
+    createdAt: isoDate(row['createdAt']),
+    updatedAt: isoDate(row['updatedAt']),
+    ...(target.baseRunId === null ? {} : { baseRunId: target.baseRunId }),
+    nodes: derived.nodeViews,
+    steps: derived.stepViews,
+    artifacts,
+    pendingCheckpoints,
+    pendingApprovals: pendingCheckpoints,
+    checkpoints: pendingCheckpoints,
+    chain: {
+      rootRunId: chain.rootRunId,
+      latestRunId: chain.latestRunId,
+      chainRunIds: chain.chainRunIds,
+    },
+    rootRunId: chain.rootRunId,
+    latestRunId: chain.latestRunId,
+    chainRunIds: chain.chainRunIds,
+    trace: traceEvents,
+    events: traceEvents,
+    ...(errorCandidate === undefined ? {} : { error: scrubText(errorCandidate) }),
+  };
+  return { ok: true, view };
+}
+
+/* ------------------------------------------- Router ------------------------------------------- */
+
+export function createMigrationRoutes(
+  deps: Dependencies,
+  channel: MigrationChannel,
+  options: MigrationRoutesOptions,
+): Hono {
+  const api = new Hono();
+  const workspaceId = deps.config.workspaceId;
+  const expectedPort = (): number | null => {
+    const port = options.getPort();
+    return typeof port === 'number' && Number.isInteger(port) && port > 0 ? port : null;
+  };
+
+  api.use('*', async (c, next) => {
+    if (!channel.enabled) {
+      return jsonError(c, 401, 'unauthorized', '迁移通道未启用或已关闭，请重新启动通道并获取新令牌');
+    }
+    const queryToken = c.req.query('token');
+    let urlHasToken = false;
+    try {
+      urlHasToken = new URL(c.req.url).searchParams.has('token');
+    } catch {
+      urlHasToken = false;
+    }
+    if (queryToken !== undefined || urlHasToken) {
+      return jsonError(c, 401, 'unauthorized', '不接受 ?token= 查询参数，请使用 Authorization: Bearer 请求头');
+    }
+    const port = expectedPort();
+    if (port === null) {
+      return jsonError(c, 403, 'forbidden_host', '迁移通道尚未绑定本机端口');
+    }
+    const expectedHost = `127.0.0.1:${String(port)}`;
+    let urlHost = '';
+    try {
+      urlHost = new URL(c.req.url).host;
+    } catch {
+      urlHost = '';
+    }
+    const hostHeader = c.req.header('host') ?? urlHost;
+    if (hostHeader.trim() !== expectedHost) {
+      return jsonError(c, 403, 'forbidden_host', `Host 必须是精确的 ${expectedHost}`);
+    }
+    const origin = c.req.header('origin');
+    const expectedOrigin = `http://${expectedHost}`;
+    if (origin !== undefined && origin !== '' && origin !== expectedOrigin) {
+      return jsonError(c, 403, 'forbidden_origin', `Origin 必须是同源的 ${expectedOrigin}`);
+    }
+    const authorization = c.req.header('authorization');
+    const match = authorization === undefined ? null : /^Bearer\s+(\S+)$/iu.exec(authorization.trim());
+    if (match === null || !channel.verifyToken(match[1])) {
+      return jsonError(c, 401, 'unauthorized', '缺少或无效的 Authorization: Bearer 迁移令牌');
+    }
+    await next();
+    return;
+  });
+
+  const baseUrl = (): string => `http://127.0.0.1:${String(expectedPort() ?? 0)}`;
+
+  api.get('/guide', (c) => {
+    const port = expectedPort();
+    if (port === null) {
+      return jsonError(c, 503, 'not_ready', '迁移通道尚未绑定本机端口');
+    }
+    const status = channel.getStatus();
+    c.header('Cache-Control', 'no-store');
+    return c.json(
+      buildMigrationGuideResponse({
+        port,
+        baseUrl: baseUrl(),
+        scope: status.scope,
+      }),
+    );
+  });
+
+  api.get('/models', async (c) => {
+    const catalog = deps.catalog;
+    if (catalog === undefined) {
+      return c.json({ models: [], providers: [], defaults: null, catalogAvailable: false });
+    }
+    try {
+      const listModels =
+        typeof catalog.listModels === 'function'
+          ? catalog.listModels().catch(() => [] as ModelView[])
+          : Promise.resolve([] as ModelView[]);
+      const listProviders =
+        typeof catalog.listProviders === 'function'
+          ? catalog.listProviders().catch(() => [] as ProviderView[])
+          : Promise.resolve([] as ProviderView[]);
+      const readDefaults =
+        typeof catalog.readDefaults === 'function'
+          ? catalog.readDefaults().catch(() => null)
+          : Promise.resolve(null);
+      const [models, providers, defaults] = await Promise.all([
+        listModels,
+        listProviders,
+        readDefaults,
+      ]);
+      const readiness: ModelReadiness[] =
+        typeof catalog.ready === 'function'
+          ? await catalog.ready(models.map((model) => model.id)).catch(() => [])
+          : [];
+      const readinessById = new Map(readiness.map((entry) => [entry.ref, entry]));
+      return c.json({
+        models: models.map((model) => ({
+          ...stripCredentialFields(model),
+          readiness: readinessById.get(model.id),
+        })),
+        providers: providers.map((provider) => stripCredentialFields(provider)),
+        defaults: stripCredentialFields(defaults),
+        catalogAvailable: true,
+      });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取模型目录失败');
+    }
+  });
+
+  api.get('/skills', async (c) => {
+    const skills = await listSkills(deps.config.skillsRoot);
+    return c.json({ skills, items: skills });
+  });
+
+  api.get('/skills/:skillId', async (c) => {
+    const skillId = c.req.param('skillId');
+    if (skillId === '' || skillId.includes('/') || skillId.includes('\\') || skillId === '..') {
+      return jsonError(c, 400, 'invalid_request', '技能 ID 不合法');
+    }
+    try {
+      const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId));
+      let scripts: Record<string, string> = {};
+      try {
+        const scriptDir = join(deps.config.skillsRoot, skillId, 'scripts');
+        const entries = await readdir(scriptDir);
+        for (const entry of entries) {
+          if (!entry.endsWith('.mjs') && !entry.endsWith('.js')) continue;
+          const content = await readFile(join(scriptDir, entry), 'utf8');
+          scripts[entry] = content;
+        }
+      } catch {
+        scripts = {};
+      }
+      return c.json({
+        uri: `skill://${skillId}`,
+        name: manifest.frontmatter.name,
+        description: manifest.frontmatter.description,
+        body: manifest.body.trim(),
+        frontmatter: manifest.frontmatter as unknown as Record<string, unknown>,
+        allowedTools: manifest.frontmatter.allowedTools,
+        scripts,
+      });
+    } catch {
+      return jsonError(c, 404, 'not_found', '技能不存在');
+    }
+  });
+
+  api.get('/environment-variables', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const store = deps.environment;
+    if (store === undefined) {
+      return c.json({ variables: [], environmentVariables: [] });
+    }
+    try {
+      const rows = await store.list();
+      const summaries = summarizeEnvironmentVariables(rows);
+      return c.json({ variables: summaries, environmentVariables: summaries });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取环境变量元数据失败');
+    }
+  });
+
+  api.get('/browser/accounts', async (c) => {
+    const port = deps.browserAccount;
+    if (port === undefined) {
+      return c.json({ accounts: [], browserAccounts: [] });
+    }
+    try {
+      const accounts = await port.list();
+      const summaries = summarizeBrowserAccounts(accounts);
+      return c.json({ accounts: summaries, browserAccounts: summaries });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取浏览器账号元数据失败');
+    }
+  });
+
+  api.get('/mcp/servers', async (c) => {
+    const store = deps.mcpServerStore;
+    if (store === undefined) return c.json({ servers: [] });
+    try {
+      const records = await store.list(workspaceId);
+      return c.json({
+        servers: records.map((record) => ({
+          id: record.id,
+          name: record.name,
+          ...(record.description === undefined ? {} : { description: record.description }),
+          scope: record.scope,
+          enabled: record.enabled,
+          version: record.version,
+          transport: record.config.transport,
+          credentialRefCount: record.credentialRefs?.length ?? 0,
+          ...(record.updatedAt === undefined ? {} : { updatedAt: record.updatedAt }),
+        })),
+      });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取 MCP 服务器摘要失败');
+    }
+  });
+
+  api.get('/mcp/servers/:id/tools', async (c) => {
+    const id = c.req.param('id');
+    const store = deps.mcpServerStore;
+    const catalog = deps.mcpCatalog;
+    if (store === undefined) return jsonError(c, 404, 'not_found', 'MCP 服务器不存在');
+    const record = await store.describe(workspaceId, id).catch(() => null);
+    if (record === null) return jsonError(c, 404, 'not_found', 'MCP 服务器不存在');
+    if (catalog === undefined) return c.json({ serverId: id, tools: [] });
+    try {
+      const tools = await catalog.listTools(workspaceId, id);
+      return c.json({ serverId: id, tools });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取 MCP 工具摘要失败');
+    }
+  });
+
+  api.get('/workflows', async (c) => {
+    try {
+      const rows = await deps.workflows.list(workspaceId);
+      const scoped = rows.filter((row) => channel.allowsGraph(row.graphId));
+      const summaries = await Promise.all(
+        scoped.map(async (row) => {
+          let stepCount = 0;
+          try {
+            const draft = await deps.workbench.load(workspaceId, row.graphId);
+            if (draft !== null) stepCount = stepCountOf(draft.graph);
+          } catch {
+            stepCount = 0;
+          }
+          channel.rememberWorkflow({
+            graphId: row.graphId,
+            title: row.name,
+            stepCount,
+          });
+          return {
+            graphId: row.graphId,
+            name: row.name,
+            title: row.name,
+            nodeCount: row.nodeCount,
+            stepCount,
+            createdAt: row.createdAt.toISOString(),
+            updatedAt: row.updatedAt.toISOString(),
+          };
+        }),
+      );
+      return c.json({ workflows: summaries });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '读取迁移工作流失败');
+    }
+  });
+
+  api.post('/workflows', async (c) => {
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const rawName = body['name'] ?? body['title'];
+    let name = '迁移工作流';
+    if (rawName !== undefined) {
+      if (typeof rawName !== 'string' || rawName.trim() === '') {
+        return jsonError(c, 400, 'invalid_request', 'name 必须是非空字符串');
+      }
+      name = rawName.trim();
+    }
+    const graphId = randomUUID();
+    const graph = emptyGraph(graphId);
+    const blackboard = emptyBlackboard();
+    try {
+      await deps.workflows.create({ workspaceId, graphId, name });
+      await deps.workbench.save({
+        workspaceId,
+        graphId,
+        graph,
+        blackboard,
+        positions: {},
+      });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '创建工作流失败');
+    }
+    const workflow = channel.recordWorkflowCreated({ graphId, title: name, stepCount: 0 });
+    const now = new Date().toISOString();
+    const summary: WorkflowSummary = {
+      graphId,
+      name,
+      createdAt: now,
+      updatedAt: now,
+      nodeCount: 0,
+    };
+    return c.json(
+      {
+        graphId,
+        name,
+        title: name,
+        workflow: summary,
+        status: { ...workflow },
+      },
+      201,
+    );
+  });
+
+  api.get('/workbench', async (c) => {
+    const graphId = (c.req.query('graphId') ?? '').trim();
+    if (graphId === '') {
+      return jsonError(c, 400, 'invalid_request', '必须提供 graphId 查询参数');
+    }
+    if (!channel.allowsGraph(graphId)) {
+      return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
+    }
+    const draft = await deps.workbench.load(workspaceId, graphId).catch(() => null);
+    if (draft === null) {
+      return jsonError(c, 404, 'not_found', '工作流草稿不存在');
+    }
+    let blackboard = draft.blackboard;
+    try {
+      blackboard = await reconcileSecretFilled(deps, normalizeBlackboard(draft.blackboard));
+    } catch {
+      blackboard = draft.blackboard;
+    }
+    const canUndo =
+      typeof deps.workbench.canUndo === 'function'
+        ? await deps.workbench.canUndo(workspaceId, graphId).catch(() => false)
+        : false;
+    const canRedo =
+      typeof deps.workbench.canRedo === 'function'
+        ? await deps.workbench.canRedo(workspaceId, graphId).catch(() => false)
+        : false;
+    return c.json({
+      graphId,
+      graph: draft.graph,
+      blackboard,
+      positions: draft.positions,
+      revision: draft.revision,
+      canUndo,
+      canRedo,
+    });
+  });
+
+  api.post('/workbench/mutations', async (c) => {
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    let graphId: string | undefined;
+    if (body['graphId'] !== undefined) {
+      if (typeof body['graphId'] !== 'string' || body['graphId'].trim() === '') {
+        return jsonError(c, 400, 'invalid_request', 'graphId 必须是非空字符串');
+      }
+      graphId = body['graphId'].trim();
+    } else {
+      const latest = await deps.workflows.latest(workspaceId).catch(() => null);
+      if (latest === null) return jsonError(c, 404, 'not_found', '工作流草稿不存在');
+      graphId = latest.graphId;
+    }
+    if (!channel.allowsGraph(graphId)) {
+      return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
+    }
+    const mutations = body['mutations'];
+    if (!Array.isArray(mutations)) {
+      return jsonError(c, 400, 'invalid_request', 'mutations 必须是数组');
+    }
+    const baseRevision = body['baseRevision'];
+    if (typeof baseRevision !== 'number' || !Number.isInteger(baseRevision) || baseRevision < 0) {
+      return jsonError(c, 400, 'invalid_request', 'baseRevision 必须是非负整数');
+    }
+    const dryRun = body['dryRun'] === true;
+    const label = typeof body['label'] === 'string' ? body['label'] : undefined;
+    const changeSummary =
+      typeof body['changeSummary'] === 'string' ? body['changeSummary'] : undefined;
+    const scriptsPatches = Array.isArray(body['scriptsPatches'])
+      ? (body['scriptsPatches'] as Parameters<typeof mutateDraft>[1]['scriptsPatches'])
+      : undefined;
+    try {
+      const result = await mutateDraft(deps, {
+        mutations: mutations as GraphMutation[],
+        baseRevision,
+        dryRun,
+        ...(label === undefined ? {} : { label }),
+        graphId,
+        origin: 'agent',
+        ...(scriptsPatches === undefined ? {} : { scriptsPatches }),
+        ...(changeSummary === undefined ? {} : { changeSummary }),
+      });
+      if (!dryRun) {
+        const workflow = await deps.workflows.get(workspaceId, graphId).catch(() => null);
+        channel.recordDraftUpdated({
+          graphId,
+          title: workflow?.name ?? '迁移工作流',
+          stepCount: stepCountOf(result.graph),
+        });
+      }
+      return c.json(result);
+    } catch (error) {
+      if (error instanceof RevisionConflict) {
+        return jsonError(
+          c,
+          409,
+          error.reason === 'revision_conflict' ? 'version_conflict' : error.reason,
+          '草稿版本已变化，请先重新读取再提交',
+          { revision: error.revision, currentRevision: error.revision },
+        );
+      }
+      if (error instanceof DraftMissing) {
+        return jsonError(c, 404, 'not_found', '工作流草稿不存在');
+      }
+      if (error instanceof SkillEvolutionGateError) {
+        return jsonError(c, 400, 'script_gate_failed', error.message, {
+          failures: error.failures,
+        });
+      }
+      return jsonError(
+        c,
+        400,
+        'invalid_request',
+        error instanceof Error ? error.message : '草稿修改被拒绝',
+      );
+    }
+  });
+
+  api.post('/workflows/import', async (c) => {
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const graphShapeError = validateImportedGraphShape(body['export']);
+    if (graphShapeError !== null) {
+      return jsonError(c, 400, 'invalid_request', `导入的工作流结构不合法：${graphShapeError}`);
+    }
+    const models: ModelView[] =
+      deps.catalog !== undefined && typeof deps.catalog.listModels === 'function'
+        ? await deps.catalog.listModels().catch(() => [] as ModelView[])
+        : [];
+    const providers: ProviderView[] =
+      deps.catalog !== undefined && typeof deps.catalog.listProviders === 'function'
+        ? await deps.catalog.listProviders().catch(() => [] as ProviderView[])
+        : [];
+
+    let plan: ReturnType<typeof planWorkflowImport>;
+    try {
+      plan = planWorkflowImport({
+        rawExport: body['export'],
+        remap: body['remap'],
+        models,
+        providers,
+      });
+    } catch (error) {
+      if (error instanceof WorkflowImportError) {
+        return jsonError(
+          c,
+          error.status as ErrorStatus,
+          error.code ?? 'invalid_format',
+          error.message,
+        );
+      }
+      throw error;
+    }
+
+    const rawExport = body['export'];
+    if (isPlainRecord(rawExport) && rawExport['blackboard'] !== undefined) {
+      const blackboardValidation = validateBlackboardForStore(rawExport['blackboard']);
+      if (!blackboardValidation.ok) {
+        return jsonError(c, 400, 'invalid_request', blackboardValidation.error);
+      }
+    }
+    const graphIssues = validateGraph(plan.graph);
+    if (graphIssues.length > 0) {
+      return jsonError(
+        c,
+        400,
+        'invalid_request',
+        `导入的工作流结构不合法：${graphIssues.map((issue) => issue.message).join('；')}`,
+        { issues: graphIssues },
+      );
+    }
+    const diagnostics: TypeDiagnostic[] = validateTypes(plan.graph);
+    const forbidden = findForbiddenAgentPayload(plan.graph, { actionIntent: false });
+    if (forbidden !== null) {
+      return jsonError(c, 400, 'invalid_request', forbidden.reason, {
+        field: forbidden.field,
+      });
+    }
+    const credentialField =
+      findHardcodedCredentialField(plan.graph) ??
+      findHardcodedCredentialField(plan.blackboard.entries);
+    if (credentialField !== null) {
+      return jsonError(
+        c,
+        400,
+        'invalid_request',
+        `导入的工作流包含硬编码凭据字段（${credentialField}），请改用环境变量或共享密钥`,
+      );
+    }
+    const stepNodes = plan.graph.nodes.filter(
+      (node): node is StepNode => node.nodeType === 'step',
+    );
+    for (const node of stepNodes) {
+      const configError = validateStepConfigForAgent(node.config);
+      if (configError !== null) return jsonError(c, 400, 'invalid_request', configError);
+      const config = isPlainRecord(node.config) ? node.config : {};
+      const boundKey = config['browserProfileKey'];
+      if (typeof boundKey === 'string' && boundKey.trim().startsWith('device.')) {
+        return jsonError(
+          c,
+          400,
+          'invalid_request',
+          `设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤（节点 ${node.id} 绑定 ${boundKey.trim()}）`,
+        );
+      }
+    }
+    const scriptGateMutations = stepNodes.map(
+      (node) => ({ kind: 'addStep', node }) as GraphMutation,
+    );
+    try {
+      await assertScriptsPassStaticGates(plan.graph, scriptGateMutations);
+    } catch (error) {
+      if (error instanceof SkillEvolutionGateError) {
+        return jsonError(c, 400, 'script_gate_failed', `导入的工作流包含不合规脚本：${error.message}`, {
+          failures: error.failures,
+        });
+      }
+      throw error;
+    }
+    const stepConfigMutations = stepNodes.map(
+      (node) =>
+        ({
+          kind: 'updateStep',
+          nodeId: node.id,
+          patch: { config: node.config ?? {} },
+        }) as unknown as GraphMutation,
+    );
+    const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
+    const envKindError = validateEnvBindingKinds(stepConfigMutations, environment);
+    if (envKindError !== null) return jsonError(c, 400, 'invalid_request', envKindError);
+    if (accounts !== undefined) {
+      const skills = await listSkills(deps.config.skillsRoot);
+      const violations = validateProposalAccountBindings({
+        graph: plan.graph,
+        mutations: stepConfigMutations,
+        accounts,
+        skills,
+      });
+      if (violations.length > 0) {
+        return jsonError(
+          c,
+          400,
+          'invalid_request',
+          `浏览器步骤需要先指定要使用的网站账号：${violations
+            .map((violation) => violation.error)
+            .join('；')}`,
+          { violations },
+        );
+      }
+    }
+    const secretRefError = await verifyImportedSecretRefs(deps, plan.blackboard);
+    if (secretRefError !== null) return jsonError(c, 400, 'invalid_request', secretRefError);
+
+    const graphId = randomUUID();
+    if (body['dryRun'] === true) {
+      const preview: ImportWorkflowResult & { diagnostics: TypeDiagnostic[] } = {
+        graphId,
+        name: plan.name,
+        matched: plan.matched,
+        unmapped: plan.unmapped,
+        dryRun: true,
+        diagnostics,
+      };
+      return c.json(preview, 200);
+    }
+    const graph: GraphIR = { ...plan.graph, graphId };
+    try {
+      await deps.workflows.create({ workspaceId, graphId, name: plan.name });
+      await deps.workbench.save({
+        workspaceId,
+        graphId,
+        graph,
+        blackboard: plan.blackboard,
+        positions: plan.positions,
+      });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '导入工作流保存失败');
+    }
+    channel.recordWorkflowCreated({
+      graphId,
+      title: plan.name,
+      stepCount: stepNodes.length,
+    });
+    const response: ImportWorkflowResult & { diagnostics: TypeDiagnostic[] } = {
+      graphId,
+      name: plan.name,
+      matched: plan.matched,
+      unmapped: plan.unmapped,
+      diagnostics,
+    };
+    return c.json(response, 201);
+  });
+
+  const secretErrorResponse = (c: Context, error: unknown): Response => {
+    c.header('Cache-Control', 'no-store');
+    if (error instanceof SecretBlindImportError) {
+      return c.json(
+        {
+          code: error.code,
+          targetKey: error.targetKey,
+          ...(error.lineNumber === undefined ? {} : { lineNumber: error.lineNumber }),
+          message: error.message,
+          hint: error.message,
+          error: error.code,
+          detail: {
+            code: error.code,
+            targetKey: error.targetKey,
+            ...(error.lineNumber === undefined ? {} : { lineNumber: error.lineNumber }),
+            message: error.message,
+          },
+        },
+        error.statusCode as ErrorStatus,
+      );
+    }
+    return jsonError(c, 500, 'internal_error', '盲导入失败');
+  };
+
+  api.post('/secrets/import-file', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    if (deps.environment === undefined) {
+      return secretErrorResponse(
+        c,
+        new SecretBlindImportError('environment_unavailable', ''),
+      );
+    }
+    const filePath = stringField(body, 'filePath');
+    if (!filePath.ok || filePath.value === undefined || filePath.value.trim() === '') {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', ''));
+    }
+    const targetKeyField = stringField(body, 'targetKey');
+    if (!targetKeyField.ok) return secretErrorResponse(c, new SecretBlindImportError('invalid_request', ''));
+    const formatRaw = body['format'];
+    if (formatRaw !== undefined && formatRaw !== 'env' && formatRaw !== 'json') {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+    }
+    const allowOverwrite = booleanField(body, 'allowOverwrite');
+    const expectedVersion = nonNegativeIntField(body, 'expectedVersion');
+    if (!allowOverwrite.ok || !expectedVersion.ok) {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+    }
+    const graphIdField = stringField(body, 'graphId');
+    if (!graphIdField.ok) return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+    if (graphIdField.value !== undefined && !channel.allowsGraph(graphIdField.value)) {
+      return jsonError(c, 403, 'scope_forbidden', 'graphId 超出当前迁移通道作用域');
+    }
+    const mappingRaw = body['mapping'];
+    if (
+      mappingRaw !== undefined &&
+      !Array.isArray(mappingRaw) &&
+      !isPlainRecord(mappingRaw)
+    ) {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+    }
+    let expectedVersions: Record<string, number> | undefined;
+    if (body['expectedVersions'] !== undefined) {
+      if (!isPlainRecord(body['expectedVersions'])) {
+        return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+      }
+      const map: Record<string, number> = {};
+      for (const [key, value] of Object.entries(body['expectedVersions'])) {
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+          return secretErrorResponse(c, new SecretBlindImportError('invalid_request', key));
+        }
+        map[key] = value;
+      }
+      expectedVersions = map;
+    }
+    const description = stringField(body, 'description');
+    if (!description.ok) return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value ?? ''));
+    try {
+      const results = await importSecretsFromFile({
+        environment: deps.environment,
+        filePath: filePath.value,
+        ...(targetKeyField.value === undefined ? {} : { targetKey: targetKeyField.value }),
+        ...(formatRaw === 'env' || formatRaw === 'json' ? { format: formatRaw } : {}),
+        ...(mappingRaw === undefined
+          ? {}
+          : { mapping: mappingRaw as Parameters<typeof importSecretsFromFile>[0]['mapping'] }),
+        ...(allowOverwrite.value === undefined ? {} : { allowOverwrite: allowOverwrite.value }),
+        ...(expectedVersion.value === undefined ? {} : { expectedVersion: expectedVersion.value }),
+        ...(expectedVersions === undefined ? {} : { expectedVersions }),
+        ...(description.value === undefined ? {} : { description: description.value }),
+        dataDir: deps.config.dataDir,
+        actorType: 'agent',
+        actorId: 'migration-channel',
+        ...(graphIdField.value === undefined ? {} : { graphId: graphIdField.value }),
+      });
+      for (const result of results) {
+        channel.recordSecretImported(result.targetKey, graphIdField.value);
+      }
+      return c.json({ results, imported: results, secrets: results, total: results.length });
+    } catch (error) {
+      return secretErrorResponse(c, error);
+    }
+  });
+
+  api.post('/secrets/import-value', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    if (deps.environment === undefined) {
+      return secretErrorResponse(
+        c,
+        new SecretBlindImportError('environment_unavailable', ''),
+      );
+    }
+    const targetKeyField = stringField(body, 'targetKey');
+    if (!targetKeyField.ok || targetKeyField.value === undefined) {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_key', ''));
+    }
+    const valueField = body['value'];
+    const allowOverwrite = booleanField(body, 'allowOverwrite');
+    const expectedVersion = nonNegativeIntField(body, 'expectedVersion');
+    const graphIdField = stringField(body, 'graphId');
+    const description = stringField(body, 'description');
+    if (!allowOverwrite.ok || !expectedVersion.ok || !graphIdField.ok || !description.ok) {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', targetKeyField.value));
+    }
+    if (graphIdField.value !== undefined && !channel.allowsGraph(graphIdField.value)) {
+      return jsonError(c, 403, 'scope_forbidden', 'graphId 超出当前迁移通道作用域');
+    }
+    try {
+      const result = await importSecretValue({
+        environment: deps.environment,
+        targetKey: targetKeyField.value,
+        value: typeof valueField === 'string' ? valueField : (undefined as unknown as string),
+        ...(allowOverwrite.value === undefined ? {} : { allowOverwrite: allowOverwrite.value }),
+        ...(expectedVersion.value === undefined ? {} : { expectedVersion: expectedVersion.value }),
+        ...(description.value === undefined ? {} : { description: description.value }),
+        actorType: 'agent',
+        actorId: 'migration-channel',
+        ...(graphIdField.value === undefined ? {} : { graphId: graphIdField.value }),
+      });
+      channel.recordSecretImported(result.targetKey, graphIdField.value);
+      return c.json(result);
+    } catch (error) {
+      return secretErrorResponse(c, error);
+    }
+  });
+
+  api.post('/secrets/placeholders', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    if (deps.environment === undefined) {
+      return secretErrorResponse(
+        c,
+        new SecretBlindImportError('environment_unavailable', ''),
+      );
+    }
+    const keys = body['keys'];
+    if (!Array.isArray(keys) || keys.some((key) => typeof key !== 'string')) {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', ''));
+    }
+    const kindRaw = body['kind'];
+    if (kindRaw !== undefined && kindRaw !== 'secret' && kindRaw !== 'plain') {
+      return secretErrorResponse(c, new SecretBlindImportError('invalid_request', ''));
+    }
+    const graphIdField = stringField(body, 'graphId');
+    if (!graphIdField.ok) return secretErrorResponse(c, new SecretBlindImportError('invalid_request', ''));
+    if (graphIdField.value !== undefined && !channel.allowsGraph(graphIdField.value)) {
+      return jsonError(c, 403, 'scope_forbidden', 'graphId 超出当前迁移通道作用域');
+    }
+    try {
+      const results = await createSecretPlaceholders({
+        environment: deps.environment,
+        keys: keys as string[],
+        ...(kindRaw === 'secret' || kindRaw === 'plain' ? { kind: kindRaw } : {}),
+        actorType: 'agent',
+        actorId: 'migration-channel',
+        ...(graphIdField.value === undefined ? {} : { graphId: graphIdField.value }),
+      });
+      return c.json({ results, placeholders: results });
+    } catch (error) {
+      return secretErrorResponse(c, error);
+    }
+  });
+
+  api.post('/runs', async (c) => {
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.body;
+    const graphIdRaw = body['graphId'];
+    if (typeof graphIdRaw !== 'string' || graphIdRaw.trim() === '') {
+      return jsonError(c, 400, 'invalid_request', 'graphId 必填');
+    }
+    const graphId = graphIdRaw.trim();
+    if (!channel.allowsGraph(graphId)) {
+      return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
+    }
+    const draft = await deps.workbench.load(workspaceId, graphId).catch(() => null);
+    if (draft === null) {
+      return jsonError(c, 404, 'not_found', '工作流草稿不存在');
+    }
+    const graph = draft.graph;
+
+    // 1) Missing environment bindings: structured 409 before any run row / breaker slot.
+    const environmentRows: EnvironmentVariableMeta[] =
+      deps.environment === undefined
+        ? []
+        : await deps.environment.list().catch(() => [] as EnvironmentVariableMeta[]);
+    const gaps = evaluateMissingEnvBindings({
+      graph,
+      blackboard: draft.blackboard,
+      environment: environmentRows,
+    });
+    if (gaps.length > 0) {
+      const message = `试跑前缺少必需环境变量：${gaps
+        .map((gap) => gap.key)
+        .join('、')}。请通过 GET /api/migration/environment-variables 查看状态，并用 POST /api/migration/secrets/import-file、import-value 或 placeholders 补齐后再试跑。`;
+      return jsonError(c, 409, 'missing_env_bindings', message, { gaps, details: { gaps } });
+    }
+
+    // 2) 3A account preflight.
+    let accountOverrides = body['accountSelections'];
+    if (accountOverrides !== undefined) {
+      if (!isPlainRecord(accountOverrides)) {
+        return jsonError(c, 400, 'invalid_request', 'accountSelections 必须是 { 步骤ID: 账号 } 形式的对象');
+      }
+      if (deps.browserAccount !== undefined) {
+        const accounts = await deps.browserAccount.list().catch(() => []);
+        const selectionError = validateAccountSelections(
+          graph,
+          accounts,
+          accountOverrides,
+          Date.now(),
+        );
+        if (selectionError !== null) {
+          return jsonError(c, 409, 'account_not_ready', selectionError);
+        }
+      }
+    }
+    if (deps.browserAccount !== undefined) {
+      const accounts = await deps.browserAccount.list().catch(() => []);
+      if (accounts.length > 0) {
+        const skills = await listSkills(deps.config.skillsRoot).catch(() => []);
+        const stepNodes = graph.nodes.filter(
+          (node): node is StepNode => node.nodeType === 'step',
+        );
+        const mutations = stepNodes.map(
+          (node) =>
+            ({
+              kind: 'updateStep',
+              nodeId: node.id,
+              patch: { config: node.config ?? {} },
+            }) as unknown as GraphMutation,
+        );
+        const violations = validateProposalAccountBindings({
+          graph,
+          mutations,
+          accounts,
+          skills,
+        });
+        if (violations.length > 0) {
+          return jsonError(
+            c,
+            409,
+            'account_not_ready',
+            `浏览器步骤需要先指定要使用的网站账号：${violations
+              .map((violation) => violation.error)
+              .join('；')}`,
+            { violations },
+          );
+        }
+      }
+    }
+
+    // 3) Model preflight (catalog optional for minimal local/unwired test harnesses).
+    let imageStepIds: string[] = [];
+    if (deps.catalog !== undefined) {
+      let stepNeeds: Awaited<ReturnType<typeof deriveRunModelStepNeeds>> = {
+        imageStepIds: [],
+        visionStepIds: [],
+      };
+      try {
+        stepNeeds = await deriveRunModelStepNeeds(deps.config.skillsRoot, graph);
+      } catch {
+        stepNeeds = { imageStepIds: [], visionStepIds: [] };
+      }
+      imageStepIds = stepNeeds.imageStepIds;
+      const [providers, models, defaults] = await Promise.all([
+        typeof deps.catalog.listProviders === 'function'
+          ? deps.catalog.listProviders().catch(() => [] as ProviderView[])
+          : Promise.resolve([] as ProviderView[]),
+        typeof deps.catalog.listModels === 'function'
+          ? deps.catalog.listModels().catch(() => [] as ModelView[])
+          : Promise.resolve([] as ModelView[]),
+        typeof deps.catalog.readDefaults === 'function'
+          ? deps.catalog.readDefaults().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const providerEnabled = new Map(providers.map((provider) => [provider.id, provider.enabled]));
+      const runModels: RunModelCatalogEntry[] = models.map((model) => ({
+        modelId: model.id,
+        modelKey: model.modelKey,
+        displayName: model.displayName,
+        kind: model.kind,
+        providerId: model.providerId,
+        providerName: model.providerName,
+        protocol: model.protocol,
+        enabled: model.enabled,
+        ...(providerEnabled.has(model.providerId)
+          ? { providerEnabled: providerEnabled.get(model.providerId) }
+          : {}),
+        capabilities: model.capabilities,
+        defaults: model.defaults,
+        visionState: model.visionState,
+      }));
+      const runDefaults: RunModelCatalog['defaults'] = {
+        ...(defaults !== null && typeof defaults.llmModelId === 'string' && defaults.llmModelId !== ''
+          ? { llm: defaults.llmModelId }
+          : {}),
+        ...(defaults !== null && typeof defaults.imageModelId === 'string' && defaults.imageModelId !== ''
+          ? { image: defaults.imageModelId }
+          : {}),
+      };
+      let readySet: ModelReadySet;
+      if (typeof deps.catalog.ready === 'function') {
+        try {
+          readySet = await deps.catalog.ready(runModels.map((model) => model.modelId));
+        } catch {
+          readySet = runModels.map((model) => ({
+            ref: model.modelId,
+            ok: false,
+            reason: 'missing' as const,
+            message: '模型不可用',
+          }));
+        }
+      } else {
+        // Hand-built test doubles may omit the readiness probe; do not turn that into a false
+        // block when the model metadata itself is present and enabled.
+        readySet = runModels.map((model) => ({ ref: model.modelId, ok: true }));
+      }
+      const modelCatalog: RunModelCatalog = {
+        models: runModels,
+        defaults: runDefaults,
+        ...(stepNeeds.imageStepIds.length === 0 ? {} : { imageStepIds: stepNeeds.imageStepIds }),
+        ...(stepNeeds.visionStepIds.length === 0 ? {} : { visionStepIds: stepNeeds.visionStepIds }),
+      };
+      if (body['modelOverrides'] !== undefined && !isPlainRecord(body['modelOverrides'])) {
+        return jsonError(c, 422, 'invalid_request', 'modelOverrides 必须是对象');
+      }
+      const modelOverrides = isPlainRecord(body['modelOverrides'])
+        ? (body['modelOverrides'] as StartRunModelOverrides)
+        : undefined;
+      const modelPreflight = evaluateModelPreflight({
+        graph,
+        catalog: modelCatalog,
+        readySet,
+        ...(modelOverrides === undefined ? {} : { modelOverrides }),
+      });
+      if (modelPreflight.blocks.length > 0) {
+        return jsonError(
+          c,
+          409,
+          'model_not_ready',
+          `运行前模型体检未通过：${modelPreflight.blocks
+            .map((block) => block.message)
+            .join('；')}`,
+          { details: { steps: modelPreflight.affectedSteps } },
+        );
+      }
+    }
+
+    // 4) MCP preflight.
+    const mcpPreflight = await loadMcpPreflightInput(deps, graph).catch(() => null);
+    if (mcpPreflight !== null) {
+      const mcpBlocks = [
+        ...(mcpPreflight.deterministic === null
+          ? []
+          : evaluateMcpPreflight(mcpPreflight.deterministic)),
+        ...(mcpPreflight.agentic === null
+          ? []
+          : evaluateAgenticMcpAvailability(mcpPreflight.agentic)),
+      ];
+      if (mcpBlocks.length > 0) {
+        return jsonError(
+          c,
+          409,
+          'mcp_not_ready',
+          `运行前 MCP 体检未通过：${mcpBlocks.map((block) => block.message).join('；')}`,
+          { details: { items: mcpBlocks } },
+        );
+      }
+    }
+
+    // Basic optional request fields.
+    const startNodeIdsRaw = body['startNodeIds'];
+    if (
+      startNodeIdsRaw !== undefined &&
+      (!Array.isArray(startNodeIdsRaw) || startNodeIdsRaw.some((id) => typeof id !== 'string'))
+    ) {
+      return jsonError(c, 400, 'invalid_request', 'startNodeIds 必须是字符串数组');
+    }
+    const entryInputs = isPlainRecord(body['entryInputs'])
+      ? (body['entryInputs'] as Parameters<typeof applyEntryInputs>[1])
+      : undefined;
+    if (body['entryInputs'] !== undefined && !isPlainRecord(body['entryInputs'])) {
+      return jsonError(c, 400, 'invalid_request', 'entryInputs 必须是对象');
+    }
+
+    let graphSnapshot = applyAccountSelections(
+      applyEntryInputs(graph, entryInputs),
+      isPlainRecord(accountOverrides) ? accountOverrides : undefined,
+    );
+    if (isPlainRecord(body['modelOverrides']) && deps.catalog !== undefined) {
+      try {
+        graphSnapshot = applyModelOverridesToSteps(
+          graphSnapshot,
+          body['modelOverrides'] as StartRunModelOverrides,
+        );
+      } catch {
+        // Leave snapshot unchanged if the override shape could not be applied; preflight above
+        // already rejected blocks.
+      }
+    }
+
+    const runId = randomUUID();
+    // Synchronous reservation BEFORE triggerRun so concurrent requests cannot exceed the cap.
+    try {
+      channel.beginTrial(graphId, runId);
+    } catch (error) {
+      if (error instanceof MigrationTrialCircuitOpenError) {
+        return jsonError(c, 429, 'trial_circuit_open', error.reason, {
+          hint: error.hint,
+          reason: error.reason,
+        });
+      }
+      throw error;
+    }
+
+    try {
+      await seedMigrationEntryArtifacts(deps, runId, graphSnapshot, draft.blackboard);
+      await deps.durableRunner.runner.triggerRun({
+        runId,
+        graphSnapshot,
+        blackboardSnapshot: draft.blackboard,
+        ...(imageStepIds.length === 0 ? {} : { imageStepIds }),
+        ...(Array.isArray(startNodeIdsRaw)
+          ? { startNodeIds: startNodeIdsRaw as string[] }
+          : body['fromNodeId'] !== undefined && typeof body['fromNodeId'] === 'string'
+            ? { startNodeIds: [body['fromNodeId']] }
+            : {}),
+        ...(isPlainRecord(body['trialScope'])
+          ? { trialScope: body['trialScope'] as never }
+          : {}),
+        ...(isPlainRecord(body['frozenLists'])
+          ? { frozenLists: body['frozenLists'] as Record<string, string> }
+          : {}),
+      });
+    } catch {
+      channel.failTrialStart(graphId, runId);
+      return jsonError(c, 500, 'trigger_failed', '启动试跑失败，请检查运行环境后重试');
+    }
+    return c.json({ runId, status: 'queued' }, 201);
+  });
+
+  api.get('/runs/:runId', async (c) => {
+    const runId = c.req.param('runId');
+    const built = await buildRunResponse(deps, channel, runId);
+    if (!built.ok) {
+      return jsonError(c, built.status, built.code, built.message);
+    }
+    return c.json(built.view);
+  });
+
+  api.post('/runs/:runId/abort', async (c) => {
+    const parsed = await readJsonBody(c);
+    if (!parsed.ok) return parsed.response;
+    const runId = c.req.param('runId');
+    const runRows = await safeRows<Record<string, unknown>>(
+      deps.db
+        .select({ id: runs.id, graphId: runs.graphId, status: runs.status })
+        .from(runs)
+        .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
+        .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
+    );
+    const row = runRows[0];
+    if (row === undefined) return jsonError(c, 404, 'not_found', '运行不存在');
+    const graphId = typeof row['graphId'] === 'string' ? row['graphId'] : '';
+    if (!channel.allowsGraph(graphId)) {
+      return jsonError(c, 403, 'scope_forbidden', '该运行所在工作流超出当前迁移通道作用域');
+    }
+    try {
+      const result = await abortRunById(deps, runId);
+      if (result === null) return jsonError(c, 404, 'not_found', '运行不存在');
+      channel.observeRunStatus(runId, result.status ?? 'aborted');
+      return c.json({ runId, ...result });
+    } catch {
+      return jsonError(c, 500, 'internal_error', '中止运行失败');
+    }
+  });
+
+  api.all('*', (c) => jsonError(c, 404, 'not_found', '迁移通道不存在该接口'));
+  return api;
+}
+
+async function seedMigrationEntryArtifacts(
+  deps: Dependencies,
+  runId: string,
+  graph: GraphIR,
+  blackboard: BlackboardSnapshot,
+): Promise<void> {
+  const produced = new Set(
+    graph.edges
+      .filter((edge) => edge.direction === 'step_to_artifact')
+      .map((edge) => edge.target),
+  );
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'artifact') continue;
+    if (produced.has(node.id)) continue;
+    const input = node.sourceInput;
+    if (input === undefined) continue;
+    const body = await encodeEntryBody(deps, node.dataType.media, input, blackboard);
+    if (body === null) continue;
+    const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[body.type]}`;
+    const storageUri = await deps.storage.putObject(key, body.bytes, body.contentType);
+    await deps.recordArtifact({
+      artifactId: randomUUID(),
+      runId,
+      nodeId: node.id,
+      attempt: 1,
+      inputHash: createHash('sha256').update(new Uint8Array(body.bytes)).digest('hex'),
+      type: body.type,
+      summary: body.summary,
+      storageUri,
+      sizeBytes: body.bytes.byteLength,
+      origin: 'run',
+    });
+  }
+}
