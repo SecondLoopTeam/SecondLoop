@@ -30,4 +30,4 @@ jobs:
       - name: Build skill-runner (harness entry for the local sandbox)
         run: pnpm --filter @secondloop/skill-runner run build
       - name: Test suites (bounded package concurrency for CI runner CPU/memory)
-        run: pnpm exec turbo run test --concurrency=2
+        run: pnpm exec turbo run test --concurrency=2 --env-mode=loose
