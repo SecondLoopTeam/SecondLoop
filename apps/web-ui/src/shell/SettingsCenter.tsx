@@ -144,12 +144,12 @@ export function SettingsCenter(props: SettingsCenterProps) {
     <div className="fixed inset-0 z-50 flex flex-col bg-surface text-text-primary">
       <div ref={rootRef} className="flex h-full w-full flex-col">
         {/* 顶部轻量页头 */}
-        <header className="flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface-raised px-space-lg">
+        <header className="sl-settings-header sl-app-drag flex h-12 shrink-0 items-center justify-between border-b border-border bg-surface-raised px-space-lg">
           <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={props.onClose}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:outline-none"
+              className="sl-app-no-drag inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-label-md text-label-md text-text-secondary transition-colors hover:bg-surface-sunken hover:text-text-primary focus-visible:ring-2 focus-visible:ring-focus-ring focus-visible:outline-none"
             >
               <Icon name="chevron_left" size={16} />
               <span>返回工作台</span>

@@ -32,7 +32,7 @@ function MenuShell(props: {
       <div
         ref={props.rootRef}
         style={{ position: 'fixed', left: props.anchor.left, top: props.anchor.bottom + 4 }}
-        className={`z-50 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+        className={`sl-app-no-drag z-50 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
       >
         {props.children}
       </div>
@@ -41,7 +41,7 @@ function MenuShell(props: {
   return (
     <div
       ref={props.rootRef}
-      className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
+      className={`sl-app-no-drag absolute ${align === 'right' ? 'right-0' : 'left-0'} top-full z-50 mt-1 flex max-h-[min(70vh,520px)] flex-col overflow-hidden rounded-xl border border-border bg-surface floating-shadow ${props.width}`}
     >
       {props.children}
     </div>

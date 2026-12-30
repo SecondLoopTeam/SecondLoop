@@ -450,13 +450,18 @@ export function DesktopOnboardingScreen(props: DesktopOnboardingScreenProps) {
     <div
       data-desktop-onboarding="true"
       data-onboarding-view={phase}
-      className="dot-grid-canvas fixed inset-0 z-[100] flex min-h-full w-full items-center justify-center overflow-y-auto bg-canvas-bg px-4 pb-5 pt-8 text-text-primary antialiased selection:bg-accent-soft selection:text-accent-ink"
+      className="sl-onboarding-root dot-grid-canvas fixed inset-0 z-[100] flex min-h-full w-full items-center justify-center overflow-y-auto bg-canvas-bg px-4 pb-5 pt-8 text-text-primary antialiased selection:bg-accent-soft selection:text-accent-ink"
     >
+      <div
+        data-desktop-titlebar-drag-region="true"
+        aria-hidden="true"
+        className="sl-titlebar-drag-strip"
+      />
       <div
         data-desktop-onboarding-card="true"
         className="w-full max-w-[540px] overflow-hidden rounded-xl border border-border bg-surface modal-shadow"
       >
-        {/* macOS traffic-light safe area: pt-8 on the root leaves >=28px above this header. */}
+        {/* macOS traffic-light safe area: pt-8 on the root (56px under the macOS inset title bar) leaves the traffic lights and drag strip clear of this header. */}
         <header className="border-b border-border/60 px-6 py-4" data-desktop-traffic-light-safe-area="true">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-solid text-white">

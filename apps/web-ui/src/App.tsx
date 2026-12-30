@@ -9597,7 +9597,8 @@ export function App() {
 
   if (bootstrapRecovery !== null) {
     return (
-      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+      <main className="sl-titlebar-safe-top dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div
           className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow"
           data-bootstrap-recovery="true"
@@ -9631,9 +9632,10 @@ export function App() {
   if (bootstrapping && activeGraphId !== null && workbench.missing) {
     return (
       <main
-        className="flex h-full w-full items-center justify-center bg-canvas-bg"
+        className="sl-titlebar-safe-top flex h-full w-full items-center justify-center bg-canvas-bg"
         data-bootstrap-progress="true"
       >
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div className="flex flex-col items-center gap-2">
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-border border-t-accent" />
           <span className="font-body-sm text-body-sm text-text-secondary">正在创建示例工作流…</span>
@@ -9650,7 +9652,8 @@ export function App() {
 
   if (workbench.loading) {
     return (
-      <main className="flex h-full w-full items-center justify-center bg-canvas-bg">
+      <main className="sl-titlebar-safe-top flex h-full w-full items-center justify-center bg-canvas-bg">
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div className="flex flex-col items-center gap-2">
           <span className="h-5 w-5 animate-spin rounded-full border-2 border-border border-t-accent" />
           <span className="font-body-sm text-body-sm text-text-secondary">正在读取画布…</span>
@@ -9669,7 +9672,8 @@ export function App() {
    */
   if (workbench.missing && activeGraphId !== null) {
     return (
-      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+      <main className="sl-titlebar-safe-top dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
           <h1 className="font-headline-sm text-headline-sm text-text-primary">
             该工作流不存在或已被删除
@@ -9708,7 +9712,8 @@ export function App() {
 
   if (workbench.missing) {
     return (
-      <main className="dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+      <main className="sl-titlebar-safe-top dot-grid-canvas flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
           <h1 className="font-headline-sm text-headline-sm text-text-primary">还没有任何工作流</h1>
           <p className="mt-1.5 font-body-md text-body-md leading-relaxed text-text-secondary">
@@ -9735,7 +9740,8 @@ export function App() {
 
   if (graph === null || blackboard === null) {
     return (
-      <main className="flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+      <main className="sl-titlebar-safe-top flex h-full w-full items-center justify-center bg-canvas-bg p-space-xl">
+        <div data-desktop-titlebar-drag-region="true" aria-hidden="true" className="sl-titlebar-drag-strip" />
         <div className="w-full max-w-[440px] rounded-xl border border-border bg-surface p-space-lg floating-shadow">
           <div className="flex items-center gap-1.5">
             <Icon name="error" size={18} className="text-danger-ink" />

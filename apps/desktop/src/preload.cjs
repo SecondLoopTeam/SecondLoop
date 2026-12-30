@@ -18,6 +18,7 @@ const CHANNELS = {
   updateStatus: 'secondloop:desktop:updateStatus',
   getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
+  fullscreenChange: 'secondloop:desktop:fullscreenChange',
 };
 
 const api = {
@@ -69,6 +70,31 @@ const api = {
     };
   },
   showMainWindow: () => ipcRenderer.invoke(CHANNELS.showMainWindow),
+  onFullscreenChange: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    let active = true;
+    const wrapped = (_event, fullscreen) => {
+      if (!active) return;
+      try {
+        listener(fullscreen === true);
+      } catch {
+        // A renderer callback error must not tear down the preload listener.
+      }
+    };
+    ipcRenderer.on(CHANNELS.fullscreenChange, wrapped);
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(CHANNELS.fullscreenChange, wrapped);
+    };
+  },
 };
+
+// Synchronous host platform for pre-first-paint title-bar layout; immutable on the exposed API.
+Object.defineProperty(api, 'platform', {
+  value: process.platform,
+  enumerable: true,
+  writable: false,
+  configurable: false,
+});
 
 contextBridge.exposeInMainWorld('secondloopDesktop', api);

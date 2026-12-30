@@ -70,7 +70,7 @@ export function SideFormDrawer(props: SideFormDrawerProps) {
   const titleId = props.titleId ?? `${scopeRef.current}-title`;
 
   return (
-    <div className="fixed inset-0 z-[60] flex justify-end bg-scrim/35 backdrop-blur-[1px]">
+    <div className="sl-app-no-drag fixed inset-0 z-[60] flex justify-end bg-scrim/35 backdrop-blur-[1px]">
       <aside
         ref={panelRef}
         role="dialog"

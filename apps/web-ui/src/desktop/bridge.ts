@@ -24,4 +24,36 @@ export function isDesktopRuntime(): boolean {
   return getDesktopBridge() !== null;
 }
 
+/**
+ * Marks the document root before first paint so macOS-only title-bar spacing, drag regions and
+ * fullscreen compaction apply without a layout flash. No-op in ordinary web and Windows.
+ */
+export function syncDesktopPlatformRootAttributes(
+  root: HTMLElement,
+  bridge: DesktopBridgeApi | null = getDesktopBridge(),
+): void {
+  if (bridge?.platform === 'darwin') {
+    root.dataset.desktopPlatform = 'darwin';
+  } else {
+    delete root.dataset.desktopPlatform;
+  }
+}
+
+/**
+ * Mirrors the macOS main window's fullscreen state onto the root element so the title-bar left
+ * inset can be reclaimed in fullscreen and restored on exit.
+ */
+export function subscribeDesktopFullscreenState(
+  root: HTMLElement,
+  bridge: DesktopBridgeApi | null = getDesktopBridge(),
+): () => void {
+  if (bridge?.platform !== 'darwin' || typeof bridge.onFullscreenChange !== 'function') {
+    return () => undefined;
+  }
+  return bridge.onFullscreenChange((fullscreen) => {
+    if (fullscreen) root.dataset.desktopFullscreen = 'true';
+    else delete root.dataset.desktopFullscreen;
+  });
+}
+
 export type { DesktopBridgeApi };
