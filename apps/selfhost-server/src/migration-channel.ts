@@ -44,6 +44,14 @@ export interface MigrationChannelOptions {
   onEvent?: (event: MigrationEvent) => void;
   /** Abort one in-flight trial run; injected from main.ts using `abortRunById`. */
   abortRun?: (runId: string) => Promise<unknown> | unknown;
+  /**
+   * Discover active descendant runs for the given root runs before `stop()` aborts them.
+   * Injected from the router using the run table so children created by `resume` are aborted
+   * even when the client never polled `GET /runs/:runId`.
+   */
+  resolveDescendants?: (
+    rootRunIds: readonly string[],
+  ) => Promise<readonly string[]> | readonly string[];
   now?: () => Date;
   newId?: () => string;
 }
@@ -81,12 +89,25 @@ export class MigrationTrialCircuitOpenError extends Error {
   }
 }
 
+export class MigrationChannelClosedError extends Error {
+  readonly code = 'channel_closed' as const;
+  readonly statusCode = 401 as const;
+
+  constructor(message = '迁移通道已关闭或已重启，请重新启动通道并获取新令牌') {
+    super(message);
+    this.name = 'MigrationChannelClosedError';
+  }
+}
+
 interface ActiveTrialEntry {
   graphId: string;
   rootRunId: string;
+  generation: number;
   status?: string;
   lastReportedStatus?: string;
   waitingNoted?: boolean;
+  depth: number;
+  canceled?: boolean;
 }
 
 interface InternalWorkflowSummary extends MigrationWorkflowSummary {}
@@ -131,12 +152,17 @@ export class MigrationChannel {
   readonly #baseUrlFor: (port: number | null) => string | null;
   readonly #onEvent?: (event: MigrationEvent) => void;
   readonly #abortRun?: (runId: string) => Promise<unknown> | unknown;
+  #descendantResolver?: (
+    rootRunIds: readonly string[],
+  ) => Promise<readonly string[]> | readonly string[];
   readonly #now: () => Date;
   readonly #newId: () => string;
 
   #enabled = false;
   #connected = false;
   #token: string | null = null;
+  #generation = 0;
+  #stopPromise?: Promise<MigrationChannelStatus>;
   #scope: MigrationChannelScope = { mode: 'create_only' };
   #lockedGraphId: string | null = null;
   #createdGraphIds = new Set<string>();
@@ -148,6 +174,11 @@ export class MigrationChannel {
   #workflows = new Map<string, InternalWorkflowSummary>();
   #active = new Map<string, ActiveTrialEntry>();
   #knownRoots = new Map<string, string>();
+  #rootGraphs = new Map<string, string>();
+  #rootGenerations = new Map<string, number>();
+  #runStatuses = new Map<string, string>();
+  #runDepths = new Map<string, number>();
+  #chainChildren = new Map<string, Set<string>>();
   #recordedRootOutcomes = new Set<string>();
 
   constructor(options: MigrationChannelOptions) {
@@ -171,6 +202,7 @@ export class MigrationChannel {
           : (port) => (port === null ? null : `http://127.0.0.1:${String(port)}`);
     this.#onEvent = options.onEvent;
     this.#abortRun = options.abortRun;
+    this.#descendantResolver = options.resolveDescendants;
     this.#now = options.now ?? (() => new Date());
     this.#newId = options.newId ?? (() => randomUUID());
   }
@@ -183,8 +215,22 @@ export class MigrationChannel {
     return this.#enabled;
   }
 
+  /** Monotonic channel session generation; every start/stop advances it. */
+  get generation(): number {
+    return this.#generation;
+  }
+
   get limits(): Readonly<MigrationTrialLimits> {
     return this.#limits;
+  }
+
+  /** Route-level hook that wires descendant discovery into `stop()`. */
+  setDescendantRunResolver(
+    resolver:
+      | ((rootRunIds: readonly string[]) => Promise<readonly string[]> | readonly string[])
+      | undefined,
+  ): void {
+    this.#descendantResolver = resolver;
   }
 
   /** Start a fresh channel session. Any previous token is revoked immediately. */
@@ -193,6 +239,8 @@ export class MigrationChannel {
     if (this.#enabled && this.#active.size > 0) {
       this.#triggerAbortForAllActive();
     }
+    this.#generation += 1;
+    this.#stopPromise = undefined;
     const token = randomBytes(32).toString('base64url');
     this.#enabled = true;
     this.#connected = true;
@@ -208,6 +256,11 @@ export class MigrationChannel {
     this.#workflows = new Map<string, InternalWorkflowSummary>();
     this.#active = new Map<string, ActiveTrialEntry>();
     this.#knownRoots = new Map<string, string>();
+    this.#rootGraphs = new Map<string, string>();
+    this.#rootGenerations = new Map<string, number>();
+    this.#runStatuses = new Map<string, string>();
+    this.#runDepths = new Map<string, number>();
+    this.#chainChildren = new Map<string, Set<string>>();
     this.#recordedRootOutcomes = new Set<string>();
     this.#pushActivity('connected', '迁移通道已启动，等待外部助手连接');
     const status = this.getStatus();
@@ -222,18 +275,38 @@ export class MigrationChannel {
   }
 
   /** Revoke the token, abort every active trial run (including discovered children), and stop. */
-  async stop(): Promise<MigrationChannelStatus> {
+  stop(): Promise<MigrationChannelStatus> {
+    if (this.#stopPromise !== undefined) return this.#stopPromise;
     if (!this.#enabled && this.#token === null) {
-      return this.getStatus();
+      return Promise.resolve(this.getStatus());
     }
+    this.#stopPromise = this.#doStop();
+    return this.#stopPromise;
+  }
+
+  async #doStop(): Promise<MigrationChannelStatus> {
+    // Advance the generation and revoke the token synchronously, before any async discovery,
+    // so in-flight preflight/seed/trigger requests observe the closed generation immediately.
+    this.#generation += 1;
     this.#enabled = false;
     this.#connected = false;
     this.#token = null;
     this.#createdAt = null;
     const activeRunIds = Array.from(this.#active.keys());
+    const rootRunIds = new Set<string>();
+    for (const entry of this.#active.values()) {
+      entry.canceled = true;
+      rootRunIds.add(entry.rootRunId);
+    }
+    for (const rootRunId of this.#knownRoots.values()) rootRunIds.add(rootRunId);
     this.#active.clear();
+    const discovered = await this.#discoverActiveDescendants(Array.from(rootRunIds));
+    const abortIds = new Set<string>(activeRunIds);
+    for (const runId of discovered) {
+      if (typeof runId === 'string' && runId !== '') abortIds.add(runId);
+    }
     const aborts: Promise<unknown>[] = [];
-    for (const runId of activeRunIds) {
+    for (const runId of abortIds) {
       aborts.push(this.#invokeAbort(runId));
     }
     const status = this.getStatus();
@@ -242,6 +315,37 @@ export class MigrationChannel {
     // `await channel.stop()` observes persistence complete, but never fail shutdown on one.
     await Promise.allSettled(aborts);
     return this.getStatus();
+  }
+
+  async #discoverActiveDescendants(rootRunIds: readonly string[]): Promise<string[]> {
+    if (rootRunIds.length === 0 || this.#descendantResolver === undefined) return [];
+    try {
+      const resolved = await this.#descendantResolver(rootRunIds);
+      return Array.isArray(resolved) ? resolved.filter((id): id is string => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** True when `generation` is the still-active channel session. */
+  isGenerationActive(generation: number): boolean {
+    return this.#enabled && this.#generation === generation;
+  }
+
+  /** True when a trial reservation still belongs to the active session and was not canceled. */
+  isTrialReservationActive(runId: string, generation?: number): boolean {
+    if (!this.#enabled) return false;
+    const entry = this.#active.get(runId);
+    if (entry === undefined || entry.canceled === true) return false;
+    if (generation !== undefined) {
+      return this.#generation === generation && entry.generation === generation;
+    }
+    return entry.generation === this.#generation;
+  }
+
+  /** Invoke the injected abort callback for one run (used to clean up trigger/stop races). */
+  async abortTrialRun(runId: string): Promise<void> {
+    await this.#invokeAbort(runId);
   }
 
   /** Snapshot safe to send to the UI/bridge: never includes the bearer token. */
@@ -256,7 +360,7 @@ export class MigrationChannel {
       scope: cloneScope(this.#scope),
       allowedGraphIds: this.#allowedGraphIds(),
       connected: this.#connected,
-      activeTrialCount: this.#active.size,
+      activeTrialCount: this.#activeRootCount(),
       trialAttempts: this.#trialAttempts,
       consecutiveFailures: this.#consecutiveFailures,
       trialCircuitOpen: this.isTrialCircuitOpen(),
@@ -393,24 +497,40 @@ export class MigrationChannel {
 
   /**
    * Reserve a trial slot synchronously. Must be called before `triggerRun`.
+   * `generation` defaults to the current session; a stale/closed generation is rejected.
    * Throws `MigrationTrialCircuitOpenError` (429) with Chinese recovery text when limited.
    */
-  beginTrial(graphId: string, runId: string): void {
+  beginTrial(
+    graphId: string,
+    runId: string,
+    generation: number = this.#generation,
+  ): void {
+    if (!this.#enabled || generation !== this.#generation) {
+      throw new MigrationChannelClosedError();
+    }
     const blockedReason = this.#blockedReason();
     if (blockedReason !== undefined) {
       this.#blockTrial(graphId, runId, blockedReason);
     }
-    if (this.#active.size >= this.#limits.maxConcurrent) {
+    if (this.#activeRootCount() >= this.#limits.maxConcurrent) {
       this.#blockTrial(graphId, runId, CIRCUIT_CONCURRENT_REASON);
     }
     this.#trialAttempts += 1;
     this.#active.set(runId, {
       graphId,
       rootRunId: runId,
+      generation: this.#generation,
       status: 'queued',
       lastReportedStatus: 'queued',
+      depth: 0,
+      canceled: false,
     });
     this.#knownRoots.set(runId, runId);
+    this.#rootGraphs.set(runId, graphId);
+    this.#rootGenerations.set(runId, this.#generation);
+    this.#runStatuses.set(runId, 'queued');
+    this.#runDepths.set(runId, 0);
+    this.#chainChildren.delete(runId);
     this.#pushActivity('trial_started', `开始试跑工作流 ${graphId}`, { graphId, runId });
     this.#setWorkflowTrialStatus(graphId, 'running');
     this.#emit({ kind: 'trial_started', graphId, runId });
@@ -421,43 +541,58 @@ export class MigrationChannel {
   failTrialStart(graphId: string, runId: string): void {
     const entry = this.#active.get(runId);
     if (entry === undefined) return;
+    const rootRunId = entry.rootRunId;
     this.#active.delete(runId);
-    this.#recordOutcome(entry, 'failed', runId);
+    this.#runStatuses.set(runId, 'failed');
+    this.#settleRootIfIdle(rootRunId, 'failed', runId, graphId);
   }
 
   /**
    * Observe a run status polled through `GET /runs/:id`.
-   * Tracks terminal outcomes once per root trial (including resumed child runs) and emits
-   * trial activity/event updates for the desktop UI.
+   * Terminal parent/intermediate runs never clear still-active child runs: only the observed
+   * run leaves the active set, and the root outcome is finalized when its active leaf set is
+   * empty (leaf statuses in topology order decide the outcome).
    */
   observeRunStatus(runId: string, status: string): void {
     const entry = this.#active.get(runId);
-    if (entry === undefined) return;
-    if (isTerminalStatus(status)) {
-      this.#clearActiveForRoot(entry.rootRunId);
-      const rootRecorded = this.#recordedRootOutcomes.has(entry.rootRunId);
-      if (!rootRecorded) {
-        this.#recordOutcome(entry, status, runId);
-      } else {
-        this.#setWorkflowTrialStatus(entry.graphId, status);
-        this.#emit({ kind: 'trial_updated', graphId: entry.graphId, runId, status });
-        this.#emit({ kind: 'channel_changed', status: this.getStatus() });
+    const rootRunId = entry?.rootRunId ?? this.#knownRoots.get(runId);
+    if (rootRunId === undefined) return;
+    const graphId = entry?.graphId ?? this.#rootGraphs.get(rootRunId);
+    if (graphId === undefined) return;
+    this.#runStatuses.set(runId, status);
+    if (entry === undefined) {
+      if (isTerminalStatus(status)) {
+        this.#settleRootIfIdle(rootRunId, status, runId, graphId);
       }
       return;
     }
     const previous = entry.status;
     entry.status = status;
+    if (isTerminalStatus(status)) {
+      this.#active.delete(runId);
+      const remaining = this.#activeEntriesForRoot(rootRunId);
+      if (remaining.length > 0) {
+        // The parent/intermediate node ended, but active descendants are still running.
+        this.#syncActiveChainStatus(rootRunId, graphId);
+        this.#emit({ kind: 'trial_updated', graphId, runId, status });
+        this.#emit({ kind: 'channel_changed', status: this.getStatus() });
+        return;
+      }
+      this.#settleRootIfIdle(rootRunId, status, runId, graphId);
+      return;
+    }
+    const effectiveStatus = this.#effectiveActiveStatus(rootRunId) ?? status;
+    this.#setWorkflowTrialStatus(graphId, effectiveStatus);
     if (previous !== status) {
-      this.#setWorkflowTrialStatus(entry.graphId, status);
-      this.#emit({ kind: 'trial_updated', graphId: entry.graphId, runId, status });
+      this.#emit({ kind: 'trial_updated', graphId, runId, status });
       if (statusNeedsHuman(status) && entry.waitingNoted !== true) {
         entry.waitingNoted = true;
         this.#pushActivity('trial_waiting_human', '试跑正在等待人工处理（登录/断点）', {
-          graphId: entry.graphId,
+          graphId,
           runId,
         });
       } else if (status === 'running' && entry.lastReportedStatus !== 'running') {
-        this.#pushActivity('trial_step', '试跑步骤推进中', { graphId: entry.graphId, runId });
+        this.#pushActivity('trial_step', '试跑步骤推进中', { graphId, runId });
       }
       entry.lastReportedStatus = status;
       this.#emit({ kind: 'channel_changed', status: this.getStatus() });
@@ -466,8 +601,8 @@ export class MigrationChannel {
 
   /**
    * Register a child run discovered through the `baseRunId` chain (browser_login resume etc.).
-   * Only runs descending from a channel-started trial are tracked; active children join the
-   * abort set so closing the channel cannot leave them running in the background.
+   * Only runs descending from a channel-started trial and sharing its graphId are tracked;
+   * active children join the abort set so closing the channel cannot leave them running.
    */
   trackChainRun(
     parentRunId: string,
@@ -476,21 +611,38 @@ export class MigrationChannel {
     graphId?: string,
   ): void {
     if (parentRunId === childRunId) return;
-    const rootRunId = this.#knownRoots.get(parentRunId);
-    if (rootRunId === undefined) return;
-    this.#knownRoots.set(childRunId, rootRunId);
     const parentEntry = this.#active.get(parentRunId);
-    const resolvedGraphId = graphId ?? parentEntry?.graphId;
+    const rootRunId = this.#knownRoots.get(parentRunId) ?? parentEntry?.rootRunId;
+    if (rootRunId === undefined) return;
+    const rootGraphId = this.#rootGraphs.get(rootRunId) ?? parentEntry?.graphId;
+    const resolvedGraphId = graphId ?? parentEntry?.graphId ?? rootGraphId;
     if (resolvedGraphId === undefined) return;
+    if (rootGraphId !== undefined && resolvedGraphId !== rootGraphId) return;
+    if (rootGraphId === undefined) this.#rootGraphs.set(rootRunId, resolvedGraphId);
+    this.#knownRoots.set(childRunId, rootRunId);
+    const children = this.#chainChildren.get(parentRunId) ?? new Set<string>();
+    children.add(childRunId);
+    this.#chainChildren.set(parentRunId, children);
+    const parentDepth =
+      this.#runDepths.get(parentRunId) ?? parentEntry?.depth ?? 0;
+    const depth = parentDepth + 1;
+    this.#runDepths.set(childRunId, depth);
+    this.#runStatuses.set(childRunId, status);
     const existing = this.#active.get(childRunId);
+    const generation = this.#rootGenerations.get(rootRunId) ?? this.#generation;
     if (isTerminalStatus(status)) {
-      this.#clearActiveForRoot(rootRunId);
-      if (!this.#recordedRootOutcomes.has(rootRunId)) {
-        this.#recordOutcome(
-          { graphId: resolvedGraphId, rootRunId },
+      if (existing !== undefined) this.#active.delete(childRunId);
+      if (this.#activeEntriesForRoot(rootRunId).length === 0) {
+        this.#settleRootIfIdle(rootRunId, status, childRunId, resolvedGraphId);
+      } else {
+        this.#syncActiveChainStatus(rootRunId, resolvedGraphId);
+        this.#emit({
+          kind: 'trial_updated',
+          graphId: resolvedGraphId,
+          runId: childRunId,
           status,
-          childRunId,
-        );
+        });
+        this.#emit({ kind: 'channel_changed', status: this.getStatus() });
       }
       return;
     }
@@ -498,11 +650,15 @@ export class MigrationChannel {
       this.#active.set(childRunId, {
         graphId: resolvedGraphId,
         rootRunId,
+        generation,
         status,
         lastReportedStatus: status,
+        depth,
       });
+      this.#syncActiveChainStatus(rootRunId, resolvedGraphId);
       this.#emit({ kind: 'channel_changed', status: this.getStatus() });
     } else {
+      existing.depth = depth;
       this.observeRunStatus(childRunId, status);
     }
   }
@@ -520,10 +676,68 @@ export class MigrationChannel {
     return Array.from(this.#active.keys());
   }
 
-  #clearActiveForRoot(rootRunId: string): void {
-    for (const [runId, entry] of this.#active) {
-      if (entry.rootRunId === rootRunId) this.#active.delete(runId);
+  #activeEntriesForRoot(rootRunId: string): ActiveTrialEntry[] {
+    const entries: ActiveTrialEntry[] = [];
+    for (const entry of this.#active.values()) {
+      if (entry.rootRunId === rootRunId) entries.push(entry);
     }
+    return entries;
+  }
+
+  #activeRootCount(): number {
+    const roots = new Set<string>();
+    for (const entry of this.#active.values()) roots.add(entry.rootRunId);
+    return roots.size;
+  }
+
+  #effectiveActiveStatus(rootRunId: string): string | undefined {
+    const entries = this.#activeEntriesForRoot(rootRunId);
+    if (entries.length === 0) return undefined;
+    let maxDepth = -1;
+    for (const entry of entries) maxDepth = Math.max(maxDepth, entry.depth);
+    const leaves = entries.filter((entry) => entry.depth === maxDepth);
+    if (leaves.some((entry) => entry.status === 'running')) return 'running';
+    if (leaves.some((entry) => entry.status === 'waiting_approval')) return 'waiting_approval';
+    return leaves[leaves.length - 1]?.status ?? 'queued';
+  }
+
+  #syncActiveChainStatus(rootRunId: string, graphId: string): void {
+    const effective = this.#effectiveActiveStatus(rootRunId);
+    if (effective !== undefined) this.#setWorkflowTrialStatus(graphId, effective);
+  }
+
+  #leafOutcomeStatus(rootRunId: string): string | undefined {
+    const runIds: string[] = [];
+    for (const [runId, root] of this.#knownRoots) {
+      if (root === rootRunId) runIds.push(runId);
+    }
+    const leaves = runIds.filter((runId) => {
+      const children = this.#chainChildren.get(runId);
+      if (children === undefined || children.size === 0) return true;
+      for (const child of children) {
+        if (this.#knownRoots.get(child) === rootRunId) return false;
+      }
+      return true;
+    });
+    const statuses = leaves
+      .map((runId) => this.#runStatuses.get(runId))
+      .filter((status): status is string => typeof status === 'string');
+    if (statuses.length === 0) return undefined;
+    if (statuses.every((status) => status === 'succeeded')) return 'succeeded';
+    return statuses.find((status) => status === 'failed' || status === 'aborted') ?? statuses[statuses.length - 1]!;
+  }
+
+  #settleRootIfIdle(
+    rootRunId: string,
+    fallbackStatus: string,
+    runId: string,
+    graphId: string,
+  ): void {
+    if (this.#activeEntriesForRoot(rootRunId).length > 0) return;
+    if (this.#recordedRootOutcomes.has(rootRunId)) return;
+    const resolvedGraphId = this.#rootGraphs.get(rootRunId) ?? graphId;
+    const outcomeStatus = this.#leafOutcomeStatus(rootRunId) ?? fallbackStatus;
+    this.#recordOutcome({ graphId: resolvedGraphId, rootRunId }, outcomeStatus, runId);
   }
 
   #allowedGraphIds(): string[] {
@@ -570,7 +784,11 @@ export class MigrationChannel {
     throw new MigrationTrialCircuitOpenError(reason);
   }
 
-  #recordOutcome(entry: ActiveTrialEntry, status: string, runId: string): void {
+  #recordOutcome(
+    entry: { graphId: string; rootRunId: string },
+    status: string,
+    runId: string,
+  ): void {
     this.#recordedRootOutcomes.add(entry.rootRunId);
     if (status === 'succeeded') {
       this.#consecutiveFailures = 0;
@@ -659,6 +877,7 @@ export class MigrationChannel {
 
   #triggerAbortForAllActive(): void {
     const runIds = Array.from(this.#active.keys());
+    for (const entry of this.#active.values()) entry.canceled = true;
     this.#active.clear();
     for (const runId of runIds) {
       void this.#invokeAbort(runId);

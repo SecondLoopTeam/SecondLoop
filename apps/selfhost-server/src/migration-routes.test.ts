@@ -218,6 +218,41 @@ function graphWithTwoSteps(graphId: string): GraphIR {
   return graph;
 }
 
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function graphWithEntry(graphId: string): GraphIR {
+  const graph = simpleGraph(graphId);
+  const brief = graph.nodes.find((node) => node.id === 'brief');
+  if (brief !== undefined && brief.nodeType === 'artifact') {
+    (brief as unknown as { sourceInput: { value: string } }).sourceInput = { value: '入口主题' };
+  }
+  return graph;
+}
+
+function graphWithMcp(graphId: string): GraphIR {
+  const graph = simpleGraph(graphId);
+  const step = graph.nodes.find((node) => node.id === 'write');
+  if (step !== undefined && step.nodeType === 'step') {
+    const mutable = step as unknown as Record<string, unknown>;
+    mutable.kind = 'mcp';
+    mutable.mcp = { serverId: 'srv-1', toolName: 'list', arguments: {} };
+    delete mutable.lightSpec;
+  }
+  return graph;
+}
+
 interface HarnessOptions {
   environment?: MemoryEnvironmentStore;
   drafts?: Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>;
@@ -225,6 +260,11 @@ interface HarnessOptions {
   catalog?: unknown;
   browserPage?: unknown;
   mcpServers?: unknown;
+  testHooks?: {
+    onLoad?: () => Promise<void>;
+    onPutObject?: () => Promise<void>;
+    onTriggerRun?: () => Promise<void>;
+  };
 }
 
 function emptyBlackboard(): BlackboardSnapshot {
@@ -296,6 +336,7 @@ function harness(options: HarnessOptions = {}) {
     },
     workbench: {
       async load(_workspaceId: string, graphId: string) {
+        await options.testHooks?.onLoad?.();
         return drafts.get(graphId) ?? null;
       },
       async save(params: {
@@ -341,6 +382,7 @@ function harness(options: HarnessOptions = {}) {
     durableRunner: {
       runner: {
         async triggerRun(params: { runId: string; graphSnapshot: GraphIR }) {
+          await options.testHooks?.onTriggerRun?.();
           triggered.push({ runId: params.runId, graphSnapshot: params.graphSnapshot });
           await db.insert(runs).values({
             id: params.runId,
@@ -360,6 +402,7 @@ function harness(options: HarnessOptions = {}) {
     },
     storage: {
       async putObject(key: string) {
+        await options.testHooks?.onPutObject?.();
         return `sl://local/${key}`;
       },
       async getObject() {
@@ -419,17 +462,26 @@ function harness(options: HarnessOptions = {}) {
     rawOptions: {
       body?: unknown;
       rawBody?: string;
+      rawBytes?: Uint8Array;
       headers?: Record<string, string>;
       noContentType?: boolean;
       origin?: string | null;
     } | Record<string, unknown> = {},
   ) {
-    const optionKeys = new Set(['body', 'rawBody', 'headers', 'noContentType', 'origin']);
+    const optionKeys = new Set([
+      'body',
+      'rawBody',
+      'rawBytes',
+      'headers',
+      'noContentType',
+      'origin',
+    ]);
     const rawKeys = Object.keys(rawOptions);
     const options = rawKeys.some((key) => optionKeys.has(key))
       ? (rawOptions as {
           body?: unknown;
           rawBody?: string;
+          rawBytes?: Uint8Array;
           headers?: Record<string, string>;
           noContentType?: boolean;
           origin?: string | null;
@@ -442,9 +494,13 @@ function harness(options: HarnessOptions = {}) {
     headers.set('origin', options.origin === undefined ? BASE_URL : options.origin ?? '');
     if (options.origin === null) headers.delete('origin');
     if (token !== null) headers.set('authorization', `Bearer ${token}`);
-    if (options.rawBody !== undefined || options.body !== undefined) {
+    if (
+      options.rawBody !== undefined ||
+      options.rawBytes !== undefined ||
+      options.body !== undefined
+    ) {
       if (!options.noContentType) headers.set('content-type', 'application/json');
-      if (options.rawBody === undefined) {
+      if (options.rawBody === undefined && options.rawBytes === undefined) {
         headers.set('content-type', 'application/json');
       }
     }
@@ -453,15 +509,17 @@ function harness(options: HarnessOptions = {}) {
       else headers.set(key, value);
     }
     const raw =
-      options.rawBody !== undefined
-        ? options.rawBody
-        : options.body === undefined
-          ? undefined
-          : JSON.stringify(options.body);
+      options.rawBytes !== undefined
+        ? options.rawBytes
+        : options.rawBody !== undefined
+          ? options.rawBody
+          : options.body === undefined
+            ? undefined
+            : JSON.stringify(options.body);
     const request = new Request(`${BASE_URL}/api/migration${path}`, {
       method,
       headers,
-      ...(raw === undefined ? {} : { body: raw }),
+      ...(raw === undefined ? {} : { body: raw as never }),
     });
     const response = await app.fetch(request);
     const text = await response.text();
@@ -603,6 +661,14 @@ describe('migration route network and body boundaries', () => {
     });
     expect(arrayBody.status).toBe(400);
     expect(arrayBody.json?.code).toBe('invalid_request');
+
+    const invalidUtf8 = await h.call(token, 'POST', '/secrets/import-value', {
+      rawBytes: new Uint8Array([0x7b, 0x22, 0xff, 0xfe, 0x22, 0x3a, 0x31, 0x7d]),
+    });
+    expect(invalidUtf8.status).toBe(400);
+    expect(invalidUtf8.json?.code).toBe('invalid_json');
+    expect(String(invalidUtf8.json?.message)).toContain('UTF-8');
+    expect(String(invalidUtf8.json?.hint)).toMatch(/[\u4e00-\u9fff]/);
   });
 
   it('returns 404 for forbidden / unknown routes and never exposes reveal endpoints', async () => {
@@ -643,10 +709,27 @@ describe('migration scope, guide, metadata and approvals', () => {
     expect(res.text).toContain('Invoke-RestMethod');
     expect(res.text).toContain('curl.exe');
     expect(res.text).toContain('$ENV_VAR');
+    expect(res.text).toContain('$env:ENV_VAR');
+    expect(res.text).toContain('$secret = $env:ENV_VAR');
+    expect(res.text).not.toContain('$secret = $ENV_VAR');
     expect(res.text).toContain('/api/migration/secrets/import-value');
     expect(res.text).toContain('missing_env_bindings');
     expect(res.text).toContain('trial_circuit_open');
-    expect(res.text).not.toContain(token);
+    expect(res.text).toContain('mcp_preflight_failed');
+    const guideText = String(res.json?.guide ?? '');
+    expect(guideText).toContain('"export"');
+    expect(guideText).toContain('"baseRevision"');
+    expect(guideText).toContain('"mutations"');
+    expect(guideText).toContain('"graphId"');
+    expect(guideText).toContain('"dryRun"');
+    expect(guideText).toContain('POST /api/migration/workflows/import');
+    expect(guideText).toContain('POST /api/migration/workbench/mutations');
+    expect(guideText).toContain('POST /api/migration/runs');
+    expect(guideText).toContain('端到端可执行闭环样例');
+    expect(guideText).toContain('pendingCheckpoints');
+    expect(guideText).toContain('expectedVersion: 0');
+    expect(guideText).toContain('version');
+    expect(guideText).not.toContain(token);
     const endpoints = res.json?.endpoints as Array<{ path: string }>;
     expect(endpoints.some((entry) => entry.path === '/api/migration/environment-variables')).toBe(true);
     expect(endpoints.some((entry) => entry.path === '/api/migration/secrets/import-file')).toBe(true);
@@ -794,6 +877,11 @@ describe('migration scope, guide, metadata and approvals', () => {
     expect(vars.find((v) => v.key === 'SECRET_META')).toMatchObject({
       kind: 'secret',
       filled: true,
+      version: 1,
+    });
+    expect(vars.find((v) => v.key === 'PLAIN_VISIBLE')).toMatchObject({
+      kind: 'plain',
+      version: 1,
     });
     expect(JSON.stringify(vars)).not.toContain('plainValue');
 
@@ -1404,5 +1492,357 @@ describe('migration channel through the real control-plane mount', () => {
       await started.close();
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe('migration R1 rework regressions', () => {
+  it('returns 404 for /api/migration and subpaths in real non-loopback server mode', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'migration-nonloopback-'));
+    const webRoot = join(dataDir, 'web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, 'index.html'), '<html><head></head><body>non-loopback</body></html>');
+    const desktop = await createDesktopConfig({
+      dataDir,
+      storageRoot: join(dataDir, 'storage'),
+      workdirRoot: join(dataDir, 'workdirs'),
+      skillsRoot: join(dataDir, 'skills'),
+      webRoot,
+      port: 0,
+    });
+    const config = { ...desktop, host: '0.0.0.0', desktop: undefined };
+    const started = await startControlPlaneServer({
+      config: config as never,
+      hostname: '0.0.0.0',
+      factories: {
+        scheduler: (cfg, context) => defaultSchedulerFactory(cfg, context),
+        sandbox: (context) => defaultSandboxFactory(context),
+        browser: (context) => defaultBrowserFactory(context),
+      },
+    });
+    try {
+      const base = `http://127.0.0.1:${String(started.port)}`;
+      for (const path of ['/api/migration', '/api/migration/guide', '/api/migration/secrets/import-value']) {
+        const response = await fetch(`${base}${path}`);
+        expect(response.status, path).toBe(404);
+        const body = (await response.json()) as { code?: string };
+        expect(body.code).toBe('not_found');
+      }
+      const post = await fetch(`${base}/api/migration/runs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(post.status).toBe(404);
+    } finally {
+      await started.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stop aborts resumed child runs discovered from the run table without GET polling', async () => {
+    const graph = simpleGraph('g-stop-child');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-stop-child', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-stop-child' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-stop-child' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `run-resume-child-${randomUUID()}`;
+    const grandchildRunId = `run-resume-grandchild-${randomUUID()}`;
+    await h.db.insert(runs).values([
+      {
+        id: childRunId,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-stop-child',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: rootRunId,
+        status: 'running',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: grandchildRunId,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-stop-child',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: childRunId,
+        status: 'waiting_approval',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    ]);
+    // Deliberately do not call GET /runs/:runId before stopping the channel.
+    await h.channel.stop();
+    expect(h.abortCalls).toEqual(expect.arrayContaining([rootRunId, childRunId, grandchildRunId]));
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+  });
+
+  it('blocks preflight/seed/trigger races with generation fencing and aborts a late trigger row', async () => {
+    // 1) stop during preflight
+    const preDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    preDrafts.set('g-pre', { graph: simpleGraph('g-pre'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const loadEntered = deferred();
+    const loadRelease = deferred();
+    const pre = harness({
+      drafts: preDrafts,
+      testHooks: {
+        onLoad: async () => {
+          loadEntered.resolve();
+          await loadRelease.promise;
+        },
+      },
+    });
+    const preToken = startChannel(pre.channel, { mode: 'locked_workflow', graphId: 'g-pre' }).token;
+    const preRequest = pre.call(preToken, 'POST', '/runs', { graphId: 'g-pre' });
+    await loadEntered.promise;
+    await pre.channel.stop();
+    loadRelease.resolve();
+    const preResponse = await preRequest;
+    expect(preResponse.status).toBe(401);
+    expect(preResponse.json?.code).toBe('unauthorized');
+    expect(pre.triggered).toEqual([]);
+    expect(pre.channel.getStatus().activeTrialCount).toBe(0);
+    expect(pre.channel.getStatus().trialAttempts).toBe(0);
+
+    // 2) stop during seed (after beginTrial, before triggerRun)
+    const seedDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    seedDrafts.set('g-seed', { graph: graphWithEntry('g-seed'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const putEntered = deferred();
+    const putRelease = deferred();
+    const seed = harness({
+      drafts: seedDrafts,
+      testHooks: {
+        onPutObject: async () => {
+          putEntered.resolve();
+          await putRelease.promise;
+        },
+      },
+    });
+    const seedToken = startChannel(seed.channel, { mode: 'locked_workflow', graphId: 'g-seed' }).token;
+    const seedRequest = seed.call(seedToken, 'POST', '/runs', { graphId: 'g-seed' });
+    await putEntered.promise;
+    expect(seed.channel.getStatus().activeTrialCount).toBe(1);
+    await seed.channel.stop();
+    putRelease.resolve();
+    const seedResponse = await seedRequest;
+    expect(seedResponse.status).toBe(401);
+    expect(seedResponse.json?.code).toBe('unauthorized');
+    expect(seed.triggered).toEqual([]);
+    expect(seed.channel.getStatus().activeTrialCount).toBe(0);
+    expect(seed.channel.activeRunIds()).toEqual([]);
+
+    // 3) stop during triggerRun after reservation, then trigger returns runId
+    const triggerDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    triggerDrafts.set('g-trigger', { graph: simpleGraph('g-trigger'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const triggerEntered = deferred();
+    const triggerRelease = deferred();
+    const trigger = harness({
+      drafts: triggerDrafts,
+      testHooks: {
+        onTriggerRun: async () => {
+          triggerEntered.resolve();
+          await triggerRelease.promise;
+        },
+      },
+    });
+    const triggerToken = startChannel(trigger.channel, { mode: 'locked_workflow', graphId: 'g-trigger' }).token;
+    const triggerRequest = trigger.call(triggerToken, 'POST', '/runs', { graphId: 'g-trigger' });
+    await triggerEntered.promise;
+    const reservedRunId = trigger.channel.activeRunIds()[0];
+    expect(reservedRunId).toBeTruthy();
+    await trigger.channel.stop();
+    expect(trigger.channel.getStatus().activeTrialCount).toBe(0);
+    triggerRelease.resolve();
+    const triggerResponse = await triggerRequest;
+    expect(triggerResponse.status).toBe(401);
+    expect(triggerResponse.json?.code).toBe('unauthorized');
+    expect(trigger.channel.getStatus().activeTrialCount).toBe(0);
+    expect(trigger.channel.activeRunIds()).toEqual([]);
+    expect(trigger.abortCalls).toContain(reservedRunId);
+    const rows = await trigger.db
+      .select({ status: runs.status })
+      .from(runs)
+      .where(eq(runs.id, String(reservedRunId)));
+    expect(rows[0]?.status).toBe('aborted');
+  });
+
+  it('enforces concurrency 2 under Promise.all racing requests and total 20 trial limit', async () => {
+    const raceDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    raceDrafts.set('g-race', { graph: simpleGraph('g-race'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const race = harness({ drafts: raceDrafts });
+    const raceToken = startChannel(race.channel, { mode: 'locked_workflow', graphId: 'g-race' }).token;
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () => race.call(raceToken, 'POST', '/runs', { graphId: 'g-race' })),
+    );
+    expect(responses.map((response) => response.status).sort((a, b) => a - b)).toEqual([
+      201, 201, 429, 429, 429,
+    ]);
+    expect(race.triggered).toHaveLength(2);
+    expect(race.channel.getStatus().activeTrialCount).toBe(2);
+    for (const blocked of responses.filter((response) => response.status === 429)) {
+      expect(blocked.json?.code).toBe('trial_circuit_open');
+      expect(String(blocked.json?.message)).toContain('并发');
+    }
+    await race.channel.stop();
+
+    const totalDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    totalDrafts.set('g-total', { graph: simpleGraph('g-total'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const total = harness({ drafts: totalDrafts });
+    const totalToken = startChannel(total.channel, { mode: 'locked_workflow', graphId: 'g-total' }).token;
+    for (let index = 0; index < 20; index += 1) {
+      const started = await total.call(totalToken, 'POST', '/runs', { graphId: 'g-total' });
+      expect(started.status).toBe(201);
+      const runId = String(started.json?.runId);
+      await total.db.update(runs).set({ status: 'succeeded' }).where(eq(runs.id, runId));
+      const view = await total.call(totalToken, 'GET', `/runs/${runId}`);
+      expect(view.status).toBe(200);
+      expect(view.json?.status).toBe('succeeded');
+    }
+    expect(total.channel.getStatus().trialAttempts).toBe(20);
+    expect(total.channel.getStatus().trialCircuitOpen).toBe(true);
+    const capped = await total.call(totalToken, 'POST', '/runs', { graphId: 'g-total' });
+    expect(capped.status).toBe(429);
+    expect(capped.json?.code).toBe('trial_circuit_open');
+    expect(total.triggered).toHaveLength(20);
+    await total.channel.stop();
+  });
+
+  it('filters chains by graphId/root, keeps active descendants after terminal parents, and counts slots per root', async () => {
+    const graph = simpleGraph('g-chain-root');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-chain-root', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-chain-root' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-chain-root' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `child-${randomUUID()}`;
+    const grandchildRunId = `grandchild-${randomUUID()}`;
+    const foreignGraphChild = `foreign-graph-${randomUUID()}`;
+    const otherRoot = `other-root-${randomUUID()}`;
+    const otherRootChild = `other-root-child-${randomUUID()}`;
+    const now = new Date();
+    await h.db.insert(runs).values([
+      {
+        id: childRunId,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-chain-root',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: rootRunId,
+        status: 'failed',
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: grandchildRunId,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-chain-root',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: childRunId,
+        status: 'running',
+        createdAt: new Date(now.getTime() + 1),
+        updatedAt: new Date(now.getTime() + 1),
+      },
+      {
+        id: foreignGraphChild,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-foreign',
+        graphVersion: 1,
+        graphSnapshot: simpleGraph('g-foreign'),
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: rootRunId,
+        status: 'running',
+        createdAt: new Date(now.getTime() + 2),
+        updatedAt: new Date(now.getTime() + 2),
+      },
+      {
+        id: otherRoot,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-chain-root',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        status: 'running',
+        createdAt: new Date(now.getTime() + 3),
+        updatedAt: new Date(now.getTime() + 3),
+      },
+      {
+        id: otherRootChild,
+        workspaceId: 'ws-migration-test',
+        graphId: 'g-chain-root',
+        graphVersion: 1,
+        graphSnapshot: graph,
+        blackboardSnapshot: emptyBlackboard(),
+        baseRunId: otherRoot,
+        status: 'running',
+        createdAt: new Date(now.getTime() + 4),
+        updatedAt: new Date(now.getTime() + 4),
+      },
+    ]);
+    await h.db.update(runs).set({ status: 'failed' }).where(eq(runs.id, rootRunId));
+    const view = await h.call(token, 'GET', `/runs/${rootRunId}`);
+    expect(view.status).toBe(200);
+    expect(view.json?.chain).toMatchObject({
+      rootRunId,
+      latestRunId: grandchildRunId,
+      chainRunIds: [rootRunId, childRunId, grandchildRunId],
+    });
+    expect(JSON.stringify(view.json?.chain)).not.toContain(foreignGraphChild);
+    expect(JSON.stringify(view.json?.chain)).not.toContain(otherRootChild);
+    // Terminal root + terminal intermediate must not clear the active grandchild.
+    expect(h.channel.activeRunIds()).toEqual([grandchildRunId]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(1);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(0);
+
+    // The active grandchild shares rootRunId=rootRunId, so only one slot is occupied.
+    const second = await h.call(token, 'POST', '/runs', { graphId: 'g-chain-root' });
+    expect(second.status).toBe(201);
+    const secondRunId = String(second.json?.runId);
+    expect(h.channel.getStatus().activeTrialCount).toBe(2);
+    expect(h.channel.activeRunIds()).toEqual(expect.arrayContaining([grandchildRunId, secondRunId]));
+    const third = await h.call(token, 'POST', '/runs', { graphId: 'g-chain-root' });
+    expect(third.status).toBe(429);
+    expect(third.json?.code).toBe('trial_circuit_open');
+    await h.channel.stop();
+    expect(h.abortCalls).toEqual(expect.arrayContaining([grandchildRunId, secondRunId]));
+    expect(h.channel.activeRunIds()).toEqual([]);
+  });
+
+  it('fails closed with a retryable 503 when MCP preflight throws and leaks no trial slot', async () => {
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-mcp', { graph: graphWithMcp('g-mcp'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({
+      drafts,
+      mcpServers: {
+        async list() {
+          return [];
+        },
+        async describe() {
+          throw new Error('mcp store unavailable');
+        },
+      },
+    });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-mcp' });
+    const blocked = await h.call(token, 'POST', '/runs', { graphId: 'g-mcp' });
+    expect(blocked.status).toBe(503);
+    expect(blocked.json?.code).toBe('mcp_preflight_failed');
+    expect(blocked.json?.retryable).toBe(true);
+    expect(String(blocked.json?.message)).toMatch(/[\u4e00-\u9fff]/);
+    expect(String(blocked.json?.hint)).toMatch(/[\u4e00-\u9fff]/);
+    expect(h.triggered).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+    expect(h.channel.getStatus().trialAttempts).toBe(0);
+    expect(h.channel.activeRunIds()).toEqual([]);
   });
 });

@@ -11,9 +11,11 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createSelfhostAuditStore, type SelfhostAuditStore } from '../src/audit-store.js';
 import {
+  EnvironmentVersionConflictError,
   createSelfhostEnvironmentStore,
   type SelfhostEnvironmentStore,
 } from '../src/environment-store.js';
+import type { EnvironmentStorePort, EnvironmentVariableMeta } from '@secondloop/core';
 import {
   SECRET_BLIND_IMPORT_MAX_FILE_BYTES,
   SECRET_BLIND_IMPORT_MAX_VALUE_BYTES,
@@ -202,6 +204,13 @@ describe('path blacklist, symlink and file-size safety', () => {
     expectRedactedError(() => readSecretImportFile({ filePath: big }), {
       code: 'file_too_large',
     });
+    const exactPlusOne = writeTemp(
+      'plus-one.env',
+      Buffer.alloc(SECRET_BLIND_IMPORT_MAX_FILE_BYTES + 1, 0x61),
+    );
+    expectRedactedError(() => readSecretImportFile({ filePath: exactPlusOne }), {
+      code: 'file_too_large',
+    });
     expectRedactedError(() => readSecretImportFile({ filePath: join(tempRoot, 'missing.env') }), {
       code: 'file_not_found',
     });
@@ -322,6 +331,141 @@ describe('secret write rules — overwrite CAS, placeholders and zero echo', () 
         value: 'secret',
       }),
     ).rejects.toMatchObject({ code: 'kind_conflict' });
+  });
+
+  it('forces expectedVersion 0 for new secrets so a concurrent create cannot be overwritten', async () => {
+    const rows = new Map<string, EnvironmentVariableMeta>();
+    const puts: Array<{ key: string; expectedVersion?: number }> = [];
+    const row: EnvironmentVariableMeta = {
+      key: 'RACE_SECRET',
+      scope: 'workspace',
+      kind: 'secret',
+      status: 'ready',
+      filled: true,
+      deliveryMode: 'sandbox_env',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      updatedBy: { type: 'user', actorId: 'operator' },
+    } as EnvironmentVariableMeta;
+    let describeCount = 0;
+    const environment = {
+      async describe(key: string) {
+        if (key !== 'RACE_SECRET') return null;
+        describeCount += 1;
+        if (describeCount === 1) {
+          // Simulate a concurrent creator landing between precheck and put.
+          rows.set(key, { ...row });
+          return null;
+        }
+        const current = rows.get(key);
+        return current === undefined ? null : { ...current };
+      },
+      async put(params: {
+        key: string;
+        kind: 'plain' | 'secret';
+        value?: string;
+        status?: 'ready' | 'pending';
+        expectedVersion?: number;
+        source?: unknown;
+      }) {
+        puts.push({ key: params.key, ...(params.expectedVersion === undefined ? {} : { expectedVersion: params.expectedVersion }) });
+        const existing = rows.get(params.key);
+        const currentVersion = existing?.version ?? 0;
+        if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
+          throw new EnvironmentVersionConflictError(params.key, params.expectedVersion, currentVersion);
+        }
+        const created: EnvironmentVariableMeta = {
+          key: params.key,
+          scope: 'workspace',
+          kind: params.kind,
+          status: params.status ?? 'ready',
+          filled: params.kind === 'secret' && params.status !== 'pending',
+          deliveryMode: 'sandbox_env',
+          version: currentVersion + 1,
+          updatedAt: new Date().toISOString(),
+          updatedBy: { type: 'agent', actorId: 'migration-channel' },
+        } as EnvironmentVariableMeta;
+        rows.set(params.key, created);
+        return { ...created };
+      },
+    } as unknown as EnvironmentStorePort;
+    const rawSecret = 'race-secret-never-echo';
+    await expect(
+      importSecretValue({
+        environment,
+        targetKey: 'RACE_SECRET',
+        value: rawSecret,
+      }),
+    ).rejects.toMatchObject({ code: 'secret_already_filled', statusCode: 409 });
+    expect(puts).toHaveLength(1);
+    expect(puts[0]?.expectedVersion).toBe(0);
+    expect(rows.get('RACE_SECRET')?.version).toBe(1);
+    expect(rows.get('RACE_SECRET')?.filled).toBe(true);
+  });
+
+  it('forces expectedVersion 0 for placeholders so a concurrent create is never downgraded to pending', async () => {
+    const rows = new Map<string, EnvironmentVariableMeta>();
+    const puts: Array<{ key: string; status?: string; expectedVersion?: number }> = [];
+    const existingRow: EnvironmentVariableMeta = {
+      key: 'RACE_PLACEHOLDER',
+      scope: 'workspace',
+      kind: 'secret',
+      status: 'ready',
+      filled: true,
+      deliveryMode: 'sandbox_env',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      updatedBy: { type: 'user', actorId: 'operator' },
+    } as EnvironmentVariableMeta;
+    let describeCount = 0;
+    const environment = {
+      async describe(key: string) {
+        if (key !== 'RACE_PLACEHOLDER') return null;
+        describeCount += 1;
+        if (describeCount === 1) {
+          // Concurrent creator lands between describe and put.
+          rows.set(key, { ...existingRow });
+          return null;
+        }
+        const current = rows.get(key);
+        return current === undefined ? null : { ...current };
+      },
+      async put(params: {
+        key: string;
+        kind: 'plain' | 'secret';
+        status?: 'ready' | 'pending';
+        expectedVersion?: number;
+        source?: unknown;
+      }) {
+        puts.push({
+          key: params.key,
+          ...(params.status === undefined ? {} : { status: params.status }),
+          ...(params.expectedVersion === undefined ? {} : { expectedVersion: params.expectedVersion }),
+        });
+        const existing = rows.get(params.key);
+        const currentVersion = existing?.version ?? 0;
+        if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
+          throw new EnvironmentVersionConflictError(params.key, params.expectedVersion, currentVersion);
+        }
+        const created = {
+          ...existingRow,
+          key: params.key,
+          status: params.status ?? 'ready',
+          version: currentVersion + 1,
+        } as EnvironmentVariableMeta;
+        rows.set(params.key, created);
+        return { ...created };
+      },
+    } as unknown as EnvironmentStorePort;
+    await expect(
+      createSecretPlaceholders({ environment, keys: ['RACE_PLACEHOLDER'] }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(puts).toHaveLength(1);
+    expect(puts[0]?.expectedVersion).toBe(0);
+    expect(puts[0]?.status).toBe('pending');
+    expect(rows.get('RACE_PLACEHOLDER')?.status).toBe('ready');
+    expect(rows.get('RACE_PLACEHOLDER')?.filled).toBe(true);
+    expect(rows.get('RACE_PLACEHOLDER')?.version).toBe(1);
   });
 
   it('provides a clipboard helper with the same zero-echo rules and clipboard flag', async () => {

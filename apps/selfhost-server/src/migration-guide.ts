@@ -69,8 +69,10 @@ export const MIGRATION_ERROR_CODES: readonly { code: string; http: number; meani
   { code: 'missing_env_bindings', http: 409, meaning: '试跑前缺少必需环境变量，返回结构化 gaps' },
   { code: 'trial_circuit_open', http: 429, meaning: '试跑熔断或并发超限，需修复后重置熔断' },
   { code: 'model_not_ready', http: 409, meaning: '模型或默认模型未就绪' },
-  { code: 'mcp_not_ready', http: 409, meaning: 'MCP 服务器预检失败' },
+  { code: 'mcp_not_ready', http: 409, meaning: 'MCP 服务器/工具预检未通过' },
+  { code: 'mcp_preflight_failed', http: 503, meaning: '无法读取或检查 MCP 状态，可安全重试（未启动运行、未占用试跑名额）' },
   { code: 'account_not_ready', http: 409, meaning: '浏览器账号预检失败' },
+  { code: 'channel_closed', http: 401, meaning: '通道已关闭或已重启，旧令牌/在途请求被拒绝' },
 ];
 
 export function buildMigrationGuide(options: MigrationGuideOptions): string {
@@ -116,6 +118,106 @@ ${MIGRATION_ENDPOINTS.map((endpoint) => `- \`${endpoint.method} ${endpoint.path}
 - 静态门禁限制单个脚本 ≤ 128 KiB、总脚本 ≤ 512 KiB，并拒绝语法错误与敏感字面量。
 - 修改草稿必须携带当前 \`baseRevision\`；冲突返回 409 version_conflict，先重新读取 \`GET /api/migration/workbench?graphId=\` 再重试。
 - 导入工作流使用 formatVersion 2 的凭据无关导出格式，可传 \`dryRun: true\` 预先验证。
+
+## 请求 Schema（所有请求体均为 UTF-8 无 BOM JSON 对象）
+
+### 新建 / 导入工作流
+
+\`POST /api/migration/workflows\` 请求：
+
+\`\`\`json
+{ "name": "迁移工作流" }
+\`\`\`
+
+成功返回 \`201 { "graphId": "<uuid>", "name": "...", "title": "...", "workflow": {...} }\`；该 graphId 立即加入当前通道作用域。
+
+\`POST /api/migration/workflows/import\` 请求（\`export\` 为 formatVersion 2 凭据无关导出文档；也兼容 formatVersion 1）：
+
+\`\`\`json
+{
+  "export": {
+    "formatVersion": 2,
+    "exportedAt": "2026-01-01T00:00:00.000Z",
+    "name": "迁移工作流",
+    "graph": {
+      "graphId": "source-graph",
+      "version": 1,
+      "nodes": [
+        { "id": "brief", "nodeType": "artifact", "label": "简报", "dataType": { "media": "markdown", "cardinality": "single" } },
+        { "id": "write", "nodeType": "step", "label": "写文案", "kind": "light", "executionTier": "fast", "lightSpec": { "mode": "inline_prompt", "prompt": "写一段文案" }, "inputs": [], "outputs": [], "config": {} }
+      ],
+      "edges": [
+        { "id": "e1", "source": "brief", "target": "write", "direction": "artifact_to_step", "slot": "brief", "kind": "data" }
+      ],
+      "blackboardSchemaVersion": 1
+    },
+    "blackboard": { "version": 2, "entries": {}, "assetUris": {}, "params": [], "secretRefs": {}, "assets": [] },
+    "modelRequirements": {
+      "write": { "llm": { "kind": "llm", "modelKey": "gpt-4.1", "displayName": "GPT-4.1", "capabilities": { "vision": false } } }
+    }
+  },
+  "remap": { "gpt-4.1": "本地已启用模型 key" },
+  "dryRun": false
+}
+\`\`\`
+
+- \`export\` 内不得含 \`apiKey\`、\`baseUrl\`、Authorization 等凭据或端点字段；\`modelRequirements\` 只声明需求，导入时按 \`kind + modelKey\` 匹配，未匹配可用 \`remap\` 指定，否则返回 \`422 workflow_model_unmapped\` 与 \`unmapped\`。
+- \`dryRun: true\` 只返回 \`200 { "graphId": "...", "name": "...", "matched": [...], "unmapped": [...], "diagnostics": [...] }\`，不落库也不加入作用域。
+
+### 读取与修改草稿
+
+\`GET /api/migration/workbench?graphId=<graphId>\` 返回 \`{ "graphId", "graph", "blackboard", "positions", "revision", "canUndo", "canRedo" }\`；修改必须携带当前 \`revision\` 作为 \`baseRevision\`。
+
+\`POST /api/migration/workbench/mutations\` 请求：
+
+\`\`\`json
+{
+  "graphId": "<graphId>",
+  "baseRevision": 1,
+  "dryRun": false,
+  "label": "可选变更说明",
+  "changeSummary": "可选摘要",
+  "mutations": [
+    { "kind": "updateStep", "nodeId": "write", "patch": { "label": "写文案 v2" } },
+    { "kind": "setSourceInput", "nodeId": "brief", "value": "新的主题" }
+  ],
+  "scriptsPatches": { "write": { "script.mjs": "export default async function main(ctx) { return ctx.input; }" } }
+}
+\`\`\`
+
+- \`mutations\` 必须是 \`GraphMutation[]\`：常用 \`addArtifact\` / \`addStep\` / \`updateStep\` / \`removeNode\` / \`connect\` / \`disconnect\` / \`setApproval\` / \`setSourceInput\` / \`setBlackboard\`；\`updateStep\` 的 \`patch\` 可含 \`label\`、\`lightPrompt\`、\`config\`、\`models\`、\`mcp\`、\`mcpServers\` 等。
+- \`scriptsPatches\` 可选，键为节点 ID，值为 \`{ 脚本文件名: 内容 }\`，只允许 \`.mjs\` JavaScript；静态门禁失败返回 \`400 script_gate_failed\`。
+- 成功返回 \`{ "revision": <新版本>, "graph", "blackboard", "diagnostics", ... }\`；\`baseRevision\` 不匹配返回 \`409 { "code": "version_conflict", "currentRevision": <当前版本> }\`，先重新读取草稿再重试。
+
+### 盲导环境变量
+
+\`POST /api/migration/secrets/import-file\` 请求：\`{ "filePath": "/abs/path/.env", "mapping": { "源键": "目标键" }, "targetKey": "可选单键", "format": "env|json", "allowOverwrite": false, "expectedVersion": 1, "expectedVersions": { "KEY": 1 }, "graphId": "可选", "description": "可选" }\`。
+
+\`POST /api/migration/secrets/import-value\` 请求：\`{ "targetKey": "FEISHU_APP_SECRET", "value": "<secret>", "allowOverwrite": false, "expectedVersion": 1, "graphId": "可选", "description": "可选" }\`；成功只返回 \`{ "targetKey", "kind": "secret", "status": "ready", "filled": true }\`（带 \`Cache-Control: no-store\`）。
+
+\`POST /api/migration/secrets/placeholders\` 请求：\`{ "keys": ["FEISHU_APP_SECRET"], "kind": "secret|plain", "graphId": "可选" }\`；新建占位与新建密钥都强制 CAS \`expectedVersion: 0\`，并发创建冲突返回结构化 \`409\`（\`secret_already_filled\` 或 \`version_conflict\`），绝不覆盖已有值或把已填值降级为 \`pending\`。
+
+### 试跑与运行视图
+
+\`POST /api/migration/runs\` 请求：
+
+\`\`\`json
+{
+  "graphId": "<graphId>",
+  "accountSelections": { "browser-step-id": "site.example.com" },
+  "modelOverrides": { "write": { "llmModelId": "<model-id>" } },
+  "entryInputs": { "brief": { "value": "新的主题" } },
+  "startNodeIds": ["write"],
+  "fromNodeId": "write",
+  "trialScope": { "kind": "sample" },
+  "frozenLists": { "items": "item-1,item-2" }
+}
+\`\`\`
+
+- 仅 \`graphId\` 必填；\`accountSelections\` 为 \`{ 步骤ID: profileKey }\`；\`modelOverrides\` 为 \`{ 步骤ID: { llmModelId?, imageModelId? } }\`；\`entryInputs\` 为 \`{ 入口产物节点ID: SourceInput }\`。
+- 成功返回 \`201 { "runId": "<uuid>", "status": "queued" }\`；缺失环境变量返回 \`409 missing_env_bindings\`（含 \`gaps\`）；模型未就绪 \`409 model_not_ready\`；MCP 缺失/禁用等 \`409 mcp_not_ready\`；MCP 状态读取失败返回可重试 \`503 mcp_preflight_failed\`（不创建运行、不占名额）；熔断或并发上限返回 \`429 trial_circuit_open\`。
+- \`GET /api/migration/runs/:runId\` 返回：\`{ "runId", "graphId", "status", "storedStatus", "nodes": [...], "steps": [...], "artifacts": [...], "pendingCheckpoints": [...], "trace": [...], "chain": { "rootRunId", "latestRunId", "chainRunIds" } }\`（错误/日志/Trace/产物摘要均已脱敏，不含 storageUri 明文）。
+- \`POST /api/migration/runs/:runId/abort\` 请求体 \`{}\`，返回 \`{ "runId", "ok": true, "status": "aborted" }\`；关闭通道会中止所有在途根 Run 及其沿 \`baseRunId\` 产生的全部子 Run（即使从未轮询过运行视图）。
 
 ## 环境变量与盲导入策略
 
@@ -171,7 +273,7 @@ Invoke-RestMethod -Method Post -Uri "$base/api/migration/secrets/import-file" \`
 
 ## 无回显盲传递脚本：\`$ENV_VAR\` → POST /api/migration/secrets/import-value
 
-以下脚本直接从环境变量读取明文并放进请求体，不落盘、不打印、不进入 shell 历史；不要开启 \`set -x\` 或 \`Set-PSDebug\`。把 \`<MIGRATION_TOKEN>\` 与 \`FEISHU_APP_SECRET\` 替换为实际值；明文来源变量使用 \`$ENV_VAR\`。
+以下脚本直接从环境变量读取明文并放进请求体，不落盘、不打印、不进入 shell 历史；不要开启 \`set -x\` 或 \`Set-PSDebug\`。把 \`<MIGRATION_TOKEN>\` 与 \`FEISHU_APP_SECRET\` 替换为实际值；zsh 明文来源变量使用 \`$ENV_VAR\`，PowerShell 5.1 必须使用合法的 \`$env:ENV_VAR\`。
 
 macOS / Linux（zsh，使用 Node 内置 fetch，无需临时文件）：
 
@@ -209,7 +311,7 @@ $base = '${baseUrl}'
 $token = '<MIGRATION_TOKEN>'
 $targetKey = 'FEISHU_APP_SECRET'
 # 直接把待迁移的明文环境变量名填在下面，不打印、不落盘：
-$secret = $ENV_VAR
+$secret = $env:ENV_VAR
 
 $payload = @{ targetKey = $targetKey; value = $secret } | ConvertTo-Json -Compress
 $body = [System.Text.Encoding]::UTF8.GetBytes($payload)
@@ -219,6 +321,76 @@ Invoke-RestMethod -Method Post -Uri "$base/api/migration/secrets/import-value" \
   -Body $body
 Remove-Variable secret, payload, body
 \`\`\`
+
+## 端到端可执行闭环样例（查元数据 → 盲导密钥 → 预检/修改工作流 → 试跑 → 读报错/断点接续）
+
+以下 zsh 样例假设已导出 \`SECONDLOOP_MIGRATION_BASE\`、\`SECONDLOOP_MIGRATION_TOKEN\` 和待盲导的明文环境变量（例如 \`FEISHU_APP_SECRET\` 的值已在 shell 环境变量 \`$ENV_VAR\` 中，且不要 \`set -x\`）：
+
+\`\`\`zsh
+set -euo pipefail
+api="$SECONDLOOP_MIGRATION_BASE/api/migration"
+auth="Authorization: Bearer $SECONDLOOP_MIGRATION_TOKEN"
+json="Content-Type: application/json"
+
+# 1) 查元数据：环境变量（含 version 用于 CAS）、模型、账号、MCP、技能
+curl -sS "$api/environment-variables" -H "$auth"
+curl -sS "$api/models" -H "$auth"
+curl -sS "$api/browser/accounts" -H "$auth"
+curl -sS "$api/mcp/servers" -H "$auth"
+curl -sS "$api/skills" -H "$auth"
+
+# 2) 盲导密钥：明文只从环境变量读取，不落盘、不 echo
+export SECRET_VALUE="$ENV_VAR"
+TARGET_KEY='FEISHU_APP_SECRET' node --input-type=module -e '
+  const response = await fetch(process.env.SECONDLOOP_MIGRATION_BASE + "/api/migration/secrets/import-value", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + process.env.SECONDLOOP_MIGRATION_TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ targetKey: process.env.TARGET_KEY, value: process.env.SECRET_VALUE }),
+  });
+  console.log(response.status, await response.text());
+'
+unset SECRET_VALUE
+
+# 3a) 建/改工作流：可先新建（或 POST \"$api/workflows/import\" 导入 formatVersion 2）
+cat > workflow-body.json <<'JSON'
+{ \"name\": \"迁移工作流\" }
+JSON
+curl -sS -X POST \"$api/workflows\" -H \"$auth\" -H \"$json\" --data-binary @workflow-body.json
+# 3b) 预检并修改草稿（baseRevision CAS；dryRun 先预览，再应用）
+cat > workbench-body.json <<'JSON'
+{ "graphId": "<graphId>", "baseRevision": 1, "dryRun": true, "mutations": [{ "kind": "updateStep", "nodeId": "write", "patch": { "label": "写文案 v2" } }] }
+JSON
+curl -sS -X POST "$api/workbench/mutations" -H "$auth" -H "$json" --data-binary @workbench-body.json
+# 预检通过后去掉 dryRun 重复提交应用修改，再读取最新草稿确认 revision：
+curl -sS "$api/workbench?graphId=<graphId>" -H "$auth"
+
+# 4) 试跑（缺失环境变量 409、模型/MCP 预检失败或熔断 429 时按错误码修复后重试）
+cat > run-body.json <<'JSON'
+{ "graphId": "<graphId>" }
+JSON
+run=$(curl -sS -X POST "$api/runs" -H "$auth" -H "$json" --data-binary @run-body.json)
+run_id=$(printf '%s' "$run" | sed -n 's/.*"runId":"\\([^"]*\\)".*/\\1/p')
+printf 'runId=%s\n' "$run_id"
+
+# 5) 轮询统一运行视图：读取脱敏报错/Trace/产物摘要/未决断点与 baseRunId 追踪链
+while :; do
+  view=$(curl -sS "$api/runs/$run_id" -H "$auth")
+  printf '%s\n' "$view"
+  case "$view" in
+    *'"status":"succeeded"'*|*'"status":"failed"'*|*'"status":"aborted"'*) break ;;
+  esac
+  case "$view" in
+    *'"pendingCheckpoints":[{'*)
+      # 有 browser_login / operator_takeover / stalled 断点：在桌面 UI 完成对应操作后，
+      # 继续轮询原 runId（或返回的 latestRunId）；resume 产生的子 Run 会沿 baseRunId
+      # 出现在 chain.chainRunIds 中，并被通道自动纳入关闭时中止集合。
+      sleep 2 ;;
+    *) sleep 2 ;;
+  esac
+done
+\`\`\`
+
+PowerShell 5.1 对应流程只需将变量改为 \`$base\` / \`$token\` 并用 \`[System.Text.Encoding]::UTF8.GetBytes(...)\` 构造请求体；\`$env:ENV_VAR\` 直接作为盲导来源，不要使用 \`Invoke-RestMethod\` 直接传中文字符串（可能引入 UTF-16/BOM）。所有错误响应都是结构化 JSON（\`code\` / \`message\` / \`error\` / \`detail\`），可据此自动区分 \`409 missing_env_bindings\`、\`409 model_not_ready\`、\`409 mcp_not_ready\`、\`503 mcp_preflight_failed\`、\`409 version_conflict\`、\`429 trial_circuit_open\`。
 
 ## 试跑与人工断点
 

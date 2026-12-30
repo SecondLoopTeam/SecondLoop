@@ -4,7 +4,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readFileSync,
+  readSync,
   realpathSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -657,7 +657,24 @@ export function readSecretImportFile(
     if (fdStat.size > SECRET_BLIND_IMPORT_MAX_FILE_BYTES) {
       throw new SecretBlindImportError('file_too_large', options.targetKey ?? '');
     }
-    bytes = readFileSync(fd);
+    // Bound the read to 1 MiB + 1 even if the file grows after fstat (or the store reports a
+    // stale size): never pull an unbounded file into memory just to discover it is too large.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const maxRead = SECRET_BLIND_IMPORT_MAX_FILE_BYTES + 1;
+    while (true) {
+      const want = Math.min(64 * 1024, maxRead - total);
+      if (want <= 0) break;
+      const chunk = Buffer.allocUnsafe(want);
+      const read = readSync(fd, chunk, 0, want, null);
+      if (read === 0) break;
+      total += read;
+      if (total > SECRET_BLIND_IMPORT_MAX_FILE_BYTES) {
+        throw new SecretBlindImportError('file_too_large', options.targetKey ?? '');
+      }
+      chunks.push(Buffer.from(chunk.subarray(0, read)));
+    }
+    bytes = Buffer.concat(chunks, total);
   } catch (error) {
     if (error instanceof SecretBlindImportError) throw error;
     throw new SecretBlindImportError('file_unreadable', options.targetKey ?? '');
@@ -843,6 +860,24 @@ async function precheckSecretWrite(params: {
   return { currentVersion, existingFilled };
 }
 
+async function mapWriteConflict(
+  environment: EnvironmentStorePort,
+  key: string,
+  expectedKind: 'secret' | 'plain',
+): Promise<SecretBlindImportError> {
+  try {
+    const current = await environment.describe(key);
+    if (current === null) return new SecretBlindImportError('version_conflict', key);
+    if (current.kind !== expectedKind) return new SecretBlindImportError('kind_conflict', key);
+    if (current.kind === 'secret' && current.filled === true) {
+      return new SecretBlindImportError('secret_already_filled', key);
+    }
+    return new SecretBlindImportError('version_conflict', key);
+  } catch {
+    return new SecretBlindImportError('version_conflict', key);
+  }
+}
+
 async function writeValidatedSecret(params: {
   environment: EnvironmentStorePort;
   key: string;
@@ -859,28 +894,28 @@ async function writeValidatedSecret(params: {
     allowOverwrite,
     ...(expectedVersion === undefined ? {} : { expectedVersion }),
   });
-  // Use CAS when the row already exists (including filling a pending placeholder) so a
-  // concurrent writer cannot be silently clobbered. For an explicit overwrite the caller's
-  // expectedVersion is already validated above.
+  // Always pass a CAS version. For a brand-new key that is `expectedVersion: 0`, so a
+  // concurrent creator between `describe` and `put` cannot be overwritten (or have a filled
+  // secret downgraded to pending). Filling an existing pending row uses its current version;
+  // an explicit overwrite uses the caller's already-validated expectedVersion.
   const casVersion =
-    expectedVersion !== undefined
-      ? expectedVersion
-      : precheck.currentVersion > 0
-        ? precheck.currentVersion
-        : undefined;
+    expectedVersion !== undefined ? expectedVersion : precheck.currentVersion;
   try {
     await environment.put({
       key,
       kind: 'secret',
       value,
       status: 'ready',
-      ...(casVersion === undefined ? {} : { expectedVersion: casVersion }),
+      expectedVersion: casVersion,
       ...(writeOptions.description === undefined ? {} : { description: writeOptions.description }),
       source: sourceFor(writeOptions),
     });
   } catch (error) {
     if (error instanceof EnvironmentVersionConflictError) {
-      throw new SecretBlindImportError('version_conflict', key);
+      if (allowOverwrite) {
+        throw new SecretBlindImportError('version_conflict', key);
+      }
+      throw await mapWriteConflict(environment, key, 'secret');
     }
     // Never echo an adapter error message: it may contain caller-controlled key text or a
     // transformed value in a custom store implementation.
@@ -1039,6 +1074,7 @@ export async function createSecretPlaceholders(
         key,
         kind,
         status: 'pending',
+        expectedVersion: 0,
         source: sourceFor(params),
       });
       results.push({
@@ -1049,7 +1085,7 @@ export async function createSecretPlaceholders(
       });
     } catch (error) {
       if (error instanceof EnvironmentVersionConflictError) {
-        throw new SecretBlindImportError('version_conflict', key);
+        throw await mapWriteConflict(environment, key, kind);
       }
       throw new SecretBlindImportError('write_failed', key);
     }

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Hono, type Context } from 'hono';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq, isNotNull } from 'drizzle-orm';
 import {
   approvals,
   artifacts as artifactsTable,
@@ -16,8 +16,15 @@ import type {
   GraphIR,
   GraphMutation,
   ImportWorkflowResult,
+  McpAgenticPreflightInput,
+  McpPreflightInput,
+  McpPreflightServerMount,
+  McpPreflightServerState,
+  McpPreflightStep,
+  McpPreflightToolState,
   ModelView,
   ProviderView,
+  RunMcpSnapshotV1,
   RunModelCatalog,
   RunModelCatalogEntry,
   ModelReadiness,
@@ -36,6 +43,7 @@ import {
   evaluateMissingEnvBindings,
   isArtifactNode,
   MEDIA_EXTENSIONS,
+  mcpToolSchemaSignature,
   normalizeBlackboard,
   validateGraph,
   validateTypes,
@@ -52,7 +60,10 @@ import {
 import { loadSkillManifest } from '@secondloop/skill-runner';
 import type { Dependencies } from './deps.js';
 import type { MigrationChannel } from './migration-channel.js';
-import { MigrationTrialCircuitOpenError } from './migration-channel.js';
+import {
+  MigrationChannelClosedError,
+  MigrationTrialCircuitOpenError,
+} from './migration-channel.js';
 import { buildMigrationGuideResponse } from './migration-guide.js';
 import {
   abortRunById,
@@ -60,7 +71,6 @@ import {
   applyEntryInputs,
   encodeEntryBody,
   failureReasonFromEvents,
-  loadMcpPreflightInput,
   validateAccountSelections,
 } from './routes.js';
 import {
@@ -83,7 +93,7 @@ import {
   validateProposalAccountBindings,
   validateStepConfigForAgent,
 } from './graph-mutation-contract.js';
-import { summarizeBrowserAccounts, summarizeEnvironmentVariables } from './agent.js';
+import { summarizeBrowserAccounts } from './agent.js';
 import { listSkills } from './skills.js';
 import { deriveRunModelStepNeeds } from './run-graph-helpers.js';
 import {
@@ -186,11 +196,13 @@ async function readJsonBody(c: Context): Promise<JsonReadResult> {
   }
   let text: string;
   try {
-    text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
     return {
       ok: false,
-      response: jsonError(c, 400, 'invalid_json', '无法读取请求体', { hint: JSON_SYNTAX_HINT }),
+      response: jsonError(c, 400, 'invalid_json', '请求体不是合法 UTF-8 编码', {
+        hint: '请求体包含非法 UTF-8 字节。请以 UTF-8 无 BOM 重新编码后发送，避免截断多字节字符或使用其他字符集。',
+      }),
     };
   }
   if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
@@ -280,6 +292,20 @@ function stripCredentialFields<T>(value: T): T {
     out[key] = stripCredentialFields(item);
   }
   return out as unknown as T;
+}
+
+function summarizeMigrationEnvironmentVariables(
+  variables: readonly EnvironmentVariableMeta[],
+): Array<Record<string, unknown>> {
+  return variables.map((variable) => ({
+    key: variable.key,
+    kind: variable.kind,
+    status: variable.status,
+    filled: variable.filled,
+    ...(typeof variable.description === 'string' ? { description: variable.description } : {}),
+    referencedWorkflowCount: variable.referencedWorkflows?.length ?? 0,
+    version: typeof variable.version === 'number' ? variable.version : 0,
+  }));
 }
 
 function emptyGraph(graphId: string): GraphIR {
@@ -501,6 +527,7 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
   adjacency: Array<{ parentRunId: string; child: ChainRunLite }>;
 }> {
   const workspaceId = deps.config.workspaceId;
+  const targetGraphId = target.graphId;
   const allRows = await safeRows<Record<string, unknown>>(
     deps.db
       .select()
@@ -512,13 +539,19 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
   const byId = new Map<string, ChainRunLite>();
   for (const raw of allRows) {
     const row = normalizeChainRun(raw);
-    if (row !== null) byId.set(row.id, row);
+    // Strictly stay inside the target graph: a stray `baseRunId` edge from another graph must
+    // never pull foreign runs into this trace chain.
+    if (row !== null && row.graphId === targetGraphId) byId.set(row.id, row);
   }
   byId.set(target.id, target);
+  const refreshTarget = byId.get(target.id);
+  if (refreshTarget !== undefined && refreshTarget.graphId === targetGraphId) {
+    byId.set(target.id, { ...refreshTarget, status: target.status, createdAt: target.createdAt });
+  }
 
   if (byId.size <= 1) {
     // Test doubles / unusual stores may only answer targeted queries. Walk ancestors and
-    // immediate children so a resumed child still joins the chain.
+    // immediate children (always pinned to the same graphId) so a resumed child still joins.
     const seen = new Set<string>([target.id]);
     let cursor = target.baseRunId;
     while (cursor !== null && !seen.has(cursor)) {
@@ -527,11 +560,17 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
         deps.db
           .select()
           .from(runs)
-          .where(and(eq(runs.id, cursor), eq(runs.workspaceId, workspaceId)))
+          .where(
+            and(
+              eq(runs.id, cursor),
+              eq(runs.workspaceId, workspaceId),
+              eq(runs.graphId, targetGraphId),
+            ),
+          )
           .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
       );
       const parent = parentRows[0] === undefined ? null : normalizeChainRun(parentRows[0]);
-      if (parent === null) break;
+      if (parent === null || parent.graphId !== targetGraphId) break;
       byId.set(parent.id, parent);
       cursor = parent.baseRunId;
     }
@@ -545,13 +584,17 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
         deps.db
           .select()
           .from(runs)
-          .where(and(eq(runs.workspaceId, workspaceId), eq(runs.baseRunId, parentId))) as unknown as PromiseLike<
-          Record<string, unknown>[]
-        >,
+          .where(
+            and(
+              eq(runs.workspaceId, workspaceId),
+              eq(runs.graphId, targetGraphId),
+              eq(runs.baseRunId, parentId),
+            ),
+          ) as unknown as PromiseLike<Record<string, unknown>[]>,
       );
       for (const raw of childRows) {
         const child = normalizeChainRun(raw);
-        if (child === null || byId.has(child.id)) continue;
+        if (child === null || child.graphId !== targetGraphId || byId.has(child.id)) continue;
         byId.set(child.id, child);
         queue.push(child.id);
       }
@@ -562,19 +605,26 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
   const seenAncestors = new Set<string>([root.id]);
   while (root.baseRunId !== null) {
     const parent = byId.get(root.baseRunId);
-    if (parent === undefined || seenAncestors.has(parent.id)) break;
+    if (
+      parent === undefined ||
+      parent.graphId !== targetGraphId ||
+      seenAncestors.has(parent.id)
+    ) {
+      break;
+    }
     seenAncestors.add(parent.id);
     root = parent;
   }
 
   const childrenByParent = new Map<string, ChainRunLite[]>();
-  const adjacency: Array<{ parentRunId: string; child: ChainRunLite }> = [];
   for (const run of byId.values()) {
     if (run.baseRunId === null) continue;
+    if (run.graphId !== targetGraphId) continue;
+    const parent = byId.get(run.baseRunId);
+    if (parent === undefined || parent.graphId !== targetGraphId) continue;
     const list = childrenByParent.get(run.baseRunId);
     if (list === undefined) childrenByParent.set(run.baseRunId, [run]);
     else list.push(run);
-    adjacency.push({ parentRunId: run.baseRunId, child: run });
   }
   for (const list of childrenByParent.values()) {
     list.sort((left, right) => {
@@ -585,18 +635,42 @@ async function loadChain(deps: Dependencies, target: ChainRunLite): Promise<{
 
   const ordered: ChainRunLite[] = [];
   const seen = new Set<string>();
-  const queue = [root];
+  const depths = new Map<string, number>();
+  const queue: Array<{ run: ChainRunLite; depth: number }> = [{ run: root, depth: 0 }];
   while (queue.length > 0) {
     const current = queue.shift()!;
-    if (seen.has(current.id)) continue;
-    seen.add(current.id);
-    ordered.push(current);
-    for (const child of childrenByParent.get(current.id) ?? []) queue.push(child);
+    if (seen.has(current.run.id)) continue;
+    seen.add(current.run.id);
+    depths.set(current.run.id, current.depth);
+    ordered.push(current.run);
+    for (const child of childrenByParent.get(current.run.id) ?? []) {
+      if (!seen.has(child.id)) queue.push({ run: child, depth: current.depth + 1 });
+    }
+  }
+  const adjacency: Array<{ parentRunId: string; child: ChainRunLite }> = [];
+  for (const run of ordered) {
+    if (run.baseRunId === null) continue;
+    if (!seen.has(run.baseRunId)) continue;
+    adjacency.push({ parentRunId: run.baseRunId, child: run });
   }
   const chainRunIds = ordered.map((run) => run.id);
+  let latest = ordered[0]!;
+  let latestDepth = depths.get(latest.id) ?? 0;
+  for (const run of ordered) {
+    const depth = depths.get(run.id) ?? 0;
+    const newer =
+      depth > latestDepth ||
+      (depth === latestDepth &&
+        (run.createdAt.localeCompare(latest.createdAt) > 0 ||
+          (run.createdAt === latest.createdAt && run.id.localeCompare(latest.id) > 0)));
+    if (newer) {
+      latest = run;
+      latestDepth = depth;
+    }
+  }
   return {
     rootRunId: root.id,
-    latestRunId: chainRunIds.length === 0 ? root.id : chainRunIds[chainRunIds.length - 1]!,
+    latestRunId: ordered.length === 0 ? root.id : latest.id,
     chainRunIds,
     chainRuns: ordered,
     adjacency,
@@ -1005,6 +1079,348 @@ async function buildRunResponse(
   return { ok: true, view };
 }
 
+async function findActiveDescendantRunIds(
+  deps: Dependencies,
+  rootRunIds: readonly string[],
+): Promise<string[]> {
+  if (rootRunIds.length === 0) return [];
+  const workspaceId = deps.config.workspaceId;
+  const rows = await safeRows<Record<string, unknown>>(
+    deps.db
+      .select({
+        id: runs.id,
+        graphId: runs.graphId,
+        baseRunId: runs.baseRunId,
+        status: runs.status,
+      })
+      .from(runs)
+      .where(eq(runs.workspaceId, workspaceId)) as unknown as PromiseLike<
+      Record<string, unknown>[]
+    >,
+  );
+  const byId = new Map<string, ChainRunLite>();
+  const childrenByParent = new Map<string, ChainRunLite[]>();
+  for (const raw of rows) {
+    const row = normalizeChainRun(raw);
+    if (row === null) continue;
+    byId.set(row.id, row);
+  }
+  for (const row of byId.values()) {
+    if (row.baseRunId === null) continue;
+    const list = childrenByParent.get(row.baseRunId);
+    if (list === undefined) childrenByParent.set(row.baseRunId, [row]);
+    else list.push(row);
+  }
+  const active = new Set<string>();
+  const visited = new Set<string>();
+  for (const rootRunId of rootRunIds) {
+    const root = byId.get(rootRunId);
+    if (root === undefined) continue;
+    const queue = [root];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (visited.has(current.id)) continue;
+      visited.add(current.id);
+      if (!isTerminalStatus(current.status)) active.add(current.id);
+      for (const child of childrenByParent.get(current.id) ?? []) {
+        if (child.graphId !== root.graphId) continue;
+        if (!visited.has(child.id)) queue.push(child);
+      }
+    }
+  }
+  // Drop roots/descendants whose row appears terminal; active keys from the channel still abort
+  // independently even if the DB query raced behind their terminal write.
+  return Array.from(active);
+}
+
+function isTerminalStatus(status: string): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'aborted';
+}
+
+class McpPreflightUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'McpPreflightUnavailableError';
+  }
+}
+
+function graphHasMcpDependency(graph: GraphIR): boolean {
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'step') continue;
+    if (node.kind === 'mcp' && node.mcp !== undefined) return true;
+    if (node.kind === 'skill' && node.mcpServers !== undefined && node.mcpServers.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function withMcpProbeTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('MCP 可达性探测超时'));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+async function loadStrictMigrationMcpPreflight(
+  deps: Dependencies,
+  graph: GraphIR,
+): Promise<{ deterministic: McpPreflightInput | null; agentic: McpAgenticPreflightInput | null } | null> {
+  const steps: McpPreflightStep[] = [];
+  const mounts: McpPreflightServerMount[] = [];
+  for (const node of graph.nodes) {
+    if (node.nodeType !== 'step') continue;
+    if (node.kind === 'mcp' && node.mcp !== undefined) {
+      steps.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        serverId: node.mcp.serverId,
+        toolName: node.mcp.toolName,
+        arguments: node.mcp.arguments ?? {},
+      });
+      continue;
+    }
+    if (node.kind === 'skill' && node.mcpServers !== undefined && node.mcpServers.length > 0) {
+      for (const mount of node.mcpServers) {
+        mounts.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          serverId: mount.serverId,
+          ...(mount.allowedTools === undefined ? {} : { allowedTools: [...mount.allowedTools] }),
+        });
+      }
+    }
+  }
+  if (steps.length === 0 && mounts.length === 0) return null;
+  const store = deps.mcpServerStore;
+  const catalog = deps.mcpCatalog;
+  if (store === undefined || catalog === undefined) {
+    throw new McpPreflightUnavailableError('MCP 预检依赖不可用，无法确认工作流引用的 MCP 状态');
+  }
+  const workspaceId = deps.config.workspaceId;
+  const serverIds = [
+    ...new Set([...steps.map((step) => step.serverId), ...mounts.map((mount) => mount.serverId)]),
+  ];
+  const records = new Map<string, Awaited<ReturnType<typeof store.describe>> | null>();
+  await Promise.all(
+    serverIds.map(async (serverId) => {
+      records.set(serverId, await store.describe(workspaceId, serverId));
+    }),
+  );
+
+  const environment = deps.environment;
+  let filledEnvKeys: Set<string> | null = null;
+  if (environment !== undefined && typeof environment.list === 'function') {
+    const envMetas = await environment.list();
+    const list = Array.isArray(envMetas) ? envMetas : [];
+    filledEnvKeys = new Set(
+      list
+        .filter((meta) => meta?.filled !== false && typeof meta?.key === 'string')
+        .map((meta) => meta.key),
+    );
+  }
+  const isVaultFilled = async (
+    targetWorkspaceId: string,
+    vaultId: string | undefined,
+  ): Promise<boolean> => {
+    if (vaultId === undefined || vaultId.trim() === '') return false;
+    if (deps.secretVault === undefined) return false;
+    const description = await deps.secretVault.describe(targetWorkspaceId, vaultId);
+    return description?.filled === true;
+  };
+  const missingEnvByServer = new Map<string, string[]>();
+  const missingCredentialsByServer = new Map<string, string[]>();
+  for (const serverId of serverIds) {
+    const record = records.get(serverId) ?? null;
+    if (record === null) continue;
+    const missingEnv: string[] = [];
+    const missingCredentials: string[] = [];
+    const headersRefs =
+      record.config.transport === 'stdio' ? undefined : record.config.headersRefs;
+    for (const slot of record.credentialRefs ?? []) {
+      if (slot.slot.startsWith('env:')) {
+        const key = slot.slot.slice('env:'.length);
+        if (key === '') continue;
+        if (slot.kind === 'vault') {
+          if (!(await isVaultFilled(workspaceId, slot.vaultId))) missingEnv.push(key);
+        } else {
+          const sourceKey = slot.envKey ?? key;
+          if (filledEnvKeys !== null && !filledEnvKeys.has(sourceKey)) {
+            missingEnv.push(sourceKey);
+          }
+        }
+        continue;
+      }
+      if (slot.slot.startsWith('header:')) {
+        const headerName = slot.slot.slice('header:'.length);
+        if (slot.kind === 'vault') {
+          if (!(await isVaultFilled(workspaceId, slot.vaultId))) {
+            missingCredentials.push(`请求头「${headerName}」`);
+          }
+        } else {
+          const ref = headersRefs?.[headerName];
+          if (ref?.kind === 'env') {
+            if (filledEnvKeys !== null && !filledEnvKeys.has(ref.key)) missingEnv.push(ref.key);
+          } else if (filledEnvKeys !== null) {
+            missingCredentials.push(`请求头「${headerName}」`);
+          }
+        }
+      }
+    }
+    if (missingEnv.length > 0) missingEnvByServer.set(serverId, missingEnv);
+    if (missingCredentials.length > 0) missingCredentialsByServer.set(serverId, missingCredentials);
+  }
+
+  const metadata = new Map<
+    string,
+    {
+      record: Awaited<ReturnType<typeof store.describe>> | null;
+      oauthStatus: McpPreflightServerState['oauthStatus'];
+      missingCredentials: string[];
+    }
+  >();
+  for (const serverId of serverIds) {
+    const record = records.get(serverId) ?? null;
+    let oauthStatus: McpPreflightServerState['oauthStatus'];
+    const missingCredentials = [...(missingCredentialsByServer.get(serverId) ?? [])];
+    if (
+      record !== null &&
+      record.config.transport !== 'stdio' &&
+      record.config.oauthConnectionId !== undefined
+    ) {
+      const conn = await deps.mcpOAuthStore?.describe(
+        workspaceId,
+        record.config.oauthConnectionId,
+      );
+      if (conn !== undefined && conn !== null) oauthStatus = conn.status;
+      else missingCredentials.push('OAuth 授权连接');
+    }
+    metadata.set(serverId, { record, oauthStatus, missingCredentials });
+  }
+
+  const probes = new Map<string, { reachable: boolean; reason?: string }>();
+  const execution = deps.mcpExecution;
+  if (execution !== undefined) {
+    const timeoutMs = deps.mcpPreflightProbeOptions?.timeoutMs ?? 3000;
+    await Promise.all(
+      serverIds.map(async (serverId) => {
+        const entry = metadata.get(serverId);
+        const record = entry?.record ?? null;
+        if (record === null || !record.enabled) return;
+        if ((missingEnvByServer.get(serverId)?.length ?? 0) > 0) return;
+        if ((entry?.missingCredentials.length ?? 0) > 0) return;
+        if (entry?.oauthStatus !== undefined && entry.oauthStatus !== 'authorized') return;
+        let client: Awaited<ReturnType<typeof execution.connect>> | null = null;
+        try {
+          const operation = (async () => {
+            const connected = await execution.connect(record);
+            client = connected;
+            await connected.listTools();
+          })();
+          await withMcpProbeTimeout(operation, timeoutMs);
+          probes.set(serverId, { reachable: true });
+        } catch (error) {
+          probes.set(serverId, {
+            reachable: false,
+            reason: 'MCP 可达性探测失败',
+          });
+        } finally {
+          const activeClient = client as Awaited<ReturnType<typeof execution.connect>> | null;
+          if (activeClient !== null) {
+            await activeClient.close().catch(() => undefined);
+          }
+          await execution.close(record.id).catch(() => undefined);
+        }
+      }),
+    );
+  }
+
+  const servers: McpPreflightServerState[] = [];
+  const tools: McpPreflightToolState[] = [];
+  for (const serverId of serverIds) {
+    const entry = metadata.get(serverId);
+    const record = entry?.record ?? null;
+    const oauthStatus = entry?.oauthStatus;
+    const missingCredentials = entry?.missingCredentials ?? [];
+    const probe = probes.get(serverId);
+    servers.push({
+      serverId,
+      ...(record === null ? { missing: true } : { name: record.name, enabled: record.enabled }),
+      ...(oauthStatus === undefined ? {} : { oauthStatus }),
+      ...(missingEnvByServer.has(serverId)
+        ? { missingEnvKeys: missingEnvByServer.get(serverId) }
+        : {}),
+      ...(missingCredentials.length > 0 ? { missingCredentialSlots: missingCredentials } : {}),
+      ...(probe === undefined || probe.reachable
+        ? {}
+        : {
+            unreachable: true,
+            ...(probe.reason === undefined ? {} : { unreachableReason: probe.reason }),
+          }),
+    });
+
+    if (record === null) continue;
+    const serverSteps = steps.filter((step) => step.serverId === serverId);
+    for (const step of serverSteps) {
+      if (typeof catalog.getToolSchema !== 'function') {
+        throw new McpPreflightUnavailableError('MCP 工具目录缺少工具 Schema 读取能力');
+      }
+      const schema = await catalog.getToolSchema(workspaceId, serverId, step.toolName);
+      if (schema === null) continue;
+      if (typeof catalog.listToolsDetailed !== 'function') {
+        throw new McpPreflightUnavailableError('MCP 工具目录缺少工具列表读取能力');
+      }
+      const detailed = await catalog.listToolsDetailed(workspaceId, serverId);
+      const view = detailed.find((candidate) => candidate.name === step.toolName);
+      const signature = mcpToolSchemaSignature(schema.inputSchema);
+      tools.push({
+        serverId,
+        toolName: step.toolName,
+        enabled: view?.enabled ?? true,
+        schemaHash: signature.schemaHash,
+        requiredParamsHash: signature.requiredParamsHash,
+        inputSchema: schema.inputSchema,
+      });
+    }
+  }
+
+  let snapshot: RunMcpSnapshotV1 | null = null;
+  if (steps.length > 0) {
+    const rows = await deps.db
+      .select({ mcpSnapshot: runs.mcpSnapshot })
+      .from(runs)
+      .where(
+        and(
+          eq(runs.workspaceId, workspaceId),
+          eq(runs.graphId, graph.graphId),
+          isNotNull(runs.mcpSnapshot),
+        ),
+      )
+      .orderBy(desc(runs.createdAt))
+      .limit(1);
+    const value = rows[0]?.mcpSnapshot;
+    if (value !== null && value !== undefined) {
+      const candidate = value as Partial<RunMcpSnapshotV1>;
+      if (candidate.version === 1 && Array.isArray(candidate.servers)) {
+        snapshot = candidate as RunMcpSnapshotV1;
+      }
+    }
+  }
+  return {
+    deterministic:
+      steps.length === 0
+        ? null
+        : { steps, servers, tools, ...(snapshot === null ? {} : { snapshot }) },
+    agentic: mounts.length === 0 ? null : { mounts, servers },
+  };
+}
+
 /* ------------------------------------------- Router ------------------------------------------- */
 
 export function createMigrationRoutes(
@@ -1014,6 +1430,7 @@ export function createMigrationRoutes(
 ): Hono {
   const api = new Hono();
   const workspaceId = deps.config.workspaceId;
+  channel.setDescendantRunResolver((rootRunIds) => findActiveDescendantRunIds(deps, rootRunIds));
   const expectedPort = (): number | null => {
     const port = options.getPort();
     return typeof port === 'number' && Number.isInteger(port) && port > 0 ? port : null;
@@ -1168,7 +1585,7 @@ export function createMigrationRoutes(
     }
     try {
       const rows = await store.list();
-      const summaries = summarizeEnvironmentVariables(rows);
+      const summaries = summarizeMigrationEnvironmentVariables(rows);
       return c.json({ variables: summaries, environmentVariables: summaries });
     } catch {
       return jsonError(c, 500, 'internal_error', '读取环境变量元数据失败');
@@ -1795,8 +2212,20 @@ export function createMigrationRoutes(
   });
 
   api.post('/runs', async (c) => {
+    const requestGeneration = channel.generation;
+    const closedResponse = (): Response =>
+      jsonError(
+        c,
+        401,
+        'unauthorized',
+        '迁移通道已关闭或已重启，请重新启动通道并获取新令牌',
+      );
+    const ensureChannelActive = (): Response | null =>
+      channel.isGenerationActive(requestGeneration) ? null : closedResponse();
     const parsed = await readJsonBody(c);
     if (!parsed.ok) return parsed.response;
+    const afterBody = ensureChannelActive();
+    if (afterBody !== null) return afterBody;
     const body = parsed.body;
     const graphIdRaw = body['graphId'];
     if (typeof graphIdRaw !== 'string' || graphIdRaw.trim() === '') {
@@ -1807,6 +2236,8 @@ export function createMigrationRoutes(
       return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
     }
     const draft = await deps.workbench.load(workspaceId, graphId).catch(() => null);
+    const afterDraft = ensureChannelActive();
+    if (afterDraft !== null) return afterDraft;
     if (draft === null) {
       return jsonError(c, 404, 'not_found', '工作流草稿不存在');
     }
@@ -1817,6 +2248,8 @@ export function createMigrationRoutes(
       deps.environment === undefined
         ? []
         : await deps.environment.list().catch(() => [] as EnvironmentVariableMeta[]);
+    const afterEnv = ensureChannelActive();
+    if (afterEnv !== null) return afterEnv;
     const gaps = evaluateMissingEnvBindings({
       graph,
       blackboard: draft.blackboard,
@@ -1882,6 +2315,9 @@ export function createMigrationRoutes(
         }
       }
     }
+
+    const afterAccounts = ensureChannelActive();
+    if (afterAccounts !== null) return afterAccounts;
 
     // 3) Model preflight (catalog optional for minimal local/unwired test harnesses).
     let imageStepIds: string[] = [];
@@ -1980,8 +2416,43 @@ export function createMigrationRoutes(
       }
     }
 
-    // 4) MCP preflight.
-    const mcpPreflight = await loadMcpPreflightInput(deps, graph).catch(() => null);
+    const afterModel = ensureChannelActive();
+    if (afterModel !== null) return afterModel;
+
+    // 4) MCP preflight. Distinguish "no MCP dependency" from "could not read/check MCP
+    // state": a thrown read/check failure is a retryable 503, never a silent pass.
+    const mcpDependency = graphHasMcpDependency(graph);
+    let mcpPreflight: Awaited<ReturnType<typeof loadStrictMigrationMcpPreflight>> = null;
+    if (mcpDependency) {
+      try {
+        mcpPreflight = await loadStrictMigrationMcpPreflight(deps, graph);
+      } catch {
+        return jsonError(
+          c,
+          503,
+          'mcp_preflight_failed',
+          '运行前 MCP 预检失败：无法确认工作流引用的 MCP 服务器与工具状态，请稍后重试。',
+          {
+            retryable: true,
+            hint: '本次试跑未启动，也未占用试跑名额；请检查 MCP 配置或稍后安全重试。',
+          },
+        );
+      }
+      if (mcpPreflight === null) {
+        return jsonError(
+          c,
+          503,
+          'mcp_preflight_failed',
+          '运行前 MCP 预检失败：无法确认工作流引用的 MCP 服务器与工具状态，请稍后重试。',
+          {
+            retryable: true,
+            hint: '本次试跑未启动，也未占用试跑名额；请检查 MCP 配置或稍后安全重试。',
+          },
+        );
+      }
+    }
+    const afterMcp = ensureChannelActive();
+    if (afterMcp !== null) return afterMcp;
     if (mcpPreflight !== null) {
       const mcpBlocks = [
         ...(mcpPreflight.deterministic === null
@@ -2033,11 +2504,14 @@ export function createMigrationRoutes(
       }
     }
 
+    const afterSnapshot = ensureChannelActive();
+    if (afterSnapshot !== null) return afterSnapshot;
     const runId = randomUUID();
     // Synchronous reservation BEFORE triggerRun so concurrent requests cannot exceed the cap.
     try {
-      channel.beginTrial(graphId, runId);
+      channel.beginTrial(graphId, runId, requestGeneration);
     } catch (error) {
+      if (error instanceof MigrationChannelClosedError) return closedResponse();
       if (error instanceof MigrationTrialCircuitOpenError) {
         return jsonError(c, 429, 'trial_circuit_open', error.reason, {
           hint: error.hint,
@@ -2049,6 +2523,13 @@ export function createMigrationRoutes(
 
     try {
       await seedMigrationEntryArtifacts(deps, runId, graphSnapshot, draft.blackboard);
+      if (
+        !channel.isGenerationActive(requestGeneration) ||
+        !channel.isTrialReservationActive(runId, requestGeneration)
+      ) {
+        channel.failTrialStart(graphId, runId);
+        return closedResponse();
+      }
       await deps.durableRunner.runner.triggerRun({
         runId,
         graphSnapshot,
@@ -2067,8 +2548,32 @@ export function createMigrationRoutes(
           : {}),
       });
     } catch {
+      if (
+        !channel.isGenerationActive(requestGeneration) ||
+        !channel.isTrialReservationActive(runId, requestGeneration)
+      ) {
+        await Promise.allSettled([
+          channel.abortTrialRun(runId),
+          abortRunById(deps, runId),
+        ]);
+        channel.failTrialStart(graphId, runId);
+        return closedResponse();
+      }
       channel.failTrialStart(graphId, runId);
       return jsonError(c, 500, 'trigger_failed', '启动试跑失败，请检查运行环境后重试');
+    }
+    if (
+      !channel.isGenerationActive(requestGeneration) ||
+      !channel.isTrialReservationActive(runId, requestGeneration)
+    ) {
+      // The channel closed (or the reservation was canceled) while `triggerRun` was running:
+      // the run row may now exist, so abort it explicitly to avoid an orphan run.
+      await Promise.allSettled([
+        channel.abortTrialRun(runId),
+        abortRunById(deps, runId),
+      ]);
+      channel.failTrialStart(graphId, runId);
+      return closedResponse();
     }
     return c.json({ runId, status: 'queued' }, 201);
   });
