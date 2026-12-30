@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   PendingApprovalNotifier,
+  buildMigrationDeepLinkPayload,
   describePendingNotification,
   pendingApprovalNotificationId,
   type PendingApprovalLike,
@@ -61,7 +62,29 @@ describe('pending approval notification helpers', () => {
     const takeover = describePendingNotification(
       approval({ checkpointKind: 'operator_takeover', stepLabel: '发布' }),
     );
-    expect(takeover.title).toContain('接管');
+    expect(takeover.title).toBe('任务等待人工接管');
+    const stalled = describePendingNotification(
+      approval({ checkpointKind: 'stalled', stepLabel: '提交表单' }),
+    );
+    expect(stalled.title).toBe('任务停滞等待人工处理');
+    expect(stalled.body).toContain('提交表单');
+  });
+
+  it('builds a complete deep-link payload for notification click callbacks', () => {
+    const payload = buildMigrationDeepLinkPayload(
+      approval({
+        graphId: 'graph-42',
+        checkpointKind: 'browser_login',
+        browserSessionId: 'browser-session-7',
+      }),
+    );
+    expect(payload).toEqual({
+      graphId: 'graph-42',
+      runId: 'run-1',
+      nodeId: 'node-1',
+      checkpointKind: 'browser_login',
+      browserSessionId: 'browser-session-7',
+    });
   });
 });
 
@@ -69,12 +92,14 @@ describe('PendingApprovalNotifier', () => {
   it('polls the loopback endpoint with bearer auth and notifies each id once', async () => {
     const first = approval();
     const login = approval({
+      graphId: 'graph-login',
       runId: 'run-2',
       nodeId: 'node-2',
       checkpointKind: 'browser_login',
       checkpointId: 'cp-login-1',
       stepLabel: '登录',
       siteDomain: 'example.com',
+      browserSessionId: 'bs-login-1',
     });
     let pending: PendingApprovalLike[] = [first, login];
     const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) =>
@@ -102,6 +127,20 @@ describe('PendingApprovalNotifier', () => {
       'Bearer test-operator-token',
     );
     expect(notified.some((entry) => entry.id === 'checkpoint:cp-login-1')).toBe(true);
+    const loginNotification = notified.find((entry) => entry.id === 'checkpoint:cp-login-1');
+    expect(loginNotification?.item.graphId).toBe('graph-login');
+    expect(loginNotification?.item.browserSessionId).toBe('bs-login-1');
+    expect(
+      loginNotification === undefined
+        ? undefined
+        : buildMigrationDeepLinkPayload(loginNotification.item),
+    ).toEqual({
+      graphId: 'graph-login',
+      runId: 'run-2',
+      nodeId: 'node-2',
+      checkpointKind: 'browser_login',
+      browserSessionId: 'bs-login-1',
+    });
 
     const secondPoll = await notifier.pollOnce();
     expect(secondPoll).toEqual([]);
