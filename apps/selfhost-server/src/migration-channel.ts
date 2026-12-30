@@ -110,6 +110,27 @@ interface ActiveTrialEntry {
   canceled?: boolean;
 }
 
+export interface MigrationChainSnapshotNode {
+  id: string;
+  graphId: string;
+  status: string;
+  depth: number;
+}
+
+export interface MigrationChainSnapshotEdge {
+  parentRunId: string;
+  childRunId: string;
+}
+
+export interface MigrationChainSnapshot {
+  generation: number;
+  rootRunId: string;
+  graphId: string;
+  nodes: readonly MigrationChainSnapshotNode[];
+  edges: readonly MigrationChainSnapshotEdge[];
+  targetRunId?: string;
+}
+
 interface InternalWorkflowSummary extends MigrationWorkflowSummary {}
 
 function cloneScope(scope: MigrationChannelScope): MigrationChannelScope {
@@ -163,6 +184,7 @@ export class MigrationChannel {
   #token: string | null = null;
   #generation = 0;
   #stopPromise?: Promise<MigrationChannelStatus>;
+  #replacementCleanup?: Promise<void>;
   #scope: MigrationChannelScope = { mode: 'create_only' };
   #lockedGraphId: string | null = null;
   #createdGraphIds = new Set<string>();
@@ -236,9 +258,17 @@ export class MigrationChannel {
   /** Start a fresh channel session. Any previous token is revoked immediately. */
   start(scope: MigrationChannelScope = { mode: 'create_only' }): MigrationChannelStart {
     const normalized = normalizeScope(scope);
-    if (this.#enabled && this.#active.size > 0) {
-      this.#triggerAbortForAllActive();
+    // Capture the old session's run ids BEFORE advancing the generation / clearing state so
+    // replacement cleanup can never mix old descendants with the new session.
+    const replacedActiveRunIds = Array.from(this.#active.keys());
+    const replacedRootRunIds = new Set<string>();
+    for (const entry of this.#active.values()) {
+      entry.canceled = true;
+      replacedRootRunIds.add(entry.rootRunId);
     }
+    for (const rootRunId of this.#knownRoots.values()) replacedRootRunIds.add(rootRunId);
+    const shouldCleanupReplaced = this.#enabled;
+    const previousCleanup = this.#replacementCleanup;
     this.#generation += 1;
     this.#stopPromise = undefined;
     const token = randomBytes(32).toString('base64url');
@@ -262,6 +292,20 @@ export class MigrationChannel {
     this.#runDepths = new Map<string, number>();
     this.#chainChildren = new Map<string, Set<string>>();
     this.#recordedRootOutcomes = new Set<string>();
+    if (shouldCleanupReplaced) {
+      // Invoke the shared cleanup immediately: known active runs abort synchronously, a
+      // synchronous resolver aborts descendants before start() returns, and an async resolver
+      // settles through allSettled in the background without blocking start().
+      const cleanup = this.#cleanupSessionRuns(
+        replacedActiveRunIds,
+        Array.from(replacedRootRunIds),
+      );
+      this.#replacementCleanup =
+        previousCleanup === undefined
+          ? cleanup
+          : Promise.allSettled([previousCleanup, cleanup]).then(() => undefined);
+      void cleanup.catch(() => undefined);
+    }
     this.#pushActivity('connected', '迁移通道已启动，等待外部助手连接');
     const status = this.getStatus();
     this.#emit({ kind: 'channel_changed', status });
@@ -300,31 +344,52 @@ export class MigrationChannel {
     }
     for (const rootRunId of this.#knownRoots.values()) rootRunIds.add(rootRunId);
     this.#active.clear();
-    const discovered = await this.#discoverActiveDescendants(Array.from(rootRunIds));
-    const abortIds = new Set<string>(activeRunIds);
-    for (const runId of discovered) {
-      if (typeof runId === 'string' && runId !== '') abortIds.add(runId);
-    }
-    const aborts: Promise<unknown>[] = [];
-    for (const runId of abortIds) {
-      aborts.push(this.#invokeAbort(runId));
-    }
+    const previousReplacementCleanup = this.#replacementCleanup;
     const status = this.getStatus();
     this.#emit({ kind: 'channel_changed', status });
-    // Abort callbacks are invoked synchronously above; wait for their settlement so a direct
-    // `await channel.stop()` observes persistence complete, but never fail shutdown on one.
-    await Promise.allSettled(aborts);
+    // Abort known active runs immediately; wait for descendant discovery + all abort callbacks
+    // (including any replacement cleanup started by a prior start()) to settle so a direct
+    // `await channel.stop()` observes persistence complete.
+    const cleanup = this.#cleanupSessionRuns(activeRunIds, Array.from(rootRunIds));
+    await Promise.allSettled([
+      ...(previousReplacementCleanup === undefined ? [] : [previousReplacementCleanup]),
+      cleanup,
+    ]);
     return this.getStatus();
   }
 
-  async #discoverActiveDescendants(rootRunIds: readonly string[]): Promise<string[]> {
-    if (rootRunIds.length === 0 || this.#descendantResolver === undefined) return [];
+  /** Abort known active runs and every resolver-discovered descendant, then await settlement. */
+  #cleanupSessionRuns(
+    activeRunIds: readonly string[],
+    rootRunIds: readonly string[],
+  ): Promise<void> {
+    const aborted = new Set<string>();
+    const aborts: Promise<unknown>[] = [];
+    const abortOne = (runId: string): void => {
+      if (typeof runId !== 'string' || runId === '' || aborted.has(runId)) return;
+      aborted.add(runId);
+      aborts.push(this.#invokeAbort(runId));
+    };
+    for (const runId of activeRunIds) abortOne(runId);
+    const finish = (): Promise<void> => Promise.allSettled(aborts).then(() => undefined);
+    const resolver = this.#descendantResolver;
+    if (resolver === undefined || rootRunIds.length === 0) return finish();
+    let resolved: readonly string[] | Promise<readonly string[]>;
     try {
-      const resolved = await this.#descendantResolver(rootRunIds);
-      return Array.isArray(resolved) ? resolved.filter((id): id is string => typeof id === 'string') : [];
+      resolved = resolver(rootRunIds);
     } catch {
-      return [];
+      return finish();
     }
+    if (Array.isArray(resolved)) {
+      for (const runId of resolved) abortOne(runId);
+      return finish();
+    }
+    return Promise.resolve(resolved)
+      .then((ids) => {
+        for (const runId of ids) abortOne(runId);
+        return finish();
+      })
+      .catch(() => finish());
   }
 
   /** True when `generation` is the still-active channel session. */
@@ -396,7 +461,11 @@ export class MigrationChannel {
   }
 
   /** Record a workflow created through `POST /workflows` / `POST /workflows/import`. */
-  recordWorkflowCreated(input: MigrationWorkflowInput): MigrationWorkflowSummary {
+  recordWorkflowCreated(
+    input: MigrationWorkflowInput,
+    generation: number = this.#generation,
+  ): MigrationWorkflowSummary | null {
+    if (!this.isGenerationActive(generation)) return null;
     const graphId = input.graphId;
     this.#createdGraphIds.add(graphId);
     const now = this.#now().toISOString();
@@ -424,7 +493,11 @@ export class MigrationChannel {
   }
 
   /** Refresh a workflow summary without adding an activity (e.g. loading a locked draft). */
-  rememberWorkflow(input: MigrationWorkflowInput): MigrationWorkflowSummary | null {
+  rememberWorkflow(
+    input: MigrationWorkflowInput,
+    generation: number = this.#generation,
+  ): MigrationWorkflowSummary | null {
+    if (!this.isGenerationActive(generation)) return null;
     if (!this.allowsGraph(input.graphId)) return null;
     const existing = this.#workflows.get(input.graphId);
     if (existing === undefined && !this.#createdGraphIds.has(input.graphId)) {
@@ -448,7 +521,11 @@ export class MigrationChannel {
   }
 
   /** Record a draft mutation made through the migration channel. */
-  recordDraftUpdated(input: MigrationWorkflowInput): MigrationWorkflowSummary {
+  recordDraftUpdated(
+    input: MigrationWorkflowInput,
+    generation: number = this.#generation,
+  ): MigrationWorkflowSummary | null {
+    if (!this.isGenerationActive(generation)) return null;
     const existing = this.#workflows.get(input.graphId);
     const now = this.#now().toISOString();
     const summary: InternalWorkflowSummary = {
@@ -473,7 +550,12 @@ export class MigrationChannel {
     return { ...summary };
   }
 
-  recordSecretImported(targetKey: string, graphId?: string): void {
+  recordSecretImported(
+    targetKey: string,
+    graphId?: string,
+    generation: number = this.#generation,
+  ): boolean {
+    if (!this.isGenerationActive(generation)) return false;
     this.#pushActivity(
       'secret_imported',
       `已盲导入敏感变量 ${targetKey}`,
@@ -485,14 +567,23 @@ export class MigrationChannel {
       ...(graphId === undefined ? {} : { graphId }),
     });
     this.#emit({ kind: 'channel_changed', status: this.getStatus() });
+    return true;
   }
 
   recordActivity(
     kind: MigrationActivityItem['kind'],
     message: string,
-    options: { graphId?: string; runId?: string } = {},
-  ): MigrationActivityItem {
-    return this.#pushActivity(kind, message, options);
+    options: { graphId?: string; runId?: string; generation?: number } | number = {},
+    generationOverride?: number,
+  ): MigrationActivityItem | null {
+    const opts = typeof options === 'number' ? { generation: options } : options;
+    const generation =
+      generationOverride ?? opts.generation ?? this.#generation;
+    if (!this.isGenerationActive(generation)) return null;
+    return this.#pushActivity(kind, message, {
+      ...(opts.graphId === undefined ? {} : { graphId: opts.graphId }),
+      ...(opts.runId === undefined ? {} : { runId: opts.runId }),
+    });
   }
 
   /**
@@ -553,18 +644,25 @@ export class MigrationChannel {
    * run leaves the active set, and the root outcome is finalized when its active leaf set is
    * empty (leaf statuses in topology order decide the outcome).
    */
-  observeRunStatus(runId: string, status: string): void {
+  observeRunStatus(
+    runId: string,
+    status: string,
+    generation: number = this.#generation,
+  ): boolean {
+    if (!this.isGenerationActive(generation)) return false;
     const entry = this.#active.get(runId);
     const rootRunId = entry?.rootRunId ?? this.#knownRoots.get(runId);
-    if (rootRunId === undefined) return;
+    if (rootRunId === undefined) return true;
     const graphId = entry?.graphId ?? this.#rootGraphs.get(rootRunId);
-    if (graphId === undefined) return;
+    if (graphId === undefined) return true;
+    const rootGeneration = this.#rootGenerations.get(rootRunId);
+    if (rootGeneration !== undefined && rootGeneration !== this.#generation) return false;
     this.#runStatuses.set(runId, status);
     if (entry === undefined) {
       if (isTerminalStatus(status)) {
         this.#settleRootIfIdle(rootRunId, status, runId, graphId);
       }
-      return;
+      return true;
     }
     const previous = entry.status;
     entry.status = status;
@@ -576,10 +674,10 @@ export class MigrationChannel {
         this.#syncActiveChainStatus(rootRunId, graphId);
         this.#emit({ kind: 'trial_updated', graphId, runId, status });
         this.#emit({ kind: 'channel_changed', status: this.getStatus() });
-        return;
+        return true;
       }
       this.#settleRootIfIdle(rootRunId, status, runId, graphId);
-      return;
+      return true;
     }
     const effectiveStatus = this.#effectiveActiveStatus(rootRunId) ?? status;
     this.#setWorkflowTrialStatus(graphId, effectiveStatus);
@@ -597,6 +695,7 @@ export class MigrationChannel {
       entry.lastReportedStatus = status;
       this.#emit({ kind: 'channel_changed', status: this.getStatus() });
     }
+    return true;
   }
 
   /**
@@ -609,15 +708,17 @@ export class MigrationChannel {
     childRunId: string,
     status: string,
     graphId?: string,
-  ): void {
-    if (parentRunId === childRunId) return;
+    generation: number = this.#generation,
+  ): boolean {
+    if (!this.isGenerationActive(generation)) return false;
+    if (parentRunId === childRunId) return true;
     const parentEntry = this.#active.get(parentRunId);
     const rootRunId = this.#knownRoots.get(parentRunId) ?? parentEntry?.rootRunId;
-    if (rootRunId === undefined) return;
+    if (rootRunId === undefined) return true;
     const rootGraphId = this.#rootGraphs.get(rootRunId) ?? parentEntry?.graphId;
     const resolvedGraphId = graphId ?? parentEntry?.graphId ?? rootGraphId;
-    if (resolvedGraphId === undefined) return;
-    if (rootGraphId !== undefined && resolvedGraphId !== rootGraphId) return;
+    if (resolvedGraphId === undefined) return true;
+    if (rootGraphId !== undefined && resolvedGraphId !== rootGraphId) return true;
     if (rootGraphId === undefined) this.#rootGraphs.set(rootRunId, resolvedGraphId);
     this.#knownRoots.set(childRunId, rootRunId);
     const children = this.#chainChildren.get(parentRunId) ?? new Set<string>();
@@ -629,7 +730,7 @@ export class MigrationChannel {
     this.#runDepths.set(childRunId, depth);
     this.#runStatuses.set(childRunId, status);
     const existing = this.#active.get(childRunId);
-    const generation = this.#rootGenerations.get(rootRunId) ?? this.#generation;
+    const entryGeneration = this.#rootGenerations.get(rootRunId) ?? this.#generation;
     if (isTerminalStatus(status)) {
       if (existing !== undefined) this.#active.delete(childRunId);
       if (this.#activeEntriesForRoot(rootRunId).length === 0) {
@@ -644,13 +745,13 @@ export class MigrationChannel {
         });
         this.#emit({ kind: 'channel_changed', status: this.getStatus() });
       }
-      return;
+      return true;
     }
     if (existing === undefined) {
       this.#active.set(childRunId, {
         graphId: resolvedGraphId,
         rootRunId,
-        generation,
+        generation: entryGeneration,
         status,
         lastReportedStatus: status,
         depth,
@@ -659,8 +760,148 @@ export class MigrationChannel {
       this.#emit({ kind: 'channel_changed', status: this.getStatus() });
     } else {
       existing.depth = depth;
-      this.observeRunStatus(childRunId, status);
+      this.observeRunStatus(childRunId, status, generation);
     }
+    return true;
+  }
+
+  /**
+   * Atomically reconcile the full baseRunId tree snapshot for one tracked root run.
+   * All node statuses and parent->child edges are applied first; only afterwards is the
+   * root's active leaf set evaluated, so per-edge iteration can never settle prematurely.
+   * A stale generation silently drops the passive tracking write.
+   */
+  syncChainSnapshot(snapshot: MigrationChainSnapshot): boolean {
+    if (!this.isGenerationActive(snapshot.generation)) return false;
+    const { rootRunId, graphId } = snapshot;
+    const tracked =
+      this.#rootGenerations.has(rootRunId) ||
+      this.#knownRoots.get(rootRunId) === rootRunId ||
+      this.#active.has(rootRunId);
+    if (!tracked) return true;
+    const knownGraphId = this.#rootGraphs.get(rootRunId);
+    if (knownGraphId !== undefined && knownGraphId !== graphId) return true;
+    const rootGeneration = this.#rootGenerations.get(rootRunId) ?? snapshot.generation;
+    if (rootGeneration !== this.#generation) return false;
+
+    const nodeById = new Map<string, MigrationChainSnapshotNode>();
+    for (const node of snapshot.nodes) {
+      if (node.graphId !== graphId) continue;
+      if (typeof node.id !== 'string' || node.id === '') continue;
+      nodeById.set(node.id, node);
+    }
+    const rootNode = nodeById.get(rootRunId);
+    if (rootNode === undefined) return true;
+    if (knownGraphId === undefined) this.#rootGraphs.set(rootRunId, graphId);
+
+    const previousEntries = new Map<string, ActiveTrialEntry>();
+    for (const [runId, entry] of this.#active) {
+      if (entry.rootRunId === rootRunId) previousEntries.set(runId, { ...entry });
+    }
+    let changed = false;
+
+    // 1) Apply every node status, depth and root membership first.
+    for (const node of nodeById.values()) {
+      this.#knownRoots.set(node.id, rootRunId);
+      this.#runStatuses.set(node.id, node.status);
+      this.#runDepths.set(node.id, node.depth);
+      this.#chainChildren.delete(node.id);
+    }
+    // 2) Replace edge relations for this snapshot tree.
+    for (const edge of snapshot.edges) {
+      if (!nodeById.has(edge.parentRunId) || !nodeById.has(edge.childRunId)) continue;
+      if (edge.parentRunId === edge.childRunId) continue;
+      const children = this.#chainChildren.get(edge.parentRunId) ?? new Set<string>();
+      children.add(edge.childRunId);
+      this.#chainChildren.set(edge.parentRunId, children);
+    }
+    // 3) Reconcile the active set: terminal nodes leave; non-terminal nodes join/stay.
+    for (const node of nodeById.values()) {
+      const existing = this.#active.get(node.id);
+      if (isTerminalStatus(node.status)) {
+        if (existing !== undefined) {
+          this.#active.delete(node.id);
+          changed = true;
+          const previousStatus = existing.status;
+          if (previousStatus !== node.status) {
+            this.#emit({
+              kind: 'trial_updated',
+              graphId,
+              runId: node.id,
+              status: node.status,
+            });
+          }
+        }
+        continue;
+      }
+      if (existing === undefined) {
+        this.#active.set(node.id, {
+          graphId,
+          rootRunId,
+          generation: rootGeneration,
+          status: node.status,
+          lastReportedStatus: node.status,
+          depth: node.depth,
+          canceled: false,
+        });
+        changed = true;
+      } else {
+        const previousStatus = existing.status;
+        existing.graphId = graphId;
+        existing.rootRunId = rootRunId;
+        existing.generation = rootGeneration;
+        existing.status = node.status;
+        existing.depth = node.depth;
+        existing.canceled = false;
+        if (previousStatus !== node.status) {
+          changed = true;
+          this.#emit({
+            kind: 'trial_updated',
+            graphId,
+            runId: node.id,
+            status: node.status,
+          });
+          if (statusNeedsHuman(node.status) && existing.waitingNoted !== true) {
+            existing.waitingNoted = true;
+            this.#pushActivity(
+              'trial_waiting_human',
+              '试跑正在等待人工处理（登录/断点）',
+              { graphId, runId: node.id },
+            );
+          } else if (node.status === 'running' && existing.lastReportedStatus !== 'running') {
+            this.#pushActivity('trial_step', '试跑步骤推进中', { graphId, runId: node.id });
+          }
+          existing.lastReportedStatus = node.status;
+        }
+        if (existing.waitingNoted !== true && statusNeedsHuman(node.status)) {
+          existing.waitingNoted = true;
+          this.#pushActivity('trial_waiting_human', '试跑正在等待人工处理（登录/断点）', {
+            graphId,
+            runId: node.id,
+          });
+        }
+      }
+    }
+
+    // 4) Only after the whole tree is reconciled, decide whether any active entry remains.
+    const remaining = this.#activeEntriesForRoot(rootRunId);
+    if (remaining.length > 0) {
+      this.#syncActiveChainStatus(rootRunId, graphId);
+      if (changed || previousEntries.size !== remaining.length) {
+        this.#emit({ kind: 'channel_changed', status: this.getStatus() });
+      }
+      return true;
+    }
+    const fallbackStatus =
+      this.#runStatuses.get(snapshot.targetRunId ?? '') ?? rootNode.status;
+    this.#settleRootIfIdle(
+      rootRunId,
+      isTerminalStatus(fallbackStatus) ? fallbackStatus : 'failed',
+      snapshot.targetRunId ?? rootRunId,
+      graphId,
+    );
+    if (changed) this.#emit({ kind: 'channel_changed', status: this.getStatus() });
+    return true;
   }
 
   /** Reset the circuit breaker (attempts + consecutive failures) so trials can resume. */
@@ -872,15 +1113,6 @@ export class MigrationChannel {
       handler(event);
     } catch {
       // Event listeners must never break channel state transitions or HTTP responses.
-    }
-  }
-
-  #triggerAbortForAllActive(): void {
-    const runIds = Array.from(this.#active.keys());
-    for (const entry of this.#active.values()) entry.canceled = true;
-    this.#active.clear();
-    for (const runId of runIds) {
-      void this.#invokeAbort(runId);
     }
   }
 

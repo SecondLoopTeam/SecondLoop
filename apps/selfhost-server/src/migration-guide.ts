@@ -181,12 +181,31 @@ ${MIGRATION_ENDPOINTS.map((endpoint) => `- \`${endpoint.method} ${endpoint.path}
     { "kind": "updateStep", "nodeId": "write", "patch": { "label": "写文案 v2" } },
     { "kind": "setSourceInput", "nodeId": "brief", "value": "新的主题" }
   ],
-  "scriptsPatches": { "write": { "script.mjs": "export default async function main(ctx) { return ctx.input; }" } }
+  "scriptsPatches": []
 }
 \`\`\`
 
 - \`mutations\` 必须是 \`GraphMutation[]\`：常用 \`addArtifact\` / \`addStep\` / \`updateStep\` / \`removeNode\` / \`connect\` / \`disconnect\` / \`setApproval\` / \`setSourceInput\` / \`setBlackboard\`；\`updateStep\` 的 \`patch\` 可含 \`label\`、\`lightPrompt\`、\`config\`、\`models\`、\`mcp\`、\`mcpServers\` 等。
-- \`scriptsPatches\` 可选，键为节点 ID，值为 \`{ 脚本文件名: 内容 }\`，只允许 \`.mjs\` JavaScript；静态门禁失败返回 \`400 script_gate_failed\`。
+- \`scriptsPatches\` 必须是数组 \`ScriptsPatch[]\`（不是以节点 ID 为键的对象），每项为 \`{ "nodeId": "<步骤ID>", "upsert"?: { "<脚本文件名.mjs>": "<内容>" }, "delete"?: ["<旧脚本.mjs>"] }\`；只允许 \`.mjs\` JavaScript；目标节点必须已有 variant，或同一批使用 \`forkSkillVariant\`（或 \`updateStep.patch.variant\`）写入 variant，静态门禁失败返回 \`400 script_gate_failed\`。脚本补丁数组示例：
+
+\`\`\`json
+{
+  "graphId": "<graphId>",
+  "baseRevision": 1,
+  "dryRun": false,
+  "mutations": [
+    { "kind": "forkSkillVariant", "nodeId": "write", "skillMarkdown": "## 步骤\\n写一段文案" }
+  ],
+  "scriptsPatches": [
+    {
+      "nodeId": "write",
+      "upsert": { "script.mjs": "export default async function main(ctx) { return ctx.input; }" },
+      "delete": ["legacy.mjs"]
+    }
+  ]
+}
+\`\`\`
+
 - 成功返回 \`{ "revision": <新版本>, "graph", "blackboard", "diagnostics", ... }\`；\`baseRevision\` 不匹配返回 \`409 { "code": "version_conflict", "currentRevision": <当前版本> }\`，先重新读取草稿再重试。
 
 ### 盲导环境变量
@@ -324,7 +343,7 @@ Remove-Variable secret, payload, body
 
 ## 端到端可执行闭环样例（查元数据 → 盲导密钥 → 预检/修改工作流 → 试跑 → 读报错/断点接续）
 
-以下 zsh 样例假设已导出 \`SECONDLOOP_MIGRATION_BASE\`、\`SECONDLOOP_MIGRATION_TOKEN\` 和待盲导的明文环境变量（例如 \`FEISHU_APP_SECRET\` 的值已在 shell 环境变量 \`$ENV_VAR\` 中，且不要 \`set -x\`）：
+以下 zsh 样例假设已导出 \`SECONDLOOP_MIGRATION_BASE\`、\`SECONDLOOP_MIGRATION_TOKEN\` 和待盲导的明文环境变量（例如 \`FEISHU_APP_SECRET\` 的值已在 shell 环境变量 \`$ENV_VAR\` 中，且不要 \`set -x\`）。每一步都会校验 HTTP 状态码，非 2xx 立即 \`exit 1\`；只要响应缺少 \`graphId\` / \`revision\` / \`runId\` 也会立即退出，绝不会拿空 ID 继续循环：
 
 \`\`\`zsh
 set -euo pipefail
@@ -332,14 +351,53 @@ api="$SECONDLOOP_MIGRATION_BASE/api/migration"
 auth="Authorization: Bearer $SECONDLOOP_MIGRATION_TOKEN"
 json="Content-Type: application/json"
 
-# 1) 查元数据：环境变量（含 version 用于 CAS）、模型、账号、MCP、技能
-curl -sS "$api/environment-variables" -H "$auth"
-curl -sS "$api/models" -H "$auth"
-curl -sS "$api/browser/accounts" -H "$auth"
-curl -sS "$api/mcp/servers" -H "$auth"
-curl -sS "$api/skills" -H "$auth"
+api_call() {
+  local method="$1" path="$2" body="\${3:-}"
+  local raw status payload
+  if [ -n "$body" ]; then
+    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$path" -H "$auth" -H "$json" --data-binary @"$body")
+  else
+    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$path" -H "$auth")
+  fi
+  status=$(printf '%s\\n' "$raw" | tail -n 1)
+  payload=$(printf '%s\\n' "$raw" | sed '$d')
+  if [[ "$status" != 2* ]]; then
+    printf 'HTTP %s %s failed: %s\\n' "$status" "$path" "$payload" >&2
+    exit 1
+  fi
+  printf '%s' "$payload"
+}
 
-# 2) 盲导密钥：明文只从环境变量读取，不落盘、不 echo
+json_field() {
+  node --input-type=module -e '
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    const value = JSON.parse(input);
+    let current = value;
+    for (const key of process.argv[1].split(".")) current = current?.[key];
+    if (current === undefined || current === null || current === "") {
+      console.error("响应缺少字段 " + process.argv[1]);
+      process.exit(1);
+    }
+    process.stdout.write(String(current));
+  ' "$1"
+}
+
+require_nonempty() {
+  if [ -z "$2" ]; then
+    printf '响应缺少必需字段 %s\\n' "$1" >&2
+    exit 1
+  fi
+}
+
+# 1) 查元数据：环境变量（含 version 用于 CAS）、模型、账号、MCP、技能
+api_call GET /environment-variables >/dev/null
+api_call GET /models >/dev/null
+api_call GET /browser/accounts >/dev/null
+api_call GET /mcp/servers >/dev/null
+api_call GET /skills >/dev/null
+
+# 2) 盲导密钥：明文只从环境变量读取，不落盘、不 echo；非 2xx 立即退出
 export SECRET_VALUE="$ENV_VAR"
 TARGET_KEY='FEISHU_APP_SECRET' node --input-type=module -e '
   const response = await fetch(process.env.SECONDLOOP_MIGRATION_BASE + "/api/migration/secrets/import-value", {
@@ -347,43 +405,74 @@ TARGET_KEY='FEISHU_APP_SECRET' node --input-type=module -e '
     headers: { Authorization: "Bearer " + process.env.SECONDLOOP_MIGRATION_TOKEN, "Content-Type": "application/json" },
     body: JSON.stringify({ targetKey: process.env.TARGET_KEY, value: process.env.SECRET_VALUE }),
   });
-  console.log(response.status, await response.text());
+  const body = await response.text();
+  if (!response.ok) {
+    console.error(response.status, body);
+    process.exit(1);
+  }
+  console.log(response.status, body);
 '
 unset SECRET_VALUE
 
-# 3a) 建/改工作流：可先新建（或 POST \"$api/workflows/import\" 导入 formatVersion 2）
+# 3) 新建工作流并从真实响应解析 graphId，再读取 revision
 cat > workflow-body.json <<'JSON'
-{ \"name\": \"迁移工作流\" }
+{ "name": "迁移闭环示例" }
 JSON
-curl -sS -X POST \"$api/workflows\" -H \"$auth\" -H \"$json\" --data-binary @workflow-body.json
-# 3b) 预检并修改草稿（baseRevision CAS；dryRun 先预览，再应用）
-cat > workbench-body.json <<'JSON'
-{ "graphId": "<graphId>", "baseRevision": 1, "dryRun": true, "mutations": [{ "kind": "updateStep", "nodeId": "write", "patch": { "label": "写文案 v2" } }] }
-JSON
-curl -sS -X POST "$api/workbench/mutations" -H "$auth" -H "$json" --data-binary @workbench-body.json
-# 预检通过后去掉 dryRun 重复提交应用修改，再读取最新草稿确认 revision：
-curl -sS "$api/workbench?graphId=<graphId>" -H "$auth"
+workflow=$(api_call POST /workflows workflow-body.json)
+graph_id=$(printf '%s' "$workflow" | json_field graphId)
+require_nonempty graphId "$graph_id"
+draft=$(api_call GET "/workbench?graphId=$graph_id")
+revision=$(printf '%s' "$draft" | json_field revision)
+require_nonempty revision "$revision"
 
-# 4) 试跑（缺失环境变量 409、模型/MCP 预检失败或熔断 429 时按错误码修复后重试）
-cat > run-body.json <<'JSON'
-{ "graphId": "<graphId>" }
+# 4) 空图先创建节点再修改：dryRun 预检后去掉 dryRun 真正 apply（CAS 使用真实 revision）
+cat > mutations.json <<JSON
+{
+  "graphId": "$graph_id",
+  "baseRevision": $revision,
+  "dryRun": true,
+  "mutations": [
+    { "kind": "addArtifact", "node": { "id": "brief", "nodeType": "artifact", "label": "简报", "dataType": { "media": "markdown", "cardinality": "single" } } },
+    { "kind": "addStep", "node": { "id": "write", "nodeType": "step", "label": "写文案", "kind": "light", "executionTier": "fast", "lightSpec": { "mode": "inline_prompt", "prompt": "写一段文案" }, "inputs": [ { "slot": "brief", "label": "Brief", "required": true, "dataType": { "media": "markdown", "cardinality": "single" } } ], "outputs": [ { "slot": "out", "label": "Out", "required": true, "dataType": { "media": "markdown", "cardinality": "single" } } ] } },
+    { "kind": "updateStep", "nodeId": "write", "patch": { "label": "写文案 v2" } },
+    { "kind": "addArtifact", "node": { "id": "out", "nodeType": "artifact", "label": "结果", "dataType": { "media": "markdown", "cardinality": "single" } } },
+    { "kind": "connect", "edge": { "source": "brief", "target": "write", "slot": "brief", "kind": "data" } },
+    { "kind": "connect", "edge": { "source": "write", "target": "out", "slot": "out", "kind": "data" } }
+  ],
+  "scriptsPatches": []
+}
 JSON
-run=$(curl -sS -X POST "$api/runs" -H "$auth" -H "$json" --data-binary @run-body.json)
-run_id=$(printf '%s' "$run" | sed -n 's/.*"runId":"\\([^"]*\\)".*/\\1/p')
-printf 'runId=%s\n' "$run_id"
+api_call POST /workbench/mutations mutations.json >/dev/null
+sed 's/"dryRun": true/"dryRun": false/' mutations.json > mutations-apply.json
+applied=$(api_call POST /workbench/mutations mutations-apply.json)
+revision=$(printf '%s' "$applied" | json_field revision)
+require_nonempty revision "$revision"
 
-# 5) 轮询统一运行视图：读取脱敏报错/Trace/产物摘要/未决断点与 baseRunId 追踪链
+# 5) 试跑：从响应解析 runId，空 ID 立即退出
+cat > run-body.json <<JSON
+{ "graphId": "$graph_id" }
+JSON
+run=$(api_call POST /runs run-body.json)
+run_id=$(printf '%s' "$run" | json_field runId)
+require_nonempty runId "$run_id"
+
+# 6) 轮询统一运行视图：HTTP 错误立即退出；失败/中止打印结构化错误后非零退出
 while :; do
-  view=$(curl -sS "$api/runs/$run_id" -H "$auth")
-  printf '%s\n' "$view"
-  case "$view" in
-    *'"status":"succeeded"'*|*'"status":"failed"'*|*'"status":"aborted"'*) break ;;
+  view=$(api_call GET "/runs/$run_id")
+  status=$(printf '%s' "$view" | json_field status)
+  printf 'runId=%s status=%s\\n' "$run_id" "$status"
+  case "$status" in
+    succeeded) break ;;
+    failed|aborted)
+      printf '试跑未成功（%s）：%s\\n' "$status" "$view" >&2
+      exit 1 ;;
+    *) ;;
   esac
   case "$view" in
     *'"pendingCheckpoints":[{'*)
-      # 有 browser_login / operator_takeover / stalled 断点：在桌面 UI 完成对应操作后，
-      # 继续轮询原 runId（或返回的 latestRunId）；resume 产生的子 Run 会沿 baseRunId
-      # 出现在 chain.chainRunIds 中，并被通道自动纳入关闭时中止集合。
+      # 有浏览器登录/人工接管/停滞断点：在桌面 UI 处理后继续轮询；resume 子 Run 会沿
+      # baseRunId 出现在 chain.chainRunIds 中，并被通道自动纳入关闭时中止集合。
+      printf '等待人工断点处理：%s\\n' "$view"
       sleep 2 ;;
     *) sleep 2 ;;
   esac

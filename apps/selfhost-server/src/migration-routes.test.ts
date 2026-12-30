@@ -253,6 +253,40 @@ function graphWithMcp(graphId: string): GraphIR {
   return graph;
 }
 
+function graphWithVariant(graphId: string): GraphIR {
+  const graph = simpleGraph(graphId);
+  const step = graph.nodes.find((node) => node.id === 'write');
+  if (step !== undefined && step.nodeType === 'step') {
+    const mutable = step as unknown as Record<string, unknown>;
+    mutable.kind = 'skill';
+    mutable.skillRef = {
+      skillId: 'demo-skill',
+      skillVersion: '1.0.0',
+      variant: {
+        baseSkillId: 'demo-skill',
+        baseSkillVersion: '1.0.0',
+        variantId: 'write-variant',
+        skillMarkdown: '## 步骤\n写一段文案',
+        scripts: { 'old.mjs': 'export default async function main() { return 1; }' },
+        inputs: step.inputs,
+        outputs: step.outputs,
+      },
+    };
+    delete mutable.lightSpec;
+  }
+  return graph;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error('waitFor timed out');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
 interface HarnessOptions {
   environment?: MemoryEnvironmentStore;
   drafts?: Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>;
@@ -260,10 +294,16 @@ interface HarnessOptions {
   catalog?: unknown;
   browserPage?: unknown;
   mcpServers?: unknown;
+  mcpCatalog?: unknown;
+  mcpExecution?: unknown;
+  mcpPreflightProbeOptions?: { timeoutMs?: number };
   testHooks?: {
     onLoad?: () => Promise<void>;
     onPutObject?: () => Promise<void>;
     onTriggerRun?: () => Promise<void>;
+    onWorkflowCreate?: (params: { graphId: string; name: string }) => Promise<void>;
+    onWorkbenchSave?: (params: { graphId: string }) => Promise<void>;
+    onReplayAfterSeq?: () => Promise<void>;
   };
 }
 
@@ -312,6 +352,7 @@ function harness(options: HarnessOptions = {}) {
         return workflowRows[0] ?? null;
       },
       async create(params: { graphId: string; name: string }) {
+        await options.testHooks?.onWorkflowCreate?.({ graphId: params.graphId, name: params.name });
         const now = new Date();
         workflowRows.unshift({
           workspaceId,
@@ -346,6 +387,7 @@ function harness(options: HarnessOptions = {}) {
         positions: Record<string, { x: number; y: number }>;
         baseRevision?: number;
       }) {
+        await options.testHooks?.onWorkbenchSave?.({ graphId: params.graphId });
         const existing = drafts.get(params.graphId);
         if (params.baseRevision !== undefined && existing !== undefined && existing.revision !== params.baseRevision) {
           return { ok: false, revision: existing.revision, canUndo: false, canRedo: false };
@@ -368,6 +410,7 @@ function harness(options: HarnessOptions = {}) {
     },
     eventBus: {
       async replayAfterSeq(runId: string, afterSeq: number) {
+        await options.testHooks?.onReplayAfterSeq?.();
         return (events.get(runId) ?? []).filter((event) => event.seq > afterSeq);
       },
       async publish(runId: string, event: CanvasStreamEvent) {
@@ -428,11 +471,17 @@ function harness(options: HarnessOptions = {}) {
           return null;
         },
       } as unknown),
-    mcpCatalog: {
-      async listTools() {
-        return [];
-      },
-    },
+    mcpCatalog:
+      options.mcpCatalog ??
+      ({
+        async listTools() {
+          return [];
+        },
+      } as unknown),
+    mcpExecution: options.mcpExecution,
+    ...(options.mcpPreflightProbeOptions === undefined
+      ? {}
+      : { mcpPreflightProbeOptions: options.mcpPreflightProbeOptions }),
     catalog: options.catalog,
     repository: {
       async getActiveJobId() {
@@ -729,6 +778,18 @@ describe('migration scope, guide, metadata and approvals', () => {
     expect(guideText).toContain('pendingCheckpoints');
     expect(guideText).toContain('expectedVersion: 0');
     expect(guideText).toContain('version');
+    expect(guideText).toContain('"scriptsPatches": [');
+    expect(guideText).not.toContain('"scriptsPatches": {');
+    expect(guideText).toContain('api_call()');
+    expect(guideText).toContain('json_field()');
+    expect(guideText).toContain('require_nonempty');
+    expect(guideText).toContain('exit 1');
+    expect(guideText).toContain('graph_id=$(printf');
+    expect(guideText).toContain('revision=$(printf');
+    expect(guideText).toContain('run_id=$(printf');
+    const closedLoop = guideText.slice(guideText.indexOf('## 端到端可执行闭环样例'));
+    expect(closedLoop).not.toContain('<graphId>');
+    expect(closedLoop).not.toContain('<runId>');
     expect(guideText).not.toContain(token);
     const endpoints = res.json?.endpoints as Array<{ path: string }>;
     expect(endpoints.some((entry) => entry.path === '/api/migration/environment-variables')).toBe(true);
@@ -1606,7 +1667,7 @@ describe('migration R1 rework regressions', () => {
     loadRelease.resolve();
     const preResponse = await preRequest;
     expect(preResponse.status).toBe(401);
-    expect(preResponse.json?.code).toBe('unauthorized');
+    expect(preResponse.json?.code).toBe('channel_closed');
     expect(pre.triggered).toEqual([]);
     expect(pre.channel.getStatus().activeTrialCount).toBe(0);
     expect(pre.channel.getStatus().trialAttempts).toBe(0);
@@ -1633,7 +1694,7 @@ describe('migration R1 rework regressions', () => {
     putRelease.resolve();
     const seedResponse = await seedRequest;
     expect(seedResponse.status).toBe(401);
-    expect(seedResponse.json?.code).toBe('unauthorized');
+    expect(seedResponse.json?.code).toBe('channel_closed');
     expect(seed.triggered).toEqual([]);
     expect(seed.channel.getStatus().activeTrialCount).toBe(0);
     expect(seed.channel.activeRunIds()).toEqual([]);
@@ -1662,7 +1723,7 @@ describe('migration R1 rework regressions', () => {
     triggerRelease.resolve();
     const triggerResponse = await triggerRequest;
     expect(triggerResponse.status).toBe(401);
-    expect(triggerResponse.json?.code).toBe('unauthorized');
+    expect(triggerResponse.json?.code).toBe('channel_closed');
     expect(trigger.channel.getStatus().activeTrialCount).toBe(0);
     expect(trigger.channel.activeRunIds()).toEqual([]);
     expect(trigger.abortCalls).toContain(reservedRunId);
@@ -1844,5 +1905,497 @@ describe('migration R1 rework regressions', () => {
     expect(h.channel.getStatus().activeTrialCount).toBe(0);
     expect(h.channel.getStatus().trialAttempts).toBe(0);
     expect(h.channel.activeRunIds()).toEqual([]);
+  });
+});
+
+
+describe('migration R2 rework regressions', () => {
+  it('drops passive tracking from a GET /runs/:runId that finishes after stop', async () => {
+    const graph = simpleGraph('g-stale-get');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-stale-get', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const replayEntered = deferred();
+    const replayRelease = deferred();
+    const h = harness({
+      drafts,
+      testHooks: {
+        onReplayAfterSeq: async () => {
+          replayEntered.resolve();
+          await replayRelease.promise;
+        },
+      },
+    });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-stale-get' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-stale-get' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `stale-child-${randomUUID()}`;
+    await h.db.insert(runs).values({
+      id: childRunId,
+      workspaceId: 'ws-migration-test',
+      graphId: 'g-stale-get',
+      graphVersion: 1,
+      graphSnapshot: graph,
+      blackboardSnapshot: emptyBlackboard(),
+      baseRunId: rootRunId,
+      status: 'running',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const pending = h.call(token, 'GET', `/runs/${rootRunId}`);
+    await replayEntered.promise;
+    await h.channel.stop();
+    expect(h.channel.activeRunIds()).toEqual([]);
+    replayRelease.resolve();
+    const staleView = await pending;
+    expect(staleView.status).toBe(200);
+    // The late GET must not re-insert either root or child active entries.
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+  });
+
+  it('does not register workflows created by requests that finish after restart', async () => {
+    // Case 1: restart during workflows.create.
+    const createEntered = deferred();
+    const createRelease = deferred();
+    let createGraphId = '';
+    const h = harness({
+      testHooks: {
+        onWorkflowCreate: async ({ graphId }) => {
+          createGraphId = graphId;
+          createEntered.resolve();
+          await createRelease.promise;
+        },
+      },
+    });
+    const oldStarted = startChannel(h.channel, { mode: 'create_only' });
+    const pendingCreate = h.call(oldStarted.token, 'POST', '/workflows', { name: '旧会话工作流' });
+    await createEntered.promise;
+    const newStarted = startChannel(h.channel, { mode: 'create_only' });
+    createRelease.resolve();
+    const staleCreate = await pendingCreate;
+    expect(staleCreate.status).toBe(401);
+    expect(staleCreate.json?.code).toBe('channel_closed');
+    expect(createGraphId).not.toBe('');
+    expect(h.channel.isCreatedByChannel(createGraphId)).toBe(false);
+    expect(h.channel.getStatus().allowedGraphIds).toEqual([]);
+    expect(h.channel.getStatus().migratedWorkflows).toEqual([]);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'workflow_created'),
+    ).toBe(false);
+    const newGuide = await h.call(newStarted.token, 'GET', '/guide');
+    expect(newGuide.status).toBe(200);
+    const oldGuide = await h.call(oldStarted.token, 'GET', '/guide');
+    expect(oldGuide.status).toBe(401);
+
+    // Case 2: restart during workbench.save.
+    const saveEntered = deferred();
+    const saveRelease = deferred();
+    let saveGraphId = '';
+    const h2 = harness({
+      testHooks: {
+        onWorkbenchSave: async ({ graphId }) => {
+          saveGraphId = graphId;
+          saveEntered.resolve();
+          await saveRelease.promise;
+        },
+      },
+    });
+    const old2 = startChannel(h2.channel, { mode: 'create_only' });
+    const pendingSave = h2.call(old2.token, 'POST', '/workflows', { name: '旧会话工作流 2' });
+    await saveEntered.promise;
+    startChannel(h2.channel, { mode: 'create_only' });
+    saveRelease.resolve();
+    const staleSave = await pendingSave;
+    expect(staleSave.status).toBe(401);
+    expect(staleSave.json?.code).toBe('channel_closed');
+    expect(saveGraphId).not.toBe('');
+    expect(h2.channel.isCreatedByChannel(saveGraphId)).toBe(false);
+    expect(h2.channel.getStatus().allowedGraphIds).toEqual([]);
+  });
+
+  it('syncs a terminal root when only the child run is polled and releases the concurrency slot', async () => {
+    const graph = simpleGraph('g-child-only');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-child-only', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-child-only' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-child-only' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `child-only-${randomUUID()}`;
+    await h.db.insert(runs).values({
+      id: childRunId,
+      workspaceId: 'ws-migration-test',
+      graphId: 'g-child-only',
+      graphVersion: 1,
+      graphSnapshot: graph,
+      blackboardSnapshot: emptyBlackboard(),
+      baseRunId: rootRunId,
+      status: 'failed',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await h.db.update(runs).set({ status: 'failed' }).where(eq(runs.id, rootRunId));
+    // Only poll the child; the root was never fetched.
+    const childView = await h.call(token, 'GET', `/runs/${childRunId}`);
+    expect(childView.status).toBe(200);
+    expect(childView.json?.chain).toMatchObject({ rootRunId, latestRunId: childRunId });
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(1);
+
+    // With rootRunId released, both concurrency slots are available again.
+    const second = await h.call(token, 'POST', '/runs', { graphId: 'g-child-only' });
+    expect(second.status).toBe(201);
+    const third = await h.call(token, 'POST', '/runs', { graphId: 'g-child-only' });
+    expect(third.status).toBe(201);
+    expect(h.channel.getStatus().activeTrialCount).toBe(2);
+    await h.channel.stop();
+  });
+
+  it('atomically syncs terminal middle node and active grandchild without settling early', async () => {
+    const graph = simpleGraph('g-atomic-chain');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-atomic-chain', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-atomic-chain' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-atomic-chain' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `atomic-child-${randomUUID()}`;
+    const grandchildRunId = `atomic-grandchild-${randomUUID()}`;
+    await h.db.insert(runs).values({
+      id: childRunId,
+      workspaceId: 'ws-migration-test',
+      graphId: 'g-atomic-chain',
+      graphVersion: 1,
+      graphSnapshot: graph,
+      blackboardSnapshot: emptyBlackboard(),
+      baseRunId: rootRunId,
+      status: 'running',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    // First GET observes the root already terminal while the child is still running:
+    // root leaves the active set, child remains the active leaf.
+    await h.db.update(runs).set({ status: 'failed' }).where(eq(runs.id, rootRunId));
+    const first = await h.call(token, 'GET', `/runs/${rootRunId}`);
+    expect(first.status).toBe(200);
+    expect(h.channel.activeRunIds()).toEqual([childRunId]);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(0);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'trial_failed'),
+    ).toBe(false);
+
+    // Middle becomes terminal and an active grandchild appears before the next GET.
+    // Per-edge tracking would delete the middle node, see no active entries, and lock the
+    // root as failed before the grandchild edge is processed.
+    await h.db.update(runs).set({ status: 'failed' }).where(eq(runs.id, childRunId));
+    await h.db.insert(runs).values({
+      id: grandchildRunId,
+      workspaceId: 'ws-migration-test',
+      graphId: 'g-atomic-chain',
+      graphVersion: 1,
+      graphSnapshot: graph,
+      blackboardSnapshot: emptyBlackboard(),
+      baseRunId: childRunId,
+      status: 'running',
+      createdAt: new Date(Date.now() + 1),
+      updatedAt: new Date(Date.now() + 1),
+    });
+    const second = await h.call(token, 'GET', `/runs/${rootRunId}`);
+    expect(second.status).toBe(200);
+    expect(second.json?.chain).toMatchObject({
+      rootRunId,
+      latestRunId: grandchildRunId,
+      chainRunIds: [rootRunId, childRunId, grandchildRunId],
+    });
+    // Must NOT have settled root as failed: grandchild is still an active leaf.
+    expect(h.channel.activeRunIds()).toEqual([grandchildRunId]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(1);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(0);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'trial_failed'),
+    ).toBe(false);
+
+    await h.db.update(runs).set({ status: 'succeeded' }).where(eq(runs.id, grandchildRunId));
+    const done = await h.call(token, 'GET', `/runs/${grandchildRunId}`);
+    expect(done.status).toBe(200);
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(0);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'trial_succeeded'),
+    ).toBe(true);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'trial_failed'),
+    ).toBe(false);
+  });
+
+  it('maps MCP probe throw/timeout to retryable 503 while real config issues stay 409', async () => {
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-mcp-r2', { graph: graphWithMcp('g-mcp-r2'), blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const closeCalls: string[] = [];
+    const serverRecord = {
+      id: 'srv-1',
+      name: 'Server 1',
+      scope: 'workspace',
+      enabled: true,
+      version: 1,
+      config: { transport: 'stdio', command: 'node', args: [] },
+      credentialRefs: [],
+    };
+    const catalog = {
+      async listTools() {
+        return [{ name: 'list', enabled: true }];
+      },
+      async getToolSchema() {
+        return { name: 'list', inputSchema: { type: 'object', properties: {} } };
+      },
+      async listToolsDetailed() {
+        return [{ name: 'list', description: '', enabled: true }];
+      },
+    };
+
+    // 1) probe throws
+    const throwHarness = harness({
+      drafts,
+      mcpServers: {
+        async list() {
+          return [];
+        },
+        async describe() {
+          return serverRecord;
+        },
+      },
+      mcpCatalog: catalog,
+      mcpExecution: {
+        async connect() {
+          return {
+            async listTools() {
+              throw new Error('connect failed');
+            },
+            async callTool() {
+              return { content: [], isError: false };
+            },
+            async close() {
+              closeCalls.push('client-close');
+            },
+          };
+        },
+        async close(serverId: string) {
+          closeCalls.push(`execution-close:${serverId}`);
+        },
+      },
+    });
+    const throwToken = startChannel(throwHarness.channel, {
+      mode: 'locked_workflow',
+      graphId: 'g-mcp-r2',
+    }).token;
+    const thrown = await throwHarness.call(throwToken, 'POST', '/runs', { graphId: 'g-mcp-r2' });
+    expect(thrown.status).toBe(503);
+    expect(thrown.json?.code).toBe('mcp_preflight_failed');
+    expect(thrown.json?.retryable).toBe(true);
+    expect(throwHarness.triggered).toEqual([]);
+    expect(throwHarness.channel.getStatus().activeTrialCount).toBe(0);
+    expect(closeCalls).toEqual(expect.arrayContaining(['client-close', 'execution-close:srv-1']));
+
+    // 2) probe timeout
+    closeCalls.length = 0;
+    const timeoutHarness = harness({
+      drafts,
+      mcpServers: {
+        async list() {
+          return [];
+        },
+        async describe() {
+          return serverRecord;
+        },
+      },
+      mcpCatalog: catalog,
+      mcpPreflightProbeOptions: { timeoutMs: 10 },
+      mcpExecution: {
+        async connect() {
+          return {
+            async listTools() {
+              return new Promise(() => undefined);
+            },
+            async callTool() {
+              return { content: [], isError: false };
+            },
+            async close() {
+              closeCalls.push('client-close');
+            },
+          };
+        },
+        async close(serverId: string) {
+          closeCalls.push(`execution-close:${serverId}`);
+        },
+      },
+    });
+    const timeoutToken = startChannel(timeoutHarness.channel, {
+      mode: 'locked_workflow',
+      graphId: 'g-mcp-r2',
+    }).token;
+    const timedOut = await timeoutHarness.call(timeoutToken, 'POST', '/runs', {
+      graphId: 'g-mcp-r2',
+    });
+    expect(timedOut.status).toBe(503);
+    expect(timedOut.json?.code).toBe('mcp_preflight_failed');
+    expect(timedOut.json?.retryable).toBe(true);
+    expect(timeoutHarness.triggered).toEqual([]);
+    expect(timeoutHarness.channel.getStatus().activeTrialCount).toBe(0);
+    expect(closeCalls).toEqual(expect.arrayContaining(['client-close', 'execution-close:srv-1']));
+
+    // 3) genuinely missing server config remains 409 mcp_not_ready
+    const missingHarness = harness({
+      drafts,
+      mcpServers: {
+        async list() {
+          return [];
+        },
+        async describe() {
+          return null;
+        },
+      },
+      mcpCatalog: catalog,
+    });
+    const missingToken = startChannel(missingHarness.channel, {
+      mode: 'locked_workflow',
+      graphId: 'g-mcp-r2',
+    }).token;
+    const missing = await missingHarness.call(missingToken, 'POST', '/runs', {
+      graphId: 'g-mcp-r2',
+    });
+    expect(missing.status).toBe(409);
+    expect(missing.json?.code).toBe('mcp_not_ready');
+    expect(missingHarness.triggered).toEqual([]);
+    expect(missingHarness.channel.getStatus().activeTrialCount).toBe(0);
+  });
+
+  it('documents scriptsPatches as arrays compatible with the real mutation route', async () => {
+    const graph = simpleGraph('g-guide-schema');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-guide-schema', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token, started } = startChannel(h.channel, {
+      mode: 'locked_workflow',
+      graphId: 'g-guide-schema',
+    });
+    const guide = started.guideText;
+    const section = guide.slice(
+      guide.indexOf('### 读取与修改草稿'),
+      guide.indexOf('### 盲导环境变量'),
+    );
+    const match = /```json\n([\s\S]*?)```/.exec(section);
+    expect(match).not.toBeNull();
+    const withoutPlaceholder = String(match?.[1] ?? '').replaceAll('<graphId>', 'g-guide-schema');
+    const body = JSON.parse(withoutPlaceholder) as Record<string, unknown>;
+    expect(Array.isArray(body['scriptsPatches'])).toBe(true);
+    const accepted = await h.call(token, 'POST', '/workbench/mutations', body);
+    expect(accepted.status).toBe(200);
+    expect(accepted.json?.revision).toBe(2);
+
+    const rejectObject = await h.call(token, 'POST', '/workbench/mutations', {
+      graphId: 'g-guide-schema',
+      baseRevision: 2,
+      mutations: [{ kind: 'updateStep', nodeId: 'write', patch: { label: 'v3' } }],
+      scriptsPatches: { write: { 'script.mjs': 'export default async function main() { return 1; }' } },
+    });
+    expect(rejectObject.status).toBe(400);
+    expect(rejectObject.json?.code).toBe('invalid_request');
+
+    const variantDrafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    variantDrafts.set('g-guide-variant', {
+      graph: graphWithVariant('g-guide-variant'),
+      blackboard: emptyBlackboard(),
+      positions: {},
+      revision: 1,
+    });
+    const variantHarness = harness({ drafts: variantDrafts });
+    const variantToken = startChannel(variantHarness.channel, {
+      mode: 'locked_workflow',
+      graphId: 'g-guide-variant',
+    }).token;
+    const variantApplied = await variantHarness.call(variantToken, 'POST', '/workbench/mutations', {
+      graphId: 'g-guide-variant',
+      baseRevision: 1,
+      dryRun: false,
+      mutations: [{ kind: 'updateStep', nodeId: 'write', patch: { label: 'v2' } }],
+      scriptsPatches: [
+        {
+          nodeId: 'write',
+          upsert: { 'script.mjs': 'export default async function main(ctx) { return ctx.input; }' },
+          delete: ['legacy.mjs'],
+        },
+      ],
+    });
+    expect(variantApplied.status).toBe(200);
+    const appliedGraph = variantApplied.json?.graph as GraphIR;
+    const writeNode = appliedGraph.nodes.find((node) => node.id === 'write');
+    expect(writeNode?.nodeType).toBe('step');
+    if (writeNode !== undefined && writeNode.nodeType === 'step') {
+      expect(writeNode.skillRef?.variant?.scripts?.['script.mjs']).toContain('return ctx.input');
+      expect(writeNode.skillRef?.variant?.scripts?.['old.mjs']).toContain('return 1');
+    }
+  });
+
+  it('aborts unpolled active descendants when start() directly replaces an old session', async () => {
+    const graph = simpleGraph('g-replace');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-replace', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const oldStarted = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-replace' });
+    const started = await h.call(oldStarted.token, 'POST', '/runs', { graphId: 'g-replace' });
+    expect(started.status).toBe(201);
+    const rootRunId = String(started.json?.runId);
+    const childRunId = `replace-child-${randomUUID()}`;
+    await h.db.insert(runs).values({
+      id: childRunId,
+      workspaceId: 'ws-migration-test',
+      graphId: 'g-replace',
+      graphVersion: 1,
+      graphSnapshot: graph,
+      blackboardSnapshot: emptyBlackboard(),
+      baseRunId: rootRunId,
+      status: 'running',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const oldGeneration = h.channel.generation;
+    const restarted = h.channel.start({ mode: 'locked_workflow', graphId: 'g-replace' });
+    expect(h.channel.generation).toBe(oldGeneration + 1);
+    expect(restarted.status.enabled).toBe(true);
+    expect(restarted.status.activeTrialCount).toBe(0);
+    await waitFor(
+      () => h.abortCalls.includes(rootRunId) && h.abortCalls.includes(childRunId),
+    );
+    expect(h.abortCalls).toEqual(expect.arrayContaining([rootRunId, childRunId]));
+    expect(h.channel.activeRunIds()).toEqual([]);
+    const oldTokenUse = await h.call(oldStarted.token, 'GET', '/guide');
+    expect(oldTokenUse.status).toBe(401);
+    const newTokenUse = await h.call(restarted.token, 'GET', '/guide');
+    expect(newTokenUse.status).toBe(200);
+
+    // A synchronous resolver also aborts discovered descendants before start() returns.
+    const syncAborts: string[] = [];
+    const resolvedRoots: string[][] = [];
+    const syncChannel = createMigrationChannel({
+      port: PORT,
+      abortRun: (runId) => {
+        syncAborts.push(runId);
+      },
+      resolveDescendants: (roots) => {
+        resolvedRoots.push([...roots]);
+        return ['sync-descendant'];
+      },
+    });
+    syncChannel.start({ mode: 'create_only' });
+    syncChannel.beginTrial('g-sync-replace', 'sync-root');
+    syncChannel.start({ mode: 'create_only' });
+    expect(resolvedRoots[0]).toContain('sync-root');
+    expect(syncAborts).toEqual(expect.arrayContaining(['sync-root', 'sync-descendant']));
+    expect(syncChannel.activeRunIds()).toEqual([]);
   });
 });

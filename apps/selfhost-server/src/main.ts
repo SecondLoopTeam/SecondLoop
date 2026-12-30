@@ -431,6 +431,7 @@ export function createMigrationController(params: {
     async importSecretFromClipboard(
       request: MigrationClipboardSecretImportRequest,
     ): Promise<MigrationClipboardSecretImportResult> {
+      const requestGeneration = channel.generation;
       const targetKey =
         request !== null && typeof request === 'object' && typeof request.targetKey === 'string'
           ? request.targetKey.trim()
@@ -462,8 +463,11 @@ export function createMigrationController(params: {
         actorId: 'desktop-clipboard',
         ...(graphId === undefined ? {} : { graphId }),
       });
-      if (channel.enabled && (graphId === undefined || channel.allowsGraph(graphId))) {
-        channel.recordSecretImported(result.targetKey, graphId);
+      if (
+        channel.isGenerationActive(requestGeneration) &&
+        (graphId === undefined || channel.allowsGraph(graphId))
+      ) {
+        channel.recordSecretImported(result.targetKey, graphId, requestGeneration);
       }
       return result;
     },
