@@ -12,7 +12,7 @@ import {
   type DependencyFactories,
   type Dependencies,
 } from './deps.js';
-import { createApiRoutes } from './routes.js';
+import { abortRunById, createApiRoutes } from './routes.js';
 import { createBuildRoutes } from './build-routes.js';
 import { createStepEditRoutes } from './step-edit-routes.js';
 import { createInteractionCardRoutes } from './interaction-card-routes.js';
@@ -22,6 +22,23 @@ import { registerMcpRoutes } from './mcp-routes.js';
 import { registerMcpGatewayRoutes } from './mcp-gateway-routes.js';
 import { createBrowserRoutes } from './browser-routes.js';
 import { createDesktopRoutes } from './desktop-routes.js';
+import type {
+  MigrationChannelScope,
+  MigrationChannelStatus,
+  MigrationClipboardSecretImportRequest,
+  MigrationClipboardSecretImportResult,
+  MigrationEvent,
+  MigrationStartResult,
+} from '@secondloop/core';
+import { SecretBlindImportError } from '@secondloop/adapters-selfhost';
+import { importSecretFromClipboardText } from '@secondloop/adapters-selfhost';
+import {
+  MigrationChannelClosedError,
+  createMigrationChannel,
+  type MigrationChannel,
+} from './migration-channel.js';
+import { buildMigrationGuide } from './migration-guide.js';
+import { createMigrationRoutes } from './migration-routes.js';
 import { createRunFunction } from './run-function.js';
 import { createSkillEvolveFunction } from './skill-evolve-function.js';
 import { createSkillTrialDeadlineFunction } from './skill-trial-deadline-function.js';
@@ -109,10 +126,13 @@ export async function createControlPlaneApp(
     getActualPort?: () => number;
     /** Effective listen hostname resolved by `startControlPlaneServer` (desktop stays locked). */
     hostname?: string;
+    onMigrationEvent?: (event: MigrationEvent) => void;
+    migrationChannel?: MigrationChannel;
   } = {},
 ): Promise<{
   app: Hono;
   browserRoutes: ReturnType<typeof createBrowserRoutes>;
+  migrationChannel: MigrationChannel;
 }> {
   const extensions = options.extensions ?? {};
   const getActualPort = options.getActualPort ?? (() => config.port);
@@ -122,6 +142,32 @@ export async function createControlPlaneApp(
   const effectiveHostname =
     config.desktop !== undefined ? '127.0.0.1' : (options.hostname ?? config.host);
   const loopbackMode = config.desktop !== undefined || isLoopbackBindHost(effectiveHostname);
+  const migrationChannel =
+    options.migrationChannel ??
+    createMigrationChannel({
+      port: () => getActualPort(),
+      ...(options.onMigrationEvent === undefined
+        ? {}
+        : { onEvent: options.onMigrationEvent }),
+      abortRun: (runId) => abortRunById(deps, runId),
+    });
+
+  // Issue #204: the loopback-only migration channel API. Mounted before the global loopback
+  //Host/Origin guards so wrong Host/Origin on `/api/migration/*` gets its own structured
+  // JSON error shape; the migration router enforces the same exact-host/origin/token rules.
+  if (loopbackMode) {
+    app.route(
+      '/api/migration',
+      createMigrationRoutes(deps, migrationChannel, { getPort: () => getActualPort() }),
+    );
+  } else {
+    app.all('/api/migration', (c) =>
+      c.json({ code: 'not_found', error: 'not_found' }, 404),
+    );
+    app.all('/api/migration/*', (c) =>
+      c.json({ code: 'not_found', error: 'not_found' }, 404),
+    );
+  }
 
   if (loopbackMode) {
     // DNS-rebinding guard: every route (HTML shell, token injection, storage and API) only
@@ -314,7 +360,7 @@ export async function createControlPlaneApp(
   // is unreachable.
   app.use('/*', serveStatic({ root: config.webRoot }));
 
-  return { app, browserRoutes };
+  return { app, browserRoutes, migrationChannel };
 }
 
 export interface StartControlPlaneOptions {
@@ -327,6 +373,20 @@ export interface StartControlPlaneOptions {
   hostname?: string;
   /** Install SIGINT/SIGTERM graceful-shutdown handlers (main does; tests do not). */
   handleSignals?: boolean;
+  /** Desktop shell clipboard reader for the internal blind clipboard import controller. */
+  readClipboardText?: () => string;
+  /** Live migration channel events forwarded to the desktop shell. */
+  onMigrationEvent?: (event: MigrationEvent) => void;
+}
+
+export interface MigrationController {
+  start(scope?: MigrationChannelScope): MigrationStartResult;
+  stop(): Promise<MigrationChannelStatus>;
+  getStatus(): MigrationChannelStatus;
+  resetTrialCircuitBreaker(): MigrationChannelStatus;
+  importSecretFromClipboard(
+    request: MigrationClipboardSecretImportRequest,
+  ): Promise<MigrationClipboardSecretImportResult>;
 }
 
 export interface StartedControlPlane {
@@ -337,7 +397,87 @@ export interface StartedControlPlane {
   /** Actual bound port, resolved from `server.address()` even when config.port was 0. */
   port: number;
   url: string;
+  /** Internal migration channel controller (never exposed over HTTP). */
+  migration: MigrationController;
   close(): Promise<void>;
+}
+
+export function createMigrationController(params: {
+  channel: MigrationChannel;
+  deps: Dependencies;
+  getPort: () => number;
+  readClipboardText?: () => string;
+}): MigrationController {
+  const { channel, deps, getPort, readClipboardText } = params;
+  return {
+    start(scope: MigrationChannelScope = { mode: 'create_only' }): MigrationStartResult {
+      const started = channel.start(scope);
+      const port = channel.getStatus().port ?? getPort();
+      const guideText = buildMigrationGuide({
+        port,
+        baseUrl: `http://127.0.0.1:${String(port)}`,
+        scope: started.status.scope,
+      });
+      return { status: started.status, token: started.token, guideText };
+    },
+    stop(): Promise<MigrationChannelStatus> {
+      return channel.stop();
+    },
+    getStatus(): MigrationChannelStatus {
+      return channel.getStatus();
+    },
+    resetTrialCircuitBreaker(): MigrationChannelStatus {
+      return channel.resetTrialCircuitBreaker();
+    },
+    async importSecretFromClipboard(
+      request: MigrationClipboardSecretImportRequest,
+    ): Promise<MigrationClipboardSecretImportResult> {
+      const requestGeneration = channel.generation;
+      const targetKey =
+        request !== null && typeof request === 'object' && typeof request.targetKey === 'string'
+          ? request.targetKey.trim()
+          : '';
+      if (readClipboardText === undefined) {
+        throw new SecretBlindImportError('clipboard_unavailable', targetKey);
+      }
+      if (deps.environment === undefined) {
+        throw new SecretBlindImportError('environment_unavailable', targetKey);
+      }
+      let clipboardText: string;
+      try {
+        clipboardText = readClipboardText();
+      } catch {
+        throw new SecretBlindImportError('clipboard_unavailable', targetKey);
+      }
+      if (typeof clipboardText !== 'string') {
+        throw new SecretBlindImportError('clipboard_unavailable', targetKey);
+      }
+      const graphId =
+        typeof request.graphId === 'string' && request.graphId.trim() !== ''
+          ? request.graphId.trim()
+          : undefined;
+      const result = await importSecretFromClipboardText({
+        environment: deps.environment,
+        targetKey,
+        value: clipboardText,
+        actorType: 'user',
+        actorId: 'desktop-clipboard',
+        ...(graphId === undefined ? {} : { graphId }),
+        assertActive: () => {
+          if (!channel.isGenerationActive(requestGeneration)) {
+            throw new MigrationChannelClosedError();
+          }
+        },
+      });
+      if (!channel.isGenerationActive(requestGeneration)) {
+        throw new MigrationChannelClosedError();
+      }
+      if (graphId === undefined || channel.allowsGraph(graphId)) {
+        channel.recordSecretImported(result.targetKey, graphId, requestGeneration);
+      }
+      return result;
+    },
+  };
 }
 
 /** Replace a placeholder `:0` port in a URL with the listener's actual bound port. */
@@ -389,6 +529,8 @@ export async function startControlPlaneServer(
   let server: ReturnType<typeof serve> | undefined;
   let app: Hono | undefined;
   let browserRoutes: ReturnType<typeof createBrowserRoutes> | undefined;
+  let migrationChannel: MigrationChannel | undefined;
+  let migration: MigrationController | undefined;
   let ready = false;
 
   // Every request accepts the listener only after dependencies, scheduler and all extension
@@ -424,6 +566,14 @@ export async function startControlPlaneServer(
   const close = (): Promise<void> => {
     if (closing !== undefined) return closing;
     closing = (async () => {
+      if (migrationChannel !== undefined) {
+        await migrationChannel.stop().catch((error: unknown) => {
+          console.error(
+            '[migration] channel stop failed',
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      }
       if (app !== undefined && deps !== undefined) {
         const context = routeContext();
         const shutdownHooks = [...EXTENSION_KEYS]
@@ -507,9 +657,13 @@ export async function startControlPlaneServer(
         extensions,
         getActualPort: () => actualPort,
         hostname,
+        ...(options.onMigrationEvent === undefined
+          ? {}
+          : { onMigrationEvent: options.onMigrationEvent }),
       });
       app = built.app;
       browserRoutes = built.browserRoutes;
+      migrationChannel = built.migrationChannel;
     } else {
       if (deps === undefined) {
         deps = await createDependencies(config, options.factories);
@@ -519,19 +673,37 @@ export async function startControlPlaneServer(
         extensions,
         getActualPort: () => actualPort,
         hostname,
+        ...(options.onMigrationEvent === undefined
+          ? {}
+          : { onMigrationEvent: options.onMigrationEvent }),
       });
       app = built.app;
       browserRoutes = built.browserRoutes;
+      migrationChannel = built.migrationChannel;
       await listen(gatedFetch);
       applyActualPortToConfig(config, actualPort);
     }
 
-    if (deps === undefined || app === undefined || browserRoutes === undefined) {
+    if (
+      deps === undefined ||
+      app === undefined ||
+      browserRoutes === undefined ||
+      migrationChannel === undefined
+    ) {
       throw new Error('control plane server did not initialize');
     }
     const activeDeps = deps;
     const activeBrowserRoutes = browserRoutes;
+    const activeMigrationChannel = migrationChannel;
     const activeServer = server as unknown as HttpServer;
+    migration = createMigrationController({
+      channel: activeMigrationChannel,
+      deps: activeDeps,
+      getPort: () => actualPort,
+      ...(options.readClipboardText === undefined
+        ? {}
+        : { readClipboardText: options.readClipboardText }),
+    });
 
     await activeDeps.scheduler?.start();
 
@@ -577,6 +749,7 @@ export async function startControlPlaneServer(
       host: boundHost,
       port: actualPort,
       url,
+      migration,
       close,
     };
   } catch (error) {
