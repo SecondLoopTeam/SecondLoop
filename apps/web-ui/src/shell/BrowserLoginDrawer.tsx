@@ -718,7 +718,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
 
   if (session === null) {
     return (
-      <div className="fixed inset-0 z-[75] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]">
+      <div className="sl-app-no-drag fixed inset-0 z-[75] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[2px]">
         <div
           ref={prepDialogRef}
           role="dialog"
@@ -772,7 +772,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         <div
           role="status"
           data-login-handback-queue="true"
-          className="fixed left-1/2 top-4 z-[90] w-[min(92vw,420px)] -translate-x-1/2 rounded-xl border border-border bg-surface p-space-md modal-shadow"
+          className="sl-app-no-drag fixed left-1/2 top-4 z-[90] w-[min(92vw,420px)] -translate-x-1/2 rounded-xl border border-border bg-surface p-space-md modal-shadow"
         >
           <p className="text-center font-body-sm text-body-sm text-text-primary">
             已保存登录态，正在等待浏览器空闲槽位继续运行…
@@ -837,7 +837,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       />
 
       {confirmAbort ? (
-        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
+        <div className="sl-app-no-drag fixed inset-0 z-[80] flex items-center justify-center bg-scrim/45 p-space-lg backdrop-blur-[2px]">
           <div
             role="alertdialog"
             aria-modal="true"

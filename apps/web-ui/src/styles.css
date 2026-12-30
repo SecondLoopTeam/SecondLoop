@@ -505,3 +505,106 @@ body[data-live-watch-open='true'] .react-flow__minimap {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+/*
+ * macOS desktop inset title bar.
+ *
+ * Scoped to `html[data-desktop-platform='darwin']`, set synchronously before first paint from
+ * the preload platform field. Ordinary web and Windows keep every original padding and never
+ * receive an app-region, so their native title bar and layout are untouched.
+ *
+ * The 48px title bar holds 14px traffic lights whose centers sit at y=24; the left inset keeps
+ * the macOS controls (16..76px) clear of TopBar/SettingsCenter content. Fullscreen hides the
+ * traffic lights, so the root flag from `enter-full-screen`/`leave-full-screen` reclaims the
+ * left inset and restores the original paddings.
+ */
+html[data-desktop-platform='darwin'] {
+  --sl-mac-titlebar-height: 48px;
+  --sl-mac-titlebar-left-inset: 92px;
+  --sl-mac-settings-left-inset: 92px;
+}
+
+html[data-desktop-platform='darwin'][data-desktop-fullscreen='true'] {
+  --sl-mac-titlebar-left-inset: 8px;
+  --sl-mac-settings-left-inset: 16px;
+}
+
+.sl-titlebar-drag-strip {
+  display: none;
+}
+
+html[data-desktop-platform='darwin'] .sl-app-drag {
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+
+html[data-desktop-platform='darwin'] .sl-app-no-drag,
+html[data-desktop-platform='darwin'] .fixed:not(.sl-onboarding-root):not(.sl-titlebar-drag-strip):not(.sl-topbar):not(.sl-settings-header):not(.sl-app-drag),
+html[data-desktop-platform='darwin']
+  .fixed:not(.sl-onboarding-root):not(.sl-titlebar-drag-strip):not(.sl-topbar):not(.sl-settings-header):not(.sl-app-drag):not(:has(.sl-app-drag))
+  *,
+html[data-desktop-platform='darwin'] button,
+html[data-desktop-platform='darwin'] a[href],
+html[data-desktop-platform='darwin'] input,
+html[data-desktop-platform='darwin'] select,
+html[data-desktop-platform='darwin'] textarea,
+html[data-desktop-platform='darwin'] label,
+html[data-desktop-platform='darwin'] summary,
+html[data-desktop-platform='darwin'] [role='button'],
+html[data-desktop-platform='darwin'] [role='link'],
+html[data-desktop-platform='darwin'] [role='tab'],
+html[data-desktop-platform='darwin'] [role='combobox'],
+html[data-desktop-platform='darwin'] [role='textbox'],
+html[data-desktop-platform='darwin'] [role='checkbox'],
+html[data-desktop-platform='darwin'] [contenteditable='true'],
+html[data-desktop-platform='darwin'] .overflow-x-auto,
+html[data-desktop-platform='darwin'] .react-flow,
+html[data-desktop-platform='darwin'] canvas {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+/* Modal surfaces own every pointer event; never let a covered title-bar drag region steal clicks. */
+html[data-desktop-platform='darwin']:has([aria-modal='true']) .sl-app-drag,
+html[data-desktop-platform='darwin']:has([data-live-watch='true'][data-live-watch-expanded='true']) .sl-app-drag {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+html[data-desktop-platform='darwin'] .sl-topbar {
+  padding-left: var(--sl-mac-titlebar-left-inset);
+}
+
+html[data-desktop-platform='darwin'] .sl-settings-header {
+  padding-left: var(--sl-mac-settings-left-inset);
+}
+
+/*
+ * Narrow non-fullscreen macOS windows: drop the brand wordmark and the desktop badge text so
+ * the workflow switcher keeps a readable name and the bar keeps a grabable drag gap. Wide
+ * windows, fullscreen, plain web and Windows keep the full labels.
+ */
+@media (max-width: 1180px) {
+  html[data-desktop-platform='darwin']:not([data-desktop-fullscreen='true']) .sl-topbar-brand-text,
+  html[data-desktop-platform='darwin']:not([data-desktop-fullscreen='true']) .sl-topbar-desktop-text {
+    display: none;
+  }
+}
+
+html[data-desktop-platform='darwin'] .sl-onboarding-root {
+  padding-top: 56px;
+}
+
+html[data-desktop-platform='darwin'] .sl-titlebar-safe-top {
+  padding-top: 64px;
+}
+
+html[data-desktop-platform='darwin'] .sl-titlebar-drag-strip {
+  display: block;
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: var(--sl-mac-titlebar-height);
+  z-index: 115;
+  -webkit-app-region: drag;
+  app-region: drag;
+}

@@ -34,6 +34,7 @@ import type {
 } from '@secondloop/core';
 import { exportLocalBackup, defaultBackupFileName } from './backup.js';
 import { buildDiagnosticsText } from './diagnostics.js';
+import { buildErrorPageHtml } from './error-page.js';
 import {
   DesktopLifecycle,
   type LifecycleServerConfig,
@@ -82,6 +83,7 @@ const IPC_CHANNELS = {
   updateStatus: 'secondloop:desktop:updateStatus',
   getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
+  fullscreenChange: 'secondloop:desktop:fullscreenChange',
 } as const;
 
 interface StartedControlPlaneLike extends StartedServerHandle {
@@ -380,7 +382,7 @@ function createMainWindow(): BrowserWindow {
     ...(isMac
       ? {
           titleBarStyle: 'hiddenInset' as const,
-          trafficLightPosition: { x: 16, y: 12 },
+          trafficLightPosition: { x: 16, y: 17 },
         }
       : {}),
     webPreferences: {
@@ -392,6 +394,14 @@ function createMainWindow(): BrowserWindow {
     },
   });
   mainWindow = window;
+  if (isMac) {
+    const sendFullscreen = (fullscreen: boolean): void => {
+      if (!window.isDestroyed()) window.webContents.send(IPC_CHANNELS.fullscreenChange, fullscreen);
+    };
+    window.on('enter-full-screen', () => sendFullscreen(true));
+    window.on('leave-full-screen', () => sendFullscreen(false));
+    window.webContents.on('did-finish-load', () => sendFullscreen(window.isFullScreen()));
+  }
   window.once('ready-to-show', () => {
     if (!window.isDestroyed()) window.show();
   });
@@ -497,45 +507,11 @@ async function openExternalSafe(url: string): Promise<void> {
   }
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/gu, '&amp;')
-    .replace(/</gu, '&lt;')
-    .replace(/>/gu, '&gt;')
-    .replace(/"/gu, '&quot;')
-    .replace(/'/gu, '&#39;');
-}
-
-function buildErrorPageHtml(title: string, detail: string): string {
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>${escapeHtml(title)}</title>
-<style>
-  html, body { height: 100%; margin: 0; background: #0d1117; color: #e6edf3;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
-  main { max-width: 720px; margin: 0 auto; padding: 96px 32px; }
-  h1 { font-size: 24px; margin: 0 0 16px; }
-  pre { white-space: pre-wrap; word-break: break-word; background: #161b22; border: 1px solid #30363d;
-    border-radius: 12px; padding: 20px; line-height: 1.7; font-size: 14px; }
-  p { color: #8b949e; line-height: 1.7; }
-</style>
-</head>
-<body>
-<main>
-  <h1>${escapeHtml(title)}</h1>
-  <pre>${escapeHtml(detail)}</pre>
-  <p>修复后请重新启动 SecondLoop。数据目录与现有文件不会因此被删除。</p>
-</main>
-</body>
-</html>`;
-}
-
 async function loadErrorPage(title: string, detail: string): Promise<BrowserWindow> {
   const window = createMainWindow();
-  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(buildErrorPageHtml(title, detail))}`;
+  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(
+    buildErrorPageHtml(title, detail, process.platform === 'darwin'),
+  )}`;
   try {
     await window.loadURL(dataUrl);
   } catch (error: unknown) {

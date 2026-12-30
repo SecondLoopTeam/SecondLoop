@@ -148,7 +148,7 @@ export function ReviewSurfaceShell(props: ReviewSurfaceShellProps) {
 
   return (
     <div
-      className="fixed inset-0 z-[65] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[3px]"
+      className="sl-app-no-drag fixed inset-0 z-[65] flex items-center justify-center bg-scrim/35 p-space-lg backdrop-blur-[3px]"
       onPointerDown={recordBackdropFocus}
       onMouseDown={recordBackdropFocus}
       onClick={(event) => {

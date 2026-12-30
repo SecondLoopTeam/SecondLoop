@@ -213,6 +213,11 @@ export interface DesktopBrowserStatus {
  * Kept free of Electron/Node types so renderer and control-plane code can depend on it.
  */
 export interface DesktopBridgeApi {
+  /**
+   * Host platform reported synchronously by the sandboxed preload (`process.platform`).
+   * Optional so older preload stubs and tests remain structurally compatible.
+   */
+  readonly platform?: string;
   getSystemInfo(): Promise<DesktopSystemInfo>;
   openDataDir(): Promise<{ ok: boolean; error?: string }>;
   copyDiagnostics(extraText?: string): Promise<{ ok: boolean; text?: string; error?: string }>;
@@ -228,5 +233,7 @@ export interface DesktopBridgeApi {
   installUpdate?(): Promise<{ ok: boolean; message?: string }>;
   /** Subscribe to streamed update status changes; returns an unsubscribe function. */
   onUpdateStatus?(listener: (status: DesktopUpdateCheckResult) => void): () => void;
+  /** Subscribe to main-window fullscreen transitions; returns an unsubscribe function. */
+  onFullscreenChange?(listener: (fullscreen: boolean) => void): () => void;
   showMainWindow?(): Promise<void>;
 }

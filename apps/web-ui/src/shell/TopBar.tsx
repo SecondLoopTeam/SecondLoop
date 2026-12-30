@@ -195,13 +195,18 @@ function PendingButton(props: {
 
 export function TopBar(props: TopBarProps) {
   return (
-    <header className="z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:py-0">
+    <header className="sl-topbar sl-app-drag z-40 flex min-h-12 w-full shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-2 py-1 whitespace-nowrap lg:h-12 lg:flex-nowrap lg:py-0">
       <div className="flex w-full min-w-0 flex-nowrap items-center gap-2 md:w-auto md:min-w-0 md:flex-1">
         <div className="flex shrink-0 items-center gap-1.5">
-          <span className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white">
+          <span
+            role="img"
+            title="SecondLoop"
+            aria-label="SecondLoop"
+            className="flex h-5 w-5 items-center justify-center rounded-lg bg-accent-solid text-white"
+          >
             <Icon name="hub" size={14} />
           </span>
-          <span className="hidden font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary sm:inline">
+          <span className="sl-topbar-brand-text hidden font-headline-sm text-headline-sm font-semibold tracking-tight text-text-primary sm:inline">
             SecondLoop
           </span>
         </div>
@@ -232,7 +237,7 @@ export function TopBar(props: TopBarProps) {
         </button>
       </div>
 
-      <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-1.5 overflow-x-auto md:ml-auto md:w-auto md:flex-nowrap md:shrink">
+      <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-1.5 overflow-x-auto sl-app-no-drag md:ml-auto md:w-auto md:flex-nowrap md:shrink">
         <button
           type="button"
           data-topbar-alignment="true"
@@ -376,10 +381,10 @@ export function TopBar(props: TopBarProps) {
             aria-label="打开桌面端管理"
             title="桌面端管理"
             onClick={() => props.onOpenDesktopManager?.()}
-            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7"
+            className="sl-topbar-desktop inline-flex h-11 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7"
           >
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
-            <span className="whitespace-nowrap">桌面端</span>
+            <span className="sl-topbar-desktop-text whitespace-nowrap">桌面端</span>
           </button>
         ) : null}
 

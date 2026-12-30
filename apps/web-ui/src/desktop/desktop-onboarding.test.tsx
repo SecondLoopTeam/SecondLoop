@@ -167,7 +167,13 @@ describe('DesktopOnboardingScreen · trust card (P2 contract ②)', () => {
 
     const root = container.querySelector<HTMLElement>('[data-desktop-onboarding="true"]');
     expect(root).not.toBeNull();
-    expect(root?.className).toContain('pt-8');
+    expect(root?.classList.contains('pt-8')).toBe(true);
+    expect(root?.classList.contains('sl-onboarding-root')).toBe(true);
+    const dragStrip = container.querySelector<HTMLElement>(
+      '[data-desktop-titlebar-drag-region="true"].sl-titlebar-drag-strip',
+    );
+    expect(dragStrip).not.toBeNull();
+    expect(dragStrip?.getAttribute('aria-hidden')).toBe('true');
     expect(container.querySelector('[data-desktop-onboarding-card="true"]')?.className).toContain(
       'max-w-[540px]',
     );

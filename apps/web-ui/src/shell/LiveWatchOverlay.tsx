@@ -916,7 +916,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   return (
     <div
       ref={shellRef}
-      className={shell}
+      className={`${shell} sl-app-no-drag`}
       style={collapsedShellStyle}
       data-live-watch="true"
       data-live-watch-phase={phase}

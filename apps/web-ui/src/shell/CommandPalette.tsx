@@ -91,7 +91,7 @@ function PaletteDialog(props: CommandPaletteProps): ReactElement {
   let runningIndex = -1;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-scrim/25 px-space-md pt-[15vh] backdrop-blur-[2px]">
+    <div className="sl-app-no-drag fixed inset-0 z-50 flex items-start justify-center bg-scrim/25 px-space-md pt-[15vh] backdrop-blur-[2px]">
       <div
         ref={dialogRef}
         role="dialog"
