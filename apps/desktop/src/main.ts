@@ -45,6 +45,7 @@ import {
   formatOsLabel,
   resolveDesktopAppVersion,
   resolveDesktopRuntimePaths,
+  shouldQuitOnWindowClose,
   type DesktopRuntimePaths,
 } from './paths.js';
 import { PrefsStore } from './prefs-store.js';
@@ -129,7 +130,6 @@ function logLine(level: 'info' | 'warn' | 'error', message: string): void {
 
 const SMOKE_TEST_REPORT_ENV = 'SECONDLOOP_SMOKE_TEST_REPORT';
 const ISOLATED_USER_DATA_ENV = 'SECONDLOOP_DESKTOP_USER_DATA_DIR';
-const QUIT_ON_WINDOW_CLOSE_ENV = 'SECONDLOOP_DESKTOP_QUIT_ON_WINDOW_CLOSE';
 
 function isolatedUserDataOverrideDir(): string | undefined {
   const raw = process.env[ISOLATED_USER_DATA_ENV];
@@ -1294,8 +1294,9 @@ if (!gotSingleInstanceLock) {
   });
   app.on('window-all-closed', () => {
     // Dev runner opt-in: close the dev stack when the only window closes on macOS too.
-    // Packaged builds keep standard macOS menu-bar/tray behavior.
-    if (process.platform !== 'darwin' || process.env[QUIT_ON_WINDOW_CLOSE_ENV] === '1') {
+    // Packaged builds keep standard macOS menu-bar/tray behavior (and update quits still go
+    // through the separate before-quit / before-quit-for-update path unchanged).
+    if (shouldQuitOnWindowClose({ isPackaged: app.isPackaged })) {
       app.quit();
     }
   });

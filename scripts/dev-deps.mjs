@@ -19,6 +19,7 @@ import { execFile } from 'node:child_process';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { resolveElectronBinary } from './dev-local-lib.mjs';
 
 const run = promisify(execFile);
 
@@ -44,7 +45,19 @@ const wanted = await digest();
 if (await exists(join(ROOT, 'node_modules'))) {
   const recorded = await readFile(STAMP, 'utf8').catch(() => '');
   if (recorded.trim() === wanted) {
-    console.log('[setup] dependencies are current');
+    let electronReady = true;
+    try {
+      resolveElectronBinary({ root: ROOT });
+    } catch {
+      electronReady = false;
+    }
+    if (electronReady) {
+      console.log('[setup] dependencies are current');
+    } else {
+      console.log(
+        '[setup] dependencies are current, but the Electron binary is missing; dev-web still works and dev-local will print repair steps',
+      );
+    }
     process.exit(0);
   }
   console.log('[setup] lockfile changed since the last install');

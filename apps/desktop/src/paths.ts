@@ -5,6 +5,9 @@ import { fileURLToPath } from 'node:url';
 /** Env override for the desktop user-data directory (development / E2E isolation only). */
 export const DESKTOP_USER_DATA_DIR_ENV = 'SECONDLOOP_DESKTOP_USER_DATA_DIR';
 
+/** Dev-runner-only opt-in to quit when the last window closes (never honored when packaged). */
+export const DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV = 'SECONDLOOP_DESKTOP_QUIT_ON_WINDOW_CLOSE';
+
 export const FALLBACK_DESKTOP_APP_VERSION = '0.0.0';
 
 export interface ResolveDesktopAppVersionOptions {
@@ -195,6 +198,24 @@ export function resolveDesktopAppVersion(options: ResolveDesktopAppVersionOption
     return manifestVersion ?? FALLBACK_DESKTOP_APP_VERSION;
   }
   return safeRuntimeVersion ?? manifestVersion ?? FALLBACK_DESKTOP_APP_VERSION;
+}
+
+/**
+ * Whether closing the last window should quit the app. Non-macOS platforms always quit as
+ * before; macOS keeps its menu-bar/tray behavior in packaged builds even if the dev-runner
+ * env var was inherited by the environment.
+ */
+export function shouldQuitOnWindowClose({
+  platform = process.platform,
+  isPackaged,
+  env = process.env,
+}: {
+  platform?: NodeJS.Platform;
+  isPackaged: boolean;
+  env?: Record<string, string | undefined>;
+}): boolean {
+  if (platform !== 'darwin') return true;
+  return !isPackaged && env[DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV] === '1';
 }
 
 /** Human-friendly OS label used by support diagnostics and the management drawer. */

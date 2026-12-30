@@ -21,16 +21,25 @@ import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  DEV_KILL_WAIT_MS,
+  DEV_STOP_GRACE_MS,
   SIGNING_SECRET_ENV,
   buildDesktopLaunchEnv,
   buildServerEnv,
-  devDesktopPaths,
   devPaths,
+  devWebServerBundlePath,
+  exitCodeForChildExit,
+  exitCodeForSignal,
+  isProcessGroupAlive,
   parseDevMode,
   parseEnvText,
   parsePort,
+  resolveElectronBinary,
+  resolveSafeDevDesktopPaths,
   resolveSpawn,
+  signalProcessTree,
   taskkillInvocation,
+  waitForProcessTreesExit,
 } from './dev-local-lib.mjs';
 
 const run = promisify(execFile);
@@ -39,6 +48,7 @@ const IS_WINDOWS = process.platform === 'win32';
 
 const children = [];
 let shuttingDown = false;
+let shutdownPromise;
 
 function log(message) {
   console.log(`\u001b[36m[dev]\u001b[0m ${message}`);
@@ -91,28 +101,7 @@ async function ensureSigningSecret(paths, fileEnv) {
   return generated;
 }
 
-async function runBuild(label, args) {
-  log(label);
-  const spec = resolveSpawn('pnpm', args);
-  try {
-    const result = await run(spec.command, spec.args, {
-      cwd: ROOT,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-      windowsVerbatimArguments: spec.windowsVerbatimArguments ?? false,
-    });
-    if (result.stdout.trim() !== '') console.log(result.stdout.trimEnd());
-    if (result.stderr.trim() !== '') console.error(result.stderr.trimEnd());
-  } catch (error) {
-    const stdout = typeof error?.stdout === 'string' ? error.stdout : '';
-    const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
-    if (stdout.trim() !== '') console.error(stdout.trimEnd());
-    if (stderr.trim() !== '') console.error(stderr.trimEnd());
-    throw new Error(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
-function spawnChild(name, command, args, env, onExit) {
+function spawnChild(name, command, args, env = {}, onExit, options = {}) {
   const spec = resolveSpawn(command, args);
   const child = spawn(spec.command, spec.args, {
     cwd: ROOT,
@@ -122,7 +111,36 @@ function spawnChild(name, command, args, env, onExit) {
     windowsHide: true,
     windowsVerbatimArguments: spec.windowsVerbatimArguments ?? false,
   });
-  const entry = { name, child, exited: false };
+  const entry = {
+    name,
+    child,
+    pid: child.pid,
+    exited: false,
+    exitCode: null,
+    signal: null,
+    error: null,
+    signalMainOnly: options.signalMainOnly === true,
+  };
+  entry.exitPromise = new Promise((resolveExit) => {
+    let settled = false;
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
+      resolveExit(result);
+    };
+    child.once('exit', (code, signal) => {
+      entry.exited = true;
+      entry.exitCode = code;
+      entry.signal = signal;
+      settle({ code, signal, error: null });
+    });
+    child.once('error', (error) => {
+      entry.exited = true;
+      entry.error = error;
+      settle({ code: null, signal: null, error });
+    });
+  });
+
   const prefix = name.padEnd(6);
   const forward = (stream, colour) => {
     stream.setEncoding('utf8');
@@ -138,13 +156,11 @@ function spawnChild(name, command, args, env, onExit) {
   forward(child.stderr, '\u001b[31m');
 
   child.on('error', (error) => {
-    entry.exited = true;
     if (shuttingDown) return;
     warn(`${name} failed to start: ${error instanceof Error ? error.message : String(error)}`);
     void shutdown('spawn error', 1);
   });
   child.on('exit', (code, signal) => {
-    entry.exited = true;
     if (shuttingDown) return;
     if (onExit !== undefined) {
       onExit(code, signal);
@@ -157,75 +173,104 @@ function spawnChild(name, command, args, env, onExit) {
   return entry;
 }
 
+async function runBuild(label, args) {
+  log(label);
+  const entry = spawnChild('build', 'pnpm', args, {}, () => {});
+  const result = await entry.exitPromise;
+  if (result.error !== null) {
+    const error = new Error(`${label} failed: ${result.error.message}`);
+    error.exitCode = 1;
+    throw error;
+  }
+  if (result.code !== 0) {
+    const exitCode = exitCodeForChildExit(result.code, result.signal);
+    const reason =
+      result.signal !== null
+        ? `signal ${result.signal}`
+        : `exit code ${String(result.code)}`;
+    const error = new Error(`${label} failed (${reason})`);
+    error.exitCode = exitCode;
+    throw error;
+  }
+}
+
+function processTreeAlive(entry) {
+  if (entry.pid === undefined) return false;
+  if (!IS_WINDOWS) return isProcessGroupAlive(entry.pid);
+  return !entry.exited;
+}
+
 function signalChild(entry, signal) {
-  if (entry.exited || entry.child.pid === undefined) return;
-  try {
-    if (!IS_WINDOWS) process.kill(-entry.child.pid, signal);
-    else entry.child.kill(signal);
-  } catch {
+  if (entry.pid === undefined) return;
+  if (!processTreeAlive(entry)) return;
+  if (IS_WINDOWS) {
+    if (entry.exited) return;
     try {
       entry.child.kill(signal);
     } catch {
       // already gone
     }
+    return;
   }
-}
-
-function waitForChildExit(entry, timeoutMs) {
-  if (entry.exited) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), timeoutMs);
-    entry.child.once('exit', () => {
-      clearTimeout(timer);
-      resolve(true);
-    });
-  });
+  signalProcessTree(entry.pid, signal);
 }
 
 async function stopChildren() {
+  const active = children.filter((entry) => processTreeAlive(entry));
+  if (active.length === 0) return;
+  const pids = active.map((entry) => entry.pid).filter((pid) => Number.isInteger(pid));
   if (IS_WINDOWS) {
     // Windows has no POSIX process groups; kill each spawned tree explicitly so
     // grandchildren (esbuild/node/vite/electron) cannot linger after shutdown or start failure.
-    for (const entry of children) {
-      if (entry.exited || entry.child.pid === undefined) continue;
-      const invocation = taskkillInvocation(entry.child.pid);
+    for (const entry of active) {
+      if (entry.pid === undefined) continue;
+      const invocation = taskkillInvocation(entry.pid);
       await run(invocation.command, invocation.args, {
         cwd: ROOT,
         timeout: 5_000,
         windowsHide: true,
       }).catch(() => undefined);
-      if (!(await waitForChildExit(entry, 2_000))) signalChild(entry, 'SIGKILL');
+    }
+    if (!(await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS))) {
+      for (const entry of active) signalChild(entry, 'SIGKILL');
     }
     return;
   }
-  await Promise.all(
-    children.map(
-      (entry) =>
-        new Promise((resolve) => {
-          if (entry.exited) {
-            resolve();
-            return;
-          }
-          entry.child.once('exit', () => resolve());
-          signalChild(entry, 'SIGTERM');
-        }),
-    ).map((promise) => Promise.race([promise, new Promise((resolve) => setTimeout(resolve, 3_000))])),
-  );
-  for (const entry of children) {
-    if (!entry.exited) signalChild(entry, 'SIGKILL');
+  for (const entry of active) {
+    if (entry.signalMainOnly && !entry.exited && entry.pid !== undefined) {
+      try {
+        // Let Electron run its own graceful lifecycle shutdown before its helpers exit.
+        process.kill(entry.pid, 'SIGTERM');
+        continue;
+      } catch {
+        // fall through to the process-group signal below
+      }
+    }
+    signalChild(entry, 'SIGTERM');
   }
+  const stopped = await waitForProcessTreesExit(pids, DEV_STOP_GRACE_MS);
+  if (stopped) return;
+  warn(`graceful shutdown exceeded ${String(DEV_STOP_GRACE_MS)}ms — force-killing remaining dev processes`);
+  for (const entry of active) {
+    if (processTreeAlive(entry)) signalChild(entry, 'SIGKILL');
+  }
+  await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS);
 }
 
-async function shutdown(signal, exitCode = 0) {
-  if (shuttingDown) return;
+async function shutdown(reason, exitCode = 0) {
+  if (shutdownPromise !== undefined) return shutdownPromise;
   shuttingDown = true;
-  log(`${signal} — stopping dev processes`);
-  await stopChildren();
-  process.exit(exitCode);
+  log(`${reason} — stopping dev processes`);
+  shutdownPromise = (async () => {
+    await stopChildren();
+    process.exit(exitCode);
+  })();
+  return shutdownPromise;
 }
 
-process.on('SIGINT', () => void shutdown('SIGINT'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
+  process.on(signal, () => void shutdown(signal, exitCodeForSignal(signal)));
+}
 
 async function waitForHealth(entry, port, attempts = 240) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -244,7 +289,8 @@ async function waitForHealth(entry, port, attempts = 240) {
 }
 
 async function runDesktopMode() {
-  const paths = devDesktopPaths(ROOT);
+  const paths = resolveSafeDevDesktopPaths(ROOT);
+  const electronBinary = resolveElectronBinary({ root: ROOT });
   await mkdir(paths.userDataDir, { recursive: true, mode: 0o700 });
 
   // The desktop shell imports the bundled control plane and serves the built SPA from the
@@ -268,15 +314,21 @@ async function runDesktopMode() {
   log(`starting SecondLoop desktop (isolated data: ${paths.userDataDir})`);
   spawnChild(
     'desktop',
-    'pnpm',
-    ['--filter', '@secondloop/desktop', 'run', 'start'],
+    electronBinary,
+    [join(ROOT, 'apps', 'desktop')],
     buildDesktopLaunchEnv({ userDataDir: paths.userDataDir }),
-    (code) => {
-      const exitCode = typeof code === 'number' ? code : 0;
-      if (exitCode !== 0) warn(`desktop exited with code ${String(code)}`);
-      else log('desktop window closed');
+    (code, signal) => {
+      const exitCode = exitCodeForChildExit(code, signal);
+      if (exitCode !== 0) {
+        warn(
+          `desktop exited with ${signal !== null ? `signal ${signal}` : `code ${String(code)}`}`,
+        );
+      } else {
+        log('desktop window closed');
+      }
       void shutdown('desktop closed', exitCode);
     },
+    { signalMainOnly: true },
   );
 
   console.log('');
@@ -321,9 +373,9 @@ async function runWebMode() {
 
   log(`starting API on http://127.0.0.1:${String(API_PORT)} and web on http://127.0.0.1:${String(WEB_PORT)}`);
 
-  // Remove any stale bundle first: `node --watch` would otherwise boot the previous build
-  // while the new esbuild watcher is still compiling.
-  const bundled = join(ROOT, 'apps', 'selfhost-server', 'dist', 'server.js');
+  // dev-web writes its watch bundle beside `dist/server.js` so it never deletes or overwrites
+  // the production/desktop default contract, while staying at the same directory depth.
+  const bundled = devWebServerBundlePath(ROOT);
   await rm(bundled, { force: true });
   await mkdir(dirname(bundled), { recursive: true });
 
@@ -341,7 +393,7 @@ async function runWebMode() {
       '--platform=node',
       '--format=esm',
       '--target=node22',
-      '--outfile=dist/server.js',
+      '--outfile=dist/dev-web-server.js',
       '--external:hono',
       '--external:@hono/*',
       '--external:@electric-sql/pglite',
@@ -362,7 +414,7 @@ async function runWebMode() {
   // `node --watch` on a file that does not exist yet exits immediately; wait for the first build.
   let bundledReady = false;
   for (let attempt = 0; attempt < 240; attempt += 1) {
-    if (api.exited) throw new Error('esbuild watcher exited before producing dist/server.js');
+    if (api.exited) throw new Error('esbuild watcher exited before producing dist/dev-web-server.js');
     try {
       await readFile(bundled);
       bundledReady = true;
@@ -433,7 +485,17 @@ async function main() {
 }
 
 main().catch(async (error) => {
+  if (shuttingDown) {
+    await shutdownPromise;
+    return;
+  }
   console.error(`[dev] ${error instanceof Error ? error.message : String(error)}`);
+  const exitCode =
+    error !== null &&
+    typeof error === 'object' &&
+    Number.isInteger(error.exitCode)
+      ? error.exitCode
+      : 1;
   await stopChildren().catch(() => undefined);
-  process.exit(1);
+  process.exit(exitCode);
 });
