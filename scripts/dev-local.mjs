@@ -47,6 +47,7 @@ const run = promisify(execFile);
 const ROOT = process.cwd();
 const IS_WINDOWS = process.platform === 'win32';
 
+const PROCESS_GROUP_PROBE_INTERVAL_MS = 150;
 const children = [];
 let shuttingDown = false;
 let shutdownExitCode = 0;
@@ -103,7 +104,19 @@ async function ensureSigningSecret(paths, fileEnv) {
   return generated;
 }
 
+function clearEntryProbe(entry) {
+  if (entry.probeTimer !== null) {
+    clearInterval(entry.probeTimer);
+    entry.probeTimer = null;
+  }
+}
+
+function clearAllProbeTimers() {
+  for (const entry of children) clearEntryProbe(entry);
+}
+
 function unregisterChild(entry) {
+  clearEntryProbe(entry);
   const index = children.indexOf(entry);
   if (index !== -1) children.splice(index, 1);
 }
@@ -114,11 +127,41 @@ function processTreeAlive(entry) {
   return !entry.exited;
 }
 
+/** POSIX: after the direct child exits, keep probing its group until descendants are gone. */
+function ensureGroupProbe(entry) {
+  if (IS_WINDOWS || entry.probeTimer !== null) return;
+  if (!entry.exited || entry.pid === undefined) return;
+  if (!isProcessGroupAlive(entry.pid)) {
+    unregisterChild(entry);
+    return;
+  }
+  const timer = setInterval(() => {
+    if (!children.includes(entry)) {
+      clearEntryProbe(entry);
+      return;
+    }
+    if (!isProcessGroupAlive(entry.pid)) unregisterChild(entry);
+  }, PROCESS_GROUP_PROBE_INTERVAL_MS);
+  timer.unref();
+  entry.probeTimer = timer;
+}
+
 /** Drop finished entries/PGIDs as soon as their process tree is empty (POSIX) or root exited. */
 function pruneChildren() {
   for (const entry of [...children]) {
     if (!processTreeAlive(entry)) unregisterChild(entry);
+    else ensureGroupProbe(entry);
   }
+}
+
+/** Re-confirm an entry is still registered and its group still exists before signaling. */
+function entryStillTracked(entry) {
+  if (!children.includes(entry)) return false;
+  if (!processTreeAlive(entry)) {
+    unregisterChild(entry);
+    return false;
+  }
+  return true;
 }
 
 function spawnChild(name, command, args, env = {}, onExit, options = {}) {
@@ -146,6 +189,7 @@ function spawnChild(name, command, args, env = {}, onExit, options = {}) {
     signal: null,
     error: null,
     signalMainOnly: options.signalMainOnly === true,
+    probeTimer: null,
   };
   entry.exitPromise = new Promise((resolveExit) => {
     let settled = false;
@@ -224,10 +268,7 @@ async function runBuild(label, args) {
 
 function signalChild(entry, signal) {
   if (entry.pid === undefined) return false;
-  if (!processTreeAlive(entry)) {
-    unregisterChild(entry);
-    return false;
-  }
+  if (!entryStillTracked(entry)) return false;
   if (IS_WINDOWS) {
     if (entry.exited) {
       unregisterChild(entry);
@@ -304,68 +345,86 @@ async function taskkillWindowsTree(entry) {
   return false;
 }
 
+async function waitForTrackedChildrenExit(entries, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    pruneChildren();
+    if (
+      !entries.some(
+        (entry) => children.includes(entry) && processTreeAlive(entry),
+      )
+    ) {
+      return true;
+    }
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 // Platform boundary: POSIX children run in detached process groups; force-killing a wedged
 // group after an extreme Electron SIGKILL is best-effort. Windows uses taskkill /T /F without
 // a Job Object. Normal window close / SIGTERM relies on Electron's graceful lifecycle shutdown.
 async function stopChildren() {
-  pruneChildren();
-  const active = [...children];
-  if (active.length === 0) return true;
-  const pids = active.map((entry) => entry.pid).filter((pid) => Number.isInteger(pid));
-  if (IS_WINDOWS) {
-    // Windows has no POSIX process groups; kill each spawned tree explicitly so
-    // grandchildren (esbuild/node/vite/electron) cannot linger after shutdown or start failure.
-    let clean = true;
-    for (const entry of active) {
-      if (entry.pid === undefined) continue;
-      if (!(await taskkillWindowsTree(entry))) clean = false;
-    }
-    if (!(await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS))) {
-      clean = false;
+  try {
+    pruneChildren();
+    const active = [...children];
+    if (active.length === 0) return true;
+    const pids = active.map((entry) => entry.pid).filter((pid) => Number.isInteger(pid));
+    if (IS_WINDOWS) {
+      // Windows has no POSIX process groups; kill each spawned tree explicitly so
+      // grandchildren (esbuild/node/vite/electron) cannot linger after shutdown or start failure.
+      let clean = true;
       for (const entry of active) {
-        if (processTreeAlive(entry)) {
+        if (entry.pid === undefined) continue;
+        if (!(await taskkillWindowsTree(entry))) clean = false;
+      }
+      if (!(await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS))) {
+        clean = false;
+        for (const entry of active) {
+          if (children.includes(entry) && processTreeAlive(entry)) {
+            warn(
+              `Windows process tree still alive after taskkill: ${entry.name} PID ${String(entry.pid)}`,
+            );
+          }
+        }
+      }
+      pruneChildren();
+      return clean;
+    }
+    for (const entry of active) {
+      if (!entryStillTracked(entry)) continue;
+      if (entry.signalMainOnly && !entry.exited && entry.pid !== undefined) {
+        try {
+          // Let Electron run its own graceful lifecycle shutdown before its helpers exit.
+          process.kill(entry.pid, 'SIGTERM');
+          continue;
+        } catch {
+          // fall through to the process-group signal below
+        }
+      }
+      signalChild(entry, 'SIGTERM');
+    }
+    const stopped = await waitForTrackedChildrenExit(active, DEV_STOP_GRACE_MS);
+    if (stopped) return true;
+    warn(`graceful shutdown exceeded ${String(DEV_STOP_GRACE_MS)}ms — force-killing remaining dev processes`);
+    for (const entry of active) {
+      if (!entryStillTracked(entry)) continue;
+      signalChild(entry, 'SIGKILL');
+    }
+    const killed = await waitForTrackedChildrenExit(active, DEV_KILL_WAIT_MS);
+    if (!killed) {
+      for (const entry of active) {
+        if (children.includes(entry) && processTreeAlive(entry)) {
           warn(
-            `Windows process tree still alive after taskkill: ${entry.name} PID ${String(entry.pid)}`,
+            `process tree still alive after SIGKILL: ${entry.name} PGID ${String(entry.pid)}`,
           );
         }
       }
     }
-    pruneChildren();
-    return clean;
+    return killed;
+  } finally {
+    clearAllProbeTimers();
   }
-  for (const entry of active) {
-    if (entry.signalMainOnly && !entry.exited && entry.pid !== undefined) {
-      try {
-        // Let Electron run its own graceful lifecycle shutdown before its helpers exit.
-        process.kill(entry.pid, 'SIGTERM');
-        continue;
-      } catch {
-        // fall through to the process-group signal below
-      }
-    }
-    signalChild(entry, 'SIGTERM');
-  }
-  const stopped = await waitForProcessTreesExit(pids, DEV_STOP_GRACE_MS);
-  if (stopped) {
-    pruneChildren();
-    return true;
-  }
-  warn(`graceful shutdown exceeded ${String(DEV_STOP_GRACE_MS)}ms — force-killing remaining dev processes`);
-  for (const entry of active) {
-    if (processTreeAlive(entry)) signalChild(entry, 'SIGKILL');
-  }
-  const killed = await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS);
-  if (!killed) {
-    for (const entry of active) {
-      if (processTreeAlive(entry)) {
-        warn(
-          `process tree still alive after SIGKILL: ${entry.name} PGID ${String(entry.pid)}`,
-        );
-      }
-    }
-  }
-  pruneChildren();
-  return killed;
 }
 
 async function shutdown(reason, exitCode = 0) {

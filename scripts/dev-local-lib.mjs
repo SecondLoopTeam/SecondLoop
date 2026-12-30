@@ -345,7 +345,7 @@ export function signalProcessTree(
 }
 
 const TASKKILL_ACCESS_DENIED_RE = /access is denied|拒绝访问|权限不足|permission denied/iu;
-const TASKKILL_NOT_FOUND_RE = /not found|找不到|没有找到/iu;
+const TASKKILL_OTHER_FAILURE_RE = /could not be terminated|cannot be terminated|无法终止|未能终止/iu;
 
 function summarizeTaskkillOutput(text, maxLength = 240) {
   const compact = text.replace(/\s+/gu, ' ').trim();
@@ -353,10 +353,22 @@ function summarizeTaskkillOutput(text, maxLength = 240) {
   return compact.length > maxLength ? `${compact.slice(0, maxLength)}…` : compact;
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function taskkillOutputLines(stdout, stderr) {
+  return [stdout, stderr]
+    .flatMap((text) => String(text).split(/\r?\n/u))
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
+
 /**
- * Classify a Windows `taskkill /T /F` attempt. Only a zero exit or a confirmed already-gone
- * process (exit 128 without access-denied, or a standard not-found message) is clean; every
- * other outcome returns ok=false with a diagnostic containing PID and exit/stderr details.
+ * Classify a Windows `taskkill /T /F` attempt. Only a zero exit or a single-line English
+ * taskkill message that explicitly names THIS target PID as not found is clean; localized,
+ * garbled, empty, mixed or otherwise ambiguous failures stay ok=false with PID/exit/stderr
+ * diagnostics.
  */
 export function classifyTaskkillResult({
   pid,
@@ -378,10 +390,20 @@ export function classifyTaskkillResult({
   if (exitCode === 0) {
     return { ok: true, alreadyGone: false, message: null };
   }
-  const combined = [stdout, stderr, spawnErrorMessage].filter((part) => part !== '').join('\n');
-  const denied = TASKKILL_ACCESS_DENIED_RE.test(combined);
-  const notFound = TASKKILL_NOT_FOUND_RE.test(combined);
-  if (!denied && (exitCode === 128 || notFound)) {
+  const lines = taskkillOutputLines(stdout, stderr);
+  const targetPid = pid === null || pid === undefined ? '' : String(pid).trim();
+  const targetNotFound =
+    targetPid !== '' &&
+    lines.length === 1 &&
+    new RegExp(
+      `^ERROR:\\s+The process\\s+"?${escapeRegExp(targetPid)}"?\\s+not found\\.?$`,
+      'iu',
+    ).test(lines[0]);
+  if (
+    targetNotFound &&
+    !TASKKILL_ACCESS_DENIED_RE.test(lines[0]) &&
+    !TASKKILL_OTHER_FAILURE_RE.test(lines[0])
+  ) {
     return { ok: true, alreadyGone: true, message: null };
   }
   const status = [

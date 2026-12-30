@@ -548,11 +548,6 @@ describe('dev-local isolation and Windows kill helpers', () => {
         stderr: 'ERROR: The process "42" not found.',
       }),
     ).toMatchObject({ ok: true, alreadyGone: true, message: null });
-    expect(classifyTaskkillResult({ pid: 42, exitCode: 128, stderr: '' })).toMatchObject({
-      ok: true,
-      alreadyGone: true,
-      message: null,
-    });
     expect(
       classifyTaskkillResult({
         pid: 42,
@@ -570,6 +565,58 @@ describe('dev-local isolation and Windows kill helpers', () => {
     expect(denied.message).toContain('PID 42');
     expect(denied.message).toContain('exit code 128');
     expect(denied.message).toContain('Access is denied');
+
+    const empty128 = classifyTaskkillResult({ pid: 42, exitCode: 128, stderr: '' });
+    expect(empty128).toMatchObject({ ok: false, alreadyGone: false });
+    expect(empty128.message).toContain('PID 42');
+    expect(empty128.message).toContain('exit code 128');
+
+    const localized = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr: '错误: 没有找到进程 "42"。',
+    });
+    expect(localized).toMatchObject({ ok: false, alreadyGone: false });
+    expect(localized.message).toContain('PID 42');
+    expect(localized.message).toContain('exit code 128');
+    expect(localized.message).toContain('没有找到进程');
+
+    const garbled = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr: '\uFFFD\uFFFD ERROR: The process "42" not found.',
+    });
+    expect(garbled).toMatchObject({ ok: false, alreadyGone: false });
+    expect(garbled.message).toContain('PID 42');
+
+    const wrongPid = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr: 'ERROR: The process "99" not found.',
+    });
+    expect(wrongPid).toMatchObject({ ok: false, alreadyGone: false });
+    expect(wrongPid.message).toContain('PID 42');
+    expect(wrongPid.message).toContain('"99" not found');
+
+    const mixedPid = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr:
+        'ERROR: The process "99" not found.\nERROR: The process with PID 42 could not be terminated. Access is denied.',
+    });
+    expect(mixedPid).toMatchObject({ ok: false, alreadyGone: false });
+    expect(mixedPid.message).toContain('PID 42');
+    expect(mixedPid.message).toContain('exit code 128');
+    expect(mixedPid.message).toContain('"99" not found');
+
+    const mixedSameLine = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr: 'ERROR: The process "42" not found. ERROR: Access is denied.',
+    });
+    expect(mixedSameLine).toMatchObject({ ok: false, alreadyGone: false });
+    expect(mixedSameLine.message).toContain('PID 42');
+    expect(mixedSameLine.message).toContain('Access is denied');
 
     const failed = classifyTaskkillResult({
       pid: 42,
@@ -933,14 +980,26 @@ exit 0
     const preload = join(scratch, 'preload.cjs');
     writeFileSync(
       preload,
-      `if (process.platform !== 'win32') {
+      `const fs = require('node:fs');
+if (process.platform !== 'win32') {
   Object.defineProperty(process, 'platform', { value: 'win32' });
+}
+const triggerFile = process.env.SL_TRIGGER_SIGTERM;
+if (triggerFile) {
+  const timer = setInterval(() => {
+    if (fs.existsSync(triggerFile)) {
+      clearInterval(timer);
+      process.emit('SIGTERM');
+    }
+  }, 25);
+  timer.unref();
 }
 `,
       'utf8',
     );
     const pidFile = join(scratch, 'pnpm.pid');
     const childPidFile = join(scratch, 'child.pid');
+    const triggerFile = join(scratch, 'trigger-sigterm');
     const { root, fakeBin, fakePnpmScript } = createCustomDesktopRoot({
       pnpmScript: `const { spawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -963,6 +1022,7 @@ setInterval(() => {}, 1000);
         SL_WIN_NODE: process.execPath,
         SL_WIN_PIDFILE: pidFile,
         SL_WIN_CHILD_PIDFILE: childPidFile,
+        SL_TRIGGER_SIGTERM: triggerFile,
         SystemRoot: join(scratch, 'missing-windows-root'),
       },
     );
@@ -972,7 +1032,7 @@ setInterval(() => {}, 1000);
       pnpmPid = await waitForPidFile(pidFile, 5000);
       grandPid = await waitForPidFile(childPidFile, 5000);
       const exitPromise = waitForExit(child, 12000);
-      child.kill('SIGTERM');
+      writeFileSync(triggerFile, '1', 'utf8');
       const { code, signal } = await exitPromise;
       expect({ code, signal }).toMatchObject({ code: 143, signal: null });
       expect(output()).toContain(`taskkill failed to start for PID ${String(pnpmPid)}`);
@@ -1001,4 +1061,155 @@ setInterval(() => {}, 1000);
       }
     }
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps probing a POSIX group after its leader exits and auto-unregisters once descendants exit',
+    async () => {
+      const scratch = tempDir('sl-dev-local-probe-');
+      const invocations = join(scratch, 'invocations.log');
+      const descendantPidFile = join(scratch, 'descendant.pid');
+      const secondPidFile = join(scratch, 'second.pid');
+      const stopMarker = join(scratch, 'stop-marker');
+      const killLog = join(scratch, 'kill.log');
+      const preload = join(scratch, 'preload.cjs');
+      writeFileSync(
+        preload,
+        `const fs = require('node:fs');
+const originalKill = process.kill.bind(process);
+process.kill = function (pid, signal) {
+  try {
+    let descendantAlive = null;
+    if (process.env.SL_DESCENDANT_PID_FILE) {
+      try {
+        const raw = fs.readFileSync(process.env.SL_DESCENDANT_PID_FILE, 'utf8').trim();
+        const descendantPid = Number(raw);
+        if (Number.isInteger(descendantPid) && descendantPid > 0) {
+          originalKill(descendantPid, 0);
+          descendantAlive = true;
+        }
+      } catch {
+        descendantAlive = false;
+      }
+    }
+    fs.appendFileSync(process.env.SL_KILL_LOG, JSON.stringify({
+      pid,
+      signal: signal === undefined ? null : signal,
+      descendantAlive,
+      afterStopMarker: fs.existsSync(process.env.SL_STOP_MARKER),
+    }) + '\\n');
+  } catch {}
+  return originalKill(pid, signal);
+};
+`,
+        'utf8',
+      );
+      const { root, fakeBin, fakePnpmScript } = createCustomDesktopRoot({
+        pnpmScript: `const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const logPath = process.env.SL_INVOCATIONS;
+const count = fs.existsSync(logPath)
+  ? fs.readFileSync(logPath, 'utf8').trim().split('\\n').filter(Boolean).length
+  : 0;
+fs.appendFileSync(logPath, String(process.pid) + '\\n');
+if (count === 0) {
+  const child = spawn(process.env.SL_NODE, ['-e', 'setTimeout(() => process.exit(0), 250);'], { stdio: 'ignore' });
+  fs.writeFileSync(process.env.SL_DESCENDANT_PID_FILE, String(child.pid));
+  process.exit(0);
+}
+fs.writeFileSync(process.env.SL_SECOND_PID_FILE, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+      });
+      const { child, output } = spawnDevLocal(
+        root,
+        fakeBin,
+        fakePnpmScript,
+        join(root, 'unused.pid'),
+        join(root, 'unused-child.pid'),
+        {
+          NODE_OPTIONS: `--require ${preload}`,
+          SL_NODE: process.execPath,
+          SL_INVOCATIONS: invocations,
+          SL_DESCENDANT_PID_FILE: descendantPidFile,
+          SL_SECOND_PID_FILE: secondPidFile,
+          SL_STOP_MARKER: stopMarker,
+          SL_KILL_LOG: killLog,
+        },
+      );
+      let secondPid;
+      try {
+        await waitForPidFile(descendantPidFile, 5000);
+        const leaderPid = Number(
+          readFileSync(invocations, 'utf8').trim().split('\n')[0],
+        );
+        const descendantPid = Number(
+          readFileSync(descendantPidFile, 'utf8').trim(),
+        );
+        secondPid = await waitForPidFile(secondPidFile, 5000);
+        const goneDeadline = Date.now() + 3000;
+        while (Date.now() < goneDeadline && isProcessAlive(descendantPid)) await wait(25);
+        expect(isProcessAlive(descendantPid)).toBe(false);
+
+        const readEntries = () => {
+          try {
+            const text = readFileSync(killLog, 'utf8').trim();
+            if (text === '') return [];
+            return text
+              .split('\n')
+              .filter((line) => line !== '')
+              .map((line) => JSON.parse(line));
+          } catch {
+            return [];
+          }
+        };
+        const probeDeadline = Date.now() + 3000;
+        let autoProbeFound = false;
+        while (Date.now() < probeDeadline) {
+          if (
+            readEntries().some(
+              (entry) =>
+                entry.pid === -leaderPid &&
+                entry.signal === 0 &&
+                entry.descendantAlive === false &&
+                entry.afterStopMarker === false,
+            )
+          ) {
+            autoProbeFound = true;
+            break;
+          }
+          await wait(25);
+        }
+        expect(autoProbeFound).toBe(true);
+        const countAfterProbe = readEntries().filter(
+          (entry) => entry.pid === -leaderPid,
+        ).length;
+        await wait(400);
+        const countAfterWait = readEntries().filter(
+          (entry) => entry.pid === -leaderPid,
+        ).length;
+        expect(countAfterWait).toBe(countAfterProbe);
+
+        writeFileSync(stopMarker, '1', 'utf8');
+        const exitPromise = waitForExit(child, 10000);
+        child.kill('SIGTERM');
+        const { code, signal } = await exitPromise;
+        expect({ code, signal, output: output() }).toMatchObject({ code: 143, signal: null });
+        const entriesAfterStop = readEntries();
+        expect(
+          entriesAfterStop.some(
+            (entry) => entry.pid === -leaderPid && entry.afterStopMarker === true,
+          ),
+        ).toBe(false);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        if (secondPid !== undefined) {
+          try {
+            process.kill(-secondPid, 'SIGKILL');
+          } catch {
+            // already gone
+          }
+        }
+      }
+    },
+  );
 });
