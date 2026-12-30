@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
   DESKTOP_USER_DATA_DIR_ENV,
   FALLBACK_DESKTOP_APP_VERSION,
@@ -99,6 +99,54 @@ describe('desktop runtime paths', () => {
     expect(paths.runnerEntryPath).toBe(join(resourcesPath, 'skill-runner', 'harness.js'));
     expect(paths.serverBundlePath).toBe(join(resourcesPath, 'server.js'));
     expect(paths.preloadPath).toBe(join(appPath, 'dist', 'preload.cjs'));
+
+    // Every packaged resource stays under resourcesPath/appPath and never under dataDir.
+    for (const resourcePath of [
+      paths.migrationsDir,
+      paths.webRoot,
+      paths.runnerEntryPath,
+      paths.serverBundlePath,
+    ]) {
+      expect(resourcePath.startsWith(`${resourcesPath}${sep}`)).toBe(true);
+      expect(resourcePath.startsWith(`${userDataDir}${sep}`)).toBe(false);
+    }
+    expect(paths.preloadPath.startsWith(`${appPath}${sep}`)).toBe(true);
+    expect(paths.preloadPath.startsWith(`${userDataDir}${sep}`)).toBe(false);
+  });
+
+  it('keeps packaged read-only resources on resourcesPath/appPath when dataDir is overridden', () => {
+    const resourcesPath = resolve('/opt/SecondLoop/resources');
+    const appPath = join(resourcesPath, 'app.asar');
+    const baseUserDataDir = resolve('/Users/alice/Library/Application Support/SecondLoop');
+    const override = resolve('/tmp', 'secondloop-packaged-isolated');
+
+    const paths = resolveDesktopRuntimePaths({
+      isPackaged: true,
+      appPath,
+      resourcesPath,
+      userDataDir: baseUserDataDir,
+      env: { [DESKTOP_USER_DATA_DIR_ENV]: override },
+    });
+
+    expect(paths.dataDir).toBe(override);
+    expect(paths.prefsPath).toBe(join(override, 'desktop-prefs.json'));
+    expect(paths.logsDir).toBe(join(override, 'logs'));
+    expect(paths.userDataDir).toBe(baseUserDataDir);
+
+    expect(paths.migrationsDir).toBe(join(resourcesPath, 'migrations'));
+    expect(paths.webRoot).toBe(join(resourcesPath, 'web'));
+    expect(paths.runnerEntryPath).toBe(join(resourcesPath, 'skill-runner', 'harness.js'));
+    expect(paths.serverBundlePath).toBe(join(resourcesPath, 'server.js'));
+    expect(paths.preloadPath).toBe(join(appPath, 'dist', 'preload.cjs'));
+    for (const resourcePath of [
+      paths.migrationsDir,
+      paths.webRoot,
+      paths.runnerEntryPath,
+      paths.serverBundlePath,
+      paths.preloadPath,
+    ]) {
+      expect(resourcePath.startsWith(`${override}${sep}`)).toBe(false);
+    }
   });
 });
 

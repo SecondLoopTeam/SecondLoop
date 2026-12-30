@@ -13,6 +13,10 @@ const CHANNELS = {
   updatePrefs: 'secondloop:desktop:updatePrefs',
   exportLocalBackup: 'secondloop:desktop:exportLocalBackup',
   checkForUpdates: 'secondloop:desktop:checkForUpdates',
+  downloadUpdate: 'secondloop:desktop:downloadUpdate',
+  installUpdate: 'secondloop:desktop:installUpdate',
+  updateStatus: 'secondloop:desktop:updateStatus',
+  getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
 };
 
@@ -25,6 +29,45 @@ const api = {
   updatePrefs: (patch) => ipcRenderer.invoke(CHANNELS.updatePrefs, patch),
   exportLocalBackup: () => ipcRenderer.invoke(CHANNELS.exportLocalBackup),
   checkForUpdates: () => ipcRenderer.invoke(CHANNELS.checkForUpdates),
+  downloadUpdate: () => ipcRenderer.invoke(CHANNELS.downloadUpdate),
+  installUpdate: () => ipcRenderer.invoke(CHANNELS.installUpdate),
+  onUpdateStatus: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    let active = true;
+    const deliver = (status) => {
+      if (!active || status === null || typeof status !== 'object') return;
+      try {
+        listener(status);
+      } catch {
+        // A renderer callback error must not tear down the preload listener.
+      }
+    };
+    const wrapped = (_event, status) => {
+      deliver(status);
+    };
+    ipcRenderer.on(CHANNELS.updateStatus, wrapped);
+    // Replay the latest live state immediately so a reopened drawer never loses an
+    // available/downloading/downloaded/installing state missed while it was unmounted.
+    try {
+      const replay = ipcRenderer.invoke(CHANNELS.getUpdateStatus);
+      if (replay !== null && typeof replay === 'object' && typeof replay.then === 'function') {
+        replay.then(
+          (status) => {
+            deliver(status);
+          },
+          () => {
+            // Replay is best-effort; live events still arrive on updateStatus.
+          },
+        );
+      }
+    } catch {
+      // Replay is best-effort; live events still arrive on updateStatus.
+    }
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(CHANNELS.updateStatus, wrapped);
+    };
+  },
   showMainWindow: () => ipcRenderer.invoke(CHANNELS.showMainWindow),
 };
 

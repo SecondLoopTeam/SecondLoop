@@ -4,13 +4,26 @@ import type { DesktopPrefs, DesktopUpdateCheckStatus } from '@secondloop/core';
 
 export const DESKTOP_PREFS_FILE_NAME = 'desktop-prefs.json';
 
-const ALLOWED_UPDATE_STATUSES: ReadonlySet<DesktopUpdateCheckStatus> = new Set([
+/**
+ * Only stable terminal update statuses are persisted to desktop-prefs.json.
+ * Transient states (`checking`, `downloading`, `downloaded`) are deliberately excluded so a
+ * restart never resurrects an in-flight state from disk.
+ */
+export const PERSISTED_UPDATE_STATUSES: readonly DesktopUpdateCheckStatus[] = [
   'idle',
   'unconfigured',
   'up-to-date',
   'available',
   'error',
-]);
+];
+
+const ALLOWED_UPDATE_STATUSES: ReadonlySet<DesktopUpdateCheckStatus> = new Set(
+  PERSISTED_UPDATE_STATUSES,
+);
+
+export function isPersistedUpdateStatus(status: DesktopUpdateCheckStatus): boolean {
+  return ALLOWED_UPDATE_STATUSES.has(status);
+}
 
 /** The complete, strict field whitelist persisted to disk. */
 export const DESKTOP_PREFS_FIELDS = [

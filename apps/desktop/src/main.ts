@@ -3,6 +3,7 @@ import {
   Menu,
   Notification,
   app,
+  autoUpdater as nativeAutoUpdater,
   clipboard,
   dialog,
   ipcMain,
@@ -11,7 +12,17 @@ import {
 } from 'electron';
 import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { execFile } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type {
@@ -48,9 +59,14 @@ import {
 import { createDesktopTray, type DesktopTrayController } from './tray.js';
 import {
   UPDATE_CHECK_UNCONFIGURED_MESSAGE,
-  maybeRunStartupUpdateCheck,
-  runPlaceholderUpdateCheck,
-} from './update-check.js';
+  UPDATE_INSTALL_UNAVAILABLE_MESSAGE,
+  createDesktopQuitHandoffCoordinator,
+  createDesktopUpdater,
+  createRealAutoUpdaterAdapter,
+  type DesktopQuitHandoffCoordinator,
+  type DesktopUpdater,
+  type DesktopUpdaterStatusSnapshot,
+} from './updater.js';
 
 const IPC_CHANNELS = {
   getSystemInfo: 'secondloop:desktop:getSystemInfo',
@@ -60,6 +76,10 @@ const IPC_CHANNELS = {
   updatePrefs: 'secondloop:desktop:updatePrefs',
   exportLocalBackup: 'secondloop:desktop:exportLocalBackup',
   checkForUpdates: 'secondloop:desktop:checkForUpdates',
+  downloadUpdate: 'secondloop:desktop:downloadUpdate',
+  installUpdate: 'secondloop:desktop:installUpdate',
+  updateStatus: 'secondloop:desktop:updateStatus',
+  getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
 } as const;
 
@@ -107,8 +127,176 @@ function logLine(level: 'info' | 'warn' | 'error', message: string): void {
   }
 }
 
+const SMOKE_TEST_REPORT_ENV = 'SECONDLOOP_SMOKE_TEST_REPORT';
+const ISOLATED_USER_DATA_ENV = 'SECONDLOOP_DESKTOP_USER_DATA_DIR';
+
+function isolatedUserDataOverrideDir(): string | undefined {
+  const raw = process.env[ISOLATED_USER_DATA_ENV];
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined;
+  return resolve(raw.trim());
+}
+
+function pathExistsIncludingSymlink(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface DesktopSmokeTestReport {
+  ok: boolean;
+  pid: number;
+  isPackaged: boolean;
+  appVersion: string;
+  platform: string;
+  arch: string;
+  electronVersion: string;
+  nodeVersion: string;
+  controlPlaneUrl: string;
+  dataDir: string;
+  resourcesPath: string;
+  paths: {
+    migrationsDir: string;
+    webRoot: string;
+    runnerEntryPath: string;
+    serverBundlePath: string;
+    preloadPath: string;
+  };
+  healthzStatus: number | null;
+  webRootStatus: number | null;
+  webRootHasToken: boolean;
+  secretKeyExists: boolean;
+  databaseDirExists: boolean;
+  harnessExists: boolean;
+  error?: string;
+  completedAt: string;
+}
+
+function smokeTestReportPath(): string | undefined {
+  // The smoke hook is valid only with an isolated userData directory, the exact opt-in
+  // value "1", and a fixed report filename inside that directory (no arbitrary paths).
+  const overrideDir = isolatedUserDataOverrideDir();
+  if (overrideDir === undefined) return undefined;
+  if (process.env[SMOKE_TEST_REPORT_ENV] !== '1') return undefined;
+  const reportPath = join(overrideDir, 'smoke-report.json');
+  if (pathExistsIncludingSymlink(reportPath)) return undefined;
+  return reportPath;
+}
+
+function writeSmokeTestReportExclusive(filePath: string, payload: unknown): void {
+  // Parent directory is the isolated userData directory created at startup; never create
+  // arbitrary parent directories here.
+  const fd = openSync(
+    filePath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+    0o600,
+  );
+  try {
+    writeSync(fd, Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8'));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function htmlHasInjectedOperatorToken(html: string, expectedToken: string): boolean {
+  if (expectedToken.length === 0) return false;
+  const marker = 'globalThis.__SECONDLOOP_TOKEN__=';
+  const markerIndex = html.indexOf(marker);
+  if (markerIndex < 0) return false;
+  const rest = html.slice(markerIndex + marker.length);
+  const match = /^("(?:\\.|[^"\\])*");/u.exec(rest);
+  if (match === null) return false;
+  try {
+    return JSON.parse(match[1] as string) === expectedToken;
+  } catch {
+    return false;
+  }
+}
+
+async function runSmokeTestAndExit(
+  runtime: DesktopLifecycleRuntime,
+  paths: DesktopRuntimePaths,
+  reportPath: string,
+): Promise<void> {
+  const report: DesktopSmokeTestReport = {
+    ok: false,
+    pid: process.pid,
+    isPackaged: app.isPackaged,
+    appVersion: resolveDesktopAppVersion({
+      isPackaged: app.isPackaged,
+      runtimeAppVersion: app.getVersion(),
+      electronVersion: process.versions.electron,
+      appPath: paths.appPath,
+    }),
+    platform: process.platform,
+    arch: process.arch,
+    electronVersion: process.versions.electron ?? '',
+    nodeVersion: process.versions.node,
+    controlPlaneUrl: runtime.url,
+    dataDir: paths.dataDir,
+    resourcesPath: paths.resourcesPath,
+    paths: {
+      migrationsDir: paths.migrationsDir,
+      webRoot: paths.webRoot,
+      runnerEntryPath: paths.runnerEntryPath,
+      serverBundlePath: paths.serverBundlePath,
+      preloadPath: paths.preloadPath,
+    },
+    healthzStatus: null,
+    webRootStatus: null,
+    webRootHasToken: false,
+    secretKeyExists: false,
+    databaseDirExists: false,
+    harnessExists: false,
+    completedAt: '',
+  };
+  try {
+    const healthResponse = await fetch(`${runtime.url}/healthz`);
+    report.healthzStatus = healthResponse.status;
+    const webResponse = await fetch(`${runtime.url}/`);
+    report.webRootStatus = webResponse.status;
+    const html = await webResponse.text();
+    // Validate the exact injected assignment against runtime.token without ever logging or
+    // persisting the token value itself.
+    report.webRootHasToken = htmlHasInjectedOperatorToken(html, runtime.token);
+    report.secretKeyExists = existsSync(join(paths.dataDir, 'secret.key'));
+    report.databaseDirExists = existsSync(join(paths.dataDir, 'database'));
+    report.harnessExists = existsSync(paths.runnerEntryPath);
+    const failures: string[] = [];
+    if (report.healthzStatus !== 200) {
+      failures.push(`healthzStatus=${String(report.healthzStatus)}`);
+    }
+    if (report.webRootStatus !== 200) {
+      failures.push(`webRootStatus=${String(report.webRootStatus)}`);
+    }
+    if (!report.webRootHasToken) failures.push('webRootHasToken=false');
+    if (!report.secretKeyExists) failures.push('secretKeyExists=false');
+    if (!report.databaseDirExists) failures.push('databaseDirExists=false');
+    if (!report.harnessExists) failures.push('harnessExists=false');
+    report.ok = failures.length === 0;
+    if (!report.ok) report.error = `smoke checks failed: ${failures.join(', ')}`;
+  } catch (error: unknown) {
+    report.ok = false;
+    report.error = errorMessage(error);
+  }
+  report.completedAt = new Date().toISOString();
+  let exitCode = report.ok ? 0 : 1;
+  try {
+    writeSmokeTestReportExclusive(reportPath, report);
+  } catch (error: unknown) {
+    logLine('error', `failed to write smoke test report: ${errorMessage(error)}`);
+    exitCode = 1;
+  }
+  logLine('info', `smoke test ${report.ok ? 'passed' : 'failed'} (report=${reportPath})`);
+  void requestShutdown(exitCode === 0 ? 'smoke-test' : 'smoke-test-failed', exitCode);
+}
+
 let runtimePaths: DesktopRuntimePaths | undefined;
 let prefsStore: PrefsStore | undefined;
+let updater: DesktopUpdater | undefined;
 let lifecycle: DesktopLifecycle | undefined;
 let mainWindow: BrowserWindow | undefined;
 let trayController: DesktopTrayController | undefined;
@@ -117,7 +305,63 @@ let serverModulePromise: Promise<ServerModuleLike> | undefined;
 let ipcHandlersRegistered = false;
 let downloadListenersAttached = false;
 let quittingAllowed = false;
+let windowsInstallShutdownArmed = false;
+let fatalPostShutdownInstallExit = false;
+let quitHandoffCoordinator: DesktopQuitHandoffCoordinator | undefined;
 const activeDownloads = new Set<unknown>();
+
+function resetInstallQuitFlag(): void {
+  windowsInstallShutdownArmed = false;
+  // Never leave a quit bypass armed after an install failure: an ordinary quit must still
+  // run lifecycle.shutdown() through before-quit.
+  quittingAllowed = false;
+}
+
+function exitAfterPostShutdownInstallFailure(): void {
+  if (fatalPostShutdownInstallExit) return;
+  fatalPostShutdownInstallExit = true;
+  // The control plane/database/child processes are already gone at this point; never leave a
+  // zombie window without a backend if NSIS fails to start.
+  logLine('error', 'update installer failed after shutdown; exiting with code 1');
+  resetInstallQuitFlag();
+  updater?.dispose();
+  app.exit(1);
+}
+
+function requestInstallShutdown(): Promise<void> {
+  if (lifecycle === undefined) {
+    windowsInstallShutdownArmed = false;
+    return Promise.reject(new Error('desktop lifecycle is unavailable'));
+  }
+  windowsInstallShutdownArmed = true;
+  logLine('info', 'shutdown requested (install-update)');
+  return lifecycle.shutdown(0);
+}
+
+function getQuitHandoffCoordinator(): DesktopQuitHandoffCoordinator {
+  if (quitHandoffCoordinator !== undefined) return quitHandoffCoordinator;
+  quitHandoffCoordinator = createDesktopQuitHandoffCoordinator({
+    platform: process.platform,
+    isNativeQuitHandoffArmed: () => updater?.isNativeQuitHandoffArmed() === true,
+    isInstalling: () => updater?.isInstalling() === true,
+    onNativeQuitHandoff: (listener) =>
+      updater?.onNativeQuitHandoff(listener) ?? (() => undefined),
+    onInstallAborted: (listener) =>
+      updater?.onInstallAborted(listener) ?? (() => undefined),
+    resumeNativeQuit: () => {
+      quittingAllowed = true;
+      app.quit();
+    },
+    exitWithoutHandoff: (code) => {
+      resetInstallQuitFlag();
+      updater?.dispose();
+      quittingAllowed = true;
+      app.exit(code);
+    },
+    timeoutMs: 15_000,
+  });
+  return quitHandoffCoordinator;
+}
 
 function createMainWindow(): BrowserWindow {
   if (mainWindow !== undefined && !mainWindow.isDestroyed()) return mainWindow;
@@ -502,24 +746,45 @@ async function handleExportLocalBackup(): Promise<DesktopBackupResult> {
   }
 }
 
-function handleCheckForUpdates(): DesktopUpdateCheckResult {
+function pushUpdateStatus(status: DesktopUpdaterStatusSnapshot): void {
+  if (mainWindow === undefined || mainWindow.isDestroyed()) return;
   try {
-    if (prefsStore !== undefined) {
-      return runPlaceholderUpdateCheck(prefsStore, () => new Date());
-    }
-    return {
-      status: 'unconfigured',
-      message: UPDATE_CHECK_UNCONFIGURED_MESSAGE,
-      checkedAt: nowIso(),
-    };
+    mainWindow.webContents.send(IPC_CHANNELS.updateStatus, status);
   } catch (error: unknown) {
-    logLine('warn', `failed to persist update check result: ${errorMessage(error)}`);
-    return {
-      status: 'unconfigured',
-      message: UPDATE_CHECK_UNCONFIGURED_MESSAGE,
-      checkedAt: nowIso(),
-    };
+    logLine('warn', `failed to push update status: ${errorMessage(error)}`);
   }
+}
+
+function currentUpdateStatus(): DesktopUpdaterStatusSnapshot {
+  if (updater !== undefined) return updater.getState();
+  return {
+    status: 'idle',
+    message: '尚未检查更新。',
+    checkedAt: nowIso(),
+  };
+}
+
+async function handleCheckForUpdates(): Promise<DesktopUpdateCheckResult> {
+  if (updater !== undefined) return await updater.checkForUpdates();
+  return {
+    status: 'unconfigured',
+    message: UPDATE_CHECK_UNCONFIGURED_MESSAGE,
+    checkedAt: nowIso(),
+  };
+}
+
+async function handleDownloadUpdate(): Promise<DesktopUpdateCheckResult> {
+  if (updater !== undefined) return await updater.downloadUpdate();
+  return {
+    status: 'unconfigured',
+    message: UPDATE_CHECK_UNCONFIGURED_MESSAGE,
+    checkedAt: nowIso(),
+  };
+}
+
+async function handleInstallUpdate(): Promise<{ ok: boolean; message?: string }> {
+  if (updater !== undefined) return await updater.installUpdate();
+  return { ok: false, message: UPDATE_INSTALL_UNAVAILABLE_MESSAGE };
 }
 
 function assertTrustedIpcSender(event: IpcMainInvokeEvent, channel: string): void {
@@ -712,6 +977,9 @@ function registerIpcHandlers(): void {
   handleTrusted(IPC_CHANNELS.updatePrefs, (_event, patch) => updatePrefs(patch));
   handleTrusted(IPC_CHANNELS.exportLocalBackup, () => handleExportLocalBackup());
   handleTrusted(IPC_CHANNELS.checkForUpdates, () => handleCheckForUpdates());
+  handleTrusted(IPC_CHANNELS.downloadUpdate, () => handleDownloadUpdate());
+  handleTrusted(IPC_CHANNELS.installUpdate, () => handleInstallUpdate());
+  handleTrusted(IPC_CHANNELS.getUpdateStatus, () => currentUpdateStatus());
   handleTrusted(IPC_CHANNELS.showMainWindow, () => {
     showMainWindow();
   });
@@ -809,7 +1077,11 @@ function setupDownloadListeners(): void {
 
 async function requestShutdown(reason: string, exitCode = 0): Promise<void> {
   logLine('info', `shutdown requested (${reason})`);
+  // Keep the updater's error listener attached through lifecycle.shutdown(); exitApp checks
+  // live native handoff state / defers macOS exit while Squirrel is still checking.
   if (lifecycle === undefined) {
+    resetInstallQuitFlag();
+    updater?.dispose();
     quittingAllowed = true;
     app.exit(exitCode);
     return;
@@ -818,13 +1090,10 @@ async function requestShutdown(reason: string, exitCode = 0): Promise<void> {
 }
 
 async function bootstrap(): Promise<void> {
-  const envUserData = process.env['SECONDLOOP_DESKTOP_USER_DATA_DIR'];
+  // The isolated userData override was already applied before requestSingleInstanceLock();
+  // read it back here so all runtime paths agree with the Chromium/Electron profile.
   const baseUserData = app.getPath('userData');
-  const userDataDir =
-    envUserData !== undefined && envUserData.trim() !== ''
-      ? resolve(envUserData.trim())
-      : baseUserData;
-  mkdirSync(userDataDir, { recursive: true });
+  mkdirSync(baseUserData, { recursive: true });
 
   const devRepoRoot = app.isPackaged
     ? undefined
@@ -883,16 +1152,41 @@ async function bootstrap(): Promise<void> {
       logLine('info', `control plane ready at ${runtime.url}`);
       setupDownloadListeners();
       registerIpcHandlers();
+      const smokeReportPath = smokeTestReportPath();
+      const smokeMode = smokeReportPath !== undefined;
+      try {
+        const autoUpdater = await createRealAutoUpdaterAdapter();
+        updater = createDesktopUpdater({
+          autoUpdater,
+          nativeAutoUpdater,
+          platform: process.platform,
+          isPackaged: app.isPackaged,
+          resourcesPath: process.resourcesPath,
+          ...(prefsStore === undefined ? {} : { prefs: prefsStore }),
+          logger: {
+            info: (message) => logLine('info', message),
+            warn: (message) => logLine('warn', message),
+          },
+          onStatusChanged: pushUpdateStatus,
+          // Do not arm any quit bypass here: before-quit must always run lifecycle.shutdown()
+          // first. On install failure the updater clears the shell handoff flag.
+          resetInstallQuitFlag,
+          requestShutdownForInstall: requestInstallShutdown,
+          onPostShutdownInstallFailed: () => exitAfterPostShutdownInstallFailure(),
+          smokeTest: smokeMode,
+        });
+      } catch (error: unknown) {
+        updater = undefined;
+        logLine('warn', `failed to initialize updater: ${errorMessage(error)}`);
+      }
+      if (smokeMode) {
+        void runSmokeTestAndExit(runtime, paths, smokeReportPath);
+        return;
+      }
       setupNotifications(runtime);
       setupTray();
       await loadMainWindow(runtime.url);
-      maybeRunStartupUpdateCheck({
-        prefs: prefsStore,
-        logger: {
-          info: (message) => logLine('info', message),
-          warn: (message) => logLine('warn', message),
-        },
-      });
+      updater?.startStartupCheck();
     },
     stopNotifications: () => {
       notifier?.stop();
@@ -924,9 +1218,35 @@ async function bootstrap(): Promise<void> {
       await terminateOwnedChildProcessTree();
     },
     forceShutdownTimeoutMs: 3000,
-    exitApp: (exitCode) => {
-      quittingAllowed = true;
-      app.exit(exitCode);
+    exitApp: (exitCode, outcome) => {
+      const updateState = updater?.getState();
+      if (windowsInstallShutdownArmed) {
+        const canCommit =
+          outcome?.cleanShutdownCompleted === true &&
+          updater !== undefined &&
+          updater.isInstalling() &&
+          updateState?.status !== 'error';
+        if (canCommit && updater !== undefined) {
+          // Lifecycle cleanup (graceful or bounded forced cleanup) completed cleanly. Only
+          // now launch NSIS; quittingAllowed lets BaseUpdater's setImmediate app.quit() pass
+          // the second before-quit.
+          quittingAllowed = true;
+          const result = updater.commitInstallAfterShutdown();
+          if (!result.ok) {
+            exitAfterPostShutdownInstallFailure();
+          }
+          return;
+        }
+        logLine('warn', 'shutdown did not complete cleanly; aborting NSIS update install');
+        resetInstallQuitFlag();
+        updater?.dispose();
+        quittingAllowed = true;
+        app.exit(exitCode);
+        return;
+      }
+      // Non-Windows exits: the coordinator checks live native handoff state, and on macOS
+      // defers exit while the native Squirrel check is still in flight.
+      getQuitHandoffCoordinator().handleExit(exitCode);
     },
     logger: {
       info: (message) => logLine('info', message),
@@ -951,18 +1271,18 @@ async function bootstrap(): Promise<void> {
 // Keep the exposed bridge contract in sync with preload.cjs/main handlers at type level.
 export type DesktopPreloadApi = DesktopBridgeApi;
 
+app.setName('SecondLoop');
+// Apply the isolated userData override *before* taking the single-instance lock so a smoke
+// test profile never collides with a running SecondLoop instance.
+const isolatedUserDataDir = isolatedUserDataOverrideDir();
+if (isolatedUserDataDir !== undefined) {
+  mkdirSync(isolatedUserDataDir, { recursive: true });
+  app.setPath('userData', isolatedUserDataDir);
+}
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.setName('SecondLoop');
-  // Isolate every Electron/Chromium file too when a dev/E2E user-data override is supplied.
-  const envUserDataOverride = process.env['SECONDLOOP_DESKTOP_USER_DATA_DIR'];
-  if (envUserDataOverride !== undefined && envUserDataOverride.trim() !== '') {
-    const overrideDir = resolve(envUserDataOverride.trim());
-    mkdirSync(overrideDir, { recursive: true });
-    app.setPath('userData', overrideDir);
-  }
   app.on('second-instance', () => {
     showMainWindow();
   });
@@ -976,6 +1296,9 @@ if (!gotSingleInstanceLock) {
   });
   app.on('before-quit', (event) => {
     if (quittingAllowed) return;
+    // Both ordinary quits and update-triggered quits must finish lifecycle.shutdown() first.
+    // exitApp checks live native handoff state and defers macOS exit while Squirrel is still
+    // checking; isInstalling alone never turns an ordinary quit into an immediate app.quit().
     event.preventDefault();
     void requestShutdown('before-quit');
   });

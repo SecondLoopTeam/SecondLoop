@@ -130,8 +130,11 @@ export interface DesktopSystemInfo {
 export type DesktopUpdateCheckStatus =
   | 'idle'
   | 'unconfigured'
+  | 'checking'
   | 'up-to-date'
   | 'available'
+  | 'downloading'
+  | 'downloaded'
   | 'error';
 
 /** Result of one update check; `checkedAt` is an ISO-8601 timestamp. */
@@ -140,6 +143,10 @@ export interface DesktopUpdateCheckResult {
   message: string;
   checkedAt: string;
   latestVersion?: string;
+  /** Download progress 0–100 while `status === 'downloading'`. */
+  downloadProgress?: number;
+  /** Short plain-text summary of the release notes for the available update. */
+  releaseNotesSummary?: string;
 }
 
 /** Locally persisted desktop preferences (stored in `desktop-prefs.json`). */
@@ -215,5 +222,11 @@ export interface DesktopBridgeApi {
   ): Promise<DesktopPrefs>;
   exportLocalBackup(): Promise<DesktopBackupResult>;
   checkForUpdates(): Promise<DesktopUpdateCheckResult>;
+  /** Start downloading an available update (optional until the updater drawer lands). */
+  downloadUpdate?(): Promise<DesktopUpdateCheckResult>;
+  /** Quit and install a downloaded update (optional until the updater drawer lands). */
+  installUpdate?(): Promise<{ ok: boolean; message?: string }>;
+  /** Subscribe to streamed update status changes; returns an unsubscribe function. */
+  onUpdateStatus?(listener: (status: DesktopUpdateCheckResult) => void): () => void;
   showMainWindow?(): Promise<void>;
 }
