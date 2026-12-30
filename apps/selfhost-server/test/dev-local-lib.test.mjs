@@ -1,9 +1,14 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV,
+  DESKTOP_USER_DATA_DIR_ENV,
   SIGNING_SECRET_ENV,
+  buildDesktopLaunchEnv,
   buildServerEnv,
+  devDesktopPaths,
   devPaths,
+  parseDevMode,
   parseEnvText,
   parsePort,
   resolveSpawn,
@@ -128,6 +133,21 @@ describe('dev-local-lib helpers', () => {
     });
     expect(parsePort('X', undefined, 3099)).toBe(3099);
     expect(() => parsePort('X', '0', 3099)).toThrow(/X/u);
+  });
+
+  it('selects desktop by default, web with --web, and derives isolated desktop state', () => {
+    expect(parseDevMode([])).toBe('desktop');
+    expect(parseDevMode(['--desktop'])).toBe('desktop');
+    expect(parseDevMode(['--web'])).toBe('web');
+    expect(() => parseDevMode(['--bogus'])).toThrow(/unknown dev-local argument/u);
+
+    expect(devDesktopPaths('/repo')).toEqual({
+      userDataDir: join('/repo', '.secondloop', 'dev', 'desktop'),
+    });
+    expect(buildDesktopLaunchEnv({ userDataDir: '/repo/.secondloop/dev/desktop' })).toEqual({
+      [DESKTOP_USER_DATA_DIR_ENV]: '/repo/.secondloop/dev/desktop',
+      [DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV]: '1',
+    });
   });
 
   it('launches Windows pnpm directly through Node when npm_execpath is a JS entry', () => {

@@ -8,6 +8,12 @@ import { join, win32 } from 'node:path';
 /** Env var holding the root signing secret (shared by the API, storage URLs and Vite token injection). */
 export const SIGNING_SECRET_ENV = 'SECONDLOOP_SIGNING_KEY';
 
+/** Isolates the Electron profile + desktop data directory from the packaged app's userData. */
+export const DESKTOP_USER_DATA_DIR_ENV = 'SECONDLOOP_DESKTOP_USER_DATA_DIR';
+
+/** Dev-only: make closing the last window quit the Electron app so the dev runner can clean up. */
+export const DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV = 'SECONDLOOP_DESKTOP_QUIT_ON_WINDOW_CLOSE';
+
 /** Optional model settings forwarded from the shell or repo `.env` (shell wins). */
 export const OPTIONAL_PASSTHROUGH_ENV_KEYS = [
   'SECONDLOOP_LLM_BASE_URL',
@@ -118,6 +124,32 @@ export function devPaths(root) {
     storageRoot: join(dataDir, 'storage'),
     databaseUrl: `pglite:${join(dataDir, 'pglite')}`,
     secretPath: join(dataDir, 'signing-secret'),
+  };
+}
+
+/** Desktop dev state is nested under `.secondloop/dev/desktop` so it never shares PGlite with dev-web. */
+export function devDesktopPaths(root) {
+  const userDataDir = join(root, '.secondloop', 'dev', 'desktop');
+  return { userDataDir };
+}
+
+/** Select `dev-local` (Electron desktop, default) or `dev-web` (pure browser) mode. */
+export function parseDevMode(argv) {
+  let mode = 'desktop';
+  for (const arg of argv) {
+    if (arg === '--') continue;
+    if (arg === '--web') mode = 'web';
+    else if (arg === '--desktop') mode = 'desktop';
+    else throw new Error(`unknown dev-local argument: ${arg}`);
+  }
+  return mode;
+}
+
+/** Environment overlay for the Electron child: isolated userData + quit on window close. */
+export function buildDesktopLaunchEnv({ userDataDir }) {
+  return {
+    [DESKTOP_USER_DATA_DIR_ENV]: userDataDir,
+    [DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV]: '1',
   };
 }
 

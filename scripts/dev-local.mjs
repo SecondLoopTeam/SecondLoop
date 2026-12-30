@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * One command for a Docker-free local environment: embedded PGlite database, local process
- * sandbox, local browser runtime, control plane and Vite dev server.
+ * Two Docker-free local development entrypoints:
  *
- * - State lives under this checkout's `.secondloop/dev/` (PGlite data, workdirs, storage and,
- *   when no root secret is configured, a generated 0600 signing secret).
- * - `.env` in the repository root is optional; process env wins over file values.
- * - Editing code needs no rebuild step: esbuild watch re-bundles and `node --watch` reloads the
- *   control plane; Vite serves the SPA with HMR. The skill-runner harness is built once at
- *   startup so the local sandbox has its entrypoint.
- * - Re-running while both servers are up reports the URL instead of starting a second stack.
+ * - default (`pixi run dev-local`): builds the desktop runtime pieces and launches the real
+ *   SecondLoop Electron desktop window. Desktop state (Chromium profile, PGlite database,
+ *   secret.key, logs, prefs) is isolated under this checkout's `.secondloop/dev/desktop/`,
+ *   and the control plane binds an ephemeral loopback port so it never collides with dev-web
+ *   or the packaged app. Closing the window or Ctrl-C stops every child process.
+ * - `--web` (`pixi run dev-web`): embedded PGlite database, local process sandbox, local
+ *   browser runtime, control plane and Vite dev server with HMR. State lives under this
+ *   checkout's `.secondloop/dev/`.
+ *
+ * `.env` in the repository root is optional in web mode; process env wins over file values.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -20,8 +22,11 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   SIGNING_SECRET_ENV,
+  buildDesktopLaunchEnv,
   buildServerEnv,
+  devDesktopPaths,
   devPaths,
+  parseDevMode,
   parseEnvText,
   parsePort,
   resolveSpawn,
@@ -30,8 +35,6 @@ import {
 
 const run = promisify(execFile);
 const ROOT = process.cwd();
-const API_PORT = parsePort('SECONDLOOP_DEV_API_PORT', process.env.SECONDLOOP_DEV_API_PORT, 3099);
-const WEB_PORT = parsePort('SECONDLOOP_DEV_WEB_PORT', process.env.SECONDLOOP_DEV_WEB_PORT, 5174);
 const IS_WINDOWS = process.platform === 'win32';
 
 const children = [];
@@ -88,7 +91,28 @@ async function ensureSigningSecret(paths, fileEnv) {
   return generated;
 }
 
-function spawnChild(name, command, args, env) {
+async function runBuild(label, args) {
+  log(label);
+  const spec = resolveSpawn('pnpm', args);
+  try {
+    const result = await run(spec.command, spec.args, {
+      cwd: ROOT,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments ?? false,
+    });
+    if (result.stdout.trim() !== '') console.log(result.stdout.trimEnd());
+    if (result.stderr.trim() !== '') console.error(result.stderr.trimEnd());
+  } catch (error) {
+    const stdout = typeof error?.stdout === 'string' ? error.stdout : '';
+    const stderr = typeof error?.stderr === 'string' ? error.stderr : '';
+    if (stdout.trim() !== '') console.error(stdout.trimEnd());
+    if (stderr.trim() !== '') console.error(stderr.trimEnd());
+    throw new Error(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function spawnChild(name, command, args, env, onExit) {
   const spec = resolveSpawn(command, args);
   const child = spawn(spec.command, spec.args, {
     cwd: ROOT,
@@ -113,9 +137,19 @@ function spawnChild(name, command, args, env) {
   forward(child.stdout, '\u001b[32m');
   forward(child.stderr, '\u001b[31m');
 
-  child.on('exit', (code) => {
+  child.on('error', (error) => {
     entry.exited = true;
     if (shuttingDown) return;
+    warn(`${name} failed to start: ${error instanceof Error ? error.message : String(error)}`);
+    void shutdown('spawn error', 1);
+  });
+  child.on('exit', (code, signal) => {
+    entry.exited = true;
+    if (shuttingDown) return;
+    if (onExit !== undefined) {
+      onExit(code, signal);
+      return;
+    }
     warn(`${name} exited with code ${String(code)}`);
   });
 
@@ -151,7 +185,7 @@ function waitForChildExit(entry, timeoutMs) {
 async function stopChildren() {
   if (IS_WINDOWS) {
     // Windows has no POSIX process groups; kill each spawned tree explicitly so
-    // grandchildren (esbuild/node/vite) cannot linger after shutdown or start failure.
+    // grandchildren (esbuild/node/vite/electron) cannot linger after shutdown or start failure.
     for (const entry of children) {
       if (entry.exited || entry.child.pid === undefined) continue;
       const invocation = taskkillInvocation(entry.child.pid);
@@ -185,7 +219,7 @@ async function stopChildren() {
 async function shutdown(signal, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  log(`${signal} — stopping dev servers`);
+  log(`${signal} — stopping dev processes`);
   await stopChildren();
   process.exit(exitCode);
 }
@@ -209,7 +243,51 @@ async function waitForHealth(entry, port, attempts = 240) {
   return false;
 }
 
-async function main() {
+async function runDesktopMode() {
+  const paths = devDesktopPaths(ROOT);
+  await mkdir(paths.userDataDir, { recursive: true, mode: 0o700 });
+
+  // The desktop shell imports the bundled control plane and serves the built SPA from the
+  // same loopback origin, so it keeps the production token-injection/CSP/Host+Origin contract
+  // without a Vite proxy. Build everything once at startup instead of inventing a dev proxy.
+  await runBuild('building @secondloop/skill-runner harness', [
+    '--filter',
+    '@secondloop/skill-runner',
+    'run',
+    'build',
+  ]);
+  await runBuild('building control plane bundle', [
+    '--filter',
+    '@secondloop/selfhost-server',
+    'run',
+    'bundle',
+  ]);
+  await runBuild('building web UI', ['--filter', '@secondloop/web-ui', 'run', 'build']);
+  await runBuild('building desktop shell', ['--filter', '@secondloop/desktop', 'run', 'build']);
+
+  log(`starting SecondLoop desktop (isolated data: ${paths.userDataDir})`);
+  spawnChild(
+    'desktop',
+    'pnpm',
+    ['--filter', '@secondloop/desktop', 'run', 'start'],
+    buildDesktopLaunchEnv({ userDataDir: paths.userDataDir }),
+    (code) => {
+      const exitCode = typeof code === 'number' ? code : 0;
+      if (exitCode !== 0) warn(`desktop exited with code ${String(code)}`);
+      else log('desktop window closed');
+      void shutdown('desktop closed', exitCode);
+    },
+  );
+
+  console.log('');
+  log('desktop window launching — close the window or press Ctrl-C to stop');
+  console.log('');
+}
+
+async function runWebMode() {
+  const API_PORT = parsePort('SECONDLOOP_DEV_API_PORT', process.env.SECONDLOOP_DEV_API_PORT, 3099);
+  const WEB_PORT = parsePort('SECONDLOOP_DEV_WEB_PORT', process.env.SECONDLOOP_DEV_WEB_PORT, 5174);
+
   const apiUp = await portOpen(API_PORT);
   const webUp = await portOpen(WEB_PORT);
   if (apiUp && webUp) {
@@ -234,14 +312,12 @@ async function main() {
   const signingSecret = await ensureSigningSecret(paths, fileEnv);
   const serverEnv = buildServerEnv({ root: ROOT, apiPort: API_PORT, signingSecret, paths, fileEnv });
 
-  log('building @secondloop/skill-runner harness');
-  const harnessBuild = resolveSpawn('pnpm', ['--filter', '@secondloop/skill-runner', 'run', 'build']);
-  await run(harnessBuild.command, harnessBuild.args, {
-    cwd: ROOT,
-    maxBuffer: 8 * 1024 * 1024,
-    windowsHide: true,
-    windowsVerbatimArguments: harnessBuild.windowsVerbatimArguments ?? false,
-  });
+  await runBuild('building @secondloop/skill-runner harness', [
+    '--filter',
+    '@secondloop/skill-runner',
+    'run',
+    'build',
+  ]);
 
   log(`starting API on http://127.0.0.1:${String(API_PORT)} and web on http://127.0.0.1:${String(WEB_PORT)}`);
 
@@ -348,6 +424,12 @@ async function main() {
   console.log('');
   log(`ready — open http://127.0.0.1:${String(WEB_PORT)}`);
   console.log('');
+}
+
+async function main() {
+  const mode = parseDevMode(process.argv.slice(2));
+  if (mode === 'web') await runWebMode();
+  else await runDesktopMode();
 }
 
 main().catch(async (error) => {

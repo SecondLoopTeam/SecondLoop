@@ -129,6 +129,7 @@ function logLine(level: 'info' | 'warn' | 'error', message: string): void {
 
 const SMOKE_TEST_REPORT_ENV = 'SECONDLOOP_SMOKE_TEST_REPORT';
 const ISOLATED_USER_DATA_ENV = 'SECONDLOOP_DESKTOP_USER_DATA_DIR';
+const QUIT_ON_WINDOW_CLOSE_ENV = 'SECONDLOOP_DESKTOP_QUIT_ON_WINDOW_CLOSE';
 
 function isolatedUserDataOverrideDir(): string | undefined {
   const raw = process.env[ISOLATED_USER_DATA_ENV];
@@ -1292,7 +1293,11 @@ if (!gotSingleInstanceLock) {
     }
   });
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    // Dev runner opt-in: close the dev stack when the only window closes on macOS too.
+    // Packaged builds keep standard macOS menu-bar/tray behavior.
+    if (process.platform !== 'darwin' || process.env[QUIT_ON_WINDOW_CLOSE_ENV] === '1') {
+      app.quit();
+    }
   });
   app.on('before-quit', (event) => {
     if (quittingAllowed) return;
