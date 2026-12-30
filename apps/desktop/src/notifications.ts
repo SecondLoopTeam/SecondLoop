@@ -1,6 +1,9 @@
 /** Lightweight polling of local pending approvals + native notification dedupe. */
 
+import type { MigrationDeepLinkPayload, PendingCheckpointKind } from '@secondloop/core';
+
 export interface PendingApprovalLike {
+  graphId?: string;
   runId: string;
   nodeId: string;
   attempt: number;
@@ -12,6 +15,7 @@ export interface PendingApprovalLike {
   siteDomain?: string;
   profileDisplayName?: string;
   hint?: string;
+  browserSessionId?: string;
 }
 
 export interface PendingNotification {
@@ -48,6 +52,8 @@ function asPendingApproval(value: unknown): PendingApprovalLike | undefined {
   const attempt = value['attempt'];
   if (runId === undefined || nodeId === undefined || typeof attempt !== 'number') return undefined;
   const item: PendingApprovalLike = { runId, nodeId, attempt };
+  const graphId = asString(value['graphId']);
+  if (graphId !== undefined) item.graphId = graphId;
   const itemKey = asString(value['itemKey']);
   if (itemKey !== undefined) item.itemKey = itemKey;
   const artifactNodeId = asString(value['artifactNodeId']);
@@ -64,7 +70,39 @@ function asPendingApproval(value: unknown): PendingApprovalLike | undefined {
   if (profileDisplayName !== undefined) item.profileDisplayName = profileDisplayName;
   const hint = asString(value['hint']);
   if (hint !== undefined) item.hint = hint;
+  const browserSessionId = asString(value['browserSessionId']);
+  if (browserSessionId !== undefined) item.browserSessionId = browserSessionId;
   return item;
+}
+
+const KNOWN_CHECKPOINT_KINDS = new Set<string>([
+  'browser_login',
+  'challenge',
+  'local_network_access',
+  'sensitive_action',
+  'account_selection',
+  'stalled',
+  'operator_takeover',
+]);
+
+/** Build the click deep-link payload carried by a native desktop notification. */
+export function buildMigrationDeepLinkPayload(
+  item: PendingApprovalLike,
+): MigrationDeepLinkPayload {
+  const payload: MigrationDeepLinkPayload = {
+    runId: item.runId,
+    nodeId: item.nodeId,
+  };
+  if (item.graphId !== undefined && item.graphId.trim() !== '') {
+    payload.graphId = item.graphId;
+  }
+  if (item.checkpointKind !== undefined && KNOWN_CHECKPOINT_KINDS.has(item.checkpointKind)) {
+    payload.checkpointKind = item.checkpointKind as PendingCheckpointKind;
+  }
+  if (item.browserSessionId !== undefined && item.browserSessionId.trim() !== '') {
+    payload.browserSessionId = item.browserSessionId;
+  }
+  return payload;
 }
 
 /** Stable dedupe key, preferring the server's unique checkpoint id when present. */
@@ -89,10 +127,17 @@ function isBrowserTakeoverKind(kind: string | undefined): boolean {
     kind === 'challenge' ||
     kind === 'local_network_access' ||
     kind === 'sensitive_action' ||
-    kind === 'account_selection' ||
-    kind === 'operator_takeover'
+    kind === 'account_selection'
   );
 }
+
+const STEP_CHECKPOINT_NOTIFICATION_TITLES: Record<
+  'stalled' | 'operator_takeover',
+  string
+> = {
+  stalled: '任务停滞等待人工处理',
+  operator_takeover: '任务等待人工接管',
+};
 
 /** Human-facing Chinese title/body for one pending approval or browser takeover. */
 export function describePendingNotification(item: PendingApprovalLike): {
@@ -107,10 +152,13 @@ export function describePendingNotification(item: PendingApprovalLike): {
       body: site === undefined ? `${step} 正在等待你在浏览器中完成登录/验证` : `${step}（${site}）正在等待你在浏览器中完成登录/验证`,
     };
   }
-  if (item.checkpointKind === 'operator_takeover') {
+  if (item.checkpointKind === 'stalled' || item.checkpointKind === 'operator_takeover') {
+    const title = STEP_CHECKPOINT_NOTIFICATION_TITLES[item.checkpointKind];
+    const stalled = item.checkpointKind === 'stalled';
+    const stateLabel = stalled ? '已停滞并等待你处理' : '已暂停并等待你接管';
     return {
-      title: '任务等待人工接管',
-      body: site === undefined ? `${step} 已暂停并等待你接管` : `${step}（${site}）已暂停并等待你接管`,
+      title,
+      body: site === undefined ? `${step} ${stateLabel}` : `${step}（${site}）${stateLabel}`,
     };
   }
   if (isBrowserTakeoverKind(item.checkpointKind)) {

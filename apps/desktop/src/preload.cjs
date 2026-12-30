@@ -19,6 +19,13 @@ const CHANNELS = {
   getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
   fullscreenChange: 'secondloop:desktop:fullscreenChange',
+  getMigrationStatus: 'secondloop:desktop:getMigrationStatus',
+  startMigrationChannel: 'secondloop:desktop:startMigrationChannel',
+  stopMigrationChannel: 'secondloop:desktop:stopMigrationChannel',
+  resetMigrationTrialCircuit: 'secondloop:desktop:resetMigrationTrialCircuit',
+  importMigrationSecretFromClipboard: 'secondloop:desktop:importMigrationSecretFromClipboard',
+  migrationEvent: 'secondloop:desktop:migrationEvent',
+  notificationDeepLink: 'secondloop:desktop:notificationDeepLink',
 };
 
 const api = {
@@ -70,6 +77,49 @@ const api = {
     };
   },
   showMainWindow: () => ipcRenderer.invoke(CHANNELS.showMainWindow),
+  getMigrationStatus: () => ipcRenderer.invoke(CHANNELS.getMigrationStatus),
+  startMigrationChannel: (scope) =>
+    scope === undefined
+      ? ipcRenderer.invoke(CHANNELS.startMigrationChannel)
+      : ipcRenderer.invoke(CHANNELS.startMigrationChannel, scope),
+  stopMigrationChannel: () => ipcRenderer.invoke(CHANNELS.stopMigrationChannel),
+  resetMigrationTrialCircuit: () => ipcRenderer.invoke(CHANNELS.resetMigrationTrialCircuit),
+  importMigrationSecretFromClipboard: (request) =>
+    ipcRenderer.invoke(CHANNELS.importMigrationSecretFromClipboard, request),
+  onMigrationEvent: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    let active = true;
+    const wrapped = (_event, event) => {
+      if (!active || event === null || typeof event !== 'object') return;
+      try {
+        listener(event);
+      } catch {
+        // A renderer callback error must not tear down the preload listener.
+      }
+    };
+    ipcRenderer.on(CHANNELS.migrationEvent, wrapped);
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(CHANNELS.migrationEvent, wrapped);
+    };
+  },
+  onNotificationDeepLink: (listener) => {
+    if (typeof listener !== 'function') return () => {};
+    let active = true;
+    const wrapped = (_event, payload) => {
+      if (!active || payload === null || typeof payload !== 'object') return;
+      try {
+        listener(payload);
+      } catch {
+        // A renderer callback error must not tear down the preload listener.
+      }
+    };
+    ipcRenderer.on(CHANNELS.notificationDeepLink, wrapped);
+    return () => {
+      active = false;
+      ipcRenderer.removeListener(CHANNELS.notificationDeepLink, wrapped);
+    };
+  },
   onFullscreenChange: (listener) => {
     if (typeof listener !== 'function') return () => {};
     let active = true;

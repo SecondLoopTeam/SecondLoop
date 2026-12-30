@@ -31,6 +31,13 @@ import type {
   DesktopPrefs,
   DesktopSystemInfo,
   DesktopUpdateCheckResult,
+  MigrationChannelScope,
+  MigrationChannelStatus,
+  MigrationClipboardSecretImportRequest,
+  MigrationClipboardSecretImportResult,
+  MigrationDeepLinkPayload,
+  MigrationEvent,
+  MigrationStartResult,
 } from '@secondloop/core';
 import { exportLocalBackup, defaultBackupFileName } from './backup.js';
 import { buildDiagnosticsText } from './diagnostics.js';
@@ -41,7 +48,11 @@ import {
   type StartedServerHandle,
   type DesktopLifecycleRuntime,
 } from './lifecycle.js';
-import { PendingApprovalNotifier } from './notifications.js';
+import {
+  PendingApprovalNotifier,
+  buildMigrationDeepLinkPayload,
+  type PendingApprovalLike,
+} from './notifications.js';
 import {
   formatOsLabel,
   resolveDesktopAppVersion,
@@ -54,6 +65,7 @@ import {
   decideNavigation,
   decideWindowOpen,
   isSafeExternalUrl,
+  isTrustedControlPlaneUrl,
   isTrustedIpcSender,
   type IpcSenderIdentity,
   type NavigationDecision,
@@ -84,21 +96,50 @@ const IPC_CHANNELS = {
   getUpdateStatus: 'secondloop:desktop:getUpdateStatus',
   showMainWindow: 'secondloop:desktop:showMainWindow',
   fullscreenChange: 'secondloop:desktop:fullscreenChange',
+  getMigrationStatus: 'secondloop:desktop:getMigrationStatus',
+  startMigrationChannel: 'secondloop:desktop:startMigrationChannel',
+  stopMigrationChannel: 'secondloop:desktop:stopMigrationChannel',
+  resetMigrationTrialCircuit: 'secondloop:desktop:resetMigrationTrialCircuit',
+  importMigrationSecretFromClipboard: 'secondloop:desktop:importMigrationSecretFromClipboard',
+  migrationEvent: 'secondloop:desktop:migrationEvent',
+  notificationDeepLink: 'secondloop:desktop:notificationDeepLink',
 } as const;
 
-interface StartedControlPlaneLike extends StartedServerHandle {
+export interface MigrationControllerLike {
+  start(scope?: MigrationChannelScope): MigrationStartResult | Promise<MigrationStartResult>;
+  stop(): MigrationChannelStatus | Promise<MigrationChannelStatus>;
+  getStatus(): MigrationChannelStatus | Promise<MigrationChannelStatus>;
+  resetTrialCircuitBreaker(): MigrationChannelStatus | Promise<MigrationChannelStatus>;
+  importSecretFromClipboard(
+    request: MigrationClipboardSecretImportRequest,
+  ): MigrationClipboardSecretImportResult | Promise<MigrationClipboardSecretImportResult>;
+}
+
+export interface StartedControlPlaneLike extends StartedServerHandle {
   server?: {
     closeAllConnections?: () => void;
   };
+  migration?: MigrationControllerLike;
 }
 
-interface ServerModuleLike {
+export interface ServerModuleLike {
   createDesktopConfig(options: unknown): Promise<LifecycleServerConfig>;
   startControlPlaneServer(options: {
     config: LifecycleServerConfig;
     handleSignals?: boolean;
+    readClipboardText?: () => string;
+    onMigrationEvent?: (event: MigrationEvent) => void;
   }): Promise<StartedControlPlaneLike>;
 }
+
+const MIGRATION_START_UNAVAILABLE_MESSAGE = '迁移通道服务尚未就绪，请先更新或重启应用。';
+const MIGRATION_IMPORT_UNAVAILABLE_MESSAGE = '迁移通道服务尚未就绪，无法导入剪贴板密钥。';
+const INVALID_MIGRATION_SCOPE_MESSAGE = '无效的迁移通道范围参数。';
+const INVALID_CLIPBOARD_IMPORT_REQUEST_MESSAGE = '无效的剪贴板密钥导入请求。';
+const INVALID_CLIPBOARD_IMPORT_RESULT_MESSAGE = '剪贴板密钥导入返回结果无效。';
+const CLIPBOARD_IMPORT_FAILED_MESSAGE =
+  '剪贴板密钥导入失败，请检查目标密钥或剪贴板内容后重试。';
+const CLIPBOARD_SECRET_ALREADY_FILLED_MESSAGE = '目标密钥已存在，已拒绝覆盖。';
 
 const RECENT_LOG_LIMIT = 200;
 const recentLogs: string[] = [];
@@ -302,6 +343,9 @@ let prefsStore: PrefsStore | undefined;
 let updater: DesktopUpdater | undefined;
 let lifecycle: DesktopLifecycle | undefined;
 let mainWindow: BrowserWindow | undefined;
+let mainWindowLoaded = false;
+let migrationController: MigrationControllerLike | undefined;
+let pendingNotificationDeepLink: MigrationDeepLinkPayload | undefined;
 let trayController: DesktopTrayController | undefined;
 let notifier: PendingApprovalNotifier | undefined;
 let serverModulePromise: Promise<ServerModuleLike> | undefined;
@@ -394,19 +438,32 @@ function createMainWindow(): BrowserWindow {
     },
   });
   mainWindow = window;
+  mainWindowLoaded = false;
+  const sendFullscreen = (fullscreen: boolean): void => {
+    if (!window.isDestroyed()) window.webContents.send(IPC_CHANNELS.fullscreenChange, fullscreen);
+  };
   if (isMac) {
-    const sendFullscreen = (fullscreen: boolean): void => {
-      if (!window.isDestroyed()) window.webContents.send(IPC_CHANNELS.fullscreenChange, fullscreen);
-    };
     window.on('enter-full-screen', () => sendFullscreen(true));
     window.on('leave-full-screen', () => sendFullscreen(false));
-    window.webContents.on('did-finish-load', () => sendFullscreen(window.isFullScreen()));
   }
+  window.webContents.on('did-finish-load', () => {
+    if (window.isDestroyed() || mainWindow !== window) return;
+    mainWindowLoaded = true;
+    flushPendingNotificationDeepLink();
+    if (isMac) sendFullscreen(window.isFullScreen());
+  });
+  window.webContents.on('did-stop-loading', () => {
+    if (window.isDestroyed() || mainWindow !== window) return;
+    flushPendingNotificationDeepLink();
+  });
   window.once('ready-to-show', () => {
     if (!window.isDestroyed()) window.show();
   });
   window.on('closed', () => {
-    if (mainWindow === window) mainWindow = undefined;
+    if (mainWindow === window) {
+      mainWindow = undefined;
+      mainWindowLoaded = false;
+    }
   });
   window.webContents.on('will-attach-webview', (event) => {
     event.preventDefault();
@@ -509,6 +566,7 @@ async function openExternalSafe(url: string): Promise<void> {
 
 async function loadErrorPage(title: string, detail: string): Promise<BrowserWindow> {
   const window = createMainWindow();
+  mainWindowLoaded = false;
   const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(
     buildErrorPageHtml(title, detail, process.platform === 'darwin'),
   )}`;
@@ -523,6 +581,7 @@ async function loadErrorPage(title: string, detail: string): Promise<BrowserWind
 
 async function loadMainWindow(url: string): Promise<void> {
   const window = createMainWindow();
+  mainWindowLoaded = false;
   try {
     await window.loadURL(url);
   } catch (error: unknown) {
@@ -721,6 +780,239 @@ async function handleExportLocalBackup(): Promise<DesktopBackupResult> {
   } catch (error: unknown) {
     return { ok: false, error: errorMessage(error) };
   }
+}
+
+function isMainWindowReadyForPush(win: BrowserWindow): boolean {
+  if (win.isDestroyed()) return false;
+  if (!mainWindowLoaded) return false;
+  const contents = win.webContents;
+  if (contents.isDestroyed()) return false;
+  if (contents.isLoading()) return false;
+  const origin = lifecycle?.getOrigin();
+  if (origin === undefined) return false;
+  let currentUrl: string;
+  try {
+    currentUrl = contents.getURL();
+  } catch {
+    return false;
+  }
+  return isTrustedControlPlaneUrl(currentUrl, origin);
+}
+
+function sendToMainWindow(channel: string, payload: unknown): boolean {
+  const win = mainWindow;
+  if (win === undefined || !isMainWindowReadyForPush(win)) return false;
+  try {
+    win.webContents.send(channel, payload);
+    return true;
+  } catch (error: unknown) {
+    logLine('warn', `failed to push ${channel}: ${errorMessage(error)}`);
+    return false;
+  }
+}
+
+function queueNotificationDeepLink(payload: MigrationDeepLinkPayload): void {
+  if (sendToMainWindow(IPC_CHANNELS.notificationDeepLink, payload)) {
+    pendingNotificationDeepLink = undefined;
+    return;
+  }
+  pendingNotificationDeepLink = payload;
+}
+
+function flushPendingNotificationDeepLink(): void {
+  const pending = pendingNotificationDeepLink;
+  if (pending === undefined) return;
+  if (!sendToMainWindow(IPC_CHANNELS.notificationDeepLink, pending)) return;
+  if (pendingNotificationDeepLink === pending) pendingNotificationDeepLink = undefined;
+}
+
+function handleNotificationClick(item: PendingApprovalLike): void {
+  showMainWindow();
+  queueNotificationDeepLink(buildMigrationDeepLinkPayload(item));
+}
+
+function disabledMigrationChannelStatus(): MigrationChannelStatus {
+  return {
+    enabled: false,
+    port: null,
+    baseUrl: null,
+    scope: { mode: 'create_only' },
+    allowedGraphIds: [],
+    connected: false,
+    activeTrialCount: 0,
+    trialAttempts: 0,
+    consecutiveFailures: 0,
+    trialCircuitOpen: false,
+    recentActivities: [],
+    migratedWorkflows: [],
+    createdAt: null,
+  };
+}
+
+async function handleGetMigrationStatus(): Promise<MigrationChannelStatus> {
+  const controller = migrationController;
+  if (controller === undefined) return disabledMigrationChannelStatus();
+  return await controller.getStatus();
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseMigrationChannelScope(scope: unknown): MigrationChannelScope | undefined {
+  if (scope === undefined) return undefined;
+  if (!isRecord(scope)) throw new Error(INVALID_MIGRATION_SCOPE_MESSAGE);
+  const mode = scope['mode'];
+  if (mode === 'create_only') return { mode: 'create_only' };
+  if (mode === 'locked_workflow') {
+    const graphId = scope['graphId'];
+    if (typeof graphId !== 'string' || graphId.trim() === '') {
+      throw new Error(INVALID_MIGRATION_SCOPE_MESSAGE);
+    }
+    return { mode: 'locked_workflow', graphId };
+  }
+  throw new Error(INVALID_MIGRATION_SCOPE_MESSAGE);
+}
+
+function parseClipboardSecretImportRequest(
+  request: unknown,
+): MigrationClipboardSecretImportRequest {
+  if (!isRecord(request)) throw new Error(INVALID_CLIPBOARD_IMPORT_REQUEST_MESSAGE);
+  const targetKey = request['targetKey'];
+  if (typeof targetKey !== 'string' || targetKey.trim() === '') {
+    throw new Error(INVALID_CLIPBOARD_IMPORT_REQUEST_MESSAGE);
+  }
+  const parsed: MigrationClipboardSecretImportRequest = { targetKey };
+  if (Object.prototype.hasOwnProperty.call(request, 'graphId')) {
+    const graphId = request['graphId'];
+    if (typeof graphId !== 'string' || graphId.trim() === '') {
+      throw new Error(INVALID_CLIPBOARD_IMPORT_REQUEST_MESSAGE);
+    }
+    parsed.graphId = graphId;
+  }
+  return parsed;
+}
+
+function parseClipboardSecretImportResult(
+  result: unknown,
+  expectedTargetKey: string,
+): MigrationClipboardSecretImportResult {
+  if (
+    !isRecord(result) ||
+    result['targetKey'] !== expectedTargetKey ||
+    result['kind'] !== 'secret' ||
+    result['status'] !== 'ready' ||
+    result['filled'] !== true ||
+    result['clipboardStillContainsSecret'] !== true
+  ) {
+    throw new Error(INVALID_CLIPBOARD_IMPORT_RESULT_MESSAGE);
+  }
+  return {
+    targetKey: expectedTargetKey,
+    kind: 'secret',
+    status: 'ready',
+    filled: true,
+    clipboardStillContainsSecret: true,
+  };
+}
+
+function clipboardImportErrorMessage(error: unknown): string {
+  const parts: string[] = [];
+  if (typeof error === 'string') {
+    parts.push(error);
+  } else if (typeof error === 'object' && error !== null) {
+    const record = error as Record<string, unknown>;
+    for (const key of ['code', 'status', 'message']) {
+      const value = record[key];
+      if (typeof value === 'string' || typeof value === 'number') {
+        parts.push(String(value));
+      }
+    }
+  }
+  const text = parts.join(' ');
+  if (text.includes('secret_already_filled') || /(?:^|\D)409(?:\D|$)/u.test(text)) {
+    return CLIPBOARD_SECRET_ALREADY_FILLED_MESSAGE;
+  }
+  return CLIPBOARD_IMPORT_FAILED_MESSAGE;
+}
+
+async function handleStartMigrationChannel(scope: unknown): Promise<MigrationStartResult> {
+  const controller = migrationController;
+  if (controller === undefined) throw new Error(MIGRATION_START_UNAVAILABLE_MESSAGE);
+  const parsedScope = parseMigrationChannelScope(scope);
+  return await controller.start(parsedScope);
+}
+
+async function handleStopMigrationChannel(): Promise<MigrationChannelStatus> {
+  const controller = migrationController;
+  if (controller === undefined) return disabledMigrationChannelStatus();
+  return await controller.stop();
+}
+
+async function handleResetMigrationTrialCircuit(): Promise<MigrationChannelStatus> {
+  const controller = migrationController;
+  if (controller === undefined) return disabledMigrationChannelStatus();
+  return await controller.resetTrialCircuitBreaker();
+}
+
+async function handleImportMigrationSecretFromClipboard(
+  request: unknown,
+): Promise<MigrationClipboardSecretImportResult> {
+  const controller = migrationController;
+  if (controller === undefined) throw new Error(MIGRATION_IMPORT_UNAVAILABLE_MESSAGE);
+  const parsed = parseClipboardSecretImportRequest(request);
+  let raw: unknown;
+  try {
+    raw = await controller.importSecretFromClipboard(parsed);
+  } catch (error: unknown) {
+    throw new Error(clipboardImportErrorMessage(error));
+  }
+  return parseClipboardSecretImportResult(raw, parsed.targetKey);
+}
+
+async function stopMigrationControllerForShutdown(): Promise<void> {
+  const controller = migrationController;
+  if (controller === undefined) return;
+  migrationController = undefined;
+  try {
+    await controller.stop();
+  } catch (error: unknown) {
+    logLine('warn', `failed to stop migration controller: ${errorMessage(error)}`);
+  }
+}
+
+export function createDesktopStartServer(
+  loadServerModule: () => Promise<ServerModuleLike>,
+): (options: { config: LifecycleServerConfig }) => Promise<StartedServerHandle> {
+  return async ({ config }) => {
+    const serverModule = await loadServerModule();
+    const started = await serverModule.startControlPlaneServer({
+      config,
+      handleSignals: false,
+      readClipboardText: () => clipboard.readText(),
+      onMigrationEvent: (event) => {
+        sendToMainWindow(IPC_CHANNELS.migrationEvent, event);
+      },
+    });
+    migrationController = started.migration;
+    return {
+      url: started.url,
+      port: started.port,
+      ...(started.host === undefined ? {} : { host: started.host }),
+      close: async () => {
+        await stopMigrationControllerForShutdown();
+        await started.close();
+      },
+      forceClose: async () => {
+        await stopMigrationControllerForShutdown();
+        try {
+          started.server?.closeAllConnections?.();
+        } catch {
+          // best-effort forced listener cleanup
+        }
+      },
+    };
+  };
 }
 
 function pushUpdateStatus(status: DesktopUpdaterStatusSnapshot): void {
@@ -960,6 +1252,17 @@ function registerIpcHandlers(): void {
   handleTrusted(IPC_CHANNELS.showMainWindow, () => {
     showMainWindow();
   });
+  handleTrusted(IPC_CHANNELS.getMigrationStatus, () => handleGetMigrationStatus());
+  handleTrusted(IPC_CHANNELS.startMigrationChannel, (_event, scope) =>
+    handleStartMigrationChannel(scope),
+  );
+  handleTrusted(IPC_CHANNELS.stopMigrationChannel, () => handleStopMigrationChannel());
+  handleTrusted(IPC_CHANNELS.resetMigrationTrialCircuit, () =>
+    handleResetMigrationTrialCircuit(),
+  );
+  handleTrusted(IPC_CHANNELS.importMigrationSecretFromClipboard, (_event, request) =>
+    handleImportMigrationSecretFromClipboard(request),
+  );
 }
 
 function showNativeNotification(
@@ -998,10 +1301,10 @@ function setupNotifications(runtime: DesktopLifecycleRuntime): void {
     controlPlaneUrl: runtime.url,
     token,
     intervalMs: 5000,
-    notify: (notification) => {
+    notify: (notification, item) => {
       logLine('info', `new pending notification: ${notification.title}`);
       showNativeNotification(notification.title, notification.body, () => {
-        showMainWindow();
+        handleNotificationClick(item);
       });
     },
     onError: (error) => {
@@ -1099,26 +1402,7 @@ async function bootstrap(): Promise<void> {
       const serverModule = await loadServerModule();
       return await serverModule.createDesktopConfig(options);
     },
-    startServer: async ({ config }) => {
-      const serverModule = await loadServerModule();
-      const started = await serverModule.startControlPlaneServer({
-        config,
-        handleSignals: false,
-      });
-      return {
-        url: started.url,
-        port: started.port,
-        ...(started.host === undefined ? {} : { host: started.host }),
-        close: () => started.close(),
-        forceClose: () => {
-          try {
-            started.server?.closeAllConnections?.();
-          } catch {
-            // best-effort forced listener cleanup
-          }
-        },
-      };
-    },
+    startServer: createDesktopStartServer(loadServerModule),
     onStateChange: (state) => {
       logLine(
         'info',
@@ -1179,6 +1463,7 @@ async function bootstrap(): Promise<void> {
     hasActiveDownloads: () => true,
     forceCleanup: async (context) => {
       logLine('warn', 'graceful shutdown timed out: forcing listener close and terminating child processes');
+      await stopMigrationControllerForShutdown();
       try {
         await context.runtime?.server.forceClose?.();
       } catch (error: unknown) {
@@ -1247,6 +1532,39 @@ async function bootstrap(): Promise<void> {
 
 // Keep the exposed bridge contract in sync with preload.cjs/main handlers at type level.
 export type DesktopPreloadApi = DesktopBridgeApi;
+
+/** Narrow seams for unit-testing the real main-process handlers without booting Electron. */
+export const desktopMainTestSeams = {
+  IPC_CHANNELS,
+  createMainWindow,
+  createDesktopStartServer,
+  handleNotificationClick,
+  registerIpcHandlers,
+  setLifecycleOrigin(origin: string | undefined): void {
+    lifecycle =
+      origin === undefined
+        ? undefined
+        : ({ getOrigin: () => origin } as unknown as DesktopLifecycle);
+  },
+  setRuntimePaths(paths: DesktopRuntimePaths | undefined): void {
+    runtimePaths = paths;
+  },
+  setMigrationController(controller: MigrationControllerLike | undefined): void {
+    migrationController = controller;
+  },
+  getMigrationController(): MigrationControllerLike | undefined {
+    return migrationController;
+  },
+  reset(): void {
+    lifecycle = undefined;
+    runtimePaths = undefined;
+    mainWindow = undefined;
+    mainWindowLoaded = false;
+    migrationController = undefined;
+    pendingNotificationDeepLink = undefined;
+    ipcHandlersRegistered = false;
+  },
+};
 
 app.setName('SecondLoop');
 // Apply the isolated userData override *before* taking the single-instance lock so a smoke
