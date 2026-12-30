@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../icons/Icon.js';
 import { useModalFocusTrap } from './useModalFocusTrap.js';
-import { ApiRequestError } from '@secondloop/ui-canvas';
+import { ApiRequestError, type ProjectedBrowserWindowState } from '@secondloop/ui-canvas';
 import { registrableDomain, siteProfileKey, type AuthWallEvidence } from '@secondloop/core';
 import {
   abortBrowserCheckpoint,
@@ -13,6 +13,8 @@ import {
   submitInterruptionDecision,
   type BrowserLoginSession,
 } from '../api.js';
+import { useBrowserWindowControl } from '../desktop/useBrowserWindowControl.js';
+import { useQueuedHandback } from '../desktop/useQueuedHandback.js';
 import { BrowserLiveViewModal } from './BrowserLiveViewModal.js';
 import { describeBrowserError } from './browser-errors.js';
 import {
@@ -39,6 +41,14 @@ import {
  * "放弃等待" is a real action: it calls `abortBrowserCheckpoint`, releases whatever container
  * this drawer owns, and tells the shell to refresh the run and the pending-approval badge.
  */
+export interface LoginHandbackPendingMarker {
+  sessionId: string;
+  checkpointId?: string;
+  runId: string;
+  nodeId: string;
+  attempt: number;
+}
+
 export interface BrowserLoginDrawerProps {
   runId: string;
   /** The step node id the checkpoint was published against. */
@@ -76,6 +86,15 @@ export interface BrowserLoginDrawerProps {
   onInPlaceResumed?(): void;
   /** Called after "放弃等待" so the shell can refresh the run and pending approvals. */
   onAborted?(): void;
+  /* --- Optional desktop window projection/queue forwarded by the shell. */
+  windowState?: ProjectedBrowserWindowState | null;
+  queued?: boolean;
+  queuePosition?: number | null;
+  /** P1-12: keep the shell's auto-close suppression in sync with a queued hand-back. */
+  onHandbackQueued?(sessionId: string, queuePosition: number): void;
+  onHandbackSettled?(sessionId: string): void;
+  /** P1-2 (R3): notified before the hand-back HTTP request so App suppresses auto-close. */
+  onHandbackPendingChange?(pending: LoginHandbackPendingMarker | null): void;
 }
 
 /** Map a raw checkpoint reason to a natural Chinese sentence (never leak English "login required"). */
@@ -109,10 +128,26 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
   const [error, setError] = useState<string | null>(null);
   const [confirmAbort, setConfirmAbort] = useState(false);
   const [aborting, setAborting] = useState(false);
+  const [handbackQueue, setHandbackQueue] = useState<{
+    sessionId: string;
+    queuePosition: number;
+    inPlace: boolean;
+  } | null>(null);
   // True when this drawer started its own container, which therefore must be released on
   // cancel. A path-A session belongs to the run and must survive a cancel.
   const ownsSession = useRef(false);
-  const started = useRef(false);
+  const initKeyRef = useRef<string | null>(null);
+  const sessionGenRef = useRef(0);
+  const reopenTicketSeqRef = useRef(0);
+  const handbackQueueRef = useRef(handbackQueue);
+  handbackQueueRef.current = handbackQueue;
+  const onHandbackQueuedRef = useRef(props.onHandbackQueued);
+  const onHandbackSettledRef = useRef(props.onHandbackSettled);
+  const onHandbackPendingChangeRef = useRef(props.onHandbackPendingChange);
+  onHandbackQueuedRef.current = props.onHandbackQueued;
+  onHandbackSettledRef.current = props.onHandbackSettled;
+  onHandbackPendingChangeRef.current = props.onHandbackPendingChange;
+  const pendingMarkerRef = useRef<LoginHandbackPendingMarker | null>(null);
   const prepDialogRef = useRef<HTMLDivElement>(null);
   useModalFocusTrap(prepDialogRef);
   /**
@@ -128,6 +163,20 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      // Do NOT bump session generations synchronously here: React StrictMode runs a simulated
+      // cleanup+setup on first mount, and bumping would discard the single in-flight init
+      // promise and leave the drawer permanently on 「正在拉起…」 (P1-02 R2). Genuine unmounts
+      // are guarded by unmountedRef everywhere, and real browserSessionId switches bump via
+      // resolveSession below.
+      if (pendingMarkerRef.current !== null) {
+        pendingMarkerRef.current = null;
+        onHandbackPendingChangeRef.current?.(null);
+      }
+      const queued = handbackQueueRef.current;
+      if (queued !== null) {
+        handbackQueueRef.current = null;
+        onHandbackSettledRef.current?.(queued.sessionId);
+      }
       const owned = sessionIdRef.current;
       sessionIdRef.current = null;
       if (owned !== null && ownsSession.current) {
@@ -169,42 +218,195 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     return startBrowserLoginSession(profileKey);
   }, [props.profileKey, props.siteDomain, props.currentUrl, props.loginUrl]);
 
+  const initTargetKey = [
+    props.runId,
+    props.nodeId,
+    String(props.attempt),
+    props.checkpointId ?? '',
+    props.browserSessionId ?? '',
+    props.suspended === true ? '1' : '0',
+    props.profileKey ?? '',
+    props.siteDomain ?? '',
+    props.currentUrl ?? '',
+    props.loginUrl ?? '',
+  ].join('|');
+  const targetKeyRef = useRef(initTargetKey);
+  targetKeyRef.current = initTargetKey;
+
+  const beginHandbackPending = useCallback(
+    (sessionId: string): LoginHandbackPendingMarker => {
+      const marker: LoginHandbackPendingMarker = {
+        sessionId,
+        ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
+        runId: props.runId,
+        nodeId: props.nodeId,
+        attempt: props.attempt,
+      };
+      pendingMarkerRef.current = marker;
+      onHandbackPendingChangeRef.current?.(marker);
+      return marker;
+    },
+    [props.attempt, props.checkpointId, props.nodeId, props.runId],
+  );
+  const clearHandbackPending = useCallback((expected?: LoginHandbackPendingMarker): void => {
+    if (pendingMarkerRef.current === null) return;
+    if (expected !== undefined && pendingMarkerRef.current !== expected) return;
+    pendingMarkerRef.current = null;
+    onHandbackPendingChangeRef.current?.(null);
+  }, []);
+
   const resolveSession = useCallback(async () => {
+    const generation = sessionGenRef.current + 1;
+    sessionGenRef.current = generation;
+    const requestedTargetKey = targetKeyRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current &&
+      generation === sessionGenRef.current &&
+      requestedTargetKey === targetKeyRef.current;
     setError(null);
     setBusy(true);
     try {
       if (props.suspended !== true && props.browserSessionId !== undefined) {
         try {
           const ticket = await issueBrowserLiveViewTicket(props.browserSessionId);
+          if (!isCurrent()) return;
           ownsSession.current = false;
           sessionIdRef.current = ticket.sessionId;
           setSession(ticket);
           return;
         } catch {
+          if (!isCurrent()) return;
           // The session was released between the checkpoint and now; fall through to a
           // fresh login session for the same site (or profile).
         }
       }
       const opened = await openFreshSession();
-      ownsSession.current = true;
-      if (unmountedRef.current) {
+      if (!isCurrent()) {
+        // P1-1 (R3): verify ownership before touching the current drawer state; a stale
+        // request may only release the container it opened itself.
         void releaseBrowserSession(opened.sessionId).catch(() => undefined);
         return;
       }
+      ownsSession.current = true;
       sessionIdRef.current = opened.sessionId;
       setSession(opened);
     } catch (cause) {
+      if (!isCurrent()) return;
       setError(describeBrowserError(cause));
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }, [props.browserSessionId, props.suspended, openFreshSession]);
 
   useEffect(() => {
-    if (started.current) return;
-    started.current = true;
+    // Bind init to the session target, not StrictMode's effect replay: a simulated cleanup keeps
+    // the same key and leaves the in-flight resolveSession promise current, while a real
+    // browserSessionId/profile switch changes the key and runs a new generation.
+    const previousKey = initKeyRef.current;
+    if (previousKey === initTargetKey) return;
+    initKeyRef.current = initTargetKey;
+    if (previousKey !== null) {
+      // P1-1 (R3): switching targets while an owned session is open must clear the old screen
+      // and release the old owned container immediately, before starting the new target.
+      sessionGenRef.current += 1;
+      reopenTicketSeqRef.current += 1;
+      const queued = handbackQueueRef.current;
+      if (queued !== null) {
+        handbackQueueRef.current = null;
+        setHandbackQueue(null);
+        onHandbackSettledRef.current?.(queued.sessionId);
+      }
+      clearHandbackPending();
+      const owned = ownsSession.current ? sessionIdRef.current : null;
+      sessionIdRef.current = null;
+      ownsSession.current = false;
+      setSession(null);
+      setError(null);
+      setConfirmAbort(false);
+      if (owned !== null) {
+        void releaseBrowserSession(owned).catch(() => undefined);
+      }
+    }
     void resolveSession();
-  }, [resolveSession]);
+  }, [clearHandbackPending, initTargetKey, resolveSession]);
+
+  const currentSessionId = session?.sessionId ?? null;
+  const propsWindowMatchesSession =
+    props.windowState === undefined ||
+    props.windowState === null ||
+    currentSessionId === null ||
+    props.windowState.sessionId === currentSessionId;
+  const lastMatchedWindowRef = useRef<{
+    sessionId: string | null;
+    windowState: typeof props.windowState | null;
+    queued: boolean;
+    queuePosition: number | null;
+  } | null>(null);
+  if (
+    lastMatchedWindowRef.current === null ||
+    lastMatchedWindowRef.current.sessionId !== currentSessionId
+  ) {
+    lastMatchedWindowRef.current = {
+      sessionId: currentSessionId,
+      windowState: propsWindowMatchesSession ? (props.windowState ?? null) : null,
+      queued: propsWindowMatchesSession && props.queued === true,
+      queuePosition:
+        propsWindowMatchesSession && typeof props.queuePosition === 'number'
+          ? props.queuePosition
+          : null,
+    };
+  } else if (propsWindowMatchesSession) {
+    lastMatchedWindowRef.current = {
+      sessionId: currentSessionId,
+      windowState: props.windowState ?? null,
+      queued: props.queued === true,
+      queuePosition: typeof props.queuePosition === 'number' ? props.queuePosition : null,
+    };
+  }
+  const liveWindowStateForSession = lastMatchedWindowRef.current.windowState;
+  const liveQueuedProp = lastMatchedWindowRef.current.queued;
+  const liveQueuePositionProp = lastMatchedWindowRef.current.queuePosition;
+
+  // Desktop local window state for this session. The shared hook is gated by isDesktopRuntime()
+  // so plain web builds (and legacy test api mocks) never touch the window-only endpoints; a
+  // fresh SSE windowState overrides an older GET snapshot (P1-10) and stale responses are
+  // discarded by session + monotonic lifecycle generations (P1-13).
+  const windowControl = useBrowserWindowControl({
+    sessionId: currentSessionId,
+    liveWindowState: liveWindowStateForSession,
+    onReopenResponse(response, reopenedSessionId) {
+      if (response.ticket?.embedUrl !== undefined) {
+        const nextSessionId = response.ticket.sessionId ?? reopenedSessionId;
+        sessionIdRef.current = nextSessionId;
+        setSession((current) =>
+          current === null
+            ? current
+            : { ...current, sessionId: nextSessionId, embedUrl: response.ticket!.embedUrl },
+        );
+        return;
+      }
+      const requestSeq = reopenTicketSeqRef.current + 1;
+      reopenTicketSeqRef.current = requestSeq;
+      void issueBrowserLiveViewTicket(reopenedSessionId)
+        .then((refreshed) => {
+          if (
+            unmountedRef.current ||
+            requestSeq !== reopenTicketSeqRef.current ||
+            sessionIdRef.current !== reopenedSessionId
+          ) {
+            return;
+          }
+          sessionIdRef.current = refreshed.sessionId;
+          setSession((current) =>
+            current === null
+              ? current
+              : { sessionId: refreshed.sessionId, embedUrl: refreshed.embedUrl },
+          );
+        })
+        .catch(() => undefined);
+    },
+  });
+  const runWindowAction = windowControl.runWindowAction;
 
   /**
    * Reconnect: re-issue a Live View ticket for the current session, degrading to a fresh
@@ -216,29 +418,44 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       void resolveSession();
       return;
     }
+    const generation = sessionGenRef.current + 1;
+    sessionGenRef.current = generation;
+    const requestedTargetKey = targetKeyRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current &&
+      generation === sessionGenRef.current &&
+      requestedTargetKey === targetKeyRef.current;
     setBusy(true);
     setError(null);
     try {
       const refreshed = await issueBrowserLiveViewTicket(session.sessionId);
+      if (!isCurrent()) return;
       sessionIdRef.current = refreshed.sessionId;
       setSession(refreshed);
     } catch {
+      if (!isCurrent()) return;
       try {
         const opened = await openFreshSession();
-        ownsSession.current = true;
         // The drawer may have been closed while the new session was being started: release it
-        // instead of leaking a container nobody can see or cancel.
-        if (unmountedRef.current) {
+        // instead of leaking a container nobody can see or cancel. P1-1 (R3): verify the
+        // request is still current before claiming ownership of the new container.
+        if (!isCurrent()) {
           void releaseBrowserSession(opened.sessionId).catch(() => undefined);
           return;
         }
+        const previousOwned = ownsSession.current ? sessionIdRef.current : null;
+        ownsSession.current = true;
         sessionIdRef.current = opened.sessionId;
         setSession(opened);
+        if (previousOwned !== null && previousOwned !== opened.sessionId) {
+          void releaseBrowserSession(previousOwned).catch(() => undefined);
+        }
       } catch (cause) {
+        if (!isCurrent()) return;
         setError(describeBrowserError(cause));
       }
     } finally {
-      setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   }, [session, openFreshSession, resolveSession]);
 
@@ -247,46 +464,180 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       setError('登录窗口尚未就绪，请稍后重试。');
       return;
     }
+    const sessionSnapshot = session;
+    const generation = sessionGenRef.current;
+    const requestedTargetKey = targetKeyRef.current;
+    const isCurrent = (): boolean =>
+      !unmountedRef.current &&
+      generation === sessionGenRef.current &&
+      requestedTargetKey === targetKeyRef.current;
+    let pendingMarker: LoginHandbackPendingMarker | null = null;
     setBusy(true);
     setError(null);
     try {
+      // P1-2 (R3): mark the hand-back pending BEFORE the HTTP request so an early SSE
+      // `checkpoint_resolved` or pending-list refresh cannot unmount this drawer mid-submit.
+      pendingMarker = beginHandbackPending(sessionSnapshot.sessionId);
       // Path A names the checkpoint so the server resolves the exact waiting login call in
       // place. Path B runs in a freshly opened settings-style session with no waiter: omit
       // the checkpointId so the server persists by main domain, releases the container, and
       // reports `resolved: false`, after which we re-run the step with the saved state.
       const pathA = !ownsSession.current && props.checkpointId !== undefined;
-      const result = await submitInterruptionDecision(session.sessionId, {
+      const result = await submitInterruptionDecision(sessionSnapshot.sessionId, {
         checkpointKind: 'browser_login',
         decision: 'login_completed',
         ...(props.profileKey === undefined ? {} : { profileKey: props.profileKey }),
         ...(pathA ? { checkpointId: props.checkpointId as string } : {}),
       });
-      sessionIdRef.current = null;
-      ownsSession.current = false;
-      // Path A: the pending tool resumed in place; the session stays alive for the run.
-      if (result.resolved === true || result.resumed === true) {
-        props.onInPlaceResumed?.();
-        props.onClose();
+      const currentAfterSubmit = isCurrent();
+      const status = (result as { status?: string }).status;
+      if (status === 'queued' || typeof result.queuePosition === 'number') {
+        if (!currentAfterSubmit) {
+          clearHandbackPending(pendingMarker);
+          return;
+        }
+        const queuePosition =
+          typeof result.queuePosition === 'number' && result.queuePosition > 0
+            ? result.queuePosition
+            : Math.max(0, result.waitingAhead ?? 0) + 1;
+        setHandbackQueue({
+          sessionId: sessionSnapshot.sessionId,
+          queuePosition,
+          inPlace: result.resolved === true || result.resumed === true,
+        });
+        onHandbackQueuedRef.current?.(sessionSnapshot.sessionId, queuePosition);
+        return;
+      }
+      clearHandbackPending(pendingMarker);
+      if (currentAfterSubmit) {
+        sessionIdRef.current = null;
+        ownsSession.current = false;
+        // Path A: the pending tool resumed in place; the session stays alive for the run.
+        if (result.resolved === true || result.resumed === true) {
+          props.onInPlaceResumed?.();
+          props.onClose();
+          return;
+        }
+      } else if (result.resolved === true || result.resumed === true) {
         return;
       }
       // Path B: the container was released after saving; re-run the step with the new state.
+      // Keep this resume even if the drawer was replaced/unmounted meanwhile (the shell guards
+      // callbacks against a moved draft), but never touch drawer state after unmount.
       const resumed = await resumeBrowserCheckpoint(props.runId, props.nodeId, props.attempt);
+      if (!isCurrent()) return;
       props.onResumed?.(resumed.runId);
       props.onClose();
     } catch (cause) {
+      clearHandbackPending(pendingMarker ?? undefined);
+      if (!isCurrent()) return;
       setError(describeBrowserError(cause));
     } finally {
-      setBusy(false);
+      if (!unmountedRef.current) setBusy(false);
     }
-  }, [session, props]);
+  }, [session, props, beginHandbackPending, clearHandbackPending]);
+
+  const saveRef = useRef(save);
+  saveRef.current = save;
+
+  const handleHandBackToAi = useCallback(() => {
+    void runWindowAction('hide', { silent: true });
+    void saveRef.current();
+  }, [runWindowAction]);
+
+  const activeHandbackQueue =
+    session !== null &&
+    handbackQueue !== null &&
+    handbackQueue.sessionId === session.sessionId
+      ? handbackQueue
+      : null;
+  const liveWindowQueueState = liveWindowStateForSession as
+    | (typeof liveWindowStateForSession & { queued?: boolean; queuePosition?: number })
+    | null;
+  const queueRefreshKey =
+    activeHandbackQueue === null
+      ? ''
+      : [
+          liveQueuedProp ? '1' : '0',
+          liveQueuePositionProp === null ? '' : String(liveQueuePositionProp),
+          liveWindowStateForSession?.state ?? '',
+          String(liveWindowStateForSession?.available ?? ''),
+          String(liveWindowStateForSession?.visible ?? ''),
+          liveWindowQueueState?.queued === true ? '1' : '0',
+          liveWindowQueueState?.queuePosition === undefined
+            ? ''
+            : String(liveWindowQueueState.queuePosition),
+        ].join(':');
+  // P1-05 (R2): keep the panel open while queued and track the real GET /window state by
+  // sessionId. SSE queue/window events are immediate refresh triggers; settlement comes from
+  // the authoritative `queued === false` (no observed waiting edge required).
+  useQueuedHandback({
+    queue: activeHandbackQueue,
+    sessionId: currentSessionId,
+    refreshKey: queueRefreshKey,
+    onPosition(queue, queuePosition) {
+      setHandbackQueue((current) => {
+        if (
+          current === null ||
+          current.sessionId !== queue.sessionId ||
+          current.queuePosition === queuePosition
+        ) {
+          return current;
+        }
+        return { ...current, queuePosition };
+      });
+    },
+    onSettled(queue) {
+      const current = handbackQueueRef.current;
+      if (current === null || current.sessionId !== queue.sessionId) return;
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+      clearHandbackPending();
+      onHandbackSettledRef.current?.(queue.sessionId);
+      if (queue.sessionId === sessionIdRef.current && current.inPlace) {
+        sessionIdRef.current = null;
+        ownsSession.current = false;
+        props.onInPlaceResumed?.();
+        props.onClose();
+      }
+    },
+  });
+
+  useEffect(() => {
+    const queue = handbackQueue;
+    if (queue === null) return;
+    if (session?.sessionId !== undefined && queue.sessionId !== session.sessionId) {
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+    }
+  }, [handbackQueue, session?.sessionId]);
+
+  const dismissHandbackQueue = useCallback(() => {
+    const queued = handbackQueueRef.current;
+    if (queued === null) return;
+    handbackQueueRef.current = null;
+    setHandbackQueue(null);
+    clearHandbackPending();
+    onHandbackSettledRef.current?.(queued.sessionId);
+    props.onClose();
+  }, [clearHandbackPending, props.onClose]);
 
   const cancel = useCallback(() => {
+    sessionGenRef.current += 1;
+    reopenTicketSeqRef.current += 1;
+    clearHandbackPending();
+    const queued = handbackQueueRef.current;
+    if (queued !== null) {
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+      onHandbackSettledRef.current?.(queued.sessionId);
+    }
     const owned = ownsSession.current ? sessionIdRef.current : null;
     sessionIdRef.current = null;
     ownsSession.current = false;
     if (owned !== null) void releaseBrowserSession(owned).catch(() => undefined);
     props.onClose();
-  }, [props.onClose]);
+  }, [clearHandbackPending, props.onClose]);
 
   /** "放弃等待": really release the checkpoint and the container, then refresh + close. */
   const doAbort = useCallback(async () => {
@@ -299,6 +650,15 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
       setConfirmAbort(false);
       return;
     }
+    sessionGenRef.current += 1;
+    reopenTicketSeqRef.current += 1;
+    clearHandbackPending();
+    const queued = handbackQueueRef.current;
+    if (queued !== null) {
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+      onHandbackSettledRef.current?.(queued.sessionId);
+    }
     const owned = ownsSession.current ? sessionIdRef.current : null;
     sessionIdRef.current = null;
     ownsSession.current = false;
@@ -307,7 +667,7 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     setConfirmAbort(false);
     props.onAborted?.();
     props.onClose();
-  }, [props]);
+  }, [clearHandbackPending, props]);
 
   // The "确定放弃等待？" confirmation is its own modal layer. Register a LIFO scope while it
   // is open so one Escape dismisses only the confirmation and leaves the login window behind
@@ -401,9 +761,42 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
     );
   }
 
+  const activeQueue = activeHandbackQueue;
+  const effectiveWindowState = windowControl.continueEmbedded
+    ? null
+    : windowControl.windowState;
+
   return (
     <>
+      {activeQueue === null ? null : (
+        <div
+          role="status"
+          data-login-handback-queue="true"
+          className="fixed left-1/2 top-4 z-[90] w-[min(92vw,420px)] -translate-x-1/2 rounded-xl border border-border bg-surface p-space-md modal-shadow"
+        >
+          <p className="text-center font-body-sm text-body-sm text-text-primary">
+            已保存登录态，正在等待浏览器空闲槽位继续运行…
+          </p>
+          <p
+            data-login-handback-queue-position="true"
+            className="mt-1 text-center font-label-sm text-label-sm text-accent-ink"
+          >
+            当前排队第 {activeQueue.queuePosition} 位
+          </p>
+          <div className="mt-2 flex justify-center">
+            <button
+              type="button"
+              data-login-handback-cancel="true"
+              onClick={dismissHandbackQueue}
+              className="h-7 rounded-lg border border-border bg-surface-raised px-3 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+            >
+              关闭提示，排队继续
+            </button>
+          </div>
+        </div>
+      )}
       <BrowserLiveViewModal
+        sessionId={session.sessionId}
         title="请登录目标网站以继续运行"
         {...(props.stepLabel === undefined ? {} : { stepLabel: props.stepLabel })}
         accountLabel={props.profileDisplayName ?? props.profileKey ?? '临时会话'}
@@ -414,12 +807,29 @@ export function BrowserLoginDrawer(props: BrowserLoginDrawerProps) {
         guidance={guidance}
         embedUrl={session.embedUrl}
         {...(props.deadlineAt === undefined ? {} : { deadlineAt: props.deadlineAt })}
-        busy={busy}
+        busy={busy || activeQueue !== null}
         error={error}
         savingLabel="我已完成登录，继续运行"
         {...(props.authWallEvidence === undefined
           ? {}
           : { authWallEvidence: props.authWallEvidence })}
+        windowState={effectiveWindowState}
+        queued={
+          liveQueuedProp || activeQueue !== null || windowControl.windowState?.queued === true
+        }
+        queuePosition={
+          activeQueue?.queuePosition ??
+          liveQueuePositionProp ??
+          windowControl.windowState?.queuePosition ??
+          null
+        }
+        onPopOutWindow={() => void runWindowAction('show', { focus: true })}
+        onFocusWindow={() => void runWindowAction('show', { focus: true })}
+        onReopenWindow={() => void runWindowAction('reopen')}
+        onContinueEmbedded={() => windowControl.setContinueEmbedded(true)}
+        onHandBackToAi={handleHandBackToAi}
+        windowActionBusy={windowControl.actionBusy}
+        windowActionError={windowControl.actionError}
         onRefresh={() => void reconnect()}
         onAbort={() => setConfirmAbort(true)}
         onSave={() => void save()}

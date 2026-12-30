@@ -78,7 +78,7 @@ describe('new draft state entry and URL', () => {
   });
 
   it('keeps ?new=1 reloads on the local draft instead of resolving the default workflow', () => {
-    const effect = body('listWorkflows()\n      .then((result) => {', 'listWorkflowTemplates()');
+    const effect = body('loadInitialWorkflows()\n      .then((result) => {', 'listWorkflowTemplates()');
     expect(effect).toMatch(/if \(newDraftRef\.current\) \{[\s\S]*?bootstrappingGraphRef\.current = false;[\s\S]*?return;/u);
   });
 

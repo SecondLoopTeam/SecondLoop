@@ -73,6 +73,9 @@ export interface TopBarProps {
   onOpenDeliverables(): void;
   onToggleTheme(): void;
   onOpenSettings(): void;
+  /** Decision 1A: compact green-dot 「桌面端」 entry, shown only in the desktop shell. */
+  showDesktopButton?: boolean;
+  onOpenDesktopManager?(): void;
   /** Evolution suggestions entry (Issue #153): the count of pending auto suggestions only. */
   evolutionPendingCount?: number;
   evolutionRunning?: boolean;
@@ -365,6 +368,20 @@ export function TopBar(props: TopBarProps) {
             <span className="hidden min-[1440px]:inline">)</span>
           </span>
         </BarButton>
+
+        {props.showDesktopButton === true ? (
+          <button
+            type="button"
+            data-topbar-desktop="true"
+            aria-label="打开桌面端管理"
+            title="桌面端管理"
+            onClick={() => props.onOpenDesktopManager?.()}
+            className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary transition-all duration-150 hover:bg-surface-sunken active:scale-95 md:h-7"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
+            <span className="whitespace-nowrap">桌面端</span>
+          </button>
+        ) : null}
 
         <button
           type="button"

@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop 桌面工作台 - 首次启动引导</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-fixed": "#002109",
+            "on-primary": "#ffffff",
+            "surface-container-highest": "#dae2fd",
+            "error": "#ba1a1a",
+            "inverse-on-surface": "#eef0ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "on-primary-fixed": "#00174b",
+            "surface-bright": "#faf8ff",
+            "surface-container-high": "#e2e7ff",
+            "on-error": "#ffffff",
+            "on-surface": "#131b2e",
+            "on-background": "#131b2e",
+            "surface-dim": "#d2d9f4",
+            "inverse-primary": "#b4c5ff",
+            "on-primary-container": "#eeefff",
+            "outline": "#737686",
+            "on-surface-variant": "#434655",
+            "secondary": "#006e2d",
+            "surface-container-low": "#f2f3ff",
+            "primary-fixed": "#dbe1ff",
+            "tertiary-fixed-dim": "#ffb77d",
+            "error-container": "#ffdad6",
+            "primary-fixed-dim": "#b4c5ff",
+            "background": "#faf8ff",
+            "primary-container": "#2563eb",
+            "on-secondary-container": "#007230",
+            "on-tertiary-fixed": "#2f1500",
+            "outline-variant": "#c3c6d7",
+            "tertiary-container": "#a65900",
+            "on-secondary": "#ffffff",
+            "tertiary-fixed": "#ffdcc3",
+            "surface-tint": "#0053db",
+            "on-tertiary-container": "#ffede1",
+            "secondary-container": "#7cf994",
+            "on-primary-fixed-variant": "#003ea8",
+            "secondary-fixed-dim": "#62df7d",
+            "primary": "#004ac6",
+            "on-secondary-fixed-variant": "#005320",
+            "surface": "#faf8ff",
+            "surface-container-lowest": "#ffffff",
+            "tertiary": "#824500",
+            "inverse-surface": "#283044",
+            "on-error-container": "#93000a",
+            "on-tertiary": "#ffffff",
+            "surface-container": "#eaedff",
+            "secondary-fixed": "#7ffc97",
+            "surface-variant": "#dae2fd"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem",
+            "margin": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "mono-md": ["JetBrains Mono"],
+            "title-md": ["Inter"],
+            "body-sm": ["Inter"]
+          },
+          "fontSize": {
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .dot-grid-canvas {
+      background-color: #faf8ff;
+      background-image: radial-gradient(#c3c6d7 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="dot-grid-canvas text-on-surface font-body-md min-h-screen flex flex-col items-center justify-center px-4 antialiased selection:bg-primary-fixed selection:text-on-primary-fixed py-5">
+<!-- 主区域：居中独立冷启动主窗体卡片（宽约 540px） -->
+<main class="w-full max-w-[540px] bg-surface-container-lowest border border-outline-variant rounded-xl shadow-[0_4px_12px_rgba(15,23,42,0.06)] overflow-hidden">
+<!-- 轻盈品牌头 -->
+<div class="px-6 border-b border-outline-variant/60 py-4">
+<div class="flex items-center gap-3 mb-2">
+<div class="w-6 h-6 rounded-lg bg-primary-container flex items-center justify-center text-on-primary font-title-md text-title-md shrink-0">
+          S
+        </div>
+<h1 class="font-headline-md text-headline-md text-on-surface">
+          正在准备 SecondLoop 桌面工作台
+        </h1>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant pl-9">
+        首次启动会自动完成本地环境检查，无需任何命令行配置
+      </p>
+</div>
+<!-- 3 步横向简洁进度步骤条 -->
+<div class="px-6 bg-surface-container-lowest border-b border-outline-variant/60 py-3">
+<div class="flex items-center justify-between gap-2">
+<!-- Step 1: 已完成 -->
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-5 h-5 rounded-full bg-secondary/10 text-secondary flex items-center justify-center">
+<span class="material-symbols-outlined text-[14px]" style="font-variation-settings: 'FILL' 1, 'wght' 600;">check</span>
+</span>
+<span class="font-label-md text-label-md text-secondary font-semibold">本地环境准备</span>
+</div>
+<div class="h-px flex-1 bg-secondary/40"></div>
+<!-- Step 2: 进行中 -->
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-5 h-5 rounded-full bg-primary-container text-on-primary font-mono-sm text-mono-sm flex items-center justify-center">
+            2
+          </span>
+<span class="font-label-md text-label-md text-primary-container font-semibold">浏览器检测与组件准备</span>
+</div>
+<div class="h-px flex-1 bg-outline-variant"></div>
+<!-- Step 3: 待开始 -->
+<div class="flex items-center gap-1.5 shrink-0">
+<span class="w-5 h-5 rounded-full bg-surface-container text-outline font-mono-sm text-mono-sm flex items-center justify-center border border-outline-variant" style="color: #434655; border-color: #94a3b8;">
+            3
+          </span>
+<span class="font-label-md text-label-md text-outline" style="color: #434655;">启动工作台</span>
+</div>
+</div>
+</div>
+<!-- 主内容区：按需下载进度区块 -->
+<div class="space-y-4 p-4">
+<div class="bg-surface-container-low border border-outline-variant rounded-xl p-4 space-y-3">
+<p class="font-body-md text-body-md text-on-surface leading-relaxed">
+          未检测到本机 Chrome/Edge，正在为您自动下载独立浏览器组件（完全隔离，不改动系统设置）
+        </p>
+<!-- 进度条 -->
+<div class="space-y-2">
+<div class="w-full h-2 bg-surface-container-highest rounded-full overflow-hidden">
+<div class="h-full bg-primary-container rounded-full transition-all duration-300" style="width: 40%;"></div>
+</div>
+<!-- 等宽数字指标 -->
+<div class="flex flex-wrap items-center justify-between gap-2 font-mono-sm text-mono-sm text-on-surface-variant">
+<div class="flex items-center gap-2">
+<span class="text-primary-container font-semibold">40%</span>
+<span class="text-outline-variant">·</span>
+<span>68.4 MB / 172 MB</span>
+</div>
+<div class="flex items-center gap-2">
+<span>8.6 MB/s</span>
+<span class="text-outline-variant">·</span>
+<span>预计剩余 12 秒</span>
+</div>
+</div>
+</div>
+<!-- 轻量信任提示行 -->
+<div class="pt-1 flex items-center gap-1.5 font-body-sm text-body-sm text-on-surface-variant">
+<span class="material-symbols-outlined text-[15px] text-primary-container">bolt</span>
+<span>已自动启用国内高速镜像 · 支持断点续传</span>
+</div>
+</div>
+<!-- 底部可折叠精简日志区 -->
+<div class="border border-outline-variant rounded-lg overflow-hidden">
+<button class="w-full px-3 py-2 bg-surface-container-lowest hover:bg-surface-container-low flex items-center justify-between text-left transition-colors" id="log-toggle-btn" type="button">
+<span class="font-label-md text-label-md text-on-surface-variant flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[16px] text-outline">receipt_long</span>
+            查看运行记录
+          </span>
+<span class="material-symbols-outlined text-[16px] text-outline transition-transform duration-150" id="log-toggle-icon">expand_less</span>
+</button>
+<div class="px-3 py-2.5 bg-surface-container-low border-t border-outline-variant font-mono-sm text-mono-sm text-on-surface-variant space-y-1 leading-relaxed" id="log-content">
+<div>[23:11:02] 本地数据目录已就绪</div>
+<div>[23:11:03] 未检测到本机 Chrome/Edge，准备下载独立浏览器</div>
+<div class="text-on-surface">[23:11:03] 正在从国内镜像下载独立浏览器…</div>
+</div>
+</div>
+</div>
+<!-- 卡片底栏 -->
+<div class="px-6 py-3.5 bg-surface-container-lowest border-t border-outline-variant/60 flex items-center justify-end">
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all" type="button">
+        取消 / 稍后再试
+      </button>
+</div>
+</main>
+<!-- 下方并排两张等宽状态规范卡（各约 440px） -->
+<section class="w-full max-w-[904px] grid grid-cols-1 md:grid-cols-2 gap-6 items-start mt-4">
+<!-- 左卡：状态二：下载失败 / 网络异常可恢复态 -->
+<div class="w-full max-w-[440px] mx-auto bg-surface-container-lowest border border-outline-variant rounded-xl shadow-[0_4px_12px_rgba(15,23,42,0.06)] overflow-hidden">
+<div class="px-4 py-2.5 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface font-semibold">状态二：下载失败 / 网络异常可恢复态</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-error-container text-on-error-container">异常态</span>
+</div>
+<div class="space-y-4 p-4">
+<!-- 红色柔和错误提示区 -->
+<div class="p-3.5 rounded-lg bg-error-container border border-error/20 flex items-start gap-2.5">
+<span class="material-symbols-outlined text-[18px] text-on-error-container shrink-0 mt-0.5">error</span>
+<p class="font-body-md text-body-md text-on-error-container leading-relaxed">
+            网络连接中断，独立浏览器组件未能下载完成（已下载部分已保留，可继续下载）
+          </p>
+</div>
+<!-- 操作按钮组 -->
+<div class="flex items-center gap-2.5">
+<button class="h-8 px-3.5 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary active:scale-95 transition-all flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">refresh</span>
+            断点续传重试
+          </button>
+<button class="h-8 px-3.5 rounded-lg bg-surface-container-lowest border border-outline-variant font-label-md text-label-md text-on-surface hover:bg-surface-container-low active:scale-95 transition-all flex items-center gap-1.5" id="copy-log-btn" type="button">
+<span class="material-symbols-outlined text-[15px] text-on-surface-variant">content_copy</span>
+<span id="copy-log-text">复制诊断信息</span>
+</button>
+</div>
+<!-- 底部温和备选提示 -->
+<div class="pt-2.5 border-t border-outline-variant/60 font-body-sm text-body-sm text-on-surface-variant flex items-center gap-1"><span>也可先安装 Chrome / Edge 浏览器，然后</span><button class="font-label-md text-label-md text-primary-container hover:underline shrink-0" type="button">重新检测</button></div>
+</div>
+</div>
+<!-- 右卡：状态三：首次安全信任提示（就绪前确认） -->
+<div class="w-full max-w-[440px] mx-auto bg-surface-container-lowest border border-outline-variant rounded-xl shadow-[0_4px_12px_rgba(15,23,42,0.06)] overflow-hidden">
+<div class="px-4 py-2.5 bg-surface-container-low border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-md text-label-md text-on-surface font-semibold">状态三：首次安全信任提示（就绪前确认）</span>
+<span class="font-mono-sm text-mono-sm px-1.5 py-0.5 rounded bg-primary-fixed text-on-primary-fixed">就绪确认</span>
+</div>
+<div class="space-y-4 p-4">
+<!-- 温和蓝/浅灰安全说明卡 -->
+<div class="p-3.5 rounded-lg bg-surface-container-low border border-outline-variant space-y-1.5">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[18px] text-primary-container">shield</span>
+<h2 class="font-title-md text-title-md text-on-surface">本地运行安全说明</h2>
+</div>
+<p class="font-body-md text-body-md text-on-surface-variant leading-relaxed pl-6">工作流脚本将在本机直接运行，请仅运行您创建或信任的工作流与技能。</p>
+</div>
+<!-- 勾选框 -->
+<label class="flex items-center gap-2.5 cursor-pointer select-none">
+<input checked="" class="w-4 h-4 rounded border-outline-variant text-primary-container focus:ring-primary-container/20" id="trust-checkbox" type="checkbox"/>
+<span class="font-body-md text-body-md text-on-surface">我已了解，仅运行可信工作流与技能</span>
+</label>
+<!-- 主按钮 -->
+<div class="pt-1">
+<button class="w-full h-9 rounded-lg bg-primary-container text-on-primary font-label-md text-label-md hover:bg-primary active:scale-[0.99] transition-all" id="start-btn" type="button">
+            知道了，开始使用
+          </button>
+</div>
+</div>
+</div>
+</section>
+<script>
+    // 精简日志区折叠交互
+    const logToggleBtn = document.getElementById('log-toggle-btn');
+    const logContent = document.getElementById('log-content');
+    const logToggleIcon = document.getElementById('log-toggle-icon');
+
+    logToggleBtn.addEventListener('click', () => {
+      const isHidden = logContent.classList.toggle('hidden');
+      logToggleIcon.style.transform = isHidden ? 'rotate(180deg)' : 'rotate(0deg)';
+    });
+
+    // 复制诊断日志交互
+    const copyLogBtn = document.getElementById('copy-log-btn');
+    const copyLogText = document.getElementById('copy-log-text');
+
+    copyLogBtn.addEventListener('click', () => {
+      copyLogText.textContent = '已复制';
+      setTimeout(() => {
+        copyLogText.textContent = '复制诊断日志';
+      }, 1500);
+    });
+
+    // 安全信任勾选框联动按钮状态
+    const trustCheckbox = document.getElementById('trust-checkbox');
+    const startBtn = document.getElementById('start-btn');
+
+    trustCheckbox.addEventListener('change', () => {
+      if (trustCheckbox.checked) {
+        startBtn.disabled = false;
+        startBtn.classList.remove('opacity-50', 'cursor-not-allowed');
+      } else {
+        startBtn.disabled = true;
+        startBtn.classList.add('opacity-50', 'cursor-not-allowed');
+      }
+    });
+  </script>
+</body></html>

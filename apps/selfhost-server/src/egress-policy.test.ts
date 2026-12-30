@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { Hono } from 'hono';
 import type { NodeExecutionContext, ProxyRuleView, StepNode } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
+import { filterLocalEgressRelayRules } from './deps.js';
 import { resolveProxyPolicy } from './executors.js';
+import { registerProxyRoutes } from './proxy-routes.js';
 
 /**
  * Issue #57 R4 P0-5 / P1-8: the frozen proxy policy carried by the Browser MCP token.
@@ -217,5 +220,204 @@ describe('resolveProxyPolicy (R4 P0-5 / P1-8)', () => {
     await expect(resolveProxyPolicy(badRules.deps, badRules.context)).rejects.toThrow(
       /读取代理与反爬配置失败.*fail-closed/u,
     );
+  });
+});
+
+
+describe('localEgressOnly proxy write guardrails (Issue #184)', () => {
+  function proxyHarness(
+    localEgressOnly: boolean | undefined,
+    existingRules: unknown[] = [],
+  ) {
+    const calls = {
+      settings: [] as unknown[],
+      rules: [] as unknown[],
+    };
+    const store = {
+      async getGlobalSettings() {
+        return { workspaceId: 'ws-1', defaultEgress: { kind: 'direct' } };
+      },
+      async listNodes() {
+        return [];
+      },
+      async listPools() {
+        return [];
+      },
+      async listRules() {
+        return existingRules;
+      },
+      async listTrust() {
+        return [];
+      },
+      async putGlobalSettings(_workspaceId: string, input: unknown) {
+        calls.settings.push(input);
+        return { workspaceId: 'ws-1', ...(input as Record<string, unknown>) };
+      },
+      async replaceRules(_workspaceId: string, rules: unknown) {
+        calls.rules.push(rules);
+        return rules;
+      },
+    };
+    const deps = {
+      config: {
+        workspaceId: 'ws-1',
+        actorId: 'operator',
+        modules: { browser: { adapter: localEgressOnly === false ? 'container' : 'local' } },
+      },
+      auth: {
+        verifyRequest: async () => ({ actorId: 'operator', workspaceId: 'ws-1', role: 'operator' }),
+      },
+      proxy: store,
+      ...(localEgressOnly === undefined ? {} : { localEgressOnly }),
+    } as unknown as Dependencies;
+    const api = new Hono();
+    registerProxyRoutes(api, deps, localEgressOnly === undefined ? {} : { localEgressOnly });
+    return { api, calls };
+  }
+
+  async function putJson(api: Hono, path: string, body: unknown): Promise<Response> {
+    return await api.request(
+      new Request(`http://127.0.0.1${path}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  it('rejects non-direct default egress writes with 409 egress_unsupported_in_local_mode', async () => {
+    const { api, calls } = proxyHarness(true);
+    const response = await putJson(api, '/proxy/settings', {
+      defaultEgressKind: 'node',
+      defaultEgressTargetId: 'n-1',
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: '桌面端暂未支持容器隧道转发，请保持本机直连',
+      code: 'egress_unsupported_in_local_mode',
+    });
+    expect(calls.settings).toEqual([]);
+  });
+
+  it('still allows pure direct settings writes', async () => {
+    const { api, calls } = proxyHarness(true);
+    const response = await putJson(api, '/proxy/settings', {
+      defaultEgressKind: 'direct',
+      headfulModeAck: true,
+    });
+    expect(response.status).toBe(200);
+    expect(calls.settings).toHaveLength(1);
+  });
+
+  it('rejects enabled non-direct rules and allows direct/disabled rules for cleanup', async () => {
+    const { api, calls } = proxyHarness(true);
+    const rejected = await putJson(api, '/proxy/rules', {
+      rules: [
+        { scope: 'domain', pattern: 'a.test', targetKind: 'node', targetId: 'n-1', enabled: true },
+      ],
+    });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toEqual({
+      error: '桌面端暂未支持按站点隧道转发，请保持本机直连',
+      code: 'egress_unsupported_in_local_mode',
+    });
+    expect(calls.rules).toEqual([]);
+
+    const allowed = await putJson(api, '/proxy/rules', {
+      rules: [
+        { scope: 'domain', pattern: 'a.test', targetKind: 'direct', targetId: null, enabled: true },
+        { scope: 'domain', pattern: 'b.test', targetKind: 'node', targetId: 'n-1', enabled: false },
+      ],
+    });
+    expect(allowed.status).toBe(200);
+    expect(calls.rules).toHaveLength(1);
+  });
+
+  it('allows deleting a legacy offending rule and preserving an unchanged one', async () => {
+    const legacy = {
+      id: 'legacy-node',
+      scope: 'domain',
+      pattern: 'old.test',
+      targetKind: 'node',
+      targetId: 'n-1',
+      enabled: true,
+    };
+    const { api, calls } = proxyHarness(true, [legacy]);
+    const deleteResponse = await putJson(api, '/proxy/rules', {
+      rules: [
+        { scope: 'domain', pattern: 'direct.test', targetKind: 'direct', targetId: null, enabled: true },
+      ],
+    });
+    expect(deleteResponse.status).toBe(200);
+    expect(calls.rules).toHaveLength(1);
+
+    const preserveResponse = await putJson(api, '/proxy/rules', { rules: [legacy] });
+    expect(preserveResponse.status).toBe(200);
+    expect(calls.rules).toHaveLength(2);
+  });
+
+  it('allows disabling a legacy offending rule but rejects re-enabling or retargeting it', async () => {
+    const legacy = {
+      id: 'legacy-node',
+      scope: 'domain',
+      pattern: 'old.test',
+      targetKind: 'node',
+      targetId: 'n-1',
+      enabled: true,
+    };
+    const disabled = { ...legacy, enabled: false };
+    const { api, calls } = proxyHarness(true, [legacy]);
+    const disableResponse = await putJson(api, '/proxy/rules', { rules: [disabled] });
+    expect(disableResponse.status).toBe(200);
+    expect(calls.rules).toHaveLength(1);
+
+    const retarget = await putJson(api, '/proxy/rules', {
+      rules: [{ ...legacy, targetId: 'n-2' }],
+    });
+    expect(retarget.status).toBe(409);
+    expect(await retarget.json()).toMatchObject({
+      code: 'egress_unsupported_in_local_mode',
+    });
+
+    const disabledHarness = proxyHarness(true, [disabled]);
+    const reenable = await putJson(disabledHarness.api, '/proxy/rules', {
+      rules: [legacy],
+    });
+    expect(reenable.status).toBe(409);
+    expect(disabledHarness.calls.rules).toEqual([]);
+  });
+
+  it('keeps non-direct writes allowed when localEgressOnly is false', async () => {
+    const { api, calls } = proxyHarness(false);
+    const response = await putJson(api, '/proxy/settings', {
+      defaultEgressKind: 'pool',
+      defaultEgressTargetId: 'p-1',
+    });
+    expect(response.status).toBe(200);
+    expect(calls.settings).toHaveLength(1);
+  });
+
+  it('overview carries localEgressOnly boolean', async () => {
+    const local = proxyHarness(true);
+    const localResponse = await local.api.request(new Request('http://127.0.0.1/proxy/overview'));
+    expect(localResponse.status).toBe(200);
+    expect(((await localResponse.json()) as { localEgressOnly: boolean }).localEgressOnly).toBe(true);
+
+    const remote = proxyHarness(false);
+    const remoteResponse = await remote.api.request(new Request('http://127.0.0.1/proxy/overview'));
+    expect(((await remoteResponse.json()) as { localEgressOnly: boolean }).localEgressOnly).toBe(false);
+  });
+
+  it('filters disabled and direct rules out of the local egress relay guardrail', () => {
+    const rules = [
+      rule({ id: 'disabled-node', enabled: false, targetKind: 'node', targetId: 'n-1' }),
+      rule({ id: 'direct-default', enabled: true, targetKind: 'direct', targetId: null }),
+      rule({ id: 'enabled-node', enabled: true, targetKind: 'node', targetId: 'n-1' }),
+      rule({ id: 'enabled-pool', enabled: true, targetKind: 'pool', targetId: 'p-1' }),
+    ];
+    expect(filterLocalEgressRelayRules(rules).map((entry) => entry.id)).toEqual([
+      'enabled-node',
+      'enabled-pool',
+    ]);
   });
 });

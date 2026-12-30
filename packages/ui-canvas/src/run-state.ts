@@ -1,5 +1,6 @@
 import type {
   ArtifactEnvelope,
+  BrowserWindowLifecycleState,
   CanvasStreamEvent,
   GraphIR,
   RunNodeState,
@@ -76,6 +77,23 @@ export interface NodeCheckpoint {
   deadlineAtMs?: number;
 }
 
+/**
+ * One desktop browser window's projected state (Issue #183).
+ *
+ * Mirrors the `browser_window_state` event payload keyed by `sessionId` so multiple browser
+ * sessions on one step stay isolated. Deliberately carries no checkpoint/approval fields.
+ */
+export interface ProjectedBrowserWindowState {
+  sessionId: string;
+  state: BrowserWindowLifecycleState;
+  available: boolean;
+  visible: boolean;
+  platform?: string;
+  reason?: string;
+  frameStalled?: boolean;
+  stalledSinceMs?: number;
+}
+
 export interface NodeStream {
   attempt: number;
   text: string;
@@ -110,6 +128,11 @@ export interface NodeStream {
   browserWaitingAhead?: number;
   /** Per-item browser queue state, keyed by itemKey, isolated from the parent stream. */
   itemBrowserQueue?: Record<string, { waiting: boolean; waitingAhead?: number; attempt?: number }>;
+  /**
+   * Desktop local browser window states keyed by browser `sessionId` (Issue #183).
+   * Read with {@link browserWindowStateForSession}; never mixed into checkpoint state.
+   */
+  browserWindowStateBySession?: Record<string, ProjectedBrowserWindowState>;
 }
 
 export interface NodeRuntime {
@@ -585,11 +608,65 @@ function applyEvent(stream: NodeStream, event: CanvasStreamEvent): NodeStream {
       };
 
     // Issue #183: the desktop local browser window state is an independent per-session
-    // overlay (consumed by the window controller UI), not a checkpoint. The card stream has
-    // no projection for it; only advance the seq so the exhaustive switch stays total.
-    case 'browser_window_state':
-      return { ...stream, lastSeq: event.seq };
+    // overlay (consumed by the window controller UI), not a checkpoint. Project it by
+    // sessionId so multiple sessions never overwrite each other or touch waiting state.
+    case 'browser_window_state': {
+      const projected = readBrowserWindowState(event.payload);
+      if (projected === undefined) return { ...stream, lastSeq: event.seq };
+      return {
+        ...stream,
+        lastSeq: event.seq,
+        browserWindowStateBySession: {
+          ...stream.browserWindowStateBySession,
+          [projected.sessionId]: projected,
+        },
+      };
+    }
   }
+}
+
+/**
+ * Read a `browser_window_state` event payload into its projected shape.
+ * Returns undefined when the required `sessionId`/`state` are missing or invalid.
+ */
+export function readBrowserWindowState(
+  payload: Record<string, unknown>,
+): ProjectedBrowserWindowState | undefined {
+  const sessionId = readString(payload, ['sessionId']);
+  const rawState = payload['state'];
+  if (sessionId === undefined || typeof rawState !== 'string') return undefined;
+  if (
+    rawState !== 'normal' &&
+    rawState !== 'minimized' &&
+    rawState !== 'hidden' &&
+    rawState !== 'closed' &&
+    rawState !== 'unavailable'
+  ) {
+    return undefined;
+  }
+  const projected: ProjectedBrowserWindowState = {
+    sessionId,
+    state: rawState,
+    available: payload['available'] === true,
+    visible: payload['visible'] === true,
+  };
+  const platform = readString(payload, ['platform']);
+  const reason = readString(payload, ['reason']);
+  if (platform !== undefined) projected.platform = platform;
+  if (reason !== undefined) projected.reason = reason;
+  if (typeof payload['frameStalled'] === 'boolean') projected.frameStalled = payload['frameStalled'];
+  if (typeof payload['stalledSinceMs'] === 'number' && Number.isFinite(payload['stalledSinceMs'])) {
+    projected.stalledSinceMs = payload['stalledSinceMs'];
+  }
+  return projected;
+}
+
+/** Read one session's projected browser window state from a node stream. */
+export function browserWindowStateForSession(
+  stream: NodeStream | undefined,
+  sessionId: string,
+): ProjectedBrowserWindowState | undefined {
+  return stream?.browserWindowStateBySession?.[sessionId];
 }
 
 /** Read the checkpoint payload into the card-facing shape, dropping unknown fields. */

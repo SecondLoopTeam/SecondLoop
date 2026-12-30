@@ -434,4 +434,30 @@ describe('desktop control plane integration', () => {
       else await deps.close();
     }
   });
+  it('does not expose /api/desktop on a non-loopback server', async () => {
+    const dataDir = tempDir('desktop-nonloopback-');
+    const webRoot = join(dataDir, 'web');
+    mkdirSync(webRoot, { recursive: true });
+    writeFileSync(join(webRoot, 'index.html'), '<html><body>desktop</body></html>');
+    const config: ServerConfig = await createDesktopConfig({ dataDir, webRoot, port: 0 });
+    delete config.desktop;
+    config.host = '0.0.0.0';
+    config.port = 0;
+    config.modules = undefined;
+    const deps = await createDependencies(config);
+    let started: Awaited<ReturnType<typeof startControlPlaneServer>> | undefined;
+    try {
+      started = await startControlPlaneServer({ config, deps });
+      expect(started.port).toBeGreaterThan(0);
+      const response = await rawHttp(started.port, '/api/desktop/browser/status', {
+        headers: { Host: `127.0.0.1:${String(started.port)}` },
+      });
+      expect(response.status).toBe(404);
+      expect(JSON.parse(response.body)).toEqual({ error: 'not_found' });
+    } finally {
+      if (started !== undefined) await started.close();
+      else await deps.close();
+    }
+  });
+
 });

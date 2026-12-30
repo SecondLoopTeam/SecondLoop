@@ -113,3 +113,107 @@ export interface DesktopBridgePort {
 }
 
 export type IDesktopBridge = DesktopBridgePort;
+
+/** Runtime facts about the desktop shell, surfaced for support and the management drawer. */
+export interface DesktopSystemInfo {
+  platform: string;
+  arch: string;
+  osLabel: string;
+  appVersion: string;
+  electronVersion: string;
+  nodeVersion: string;
+  userDataDir: string;
+  controlPlaneUrl: string;
+  isPackaged: boolean;
+}
+
+export type DesktopUpdateCheckStatus =
+  | 'idle'
+  | 'unconfigured'
+  | 'up-to-date'
+  | 'available'
+  | 'error';
+
+/** Result of one update check; `checkedAt` is an ISO-8601 timestamp. */
+export interface DesktopUpdateCheckResult {
+  status: DesktopUpdateCheckStatus;
+  message: string;
+  checkedAt: string;
+  latestVersion?: string;
+}
+
+/** Locally persisted desktop preferences (stored in `desktop-prefs.json`). */
+export interface DesktopPrefs {
+  trustedLocalScriptsAccepted: boolean;
+  trustedAcceptedAt: string | null;
+  autoCheckUpdates: boolean;
+  lastUpdateCheckAt: string | null;
+  lastUpdateStatus: DesktopUpdateCheckStatus | null;
+  lastUpdateMessage: string | null;
+}
+
+/** Outcome of the shell's "导出本地备份" save dialog + archive write. */
+export interface DesktopBackupResult {
+  ok: boolean;
+  cancelled?: boolean;
+  filePath?: string;
+  bytes?: number;
+  includedEntries?: string[];
+  error?: string;
+}
+
+export interface DesktopBrowserInstallLogEntry {
+  ts: string;
+  message: string;
+  level: 'info' | 'warn' | 'error';
+}
+
+/** Live snapshot of the managed Chromium download, streamed over the install SSE channel. */
+export interface DesktopBrowserInstallSnapshot {
+  active: boolean;
+  progress: DesktopDownloadProgress | null;
+  speedBytesPerSec: number | null;
+  etaSeconds: number | null;
+  mirrorLabel: string | null;
+  logs: DesktopBrowserInstallLogEntry[];
+  resumable: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+/** Local desktop browser availability + managed download state. */
+export interface DesktopBrowserStatus {
+  available: boolean;
+  channel: 'chrome' | 'msedge' | 'cft' | null;
+  source: string;
+  version: string | null;
+  detectedVersion: string | null;
+  minSupportedVersion: number;
+  executablePath: string | null;
+  code: string | null;
+  reason: string | null;
+  canDownloadCfT: boolean;
+  managedInstalled: boolean;
+  managedExecutablePath: string | null;
+  managedVersion: string | null;
+  cacheBytes: number;
+  downloadDirBytes: number;
+  install: DesktopBrowserInstallSnapshot;
+}
+
+/**
+ * Narrow IPC surface exposed by Electron's preload bridge to the desktop management drawer.
+ * Kept free of Electron/Node types so renderer and control-plane code can depend on it.
+ */
+export interface DesktopBridgeApi {
+  getSystemInfo(): Promise<DesktopSystemInfo>;
+  openDataDir(): Promise<{ ok: boolean; error?: string }>;
+  copyDiagnostics(extraText?: string): Promise<{ ok: boolean; text?: string; error?: string }>;
+  getPrefs(): Promise<DesktopPrefs>;
+  updatePrefs(
+    patch: Partial<Pick<DesktopPrefs, 'trustedLocalScriptsAccepted' | 'autoCheckUpdates'>>,
+  ): Promise<DesktopPrefs>;
+  exportLocalBackup(): Promise<DesktopBackupResult>;
+  checkForUpdates(): Promise<DesktopUpdateCheckResult>;
+  showMainWindow?(): Promise<void>;
+}

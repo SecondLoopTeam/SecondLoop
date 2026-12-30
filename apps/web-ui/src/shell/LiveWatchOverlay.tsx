@@ -10,14 +10,30 @@ import {
 } from './canvas-floor-layout.js';
 import { JumpToLatestStrip, useAutoFollowScroll } from '../lib/useAutoFollowScroll.js';
 import {
+  describeBrowserWindowActionError,
   issueBrowserLiveViewTicket,
+  postBrowserSessionWindow,
   requestBrowserTakeover,
   submitInterruptionDecision,
   submitOperatorTakeoverDecision,
   trustBrowserDeviceNow,
   type BrowserLoginSession,
+  type BrowserSessionWindowAction,
+  type BrowserSessionWindowActionRequest,
   type BrowserTakeoverResponse,
 } from '../api.js';
+import {
+  BrowserDualModeBar,
+  BrowserDualModeOverlay,
+  resolveBrowserDualModeState,
+  type DualModeWindowState,
+} from '../desktop/BrowserDualModeBar.js';
+import { isDesktopRuntime } from '../desktop/bridge.js';
+import {
+  isRecoverableUserClosedWindow,
+  projectBrowserWindowState,
+} from '../desktop/browser-window-state.js';
+import { useQueuedHandback } from '../desktop/useQueuedHandback.js';
 import {
   CHALLENGE_TAKEOVER,
   displayUrl,
@@ -49,17 +65,39 @@ export interface LiveWatchClient {
   decideTakeover(
     sessionId: string,
     request: { decision: 'continue' | 'stop'; checkpointId?: string; hint?: string },
-  ): Promise<{ ok?: boolean; resolved?: boolean; decision?: string }>;
+  ): Promise<{
+    ok?: boolean;
+    resolved?: boolean;
+    decision?: string;
+    status?: string;
+    queuePosition?: number;
+    waitingAhead?: number;
+  }>;
   /** Issue #57 M5: primary "记住信任态并继续" for a challenge checkpoint. */
   trustNow?: (
     sessionId: string,
     request: { saveTrust: boolean; checkpointId?: string },
-  ) => Promise<{ ok?: boolean; resolved?: boolean; decision?: string; trustSaved?: boolean }>;
+  ) => Promise<{
+    ok?: boolean;
+    resolved?: boolean;
+    decision?: string;
+    trustSaved?: boolean;
+    status?: string;
+    queuePosition?: number;
+    waitingAhead?: number;
+  }>;
   /** Issue #57 M5: secondary "仅本次继续" (no device trust saved). */
   challengeOnce?: (
     sessionId: string,
     request: { checkpointId?: string },
-  ) => Promise<{ ok?: boolean; resolved?: boolean; decision?: string }>;
+  ) => Promise<{
+    ok?: boolean;
+    resolved?: boolean;
+    decision?: string;
+    status?: string;
+    queuePosition?: number;
+    waitingAhead?: number;
+  }>;
   /** Issue #57 M5: "放弃等待" — stop the parked challenge. */
   challengeStop?: (
     sessionId: string,
@@ -121,6 +159,15 @@ export interface LiveWatchOverlayProps {
   /** Live checkpoint kind for this session, so a parked operator_takeover flips to interactive. */
   checkpointKind?: string;
   checkpointId?: string;
+  /** Desktop local window projection forwarded by App via browserWindowStateForSession. */
+  windowState?: DualModeWindowState | null;
+  queued?: boolean;
+  queuePosition?: number | null;
+  /** P1-12: notify the shell to keep this overlay mounted / suppressed while queued. */
+  onHandbackQueued?(sessionId: string, queuePosition: number): void;
+  onHandbackSettled?(sessionId: string): void;
+  /** Optional override for tests; defaults to preload bridge presence (P1-9). */
+  desktopEnabled?: boolean;
   /**
    * A transient click-location highlight (Issue #26). When this changes, the overlay forwards
    * it into the same-origin live-view iframe, which paints a short-lived ring on the frame.
@@ -152,6 +199,50 @@ export interface LiveWatchOverlayProps {
 
 export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   const client = props.client ?? defaultLiveWatchClient;
+  const desktopEnabled = props.desktopEnabled ?? isDesktopRuntime();
+  const interactiveCheckpoint =
+    props.checkpointKind === 'operator_takeover' || props.checkpointKind === 'challenge';
+  const humanCheckpoint =
+    interactiveCheckpoint || props.checkpointKind === 'browser_login';
+  const windowStateMatchesSession =
+    props.windowState === undefined ||
+    props.windowState === null ||
+    props.windowState.sessionId === props.sessionId;
+  const lastMatchedWindowRef = useRef<{
+    sessionId: string;
+    windowState: DualModeWindowState | null;
+    queued: boolean;
+    queuePosition: number | null;
+  } | null>(null);
+  if (lastMatchedWindowRef.current === null || lastMatchedWindowRef.current.sessionId !== props.sessionId) {
+    lastMatchedWindowRef.current = {
+      sessionId: props.sessionId,
+      windowState:
+        windowStateMatchesSession && props.windowState !== undefined && props.windowState !== null
+          ? (props.windowState as DualModeWindowState)
+          : null,
+      queued: windowStateMatchesSession && props.queued === true,
+      queuePosition:
+        windowStateMatchesSession && typeof props.queuePosition === 'number'
+          ? props.queuePosition
+          : null,
+    };
+  } else if (windowStateMatchesSession) {
+    lastMatchedWindowRef.current = {
+      sessionId: props.sessionId,
+      windowState:
+        props.windowState !== undefined && props.windowState !== null
+          ? (props.windowState as DualModeWindowState)
+          : null,
+      queued: props.queued === true,
+      queuePosition: typeof props.queuePosition === 'number' ? props.queuePosition : null,
+    };
+  }
+  const matchedWindowState = lastMatchedWindowRef.current.windowState;
+  const propsQueued = lastMatchedWindowRef.current.queued;
+  const propsQueuePosition = lastMatchedWindowRef.current.queuePosition;
+  const liveWindowQueued = matchedWindowState?.queued === true;
+  const liveWindowQueuePosition = matchedWindowState?.queuePosition ?? null;
   const [phase, setPhase] = useState<LiveWatchPhase>('connecting');
   const [embedUrl, setEmbedUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -169,16 +260,107 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   const [connection, setConnection] = useState<'connecting' | 'connected' | 'disconnected'>(
     'connecting',
   );
+  const [windowOverride, setWindowOverride] = useState<DualModeWindowState | null | undefined>(
+    undefined,
+  );
+  const [windowActionBusy, setWindowActionBusy] = useState(false);
+  const [windowActionError, setWindowActionError] = useState<string | null>(null);
+  const [continueEmbedded, setContinueEmbedded] = useState(false);
+  const [handbackQueue, setHandbackQueue] = useState<{
+    sessionId: string;
+    queuePosition: number;
+  } | null>(null);
+  const handbackQueueRef = useRef(handbackQueue);
+  handbackQueueRef.current = handbackQueue;
+  const propsSessionIdRef = useRef(props.sessionId);
+  propsSessionIdRef.current = props.sessionId;
+  const onHandbackSettledRef = useRef(props.onHandbackSettled);
+  onHandbackSettledRef.current = props.onHandbackSettled;
+  const unmountedRef = useRef(false);
+  const windowGenRef = useRef(0);
+  const ticketGenRef = useRef(0);
+  const actionLockRef = useRef(false);
+  const decisionLockRef = useRef(false);
+  const liveWindowSignature =
+    matchedWindowState === null
+      ? ''
+      : [
+          matchedWindowState.sessionId,
+          matchedWindowState.state,
+          String(matchedWindowState.available),
+          String(matchedWindowState.visible),
+          matchedWindowState.reason ?? '',
+          String(matchedWindowState.frameStalled === true),
+          String(matchedWindowState.stalledSinceMs ?? ''),
+        ].join(':');
+  const liveWindowSignatureRef = useRef(liveWindowSignature);
+  const liveWindowVersionRef = useRef(0);
+  if (liveWindowSignatureRef.current !== liveWindowSignature) {
+    liveWindowSignatureRef.current = liveWindowSignature;
+    liveWindowVersionRef.current += 1;
+  }
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      actionLockRef.current = false;
+      decisionLockRef.current = false;
+      const queue = handbackQueueRef.current;
+      if (queue !== null) {
+        handbackQueueRef.current = null;
+        onHandbackSettledRef.current?.(queue.sessionId);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setWindowOverride(undefined);
+    setContinueEmbedded(false);
+    setWindowActionError(null);
+  }, [
+    props.sessionId,
+    matchedWindowState?.sessionId,
+    matchedWindowState?.state,
+    matchedWindowState?.reason,
+    matchedWindowState?.visible,
+    matchedWindowState?.available,
+    matchedWindowState?.frameStalled,
+    matchedWindowState?.stalledSinceMs,
+  ]);
+
+  useEffect(() => {
+    const queue = handbackQueueRef.current;
+    if (queue !== null && queue.sessionId !== props.sessionId) {
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+      onHandbackSettledRef.current?.(queue.sessionId);
+      return;
+    }
+    if (queue !== null) {
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+    }
+  }, [props.sessionId]);
 
   const openTicket = useCallback(
     async (readOnly: boolean, nextPhase: LiveWatchPhase): Promise<void> => {
+      const sessionId = props.sessionId;
+      const generation = ticketGenRef.current + 1;
+      ticketGenRef.current = generation;
+      const isCurrent = (): boolean =>
+        !unmountedRef.current &&
+        generation === ticketGenRef.current &&
+        propsSessionIdRef.current === sessionId;
       setError(null);
       setConnection('connecting');
       try {
-        const ticket = await client.issueTicket(props.sessionId, readOnly);
+        const ticket = await client.issueTicket(sessionId, readOnly);
+        if (!isCurrent()) return;
         setEmbedUrl(ticket.embedUrl);
         setPhase(nextPhase);
       } catch (cause) {
+        if (!isCurrent()) return;
         setError(cause instanceof Error ? cause.message : String(cause));
         setPhase(nextPhase);
       }
@@ -187,18 +369,45 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   );
 
   const startedRef = useRef(false);
+  const upgradedRef = useRef(false);
+  const autoShownRef = useRef(false);
+  const previousSessionIdRef = useRef(props.sessionId);
   useEffect(() => {
+    const sessionChanged = previousSessionIdRef.current !== props.sessionId;
+    if (sessionChanged) {
+      previousSessionIdRef.current = props.sessionId;
+      // Real session switch: invalidate all in-flight ticket/window work and reset per-session
+      // view state. (StrictMode's simulated cleanup/remount keeps the same sessionId, so it
+      // does not bump these generations and the first ticket promise still lands — P1-02 R2.)
+      ticketGenRef.current += 1;
+      windowGenRef.current += 1;
+      actionLockRef.current = false;
+      decisionLockRef.current = false;
+      upgradedRef.current = false;
+      autoShownRef.current = false;
+      startedRef.current = false;
+      setEmbedUrl(null);
+      setPhase('connecting');
+      setConnection('connecting');
+      setError(null);
+      setEnded(false);
+      setWindowOverride(undefined);
+      setContinueEmbedded(false);
+      setWindowActionError(null);
+    }
     // A step that is already over must not mint a ticket for a released session (that request
     // can only 404). `stepEnded` flips this on; `ended` can also arrive before the first ticket.
-    if (props.stepEnded === true || ended) return;
+    if (props.stepEnded === true) return;
+    if (!sessionChanged && ended) return;
     if (startedRef.current) return;
     startedRef.current = true;
     // Issue #57 M5 P0-2: a `challenge` needs an INTERACTIVE ticket (readOnly:false) so the
     // operator can drag the slider in the canvas; only a plain running step is read-only.
-    const interactiveCheckpoint =
-      props.checkpointKind === 'operator_takeover' || props.checkpointKind === 'challenge';
-    void openTicket(!interactiveCheckpoint, interactiveCheckpoint ? 'interactive' : 'readonly');
-  }, [openTicket, props.checkpointKind, props.stepEnded, ended]);
+    void openTicket(
+      !interactiveCheckpoint,
+      interactiveCheckpoint ? 'interactive' : 'readonly',
+    );
+  }, [interactiveCheckpoint, openTicket, props.checkpointKind, props.sessionId, props.stepEnded, ended]);
 
   // Issue #26: forward a transient click-location highlight into the same-origin embed page.
   // The embed page validates `event.origin === location.origin` on its side too; here we only
@@ -249,7 +458,6 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   // A takeover requested while the AI was mid-action parks only when the gateway reaches the
   // tool boundary; the resulting `operator_takeover` checkpoint is what upgrades this panel.
   // It also covers opening the panel right as a takeover checkpoint lands (readonly → interactive).
-  const upgradedRef = useRef(false);
   useEffect(() => {
     // Nothing to upgrade once the step is over.
     if (props.stepEnded === true || ended) return;
@@ -271,10 +479,14 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   }, [openTicket, props.checkpointKind]);
 
   const startTakeover = useCallback(async () => {
+    if (decisionLockRef.current) return;
+    decisionLockRef.current = true;
+    const sessionId = props.sessionId;
     setBusy(true);
     setError(null);
     try {
-      const response = await client.requestTakeover(props.sessionId);
+      const response = await client.requestTakeover(sessionId);
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       if (response.status === 'paused' && response.embedUrl !== undefined) {
         setEmbedUrl(response.embedUrl);
         setPhase('interactive');
@@ -282,9 +494,11 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
         setPhase('pausing');
       }
     } catch (cause) {
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
+      decisionLockRef.current = false;
+      if (!unmountedRef.current) setBusy(false);
     }
   }, [client, props.sessionId]);
 
@@ -296,81 +510,316 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
     void startTakeover();
   }, [props.checkpointKind, props.onOpenLogin, startTakeover]);
 
+  const runWindowAction = useCallback(
+    async (
+      action: BrowserSessionWindowAction,
+      options: { focus?: boolean; silent?: boolean } = {},
+    ): Promise<void> => {
+      if (!desktopEnabled || typeof postBrowserSessionWindow !== 'function') {
+        if (options.silent !== true) {
+          setWindowActionError('当前环境暂不支持独立浏览器窗口操作。');
+        }
+        return;
+      }
+      const sessionId = props.sessionId;
+      if (options.silent !== true) {
+        if (actionLockRef.current) return;
+        setWindowActionBusy(true);
+        setWindowActionError(null);
+      }
+      actionLockRef.current = true;
+      const liveVersionAtStart = liveWindowVersionRef.current;
+      const generation = windowGenRef.current + 1;
+      windowGenRef.current = generation;
+      const isCurrent = (): boolean =>
+        !unmountedRef.current &&
+        generation === windowGenRef.current &&
+        propsSessionIdRef.current === sessionId;
+      const readOnlyMode = !interactiveCheckpoint;
+      try {
+        // P1-11: read-only watch never steals focus and always sends focus:false, avoiding
+        // 409 not_parked from the server's interactive gate; interactive checkpoints allow focus.
+        let request: BrowserSessionWindowActionRequest = { action };
+        if (action === 'show' || action === 'reopen') {
+          if (readOnlyMode) request = { action, focus: false };
+          else if (options.focus !== undefined) request = { action, focus: options.focus };
+        }
+        const response = await postBrowserSessionWindow(sessionId, request);
+        if (!isCurrent()) return;
+        if (response?.window !== undefined) {
+          // A newer SSE window state overrides a late action response (P1-10/P1-13).
+          if (liveWindowVersionRef.current === liveVersionAtStart) {
+            setWindowOverride(projectBrowserWindowState(sessionId, response.window));
+          }
+          setContinueEmbedded(false);
+        }
+        if (action === 'reopen') {
+          // P1-10: a successful reopen clears the terminal/closed view and refreshes the
+          // single-use ticket/embedUrl so the iframe rebinds to the live session.
+          setEnded(false);
+          setConnection('connecting');
+          setError(null);
+          if (response?.ticket?.embedUrl !== undefined) {
+            setEmbedUrl(response.ticket.embedUrl);
+          } else {
+            try {
+              const ticket = await client.issueTicket(sessionId, readOnlyMode);
+              if (!isCurrent()) return;
+              setEmbedUrl(ticket.embedUrl);
+              setPhase(interactiveCheckpoint ? 'interactive' : 'readonly');
+            } catch (cause) {
+              if (!isCurrent()) return;
+              setError(cause instanceof Error ? cause.message : String(cause));
+            }
+          }
+        }
+      } catch (cause) {
+        if (!isCurrent()) return;
+        if (options.silent !== true) {
+          setWindowActionError(describeBrowserWindowActionError(cause));
+        }
+      } finally {
+        if (!unmountedRef.current && generation === windowGenRef.current) {
+          actionLockRef.current = false;
+          if (options.silent !== true) setWindowActionBusy(false);
+        }
+      }
+    },
+    [client, desktopEnabled, interactiveCheckpoint, props.sessionId],
+  );
+
+  useEffect(() => {
+    // P1-03 (R2): plain read-only observation must NEVER auto-show the native window at mount.
+    // Only a genuinely parked human checkpoint (operator takeover / challenge) brings it forward
+    // once; a read-only pop-out is an explicit operator click with focus:false.
+    if (!desktopEnabled || !interactiveCheckpoint || typeof postBrowserSessionWindow !== 'function') {
+      return;
+    }
+    if (props.stepEnded === true || ended || autoShownRef.current) return;
+    autoShownRef.current = true;
+    void runWindowAction('show', { focus: true, silent: true });
+  }, [desktopEnabled, interactiveCheckpoint, props.stepEnded, ended, runWindowAction]);
+
+  type QueueCapableResult = {
+    status?: string;
+    queuePosition?: number;
+    waitingAhead?: number;
+  };
+
+  const handleQueuedResult = useCallback(
+    (result: QueueCapableResult | null | undefined, sessionId: string): boolean => {
+      if (result === null || result === undefined) return false;
+      if (result.status !== 'queued' && typeof result.queuePosition !== 'number') return false;
+      const queuePosition =
+        typeof result.queuePosition === 'number' && result.queuePosition > 0
+          ? result.queuePosition
+          : Math.max(0, result.waitingAhead ?? 0) + 1;
+      const next = { sessionId, queuePosition };
+      handbackQueueRef.current = next;
+      setHandbackQueue(next);
+      props.onHandbackQueued?.(sessionId, queuePosition);
+      return true;
+    },
+    [props],
+  );
+
   const decide = useCallback(
     async (decision: 'continue' | 'stop') => {
+      if (decisionLockRef.current) return;
+      decisionLockRef.current = true;
+      const sessionId = props.sessionId;
       setBusy(true);
       setError(null);
       try {
         const trimmed = hint.trim();
-        await client.decideTakeover(props.sessionId, {
+        const result = await client.decideTakeover(sessionId, {
           decision,
           ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
           ...(decision === 'continue' && trimmed !== '' ? { hint: trimmed } : {}),
         });
+        if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
+        if (handleQueuedResult(result, sessionId)) return;
         props.onClose();
       } catch (cause) {
+        if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
         setError(cause instanceof Error ? cause.message : String(cause));
-        setBusy(false);
+      } finally {
+        decisionLockRef.current = false;
+        if (!unmountedRef.current) setBusy(false);
       }
     },
-    [client, hint, props],
+    [client, handleQueuedResult, hint, props],
   );
 
   // Issue #57 M5: the two continue paths of a `challenge` checkpoint.
   const confirmTrust = useCallback(async () => {
+    if (decisionLockRef.current) return;
+    decisionLockRef.current = true;
+    const sessionId = props.sessionId;
     setBusy(true);
     setError(null);
     try {
       const call = client.trustNow;
       if (call === undefined) throw new Error('当前环境不支持保存设备信任态');
-      await call(props.sessionId, {
+      const result = await call(sessionId, {
         saveTrust: true,
         ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
       });
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
+      if (handleQueuedResult(result, sessionId)) return;
       props.onClose();
     } catch (cause) {
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       setError(cause instanceof Error ? cause.message : String(cause));
-      setBusy(false);
+    } finally {
+      decisionLockRef.current = false;
+      if (!unmountedRef.current) setBusy(false);
     }
-  }, [client, props]);
+  }, [client, handleQueuedResult, props]);
 
   const continueOnce = useCallback(async () => {
+    if (decisionLockRef.current) return;
+    decisionLockRef.current = true;
+    const sessionId = props.sessionId;
     setBusy(true);
     setError(null);
     try {
       const call = client.challengeOnce;
       if (call === undefined) throw new Error('当前环境不支持仅本次继续');
-      await call(props.sessionId, {
+      const result = await call(sessionId, {
         ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
       });
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
+      if (handleQueuedResult(result, sessionId)) return;
       props.onClose();
     } catch (cause) {
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       setError(cause instanceof Error ? cause.message : String(cause));
-      setBusy(false);
+    } finally {
+      decisionLockRef.current = false;
+      if (!unmountedRef.current) setBusy(false);
     }
-  }, [client, props]);
+  }, [client, handleQueuedResult, props]);
 
   const abandonChallenge = useCallback(async () => {
+    if (decisionLockRef.current) return;
+    decisionLockRef.current = true;
+    const sessionId = props.sessionId;
     setBusy(true);
     setError(null);
     try {
       const call = client.challengeStop;
-      await call?.(props.sessionId, {
+      await call?.(sessionId, {
         ...(props.checkpointId === undefined ? {} : { checkpointId: props.checkpointId }),
       });
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       props.onClose();
     } catch (cause) {
+      if (unmountedRef.current || propsSessionIdRef.current !== sessionId) return;
       setError(cause instanceof Error ? cause.message : String(cause));
-      setBusy(false);
+    } finally {
+      decisionLockRef.current = false;
+      if (!unmountedRef.current) setBusy(false);
     }
   }, [client, props]);
 
-  const finished = props.stepEnded === true || ended;
+  const effectiveWindowState =
+    windowOverride === undefined ? matchedWindowState : windowOverride;
+  // P1-10: a user-closed window is recoverable and must win over the terminal `ended` page
+  // produced by the embed socket closing; `stepEnded` remains the terminal authority.
+  const windowUserClosed = desktopEnabled && isRecoverableUserClosedWindow(effectiveWindowState);
+  const finished = props.stepEnded === true || (ended && !windowUserClosed);
   const pill = finished
     ? { text: '已结束', cls: 'bg-surface-sunken text-text-secondary', dot: 'bg-text-muted' }
     : liveWatchPhasePill(phase);
   const interactive = phase === 'interactive' && !finished;
   const challenge = isChallengeCheckpoint(props.checkpointKind) && !finished;
+  const activeQueue =
+    handbackQueue !== null && handbackQueue.sessionId === props.sessionId
+      ? handbackQueue
+      : null;
+  const dualInputQueued = activeQueue === null ? propsQueued || liveWindowQueued : false;
+  const dualQueuePosition =
+    activeQueue?.queuePosition ?? propsQueuePosition ?? liveWindowQueuePosition;
+  const dualState = resolveBrowserDualModeState({
+    windowState: desktopEnabled ? effectiveWindowState : null,
+    queued: desktopEnabled ? dualInputQueued : false,
+    queuePosition: dualQueuePosition,
+    continueEmbedded,
+  });
+  const detachedWindow = desktopEnabled && dualState === 'detached';
+  const handleHandBackToAi = useCallback(() => {
+    if (decisionLockRef.current || activeQueue !== null) return;
+    void runWindowAction('hide', { silent: true });
+    if (challenge) {
+      // P1-04 (R2): the generic hand-back in a challenge must NOT persist device trust.
+      // Use challenge_solved_once via the same branch as 「仅本次继续」; the explicit
+      // 「记住信任态继续运行」 button remains the only trust-now path.
+      void continueOnce();
+      return;
+    }
+    if (interactive) void decide('continue');
+  }, [
+    activeQueue,
+    challenge,
+    continueOnce,
+    decide,
+    interactive,
+    runWindowAction,
+  ]);
+  const handleContinueEmbedded = useCallback(() => {
+    setContinueEmbedded(true);
+    setEnded(false);
+    setConnection('connecting');
+    setWindowActionError(null);
+  }, []);
+  const cancelHandbackQueue = useCallback(() => {
+    const queue = handbackQueueRef.current;
+    if (queue === null) return;
+    handbackQueueRef.current = null;
+    setHandbackQueue(null);
+    onHandbackSettledRef.current?.(queue.sessionId);
+    props.onClose();
+  }, [props.onClose]);
+  const queueRefreshKey =
+    activeQueue === null
+      ? ''
+      : [
+          propsQueued ? '1' : '0',
+          propsQueuePosition === null ? '' : String(propsQueuePosition),
+          matchedWindowState?.state ?? '',
+          String(matchedWindowState?.available ?? ''),
+          String(matchedWindowState?.visible ?? ''),
+          liveWindowQueued ? '1' : '0',
+          liveWindowQueuePosition === null ? '' : String(liveWindowQueuePosition),
+        ].join(':');
+  useQueuedHandback({
+    queue: activeQueue,
+    sessionId: props.sessionId,
+    refreshKey: queueRefreshKey,
+    onPosition(queue, queuePosition) {
+      setHandbackQueue((current) => {
+        if (
+          current === null ||
+          current.sessionId !== queue.sessionId ||
+          current.queuePosition === queuePosition
+        ) {
+          return current;
+        }
+        const next = { ...current, queuePosition };
+        handbackQueueRef.current = next;
+        return next;
+      });
+    },
+    onSettled(queue) {
+      const current = handbackQueueRef.current;
+      if (current === null || current.sessionId !== queue.sessionId) return;
+      handbackQueueRef.current = null;
+      setHandbackQueue(null);
+      onHandbackSettledRef.current?.(queue.sessionId);
+      props.onClose();
+    },
+  });
   const logEntries = filterNoiseLog(props.log ?? []);
   // Cap2 × Cap4: a deterministic browser_login checkpoint is a detected auth wall; failing
   // that, repeated consecutive failures mean the agent is likely stuck behind an overlay.
@@ -462,6 +911,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
   const panel = expanded
     ? 'flex h-[calc(100vh-2rem)] max-h-[880px] w-full max-w-[1100px] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow'
     : 'flex max-h-[calc(100vh-280px)] flex-col overflow-hidden rounded-2xl border border-border bg-surface modal-shadow';
+  const combinedBusy = busy || windowActionBusy || activeQueue !== null;
 
   return (
     <div
@@ -552,6 +1002,55 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
           </div>
         </header>
 
+        {activeQueue === null ? null : (
+          <div
+            role="status"
+            data-live-watch-handback-queue="true"
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-accent-soft px-3 py-2 text-accent-ink"
+          >
+            <span className="flex min-w-0 items-center gap-2 font-body-sm text-body-sm">
+              <Icon name="progress_activity" size={15} className="shrink-0 animate-spin" />
+              <span className="min-w-0">
+                已保存登录态，正在等待浏览器空闲槽位继续运行…
+              </span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1.5">
+              <span
+                data-live-watch-handback-queue-position="true"
+                className="inline-flex h-6 items-center rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-accent-ink"
+              >
+                当前排队第 {activeQueue.queuePosition} 位
+              </span>
+              <button
+                type="button"
+                data-live-watch-handback-cancel="true"
+                onClick={cancelHandbackQueue}
+                className="h-6 rounded-lg border border-border bg-surface px-2.5 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken"
+              >
+                关闭提示，排队继续
+              </button>
+            </span>
+          </div>
+        )}
+
+        {desktopEnabled && !finished ? (
+          <BrowserDualModeBar
+            windowState={effectiveWindowState}
+            queued={dualInputQueued}
+            queuePosition={dualQueuePosition}
+            continueEmbedded={continueEmbedded}
+            desktopEnabled={desktopEnabled}
+            humanCheckpoint={humanCheckpoint}
+            busy={combinedBusy}
+            error={windowActionError}
+            onPopOutWindow={() => void runWindowAction('show', { focus: interactiveCheckpoint })}
+            onFocusWindow={() => void runWindowAction('show', { focus: interactiveCheckpoint })}
+            onReopenWindow={() => void runWindowAction('reopen')}
+            onContinueEmbedded={handleContinueEmbedded}
+            onHandBackToAi={handleHandBackToAi}
+          />
+        ) : null}
+
         {/* Body: the live frame plus the log; the takeover bar sits above both (Cap2 × Cap4). */}
         <div className="flex min-h-0 flex-1 flex-col bg-surface-sunken/40 p-2">
           {challenge ? (
@@ -576,7 +1075,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={combinedBusy}
                   data-live-watch-challenge-trust="true"
                   onClick={() => void confirmTrust()}
                   className="flex h-8 items-center gap-1 rounded-lg bg-accent-solid px-3 font-label-md text-label-md text-white shadow-sm transition-colors hover:bg-accent-solid-hover disabled:opacity-40"
@@ -585,7 +1084,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={combinedBusy}
                   data-live-watch-challenge-once="true"
                   onClick={() => void continueOnce()}
                   className="flex h-8 items-center rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-primary transition-colors hover:bg-surface-sunken disabled:opacity-40"
@@ -606,7 +1105,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               </span>
               <button
                 type="button"
-                disabled={busy}
+                disabled={combinedBusy}
                 data-live-watch-takeover-bar-action="true"
                 onClick={openLoginOrTakeover}
                 className="flex h-7 shrink-0 items-center gap-1 rounded-lg bg-warning-solid px-2.5 font-label-sm text-label-sm text-white hover:brightness-95 disabled:opacity-40"
@@ -680,7 +1179,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                         {challenge ? (
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={combinedBusy}
                             onClick={() => void abandonChallenge()}
                             data-live-watch-reconnect-abandon="true"
                             className="h-8 rounded-lg border border-white/30 bg-transparent px-3 font-label-md text-label-md text-white/90 hover:bg-white/10 disabled:opacity-40"
@@ -713,6 +1212,22 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
                   />
                 </>
               )}
+              {desktopEnabled && !finished ? (
+                <BrowserDualModeOverlay
+                  windowState={effectiveWindowState}
+                  queued={dualInputQueued}
+                  queuePosition={dualQueuePosition}
+                  continueEmbedded={continueEmbedded}
+                  desktopEnabled={desktopEnabled}
+                  humanCheckpoint={humanCheckpoint}
+                  busy={combinedBusy}
+                  onPopOutWindow={() => void runWindowAction('show', { focus: interactiveCheckpoint })}
+                  onHandBackToAi={handleHandBackToAi}
+                  onFocusWindow={() => void runWindowAction('show', { focus: interactiveCheckpoint })}
+                  onReopenWindow={() => void runWindowAction('reopen')}
+                  onContinueEmbedded={handleContinueEmbedded}
+                />
+              ) : null}
             </div>
             {logVisible ? (
               <aside
@@ -829,7 +1344,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               </span>
               <button
                 type="button"
-                disabled={busy}
+                disabled={combinedBusy}
                 data-live-watch-challenge-abandon="true"
                 onClick={() => void abandonChallenge()}
                 className="flex h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-surface px-3.5 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
@@ -850,21 +1365,23 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={combinedBusy}
                   onClick={() => void decide('stop')}
                   className="h-8 rounded-lg border border-border bg-surface px-3 font-label-md text-label-md text-text-secondary hover:bg-surface-sunken hover:text-text-primary disabled:opacity-40"
                 >
                   停止运行
                 </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void decide('continue')}
-                  className="flex h-8 items-center gap-1 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
-                >
-                  <Icon name="play_arrow" size={15} />
-                  交回 AI 继续
-                </button>
+                {detachedWindow ? null : (
+                  <button
+                    type="button"
+                    disabled={combinedBusy}
+                    onClick={() => void decide('continue')}
+                    className="flex h-8 items-center gap-1 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
+                  >
+                    <Icon name="play_arrow" size={15} />
+                    交回 AI 继续
+                  </button>
+                )}
               </div>
             </>
           ) : (
@@ -875,7 +1392,7 @@ export function LiveWatchOverlay(props: LiveWatchOverlayProps) {
               </span>
               <button
                 type="button"
-                disabled={busy || phase === 'connecting'}
+                disabled={combinedBusy || phase === 'connecting'}
                 onClick={openLoginOrTakeover}
                 className="flex h-8 shrink-0 items-center gap-1 rounded-lg bg-accent-solid px-3.5 font-label-md text-label-md text-white hover:bg-accent-solid-hover disabled:opacity-40"
                 data-live-watch-takeover="true"

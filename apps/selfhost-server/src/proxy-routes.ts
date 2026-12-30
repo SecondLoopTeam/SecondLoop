@@ -148,8 +148,26 @@ function probeResponse(outcome: {
   };
 }
 
-export function registerProxyRoutes(api: Hono, deps: Dependencies): void {
+export interface ProxyRouteOptions {
+  /**
+   * True when the deployment uses the local (host-network) browser adapter. The local browser
+   * cannot honour node/pool tunnels or per-site proxy routing, so writes that request them are
+   * rejected up front instead of failing later at session launch.
+   */
+  localEgressOnly?: boolean;
+}
+
+export function registerProxyRoutes(
+  api: Hono,
+  deps: Dependencies,
+  options: ProxyRouteOptions = {},
+): void {
   const store = (): SelfhostProxyStore | null => deps.proxy ?? null;
+  const adapter = deps.config.modules?.browser?.adapter;
+  const localEgressOnly =
+    options.localEgressOnly ??
+    deps.localEgressOnly ??
+    (deps.config.desktop !== undefined || adapter === 'local');
 
   const requireIdentity = async (context: {
     req: { raw: Request };
@@ -236,7 +254,7 @@ export function registerProxyRoutes(api: Hono, deps: Dependencies): void {
         g.store.listTrust(deps.config.workspaceId),
       ]);
       await recordAudit(g.identity, 'proxy.list', 'overview');
-      return c.json({ settings, nodes, pools, rules, trust });
+      return c.json({ settings, nodes, pools, rules, trust, localEgressOnly });
     } catch (error) {
       return fail(c, error);
     }
@@ -450,6 +468,76 @@ export function registerProxyRoutes(api: Hono, deps: Dependencies): void {
     if (hasGlobal) return c.json({ error: '全局默认出口请用设置接口' }, 400);
     const denied = await requireHuman(c, g.identity, 'proxy.update', 'rules');
     if (denied !== null) return denied;
+    const isLocalModeViolatingRule = (rule: unknown): rule is Record<string, unknown> =>
+      rule !== null &&
+      typeof rule === 'object' &&
+      !Array.isArray(rule) &&
+      (rule as Record<string, unknown>)['enabled'] !== false &&
+      (rule as Record<string, unknown>)['targetKind'] !== 'direct';
+    const violatingIncoming = incoming.filter(isLocalModeViolatingRule);
+    if (localEgressOnly && violatingIncoming.length > 0) {
+      try {
+        const existingRules = await g.store.listRules(deps.config.workspaceId);
+        const existingViolating = existingRules.filter(
+          (rule) => rule.enabled !== false && rule.targetKind !== 'direct',
+        );
+        const consumed = new Set<string>();
+        const ruleIdentity = (rule: {
+          scope?: unknown;
+          pattern?: unknown;
+          targetKind?: unknown;
+          targetId?: unknown;
+        }): string =>
+          JSON.stringify([
+            rule.scope,
+            typeof rule.pattern === 'string' ? rule.pattern.trim() : '',
+            rule.targetKind,
+            typeof rule.targetId === 'string' ? rule.targetId : null,
+          ]);
+        for (const incomingRule of violatingIncoming) {
+          const incomingId =
+            typeof incomingRule['id'] === 'string' && incomingRule['id'] !== ''
+              ? incomingRule['id']
+              : null;
+          const matchIndex =
+            incomingId !== null
+              ? existingViolating.findIndex(
+                  (rule) => rule.id === incomingId && !consumed.has(rule.id),
+                )
+              : existingViolating.findIndex(
+                  (rule) =>
+                    !consumed.has(rule.id) &&
+                    ruleIdentity({
+                      scope: rule.scope,
+                      pattern: rule.pattern,
+                      targetKind: rule.targetKind,
+                      targetId: rule.targetId,
+                    }) === ruleIdentity(incomingRule),
+                );
+          const existing = matchIndex >= 0 ? existingViolating[matchIndex] : undefined;
+          if (
+            existing === undefined ||
+            ruleIdentity({
+              scope: existing.scope,
+              pattern: existing.pattern,
+              targetKind: existing.targetKind,
+              targetId: existing.targetId,
+            }) !== ruleIdentity(incomingRule)
+          ) {
+            return c.json(
+              {
+                error: '桌面端暂未支持按站点隧道转发，请保持本机直连',
+                code: 'egress_unsupported_in_local_mode',
+              },
+              409,
+            );
+          }
+          consumed.add(existing.id);
+        }
+      } catch (error) {
+        return fail(c, error);
+      }
+    }
     try {
       const rules = await g.store.replaceRules(deps.config.workspaceId, incoming);
       await recordAudit(g.identity, 'proxy.update', 'rules');
@@ -481,6 +569,19 @@ export function registerProxyRoutes(api: Hono, deps: Dependencies): void {
     if (!parsed.ok) return c.json({ error: parsed.error }, 400);
     const denied = await requireHuman(c, g.identity, 'proxy.update', 'settings');
     if (denied !== null) return denied;
+    if (
+      localEgressOnly &&
+      parsed.value.defaultEgress !== undefined &&
+      parsed.value.defaultEgress.kind !== 'direct'
+    ) {
+      return c.json(
+        {
+          error: '桌面端暂未支持容器隧道转发，请保持本机直连',
+          code: 'egress_unsupported_in_local_mode',
+        },
+        409,
+      );
+    }
     try {
       const settings = await g.store.putGlobalSettings(deps.config.workspaceId, parsed.value);
       // Apply the effective ceiling immediately: raising it wakes queued sessions, lowering it

@@ -1358,6 +1358,33 @@ describe('R3 10 · challenge hand-back joins the queue and defers the clock', ()
     });
     expect(calls.resumedClocks).toHaveLength(0);
   });
+
+  it('trust-now saveTrust:false (challenge_solved_once) returns queued without persisting trust', async () => {
+    const { deps, calls } = harness({
+      resumeQueue: { queuePosition: 2, waitingAhead: 1 },
+      resumeReady: 'pending',
+      sessionLocation: true,
+    });
+    const routes = createBrowserRoutes(deps);
+    const response = await routes.api.request(
+      req('/sessions/sess-1/trust-now', {
+        method: 'POST',
+        body: { saveTrust: false },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      resolved: true,
+      decision: 'challenge_solved_once',
+      trustSaved: false,
+      status: 'queued',
+      queuePosition: 2,
+      waitingAhead: 1,
+    });
+    expect(calls.resumeQueueCalls).toBe(1);
+    expect(calls.resumedClocks).toHaveLength(0);
+  });
 });
 
 describe('R3 10 · operator_takeover starts one shared resume before resolving', () => {
@@ -1597,5 +1624,136 @@ describe('R5 02 · POST /sessions/:id/release never fakes success on failure', (
     );
     expect(response.status).toBe(409);
     expect(((await response.json()) as { code?: string }).code).toBe('release_not_applied');
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Issue #184: structured BrowserUnavailableError diagnostic pass-through      */
+/* -------------------------------------------------------------------------- */
+
+describe('BrowserUnavailableError diagnostic passthrough', () => {
+  it('returns 503 browser_unavailable with a sanitized diagnostic (no path leakage)', async () => {
+    const { deps } = harness({});
+    const provider = deps.browserProvider as unknown as {
+      createSession: () => Promise<never>;
+    };
+    const safeReason = '未找到可用的系统浏览器，可先安装 Chrome / Edge 或下载内置独立浏览器';
+    provider.createSession = async () => {
+      const error = new Error(
+        'probe failed at /Users/alice/Library/Application Support/Chrome and C:\\Users\\alice\\Chrome.exe',
+      ) as Error & {
+        diagnostic?: unknown;
+      };
+      error.name = 'BrowserUnavailableError';
+      error.diagnostic = {
+        available: false,
+        source: 'none',
+        code: 'browser_missing',
+        canDownloadCfT: true,
+        minSupportedVersion: 120,
+        reason: '未找到 /Users/alice/Library/Chrome 与 C:\\Users\\alice\\Chrome.exe',
+        executablePath: '/Users/alice/Library/Chrome',
+        version: '/Users/alice/private-version',
+        internalOnly: { token: 'secret' },
+        extra: 'should-be-stripped',
+      };
+      throw error;
+    };
+    const routes = createBrowserRoutes(deps);
+    const response = await routes.api.request(
+      req('/profiles/github/login-session', { method: 'POST', body: {} }),
+    );
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toEqual({
+      error: safeReason,
+      code: 'browser_unavailable',
+      diagnostic: {
+        available: false,
+        source: 'none',
+        code: 'browser_missing',
+        canDownloadCfT: true,
+        minSupportedVersion: 120,
+        reason: safeReason,
+      },
+    });
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain('alice');
+    expect(serialized).not.toContain('/Users/');
+    expect(serialized).not.toContain('C:\\Users');
+    expect(serialized).not.toContain('private-version');
+    expect(serialized).not.toContain('executablePath');
+  });
+
+  it('maps browser_outdated to a fixed safe reason and drops raw version/path strings', async () => {
+    const { deps } = harness({});
+    const provider = deps.browserProvider as unknown as {
+      createSession: () => Promise<never>;
+    };
+    const safeReason = '检测到本机浏览器版本过低，请升级或下载内置独立浏览器';
+    provider.createSession = async () => {
+      const error = new Error('old chrome at C:\\Users\\alice\\Chrome.exe') as Error & {
+        diagnostic?: unknown;
+      };
+      error.name = 'BrowserUnavailableError';
+      error.diagnostic = {
+        available: false,
+        source: 'standard-path',
+        channel: 'chrome',
+        code: 'browser_outdated',
+        version: '95.0.1',
+        detectedVersion: '95.0.1',
+        minSupportedVersion: 120,
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        tooOld: true,
+        versionUnknown: false,
+        reason: '/Users/alice/Library/Chrome is old',
+        executablePath: '/Users/alice/Library/Chrome',
+      };
+      throw error;
+    };
+    const routes = createBrowserRoutes(deps);
+    const response = await routes.api.request(
+      req('/profiles/github/login-session', { method: 'POST', body: {} }),
+    );
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as Record<string, unknown>;
+    expect(body).toEqual({
+      error: safeReason,
+      code: 'browser_unavailable',
+      diagnostic: {
+        available: false,
+        source: 'standard-path',
+        channel: 'chrome',
+        code: 'browser_outdated',
+        version: '95.0.1',
+        detectedVersion: '95.0.1',
+        minSupportedVersion: 120,
+        canDownloadCfT: true,
+        downloadAvailable: true,
+        tooOld: true,
+        versionUnknown: false,
+        reason: safeReason,
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain('alice');
+    expect(JSON.stringify(body)).not.toContain('/Users/');
+  });
+
+  it('keeps ordinary provider errors mapped to browser_error', async () => {
+    const { deps } = harness({});
+    const provider = deps.browserProvider as unknown as {
+      createSession: () => Promise<never>;
+    };
+    provider.createSession = async () => {
+      throw new Error('boom');
+    };
+    const routes = createBrowserRoutes(deps);
+    const response = await routes.api.request(
+      req('/profiles/github/login-session', { method: 'POST', body: {} }),
+    );
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'boom', code: 'browser_error' });
   });
 });

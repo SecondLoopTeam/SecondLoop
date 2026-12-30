@@ -39,6 +39,8 @@ export interface AntiBotRulesSectionProps {
   busy: boolean;
   /** The workspace default egress, used as a new rule's initial binding. */
   defaultEgress: ProxyEgressRef;
+  /** Desktop self-host mode: tunnels are unavailable, only direct egress is selectable. */
+  localEgressOnly?: boolean;
   onSaveRules(next: ProxyRuleInput[]): void;
   onClearTrust(domain: string): void;
 }
@@ -56,6 +58,7 @@ function EgressSelect(props: {
   disabled: boolean;
   ariaLabel: string;
   includeInherit: boolean;
+  localOnly?: boolean;
   onChange(value: string): void;
 }): JSX.Element {
   const dangling = danglingEgressFor(props.value, props.nodes, props.pools);
@@ -66,6 +69,8 @@ function EgressSelect(props: {
       disabled={props.disabled}
       aria-invalid={dangling === null ? undefined : true}
       onChange={(event) => props.onChange(event.target.value)}
+      data-antibot-egress-select="true"
+      data-antibot-local-only={props.localOnly === true ? 'true' : undefined}
       className={`${FIELD_CLASS}${dangling === null ? '' : ' border-danger text-danger-ink'}`}
     >
       {dangling === null ? null : (
@@ -78,7 +83,11 @@ function EgressSelect(props: {
       {props.nodes.length === 0 ? null : (
         <optgroup label="单个代理">
           {props.nodes.map((node) => (
-            <option key={node.id} value={egressOptionValue({ kind: 'node', targetId: node.id })}>
+            <option
+              key={node.id}
+              value={egressOptionValue({ kind: 'node', targetId: node.id })}
+              disabled={props.localOnly === true}
+            >
               {node.name}
             </option>
           ))}
@@ -87,7 +96,11 @@ function EgressSelect(props: {
       {props.pools.length === 0 ? null : (
         <optgroup label="代理池">
           {props.pools.map((pool) => (
-            <option key={pool.id} value={egressOptionValue({ kind: 'pool', targetId: pool.id })}>
+            <option
+              key={pool.id}
+              value={egressOptionValue({ kind: 'pool', targetId: pool.id })}
+              disabled={props.localOnly === true}
+            >
               {pool.name}
             </option>
           ))}
@@ -130,7 +143,9 @@ function defaultDraftEgress(
   defaultEgress: ProxyEgressRef,
   nodes: readonly ProxyNodeView[],
   pools: readonly ProxyPoolView[],
+  localOnly = false,
 ): string {
+  if (localOnly) return 'direct';
   const initial = egressOptionValue(defaultEgress);
   return danglingEgressFor(initial, nodes, pools) === null ? initial : 'direct';
 }
@@ -151,7 +166,7 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
   const [adding, setAdding] = useState(false);
   const [draftDomain, setDraftDomain] = useState('');
   const [draftEgress, setDraftEgress] = useState(() =>
-    defaultDraftEgress(props.defaultEgress, props.nodes, props.pools),
+    defaultDraftEgress(props.defaultEgress, props.nodes, props.pools, props.localEgressOnly === true),
   );
   const [draftHumanize, setDraftHumanize] = useState(false);
   const [domainError, setDomainError] = useState<string | null>(null);
@@ -159,7 +174,11 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
   /** Reset (and open) the add form: the egress must be the *current* default, never last time's. */
   const openAddForm = (): void => {
     setAdding(true);
-    setDraftEgress(defaultDraftEgress(props.defaultEgress, props.nodes, props.pools));
+    setDraftEgress(
+      props.localEgressOnly === true
+        ? 'direct'
+        : defaultDraftEgress(props.defaultEgress, props.nodes, props.pools),
+    );
     setDraftDomain('');
     setDraftHumanize(false);
     setDomainError(null);
@@ -180,14 +199,17 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
       setDomainError('该站点已有规则，请直接修改现有行');
       return;
     }
-    const egress = parseEgressOption(draftEgress);
+    const egress =
+      props.localEgressOnly === true
+        ? { kind: 'direct' as const }
+        : parseEgressOption(draftEgress);
     const next: ProxyRuleInput[] = [
       ...domainRules.map(toRuleInput),
       {
         scope: 'domain',
         pattern: normalized.domain,
         targetKind: egress.kind,
-        targetId: egress.targetId ?? null,
+        targetId: 'targetId' in egress ? (egress.targetId ?? null) : null,
         humanizePacing: draftHumanize,
         enabled: true,
       },
@@ -278,6 +300,7 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
                   disabled={props.busy}
                   ariaLabel={`${rule.pattern} 出口绑定`}
                   includeInherit
+                  localOnly={props.localEgressOnly === true}
                   onChange={(value) => {
                     // 「跟随全局默认」 means *this site has no rule of its own* — the default
                     // egress lives in `/proxy/settings` only, so the row is removed rather than
@@ -288,6 +311,9 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
                           .filter((candidate) => candidate.id !== rule.id)
                           .map(toRuleInput),
                       );
+                      return;
+                    }
+                    if (props.localEgressOnly === true && parseEgressOption(value).kind !== 'direct') {
                       return;
                     }
                     props.onSaveRules(
@@ -386,6 +412,7 @@ export function AntiBotRulesSection(props: AntiBotRulesSectionProps): JSX.Elemen
               disabled={false}
               ariaLabel="新规则出口绑定"
               includeInherit={false}
+              localOnly={props.localEgressOnly === true}
               onChange={setDraftEgress}
             />
             <label className="inline-flex cursor-pointer select-none items-center gap-2">
