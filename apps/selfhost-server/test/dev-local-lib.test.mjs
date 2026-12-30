@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -143,21 +143,42 @@ function createCustomDesktopRoot({ pnpmScript, electronScript = '#!/bin/sh\nexit
     'utf8',
   );
   chmodSync(fakePnpm, 0o755);
+  if (process.platform === 'win32') {
+    writeFileSync(
+      join(fakeBin, 'pnpm.cmd'),
+      `@echo off\r\n"${process.execPath}" "${fakePnpmScript}" %*\r\n`,
+      'utf8',
+    );
+  }
   return { root, fakeBin, fakePnpmScript, electronBinary };
 }
 
-function spawnDevLocal(root, fakeBin, fakePnpmScript, pidFile, childPidFile, extraEnv = {}) {
-  const child = spawn(process.execPath, [DEV_LOCAL_SCRIPT], {
+function spawnDevLocal(
+  root,
+  fakeBin,
+  fakePnpmScript,
+  pidFile,
+  childPidFile,
+  extraEnv = {},
+  nodeArgs = [],
+) {
+  const inheritedPath = process.env.PATH ?? '';
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    const lower = key.toLowerCase();
+    if (lower === 'path' || lower === 'npm_execpath') delete env[key];
+  }
+  Object.assign(env, {
+    PATH: `${fakeBin}${delimiter}${inheritedPath}`,
+    SL_FAKE_NODE: process.execPath,
+    SL_FAKE_PNPM_SCRIPT: fakePnpmScript,
+    SL_FAKE_PNPM_PIDFILE: pidFile,
+    SL_FAKE_PNPM_CHILD_PIDFILE: childPidFile,
+    ...extraEnv,
+  });
+  const child = spawn(process.execPath, [...nodeArgs, DEV_LOCAL_SCRIPT], {
     cwd: root,
-    env: {
-      ...process.env,
-      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
-      SL_FAKE_NODE: process.execPath,
-      SL_FAKE_PNPM_SCRIPT: fakePnpmScript,
-      SL_FAKE_PNPM_PIDFILE: pidFile,
-      SL_FAKE_PNPM_CHILD_PIDFILE: childPidFile,
-      ...extraEnv,
-    },
+    env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -985,10 +1006,12 @@ if (process.platform !== 'win32') {
   Object.defineProperty(process, 'platform', { value: 'win32' });
 }
 const triggerFile = process.env.SL_TRIGGER_SIGTERM;
+const missingSystemRoot = process.env.SL_MISSING_SYSTEM_ROOT;
 if (triggerFile) {
   const timer = setInterval(() => {
     if (fs.existsSync(triggerFile)) {
       clearInterval(timer);
+      if (missingSystemRoot) process.env.SystemRoot = missingSystemRoot;
       process.emit('SIGTERM');
     }
   }, 25);
@@ -1016,21 +1039,27 @@ setInterval(() => {}, 1000);
       pidFile,
       childPidFile,
       {
-        NODE_OPTIONS: `--require ${preload}`,
         npm_execpath: fakePnpmScript,
         SL_FAKE_NODE: process.execPath,
         SL_WIN_NODE: process.execPath,
         SL_WIN_PIDFILE: pidFile,
         SL_WIN_CHILD_PIDFILE: childPidFile,
         SL_TRIGGER_SIGTERM: triggerFile,
-        SystemRoot: join(scratch, 'missing-windows-root'),
+        SL_MISSING_SYSTEM_ROOT: join(scratch, 'missing-windows-root'),
       },
+      ['--require', preload],
     );
     let pnpmPid;
     let grandPid;
     try {
-      pnpmPid = await waitForPidFile(pidFile, 5000);
-      grandPid = await waitForPidFile(childPidFile, 5000);
+      try {
+        pnpmPid = await waitForPidFile(pidFile, 5000);
+        grandPid = await waitForPidFile(childPidFile, 5000);
+      } catch (error) {
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)}; child exit=${String(child.exitCode)} signal=${String(child.signalCode)} output=${output()}`,
+        );
+      }
       const exitPromise = waitForExit(child, 12000);
       writeFileSync(triggerFile, '1', 'utf8');
       const { code, signal } = await exitPromise;
