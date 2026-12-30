@@ -7,6 +7,12 @@ dist/
 # The environment-management reference (Issue #47) is product documentation and is kept tracked.
 docs/*
 !docs/environment-management.md
+!docs/desktop-install-and-backup.md
+!docs/windows-manual-qa.md
+
+# Desktop packaging intermediates and build output.
+apps/desktop/.staged-resources/
+apps/desktop/release/
 
 # Local secrets (optional); dev-local generates a 0600 signing secret under .secondloop/dev/.
 .env

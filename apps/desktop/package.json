@@ -9,15 +9,24 @@
     "build": "tsc -p tsconfig.json && node scripts/finalize-build.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "start": "electron dist/main.js"
+    "start": "electron dist/main.js",
+    "stage": "node scripts/stage-resources.mjs",
+    "dist:prepare": "pnpm --filter @secondloop/core run build && pnpm --filter @secondloop/db run build && pnpm --filter @secondloop/skill-runner run build && pnpm --filter @secondloop/web-ui run build && pnpm --filter @secondloop/selfhost-server run bundle && pnpm run build",
+    "dist:mac": "pnpm run dist:prepare && node scripts/stage-resources.mjs --platform darwin && electron-builder --config electron-builder.yml --mac",
+    "dist:mac:arm64": "pnpm run dist:prepare && node scripts/stage-resources.mjs --platform darwin --arch arm64 && electron-builder --config electron-builder.yml --mac --arm64",
+    "dist:mac:x64": "pnpm run dist:prepare && node scripts/stage-resources.mjs --platform darwin --arch x64 && electron-builder --config electron-builder.yml --mac --x64",
+    "dist:win:x64": "pnpm run dist:prepare && node scripts/stage-resources.mjs --platform win32 --arch x64 && electron-builder --config electron-builder.yml --win --x64",
+    "smoke:packaged": "node scripts/smoke-packaged.mjs"
   },
   "dependencies": {
-    "@secondloop/core": "workspace:*",
-    "@secondloop/selfhost-server": "workspace:*"
+    "electron-updater": "6.8.11"
   },
   "devDependencies": {
+    "@secondloop/core": "workspace:*",
+    "@secondloop/selfhost-server": "workspace:*",
     "@types/node": "26.6.11",
     "electron": "39.8.10",
+    "electron-builder": "26.18.0",
     "typescript": "5.9.3",
     "vitest": "5.1.2"
   }

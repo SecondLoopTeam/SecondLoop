@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { PERSISTED_UPDATE_STATUSES, isPersistedUpdateStatus } from './prefs-store.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -119,5 +120,27 @@ describe('desktop prefs store', () => {
     expect(updated.lastUpdateStatus).toBe('unconfigured');
     expect(updated.lastUpdateMessage).toBe('当前版本暂未配置更新源');
     expect((readFileSync(file, 'utf8') as string).includes('unknownField')).toBe(false);
+  });
+
+  it('persists only stable terminal update statuses and rejects transient ones', () => {
+    expect(PERSISTED_UPDATE_STATUSES).toEqual([
+      'idle',
+      'unconfigured',
+      'up-to-date',
+      'available',
+      'error',
+    ]);
+    for (const status of ['idle', 'unconfigured', 'up-to-date', 'available', 'error'] as const) {
+      expect(isPersistedUpdateStatus(status)).toBe(true);
+    }
+    for (const status of ['checking', 'downloading', 'downloaded'] as const) {
+      expect(isPersistedUpdateStatus(status)).toBe(false);
+      expect(
+        normalizeDesktopPrefs({
+          lastUpdateStatus: status,
+          lastUpdateMessage: 'transient',
+        }).lastUpdateStatus,
+      ).toBeNull();
+    }
   });
 });

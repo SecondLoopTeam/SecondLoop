@@ -78,16 +78,23 @@ function preferredEngineOf(status: DesktopBrowserStatus | null): DesktopBrowserE
   return value === 'auto' || value === 'system' || value === 'managed' ? value : null;
 }
 
-function updateResultText(result: DesktopUpdateCheckResult): string {
+type DesktopUpdateStatus = DesktopUpdateCheckResult & {
+  installing?: boolean;
+  revision?: number;
+};
+
+function updateResultText(result: DesktopUpdateStatus): string {
+  if (result.status === 'available' && result.latestVersion !== undefined) {
+    // The card below already shows the version; keep the summary line compact.
+    return '发现新版本，可点击下载更新。';
+  }
+  if (result.status === 'downloading') {
+    return result.latestVersion === undefined
+      ? '正在下载更新…'
+      : `正在下载新版本 ${result.latestVersion}…`;
+  }
   const message = result.message.trim();
   if (message !== '') {
-    if (
-      result.status === 'available' &&
-      result.latestVersion !== undefined &&
-      !message.includes(result.latestVersion)
-    ) {
-      return `${message}（最新版本 ${result.latestVersion}）`;
-    }
     return message;
   }
   switch (result.status) {
@@ -99,6 +106,10 @@ function updateResultText(result: DesktopUpdateCheckResult): string {
         : `发现新版本 ${result.latestVersion}，可前往下载更新。`;
     case 'unconfigured':
       return '当前环境尚未配置更新源。';
+    case 'checking':
+      return '正在检查更新…';
+    case 'downloaded':
+      return '新版本已下载完成，重启应用即可安装。';
     case 'error':
       return '检查更新失败，请稍后重试。';
     default:
@@ -151,8 +162,10 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
     useState<DesktopBrowserEnginePreference>('auto');
   const [switchingEngine, setSwitchingEngine] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<DesktopUpdateCheckResult | null>(null);
+  const [updateResult, setUpdateResult] = useState<DesktopUpdateStatus | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updatingPrefs, setUpdatingPrefs] = useState(false);
   const [urlCopied, setUrlCopied] = useState(false);
   const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
@@ -168,6 +181,10 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
   const installSeqRef = useRef(0);
   const engineSeqRef = useRef(0);
   const engineBusyRef = useRef(false);
+  const checkingUpdateRef = useRef(false);
+  const downloadBusyRef = useRef(false);
+  const installingUpdateRef = useRef(false);
+  const updateRevisionRef = useRef<number | null>(null);
 
   const closeSubscription = useCallback(() => {
     const unsubscribe = unsubscribeRef.current;
@@ -185,6 +202,23 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
     setBrowserStatus(status as DesktopBrowserStatusWithPreference);
     const preference = preferredEngineOf(status);
     if (preference !== null) setEnginePreference(preference);
+  }, []);
+
+  const applyUpdateStatus = useCallback((status: DesktopUpdateStatus): boolean => {
+    const revision =
+      typeof status.revision === 'number' && Number.isFinite(status.revision)
+        ? status.revision
+        : null;
+    if (
+      revision !== null &&
+      updateRevisionRef.current !== null &&
+      revision < updateRevisionRef.current
+    ) {
+      return false;
+    }
+    if (revision !== null) updateRevisionRef.current = revision;
+    setUpdateResult(status);
+    return true;
   }, []);
 
   const refreshStatus = useCallback(async (): Promise<DesktopBrowserStatus | null> => {
@@ -309,6 +343,27 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
         closeSubscription();
       };
     }
+    let unsubscribeUpdate: (() => void) | null = null;
+    if (typeof bridge.onUpdateStatus === 'function') {
+      try {
+        const unsubscribe = bridge.onUpdateStatus((status) => {
+          if (isStale()) return;
+          const incoming = status as DesktopUpdateStatus;
+          if (!applyUpdateStatus(incoming)) return;
+          setUpdateError(null);
+          if (incoming.installing === true) {
+            installingUpdateRef.current = true;
+            setInstallingUpdate(true);
+          } else {
+            installingUpdateRef.current = false;
+            setInstallingUpdate(false);
+          }
+        });
+        unsubscribeUpdate = typeof unsubscribe === 'function' ? unsubscribe : null;
+      } catch {
+        unsubscribeUpdate = null;
+      }
+    }
     void (async () => {
       try {
         const info = await bridge.getSystemInfo();
@@ -318,6 +373,8 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
       }
       try {
         const loadedPrefs = await bridge.getPrefs();
+        // Prefs only feed the last-known-text fallback; live update statuses are guarded by
+        // the monotonic revision above so this older snapshot cannot overwrite them.
         if (!isStale()) setPrefs(loadedPrefs);
       } catch {
         // Preferences can be re-read later; the drawer still shows the other sections.
@@ -341,8 +398,15 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
       installSeqRef.current += 1;
       engineSeqRef.current += 1;
       closeSubscription();
+      if (unsubscribeUpdate !== null) {
+        try {
+          unsubscribeUpdate();
+        } catch {
+          // Removing the update-status listener is best-effort.
+        }
+      }
     };
-  }, [closeSubscription, refreshStatus, subscribeInstall]);
+  }, [applyUpdateStatus, closeSubscription, refreshStatus, subscribeInstall]);
 
   const detectBrowser = useCallback(async () => {
     const lifecycle = lifecycleRef.current;
@@ -591,23 +655,124 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
   );
 
   const checkUpdate = useCallback(async () => {
+    if (checkingUpdateRef.current || downloadBusyRef.current || installingUpdateRef.current) return;
+    if (updateResult?.status === 'downloaded' || updateResult?.installing === true) return;
+    checkingUpdateRef.current = true;
     setCheckingUpdate(true);
     setUpdateError(null);
     const bridge = getDesktopBridge();
     if (bridge === null) {
+      checkingUpdateRef.current = false;
       setCheckingUpdate(false);
       setUpdateError('当前环境无法检查更新，请稍后重试。');
       return;
     }
     try {
       const result = await bridge.checkForUpdates();
-      setUpdateResult(result);
+      applyUpdateStatus(result as DesktopUpdateStatus);
     } catch {
       setUpdateError('暂时无法检查更新，请稍后重试。');
     } finally {
+      checkingUpdateRef.current = false;
       setCheckingUpdate(false);
     }
-  }, []);
+  }, [applyUpdateStatus, updateResult]);
+
+  const downloadUpdate = useCallback(async () => {
+    if (
+      downloadBusyRef.current ||
+      updateResult?.status === 'downloading' ||
+      updateResult?.status === 'downloaded' ||
+      updateResult?.installing === true
+    ) {
+      return;
+    }
+    const bridge = getDesktopBridge();
+    if (bridge === null || typeof bridge.downloadUpdate !== 'function') return;
+    downloadBusyRef.current = true;
+    setUpdateError(null);
+    setDownloadBusy(true);
+    setUpdateResult((current) => {
+      if (current === null || current.status !== 'available') return current;
+      return {
+        ...current,
+        status: 'downloading',
+        downloadProgress: current.downloadProgress ?? 0,
+        message:
+          current.latestVersion === undefined
+            ? '正在下载更新…'
+            : `正在下载新版本 ${current.latestVersion}…`,
+      };
+    });
+    const failDownload = (
+      current: DesktopUpdateStatus | null,
+    ): DesktopUpdateStatus | null => {
+      if (current === null || current.status !== 'downloading') return current;
+      return {
+        status: 'error',
+        message: '暂时无法连接更新源，请稍后重试。',
+        checkedAt: new Date().toISOString(),
+        ...(current.latestVersion === undefined
+          ? {}
+          : { latestVersion: current.latestVersion }),
+      };
+    };
+    try {
+      const result = await bridge.downloadUpdate();
+      if (result !== null && typeof result === 'object') {
+        applyUpdateStatus(result as DesktopUpdateStatus);
+      } else {
+        setUpdateResult(failDownload);
+      }
+    } catch {
+      setUpdateResult(failDownload);
+    } finally {
+      downloadBusyRef.current = false;
+      setDownloadBusy(false);
+    }
+  }, [applyUpdateStatus, updateResult]);
+
+  const installUpdate = useCallback(async () => {
+    if (
+      installingUpdateRef.current ||
+      updateResult?.status !== 'downloaded' ||
+      updateResult?.installing === true
+    ) {
+      return;
+    }
+    const bridge = getDesktopBridge();
+    if (bridge === null || typeof bridge.installUpdate !== 'function') return;
+    installingUpdateRef.current = true;
+    setUpdateError(null);
+    setInstallingUpdate(true);
+    setUpdateResult((current) =>
+      current !== null && current.status === 'downloaded'
+        ? { ...current, installing: true }
+        : current,
+    );
+    try {
+      const result = await bridge.installUpdate();
+      if (result.ok !== true) {
+        installingUpdateRef.current = false;
+        setInstallingUpdate(false);
+        setUpdateResult((current) =>
+          current !== null && current.installing === true
+            ? { ...current, installing: false }
+            : current,
+        );
+        setUpdateError(result.message ?? '暂时无法安装更新，请稍后重试。');
+      }
+    } catch {
+      installingUpdateRef.current = false;
+      setInstallingUpdate(false);
+      setUpdateResult((current) =>
+        current !== null && current.installing === true
+          ? { ...current, installing: false }
+          : current,
+      );
+      setUpdateError('暂时无法安装更新，请稍后重试。');
+    }
+  }, [updateResult]);
 
   const toggleAutoUpdate = useCallback(
     async (next: boolean) => {
@@ -727,6 +892,18 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
       : prefs?.lastUpdateMessage !== null && prefs?.lastUpdateMessage !== undefined
         ? prefs.lastUpdateMessage
         : '尚未检查更新。';
+  const updateStatus = updateResult?.status;
+  const isCheckingUpdate = checkingUpdate || updateStatus === 'checking';
+  const isDownloadingUpdate = updateStatus === 'downloading';
+  const isDownloadedUpdate = updateStatus === 'downloaded';
+  const isInstallingUpdate = installingUpdate || updateResult?.installing === true;
+  const updateProgress = Math.min(
+    100,
+    Math.max(0, Math.round(updateResult?.downloadProgress ?? 0)),
+  );
+  const updateBridge = getDesktopBridge();
+  const canDownloadUpdate = typeof updateBridge?.downloadUpdate === 'function';
+  const canInstallUpdate = typeof updateBridge?.installUpdate === 'function';
 
   return (
     <>
@@ -1064,12 +1241,17 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
               <button
                 type="button"
                 data-desktop-action="check-update"
-                disabled={checkingUpdate}
+                disabled={
+                  isCheckingUpdate ||
+                  isDownloadingUpdate ||
+                  isDownloadedUpdate ||
+                  isInstallingUpdate
+                }
                 onClick={() => void checkUpdate()}
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 font-label-sm text-label-sm text-text-primary hover:bg-surface-sunken disabled:opacity-40"
               >
                 <Icon name="refresh" size={14} />
-                {checkingUpdate ? '检查中…' : '检查更新'}
+                {isCheckingUpdate ? '检查中…' : '检查更新'}
               </button>
             </div>
             <p
@@ -1078,6 +1260,81 @@ export function DesktopManagerDrawer(props: DesktopManagerDrawerProps) {
             >
               {updateError ?? updateText}
             </p>
+            {updateResult?.status === 'available' ? (
+              <div
+                data-desktop-update-available="true"
+                className="flex flex-col gap-2 rounded-lg border border-border bg-surface-sunken/40 px-3 py-2.5"
+              >
+                {updateResult.latestVersion === undefined ? null : (
+                  <p className="font-label-sm text-label-sm text-text-primary">
+                    新版本 v{updateResult.latestVersion}
+                  </p>
+                )}
+                {updateResult.releaseNotesSummary === undefined ||
+                updateResult.releaseNotesSummary.trim() === '' ? null : (
+                  <p
+                    data-desktop-update-notes="true"
+                    className="font-body-sm text-body-sm leading-relaxed text-text-secondary"
+                  >
+                    {updateResult.releaseNotesSummary}
+                  </p>
+                )}
+                {canDownloadUpdate ? (
+                  <button
+                    type="button"
+                    data-desktop-action="download-update"
+                    disabled={downloadBusy || isDownloadingUpdate}
+                    onClick={() => void downloadUpdate()}
+                    className="inline-flex h-8 w-fit items-center gap-1.5 rounded-lg border border-accent bg-accent-soft px-3 font-label-sm text-label-sm text-accent-ink transition-colors hover:bg-accent-soft/80 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Icon name="download" size={14} />
+                    {downloadBusy ? '准备下载…' : '下载更新'}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {isDownloadingUpdate ? (
+              <div
+                data-desktop-update-progress="true"
+                className="rounded-lg border border-border bg-surface-sunken/40 px-3 py-2.5"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="font-label-sm text-label-sm text-text-primary">正在下载更新</span>
+                  <span className="font-mono-sm text-mono-sm tabular-nums text-accent-ink">
+                    {updateProgress}%
+                  </span>
+                </div>
+                <div
+                  className="h-1.5 w-full overflow-hidden rounded-full bg-surface-sunken"
+                  role="progressbar"
+                  aria-label="更新下载进度"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={updateProgress}
+                >
+                  <div
+                    className="h-full rounded-full bg-accent-solid"
+                    style={{ width: `${String(updateProgress)}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            {updateResult?.status === 'downloaded' ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-sunken/40 px-3 py-2.5">
+                <p className="font-body-sm text-body-sm text-text-primary">已下载完成</p>
+                {canInstallUpdate ? (
+                  <button
+                    type="button"
+                    data-desktop-action="install-update"
+                    disabled={isInstallingUpdate}
+                    onClick={() => void installUpdate()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent-solid px-3 font-label-sm text-label-sm text-white transition-colors hover:bg-accent-solid-hover disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {isInstallingUpdate ? '正在安装…' : '重启并安装'}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
             <div className="flex items-center justify-between gap-2">
               <span className="font-body-sm text-body-sm text-text-primary">启动时自动检查更新</span>
               <AntiBotSwitch

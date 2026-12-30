@@ -65,6 +65,10 @@ export interface DesktopLifecycleForceCleanupContext<
   pendingSteps: readonly string[];
 }
 
+export interface DesktopLifecycleExitOutcome {
+  cleanShutdownCompleted: boolean;
+}
+
 export interface DesktopLifecycleOptions<Config extends LifecycleServerConfig = LifecycleServerConfig> {
   paths: DesktopRuntimePaths;
   createConfig: (
@@ -95,7 +99,7 @@ export interface DesktopLifecycleOptions<Config extends LifecycleServerConfig = 
   /** Bounded forced cleanup invoked after the graceful grace period expires. */
   forceCleanup?: (context: DesktopLifecycleForceCleanupContext<Config>) => void | Promise<void>;
   /** Invoked exactly once after graceful cleanup or after the bounded forced cleanup. */
-  exitApp?: (exitCode: number) => void;
+  exitApp?: (exitCode: number, outcome?: DesktopLifecycleExitOutcome) => void;
   /** Graceful shutdown grace period (default 8000ms). */
   shutdownTimeoutMs?: number;
   /** Bounded forced cleanup window after the grace period expires (default 3000ms). */
@@ -476,6 +480,9 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
     const pendingSteps = new Set<string>();
     const inflight = new Set<Promise<unknown>>();
     let cleanupIncomplete = false;
+    // No started control-plane server means there is nothing to close; once a server was
+    // started, shutdown is only clean if its close() was actually invoked and resolved.
+    let serverCloseSucceeded = this.runtime === undefined;
     const remainingGraceMs = (): number => Math.max(0, timeoutMs - (Date.now() - startedAt));
 
     const runStep = async (
@@ -561,6 +568,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
 
       runtimeForShutdown = this.runtime;
       if (runtimeForShutdown !== undefined) {
+        serverCloseSucceeded = false;
         if (this.options.hasActiveDownloads?.() ?? true) {
           let cancelOutcome = await runStep(
             'cancelDownloads',
@@ -610,7 +618,12 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
         }
         const closeOutcome = await runStep(
           'closeControlPlane',
-          () => runtimeForShutdown!.server.close(),
+          () =>
+            Promise.resolve()
+              .then(() => runtimeForShutdown!.server.close())
+              .then(() => {
+                serverCloseSucceeded = true;
+              }),
           timeoutMs,
         );
         if (closeOutcome !== 'done') cleanupIncomplete = true;
@@ -627,6 +640,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
     if (timer !== undefined) clearTimeout(timer);
 
     let stoppedError: string | undefined;
+    let cleanShutdownCompleted = outcome === 'done';
     if (outcome !== 'done') {
       const pendingSnapshot = [...pendingSteps];
       const pendingLabel = pendingSnapshot.length > 0 ? pendingSnapshot.join(', ') : 'unknown';
@@ -640,6 +654,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
       const runtimeForForce = runtimeForShutdown ?? this.runtime;
       const forceStartedAt = Date.now();
       let forceSettled = false;
+      let forceCleanupFailed = false;
       let settleTimer: ReturnType<typeof setTimeout> | undefined;
       const forceWork = (async (): Promise<void> => {
         try {
@@ -652,6 +667,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
             await runtimeForForce.server.forceClose();
           }
         } catch (error: unknown) {
+          forceCleanupFailed = true;
           logger?.warn?.(`[shutdown] forced cleanup failed: ${this.errorMessage(error)}`);
         }
         const remainingForce = Math.max(0, forceTimeoutMs - (Date.now() - forceStartedAt));
@@ -685,6 +701,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
         clearTimeout(settleTimer);
         settleTimer = undefined;
       }
+      cleanShutdownCompleted = forceSettled && !forceCleanupFailed && serverCloseSucceeded;
       if (!forceSettled) {
         const stillPending = [...pendingSteps];
         logger?.error?.(
@@ -698,6 +715,8 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
       this.runtime = undefined;
     }
 
+    cleanShutdownCompleted = cleanShutdownCompleted && serverCloseSucceeded;
+
     this.emitState({
       phase: 'stopped',
       ready: false,
@@ -707,7 +726,7 @@ export class DesktopLifecycle<Config extends LifecycleServerConfig = LifecycleSe
     });
 
     try {
-      this.options.exitApp?.(exitCode);
+      this.options.exitApp?.(exitCode, { cleanShutdownCompleted });
     } catch (error: unknown) {
       logger?.warn?.(`exitApp failed: ${this.errorMessage(error)}`);
     }

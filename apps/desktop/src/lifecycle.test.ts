@@ -271,7 +271,7 @@ describe('DesktopLifecycle.shutdown', () => {
     await lifecycle.start();
     await lifecycle.shutdown(0);
     expect(cancelDownloads).not.toHaveBeenCalled();
-    expect(exitApp).toHaveBeenCalledWith(0);
+    expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: true });
   });
 
   it('waits for browser install cleanup status to become inactive before closing control plane', async () => {
@@ -328,7 +328,7 @@ describe('DesktopLifecycle.shutdown', () => {
 
       expect(statusCalls).toBe(2);
       expect(closeSpy).toHaveBeenCalledTimes(1);
-      expect(exitApp).toHaveBeenCalledWith(0);
+      expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: true });
       expect(order).toEqual(['cancel', 'status:1', 'status:2', 'close', 'exit']);
     } finally {
       fetchSpy.mockRestore();
@@ -399,7 +399,7 @@ describe('DesktopLifecycle.shutdown', () => {
         true,
       );
       expect(order.at(-1)).toBe('exit');
-      expect(exitApp).toHaveBeenCalledWith(0);
+      expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
     } finally {
       fetchSpy.mockRestore();
     }
@@ -471,7 +471,7 @@ describe('DesktopLifecycle.shutdown', () => {
         expect(statusCalls).toBeGreaterThanOrEqual(1);
         expect(closeSpy).toHaveBeenCalledTimes(1);
         expect(forceCleanup).not.toHaveBeenCalled();
-        expect(exitApp).toHaveBeenCalledWith(0);
+        expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: true });
         expect(order).toEqual(['cancel', 'status', 'close', 'exit']);
       } finally {
         fetchSpy.mockRestore();
@@ -581,7 +581,7 @@ describe('DesktopLifecycle.shutdown', () => {
         expect(statusCalls).toBeGreaterThanOrEqual(1);
         expect(closeSpy).not.toHaveBeenCalled();
         expect(forceCleanup).toHaveBeenCalledTimes(1);
-        expect(exitApp).toHaveBeenCalledWith(0);
+        expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
         expect(warnings.some((line) => line.includes('browser install cleanup did not settle'))).toBe(
           true,
         );
@@ -634,7 +634,7 @@ describe('DesktopLifecycle.shutdown', () => {
 
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(forceCleanup).not.toHaveBeenCalled();
-      expect(exitApp).toHaveBeenCalledWith(0);
+      expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: true });
       expect(order).toEqual(['status', 'close', 'exit']);
     } finally {
       fetchSpy.mockRestore();
@@ -672,6 +672,7 @@ describe('DesktopLifecycle.shutdown', () => {
     expect(cancelDownloads).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(exitApp).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
     expect(order).toEqual(['cancelDownloads', 'close', 'exit']);
   });
 
@@ -726,6 +727,7 @@ describe('DesktopLifecycle.shutdown', () => {
     );
     expect(order.at(-1)).toBe('exit:3');
     expect(exitApp).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledWith(3, { cleanShutdownCompleted: true });
     expect(warnings.some((line) => line.includes('bounded forced cleanup'))).toBe(true);
     expect(infos.some((line) => line.includes('forced cleanup window'))).toBe(true);
     expect(lifecycle.getRuntime()).toBeUndefined();
@@ -764,7 +766,7 @@ describe('DesktopLifecycle.shutdown', () => {
     expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(forceCleanup).toHaveBeenCalledTimes(1);
     expect(exitApp).toHaveBeenCalledTimes(1);
-    expect(exitApp).toHaveBeenCalledWith(4);
+    expect(exitApp).toHaveBeenCalledWith(4, { cleanShutdownCompleted: false });
     expect(warnings.some((line) => line.includes('graceful') && line.includes('forced cleanup'))).toBe(
       true,
     );
@@ -772,6 +774,102 @@ describe('DesktopLifecycle.shutdown', () => {
     expect(lifecycle.getRuntime()).toBeUndefined();
     expect(lifecycle.getState().phase).toBe('stopped');
     expect(lifecycle.getState().error).toContain('强制退出');
+  });
+
+  it('passes cleanShutdownCompleted=false when forced cleanup window times out with pending steps', async () => {
+    const paths = makePaths(tempRoot());
+    const exitApp = vi.fn();
+    const neverClosingServer: StartedServerHandle = {
+      url: 'http://127.0.0.1:51238',
+      port: 51238,
+      close: () => new Promise<void>(() => undefined),
+    };
+    const forceCleanup = vi.fn(async () => undefined);
+    const lifecycle = new DesktopLifecycle({
+      paths,
+      createConfig: async () => fakeConfig(),
+      startServer: async () => neverClosingServer,
+      cancelDownloads: async () => undefined,
+      hasActiveDownloads: () => true,
+      forceCleanup,
+      exitApp,
+      shutdownTimeoutMs: 20,
+      forceShutdownTimeoutMs: 30,
+      logger: {
+        warn: () => undefined,
+        info: () => undefined,
+        error: () => undefined,
+      },
+    });
+    await lifecycle.start();
+    await lifecycle.shutdown(0);
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
+  });
+
+  it('reports cleanShutdownCompleted=false when started.close() rejects', async () => {
+    const paths = makePaths(tempRoot());
+    const exitApp = vi.fn();
+    const warnings: string[] = [];
+    const closeSpy = vi.fn(async () => {
+      throw new Error('close failed');
+    });
+    const forceCleanup = vi.fn(async () => undefined);
+    const lifecycle = new DesktopLifecycle({
+      paths,
+      createConfig: async () => fakeConfig(),
+      startServer: async () => ({ ...fakeServer().handle, close: closeSpy }),
+      hasActiveDownloads: () => false,
+      forceCleanup,
+      exitApp,
+      shutdownTimeoutMs: 100,
+      forceShutdownTimeoutMs: 100,
+      logger: {
+        warn: (message) => warnings.push(message),
+        info: () => undefined,
+        error: () => undefined,
+      },
+    });
+    await lifecycle.start();
+    await lifecycle.shutdown(0);
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
+    expect(warnings.some((line) => line.includes('closeControlPlane failed'))).toBe(true);
+  });
+
+  it('reports cleanShutdownCompleted=false when cancel timeout skips started.close()', async () => {
+    const paths = makePaths(tempRoot());
+    const exitApp = vi.fn();
+    const closeSpy = vi.fn(async () => undefined);
+    const forceCleanup = vi.fn(async () => undefined);
+    const lifecycle = new DesktopLifecycle({
+      paths,
+      createConfig: async () => fakeConfig(),
+      startServer: async () => ({ ...fakeServer().handle, close: closeSpy }),
+      hasActiveDownloads: () => true,
+      cancelDownloads: (options) =>
+        new Promise<void>((_resolve, reject) => {
+          options.signal?.addEventListener('abort', () => reject(new Error('cancel aborted')), {
+            once: true,
+          });
+        }),
+      forceCleanup,
+      exitApp,
+      shutdownTimeoutMs: 25,
+      forceShutdownTimeoutMs: 100,
+      logger: {
+        warn: () => undefined,
+        info: () => undefined,
+        error: () => undefined,
+      },
+    });
+    await lifecycle.start();
+    await lifecycle.shutdown(0);
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
+    expect(exitApp).toHaveBeenCalledWith(0, { cleanShutdownCompleted: false });
   });
 
   it('rejects a start attempt once shutdown has begun', async () => {

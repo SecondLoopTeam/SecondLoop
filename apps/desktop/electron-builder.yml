@@ -1,0 +1,76 @@
+appId: app.secondloop.desktop
+productName: SecondLoop
+
+directories:
+  output: release
+  buildResources: build
+
+asar: true
+npmRebuild: false
+
+files:
+  - dist/**/*
+  - package.json
+  - '!dist/**/*.map'
+
+# Staged runtime resources are mapped to the root of the packaged Resources directory:
+# macOS: SecondLoop.app/Contents/Resources/...; Windows: <installDir>/resources/...
+extraResources:
+  - from: .staged-resources/server.js
+    to: server.js
+  - from: .staged-resources/node_modules
+    to: node_modules
+  - from: .staged-resources/web
+    to: web
+  - from: .staged-resources/migrations
+    to: migrations
+  - from: .staged-resources/skill-runner
+    to: skill-runner
+
+artifactName: SecondLoop-${version}-${os}-${arch}.${ext}
+
+# No update provider is configured yet. Explicit `null` keeps electron-builder from
+# auto-detecting GitHub from git metadata or CI tokens and writing an app-update.yml that
+# electron-updater cannot use. Configure a real provider (or generic URL) when publishing.
+publish: null
+
+mac:
+  category: public.app-category.productivity
+  icon: build/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  # Auto-notarize only when Apple credentials are present in the environment
+  # (APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER, or
+  # APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID, or
+  # APPLE_KEYCHAIN_PROFILE[/APPLE_KEYCHAIN]); without them electron-builder logs
+  # "skipped macOS notarization" and continues.
+  notarize: true
+  target:
+    - dmg
+    - zip
+
+dmg:
+  title: SecondLoop ${version}
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+  verifyUpdateCodeSignature: true
+  signAndEditExecutable: true
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SecondLoop

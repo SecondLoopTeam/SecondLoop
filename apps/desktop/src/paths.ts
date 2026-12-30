@@ -68,6 +68,13 @@ function deriveDevRepoRoot(appPath: string): string {
  * Development paths are anchored to the repository root; packaged paths point at
  * `process.resourcesPath` for bundled migrations / web assets / sandbox harness. All mutable
  * state lives under `dataDir`, which may be redirected with `SECONDLOOP_DESKTOP_USER_DATA_DIR`.
+ *
+ * Packaged layout (electron-builder `extraResources`): `<resourcesPath>/server.js` is the
+ * bundled control-plane ESM entry, and its bare imports (`hono`, `@electric-sql/pglite`,
+ * `drizzle-orm`, `@napi-rs/canvas`, ...) are resolved by Node from the sibling
+ * `<resourcesPath>/node_modules/` directory by walking up from `server.js` — never from the
+ * repository tree or the app.asar module graph. Read-only resource paths therefore never
+ * depend on `dataDir`; only prefs/logs/data are mutable.
  */
 export function resolveDesktopRuntimePaths(
   input: ResolveDesktopRuntimePathsInput,
@@ -88,6 +95,9 @@ export function resolveDesktopRuntimePaths(
   };
 
   if (input.isPackaged) {
+    // `server.js` lives at the root of `resourcesPath` next to `node_modules/`, so Node's
+    // standard ESM package resolution finds every external runtime dependency there without
+    // needing a repo checkout or an asar-bundled dependency tree.
     return {
       isPackaged: true,
       appPath,

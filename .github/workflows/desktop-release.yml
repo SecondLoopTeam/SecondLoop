@@ -1,0 +1,471 @@
+name: Desktop Release
+
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop/**'
+      - 'apps/selfhost-server/**'
+      - 'apps/web-ui/**'
+      - 'packages/db/migrations/**'
+      - 'packages/skill-runner/**'
+      - 'packages/core/src/ports/desktop-bridge.ts'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/workflows/desktop-release.yml'
+  workflow_dispatch:
+    inputs:
+      smoke_only:
+        description: '仅运行打包与烟测，不上传构建产物 / Package + smoke only (skip build artifact upload)'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'desktop-v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # 100% 无签名凭据的构建与烟测作业：PR 与任意分支的 workflow_dispatch 都只走这里。
+  # 本 job 内禁止出现任何 secrets.* 引用；CSC_IDENTITY_AUTO_DISCOVERY 固定为 false。
+  build:
+    name: Unsigned build & smoke / ${{ matrix.label }}
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      UNSIGNED_DEV_BUILD: 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin
+            arch: arm64
+            dist_cmd: dist:mac:arm64
+            builder_args: --mac --arm64
+            label: macOS arm64
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+            dist_cmd: dist:mac:x64
+            builder_args: --mac --x64
+            label: macOS x64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+            dist_cmd: dist:win:x64
+            builder_args: --win --x64
+            label: Windows x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+      - name: Cache Electron and electron-builder (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/electron
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: ${{ runner.os }}-${{ matrix.arch }}-electron-${{ hashFiles('pnpm-lock.yaml', 'apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-electron-
+      - name: Cache Electron and electron-builder (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          # %LOCALAPPDATA% equals ~\AppData\Local on GitHub Windows runners.
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: ${{ runner.os }}-${{ matrix.arch }}-electron-${{ hashFiles('pnpm-lock.yaml', 'apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-electron-
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build workspace dependencies (strict order)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @secondloop/core run build
+          pnpm --filter @secondloop/db run build
+          pnpm --filter @secondloop/skill-runner run build
+          pnpm --filter @secondloop/web-ui run build
+          pnpm --filter @secondloop/selfhost-server run bundle
+          pnpm --filter @secondloop/desktop run build
+      - name: Test desktop package
+        shell: bash
+        run: pnpm --filter @secondloop/desktop run test
+      - name: Stage runtime resources (secret-free)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Canonical one-shot script: pnpm --filter @secondloop/desktop run ${{ matrix.dist_cmd }}"
+          pnpm --filter @secondloop/desktop exec node scripts/stage-resources.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+      - name: Package desktop app — unsigned dev build (no signing credentials)
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          # Unsigned build job must never receive signing/notarization material; unset defensively too.
+          unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER WIN_CSC_LINK WIN_CSC_KEY_PASSWORD 2>/dev/null || true
+          echo "SIGNING_MODE=unsigned-build-job"
+          echo "UNSIGNED_DEV_BUILD=true"
+          pnpm --filter @secondloop/desktop exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+      - name: Smoke test packaged app (${{ matrix.label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/release
+          LOG_FILE="apps/desktop/release/smoke-packaged.log"
+          REPORT_FILE="apps/desktop/release/smoke-report.json"
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            APP_PATH="$(find apps/desktop/release -maxdepth 4 -type d -name 'SecondLoop.app' | head -n 1)"
+            if [ -z "$APP_PATH" ]; then
+              APP_PATH="$(find apps/desktop/release -maxdepth 2 -type f -name '*.zip' | head -n 1)"
+            fi
+            if [ -z "$APP_PATH" ]; then
+              echo "No packaged macOS artifact found under apps/desktop/release" >&2
+              exit 1
+            fi
+            echo "Smoke app path: $APP_PATH"
+            node apps/desktop/scripts/smoke-packaged.mjs --app "$APP_PATH" --report "$REPORT_FILE" 2>&1 | tee "$LOG_FILE"
+          else
+            APP_PATH="apps/desktop/release/win-unpacked/SecondLoop.exe"
+            if [ ! -f "$APP_PATH" ]; then
+              echo "Missing packaged Windows executable: $APP_PATH" >&2
+              exit 1
+            fi
+            INSTALLER_LIST="$(find apps/desktop/release -maxdepth 1 -type f -name '*.exe' | sort)"
+            INSTALLER_COUNT=0
+            if [ -n "$INSTALLER_LIST" ]; then
+              INSTALLER_COUNT="$(printf '%s\n' "$INSTALLER_LIST" | wc -l | tr -d ' ')"
+            fi
+            if [ "$INSTALLER_COUNT" -ne 1 ]; then
+              echo "Expected exactly 1 NSIS installer (*.exe) under apps/desktop/release, found $INSTALLER_COUNT" >&2
+              if [ -n "$INSTALLER_LIST" ]; then
+                printf '%s\n' "$INSTALLER_LIST" >&2
+              fi
+              exit 1
+            fi
+            INSTALLER_PATH="$INSTALLER_LIST"
+            echo "Smoke installer path: $INSTALLER_PATH"
+            node apps/desktop/scripts/smoke-packaged.mjs --app "$APP_PATH" --installer "$INSTALLER_PATH" --verify-default-appdata-preserved --report "$REPORT_FILE" 2>&1 | tee "$LOG_FILE"
+          fi
+      - name: Upload packaged artifacts
+        if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.smoke_only != true) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest*.yml
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload smoke logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-smoke-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/smoke-report.json
+            apps/desktop/release/smoke-packaged.log
+          retention-days: 14
+          if-no-files-found: warn
+
+  # 受保护发布作业：仅在推送 desktop-v* 发布标签时运行，并绑定 GitHub Environment `desktop-release`。
+  # 配置说明：在仓库 Settings → Environments 创建 `desktop-release`，配置 Deployment branches and tags
+  # 仅允许 `desktop-v*` 标签（并按需开启 Required reviewers），把签名/公证 secrets 存入该环境（或仓库）。
+  # 若 environment 尚未配置任何签名 secrets，本作业仍会以 unsigned 方式安全完成构建/烟测并输出
+  # UNSIGNED_DEV_BUILD=true 提示，不会中断；一旦 secrets 配齐，则严格签名、验签与公证。
+  # 注意：若 environment 配置了 Required reviewers，作业会等待审批后才读取环境 secrets。
+  release-signed:
+    name: Signed release & smoke / ${{ matrix.label }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/desktop-v') }}
+    environment: desktop-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin
+            arch: arm64
+            dist_cmd: dist:mac:arm64
+            builder_args: --mac --arm64
+            label: macOS arm64
+          - os: macos-15-intel
+            platform: darwin
+            arch: x64
+            dist_cmd: dist:mac:x64
+            builder_args: --mac --x64
+            label: macOS x64
+          - os: windows-latest
+            platform: win32
+            arch: x64
+            dist_cmd: dist:win:x64
+            builder_args: --win --x64
+            label: Windows x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.4.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: pnpm
+      - name: Cache Electron and electron-builder (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/electron
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: ${{ runner.os }}-${{ matrix.arch }}-electron-${{ hashFiles('pnpm-lock.yaml', 'apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-electron-
+      - name: Cache Electron and electron-builder (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          # %LOCALAPPDATA% equals ~\AppData\Local on GitHub Windows runners.
+          path: |
+            ~\AppData\Local\electron\Cache
+            ~\AppData\Local\electron-builder\Cache
+          key: ${{ runner.os }}-${{ matrix.arch }}-electron-${{ hashFiles('pnpm-lock.yaml', 'apps/desktop/package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-electron-
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build workspace dependencies (strict order)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @secondloop/core run build
+          pnpm --filter @secondloop/db run build
+          pnpm --filter @secondloop/skill-runner run build
+          pnpm --filter @secondloop/web-ui run build
+          pnpm --filter @secondloop/selfhost-server run bundle
+          pnpm --filter @secondloop/desktop run build
+      - name: Test desktop package
+        shell: bash
+        run: pnpm --filter @secondloop/desktop run test
+      - name: Stage runtime resources (secret-free)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Canonical one-shot script: pnpm --filter @secondloop/desktop run ${{ matrix.dist_cmd }}"
+          pnpm --filter @secondloop/desktop exec node scripts/stage-resources.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
+      - name: Package desktop app — macOS trusted release
+        id: package_macos
+        if: ${{ matrix.platform == 'darwin' }}
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          for var in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
+
+          notarization_mode="none"
+          if [ -n "${APPLE_API_KEY:-}" ] || [ -n "${APPLE_API_KEY_ID:-}" ] || [ -n "${APPLE_API_ISSUER:-}" ]; then
+            if [ -z "${APPLE_API_KEY:-}" ] || [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+              echo "::error::Partial Apple API key notarization credentials: APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER must all be set or all empty." >&2
+              exit 1
+            fi
+            if ! [[ "$APPLE_API_KEY_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::APPLE_API_KEY_ID contains unexpected characters; refusing to build key file path." >&2
+              exit 1
+            fi
+            key_path="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            ( umask 077; printf '%s\n' "$APPLE_API_KEY" > "$key_path" )
+            chmod 600 "$key_path"
+            export APPLE_API_KEY="$key_path"
+            notarization_mode="api-key"
+          fi
+
+          if [ -n "${APPLE_ID:-}" ] || [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -n "${APPLE_TEAM_ID:-}" ]; then
+            if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+              echo "::error::Partial Apple ID notarization credentials: APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must all be set or all empty." >&2
+              exit 1
+            fi
+            if [ "$notarization_mode" = "none" ]; then
+              notarization_mode="apple-id"
+            else
+              notarization_mode="api-key+apple-id"
+            fi
+          fi
+
+          if [ -n "${CSC_LINK:-}" ]; then
+            export CSC_IDENTITY_AUTO_DISCOVERY=true
+            signing_mode="macos-signed"
+            unsigned="false"
+            if [ "$notarization_mode" = "none" ]; then
+              echo "::notice::macOS signing configured without notarization credentials; notarization will be skipped."
+            fi
+          else
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+            signing_mode="macos-unsigned-dev"
+            unsigned="true"
+            if [ "$notarization_mode" != "none" ]; then
+              echo "::warning::Notarization credentials are configured but CSC_LINK is absent; producing an unsigned, unnotarized build."
+              notarization_mode="skipped-no-signing-certificate"
+            fi
+            echo "::notice::Tag build without macOS signing certificate; producing unsigned artifacts (graceful degradation)."
+          fi
+          echo "SIGNING_MODE=$signing_mode"
+          echo "UNSIGNED_DEV_BUILD=$unsigned"
+          echo "NOTARIZATION_MODE=$notarization_mode"
+          if [ "$unsigned" = "false" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          pnpm --filter @secondloop/desktop exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+      - name: Package desktop app — Windows trusted release
+        id: package_windows
+        if: ${{ matrix.platform == 'win32' }}
+        shell: bash
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Windows trusted packaging intentionally receives ONLY WIN_CSC_* (never CSC_*), so
+          # electron-builder cannot fall back to an Apple certificate.
+          for var in WIN_CSC_LINK WIN_CSC_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
+          if [ -n "${WIN_CSC_LINK:-}" ]; then
+            echo "SIGNING_MODE=windows-signed"
+            echo "UNSIGNED_DEV_BUILD=false"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "SIGNING_MODE=windows-unsigned-dev"
+            echo "UNSIGNED_DEV_BUILD=true"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Tag build without Windows signing certificate; producing unsigned artifacts (graceful degradation)."
+          fi
+          pnpm --filter @secondloop/desktop exec electron-builder --config electron-builder.yml ${{ matrix.builder_args }} --publish never
+      - name: Verify Windows Authenticode signatures
+        if: ${{ matrix.platform == 'win32' && steps.package_windows.outputs.signed == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $appExe = 'apps/desktop/release/win-unpacked/SecondLoop.exe'
+          if (-not (Test-Path -LiteralPath $appExe)) {
+            throw "Missing packaged app executable: $appExe"
+          }
+          $installer = Get-ChildItem 'apps/desktop/release' -Filter '*.exe' -File | Select-Object -First 1
+          if ($null -eq $installer) {
+            throw 'NSIS installer not found in apps/desktop/release'
+          }
+          foreach ($target in @($appExe, $installer.FullName)) {
+            $signature = Get-AuthenticodeSignature -FilePath $target
+            Write-Host "Authenticode $target => $($signature.Status)"
+            if ($signature.Status -ne 'Valid') {
+              throw "Invalid Authenticode signature on $target (Status=$($signature.Status))"
+            }
+          }
+      - name: Cleanup temporary Apple API key
+        if: ${{ always() && matrix.platform == 'darwin' }}
+        shell: bash
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            rm -f "$RUNNER_TEMP"/AuthKey_*.p8
+            echo "Removed temporary Apple API key file(s) if any."
+          fi
+      - name: Smoke test packaged app (${{ matrix.label }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/release
+          LOG_FILE="apps/desktop/release/smoke-packaged.log"
+          REPORT_FILE="apps/desktop/release/smoke-report.json"
+          if [ "${{ matrix.platform }}" = "darwin" ]; then
+            APP_PATH="$(find apps/desktop/release -maxdepth 4 -type d -name 'SecondLoop.app' | head -n 1)"
+            if [ -z "$APP_PATH" ]; then
+              APP_PATH="$(find apps/desktop/release -maxdepth 2 -type f -name '*.zip' | head -n 1)"
+            fi
+            if [ -z "$APP_PATH" ]; then
+              echo "No packaged macOS artifact found under apps/desktop/release" >&2
+              exit 1
+            fi
+            echo "Smoke app path: $APP_PATH"
+            node apps/desktop/scripts/smoke-packaged.mjs --app "$APP_PATH" --report "$REPORT_FILE" 2>&1 | tee "$LOG_FILE"
+          else
+            APP_PATH="apps/desktop/release/win-unpacked/SecondLoop.exe"
+            if [ ! -f "$APP_PATH" ]; then
+              echo "Missing packaged Windows executable: $APP_PATH" >&2
+              exit 1
+            fi
+            INSTALLER_LIST="$(find apps/desktop/release -maxdepth 1 -type f -name '*.exe' | sort)"
+            INSTALLER_COUNT=0
+            if [ -n "$INSTALLER_LIST" ]; then
+              INSTALLER_COUNT="$(printf '%s\n' "$INSTALLER_LIST" | wc -l | tr -d ' ')"
+            fi
+            if [ "$INSTALLER_COUNT" -ne 1 ]; then
+              echo "Expected exactly 1 NSIS installer (*.exe) under apps/desktop/release, found $INSTALLER_COUNT" >&2
+              if [ -n "$INSTALLER_LIST" ]; then
+                printf '%s\n' "$INSTALLER_LIST" >&2
+              fi
+              exit 1
+            fi
+            INSTALLER_PATH="$INSTALLER_LIST"
+            echo "Smoke installer path: $INSTALLER_PATH"
+            node apps/desktop/scripts/smoke-packaged.mjs --app "$APP_PATH" --installer "$INSTALLER_PATH" --verify-default-appdata-preserved --report "$REPORT_FILE" 2>&1 | tee "$LOG_FILE"
+          fi
+      - name: Upload signed release artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/latest*.yml
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload smoke logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-release-smoke-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            apps/desktop/release/smoke-report.json
+            apps/desktop/release/smoke-packaged.log
+          retention-days: 14
+          if-no-files-found: warn

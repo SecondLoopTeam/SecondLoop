@@ -28,6 +28,11 @@ vi.mock('../api.js', async (importOriginal) => {
 
 import { DesktopManagerDrawer } from './DesktopManagerDrawer.js';
 
+type UpdateStatusSnapshotFixture = DesktopUpdateCheckResult & {
+  installing?: boolean;
+  revision?: number;
+};
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const roots: Array<ReturnType<typeof createRoot>> = [];
@@ -898,5 +903,403 @@ describe('DesktopManagerDrawer · R1 fixes', () => {
     expect(
       container.querySelector<HTMLButtonElement>('[data-desktop-action="install-browser"]')?.disabled,
     ).toBe(false);
+  });
+});
+
+describe('DesktopManagerDrawer · in-place update loop', () => {
+  it('subscribes to update status, shows release notes, downloads with progress and installs in place', async () => {
+    let listener: ((status: DesktopUpdateCheckResult) => void) | null = null;
+    const unsubscribe = vi.fn();
+    let resolveDownload: ((result: DesktopUpdateCheckResult) => void) | null = null;
+    const downloadUpdate = vi.fn(
+      () =>
+        new Promise<DesktopUpdateCheckResult>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    const installUpdate = vi.fn(async () => ({ ok: true }));
+    installBridge({
+      checkForUpdates: vi.fn(async (): Promise<DesktopUpdateCheckResult> => ({
+        status: 'available',
+        message: '发现新版本 2.0.0，可点击下载更新。',
+        checkedAt: '2026-03-01T00:00:00.000Z',
+        latestVersion: '2.0.0',
+        releaseNotesSummary: '修复若干问题',
+      })),
+      downloadUpdate,
+      installUpdate,
+      onUpdateStatus: (incoming) => {
+        listener = incoming;
+        return unsubscribe;
+      },
+    });
+    const { container, root } = await mount();
+    expect(listener).toBeTypeOf('function');
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-desktop-action="download-update"]')).not.toBeNull();
+    expect(container.textContent).toContain('新版本 v2.0.0');
+    expect(container.querySelector('[data-desktop-update-result="true"]')?.textContent).toBe(
+      '发现新版本，可点击下载更新。',
+    );
+    expect(container.querySelector('[data-desktop-update-notes="true"]')?.textContent).toBe(
+      '修复若干问题',
+    );
+
+    await act(async () => {
+      listener?.({ status: 'checking', message: '正在检查更新…', checkedAt: '2026-03-01T00:00:01.000Z' });
+    });
+    const checkingButton = container.querySelector<HTMLButtonElement>(
+      '[data-desktop-action="check-update"]',
+    );
+    expect(checkingButton?.disabled).toBe(true);
+    expect(checkingButton?.textContent).toContain('检查中…');
+
+    await act(async () => {
+      listener?.({
+        status: 'available',
+        message: '发现新版本 2.0.0，可点击下载更新。',
+        checkedAt: '2026-03-01T00:00:02.000Z',
+        latestVersion: '2.0.0',
+        releaseNotesSummary: '修复若干问题',
+      });
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="download-update"]')?.click();
+    });
+    await flush();
+    expect(downloadUpdate).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-desktop-update-progress="true"]')).not.toBeNull();
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0');
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({
+        status: 'downloading',
+        message: '正在下载新版本 2.0.0（42%）…',
+        checkedAt: '2026-03-01T00:00:03.000Z',
+        latestVersion: '2.0.0',
+        downloadProgress: 42,
+      });
+    });
+    expect(container.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('42');
+    expect(
+      container.querySelector('[data-desktop-update-progress="true"]')?.textContent,
+    ).toContain('42%');
+    expect(container.querySelector('[data-desktop-update-result="true"]')?.textContent).toBe(
+      '正在下载新版本 2.0.0…',
+    );
+    expect(container.querySelector('[data-desktop-action="download-update"]')).toBeNull();
+
+    await act(async () => {
+      listener?.({
+        status: 'downloaded',
+        message: '新版本 2.0.0 已下载完成，重启应用即可安装。',
+        checkedAt: '2026-03-01T00:00:04.000Z',
+        latestVersion: '2.0.0',
+        downloadProgress: 100,
+      });
+    });
+    expect(container.textContent).toContain('已下载完成');
+    const installButton = container.querySelector<HTMLButtonElement>(
+      '[data-desktop-action="install-update"]',
+    );
+    expect(installButton).not.toBeNull();
+
+    await act(async () => {
+      resolveDownload?.({
+        status: 'downloaded',
+        message: '新版本 2.0.0 已下载完成，重启应用即可安装。',
+        checkedAt: '2026-03-01T00:00:04.000Z',
+        latestVersion: '2.0.0',
+        downloadProgress: 100,
+      });
+    });
+    await flush();
+    await act(async () => {
+      installButton?.click();
+    });
+    await flush();
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    roots.splice(roots.indexOf(root), 1);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides update actions when unconfigured or when the bridge lacks download/install methods', async () => {
+    let listener: ((status: DesktopUpdateCheckResult) => void) | null = null;
+    const unsubscribe = vi.fn();
+    installBridge({
+      checkForUpdates: vi.fn(async (): Promise<DesktopUpdateCheckResult> => ({
+        status: 'unconfigured',
+        message: '当前版本暂未配置更新源',
+        checkedAt: '2026-03-01T00:00:00.000Z',
+      })),
+      onUpdateStatus: (incoming) => {
+        listener = incoming;
+        return unsubscribe;
+      },
+    });
+    const { container, root } = await mount();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.click();
+    });
+    await flush();
+    expect(container.textContent).toContain('当前版本暂未配置更新源');
+    expect(container.querySelector('[data-desktop-action="download-update"]')).toBeNull();
+    expect(container.querySelector('[data-desktop-action="install-update"]')).toBeNull();
+
+    await act(async () => {
+      listener?.({
+        status: 'available',
+        message: '发现新版本 9.9.9，可点击下载更新。',
+        checkedAt: '2026-03-01T00:00:01.000Z',
+        latestVersion: '9.9.9',
+      });
+    });
+    expect(container.querySelector('[data-desktop-action="download-update"]')).toBeNull();
+    expect(container.textContent).toContain('新版本 v9.9.9');
+
+    await act(async () => {
+      listener?.({
+        status: 'downloaded',
+        message: '新版本 9.9.9 已下载完成，重启应用即可安装。',
+        checkedAt: '2026-03-01T00:00:02.000Z',
+        latestVersion: '9.9.9',
+        downloadProgress: 100,
+      });
+    });
+    expect(container.querySelector('[data-desktop-action="install-update"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    roots.splice(roots.indexOf(root), 1);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns to a gentle error and re-enables checking when a download call rejects', async () => {
+    const downloadUpdate = vi.fn(async (): Promise<DesktopUpdateCheckResult> => {
+      throw new Error('download failed');
+    });
+    installBridge({
+      checkForUpdates: vi.fn(async (): Promise<DesktopUpdateCheckResult> => ({
+        status: 'available',
+        message: '发现新版本 5.0.0，可点击下载更新。',
+        checkedAt: '2026-03-01T00:00:00.000Z',
+        latestVersion: '5.0.0',
+      })),
+      downloadUpdate,
+    });
+    const { container } = await mount();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.click();
+    });
+    await flush();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="download-update"]')?.click();
+    });
+    await flush();
+    expect(downloadUpdate).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-desktop-update-progress="true"]')).toBeNull();
+    expect(container.querySelector('[data-desktop-update-result="true"]')?.textContent).toBe(
+      '暂时无法连接更新源，请稍后重试。',
+    );
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.disabled,
+    ).toBe(false);
+  });
+
+  it('replays downloaded state on mount and ignores stale prefs/revisions while disabling check', async () => {
+    let listener: ((status: UpdateStatusSnapshotFixture) => void) | null = null;
+    let resolvePrefs!: (prefs: DesktopPrefs) => void;
+    const prefsPromise = new Promise<DesktopPrefs>((resolve) => {
+      resolvePrefs = resolve;
+    });
+    const checkForUpdates = vi.fn(async (): Promise<DesktopUpdateCheckResult> => ({
+      status: 'available',
+      message: '发现新版本 3.0.0，可点击下载更新。',
+      checkedAt: '2026-03-01T00:00:00.000Z',
+      latestVersion: '3.0.0',
+    }));
+    installBridge({
+      getPrefs: vi.fn(() => prefsPromise),
+      checkForUpdates,
+      installUpdate: vi.fn(async () => ({ ok: true })),
+      onUpdateStatus: (incoming) => {
+        listener = incoming as (status: UpdateStatusSnapshotFixture) => void;
+        queueMicrotask(() => {
+          listener?.({
+            status: 'downloaded',
+            message: '新版本 3.0.0 已下载完成，重启应用即可安装。',
+            checkedAt: '2026-03-01T00:00:05.000Z',
+            latestVersion: '3.0.0',
+            downloadProgress: 100,
+            revision: 5,
+          });
+        });
+        return vi.fn();
+      },
+    });
+    const { container } = await mount();
+    await flush();
+    expect(container.textContent).toContain('已下载完成');
+    expect(container.querySelector('[data-desktop-action="install-update"]')).not.toBeNull();
+    const checkButton = container.querySelector<HTMLButtonElement>(
+      '[data-desktop-action="check-update"]',
+    );
+    expect(checkButton?.disabled).toBe(true);
+
+    await act(async () => {
+      resolvePrefs(
+        prefsFixture({
+          lastUpdateStatus: 'available',
+          lastUpdateMessage: '发现新版本 3.0.0，可点击下载更新。',
+        }),
+      );
+    });
+    await flush();
+    expect(container.textContent).toContain('已下载完成');
+    expect(container.querySelector('[data-desktop-action="install-update"]')).not.toBeNull();
+
+    await act(async () => {
+      listener?.({
+        status: 'downloading',
+        message: '正在下载新版本 3.0.0（10%）…',
+        checkedAt: '2026-03-01T00:00:04.000Z',
+        latestVersion: '3.0.0',
+        downloadProgress: 10,
+        revision: 4,
+      });
+    });
+    expect(container.querySelector('[data-desktop-update-progress="true"]')).toBeNull();
+    expect(container.textContent).toContain('已下载完成');
+
+    await act(async () => {
+      checkButton?.click();
+    });
+    await flush();
+    expect(checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('keeps installing state from replay/click, disables actions, and recovers on error', async () => {
+    let listener: ((status: UpdateStatusSnapshotFixture) => void) | null = null;
+    let resolveInstall!: (result: { ok: boolean; message?: string }) => void;
+    const installUpdate = vi.fn(
+      () =>
+        new Promise<{ ok: boolean; message?: string }>((resolve) => {
+          resolveInstall = resolve;
+        }),
+    );
+    installBridge({
+      installUpdate,
+      onUpdateStatus: (incoming) => {
+        listener = incoming as (status: UpdateStatusSnapshotFixture) => void;
+        return vi.fn();
+      },
+    });
+    const { container } = await mount();
+    await act(async () => {
+      listener?.({
+        status: 'downloaded',
+        message: '新版本 4.0.0 已下载完成，重启应用即可安装。',
+        checkedAt: '2026-03-01T00:00:01.000Z',
+        latestVersion: '4.0.0',
+        downloadProgress: 100,
+        revision: 2,
+      });
+    });
+    const installButton = container.querySelector<HTMLButtonElement>(
+      '[data-desktop-action="install-update"]',
+    );
+    expect(installButton?.disabled).toBe(false);
+
+    await act(async () => {
+      installButton?.click();
+    });
+    await flush();
+    expect(installUpdate).toHaveBeenCalledTimes(1);
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.disabled,
+    ).toBe(true);
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="install-update"]')
+        ?.textContent,
+    ).toContain('正在安装…');
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="install-update"]')
+        ?.disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      resolveInstall({ ok: true });
+    });
+    await flush();
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.disabled,
+    ).toBe(true);
+
+    await act(async () => {
+      listener?.({
+        status: 'error',
+        message: '安装更新失败，请稍后重试。',
+        checkedAt: '2026-03-01T00:00:02.000Z',
+        latestVersion: '4.0.0',
+        revision: 3,
+      });
+    });
+    expect(container.querySelector('[data-desktop-action="install-update"]')).toBeNull();
+    expect(container.querySelector('[data-desktop-update-result="true"]')?.textContent).toBe(
+      '安装更新失败，请稍后重试。',
+    );
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="check-update"]')?.disabled,
+    ).toBe(false);
+  });
+
+  it('re-enables retry when installUpdate returns a failure result', async () => {
+    let listener: ((status: UpdateStatusSnapshotFixture) => void) | null = null;
+    const installUpdate = vi.fn(async () => ({
+      ok: false,
+      message: '安装更新失败，请稍后重试。',
+    }));
+    installBridge({
+      installUpdate,
+      onUpdateStatus: (incoming) => {
+        listener = incoming as (status: UpdateStatusSnapshotFixture) => void;
+        return vi.fn();
+      },
+    });
+    const { container } = await mount();
+    await act(async () => {
+      listener?.({
+        status: 'downloaded',
+        message: '新版本 4.1.0 已下载完成，重启应用即可安装。',
+        checkedAt: '2026-03-01T00:00:01.000Z',
+        latestVersion: '4.1.0',
+        downloadProgress: 100,
+        revision: 2,
+      });
+    });
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-desktop-action="install-update"]')?.click();
+    });
+    await flush();
+    expect(container.querySelector('[data-desktop-update-result="true"]')?.textContent).toBe(
+      '安装更新失败，请稍后重试。',
+    );
+    const installButton = container.querySelector<HTMLButtonElement>(
+      '[data-desktop-action="install-update"]',
+    );
+    expect(installButton?.disabled).toBe(false);
+    expect(installButton?.textContent).toContain('重启并安装');
   });
 });

@@ -1,6 +1,10 @@
 import type { DesktopPrefs, DesktopUpdateCheckResult } from '@secondloop/core';
+import { UPDATE_CHECK_UNCONFIGURED_MESSAGE } from './updater.js';
 
-export const UPDATE_CHECK_UNCONFIGURED_MESSAGE = '当前版本暂未配置更新源';
+export { UPDATE_CHECK_UNCONFIGURED_MESSAGE };
+
+// Legacy placeholder helpers kept for compatibility; the desktop shell now drives the real
+// update state machine in updater.ts (`createDesktopUpdater`).
 
 export interface UpdatePrefsSink {
   get(): DesktopPrefs;
