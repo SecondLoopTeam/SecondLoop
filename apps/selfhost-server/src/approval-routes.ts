@@ -7,6 +7,7 @@ import type {
   GraphIR,
   ListPendingApprovalsResponse,
   PendingApproval,
+  StepCheckpointKind,
 } from '@secondloop/core';
 import { isArtifactNode, sanitizeAuthWallEvidence } from '@secondloop/core';
 import type { Dependencies } from './deps.js';
@@ -47,6 +48,12 @@ const BROWSER_CHECKPOINT_KINDS: ReadonlySet<string> = new Set([
   'account_selection',
   // Issue #57 M5: slider/captcha "安全验证" handoff.
   'challenge',
+]);
+
+/** Step-control checkpoints (Issue #23 / #203): stall reports and operator takeover handoffs. */
+const STEP_CHECKPOINT_KINDS: ReadonlySet<string> = new Set<StepCheckpointKind>([
+  'stalled',
+  'operator_takeover',
 ]);
 
 /** Fields shared by every browser checkpoint, plus the per-kind whitelist. */
@@ -105,6 +112,33 @@ function browserPendingFields(
   ) {
     const sanitized = sanitizeAuthWallEvidence(payload['authWallEvidence']);
     if (sanitized !== undefined) fields['authWallEvidence'] = sanitized;
+  }
+  return fields as Partial<PendingApproval>;
+}
+
+/**
+ * Project a step-level checkpoint (`stalled` / `operator_takeover`) without routing it through
+ * the browser-only whitelist. Carries only the step-control fields the approval surface needs.
+ */
+function stepPendingFields(
+  kind: StepCheckpointKind,
+  payload: Record<string, unknown>,
+  fallbackStepLabel: string | undefined,
+): Partial<PendingApproval> {
+  const fields: Record<string, unknown> = { checkpointKind: kind };
+  const reason =
+    typeof payload['reason'] === 'string' && payload['reason'] !== ''
+      ? payload['reason']
+      : typeof payload['stallReason'] === 'string' && payload['stallReason'] !== ''
+        ? payload['stallReason']
+        : undefined;
+  if (reason !== undefined) fields['reason'] = reason;
+  for (const key of ['hint', 'stepLabel', 'browserSessionId'] as const) {
+    const value = payload[key];
+    if (typeof value === 'string' && value !== '') fields[key] = value;
+  }
+  if (fields['stepLabel'] === undefined && fallbackStepLabel !== undefined && fallbackStepLabel !== '') {
+    fields['stepLabel'] = fallbackStepLabel;
   }
   return fields as Partial<PendingApproval>;
 }
@@ -178,7 +212,7 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
         nodeId: string;
         itemKey?: string;
         attempt: number;
-        kind?: BrowserCheckpointKind;
+        kind?: BrowserCheckpointKind | StepCheckpointKind;
         checkpointId?: string;
       }
       interface TerminalMark {
@@ -214,7 +248,9 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
             ...(typeof resolvedKind === 'string' &&
             BROWSER_CHECKPOINT_KINDS.has(resolvedKind)
               ? { kind: resolvedKind as BrowserCheckpointKind }
-              : {}),
+              : typeof resolvedKind === 'string' && STEP_CHECKPOINT_KINDS.has(resolvedKind)
+                ? { kind: resolvedKind as StepCheckpointKind }
+                : {}),
             ...(typeof resolvedId === 'string' && resolvedId !== ''
               ? { checkpointId: resolvedId }
               : {}),
@@ -249,13 +285,83 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
           ? (kind as BrowserCheckpointKind)
           : undefined;
       };
+      const stepKindOfMark = (mark: CheckpointMark): StepCheckpointKind | undefined => {
+        const kind = mark.payload['checkpointKind'];
+        return typeof kind === 'string' && STEP_CHECKPOINT_KINDS.has(kind)
+          ? (kind as StepCheckpointKind)
+          : undefined;
+      };
       const checkpointIdOfMark = (mark: CheckpointMark): string | undefined => {
         const id = mark.payload['checkpointId'];
         return typeof id === 'string' && id !== '' ? id : undefined;
       };
+      const matchingWaitingCount = (
+        predicate: (candidate: (typeof waitingEntries)[number]) => boolean,
+      ): number => waitingEntries.filter(predicate).length;
       const decidedKeys = new Set(
         decided.map((row) => `${row.nodeId}\u0000${row.itemKey ?? ''}\u0000${row.attempt}`),
       );
+      /**
+       * Whether a later `checkpoint_resolved` event already cleared this wait.
+       *
+       * Shared by browser and step checkpoints so a stale event can never fall back to a
+       * kind/item match when both sides carry distinct `checkpointId`s.
+       */
+      const resolvedByEventFor = (input: {
+        nodeId: string;
+        attempt: number;
+        waitingItemKey: string | undefined;
+        mark: CheckpointMark;
+        kind: BrowserCheckpointKind | StepCheckpointKind;
+        kindOfMark: (
+          candidate: CheckpointMark,
+        ) => BrowserCheckpointKind | StepCheckpointKind | undefined;
+      }): boolean => {
+        const { nodeId, attempt, waitingItemKey, mark, kind, kindOfMark } = input;
+        const checkpointId = checkpointIdOfMark(mark);
+        return resolvedMarks.some((resolved) => {
+          if (resolved.seq <= mark.seq) return false;
+          if (resolved.nodeId !== nodeId || resolved.attempt !== attempt) return false;
+          if (checkpointId !== undefined && resolved.checkpointId === checkpointId) {
+            if (resolved.itemKey !== undefined) {
+              return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
+            }
+            if (waitingItemKey === undefined) return true;
+            // A legacy resolution without itemKey only clears an item when it uniquely
+            // identifies one sibling; ambiguous siblings must stay pending.
+            return (
+              matchingWaitingCount(
+                (candidate) =>
+                  candidate.nodeId === nodeId &&
+                  candidate.attempt === attempt &&
+                  checkpointIdOfMark(candidate.mark) === checkpointId,
+              ) === 1
+            );
+          }
+          // A delayed resolution for checkpoint A must not clear a newer wait B when both
+          // carry distinct ids, even if node/attempt/item/kind match.
+          if (
+            checkpointId !== undefined &&
+            resolved.checkpointId !== undefined &&
+            resolved.checkpointId !== checkpointId
+          ) {
+            return false;
+          }
+          if (resolved.kind === undefined || resolved.kind !== kind) return false;
+          if (resolved.itemKey !== undefined) {
+            return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
+          }
+          if (waitingItemKey === undefined) return true;
+          return (
+            matchingWaitingCount(
+              (candidate) =>
+                candidate.nodeId === nodeId &&
+                candidate.attempt === attempt &&
+                kindOfMark(candidate.mark) === kind,
+            ) === 1
+          );
+        });
+      };
 
       const graph = run.graphSnapshot as GraphIR;
       for (const entry of waitingEntries) {
@@ -281,50 +387,13 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
         if (browserKind !== undefined) {
           // A browser checkpoint is parked on a *step* node (before the output exists), so it
           // is not filtered to artifact nodes. All three kinds share this derivation.
-          const checkpointId = checkpointIdOfMark(mark);
-          const matchingWaitingCount = (
-            predicate: (candidate: (typeof waitingEntries)[number]) => boolean,
-          ): number => waitingEntries.filter(predicate).length;
-          const resolvedByEvent = resolvedMarks.some((resolved) => {
-            if (resolved.seq <= mark.seq) return false;
-            if (resolved.nodeId !== nodeId || resolved.attempt !== mark.attempt) return false;
-            if (checkpointId !== undefined && resolved.checkpointId === checkpointId) {
-              if (resolved.itemKey !== undefined) {
-                return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
-              }
-              if (waitingItemKey === undefined) return true;
-              // A legacy resolution without itemKey only clears an item when it uniquely
-              // identifies one sibling; ambiguous siblings must stay pending.
-              return (
-                matchingWaitingCount(
-                  (candidate) =>
-                    candidate.nodeId === nodeId &&
-                    candidate.attempt === mark.attempt &&
-                    checkpointIdOfMark(candidate.mark) === checkpointId,
-                ) === 1
-              );
-            }
-            if (
-              resolved.kind === undefined ||
-              resolved.kind !== browserKind ||
-              (resolved.checkpointId !== undefined &&
-                checkpointId !== undefined &&
-                resolved.checkpointId !== checkpointId)
-            ) {
-              return false;
-            }
-            if (resolved.itemKey !== undefined) {
-              return waitingItemKey !== undefined && resolved.itemKey === waitingItemKey;
-            }
-            if (waitingItemKey === undefined) return true;
-            return (
-              matchingWaitingCount(
-                (candidate) =>
-                  candidate.nodeId === nodeId &&
-                  candidate.attempt === mark.attempt &&
-                  browserKindOfMark(candidate.mark) === browserKind,
-              ) === 1
-            );
+          const resolvedByEvent = resolvedByEventFor({
+            nodeId,
+            attempt: mark.attempt,
+            waitingItemKey,
+            mark,
+            kind: browserKind,
+            kindOfMark: browserKindOfMark,
           });
           if (resolvedByEvent) continue;
           // Path A fallback: the operator answered in place and the step went on to fill the
@@ -359,6 +428,39 @@ export function registerApprovalRoutes(api: Hono, deps: Dependencies): void {
             artifactNodeId: nodeId,
             ...(waitingItemKey === undefined ? {} : { itemKey: waitingItemKey }),
             ...browserPendingFields(browserKind, mark.payload),
+          });
+          continue;
+        }
+
+        const stepKind = stepKindOfMark(mark);
+        if (stepKind !== undefined) {
+          // Step-control checkpoints are parked on a *step* node; keep them out of the
+          // browser whitelist and out of the artifact-only branch below.
+          if (node.nodeType !== 'step') continue;
+          const resolvedByEvent = resolvedByEventFor({
+            nodeId,
+            attempt: mark.attempt,
+            waitingItemKey,
+            mark,
+            kind: stepKind,
+            kindOfMark: stepKindOfMark,
+          });
+          const endedAfterWait = terminalEvents.some((terminal) => {
+            if (terminal.seq <= mark.seq) return false;
+            if (terminal.nodeId !== nodeId || terminal.attempt !== mark.attempt) return false;
+            if (terminal.itemKey !== undefined) {
+              return waitingItemKey !== undefined && terminal.itemKey === waitingItemKey;
+            }
+            return waitingItemKey === undefined;
+          });
+          if (answered || resolvedByEvent || endedAfterWait) continue;
+          pending.push({
+            runId: run.id,
+            nodeId,
+            attempt: mark.attempt,
+            artifactNodeId: nodeId,
+            ...(waitingItemKey === undefined ? {} : { itemKey: waitingItemKey }),
+            ...stepPendingFields(stepKind, mark.payload, node.label),
           });
           continue;
         }

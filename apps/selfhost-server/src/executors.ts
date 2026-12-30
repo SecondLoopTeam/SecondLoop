@@ -46,6 +46,7 @@ import {
   MEDIA_MIME_TYPES,
   SKILL_EVOLVE_TOOL_NAME,
   buildSharedContextForAgent,
+  collectEnvReferences,
   collectInterpolationReferences,
   interpolate,
   normalizeBlackboard,
@@ -461,37 +462,8 @@ function workflowEnvCandidates(
   return out;
 }
 
-/**
- * Collect the keys explicitly referenced via `{{env:KEY}}` in a piece of text.
- *
- * Mirrors core's `collectInterpolationReferences` token scanner (including the `\{{` escape)
- * so an escaped token never authorises a secret decryption.
- */
-export function collectEnvReferences(text: string | null | undefined): Set<string> {
-  const keys = new Set<string>();
-  if (text === undefined || text === null || text === '') return keys;
-  let index = 0;
-  while (index < text.length) {
-    if (text[index] === '\\' && text.startsWith('{{', index + 1)) {
-      index += 3;
-      continue;
-    }
-    if (text[index] === '{' && text[index + 1] === '{') {
-      const close = text.indexOf('}}', index + 2);
-      if (close !== -1) {
-        const inner = text.slice(index + 2, close).trim();
-        if (inner.startsWith('env:')) {
-          const key = inner.slice('env:'.length).trim();
-          if (key !== '') keys.add(key);
-          index = close + 2;
-          continue;
-        }
-      }
-    }
-    index += 1;
-  }
-  return keys;
-}
+/** Re-exported from `@secondloop/core` (Issue #203): the pure scanner lives beside the resolver. */
+export { collectEnvReferences };
 
 function collectEnvReferencesFromTexts(
   texts: readonly (string | null | undefined)[],

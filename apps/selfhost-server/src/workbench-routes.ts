@@ -283,7 +283,7 @@ export async function reconcileSecretFilled(
  * variant-touching mutation in a batch. Gate 3 (a container self-test) is intentionally NOT run
  * here — this is the fast pre-write check, not the evolution self-test.
  */
-async function assertScriptsPassStaticGates(
+export async function assertScriptsPassStaticGates(
   graph: GraphIR,
   mutations: readonly GraphMutation[],
 ): Promise<void> {

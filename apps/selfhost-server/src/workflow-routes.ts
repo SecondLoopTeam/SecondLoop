@@ -8,20 +8,40 @@ import type {
   CreateWorkflowResponse,
   FrozenListSummary,
   GraphIR,
+  GraphMutation,
   ImportWorkflowResult,
   ListFrozenListsResponse,
   ListWorkflowsResponse,
   ListWorkflowTemplatesResponse,
   ModelView,
   ProviderView,
+  StepNode,
+  TypeDiagnostic,
   WorkflowSummary,
 } from '@secondloop/core';
-import { computeBlackboardContentHash, mergeSharedSettings } from '@secondloop/core';
+import {
+  computeBlackboardContentHash,
+  mergeSharedSettings,
+  validateGraph,
+  validateTypes,
+} from '@secondloop/core';
 import type { WorkflowRow } from '@secondloop/db';
 import type { Dependencies } from './deps.js';
 import { listSkills } from './skills.js';
 import { buildTemplateGraph, listTemplates, templatePositions } from './workflow-templates.js';
 import { deleteRunCascade } from './run-cleanup.js';
+import {
+  findForbiddenAgentPayload,
+  validateEnvBindingKinds,
+  validateProposalAccountBindings,
+  validateStepConfigForAgent,
+} from './graph-mutation-contract.js';
+import { SkillEvolutionGateError } from './skill-evolve-guard.js';
+import {
+  assertScriptsPassStaticGates,
+  loadEnvironmentAndAccountSummaries,
+  validateBlackboardForStore,
+} from './workbench-routes.js';
 import {
   WorkflowImportError,
   buildWorkflowExportV2,
@@ -122,6 +142,190 @@ async function readBodyWithLimit(
     offset += chunk.byteLength;
   }
   return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Issue #203 review: validate the imported graph's basic node/port/edge shape BEFORE
+ * `planWorkflowImport` and `validateGraph`. `planWorkflowImport` only asserts the top-level
+ * arrays, while topology validation assumes e.g. a step's `outputs` is an array and reads
+ * `.length`; a malformed document must be a stable 400, never a 500.
+ *
+ * Returns a readable message or `null` (missing/invalid top-level fields are left to
+ * `planWorkflowImport`'s own structured `WorkflowImportError`).
+ */
+function validateImportedDataTypeShape(value: unknown, path: string): string | null {
+  if (!isPlainObject(value)) return `${path} 必须是对象`;
+  if (typeof value['media'] !== 'string' || value['media'].trim() === '') {
+    return `${path}.media 必须是非空字符串`;
+  }
+  if (value['cardinality'] !== 'single' && value['cardinality'] !== 'list') {
+    return `${path}.cardinality 必须是 single 或 list`;
+  }
+  if (value['requiredFields'] !== undefined && !isPlainObject(value['requiredFields'])) {
+    return `${path}.requiredFields 必须是对象`;
+  }
+  const mediaConstraints = value['mediaConstraints'];
+  if (mediaConstraints !== undefined) {
+    if (!isPlainObject(mediaConstraints)) return `${path}.mediaConstraints 必须是对象`;
+    if (
+      mediaConstraints['aspectRatio'] !== undefined &&
+      typeof mediaConstraints['aspectRatio'] !== 'string'
+    ) {
+      return `${path}.mediaConstraints.aspectRatio 必须是字符串`;
+    }
+    if (
+      mediaConstraints['mimeTypes'] !== undefined &&
+      !Array.isArray(mediaConstraints['mimeTypes'])
+    ) {
+      return `${path}.mediaConstraints.mimeTypes 必须是数组`;
+    }
+  }
+  if (value['elementType'] !== undefined) {
+    return validateImportedDataTypeShape(value['elementType'], `${path}.elementType`);
+  }
+  return null;
+}
+
+function validateImportedGraphShape(rawExport: unknown): string | null {
+  if (!isPlainObject(rawExport)) return null;
+  const graphRaw = rawExport['graph'];
+  if (!isPlainObject(graphRaw)) return null;
+  const nodesRaw = graphRaw['nodes'];
+  if (!Array.isArray(nodesRaw)) return null;
+  const edgesRaw = graphRaw['edges'];
+  if (edgesRaw !== undefined && !Array.isArray(edgesRaw)) {
+    return 'graph.edges 必须是数组';
+  }
+  for (let index = 0; index < nodesRaw.length; index += 1) {
+    const node = nodesRaw[index];
+    const where = `graph.nodes[${String(index)}]`;
+    if (!isPlainObject(node)) return `${where} 必须是对象`;
+    const nodeId = node['id'];
+    if (typeof nodeId !== 'string' || nodeId.trim() === '') {
+      return `${where}.id 必须是非空字符串`;
+    }
+    const nodeType = node['nodeType'];
+    if (nodeType !== 'artifact' && nodeType !== 'step') {
+      return `${where}.nodeType 必须是 artifact 或 step`;
+    }
+    if (nodeType === 'artifact') {
+      const dataTypeError = validateImportedDataTypeShape(
+        node['dataType'],
+        `节点「${nodeId}」的 dataType`,
+      );
+      if (dataTypeError !== null) return dataTypeError;
+      continue;
+    }
+    for (const side of ['inputs', 'outputs'] as const) {
+      const ports = node[side];
+      if (!Array.isArray(ports)) {
+        return `节点「${nodeId}」的 ${side} 必须是数组`;
+      }
+      for (let portIndex = 0; portIndex < ports.length; portIndex += 1) {
+        const port = ports[portIndex];
+        if (!isPlainObject(port)) {
+          return `节点「${nodeId}」的 ${side}[${String(portIndex)}] 必须是对象`;
+        }
+        if (typeof port['slot'] !== 'string') {
+          return `节点「${nodeId}」的 ${side}[${String(portIndex)}].slot 必须是字符串`;
+        }
+        const dataTypeError = validateImportedDataTypeShape(
+          port['dataType'],
+          `节点「${nodeId}」的 ${side}[${String(portIndex)}].dataType`,
+        );
+        if (dataTypeError !== null) return dataTypeError;
+      }
+    }
+  }
+  if (edgesRaw !== undefined) {
+    for (let index = 0; index < edgesRaw.length; index += 1) {
+      const edge = edgesRaw[index];
+      const where = `graph.edges[${String(index)}]`;
+      if (!isPlainObject(edge)) return `${where} 必须是对象`;
+      for (const field of ['id', 'source', 'target', 'slot', 'direction', 'kind'] as const) {
+        const value = edge[field];
+        if (typeof value !== 'string' || value === '') {
+          return `${where}.${field} 必须是非空字符串`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Credential-shaped field names that must never arrive as hardcoded literals in an imported
+ * workflow. Mirrors the v2 export scrubber's key vocabulary (without `baseUrl`, which is a
+ * non-secret endpoint but is still scrubbed on export).
+ */
+const IMPORT_CREDENTIAL_KEY_PATTERN =
+  /^(api[-_]?(?:key|token)|access[-_]?token|secret[-_]?key|authorization|proxy[-_]?authorization|x-api-key|password|token)$/i;
+
+/** Returns the dotted path of a hardcoded credential field, or `null` when none is present. */
+function findHardcodedCredentialField(
+  value: unknown,
+  path = '$',
+  seen = new WeakSet<object>(),
+): string | null {
+  if (value === null || typeof value !== 'object') return null;
+  if (seen.has(value)) return null;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const hit = findHardcodedCredentialField(value[index], `${path}[${String(index)}]`, seen);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (
+      IMPORT_CREDENTIAL_KEY_PATTERN.test(key) &&
+      ((typeof item === 'string' && item.trim() !== '' && !item.includes('{{')) ||
+        typeof item === 'number' || typeof item === 'boolean')
+    ) {
+      return `${path}.${key}`;
+    }
+    const nested = findHardcodedCredentialField(item, `${path}.${key}`, seen);
+    if (nested !== null) return nested;
+  }
+  return null;
+}
+
+/**
+ * Issue #203: reject any blackboard `secretRefs` pointer that cannot be verified in this
+ * workspace's vault. An imported document must never be able to alias another workspace's or a
+ * fabricated vault pointer into the new draft. Empty `secretRefs` (the normal v2 export shape)
+ * passes unchanged; a vault-backed pointer is accepted only when `describe` finds it live.
+ */
+async function verifyImportedSecretRefs(
+  deps: Dependencies,
+  blackboard: BlackboardSnapshot,
+): Promise<string | null> {
+  const entries = Object.entries(blackboard.secretRefs ?? {});
+  if (entries.length === 0) return null;
+  const vault = deps.secretVault;
+  if (vault === undefined) {
+    return `导入文件包含共享密钥指针（${entries
+      .map(([key]) => key)
+      .join('、')}），但当前工作区无法验证这些密钥引用`;
+  }
+  for (const [key, ref] of entries) {
+    const description = await vault
+      .describe(deps.config.workspaceId, ref.vaultId)
+      .catch(() => null);
+    if (description === null) {
+      return `导入的共享密钥「${key}」指向未在当前工作区验证的密钥引用`;
+    }
+    if (ref.filled === true && description.filled !== true) {
+      return `导入的共享密钥「${key}」在当前工作区尚未填写`;
+    }
+  }
+  return null;
 }
 
 export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
@@ -316,6 +520,10 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       return c.json({ error: '导入请求体必须是 JSON 对象' }, 400);
     }
     const body = rawBody as { export?: unknown; remap?: unknown; dryRun?: unknown };
+    const graphShapeError = validateImportedGraphShape(body.export);
+    if (graphShapeError !== null) {
+      return c.json({ error: `导入的工作流结构不合法：${graphShapeError}` }, 400);
+    }
     const models: ModelView[] =
       deps.catalog === undefined ? [] : await deps.catalog.listModels();
     const providers: ProviderView[] =
@@ -344,17 +552,124 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       throw error;
     }
 
+    // Issue #203: the import path used to stop at model remapping, leaving every structural,
+    // script, forbidden-key and account gate the draft paths enforce as an import bypass.
+    // Validate the raw blackboard shape first so malformed secretRefs/entries cannot normalise
+    // silently into a clean-looking snapshot.
+    if (isPlainObject(body.export) && body.export['blackboard'] !== undefined) {
+      const blackboardValidation = validateBlackboardForStore(body.export['blackboard']);
+      if (!blackboardValidation.ok) {
+        return c.json({ error: blackboardValidation.error }, 400);
+      }
+    }
+
+    const graphIssues = validateGraph(plan.graph);
+    if (graphIssues.length > 0) {
+      return c.json(
+        {
+          error: `导入的工作流结构不合法：${graphIssues.map((issue) => issue.message).join('；')}`,
+          issues: graphIssues,
+        },
+        400,
+      );
+    }
+    const diagnostics: TypeDiagnostic[] = validateTypes(plan.graph);
+
+    const forbidden = findForbiddenAgentPayload(plan.graph, { actionIntent: false });
+    if (forbidden !== null) {
+      return c.json({ error: forbidden.reason, field: forbidden.field }, 400);
+    }
+    const credentialField =
+      findHardcodedCredentialField(plan.graph) ??
+      findHardcodedCredentialField(plan.blackboard.entries);
+    if (credentialField !== null) {
+      return c.json(
+        { error: `导入的工作流包含硬编码凭据字段（${credentialField}），请改用环境变量或共享密钥` },
+        400,
+      );
+    }
+
+    const stepNodes = plan.graph.nodes.filter(
+      (node): node is StepNode => node.nodeType === 'step',
+    );
+    for (const node of stepNodes) {
+      const configError = validateStepConfigForAgent(node.config);
+      if (configError !== null) return c.json({ error: configError }, 400);
+      const config = isPlainObject(node.config) ? node.config : {};
+      const boundKey = config['browserProfileKey'];
+      if (typeof boundKey === 'string' && boundKey.trim().startsWith('device.')) {
+        return c.json(
+          {
+            error: `设备信任态由网络代理与反爬分区管理，不能绑定到工作流步骤（节点 ${node.id} 绑定 ${boundKey.trim()}）`,
+          },
+          400,
+        );
+      }
+    }
+
+    // Static script gates evaluate the effective variant package through the same extractor as
+    // workbench mutations; addStep candidates carry every step's private variant.
+    const scriptGateMutations = stepNodes.map(
+      (node) => ({ kind: 'addStep', node }) as GraphMutation,
+    );
+    try {
+      await assertScriptsPassStaticGates(plan.graph, scriptGateMutations);
+    } catch (error) {
+      if (error instanceof SkillEvolutionGateError) {
+        return c.json(
+          { error: `导入的工作流包含不合规脚本：${error.message}`, failures: error.failures },
+          400,
+        );
+      }
+      throw error;
+    }
+
+    const stepConfigMutations = stepNodes.map(
+      (node) =>
+        ({
+          kind: 'updateStep',
+          nodeId: node.id,
+          patch: { config: node.config ?? {} },
+        }) as unknown as GraphMutation,
+    );
+    const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
+    const envKindError = validateEnvBindingKinds(stepConfigMutations, environment);
+    if (envKindError !== null) return c.json({ error: envKindError }, 400);
+    if (accounts !== undefined) {
+      const skills = await listSkills(deps.config.skillsRoot);
+      const violations = validateProposalAccountBindings({
+        graph: plan.graph,
+        mutations: stepConfigMutations,
+        accounts,
+        skills,
+      });
+      if (violations.length > 0) {
+        return c.json(
+          {
+            error: `浏览器步骤需要先指定要使用的网站账号：${violations
+              .map((violation) => violation.error)
+              .join('；')}`,
+          },
+          400,
+        );
+      }
+    }
+
+    const secretRefError = await verifyImportedSecretRefs(deps, plan.blackboard);
+    if (secretRefError !== null) return c.json({ error: secretRefError }, 400);
+
     const graphId = randomUUID();
     // Dry run: every check above (and `planWorkflowImport`) already ran, so the response is the
     // exact same shape a real import returns — minus the create/save. The `graphId` is a
     // throwaway: nothing is persisted, and the `dryRun: true` marker tells the caller so.
     if (body.dryRun === true) {
-      const preview: ImportWorkflowResult = {
+      const preview: ImportWorkflowResult & { diagnostics: TypeDiagnostic[] } = {
         graphId,
         name: plan.name,
         matched: plan.matched,
         unmapped: plan.unmapped,
         dryRun: true,
+        diagnostics,
       };
       return c.json(preview, 200);
     }
@@ -372,11 +687,12 @@ export function registerWorkflowRoutes(api: Hono, deps: Dependencies): void {
       blackboard: plan.blackboard,
       positions: plan.positions,
     });
-    const response: ImportWorkflowResult = {
+    const response: ImportWorkflowResult & { diagnostics: TypeDiagnostic[] } = {
       graphId,
       name: plan.name,
       matched: plan.matched,
       unmapped: plan.unmapped,
+      diagnostics,
     };
     return c.json(response, 201);
   });

@@ -236,6 +236,22 @@ export function variantGateCandidates(
         // A supplied variant replaces scripts wholesale; an omitted map clears them.
         scripts: mutation.patch.variant.scripts ?? {},
       };
+    } else if (
+      mutation.kind === 'promoteVariantToSkill' ||
+      mutation.kind === 'exportLightToSkill'
+    ) {
+      // Issue #203: promotion/export writes the node's private variant (when present) to the
+      // public `skills/` directory, so it must pass the same static gate as any other variant
+      // write. A light step with no variant publishes its prompt only and has no scripts to gate.
+      nodeId = mutation.nodeId;
+      const node = nodes.get(nodeId);
+      const variant =
+        node !== undefined && node.nodeType === 'step' ? node.skillRef?.variant : undefined;
+      if (variant === undefined) continue;
+      proposed = {
+        skillMarkdown: variant.skillMarkdown,
+        scripts: variant.scripts ?? {},
+      };
     } else {
       continue;
     }

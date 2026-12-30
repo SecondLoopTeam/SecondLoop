@@ -8,6 +8,15 @@
  *
  * Pure TypeScript only.
  */
+import type {
+  MigrationChannelScope,
+  MigrationChannelStatus,
+  MigrationClipboardSecretImportRequest,
+  MigrationClipboardSecretImportResult,
+  MigrationDeepLinkPayload,
+  MigrationEvent,
+  MigrationStartResult,
+} from '../contracts/migration.js';
 
 export type DesktopLifecyclePhase =
   | 'starting'
@@ -236,4 +245,20 @@ export interface DesktopBridgeApi {
   /** Subscribe to main-window fullscreen transitions; returns an unsubscribe function. */
   onFullscreenChange?(listener: (fullscreen: boolean) => void): () => void;
   showMainWindow?(): Promise<void>;
+  /** Read the current in-memory local migration channel status (never contains the token). */
+  getMigrationStatus?(): Promise<MigrationChannelStatus>;
+  /** Start (or reuse) the in-memory migration channel and return its one-time bearer token. */
+  startMigrationChannel?(scope?: MigrationChannelScope): Promise<MigrationStartResult>;
+  /** Stop the migration channel and revoke its token. */
+  stopMigrationChannel?(): Promise<MigrationChannelStatus>;
+  /** Reset the soft trial circuit breaker so the external assistant can continue. */
+  resetMigrationTrialCircuit?(): Promise<MigrationChannelStatus>;
+  /** Import one secret read once from the system clipboard into the workspace vault. */
+  importMigrationSecretFromClipboard?(
+    request: MigrationClipboardSecretImportRequest,
+  ): Promise<MigrationClipboardSecretImportResult>;
+  /** Subscribe to live migration channel events; returns an unsubscribe function. */
+  onMigrationEvent?(listener: (event: MigrationEvent) => void): () => void;
+  /** Subscribe to notification click deep links; returns an unsubscribe function. */
+  onNotificationDeepLink?(listener: (payload: MigrationDeepLinkPayload) => void): () => void;
 }
