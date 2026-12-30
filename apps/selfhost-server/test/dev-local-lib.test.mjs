@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -22,6 +22,7 @@ import {
   SIGNING_SECRET_ENV,
   buildDesktopLaunchEnv,
   buildServerEnv,
+  classifyTaskkillResult,
   desktopServerBundlePath,
   devDesktopPaths,
   devPaths,
@@ -122,7 +123,30 @@ setInterval(() => {}, 1000);
   return { root, fakeBin, fakePnpmScript };
 }
 
-function spawnDevLocal(root, fakeBin, fakePnpmScript, pidFile, childPidFile) {
+function createCustomDesktopRoot({ pnpmScript, electronScript = '#!/bin/sh\nexit 0\n' }) {
+  const root = tempDir('sl-dev-local-root-');
+  const electronDir = join(root, 'apps', 'desktop', 'node_modules', 'electron');
+  mkdirSync(join(electronDir, 'dist'), { recursive: true });
+  const electronBinary = join(electronDir, 'dist', 'electron');
+  writeFileSync(electronBinary, electronScript, 'utf8');
+  chmodSync(electronBinary, 0o755);
+  writeFileSync(join(electronDir, 'path.txt'), 'electron', 'utf8');
+
+  const fakeBin = join(root, 'fake-bin');
+  mkdirSync(fakeBin, { recursive: true });
+  const fakePnpmScript = join(root, 'pnpm.cjs');
+  writeFileSync(fakePnpmScript, pnpmScript, 'utf8');
+  const fakePnpm = join(fakeBin, 'pnpm');
+  writeFileSync(
+    fakePnpm,
+    '#!/bin/sh\nexec "$SL_FAKE_NODE" "$SL_FAKE_PNPM_SCRIPT" "$@"\n',
+    'utf8',
+  );
+  chmodSync(fakePnpm, 0o755);
+  return { root, fakeBin, fakePnpmScript, electronBinary };
+}
+
+function spawnDevLocal(root, fakeBin, fakePnpmScript, pidFile, childPidFile, extraEnv = {}) {
   const child = spawn(process.execPath, [DEV_LOCAL_SCRIPT], {
     cwd: root,
     env: {
@@ -132,6 +156,7 @@ function spawnDevLocal(root, fakeBin, fakePnpmScript, pidFile, childPidFile) {
       SL_FAKE_PNPM_SCRIPT: fakePnpmScript,
       SL_FAKE_PNPM_PIDFILE: pidFile,
       SL_FAKE_PNPM_CHILD_PIDFILE: childPidFile,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -143,6 +168,20 @@ function spawnDevLocal(root, fakeBin, fakePnpmScript, pidFile, childPidFile) {
     output += chunk;
   });
   return { child, output: () => output };
+}
+
+async function waitForNonEmptyFile(path, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const text = readFileSync(path, 'utf8');
+      if (text.trim() !== '') return text;
+    } catch {
+      // not written yet
+    }
+    await wait(50);
+  }
+  throw new Error(`timed out waiting for file content ${path}`);
 }
 
 afterEach(() => {
@@ -367,6 +406,194 @@ describe('dev-local-lib helpers', () => {
 });
 
 
+describe('dev-local isolation and Windows kill helpers', () => {
+  it.skipIf(process.platform === 'win32')(
+    'rejects symlink aliases at every desktop path level even inside the checkout',
+    () => {
+      const root1 = tempDir();
+      const root1Real = realpathSync(root1);
+      mkdirSync(join(root1Real, '.secondloop', 'dev'), { recursive: true });
+      symlinkSync(
+        root1Real,
+        join(root1Real, '.secondloop', 'dev', 'desktop'),
+        'dir',
+      );
+      expect(() => resolveSafeDevDesktopPaths(root1)).toThrow(/软链/u);
+
+      const root2 = tempDir();
+      const root2Real = realpathSync(root2);
+      mkdirSync(join(root2Real, '.secondloop', 'dev'), { recursive: true });
+      symlinkSync(
+        join(root2Real, '.secondloop', 'dev'),
+        join(root2Real, '.secondloop', 'dev', 'desktop'),
+        'dir',
+      );
+      expect(() => resolveSafeDevDesktopPaths(root2)).toThrow(/软链/u);
+
+      const root3 = tempDir();
+      const root3Real = realpathSync(root3);
+      mkdirSync(join(root3Real, '.secondloop'), { recursive: true });
+      symlinkSync(
+        join(root3Real, '.secondloop'),
+        join(root3Real, '.secondloop', 'dev'),
+        'dir',
+      );
+      expect(() => resolveSafeDevDesktopPaths(root3)).toThrow(/软链/u);
+
+      const root4 = tempDir();
+      const root4Real = realpathSync(root4);
+      mkdirSync(join(root4Real, 'internal'), { recursive: true });
+      symlinkSync(join(root4Real, 'internal'), join(root4Real, '.secondloop'), 'dir');
+      expect(() => resolveSafeDevDesktopPaths(root4)).toThrow(/软链/u);
+    },
+  );
+
+  it('finds platform-specific Electron binaries in a custom dist when path.txt is absent', () => {
+    const overrideMac = tempDir('sl-electron-mac-');
+    const macBundleBinary = join(
+      overrideMac,
+      'Electron.app',
+      'Contents',
+      'MacOS',
+      'Electron',
+    );
+    mkdirSync(dirname(macBundleBinary), { recursive: true });
+    writeFileSync(macBundleBinary, '#!/bin/sh\n', 'utf8');
+    chmodSync(macBundleBinary, 0o755);
+    expect(
+      resolveElectronBinary({
+        root: tempDir(),
+        platform: 'darwin',
+        env: { ELECTRON_OVERRIDE_DIST_PATH: overrideMac },
+      }),
+    ).toBe(macBundleBinary);
+
+    const overrideMacFallback = tempDir('sl-electron-mac-fallback-');
+    const macPlainBinary = join(overrideMacFallback, 'electron');
+    writeFileSync(macPlainBinary, '#!/bin/sh\n', 'utf8');
+    chmodSync(macPlainBinary, 0o755);
+    expect(
+      resolveElectronBinary({
+        root: tempDir(),
+        platform: 'darwin',
+        env: { ELECTRON_OVERRIDE_DIST_PATH: overrideMacFallback },
+      }),
+    ).toBe(macPlainBinary);
+
+    const overrideWin = tempDir('sl-electron-win-');
+    const winBinary = join(overrideWin, 'electron.exe');
+    writeFileSync(winBinary, '', 'utf8');
+    expect(
+      resolveElectronBinary({
+        root: tempDir(),
+        platform: 'win32',
+        env: { ELECTRON_OVERRIDE_DIST_PATH: overrideWin },
+      }),
+    ).toBe(winBinary);
+
+    const overrideLinux = tempDir('sl-electron-linux-');
+    const linuxBinary = join(overrideLinux, 'electron');
+    writeFileSync(linuxBinary, '#!/bin/sh\n', 'utf8');
+    chmodSync(linuxBinary, 0o755);
+    expect(
+      resolveElectronBinary({
+        root: tempDir(),
+        platform: 'linux',
+        env: { ELECTRON_OVERRIDE_DIST_PATH: overrideLinux },
+      }),
+    ).toBe(linuxBinary);
+  });
+
+  it('signals only the POSIX process group and never falls back to a bare PID', () => {
+    const calls = [];
+    const okKill = (pid, signal) => {
+      calls.push([pid, signal]);
+    };
+    expect(signalProcessTree(4321, 'SIGTERM', { platform: 'linux', kill: okKill })).toBe(true);
+    expect(calls).toEqual([[-4321, 'SIGTERM']]);
+
+    calls.length = 0;
+    const esrchKill = (pid, signal) => {
+      calls.push([pid, signal]);
+      const error = new Error('no such process');
+      error.code = 'ESRCH';
+      throw error;
+    };
+    expect(signalProcessTree(4321, 'SIGTERM', { platform: 'linux', kill: esrchKill })).toBe(false);
+    expect(calls).toEqual([[-4321, 'SIGTERM']]);
+
+    calls.length = 0;
+    const epermKill = (pid, signal) => {
+      calls.push([pid, signal]);
+      const error = new Error('operation not permitted');
+      error.code = 'EPERM';
+      throw error;
+    };
+    expect(() =>
+      signalProcessTree(4321, 'SIGKILL', { platform: 'linux', kill: epermKill }),
+    ).toThrow(/operation not permitted/u);
+    expect(calls).toEqual([[-4321, 'SIGKILL']]);
+  });
+
+  it('classifies Windows taskkill outcomes without treating failures as clean exits', () => {
+    expect(classifyTaskkillResult({ pid: 42, exitCode: 0 })).toMatchObject({
+      ok: true,
+      alreadyGone: false,
+      message: null,
+    });
+    expect(
+      classifyTaskkillResult({
+        pid: 42,
+        exitCode: 128,
+        stderr: 'ERROR: The process "42" not found.',
+      }),
+    ).toMatchObject({ ok: true, alreadyGone: true, message: null });
+    expect(classifyTaskkillResult({ pid: 42, exitCode: 128, stderr: '' })).toMatchObject({
+      ok: true,
+      alreadyGone: true,
+      message: null,
+    });
+    expect(
+      classifyTaskkillResult({
+        pid: 42,
+        exitCode: 1,
+        stderr: 'ERROR: The process "42" not found.',
+      }),
+    ).toMatchObject({ ok: true, alreadyGone: true, message: null });
+
+    const denied = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 128,
+      stderr: 'ERROR: The process with PID 42 could not be terminated. Access is denied.',
+    });
+    expect(denied).toMatchObject({ ok: false, alreadyGone: false });
+    expect(denied.message).toContain('PID 42');
+    expect(denied.message).toContain('exit code 128');
+    expect(denied.message).toContain('Access is denied');
+
+    const failed = classifyTaskkillResult({
+      pid: 42,
+      exitCode: 1,
+      stderr: 'ERROR: unexpected taskkill failure',
+    });
+    expect(failed).toMatchObject({ ok: false, alreadyGone: false });
+    expect(failed.message).toContain('PID 42');
+    expect(failed.message).toContain('exit code 1');
+    expect(failed.message).toContain('unexpected taskkill failure');
+
+    const spawnFailed = classifyTaskkillResult({
+      pid: 42,
+      exitCode: null,
+      spawnErrorCode: 'ENOENT',
+      spawnErrorMessage: 'spawn taskkill.exe ENOENT',
+    });
+    expect(spawnFailed).toMatchObject({ ok: false, alreadyGone: false });
+    expect(spawnFailed.message).toContain('PID 42');
+    expect(spawnFailed.message).toContain('ENOENT');
+    expect(spawnFailed.message).toContain('spawn taskkill.exe ENOENT');
+  });
+});
+
 describe('dev-local lifecycle hardening', () => {
   it('preserves non-zero signal exit codes and aligns stop grace with desktop lifecycle', () => {
     expect(exitCodeForSignal('SIGHUP')).toBe(129);
@@ -584,4 +811,194 @@ setInterval(() => {}, 1000);`,
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses to spawn a new child once shutdown has started even when an in-flight build exits 0',
+    async () => {
+      const { root, fakeBin, fakePnpmScript } = createCustomDesktopRoot({
+        pnpmScript: `const fs = require('node:fs');
+process.on('SIGTERM', () => {});
+fs.appendFileSync(process.env.SL_BUILD_INVOCATIONS, String(process.pid) + '\\n');
+setTimeout(() => process.exit(0), 700);
+`,
+      });
+      const invocations = join(root, 'invocations.log');
+      const { child, output } = spawnDevLocal(
+        root,
+        fakeBin,
+        fakePnpmScript,
+        join(root, 'unused.pid'),
+        join(root, 'unused-child.pid'),
+        { SL_BUILD_INVOCATIONS: invocations },
+      );
+      let buildPid;
+      try {
+        const first = await waitForNonEmptyFile(invocations, 5000);
+        buildPid = Number(first.trim().split('\n')[0]);
+        const exitPromise = waitForExit(child, 10000);
+        child.kill('SIGTERM');
+        const { code, signal } = await exitPromise;
+        expect({ code, signal, output: output() }).toMatchObject({ code: 143, signal: null });
+        const lines = readFileSync(invocations, 'utf8')
+          .trim()
+          .split('\n')
+          .filter((line) => line !== '');
+        expect(lines).toHaveLength(1);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        if (buildPid !== undefined) {
+          try {
+            process.kill(-buildPid, 'SIGKILL');
+          } catch {
+            // already gone
+          }
+        }
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'unregisters an empty POSIX build PGID immediately on exit instead of keeping it for shutdown',
+    async () => {
+      const scratch = tempDir('sl-dev-local-pgid-');
+      const buildPids = join(scratch, 'build.pids');
+      const desktopStarted = join(scratch, 'desktop-started');
+      const killLog = join(scratch, 'kill.log');
+      const preload = join(scratch, 'preload.cjs');
+      writeFileSync(
+        preload,
+        `const fs = require('node:fs');
+const originalKill = process.kill.bind(process);
+process.kill = function (pid, signal) {
+  try {
+    fs.appendFileSync(process.env.SL_KILL_LOG, JSON.stringify({
+      pid,
+      signal: signal === undefined ? null : signal,
+      afterDesktopStart: fs.existsSync(process.env.SL_DESKTOP_STARTED),
+    }) + '\\n');
+  } catch {}
+  return originalKill(pid, signal);
+};
+`,
+        'utf8',
+      );
+      const { root, fakeBin, fakePnpmScript } = createCustomDesktopRoot({
+        pnpmScript: `const fs = require('node:fs');
+fs.appendFileSync(process.env.SL_BUILD_PIDS, String(process.pid) + '\\n');
+process.exit(0);
+`,
+        electronScript: `#!/bin/sh
+: > "$SL_DESKTOP_STARTED"
+sleep 0.3
+exit 0
+`,
+      });
+      const { child, output } = spawnDevLocal(
+        root,
+        fakeBin,
+        fakePnpmScript,
+        join(root, 'unused.pid'),
+        join(root, 'unused-child.pid'),
+        {
+          NODE_OPTIONS: `--require ${preload}`,
+          SL_BUILD_PIDS: buildPids,
+          SL_DESKTOP_STARTED: desktopStarted,
+          SL_KILL_LOG: killLog,
+        },
+      );
+      try {
+        const { code, signal } = await waitForExit(child, 15000);
+        expect({ code, signal, output: output() }).toMatchObject({ code: 0, signal: null });
+        const firstBuildPid = Number(
+          readFileSync(buildPids, 'utf8').trim().split('\n')[0],
+        );
+        const entries = readFileSync(killLog, 'utf8')
+          .trim()
+          .split('\n')
+          .filter((line) => line !== '')
+          .map((line) => JSON.parse(line));
+        const buildProbes = entries.filter(
+          (entry) => entry.pid === -firstBuildPid && entry.signal === 0,
+        );
+        expect(buildProbes.some((entry) => entry.afterDesktopStart === false)).toBe(true);
+        expect(buildProbes.some((entry) => entry.afterDesktopStart === true)).toBe(false);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    },
+  );
+
+  it('logs Windows taskkill failures, keeps a non-zero exit and never silently falls back to root-only kill', async () => {
+    const scratch = tempDir('sl-dev-local-taskkill-');
+    const preload = join(scratch, 'preload.cjs');
+    writeFileSync(
+      preload,
+      `if (process.platform !== 'win32') {
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+}
+`,
+      'utf8',
+    );
+    const pidFile = join(scratch, 'pnpm.pid');
+    const childPidFile = join(scratch, 'child.pid');
+    const { root, fakeBin, fakePnpmScript } = createCustomDesktopRoot({
+      pnpmScript: `const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+fs.writeFileSync(process.env.SL_WIN_PIDFILE, String(process.pid));
+const child = spawn(process.env.SL_WIN_NODE, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+fs.writeFileSync(process.env.SL_WIN_CHILD_PIDFILE, String(child.pid));
+setInterval(() => {}, 1000);
+`,
+    });
+    const { child, output } = spawnDevLocal(
+      root,
+      fakeBin,
+      fakePnpmScript,
+      pidFile,
+      childPidFile,
+      {
+        NODE_OPTIONS: `--require ${preload}`,
+        npm_execpath: fakePnpmScript,
+        SL_FAKE_NODE: process.execPath,
+        SL_WIN_NODE: process.execPath,
+        SL_WIN_PIDFILE: pidFile,
+        SL_WIN_CHILD_PIDFILE: childPidFile,
+        SystemRoot: join(scratch, 'missing-windows-root'),
+      },
+    );
+    let pnpmPid;
+    let grandPid;
+    try {
+      pnpmPid = await waitForPidFile(pidFile, 5000);
+      grandPid = await waitForPidFile(childPidFile, 5000);
+      const exitPromise = waitForExit(child, 12000);
+      child.kill('SIGTERM');
+      const { code, signal } = await exitPromise;
+      expect({ code, signal }).toMatchObject({ code: 143, signal: null });
+      expect(output()).toContain(`taskkill failed to start for PID ${String(pnpmPid)}`);
+      expect(output()).toContain('spawn error ENOENT');
+      expect(output()).toContain(`Windows process tree still alive after taskkill: build PID ${String(pnpmPid)}`);
+      // Failure must not downgrade to a silent bare-root kill.
+      expect(isProcessAlive(pnpmPid)).toBe(true);
+      expect(isProcessAlive(grandPid)).toBe(true);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      for (const pid of [grandPid, pnpmPid]) {
+        if (pid === undefined) continue;
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+      const deadline = Date.now() + 3000;
+      while (
+        Date.now() < deadline &&
+        ((pnpmPid !== undefined && isProcessAlive(pnpmPid)) ||
+          (grandPid !== undefined && isProcessAlive(grandPid)))
+      ) {
+        await wait(25);
+      }
+    }
+  });
 });

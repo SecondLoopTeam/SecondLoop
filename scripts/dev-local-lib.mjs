@@ -13,7 +13,7 @@ import {
   statSync,
 } from 'node:fs';
 import { constants as osConstants } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { dirname, join, resolve, win32 } from 'node:path';
 
 /** Env var holding the root signing secret (shared by the API, storage URLs and Vite token injection). */
 export const SIGNING_SECRET_ENV = 'SECONDLOOP_SIGNING_KEY';
@@ -158,29 +158,35 @@ export function devDesktopPaths(root) {
   return { userDataDir };
 }
 
-function isPathStrictlyInside(parentReal, candidateReal) {
-  const rel = relative(parentReal, candidateReal);
-  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-}
-
 /**
- * Resolve the desktop dev data directory after verifying that every existing component of
- * `.secondloop` -> `.secondloop/dev` -> `.secondloop/dev/desktop` stays inside the checkout's
- * real path. A symlink escaping to the packaged app's global userData is rejected before any
- * directory is created or any process is launched.
+ * Resolve the desktop dev data directory after verifying every existing level of
+ * `.secondloop` -> `.secondloop/dev` -> `.secondloop/dev/desktop` is a real directory (no
+ * symlinks at any level, including aliases inside the same checkout) and that each realpath
+ * is a direct child of its parent's realpath. Rejects before creating directories or spawning.
  */
 export function resolveSafeDevDesktopPaths(root) {
   const rootReal = realpathSync(root);
   const segments = ['.secondloop', 'dev', 'desktop'];
-  let current = rootReal;
+  let parentReal = rootReal;
   for (const segment of segments) {
-    current = join(current, segment);
+    const current = join(parentReal, segment);
     let stat;
     try {
       stat = lstatSync(current);
     } catch (error) {
-      if (error && typeof error === 'object' && error.code === 'ENOENT') break;
+      if (error && typeof error === 'object' && error.code === 'ENOENT') {
+        parentReal = current;
+        continue;
+      }
       throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `拒绝启动：开发态桌面数据目录路径越界或为软链：${current}；.secondloop / dev / desktop 任意层级都不允许软链（包括指向当前 checkout 内的别名），请移除该软链后重试。`,
+      );
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`拒绝启动：开发态桌面数据目录路径不是目录：${current}`);
     }
     let real;
     try {
@@ -190,16 +196,14 @@ export function resolveSafeDevDesktopPaths(root) {
         `无法解析开发态桌面数据目录路径 ${current}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-    if (!isPathStrictlyInside(rootReal, real)) {
+    if (dirname(real) !== parentReal) {
       throw new Error(
-        `拒绝启动：开发态桌面数据目录路径越界。${current} 的真实路径是 ${real}，不在当前 checkout 真实路径 ${rootReal} 之下；请移除或修正该软链后重试。`,
+        `拒绝启动：开发态桌面数据目录路径层级异常：${current} 的真实路径 ${real} 的父目录不是 ${parentReal}；请移除软链或异常挂载后重试。`,
       );
     }
-    if (!stat.isSymbolicLink() && !stat.isDirectory()) {
-      throw new Error(`拒绝启动：开发态桌面数据目录路径不是目录：${current}`);
-    }
+    parentReal = real;
   }
-  return { userDataDir: join(rootReal, ...segments) };
+  return { userDataDir: parentReal };
 }
 
 /** Production/dev-desktop control plane bundle remains the default `dist/server.js` contract. */
@@ -210,6 +214,28 @@ export function desktopServerBundlePath(root) {
 /** dev-web writes its watch bundle beside (never over) desktop's dist/server.js; same depth keeps relative migration lookup intact. */
 export function devWebServerBundlePath(root) {
   return join(root, 'apps', 'selfhost-server', 'dist', 'dev-web-server.js');
+}
+
+function electronExecutableCandidates(platform) {
+  if (platform === 'darwin') return ['Electron.app/Contents/MacOS/Electron', 'electron'];
+  if (platform === 'win32') return ['electron.exe'];
+  return ['electron'];
+}
+
+function electronBinaryState(candidate, platform) {
+  try {
+    if (!existsSync(candidate) || !statSync(candidate).isFile()) return 'missing';
+  } catch {
+    return 'missing';
+  }
+  if (platform !== 'win32') {
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+    } catch {
+      return 'not-executable';
+    }
+  }
+  return 'executable';
 }
 
 /** Resolve the Electron executable directly (mirrors electron/index.js without a pnpm wrapper). */
@@ -231,32 +257,26 @@ export function resolveElectronBinary({
     typeof overrideRaw === 'string' && overrideRaw.trim() !== ''
       ? resolve(overrideRaw.trim())
       : undefined;
-  let binaryPath;
+  const candidates = [];
   if (override !== undefined) {
-    binaryPath = join(
-      override,
-      executablePath !== undefined && executablePath !== '' ? executablePath : 'electron',
-    );
+    const names =
+      executablePath !== undefined && executablePath !== ''
+        ? [executablePath]
+        : electronExecutableCandidates(platform);
+    for (const name of names) candidates.push(join(override, name));
   } else if (executablePath !== undefined && executablePath !== '') {
-    binaryPath = join(electronDir, 'dist', executablePath);
+    candidates.push(join(electronDir, 'dist', executablePath));
   } else {
     throw electronBinaryError(join(electronDir, 'dist'), pathFile);
   }
-  let isFile = false;
-  try {
-    isFile = existsSync(binaryPath) && statSync(binaryPath).isFile();
-  } catch {
-    isFile = false;
+  let nonExecutable;
+  for (const candidate of candidates) {
+    const state = electronBinaryState(candidate, platform);
+    if (state === 'executable') return candidate;
+    if (state === 'not-executable' && nonExecutable === undefined) nonExecutable = candidate;
   }
-  if (!isFile) throw electronBinaryError(binaryPath, pathFile);
-  if (platform !== 'win32') {
-    try {
-      accessSync(binaryPath, fsConstants.X_OK);
-    } catch {
-      throw electronBinaryError(binaryPath, pathFile, '不可执行');
-    }
-  }
-  return binaryPath;
+  if (nonExecutable !== undefined) throw electronBinaryError(nonExecutable, pathFile, '不可执行');
+  throw electronBinaryError(candidates[0], pathFile);
 }
 
 function electronBinaryError(binaryPath, pathFile, detail = '缺失或不可执行') {
@@ -303,22 +323,77 @@ export function isProcessAlive(pid) {
   }
 }
 
-export function signalProcessTree(pid, signal, { platform = process.platform } = {}) {
+/**
+ * Signal a spawned tree. On POSIX this targets only the process group (-pid); ESRCH means
+ * the group is already gone (false), while real failures such as EPERM are thrown instead of
+ * blindly falling back to the bare root PID (which may have been reused by another task).
+ */
+export function signalProcessTree(
+  pid,
+  signal,
+  { platform = process.platform, kill = process.kill } = {},
+) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (platform !== 'win32') {
-    try {
-      process.kill(-pid, signal);
-      return true;
-    } catch {
-      // fall through to the direct pid (e.g. child already left its process group)
-    }
-  }
+  const target = platform === 'win32' ? pid : -pid;
   try {
-    process.kill(pid, signal);
+    kill(target, signal);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error && typeof error === 'object' && error.code === 'ESRCH') return false;
+    throw error;
   }
+}
+
+const TASKKILL_ACCESS_DENIED_RE = /access is denied|拒绝访问|权限不足|permission denied/iu;
+const TASKKILL_NOT_FOUND_RE = /not found|找不到|没有找到/iu;
+
+function summarizeTaskkillOutput(text, maxLength = 240) {
+  const compact = text.replace(/\s+/gu, ' ').trim();
+  if (compact === '') return '';
+  return compact.length > maxLength ? `${compact.slice(0, maxLength)}…` : compact;
+}
+
+/**
+ * Classify a Windows `taskkill /T /F` attempt. Only a zero exit or a confirmed already-gone
+ * process (exit 128 without access-denied, or a standard not-found message) is clean; every
+ * other outcome returns ok=false with a diagnostic containing PID and exit/stderr details.
+ */
+export function classifyTaskkillResult({
+  pid,
+  exitCode = 0,
+  signal = null,
+  spawnErrorCode = null,
+  spawnErrorMessage = '',
+  stdout = '',
+  stderr = '',
+}) {
+  if (spawnErrorCode !== null && spawnErrorCode !== undefined && spawnErrorCode !== '') {
+    const detail = summarizeTaskkillOutput(spawnErrorMessage || stderr || stdout);
+    return {
+      ok: false,
+      alreadyGone: false,
+      message: `taskkill failed to start for PID ${String(pid)} (spawn error ${String(spawnErrorCode)})${detail === '' ? '' : `: ${detail}`}`,
+    };
+  }
+  if (exitCode === 0) {
+    return { ok: true, alreadyGone: false, message: null };
+  }
+  const combined = [stdout, stderr, spawnErrorMessage].filter((part) => part !== '').join('\n');
+  const denied = TASKKILL_ACCESS_DENIED_RE.test(combined);
+  const notFound = TASKKILL_NOT_FOUND_RE.test(combined);
+  if (!denied && (exitCode === 128 || notFound)) {
+    return { ok: true, alreadyGone: true, message: null };
+  }
+  const status = [
+    `exit code ${exitCode === null || exitCode === undefined ? 'none' : String(exitCode)}`,
+    ...(signal === null || signal === undefined || signal === '' ? [] : [`signal ${String(signal)}`]),
+  ].join(', ');
+  const detail = summarizeTaskkillOutput(stderr || stdout || spawnErrorMessage) || '(no stderr)';
+  return {
+    ok: false,
+    alreadyGone: false,
+    message: `taskkill failed for PID ${String(pid)} (${status}): ${detail}`,
+  };
 }
 
 /** Poll actual process-tree liveness until all trees exit or the timeout elapses. */

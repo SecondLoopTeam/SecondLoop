@@ -26,6 +26,7 @@ import {
   SIGNING_SECRET_ENV,
   buildDesktopLaunchEnv,
   buildServerEnv,
+  classifyTaskkillResult,
   devPaths,
   devWebServerBundlePath,
   exitCodeForChildExit,
@@ -48,6 +49,7 @@ const IS_WINDOWS = process.platform === 'win32';
 
 const children = [];
 let shuttingDown = false;
+let shutdownExitCode = 0;
 let shutdownPromise;
 
 function log(message) {
@@ -101,7 +103,31 @@ async function ensureSigningSecret(paths, fileEnv) {
   return generated;
 }
 
+function unregisterChild(entry) {
+  const index = children.indexOf(entry);
+  if (index !== -1) children.splice(index, 1);
+}
+
+function processTreeAlive(entry) {
+  if (entry.pid === undefined) return false;
+  if (!IS_WINDOWS) return isProcessGroupAlive(entry.pid);
+  return !entry.exited;
+}
+
+/** Drop finished entries/PGIDs as soon as their process tree is empty (POSIX) or root exited. */
+function pruneChildren() {
+  for (const entry of [...children]) {
+    if (!processTreeAlive(entry)) unregisterChild(entry);
+  }
+}
+
 function spawnChild(name, command, args, env = {}, onExit, options = {}) {
+  if (shuttingDown) {
+    const error = new Error(`refusing to spawn ${name}: dev runner is shutting down`);
+    error.exitCode = shutdownExitCode;
+    throw error;
+  }
+  pruneChildren();
   const spec = resolveSpawn(command, args);
   const child = spawn(spec.command, spec.args, {
     cwd: ROOT,
@@ -133,11 +159,13 @@ function spawnChild(name, command, args, env = {}, onExit, options = {}) {
       entry.exitCode = code;
       entry.signal = signal;
       settle({ code, signal, error: null });
+      pruneChildren();
     });
     child.once('error', (error) => {
       entry.exited = true;
       entry.error = error;
       settle({ code: null, signal: null, error });
+      unregisterChild(entry);
     });
   });
 
@@ -194,47 +222,116 @@ async function runBuild(label, args) {
   }
 }
 
-function processTreeAlive(entry) {
-  if (entry.pid === undefined) return false;
-  if (!IS_WINDOWS) return isProcessGroupAlive(entry.pid);
-  return !entry.exited;
-}
-
 function signalChild(entry, signal) {
-  if (entry.pid === undefined) return;
-  if (!processTreeAlive(entry)) return;
+  if (entry.pid === undefined) return false;
+  if (!processTreeAlive(entry)) {
+    unregisterChild(entry);
+    return false;
+  }
   if (IS_WINDOWS) {
-    if (entry.exited) return;
+    if (entry.exited) {
+      unregisterChild(entry);
+      return false;
+    }
     try {
       entry.child.kill(signal);
-    } catch {
-      // already gone
+      return true;
+    } catch (error) {
+      if (error && typeof error === 'object' && error.code === 'ESRCH') {
+        unregisterChild(entry);
+        return false;
+      }
+      warn(
+        `failed to signal ${entry.name} PID ${String(entry.pid)} with ${signal}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
     }
-    return;
   }
-  signalProcessTree(entry.pid, signal);
+  try {
+    const sent = signalProcessTree(entry.pid, signal);
+    if (!sent) unregisterChild(entry);
+    return sent;
+  } catch (error) {
+    warn(
+      `failed to signal ${entry.name} process group ${String(entry.pid)} with ${signal}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
 }
 
+async function taskkillWindowsTree(entry) {
+  if (entry.pid === undefined) return true;
+  const invocation = taskkillInvocation(entry.pid);
+  let outcome;
+  try {
+    const result = await run(invocation.command, invocation.args, {
+      cwd: ROOT,
+      timeout: 5_000,
+      windowsHide: true,
+    });
+    outcome = classifyTaskkillResult({
+      pid: entry.pid,
+      exitCode: 0,
+      stdout: typeof result.stdout === 'string' ? result.stdout : '',
+      stderr: typeof result.stderr === 'string' ? result.stderr : '',
+    });
+  } catch (error) {
+    const code = error && typeof error === 'object' ? error.code : undefined;
+    outcome = classifyTaskkillResult({
+      pid: entry.pid,
+      exitCode: typeof code === 'number' ? code : null,
+      signal:
+        error && typeof error === 'object' && typeof error.signal === 'string'
+          ? error.signal
+          : null,
+      spawnErrorCode: typeof code === 'string' ? code : null,
+      spawnErrorMessage: error instanceof Error ? error.message : String(error),
+      stdout:
+        error && typeof error === 'object' && typeof error.stdout === 'string'
+          ? error.stdout
+          : '',
+      stderr:
+        error && typeof error === 'object' && typeof error.stderr === 'string'
+          ? error.stderr
+          : '',
+    });
+  }
+  if (outcome.ok) {
+    if (outcome.alreadyGone) unregisterChild(entry);
+    return true;
+  }
+  warn(outcome.message ?? `taskkill failed for PID ${String(entry.pid)}`);
+  return false;
+}
+
+// Platform boundary: POSIX children run in detached process groups; force-killing a wedged
+// group after an extreme Electron SIGKILL is best-effort. Windows uses taskkill /T /F without
+// a Job Object. Normal window close / SIGTERM relies on Electron's graceful lifecycle shutdown.
 async function stopChildren() {
-  const active = children.filter((entry) => processTreeAlive(entry));
-  if (active.length === 0) return;
+  pruneChildren();
+  const active = [...children];
+  if (active.length === 0) return true;
   const pids = active.map((entry) => entry.pid).filter((pid) => Number.isInteger(pid));
   if (IS_WINDOWS) {
     // Windows has no POSIX process groups; kill each spawned tree explicitly so
     // grandchildren (esbuild/node/vite/electron) cannot linger after shutdown or start failure.
+    let clean = true;
     for (const entry of active) {
       if (entry.pid === undefined) continue;
-      const invocation = taskkillInvocation(entry.pid);
-      await run(invocation.command, invocation.args, {
-        cwd: ROOT,
-        timeout: 5_000,
-        windowsHide: true,
-      }).catch(() => undefined);
+      if (!(await taskkillWindowsTree(entry))) clean = false;
     }
     if (!(await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS))) {
-      for (const entry of active) signalChild(entry, 'SIGKILL');
+      clean = false;
+      for (const entry of active) {
+        if (processTreeAlive(entry)) {
+          warn(
+            `Windows process tree still alive after taskkill: ${entry.name} PID ${String(entry.pid)}`,
+          );
+        }
+      }
     }
-    return;
+    pruneChildren();
+    return clean;
   }
   for (const entry of active) {
     if (entry.signalMainOnly && !entry.exited && entry.pid !== undefined) {
@@ -249,21 +346,36 @@ async function stopChildren() {
     signalChild(entry, 'SIGTERM');
   }
   const stopped = await waitForProcessTreesExit(pids, DEV_STOP_GRACE_MS);
-  if (stopped) return;
+  if (stopped) {
+    pruneChildren();
+    return true;
+  }
   warn(`graceful shutdown exceeded ${String(DEV_STOP_GRACE_MS)}ms — force-killing remaining dev processes`);
   for (const entry of active) {
     if (processTreeAlive(entry)) signalChild(entry, 'SIGKILL');
   }
-  await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS);
+  const killed = await waitForProcessTreesExit(pids, DEV_KILL_WAIT_MS);
+  if (!killed) {
+    for (const entry of active) {
+      if (processTreeAlive(entry)) {
+        warn(
+          `process tree still alive after SIGKILL: ${entry.name} PGID ${String(entry.pid)}`,
+        );
+      }
+    }
+  }
+  pruneChildren();
+  return killed;
 }
 
 async function shutdown(reason, exitCode = 0) {
   if (shutdownPromise !== undefined) return shutdownPromise;
   shuttingDown = true;
+  shutdownExitCode = exitCode;
   log(`${reason} — stopping dev processes`);
   shutdownPromise = (async () => {
-    await stopChildren();
-    process.exit(exitCode);
+    const clean = await stopChildren();
+    process.exit(exitCode === 0 && !clean ? 1 : exitCode);
   })();
   return shutdownPromise;
 }
@@ -496,6 +608,11 @@ main().catch(async (error) => {
     Number.isInteger(error.exitCode)
       ? error.exitCode
       : 1;
-  await stopChildren().catch(() => undefined);
-  process.exit(exitCode);
+  const clean = await stopChildren().catch((stopError) => {
+    console.error(
+      `[dev] failed to stop dev processes: ${stopError instanceof Error ? stopError.message : String(stopError)}`,
+    );
+    return false;
+  });
+  process.exit(exitCode === 0 && !clean ? 1 : exitCode);
 });
