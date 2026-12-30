@@ -12,10 +12,16 @@ SecondLoop 是面向 macOS（Apple Silicon / Intel）与 Windows（x64）的纯�
 ## 本地开发速览
 
 ```sh
-# 启动完整本地环境：内嵌 PGlite、本地沙箱、本地浏览器运行时、控制平面 3099、Vite 5174
+# 启动 SecondLoop 桌面端开发窗口：自动构建 skill-runner、控制平面、Web UI 与桌面壳；
+# 控制平面使用动态回环端口，状态隔离在 .secondloop/dev/desktop/，不碰系统全局应用数据
 pixi run dev-local
+
+# 纯网页热更新模式：内嵌 PGlite、本地沙箱、本地浏览器运行时、控制平面 3099、Vite 5174
+pixi run dev-web
 # 打开 http://127.0.0.1:5174
 ```
+
+`dev-web` 可用 `SECONDLOOP_DEV_API_PORT` / `SECONDLOOP_DEV_WEB_PORT` 覆盖端口；两种模式均无需 Docker，所有开发态数据都留在当前 checkout 的 `.secondloop/` 内。
 
 打包入口（产物输出到 `apps/desktop/release/`）：
 

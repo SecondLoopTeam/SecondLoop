@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { join, resolve, sep } from 'node:path';
 import {
+  DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV,
   DESKTOP_USER_DATA_DIR_ENV,
   FALLBACK_DESKTOP_APP_VERSION,
   formatOsLabel,
   resolveDesktopAppVersion,
   resolveDesktopRuntimePaths,
+  shouldQuitOnWindowClose,
 } from './paths.js';
 
 describe('desktop runtime paths', () => {
@@ -192,6 +194,38 @@ describe('resolveDesktopAppVersion', () => {
     });
     expect(version).toBe('0.1.0');
     expect(version).not.toBe('39.8.10');
+  });
+});
+
+describe('shouldQuitOnWindowClose', () => {
+  it('quits on non-macOS platforms regardless of packaging or the dev env flag', () => {
+    expect(shouldQuitOnWindowClose({ platform: 'win32', isPackaged: false, env: {} })).toBe(true);
+    expect(shouldQuitOnWindowClose({ platform: 'win32', isPackaged: true, env: {} })).toBe(true);
+    expect(shouldQuitOnWindowClose({ platform: 'linux', isPackaged: true, env: {} })).toBe(true);
+  });
+
+  it('honors the dev flag on macOS only for unpackaged builds', () => {
+    expect(
+      shouldQuitOnWindowClose({
+        platform: 'darwin',
+        isPackaged: false,
+        env: { [DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV]: '1' },
+      }),
+    ).toBe(true);
+    expect(
+      shouldQuitOnWindowClose({
+        platform: 'darwin',
+        isPackaged: false,
+        env: {},
+      }),
+    ).toBe(false);
+    expect(
+      shouldQuitOnWindowClose({
+        platform: 'darwin',
+        isPackaged: true,
+        env: { [DESKTOP_QUIT_ON_WINDOW_CLOSE_ENV]: '1' },
+      }),
+    ).toBe(false);
   });
 });
 

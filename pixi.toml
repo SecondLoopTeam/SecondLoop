@@ -14,9 +14,15 @@ nodejs = ">=22.19"
 cmd = "node scripts/dev-deps.mjs"
 
 [tasks.dev-local]
-# One command for the whole local environment: PGlite database, local sandbox/browser, API, SPA.
+# Builds the desktop runtime pieces and opens the real Electron desktop window with isolated
+# state under `.secondloop/dev/desktop/` on an ephemeral loopback port.
 depends-on = ["setup"]
 cmd = "node scripts/dev-local.mjs"
+
+[tasks.dev-web]
+# Pure browser hot-reload mode: embedded PGlite, local sandbox/browser, API on 3099, Vite on 5174.
+depends-on = ["setup"]
+cmd = "node scripts/dev-local.mjs --web"
 
 [tasks.check]
 cmd = "pnpm run check"

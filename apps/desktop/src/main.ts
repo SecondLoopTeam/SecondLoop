@@ -45,6 +45,7 @@ import {
   formatOsLabel,
   resolveDesktopAppVersion,
   resolveDesktopRuntimePaths,
+  shouldQuitOnWindowClose,
   type DesktopRuntimePaths,
 } from './paths.js';
 import { PrefsStore } from './prefs-store.js';
@@ -1292,7 +1293,12 @@ if (!gotSingleInstanceLock) {
     }
   });
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    // Dev runner opt-in: close the dev stack when the only window closes on macOS too.
+    // Packaged builds keep standard macOS menu-bar/tray behavior (and update quits still go
+    // through the separate before-quit / before-quit-for-update path unchanged).
+    if (shouldQuitOnWindowClose({ isPackaged: app.isPackaged })) {
+      app.quit();
+    }
   });
   app.on('before-quit', (event) => {
     if (quittingAllowed) return;

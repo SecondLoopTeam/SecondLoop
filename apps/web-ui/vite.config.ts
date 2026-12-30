@@ -14,7 +14,7 @@ import type { Plugin } from 'vite';
  * place.
  *
  * The proxy target comes from the environment because the API port is configurable: 3080
- * is frequently occupied, and hard-coding it here would make `dev-local` and this file
+ * is frequently occupied, and hard-coding it here would make `dev-web` and this file
  * disagree.
  */
 const apiOrigin = process.env.SECONDLOOP_DEV_API_ORIGIN ?? 'http://127.0.0.1:3099';
