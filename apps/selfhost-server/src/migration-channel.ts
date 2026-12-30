@@ -153,7 +153,14 @@ function normalizeScope(
 }
 
 function isTerminalStatus(status: string): boolean {
-  return status === 'succeeded' || status === 'failed' || status === 'aborted';
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'aborted' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    status === 'timed_out'
+  );
 }
 
 function statusNeedsHuman(status: string): boolean {
@@ -638,6 +645,15 @@ export class MigrationChannel {
     this.#settleRootIfIdle(rootRunId, 'failed', runId, graphId);
   }
 
+  /** Terminal statuses are sticky per runId: once settled, no snapshot may change them. */
+  #resolveMonotonicStatus(runId: string, incoming: string): string {
+    const previous = this.#runStatuses.get(runId);
+    if (previous !== undefined && isTerminalStatus(previous)) {
+      return previous;
+    }
+    return incoming;
+  }
+
   /**
    * Observe a run status polled through `GET /runs/:id`.
    * Terminal parent/intermediate runs never clear still-active child runs: only the observed
@@ -657,7 +673,20 @@ export class MigrationChannel {
     if (graphId === undefined) return true;
     const rootGeneration = this.#rootGenerations.get(rootRunId);
     if (rootGeneration !== undefined && rootGeneration !== this.#generation) return false;
-    this.#runStatuses.set(runId, status);
+    const resolvedStatus = this.#resolveMonotonicStatus(runId, status);
+    this.#runStatuses.set(runId, resolvedStatus);
+    if (entry !== undefined && isTerminalStatus(resolvedStatus) && !isTerminalStatus(status)) {
+      // A stale non-terminal observation must not keep/reinsert an already-terminal run active.
+      this.#active.delete(runId);
+      const remaining = this.#activeEntriesForRoot(rootRunId);
+      if (remaining.length > 0) {
+        this.#syncActiveChainStatus(rootRunId, graphId);
+      } else {
+        this.#settleRootIfIdle(rootRunId, resolvedStatus, runId, graphId);
+      }
+      return true;
+    }
+    status = resolvedStatus;
     if (entry === undefined) {
       if (isTerminalStatus(status)) {
         this.#settleRootIfIdle(rootRunId, status, runId, graphId);
@@ -679,8 +708,8 @@ export class MigrationChannel {
       this.#settleRootIfIdle(rootRunId, status, runId, graphId);
       return true;
     }
-    const effectiveStatus = this.#effectiveActiveStatus(rootRunId) ?? status;
-    this.#setWorkflowTrialStatus(graphId, effectiveStatus);
+    const activeStatus = this.#effectiveActiveStatus(rootRunId) ?? status;
+    this.#setWorkflowTrialStatus(graphId, activeStatus);
     if (previous !== status) {
       this.#emit({ kind: 'trial_updated', graphId, runId, status });
       if (statusNeedsHuman(status) && entry.waitingNoted !== true) {
@@ -728,7 +757,9 @@ export class MigrationChannel {
       this.#runDepths.get(parentRunId) ?? parentEntry?.depth ?? 0;
     const depth = parentDepth + 1;
     this.#runDepths.set(childRunId, depth);
-    this.#runStatuses.set(childRunId, status);
+    const monotonicStatus = this.#resolveMonotonicStatus(childRunId, status);
+    this.#runStatuses.set(childRunId, monotonicStatus);
+    status = monotonicStatus;
     const existing = this.#active.get(childRunId);
     const entryGeneration = this.#rootGenerations.get(rootRunId) ?? this.#generation;
     if (isTerminalStatus(status)) {
@@ -800,10 +831,14 @@ export class MigrationChannel {
     }
     let changed = false;
 
-    // 1) Apply every node status, depth and root membership first.
+    // 1) Apply every node status, depth and root membership first. Terminal statuses are
+    // monotonic per runId so a stale same-generation GET cannot roll a finished node back.
+    const effectiveStatusById = new Map<string, string>();
     for (const node of nodeById.values()) {
+      const effectiveStatus = this.#resolveMonotonicStatus(node.id, node.status);
+      effectiveStatusById.set(node.id, effectiveStatus);
       this.#knownRoots.set(node.id, rootRunId);
-      this.#runStatuses.set(node.id, node.status);
+      this.#runStatuses.set(node.id, effectiveStatus);
       this.#runDepths.set(node.id, node.depth);
       this.#chainChildren.delete(node.id);
     }
@@ -815,20 +850,22 @@ export class MigrationChannel {
       children.add(edge.childRunId);
       this.#chainChildren.set(edge.parentRunId, children);
     }
-    // 3) Reconcile the active set: terminal nodes leave; non-terminal nodes join/stay.
+    // 3) Reconcile the active set using monotonic effective statuses: terminal nodes leave
+    // (and can never be re-added by a stale snapshot); non-terminal nodes join/stay.
     for (const node of nodeById.values()) {
+      const effectiveStatus = effectiveStatusById.get(node.id) ?? node.status;
       const existing = this.#active.get(node.id);
-      if (isTerminalStatus(node.status)) {
+      if (isTerminalStatus(effectiveStatus)) {
         if (existing !== undefined) {
           this.#active.delete(node.id);
           changed = true;
           const previousStatus = existing.status;
-          if (previousStatus !== node.status) {
+          if (previousStatus !== effectiveStatus) {
             this.#emit({
               kind: 'trial_updated',
               graphId,
               runId: node.id,
-              status: node.status,
+              status: effectiveStatus,
             });
           }
         }
@@ -839,8 +876,8 @@ export class MigrationChannel {
           graphId,
           rootRunId,
           generation: rootGeneration,
-          status: node.status,
-          lastReportedStatus: node.status,
+          status: effectiveStatus,
+          lastReportedStatus: effectiveStatus,
           depth: node.depth,
           canceled: false,
         });
@@ -850,30 +887,30 @@ export class MigrationChannel {
         existing.graphId = graphId;
         existing.rootRunId = rootRunId;
         existing.generation = rootGeneration;
-        existing.status = node.status;
+        existing.status = effectiveStatus;
         existing.depth = node.depth;
         existing.canceled = false;
-        if (previousStatus !== node.status) {
+        if (previousStatus !== effectiveStatus) {
           changed = true;
           this.#emit({
             kind: 'trial_updated',
             graphId,
             runId: node.id,
-            status: node.status,
+            status: effectiveStatus,
           });
-          if (statusNeedsHuman(node.status) && existing.waitingNoted !== true) {
+          if (statusNeedsHuman(effectiveStatus) && existing.waitingNoted !== true) {
             existing.waitingNoted = true;
             this.#pushActivity(
               'trial_waiting_human',
               '试跑正在等待人工处理（登录/断点）',
               { graphId, runId: node.id },
             );
-          } else if (node.status === 'running' && existing.lastReportedStatus !== 'running') {
+          } else if (effectiveStatus === 'running' && existing.lastReportedStatus !== 'running') {
             this.#pushActivity('trial_step', '试跑步骤推进中', { graphId, runId: node.id });
           }
-          existing.lastReportedStatus = node.status;
+          existing.lastReportedStatus = effectiveStatus;
         }
-        if (existing.waitingNoted !== true && statusNeedsHuman(node.status)) {
+        if (existing.waitingNoted !== true && statusNeedsHuman(effectiveStatus)) {
           existing.waitingNoted = true;
           this.#pushActivity('trial_waiting_human', '试跑正在等待人工处理（登录/断点）', {
             graphId,
@@ -893,7 +930,9 @@ export class MigrationChannel {
       return true;
     }
     const fallbackStatus =
-      this.#runStatuses.get(snapshot.targetRunId ?? '') ?? rootNode.status;
+      this.#runStatuses.get(snapshot.targetRunId ?? '') ??
+      effectiveStatusById.get(rootRunId) ??
+      rootNode.status;
     this.#settleRootIfIdle(
       rootRunId,
       isTerminalStatus(fallbackStatus) ? fallbackStatus : 'failed',

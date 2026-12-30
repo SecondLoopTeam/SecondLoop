@@ -352,17 +352,17 @@ auth="Authorization: Bearer $SECONDLOOP_MIGRATION_TOKEN"
 json="Content-Type: application/json"
 
 api_call() {
-  local method="$1" path="$2" body="\${3:-}"
-  local raw status payload
+  local method="$1" route_path="$2" body="\${3:-}"
+  local raw http_code payload
   if [ -n "$body" ]; then
-    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$path" -H "$auth" -H "$json" --data-binary @"$body")
+    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$route_path" -H "$auth" -H "$json" --data-binary @"$body")
   else
-    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$path" -H "$auth")
+    raw=$(curl -sS -w '\\n%{http_code}' -X "$method" "$api$route_path" -H "$auth")
   fi
-  status=$(printf '%s\\n' "$raw" | tail -n 1)
+  http_code=$(printf '%s\\n' "$raw" | tail -n 1)
   payload=$(printf '%s\\n' "$raw" | sed '$d')
-  if [[ "$status" != 2* ]]; then
-    printf 'HTTP %s %s failed: %s\\n' "$status" "$path" "$payload" >&2
+  if [[ "$http_code" != 2* ]]; then
+    printf 'HTTP %s %s failed: %s\\n' "$http_code" "$route_path" "$payload" >&2
     exit 1
   fi
   printf '%s' "$payload"
@@ -459,12 +459,12 @@ require_nonempty runId "$run_id"
 # 6) 轮询统一运行视图：HTTP 错误立即退出；失败/中止打印结构化错误后非零退出
 while :; do
   view=$(api_call GET "/runs/$run_id")
-  status=$(printf '%s' "$view" | json_field status)
-  printf 'runId=%s status=%s\\n' "$run_id" "$status"
-  case "$status" in
+  run_state=$(printf '%s' "$view" | json_field status)
+  printf 'runId=%s status=%s\\n' "$run_id" "$run_state"
+  case "$run_state" in
     succeeded) break ;;
     failed|aborted)
-      printf '试跑未成功（%s）：%s\\n' "$status" "$view" >&2
+      printf '试跑未成功（%s）：%s\\n' "$run_state" "$view" >&2
       exit 1 ;;
     *) ;;
   esac

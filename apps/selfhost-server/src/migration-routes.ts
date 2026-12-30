@@ -919,6 +919,15 @@ async function buildRunResponse(
   | { ok: true; view: Record<string, unknown> }
 > {
   const workspaceId = deps.config.workspaceId;
+  const closedResult = {
+    ok: false as const,
+    status: 401 as const,
+    code: 'channel_closed',
+    message: '迁移通道已关闭或已重启，请重新启动通道并获取新令牌',
+  };
+  const ensureActive = (): typeof closedResult | null =>
+    channel.isGenerationActive(generation) ? null : closedResult;
+
   const runRows = await safeRows<Record<string, unknown>>(
     deps.db
       .select()
@@ -926,6 +935,8 @@ async function buildRunResponse(
       .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
       .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
   );
+  const staleAfterRun = ensureActive();
+  if (staleAfterRun !== null) return staleAfterRun;
   const row = runRows[0];
   if (row === undefined) {
     return { ok: false, status: 404, code: 'not_found', message: '运行不存在' };
@@ -969,6 +980,8 @@ async function buildRunResponse(
       >,
     ),
   ]);
+  const staleAfterEvents = ensureActive();
+  if (staleAfterEvents !== null) return staleAfterEvents;
   const events = [...rawEvents].sort((left, right) => left.seq - right.seq);
   const approvalRows = rawApprovals.map((entry) => ({
     nodeId: typeof entry['nodeId'] === 'string' ? entry['nodeId'] : '',
@@ -999,6 +1012,8 @@ async function buildRunResponse(
     createdAt: isoDate(row['createdAt']),
   };
   const chain = await loadChain(deps, target);
+  const staleAfterChain = ensureActive();
+  if (staleAfterChain !== null) return staleAfterChain;
   // Reconcile the whole tree atomically. The generation fence ensures a poll that raced with
   // stop()/restart() can never reinsert old active children into a new session.
   channel.syncChainSnapshot({
@@ -1151,7 +1166,14 @@ async function findActiveDescendantRunIds(
 }
 
 function isTerminalStatus(status: string): boolean {
-  return status === 'succeeded' || status === 'failed' || status === 'aborted';
+  return (
+    status === 'succeeded' ||
+    status === 'failed' ||
+    status === 'aborted' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    status === 'timed_out'
+  );
 }
 
 class McpPreflightUnavailableError extends Error {
@@ -1531,6 +1553,7 @@ export function createMigrationRoutes(
   });
 
   api.get('/models', async (c) => {
+    const requestGeneration = channel.generation;
     const catalog = deps.catalog;
     if (catalog === undefined) {
       return c.json({ models: [], providers: [], defaults: null, catalogAvailable: false });
@@ -1553,10 +1576,14 @@ export function createMigrationRoutes(
         listProviders,
         readDefaults,
       ]);
+      const afterLists = closedResponseFor(c, requestGeneration);
+      if (afterLists !== null) return afterLists;
       const readiness: ModelReadiness[] =
         typeof catalog.ready === 'function'
           ? await catalog.ready(models.map((model) => model.id)).catch(() => [])
           : [];
+      const afterReady = closedResponseFor(c, requestGeneration);
+      if (afterReady !== null) return afterReady;
       const readinessById = new Map(readiness.map((entry) => [entry.ref, entry]));
       return c.json({
         models: models.map((model) => ({
@@ -1568,34 +1595,56 @@ export function createMigrationRoutes(
         catalogAvailable: true,
       });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取模型目录失败');
     }
   });
 
   api.get('/skills', async (c) => {
-    const skills = await listSkills(deps.config.skillsRoot);
-    return c.json({ skills, items: skills });
+    const requestGeneration = channel.generation;
+    try {
+      const skills = await listSkills(deps.config.skillsRoot);
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
+      return c.json({ skills, items: skills });
+    } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
+      return jsonError(c, 500, 'internal_error', '读取技能列表失败');
+    }
   });
 
   api.get('/skills/:skillId', async (c) => {
+    const requestGeneration = channel.generation;
     const skillId = c.req.param('skillId');
     if (skillId === '' || skillId.includes('/') || skillId.includes('\\') || skillId === '..') {
       return jsonError(c, 400, 'invalid_request', '技能 ID 不合法');
     }
     try {
       const manifest = await loadSkillManifest(join(deps.config.skillsRoot, skillId));
+      const afterManifest = closedResponseFor(c, requestGeneration);
+      if (afterManifest !== null) return afterManifest;
       let scripts: Record<string, string> = {};
       try {
         const scriptDir = join(deps.config.skillsRoot, skillId, 'scripts');
         const entries = await readdir(scriptDir);
+        const afterDir = closedResponseFor(c, requestGeneration);
+        if (afterDir !== null) return afterDir;
         for (const entry of entries) {
           if (!entry.endsWith('.mjs') && !entry.endsWith('.js')) continue;
           const content = await readFile(join(scriptDir, entry), 'utf8');
+          const afterRead = closedResponseFor(c, requestGeneration);
+          if (afterRead !== null) return afterRead;
           scripts[entry] = content;
         }
       } catch {
+        const staleInScripts = closedResponseFor(c, requestGeneration);
+        if (staleInScripts !== null) return staleInScripts;
         scripts = {};
       }
+      const afterScripts = closedResponseFor(c, requestGeneration);
+      if (afterScripts !== null) return afterScripts;
       return c.json({
         uri: `skill://${skillId}`,
         name: manifest.frontmatter.name,
@@ -1606,11 +1655,14 @@ export function createMigrationRoutes(
         scripts,
       });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 404, 'not_found', '技能不存在');
     }
   });
 
   api.get('/environment-variables', async (c) => {
+    const requestGeneration = channel.generation;
     c.header('Cache-Control', 'no-store');
     const store = deps.environment;
     if (store === undefined) {
@@ -1618,32 +1670,44 @@ export function createMigrationRoutes(
     }
     try {
       const rows = await store.list();
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       const summaries = summarizeMigrationEnvironmentVariables(rows);
       return c.json({ variables: summaries, environmentVariables: summaries });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取环境变量元数据失败');
     }
   });
 
   api.get('/browser/accounts', async (c) => {
+    const requestGeneration = channel.generation;
     const port = deps.browserAccount;
     if (port === undefined) {
       return c.json({ accounts: [], browserAccounts: [] });
     }
     try {
       const accounts = await port.list();
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       const summaries = summarizeBrowserAccounts(accounts);
       return c.json({ accounts: summaries, browserAccounts: summaries });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取浏览器账号元数据失败');
     }
   });
 
   api.get('/mcp/servers', async (c) => {
+    const requestGeneration = channel.generation;
     const store = deps.mcpServerStore;
     if (store === undefined) return c.json({ servers: [] });
     try {
       const records = await store.list(workspaceId);
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return c.json({
         servers: records.map((record) => ({
           id: record.id,
@@ -1658,22 +1722,31 @@ export function createMigrationRoutes(
         })),
       });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取 MCP 服务器摘要失败');
     }
   });
 
   api.get('/mcp/servers/:id/tools', async (c) => {
+    const requestGeneration = channel.generation;
     const id = c.req.param('id');
     const store = deps.mcpServerStore;
     const catalog = deps.mcpCatalog;
     if (store === undefined) return jsonError(c, 404, 'not_found', 'MCP 服务器不存在');
     const record = await store.describe(workspaceId, id).catch(() => null);
+    const afterDescribe = closedResponseFor(c, requestGeneration);
+    if (afterDescribe !== null) return afterDescribe;
     if (record === null) return jsonError(c, 404, 'not_found', 'MCP 服务器不存在');
     if (catalog === undefined) return c.json({ serverId: id, tools: [] });
     try {
       const tools = await catalog.listTools(workspaceId, id);
+      const afterTools = closedResponseFor(c, requestGeneration);
+      if (afterTools !== null) return afterTools;
       return c.json({ serverId: id, tools });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取 MCP 工具摘要失败');
     }
   });
@@ -1682,6 +1755,8 @@ export function createMigrationRoutes(
     const requestGeneration = channel.generation;
     try {
       const rows = await deps.workflows.list(workspaceId);
+      const afterList = closedResponseFor(c, requestGeneration);
+      if (afterList !== null) return afterList;
       const scoped = rows.filter((row) => channel.allowsGraph(row.graphId));
       const summaries = await Promise.all(
         scoped.map(async (row) => {
@@ -1711,8 +1786,12 @@ export function createMigrationRoutes(
           };
         }),
       );
+      const afterSummaries = closedResponseFor(c, requestGeneration);
+      if (afterSummaries !== null) return afterSummaries;
       return c.json({ workflows: summaries });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '读取迁移工作流失败');
     }
   });
@@ -1747,6 +1826,8 @@ export function createMigrationRoutes(
         positions: {},
       });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '创建工作流失败');
     }
     const afterSave = closedResponseFor(c, requestGeneration);
@@ -1780,6 +1861,7 @@ export function createMigrationRoutes(
   });
 
   api.get('/workbench', async (c) => {
+    const requestGeneration = channel.generation;
     const graphId = (c.req.query('graphId') ?? '').trim();
     if (graphId === '') {
       return jsonError(c, 400, 'invalid_request', '必须提供 graphId 查询参数');
@@ -1788,6 +1870,8 @@ export function createMigrationRoutes(
       return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
     }
     const draft = await deps.workbench.load(workspaceId, graphId).catch(() => null);
+    const afterLoad = closedResponseFor(c, requestGeneration);
+    if (afterLoad !== null) return afterLoad;
     if (draft === null) {
       return jsonError(c, 404, 'not_found', '工作流草稿不存在');
     }
@@ -1797,14 +1881,20 @@ export function createMigrationRoutes(
     } catch {
       blackboard = draft.blackboard;
     }
+    const afterReconcile = closedResponseFor(c, requestGeneration);
+    if (afterReconcile !== null) return afterReconcile;
     const canUndo =
       typeof deps.workbench.canUndo === 'function'
         ? await deps.workbench.canUndo(workspaceId, graphId).catch(() => false)
         : false;
+    const afterUndo = closedResponseFor(c, requestGeneration);
+    if (afterUndo !== null) return afterUndo;
     const canRedo =
       typeof deps.workbench.canRedo === 'function'
         ? await deps.workbench.canRedo(workspaceId, graphId).catch(() => false)
         : false;
+    const afterRedo = closedResponseFor(c, requestGeneration);
+    if (afterRedo !== null) return afterRedo;
     return c.json({
       graphId,
       graph: draft.graph,
@@ -1831,9 +1921,13 @@ export function createMigrationRoutes(
       graphId = body['graphId'].trim();
     } else {
       const latest = await deps.workflows.latest(workspaceId).catch(() => null);
+      const afterLatest = closedResponseFor(c, requestGeneration);
+      if (afterLatest !== null) return afterLatest;
       if (latest === null) return jsonError(c, 404, 'not_found', '工作流草稿不存在');
       graphId = latest.graphId;
     }
+    const beforeScope = closedResponseFor(c, requestGeneration);
+    if (beforeScope !== null) return beforeScope;
     if (!channel.allowsGraph(graphId)) {
       return jsonError(c, 403, 'scope_forbidden', '该 graphId 超出当前迁移通道作用域');
     }
@@ -1855,6 +1949,8 @@ export function createMigrationRoutes(
     const scriptsPatches = Array.isArray(body['scriptsPatches'])
       ? (body['scriptsPatches'] as Parameters<typeof mutateDraft>[1]['scriptsPatches'])
       : undefined;
+    const beforeMutation = closedResponseFor(c, requestGeneration);
+    if (beforeMutation !== null) return beforeMutation;
     try {
       const result = await mutateDraft(deps, {
         mutations: mutations as GraphMutation[],
@@ -1887,6 +1983,8 @@ export function createMigrationRoutes(
       }
       return c.json(result);
     } catch (error) {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       if (error instanceof RevisionConflict) {
         return jsonError(
           c,
@@ -1932,6 +2030,8 @@ export function createMigrationRoutes(
       deps.catalog !== undefined && typeof deps.catalog.listProviders === 'function'
         ? await deps.catalog.listProviders().catch(() => [] as ProviderView[])
         : [];
+    const afterCatalog = closedResponseFor(c, requestGeneration);
+    if (afterCatalog !== null) return afterCatalog;
 
     let plan: ReturnType<typeof planWorkflowImport>;
     try {
@@ -2011,6 +2111,8 @@ export function createMigrationRoutes(
     try {
       await assertScriptsPassStaticGates(plan.graph, scriptGateMutations);
     } catch (error) {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       if (error instanceof SkillEvolutionGateError) {
         return jsonError(c, 400, 'script_gate_failed', `导入的工作流包含不合规脚本：${error.message}`, {
           failures: error.failures,
@@ -2018,6 +2120,8 @@ export function createMigrationRoutes(
       }
       throw error;
     }
+    const afterScriptGate = closedResponseFor(c, requestGeneration);
+    if (afterScriptGate !== null) return afterScriptGate;
     const stepConfigMutations = stepNodes.map(
       (node) =>
         ({
@@ -2027,10 +2131,14 @@ export function createMigrationRoutes(
         }) as unknown as GraphMutation,
     );
     const { accounts, environment } = await loadEnvironmentAndAccountSummaries(deps);
+    const afterSummaries = closedResponseFor(c, requestGeneration);
+    if (afterSummaries !== null) return afterSummaries;
     const envKindError = validateEnvBindingKinds(stepConfigMutations, environment);
     if (envKindError !== null) return jsonError(c, 400, 'invalid_request', envKindError);
     if (accounts !== undefined) {
       const skills = await listSkills(deps.config.skillsRoot);
+      const afterSkills = closedResponseFor(c, requestGeneration);
+      if (afterSkills !== null) return afterSkills;
       const violations = validateProposalAccountBindings({
         graph: plan.graph,
         mutations: stepConfigMutations,
@@ -2050,6 +2158,8 @@ export function createMigrationRoutes(
       }
     }
     const secretRefError = await verifyImportedSecretRefs(deps, plan.blackboard);
+    const afterSecretRefs = closedResponseFor(c, requestGeneration);
+    if (afterSecretRefs !== null) return afterSecretRefs;
     if (secretRefError !== null) return jsonError(c, 400, 'invalid_request', secretRefError);
 
     const afterPreflight = closedResponseFor(c, requestGeneration);
@@ -2079,6 +2189,8 @@ export function createMigrationRoutes(
         positions: plan.positions,
       });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '导入工作流保存失败');
     }
     const afterSave = closedResponseFor(c, requestGeneration);
@@ -2212,6 +2324,8 @@ export function createMigrationRoutes(
       }
       return c.json({ results, imported: results, secrets: results, total: results.length });
     } catch (error) {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return secretErrorResponse(c, error);
     }
   });
@@ -2262,6 +2376,8 @@ export function createMigrationRoutes(
       channel.recordSecretImported(result.targetKey, graphIdField.value, requestGeneration);
       return c.json(result);
     } catch (error) {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return secretErrorResponse(c, error);
     }
   });
@@ -2306,6 +2422,8 @@ export function createMigrationRoutes(
       if (afterPlaceholders !== null) return afterPlaceholders;
       return c.json({ results, placeholders: results });
     } catch (error) {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return secretErrorResponse(c, error);
     }
   });
@@ -2369,6 +2487,8 @@ export function createMigrationRoutes(
       }
       if (deps.browserAccount !== undefined) {
         const accounts = await deps.browserAccount.list().catch(() => []);
+        const afterSelectionAccounts = ensureChannelActive();
+        if (afterSelectionAccounts !== null) return afterSelectionAccounts;
         const selectionError = validateAccountSelections(
           graph,
           accounts,
@@ -2382,8 +2502,12 @@ export function createMigrationRoutes(
     }
     if (deps.browserAccount !== undefined) {
       const accounts = await deps.browserAccount.list().catch(() => []);
+      const afterAccountList = ensureChannelActive();
+      if (afterAccountList !== null) return afterAccountList;
       if (accounts.length > 0) {
         const skills = await listSkills(deps.config.skillsRoot).catch(() => []);
+        const afterSkills = ensureChannelActive();
+        if (afterSkills !== null) return afterSkills;
         const stepNodes = graph.nodes.filter(
           (node): node is StepNode => node.nodeType === 'step',
         );
@@ -2430,6 +2554,8 @@ export function createMigrationRoutes(
       } catch {
         stepNeeds = { imageStepIds: [], visionStepIds: [] };
       }
+      const afterStepNeeds = ensureChannelActive();
+      if (afterStepNeeds !== null) return afterStepNeeds;
       imageStepIds = stepNeeds.imageStepIds;
       const [providers, models, defaults] = await Promise.all([
         typeof deps.catalog.listProviders === 'function'
@@ -2442,6 +2568,8 @@ export function createMigrationRoutes(
           ? deps.catalog.readDefaults().catch(() => null)
           : Promise.resolve(null),
       ]);
+      const afterModelCatalog = ensureChannelActive();
+      if (afterModelCatalog !== null) return afterModelCatalog;
       const providerEnabled = new Map(providers.map((provider) => [provider.id, provider.enabled]));
       const runModels: RunModelCatalogEntry[] = models.map((model) => ({
         modelId: model.id,
@@ -2484,6 +2612,8 @@ export function createMigrationRoutes(
         // block when the model metadata itself is present and enabled.
         readySet = runModels.map((model) => ({ ref: model.modelId, ok: true }));
       }
+      const afterModelReady = ensureChannelActive();
+      if (afterModelReady !== null) return afterModelReady;
       const modelCatalog: RunModelCatalog = {
         models: runModels,
         defaults: runDefaults,
@@ -2503,6 +2633,8 @@ export function createMigrationRoutes(
         ...(modelOverrides === undefined ? {} : { modelOverrides }),
       });
       if (modelPreflight.blocks.length > 0) {
+        const afterModelEvaluate = ensureChannelActive();
+        if (afterModelEvaluate !== null) return afterModelEvaluate;
         return jsonError(
           c,
           409,
@@ -2526,6 +2658,8 @@ export function createMigrationRoutes(
       try {
         mcpPreflight = await loadStrictMigrationMcpPreflight(deps, graph);
       } catch {
+        const staleInMcp = ensureChannelActive();
+        if (staleInMcp !== null) return staleInMcp;
         return jsonError(
           c,
           503,
@@ -2537,6 +2671,8 @@ export function createMigrationRoutes(
           },
         );
       }
+      const afterMcpLoad = ensureChannelActive();
+      if (afterMcpLoad !== null) return afterMcpLoad;
       if (mcpPreflight === null) {
         return jsonError(
           c,
@@ -2562,6 +2698,8 @@ export function createMigrationRoutes(
           : evaluateAgenticMcpAvailability(mcpPreflight.agentic)),
       ];
       if (mcpBlocks.length > 0) {
+        const afterMcpEvaluate = ensureChannelActive();
+        if (afterMcpEvaluate !== null) return afterMcpEvaluate;
         return jsonError(
           c,
           409,
@@ -2701,20 +2839,28 @@ export function createMigrationRoutes(
         .where(and(eq(runs.id, runId), eq(runs.workspaceId, workspaceId)))
         .limit(1) as unknown as PromiseLike<Record<string, unknown>[]>,
     );
+    const afterRows = closedResponseFor(c, requestGeneration);
+    if (afterRows !== null) return afterRows;
     const row = runRows[0];
     if (row === undefined) return jsonError(c, 404, 'not_found', '运行不存在');
     const graphId = typeof row['graphId'] === 'string' ? row['graphId'] : '';
+    const beforeScope = closedResponseFor(c, requestGeneration);
+    if (beforeScope !== null) return beforeScope;
     if (!channel.allowsGraph(graphId)) {
       return jsonError(c, 403, 'scope_forbidden', '该运行所在工作流超出当前迁移通道作用域');
     }
+    const beforeAbort = closedResponseFor(c, requestGeneration);
+    if (beforeAbort !== null) return beforeAbort;
     try {
       const result = await abortRunById(deps, runId);
-      if (result === null) return jsonError(c, 404, 'not_found', '运行不存在');
       const afterAbort = closedResponseFor(c, requestGeneration);
       if (afterAbort !== null) return afterAbort;
+      if (result === null) return jsonError(c, 404, 'not_found', '运行不存在');
       channel.observeRunStatus(runId, result.status ?? 'aborted', requestGeneration);
       return c.json({ runId, ...result });
     } catch {
+      const stale = closedResponseFor(c, requestGeneration);
+      if (stale !== null) return stale;
       return jsonError(c, 500, 'internal_error', '中止运行失败');
     }
   });

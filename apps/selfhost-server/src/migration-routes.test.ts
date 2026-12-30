@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1314,7 +1315,7 @@ describe('migration main-process controller with clipboard import', () => {
       controller.importSecretFromClipboard({
         targetKey: 'CLIPBOARD_KEY',
       }),
-    ).rejects.toMatchObject({ code: 'secret_already_filled' });
+    ).rejects.toMatchObject({ code: 'secret_already_filled', status: 409, statusCode: 409 });
 
     await controller.stop();
     expect(controller.getStatus().enabled).toBe(false);
@@ -1948,7 +1949,8 @@ describe('migration R2 rework regressions', () => {
     expect(h.channel.activeRunIds()).toEqual([]);
     replayRelease.resolve();
     const staleView = await pending;
-    expect(staleView.status).toBe(200);
+    expect(staleView.status).toBe(401);
+    expect(staleView.json?.code).toBe('channel_closed');
     // The late GET must not re-insert either root or child active entries.
     expect(h.channel.activeRunIds()).toEqual([]);
     expect(h.channel.getStatus().activeTrialCount).toBe(0);
@@ -2397,5 +2399,211 @@ describe('migration R2 rework regressions', () => {
     expect(resolvedRoots[0]).toContain('sync-root');
     expect(syncAborts).toEqual(expect.arrayContaining(['sync-root', 'sync-descendant']));
     expect(syncChannel.activeRunIds()).toEqual([]);
+  });
+});
+
+
+describe('migration R3 rework regressions', () => {
+  it('returns 401 channel_closed before abortRunById when the channel closes during abort lookup', async () => {
+    const graph = simpleGraph('g-abort-race');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-abort-race', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const h = harness({ drafts });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-abort-race' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-abort-race' });
+    expect(started.status).toBe(201);
+    const runId = String(started.json?.runId);
+
+    const lookupEntered = deferred();
+    const lookupRelease = deferred();
+    const originalDb = h.deps.db as unknown as {
+      select: (...args: unknown[]) => unknown;
+    };
+    let intercepted = false;
+    const wrapBuilder = (builder: unknown): unknown => {
+      if (builder === null || typeof builder !== 'object') return builder;
+      return new Proxy(builder as Record<PropertyKey, unknown>, {
+        get(target, prop, receiver) {
+          if (prop === 'limit') {
+            return (...args: unknown[]) => {
+              const limitFn = Reflect.get(target, 'limit', receiver) as (...a: unknown[]) => unknown;
+              const limited = limitFn.apply(target, args);
+              return {
+                then(resolve: (value: unknown) => void, reject: (reason?: unknown) => void) {
+                  lookupEntered.resolve();
+                  lookupRelease.promise
+                    .then(() => limited)
+                    .then(resolve, reject);
+                },
+              };
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function'
+            ? (...args: unknown[]) => wrapBuilder((value as (...a: unknown[]) => unknown).apply(target, args))
+            : value;
+        },
+      });
+    };
+    h.deps.db = new Proxy(originalDb as unknown as Record<PropertyKey, unknown>, {
+      get(target, prop, receiver) {
+        if (prop === 'select' && !intercepted) {
+          return (...args: unknown[]) => {
+            intercepted = true;
+            const selectFn = Reflect.get(target, 'select', target) as (...a: unknown[]) => unknown;
+            return wrapBuilder(selectFn.apply(target, args));
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as unknown as Dependencies['db'];
+
+    const pendingAbort = h.call(token, 'POST', `/runs/${runId}/abort`, { body: {} });
+    await lookupEntered.promise;
+    await h.channel.stop();
+    lookupRelease.resolve();
+    const aborted = await pendingAbort;
+    expect(aborted.status).toBe(401);
+    expect(aborted.json?.code).toBe('channel_closed');
+
+    const rows = await (originalDb as unknown as {
+      select: () => {
+        from: (table: unknown) => {
+          where: (condition: unknown) => {
+            limit: (n: number) => Promise<Array<{ status: string }>>;
+          };
+        };
+      };
+    }).select()
+      .from(runs)
+      .where(eq(runs.id, runId))
+      .limit(1);
+    expect(rows[0]?.status).toBe('queued');
+  });
+
+  it('keeps terminal run status monotonic when a same-generation stale GET resumes', async () => {
+    const graph = simpleGraph('g-monotonic');
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-monotonic', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const firstEntered = deferred();
+    const firstRelease = deferred();
+    let replayCalls = 0;
+    const h = harness({
+      drafts,
+      testHooks: {
+        onReplayAfterSeq: async () => {
+          replayCalls += 1;
+          if (replayCalls === 1) {
+            firstEntered.resolve();
+            await firstRelease.promise;
+          }
+        },
+      },
+    });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-monotonic' });
+    const started = await h.call(token, 'POST', '/runs', { graphId: 'g-monotonic' });
+    expect(started.status).toBe(201);
+    const runId = String(started.json?.runId);
+    await h.db.update(runs).set({ status: 'running' }).where(eq(runs.id, runId));
+
+    const staleGet = h.call(token, 'GET', `/runs/${runId}`);
+    await firstEntered.promise;
+    // While the old GET is paused after reading `running`, a new GET sees terminal state.
+    await h.db.update(runs).set({ status: 'succeeded' }).where(eq(runs.id, runId));
+    const fresh = await h.call(token, 'GET', `/runs/${runId}`);
+    expect(fresh.status).toBe(200);
+    expect(fresh.json?.status).toBe('succeeded');
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+
+    firstRelease.resolve();
+    const stale = await staleGet;
+    expect(stale.status).toBe(200);
+    expect(['queued', 'running', 'waiting_approval']).toContain(String(stale.json?.status));
+    // The stale GET must not roll the terminal node back or re-occupy a concurrency slot.
+    expect(h.channel.activeRunIds()).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+    expect(h.channel.getStatus().consecutiveFailures).toBe(0);
+    expect(
+      h.channel.getStatus().recentActivities.some((item) => item.kind === 'trial_succeeded'),
+    ).toBe(true);
+    const next = await h.call(token, 'POST', '/runs', { graphId: 'g-monotonic' });
+    expect(next.status).toBe(201);
+    expect(h.channel.getStatus().activeTrialCount).toBe(1);
+    await h.channel.stop();
+  });
+
+  it('documents a zsh-safe closed-loop sample that parses and runs its helper flow', async () => {
+    const h = harness();
+    const { started } = startChannel(h.channel, { mode: 'create_only' });
+    const guide = started.guideText;
+    const closedStart = guide.indexOf('## 端到端可执行闭环样例');
+    const closedEnd = guide.indexOf('PowerShell 5.1 对应流程', closedStart);
+    const section = guide.slice(closedStart, closedEnd);
+    const match = /```zsh\n([\s\S]*?)```/.exec(section);
+    expect(match).not.toBeNull();
+    const script = String(match?.[1] ?? '');
+    expect(script).toContain('route_path="$2"');
+    expect(script).toContain('http_code=$(printf');
+    expect(script).toContain('run_state=$(printf');
+    expect(script).not.toMatch(/^\s*(?:local\s+)?path=/m);
+    expect(script).not.toMatch(/^\s*(?:local\s+)?status=/m);
+    expect(script).not.toMatch(/^\s*(?:local\s+)?(?:pipestatus|options|commands|reply|argv)=/m);
+
+    const zshProbe = spawnSync('zsh', ['-f', '-c', 'true'], { encoding: 'utf8' });
+    if (zshProbe.error) return;
+
+    const syntax = spawnSync('zsh', ['-f', '-n'], { input: script, encoding: 'utf8' });
+    expect(syntax.status, syntax.stderr).toBe(0);
+
+    const helperStart = script.indexOf('api_call() {');
+    const helperEndMarker = '# 1) 查元数据';
+    const helperEnd = script.indexOf(helperEndMarker, helperStart);
+    expect(helperStart).toBeGreaterThanOrEqual(0);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    const helpers = script.slice(helperStart, helperEnd);
+    const simulation = `set -euo pipefail
+api="http://127.0.0.1:43177/api/migration"
+auth="Authorization: Bearer test-token"
+json="Content-Type: application/json"
+curl() {
+  case "$*" in
+    *"/workbench"*) printf '{"graphId":"g-sim","revision":7}\\n200' ;;
+    *"/runs/"*) printf '{"runId":"run-sim","status":"succeeded"}\\n200' ;;
+    *"/runs"*) printf '{"runId":"run-sim","status":"queued"}\\n201' ;;
+    *"/workflows"*) printf '{"graphId":"g-sim"}\\n201' ;;
+    *) printf '{"ok":true}\\n200' ;;
+  esac
+}
+${helpers}
+workflow=$(api_call POST /workflows)
+graph_id=$(printf '%s' "$workflow" | json_field graphId)
+require_nonempty graphId "$graph_id"
+draft=$(api_call GET "/workbench?graphId=$graph_id")
+revision=$(printf '%s' "$draft" | json_field revision)
+require_nonempty revision "$revision"
+run=$(api_call POST /runs)
+run_id=$(printf '%s' "$run" | json_field runId)
+require_nonempty runId "$run_id"
+view=$(api_call GET "/runs/$run_id")
+run_state=$(printf '%s' "$view" | json_field status)
+printf 'RESULT:%s:%s:%s\\n' "$graph_id" "$revision" "$run_state"
+`;
+    const simulated = spawnSync('zsh', ['-f'], { input: simulation, encoding: 'utf8' });
+    expect(simulated.status, simulated.stderr).toBe(0);
+    expect(simulated.stdout).toContain('RESULT:g-sim:7:succeeded');
+
+    const errorSimulation = `set -euo pipefail
+api="http://127.0.0.1:43177/api/migration"
+auth="Authorization: Bearer test-token"
+json="Content-Type: application/json"
+curl() { printf '{"code":"missing_env_bindings"}\\n409'; }
+${helpers}
+api_call POST /runs
+`;
+    const failed = spawnSync('zsh', ['-f'], { input: errorSimulation, encoding: 'utf8' });
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain('HTTP 409 /runs failed');
   });
 });

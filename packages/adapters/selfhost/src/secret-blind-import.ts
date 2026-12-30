@@ -103,6 +103,7 @@ export class SecretBlindImportError extends Error {
   readonly targetKey: string;
   readonly lineNumber?: number;
   readonly statusCode: number;
+  readonly status: number;
 
   constructor(
     code: SecretBlindImportErrorCode,
@@ -120,6 +121,7 @@ export class SecretBlindImportError extends Error {
     this.targetKey = targetKey;
     if (lineNumber !== undefined) this.lineNumber = lineNumber;
     this.statusCode = statusCode ?? STATUS_BY_CODE[code];
+    this.status = this.statusCode;
   }
 
   /** Exactly the structured, value-free shape callers serialize. */
