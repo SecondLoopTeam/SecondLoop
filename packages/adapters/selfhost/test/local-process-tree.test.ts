@@ -675,7 +675,8 @@ describe('ProcessRegistry.reconcileOrphans', () => {
       await killProcessTree(spawned.pop()).catch(() => false);
       await rm(workdirRoot, { recursive: true, force: true });
     }
-  }, 30_000);
+    // 3-4 cold PowerShell/WMI strict-identity re-verifications take 35-45s on loaded Windows CI.
+  }, 120_000);
 
   it('never kills a same-entry process whose nonce differs (PID-reuse safety)', async () => {
     const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-registry-same-'));
