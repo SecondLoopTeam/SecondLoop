@@ -13,10 +13,15 @@ nodejs = ">=22.19"
 # needs no network, so there is nothing to copy from the main checkout.
 cmd = "node scripts/dev-deps.mjs"
 
+[tasks.setup-electron]
+# Same dependency check as `setup`, but fails non-zero when this checkout's Electron binary
+# cannot be recovered (used by `dev-local`, while `dev-web` stays usable without Electron).
+cmd = "node scripts/dev-deps.mjs --require-electron"
+
 [tasks.dev-local]
 # Builds the desktop runtime pieces and opens the real Electron desktop window with isolated
 # state under `.secondloop/dev/desktop/` on an ephemeral loopback port.
-depends-on = ["setup"]
+depends-on = ["setup-electron"]
 cmd = "node scripts/dev-local.mjs"
 
 [tasks.dev-web]
