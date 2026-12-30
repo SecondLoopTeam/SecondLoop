@@ -5,6 +5,7 @@ import type {
   ModelView,
   ProviderView,
   RunModelCatalog,
+  SecretVaultPort,
   WorkflowExportV2,
 } from '@secondloop/core';
 import { evaluateModelPreflight } from '@secondloop/core';
@@ -196,6 +197,7 @@ function row(graphId: string, name: string): WorkflowRow {
 interface HarnessInit {
   models?: ModelView[];
   providers?: ProviderView[];
+  secretVault?: SecretVaultPort;
   workflows?: Array<{
     graphId: string;
     name: string;
@@ -309,6 +311,7 @@ function harness(init: HarnessInit = {}) {
         }),
       }),
     },
+    ...(init.secretVault === undefined ? {} : { secretVault: init.secretVault }),
     durableRunner: { runner: { sendHumanSignal: async () => {} } },
     sandbox: { abortJob: async () => {}, killJob: async () => {} },
     repository: { getActiveJobId: async () => null },
@@ -887,5 +890,359 @@ describe('workflow export/import round-trip preserves itemExecutionMode (Issue #
       itemExecutionMode?: string;
     };
     expect(importedStep?.itemExecutionMode).toBe('serial');
+  });
+});
+
+
+describe('POST /workflows/import safety gates parity (Issue #203)', () => {
+  function cleanGraph(): GraphIR {
+    const graph = sampleGraph('g-import');
+    const step = graph.nodes.find((node) => node.id === 'write') as unknown as Record<
+      string,
+      unknown
+    >;
+    step['config'] = { targetTopic: '测试' };
+    delete step['models'];
+    return graph;
+  }
+
+  function importDoc(
+    graph: GraphIR = cleanGraph(),
+    blackboard: BlackboardSnapshot = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [],
+      secretRefs: {},
+      assets: [],
+    },
+  ): WorkflowExportV2 {
+    return {
+      formatVersion: 2,
+      name: '迁移导入',
+      graph,
+      blackboard,
+      positions: {},
+    };
+  }
+
+  function writeStep(graph: GraphIR): Record<string, unknown> {
+    return graph.nodes.find((node) => node.id === 'write') as unknown as Record<string, unknown>;
+  }
+
+  it('lets a legal v2 document dry-run with diagnostics and write nothing', async () => {
+    const target = harness();
+    const response = await target.app.request(
+      call('POST', '/workflows/import', { export: importDoc(), dryRun: true }),
+    );
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { dryRun?: boolean; diagnostics?: unknown[] };
+    expect(body.dryRun).toBe(true);
+    expect(Array.isArray(body.diagnostics)).toBe(true);
+    expect(target.store).toHaveLength(0);
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects an invalid graph before any write', async () => {
+    const graph = cleanGraph();
+    graph.edges.push({
+      id: 'dangling',
+      source: 'write',
+      target: 'missing-node',
+      direction: 'step_to_artifact',
+      slot: 'note',
+      kind: 'data',
+    });
+    const target = harness();
+    const response = await target.app.request(call('POST', '/workflows/import', { export: importDoc(graph) }));
+    expect(response.status).toBe(400);
+    expect(target.store).toHaveLength(0);
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects a .sh variant script through the shared static gate', async () => {
+    const graph = cleanGraph();
+    const step = writeStep(graph);
+    step['kind'] = 'skill';
+    delete step['lightSpec'];
+    step['skillRef'] = {
+      skillId: 'write-skill',
+      skillVersion: '1.0.0',
+      variant: { skillMarkdown: '# Write', scripts: { 'run.sh': 'echo hi' } },
+    };
+    const target = harness();
+    const response = await target.app.request(call('POST', '/workflows/import', { export: importDoc(graph) }));
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('不合规脚本');
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects hardcoded credential literals in a script or config', async () => {
+    const scriptGraph = cleanGraph();
+    const scriptStep = writeStep(scriptGraph);
+    scriptStep['kind'] = 'skill';
+    delete scriptStep['lightSpec'];
+    scriptStep['skillRef'] = {
+      skillId: 'write-skill',
+      skillVersion: '1.0.0',
+      variant: {
+        skillMarkdown: '# Write',
+        scripts: { 'run.mjs': "const header = 'Bearer ABCDEFGHIJKLMNOPQRSTUVWX012345';" },
+      },
+    };
+    const scriptTarget = harness();
+    const scriptResponse = await scriptTarget.app.request(
+      call('POST', '/workflows/import', { export: importDoc(scriptGraph) }),
+    );
+    expect(scriptResponse.status).toBe(400);
+    expect(scriptTarget.saved).toHaveLength(0);
+
+    const configGraph = cleanGraph();
+    (writeStep(configGraph)['config'] as Record<string, unknown>)['apiKey'] = 'sk-hardcoded';
+    const configTarget = harness();
+    const configResponse = await configTarget.app.request(
+      call('POST', '/workflows/import', { export: importDoc(configGraph) }),
+    );
+    expect(configResponse.status).toBe(400);
+    expect(configTarget.saved).toHaveLength(0);
+  });
+
+  it.each([
+    ['cookies', { cookies: 'sid=abc' }],
+    ['loginState', { loginState: { token: 'x' } }],
+    ['process.env', { 'process.env': { HOME: '/Users/x' } }],
+  ])('rejects forbidden agent payload key %s', async (_label, extraConfig) => {
+    const graph = cleanGraph();
+    Object.assign(writeStep(graph)['config'] as Record<string, unknown>, extraConfig);
+    const target = harness();
+    const response = await target.app.request(call('POST', '/workflows/import', { export: importDoc(graph) }));
+    expect(response.status).toBe(400);
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects device.* browser profile bindings unconditionally', async () => {
+    const graph = cleanGraph();
+    (writeStep(graph)['config'] as Record<string, unknown>)['browserProfileKey'] =
+      'device.douyin.trust-state';
+    const target = harness();
+    const response = await target.app.request(call('POST', '/workflows/import', { export: importDoc(graph) }));
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('device.');
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects malformed envBindings via the step config contract', async () => {
+    const graph = cleanGraph();
+    (writeStep(graph)['config'] as Record<string, unknown>)['envBindings'] = {
+      API_KEY: { kind: 'not-a-kind', ref: '' },
+    };
+    const target = harness();
+    const response = await target.app.request(call('POST', '/workflows/import', { export: importDoc(graph) }));
+    expect(response.status).toBe(400);
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects arbitrary secretRefs not verified in the workspace vault, including dryRun', async () => {
+    const target = harness();
+    const graph = cleanGraph();
+    const document = importDoc(graph, {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'STOLEN_SECRET', secret: true }],
+      secretRefs: {
+        STOLEN_SECRET: { vaultId: 'vault-not-here', version: 1, filled: true },
+      },
+      assets: [],
+    });
+    for (const dryRun of [false, true]) {
+      const response = await target.app.request(
+        call('POST', '/workflows/import', { export: document, dryRun }),
+      );
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toContain('STOLEN_SECRET');
+    }
+    expect(target.store).toHaveLength(0);
+    expect(target.drafts.size).toBe(0);
+    expect(target.saved).toHaveLength(0);
+  });
+});
+
+
+describe('POST /workflows/import graph shape and vault verification (Issue #203 review fixes)', () => {
+  function baseGraph(): GraphIR {
+    const graph = sampleGraph('g-shape');
+    const step = graph.nodes.find((node) => node.id === 'write') as unknown as Record<
+      string,
+      unknown
+    >;
+    step['config'] = { targetTopic: '测试' };
+    delete step['models'];
+    return graph;
+  }
+
+  function documentFor(
+    graph: GraphIR,
+    blackboard: BlackboardSnapshot = {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [],
+      secretRefs: {},
+      assets: [],
+    },
+  ): WorkflowExportV2 {
+    return {
+      formatVersion: 2,
+      name: '迁移导入',
+      graph,
+      blackboard,
+      positions: {},
+    };
+  }
+
+  it.each([
+    [
+      'missing outputs',
+      (graph: GraphIR) => {
+        const step = graph.nodes.find((node) => node.id === 'write') as unknown as Record<
+          string,
+          unknown
+        >;
+        delete step['outputs'];
+      },
+    ],
+    [
+      'inputs not an array',
+      (graph: GraphIR) => {
+        const step = graph.nodes.find((node) => node.id === 'write') as unknown as Record<
+          string,
+          unknown
+        >;
+        step['inputs'] = 'not-an-array';
+      },
+    ],
+    [
+      'port is not an object',
+      (graph: GraphIR) => {
+        const step = graph.nodes.find((node) => node.id === 'write') as unknown as Record<
+          string,
+          unknown
+        >;
+        step['outputs'] = [null];
+      },
+    ],
+    [
+      'edge is not an object',
+      (graph: GraphIR) => {
+        (graph.edges as unknown[])[0] = 'not-an-edge';
+      },
+    ],
+  ])('returns 400 (never 500) for malformed graph shape: %s, dryRun and write', async (_label, mutate) => {
+    for (const dryRun of [true, false]) {
+      const graph = baseGraph();
+      mutate(graph);
+      const target = harness();
+      const response = await target.app.request(
+        call('POST', '/workflows/import', { export: documentFor(graph), dryRun }),
+      );
+      expect(response.status).toBe(400);
+      expect(target.store).toHaveLength(0);
+      expect(target.drafts.size).toBe(0);
+      expect(target.saved).toHaveLength(0);
+    }
+  });
+
+  it('accepts a registered secretRef when vault.describe confirms it is filled', async () => {
+    const describe = async (_workspaceId: string, vaultId: string) =>
+      vaultId === 'vault-ok'
+        ? { vaultId, version: 2, filled: true }
+        : null;
+    const target = harness({
+      secretVault: { describe } as unknown as SecretVaultPort,
+    });
+    const document = documentFor(baseGraph(), {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'REGISTERED_SECRET', secret: true }],
+      secretRefs: {
+        REGISTERED_SECRET: { vaultId: 'vault-ok', version: 2, filled: true },
+      },
+      assets: [],
+    });
+    const response = await target.app.request(
+      call('POST', '/workflows/import', { export: document }),
+    );
+    expect(response.status).toBe(201);
+    expect(target.store).toHaveLength(1);
+    expect(target.saved[0]?.blackboard.secretRefs?.REGISTERED_SECRET).toMatchObject({
+      vaultId: 'vault-ok',
+      version: 2,
+      filled: true,
+    });
+  });
+
+  it('rejects a secretRef when vault.describe returns null, with zero writes', async () => {
+    const describe = async () => null;
+    const target = harness({
+      secretVault: { describe } as unknown as SecretVaultPort,
+    });
+    const document = documentFor(baseGraph(), {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'MISSING_SECRET', secret: true }],
+      secretRefs: {
+        MISSING_SECRET: { vaultId: 'vault-missing', version: 1, filled: true },
+      },
+      assets: [],
+    });
+    const response = await target.app.request(
+      call('POST', '/workflows/import', { export: document }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('MISSING_SECRET');
+    expect(target.store).toHaveLength(0);
+    expect(target.saved).toHaveLength(0);
+  });
+
+  it('rejects a secretRef claiming filled:true when vault reports unfilled, with zero writes', async () => {
+    const describe = async (_workspaceId: string, vaultId: string) => ({
+      vaultId,
+      version: 1,
+      filled: false,
+    });
+    const target = harness({
+      secretVault: { describe } as unknown as SecretVaultPort,
+    });
+    const document = documentFor(baseGraph(), {
+      version: 2,
+      contentHash: '',
+      entries: {},
+      assetUris: {},
+      params: [{ key: 'UNFILLED_SECRET', secret: true }],
+      secretRefs: {
+        UNFILLED_SECRET: { vaultId: 'vault-unfilled', version: 1, filled: true },
+      },
+      assets: [],
+    });
+    const response = await target.app.request(
+      call('POST', '/workflows/import', { export: document }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('UNFILLED_SECRET');
+    expect(target.store).toHaveLength(0);
+    expect(target.saved).toHaveLength(0);
   });
 });

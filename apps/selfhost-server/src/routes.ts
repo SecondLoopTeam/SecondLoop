@@ -2709,114 +2709,9 @@ export function createApiRoutes(deps: Dependencies): Hono {
     if (guard.response !== null) return guard.response;
 
     const runId = c.req.param('runId');
-    const found = await deps.db
-      .select()
-      .from(runs)
-      .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
-      .limit(1);
-    const runRow = found[0];
-    if (runRow === undefined) return c.json({ error: 'not found' }, 404);
-
-    /*
-     * A run that already ended must not be relabelled.
-     *
-     * Aborting is idempotent while a run is live — a second click, or two operators racing,
-     * both mean "stop this" — but a run that already succeeded, failed or aborted is a
-     * finished record. Rewriting `failed` to `aborted` erased *why* it failed: the canvas
-     * stopped showing the upstream error and the history claimed a human stopped it. The
-     * plan's "状态锁定 aborted 不被覆写" is the same rule from the other side.
-     */
-    const terminal = ['succeeded', 'failed', 'aborted'].includes(runRow.status);
-    if (terminal) {
-      const status = runRow.status as NonNullable<AbortRunResponse['status']>;
-      return c.json({ ok: true, status } satisfies AbortRunResponse);
-    }
-
-    // Atomic claim: of two racing stop requests exactly one wins the status flip and runs
-    // the finalisation pass; the loser is a no-op. This is the same CAS the node route
-    // uses, moved to the shared abort finalisation so a second click cannot publish a
-    // duplicate `node_aborted` or write a second result row.
-    const claimed = await claimRunAborted(deps, runId);
-    if (!claimed) return c.json({ ok: true } satisfies AbortRunResponse);
-
-    // Kill every live job: cancelling the event stops the *next* step from starting, but a
-    // step already inside `waitForEvent` would otherwise leave its container running until
-    // its own timeout. Query `activeJobs` rather than `sandboxResults` — a running job has
-    // no result row yet, so reading `sandboxResults` left every live container alive.
-    const liveJobs = await deps.db
-      .select()
-      .from(activeJobs)
-      .where(eq(activeJobs.runId, runId));
-    const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
-    const graph = (runRow.graphSnapshot ?? undefined) as GraphIR | undefined;
-    const now = Date.now();
-    const handled = new Set<string>();
-
-    for (const live of liveJobs) {
-      handled.add(live.nodeId);
-      const startedAtMs =
-        live.updatedAt instanceof Date ? live.updatedAt.getTime() : undefined;
-      await finalizeAbortedNode(deps, {
-        runId,
-        nodeId: live.nodeId,
-        attempt: live.attempt,
-        ...(live.itemKey === '' ? {} : { itemKey: live.itemKey }),
-        reason: 'run_aborted',
-        error: 'run aborted',
-        releaseReason: 'run_aborted',
-        jobId: live.jobId,
-        priorEvents,
-        producedIds: producedArtifactIds(graph, live.nodeId),
-        ...(startedAtMs === undefined ? {} : { startedAtMs }),
-        now,
-      });
-    }
-
-    // A step that is mid-flight but has no sandbox job — a light step, which runs in-process
-    // — leaves no `active_jobs` row, so the loop above found nothing to stop and the node
-    // stayed `running` on a run whose badge already said `aborted`. `cancelOn` halts the
-    // orchestration without running any handler of its own, so the terminal event has to be
-    // written here; the interpreter can never get the chance.
-    //
-    // Derived from the log rather than from `node_executions`: the last phase-defining event
-    // is what the canvas reads, and that is the same rule used everywhere else.
-    const lastSeqFor = new Map<string, { attempt: number }>();
-    for (const event of priorEvents) lastSeqFor.set(event.nodeId, { attempt: event.attempt });
-    const inFlight = inFlightNodesFromEvents(priorEvents, graph);
-    for (const nodeId of inFlight) {
-      if (handled.has(nodeId)) continue;
-      const producedIds = producedArtifactIds(graph, nodeId);
-      const attempt = lastSeqFor.get(nodeId)?.attempt ?? 1;
-      if (nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) continue;
-      await finalizeAbortedNode(deps, {
-        runId,
-        nodeId,
-        attempt,
-        reason: 'run_aborted',
-        error: 'run aborted',
-        releaseReason: 'run_aborted',
-        priorEvents,
-        producedIds,
-        now,
-      });
-    }
-
-    // Broadcast the cancel event the function's `cancelOn` matches on.
-    if (deps.scheduler?.runtime !== undefined) {
-      await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
-    }
-
-    // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
-    // run's stdio children here; remote HTTP/SSE connections and other runs stay untouched.
-    await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
-
-    // Issue #33 WP5: `cancelOn` halts the run function without running its own handler, so its
-    // `finally` may never clear the registry. Drop this run's decrypted secrets here, now that
-    // every node has been finalised and no further plaintext-bearing event can be produced.
-    clearRunSecrets(runId);
-
-    const response: AbortRunResponse = { ok: true };
-    return c.json(response);
+    const result = await abortRunById(deps, runId);
+    if (result === null) return c.json({ error: 'not found' }, 404);
+    return c.json(result);
   });
 
   api.post('/runs/:runId/nodes/:nodeId/abort', async (c) => {
@@ -3976,6 +3871,7 @@ async function buildRunView(deps: Dependencies, runId: string): Promise<RunView 
     graphId: row.graphId,
     graphVersion: row.graphVersion,
     runNumber,
+    baseRunId: row.baseRunId ?? undefined,
     // The stored column only records terminal transitions, so a run parked on a checkpoint
     // (or one that just started) would report the stale `queued` it was inserted with.
     // The node states are derived from events, so they are the authoritative summary.
@@ -4581,7 +4477,7 @@ async function finalizeAbortedNodeOnce(
  * CAS claim for a run-level abort. Returns true only for the caller that flipped the run
  * out of a live state; a racing second caller gets false and does nothing.
  */
-async function claimRunAborted(deps: Dependencies, runId: string): Promise<boolean> {
+export async function claimRunAborted(deps: Dependencies, runId: string): Promise<boolean> {
   const query = deps.db
     .update(runs)
     .set({ status: 'aborted', updatedAt: new Date() })
@@ -4598,6 +4494,133 @@ async function claimRunAborted(deps: Dependencies, runId: string): Promise<boole
   // Older test doubles return a bare promise from `.where`; treat the write as claimed.
   await (query as unknown as PromiseLike<unknown>);
   return true;
+}
+
+/**
+ * Stop a run and clean up everything it left live (Issue #203 shared helper).
+ *
+ * Returns `null` when the run does not exist in this workspace, an idempotent
+ * `{ ok: true, status }` for a run that already ended, and `{ ok: true }` once an active run
+ * has been atomically claimed and its live jobs, stdio children and decrypted secrets cleaned up.
+ */
+export async function abortRunById(
+  deps: Dependencies,
+  runId: string,
+): Promise<AbortRunResponse | null> {
+  const found = await deps.db
+    .select()
+    .from(runs)
+    .where(and(eq(runs.id, runId), eq(runs.workspaceId, deps.config.workspaceId)))
+    .limit(1);
+  const runRow = found[0];
+  if (runRow === undefined) return null;
+
+  /*
+   * A run that already ended must not be relabelled.
+   *
+   * Aborting is idempotent while a run is live — a second click, or two operators racing,
+   * both mean "stop this" — but a run that already succeeded, failed or aborted is a
+   * finished record. Rewriting `failed` to `aborted` erased *why* it failed: the canvas
+   * stopped showing the upstream error and the history claimed a human stopped it. The
+   * plan's "状态锁定 aborted 不被覆写" is the same rule from the other side.
+   */
+  const terminal = ['succeeded', 'failed', 'aborted'].includes(runRow.status);
+  if (terminal) {
+    const status = runRow.status as NonNullable<AbortRunResponse['status']>;
+    return { ok: true, status };
+  }
+
+  // Atomic claim: of two racing stop requests exactly one wins the status flip and runs
+  // the finalisation pass; the loser is a no-op. This is the same CAS the node route
+  // uses, moved to the shared abort finalisation so a second click cannot publish a
+  // duplicate `node_aborted` or write a second result row.
+  const claimed = await claimRunAborted(deps, runId);
+  if (!claimed) return { ok: true };
+
+  // Once the status flips to aborted, every cleanup step must run even when a later step
+  // (e.g. scheduler.send) rejects: a retry would see terminal status and skip cleanup forever.
+  try {
+    // Kill every live job: cancelling the event stops the *next* step from starting, but a
+    // step already inside `waitForEvent` would otherwise leave its container running until
+    // its own timeout. Query `activeJobs` rather than `sandboxResults` — a running job has
+    // no result row yet, so reading `sandboxResults` left every live container alive.
+    const liveJobs = await deps.db
+      .select()
+      .from(activeJobs)
+      .where(eq(activeJobs.runId, runId));
+    const priorEvents = await deps.eventBus.replayAfterSeq(runId, 0);
+    const graph = (runRow.graphSnapshot ?? undefined) as GraphIR | undefined;
+    const now = Date.now();
+    const handled = new Set<string>();
+
+    for (const live of liveJobs) {
+      handled.add(live.nodeId);
+      const startedAtMs =
+        live.updatedAt instanceof Date ? live.updatedAt.getTime() : undefined;
+      await finalizeAbortedNode(deps, {
+        runId,
+        nodeId: live.nodeId,
+        attempt: live.attempt,
+        ...(live.itemKey === '' ? {} : { itemKey: live.itemKey }),
+        reason: 'run_aborted',
+        error: 'run aborted',
+        releaseReason: 'run_aborted',
+        jobId: live.jobId,
+        priorEvents,
+        producedIds: producedArtifactIds(graph, live.nodeId),
+        ...(startedAtMs === undefined ? {} : { startedAtMs }),
+        now,
+      });
+    }
+
+    // A step that is mid-flight but has no sandbox job — a light step, which runs in-process
+    // — leaves no `active_jobs` row, so the loop above found nothing to stop and the node
+    // stayed `running` on a run whose badge already said `aborted`. `cancelOn` halts the
+    // orchestration without running any handler of its own, so the terminal event has to be
+    // written here; the interpreter can never get the chance.
+    //
+    // Derived from the log rather than from `node_executions`: the last phase-defining event
+    // is what the canvas reads, and that is the same rule used everywhere else.
+    const lastSeqFor = new Map<string, { attempt: number }>();
+    for (const event of priorEvents) lastSeqFor.set(event.nodeId, { attempt: event.attempt });
+    const inFlight = inFlightNodesFromEvents(priorEvents, graph);
+    for (const nodeId of inFlight) {
+      if (handled.has(nodeId)) continue;
+      const producedIds = producedArtifactIds(graph, nodeId);
+      const attempt = lastSeqFor.get(nodeId)?.attempt ?? 1;
+      if (nodeReachedTerminal(priorEvents, nodeId, producedIds, attempt)) continue;
+      await finalizeAbortedNode(deps, {
+        runId,
+        nodeId,
+        attempt,
+        reason: 'run_aborted',
+        error: 'run aborted',
+        releaseReason: 'run_aborted',
+        priorEvents,
+        producedIds,
+        now,
+      });
+    }
+
+    // Broadcast the cancel event the function's `cancelOn` matches on.
+    if (deps.scheduler?.runtime !== undefined) {
+      await deps.scheduler.runtime.send({ name: RUN_ABORTED_EVENT, data: { runId } });
+    }
+
+    return { ok: true };
+  } finally {
+    // Issue #93 P0-5: `cancelOn` also bypasses the run function's `finally`, so release this
+    // run's stdio children here; remote HTTP/SSE connections and other runs stay untouched.
+    try {
+      await deps.mcpExecution?.closeStdioForRun?.(runId).catch(() => undefined);
+    } catch {
+      // Cleanup is best-effort; never mask the original abort error.
+    }
+    // Issue #33 WP5: `cancelOn` halts the run function without running its own handler, so its
+    // `finally` may never clear the registry. Drop this run's decrypted secrets here, now that
+    // every node has been finalised and no further plaintext-bearing event can be produced.
+    clearRunSecrets(runId);
+  }
 }
 
 /**

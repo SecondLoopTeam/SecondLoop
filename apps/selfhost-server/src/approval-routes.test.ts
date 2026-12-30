@@ -1331,3 +1331,222 @@ describe('GET /approvals/pending — sibling item isolation (Issue #158)', () =>
   });
 });
 });
+
+
+describe('step-level checkpoints in GET /approvals/pending (Issue #203)', () => {
+  it('surfaces a stalled step checkpoint with step fields and no browser-only fields', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          itemKey: 'item-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'stalled',
+            reason: '连续无进展',
+            hint: '换个思路',
+            // Browser-only values must not leak through the step projection.
+            loginUrl: 'https://example.com/login',
+            candidates: [{ profileKey: 'p1' }],
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({
+      approvals: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          artifactNodeId: 'step-1',
+          itemKey: 'item-1',
+          checkpointKind: 'stalled',
+          reason: '连续无进展',
+          hint: '换个思路',
+          stepLabel: '研究步骤',
+        },
+      ],
+    });
+  });
+
+  it('surfaces operator_takeover and maps stallReason to reason', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'operator_takeover',
+            stallReason: '人工接管中',
+            browserSessionId: 'sess-9',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({
+      approvals: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          artifactNodeId: 'step-1',
+          checkpointKind: 'operator_takeover',
+          reason: '人工接管中',
+          stepLabel: '研究步骤',
+          browserSessionId: 'sess-9',
+        },
+      ],
+    });
+  });
+
+  it('clears a step checkpoint on a matching checkpoint_resolved event', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: { checkpointKind: 'stalled', reason: '卡住' },
+          ts: 1,
+        } as CanvasStreamEvent,
+        checkpointResolved(2, 'step-1', {
+          checkpointKind: 'stalled',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+
+  it('keeps browser checkpoints on the browser projection (no step fallback pollution)', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        browserCheckpoint(1, 'step-1', 'sensitive_action', {
+          browserSessionId: 'sess-1',
+          action: 'publish',
+        }),
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as { approvals: Array<Record<string, unknown>> };
+    expect(body.approvals).toEqual([
+      {
+        runId: 'run-1',
+        nodeId: 'step-1',
+        attempt: 1,
+        artifactNodeId: 'step-1',
+        checkpointKind: 'sensitive_action',
+        browserSessionId: 'sess-1',
+        action: 'publish',
+      },
+    ]);
+  });
+});
+
+
+describe('step checkpoint resolution identity and terminal cleanup (Issue #203 review fixes)', () => {
+  it('does not let a delayed resolved event for old checkpoint A clear newer wait B', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'stalled',
+            checkpointId: 'checkpoint-a',
+            reason: '旧等待',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'stalled',
+            checkpointId: 'checkpoint-b',
+            reason: '新等待',
+          },
+          ts: 2,
+        } as CanvasStreamEvent,
+        checkpointResolved(3, 'step-1', {
+          checkpointKind: 'stalled',
+          checkpointId: 'checkpoint-a',
+          nodeId: 'step-1',
+          attempt: 1,
+        }),
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    const body = (await response.json()) as {
+      approvals: Array<{ reason?: string; checkpointKind?: string }>;
+    };
+    expect(body.approvals).toHaveLength(1);
+    expect(body.approvals[0]).toMatchObject({
+      checkpointKind: 'stalled',
+      reason: '新等待',
+    });
+  });
+
+  it('clears a step checkpoint when a later terminal event ends the node', async () => {
+    const app = harness({
+      graph: stepGraph(),
+      events: [
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 1,
+          kind: 'checkpoint_waiting',
+          payload: {
+            checkpointKind: 'operator_takeover',
+            checkpointId: 'checkpoint-c',
+            reason: '等待接管',
+          },
+          ts: 1,
+        } as CanvasStreamEvent,
+        {
+          runId: 'run-1',
+          nodeId: 'step-1',
+          attempt: 1,
+          seq: 2,
+          kind: 'node_failed',
+          payload: { error: '超时结束' },
+          ts: 2,
+        } as CanvasStreamEvent,
+      ],
+      decided: [],
+    });
+    const response = await app.request(new Request('http://127.0.0.1/approvals/pending'));
+    await expect(response.json()).resolves.toEqual({ approvals: [] });
+  });
+});

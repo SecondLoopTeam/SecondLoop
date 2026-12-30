@@ -12,6 +12,8 @@
  * self-host server imports it as a normal value/type.
  */
 
+import type { BrowserCheckpointKind } from './browser.js';
+
 /**
  * One directive from the control plane to a running step.
  *
@@ -38,6 +40,15 @@ export type StepControlCommandKind = StepControlCommand['kind'];
  * pause/resume channel.
  */
 export type StepCheckpointKind = 'stalled' | 'operator_takeover';
+
+/**
+ * Every checkpoint kind a pending-approval surface can show: the browser intervention kinds
+ * (`BrowserCheckpointKind`) plus the step-level `stalled` / `operator_takeover` kinds.
+ *
+ * Kept distinct from `BrowserCheckpointKind` so browser-specific branches stay exhaustive and
+ * a step checkpoint never gets projected through browser-only fields.
+ */
+export type PendingCheckpointKind = BrowserCheckpointKind | StepCheckpointKind;
 
 /**
  * What a stall report carries to the control plane.

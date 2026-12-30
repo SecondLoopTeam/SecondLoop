@@ -209,12 +209,25 @@ export {
 } from './interaction-cards.js';
 
 export type {
+  PendingCheckpointKind,
   StepControlCommand,
   StepControlCommandKind,
   StepCheckpointKind,
   StallReport,
   StallDecision,
 } from './step-control.js';
+
+export type {
+  MigrationActivityItem,
+  MigrationChannelScope,
+  MigrationChannelStatus,
+  MigrationClipboardSecretImportRequest,
+  MigrationClipboardSecretImportResult,
+  MigrationDeepLinkPayload,
+  MigrationEvent,
+  MigrationStartResult,
+  MigrationWorkflowSummary,
+} from './migration.js';
 
 export type {
   AcceptSkillEvolutionProposalRequest,

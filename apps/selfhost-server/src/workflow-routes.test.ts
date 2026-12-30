@@ -29,6 +29,8 @@ function harness(
     throwOnPropose?: Error;
     /** Website-account connections the deps' browserProfileStore should list. */
     browserProfiles?: BrowserProfileSummary[];
+    /** Website accounts the deps' browserAccount port should list (empty array means configured). */
+    browserAccounts?: unknown[];
   } = {},
 ) {
   const store = [...rows];
@@ -65,6 +67,9 @@ function harness(
     ...(options.browserProfiles === undefined
       ? {}
       : { browserProfileStore: { listProfiles: async () => options.browserProfiles } }),
+    ...(options.browserAccounts === undefined
+      ? {}
+      : { browserAccount: { list: async () => options.browserAccounts } }),
     workflows: {
       async list() {
         return store;
@@ -419,5 +424,148 @@ describe('DELETE /workflows/:graphId', () => {
   it('answers 404 for a workflow that is already gone', async () => {
     const { app } = harness();
     expect((await app.request(call('DELETE', '/workflows/missing'))).status).toBe(404);
+  });
+});
+
+
+describe('POST /workflows/import safety gates (Issue #203)', () => {
+  it('rejects a v1 import carrying a device.* binding without writing', async () => {
+    const { app, store, savedDrafts } = harness();
+    const response = await app.request(
+      call('POST', '/workflows/import', {
+        export: {
+          formatVersion: 1,
+          name: '旧版导入',
+          graph: {
+            graphId: 'old',
+            version: 1,
+            blackboardSchemaVersion: 1,
+            nodes: [
+              {
+                id: 'b1',
+                nodeType: 'artifact',
+                label: '入口',
+                dataType: { media: 'markdown', cardinality: 'single' },
+              },
+              {
+                id: 's1',
+                nodeType: 'step',
+                label: '浏览器步骤',
+                kind: 'light',
+                executionTier: 'fast',
+                lightSpec: { mode: 'inline_prompt', prompt: '打开页面' },
+                inputs: [
+                  {
+                    slot: 'in',
+                    label: 'In',
+                    required: true,
+                    dataType: { media: 'markdown', cardinality: 'single' },
+                  },
+                ],
+                outputs: [
+                  {
+                    slot: 'out',
+                    label: 'Out',
+                    required: true,
+                    dataType: { media: 'markdown', cardinality: 'single' },
+                  },
+                ],
+                config: { browserProfileKey: 'device.douyin.trust-state' },
+                budget: { maxTokens: 100 },
+              },
+            ],
+            edges: [
+              {
+                id: 'e1',
+                source: 'b1',
+                target: 's1',
+                direction: 'artifact_to_step',
+                slot: 'in',
+                kind: 'data',
+              },
+            ],
+          },
+          blackboard: { version: 1, contentHash: '', entries: {}, assetUris: {} },
+        },
+      }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('device.');
+    expect(store).toHaveLength(0);
+    expect(savedDrafts).toHaveLength(0);
+  });
+});
+
+
+describe('POST /workflows/import empty-account-list gate (Issue #203 review fixes)', () => {
+  it('rejects a browser step bound to a nonexistent account when account metadata is configured as []', async () => {
+    const { app, store, savedDrafts } = harness([], {
+      skillsRoot: REPO_SKILLS,
+      browserAccounts: [],
+    });
+    const response = await app.request(
+      call('POST', '/workflows/import', {
+        export: {
+          formatVersion: 1,
+          name: '空账号列表导入',
+          graph: {
+            graphId: 'empty-accounts',
+            version: 1,
+            blackboardSchemaVersion: 1,
+            nodes: [
+              {
+                id: 'b1',
+                nodeType: 'artifact',
+                label: '入口',
+                dataType: { media: 'markdown', cardinality: 'single' },
+              },
+              {
+                id: 'browser-step',
+                nodeType: 'step',
+                label: '浏览器步骤',
+                kind: 'skill',
+                executionTier: 'agentic',
+                skillRef: { skillId: 'browser-agent', skillVersion: '0.1.0' },
+                inputs: [
+                  {
+                    slot: 'in',
+                    label: 'In',
+                    required: true,
+                    dataType: { media: 'markdown', cardinality: 'single' },
+                  },
+                ],
+                outputs: [
+                  {
+                    slot: 'out',
+                    label: 'Out',
+                    required: true,
+                    dataType: { media: 'markdown', cardinality: 'single' },
+                  },
+                ],
+                config: { browserProfileKey: 'ghost-account' },
+                budget: { maxTokens: 100 },
+              },
+            ],
+            edges: [
+              {
+                id: 'e1',
+                source: 'b1',
+                target: 'browser-step',
+                direction: 'artifact_to_step',
+                slot: 'in',
+                kind: 'data',
+              },
+            ],
+          },
+          blackboard: { version: 1, contentHash: '', entries: {}, assetUris: {} },
+        },
+      }),
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toContain('ghost-account');
+    expect(store).toHaveLength(0);
+    expect(savedDrafts).toHaveLength(0);
   });
 });

@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { CanvasStreamEvent, GraphIR } from '@secondloop/core';
+import { artifacts as artifactsTable, nodeExecutions, runs } from '@secondloop/db/schema';
+import type { Dependencies } from './deps.js';
 import {
   cachedArtifactIdFromEvents,
+  createApiRoutes,
   failureReasonFromEvents,
   stateFromEvents,
   usageFromEvents,
@@ -839,5 +842,85 @@ describe('cachedArtifactIdFromEvents whole-event scope (Issue #133)', () => {
       event(2, 'artifact_ready', { fromCache: false, artifactId: 'new-a' }),
     ];
     expect(cachedArtifactIdFromEvents(events, 'card')).toBeUndefined();
+  });
+});
+
+
+describe('GET /runs/:runId RunView.baseRunId passthrough (Issue #203)', () => {
+  function chainFor(rows: unknown[]) {
+    const chain = {
+      from: () => chain,
+      innerJoin: () => chain,
+      where: () => chain,
+      orderBy: () => chain,
+      limit: () => Promise.resolve(rows),
+      then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+    };
+    return chain;
+  }
+
+  it('echoes baseRunId onto the run view when present and omits it for root runs', async () => {
+    for (const baseRunId of ['run-parent', undefined]) {
+      const runRow = {
+        id: 'run-1',
+        workspaceId: 'ws-test',
+        graphId: 'g-1',
+        graphVersion: 1,
+        status: 'succeeded',
+        createdAt: new Date('2026-01-01T00:00:00Z'),
+        updatedAt: new Date('2026-01-01T00:00:00Z'),
+        graphSnapshot: {
+          graphId: 'g-1',
+          version: 1,
+          blackboardSchemaVersion: 1,
+          nodes: [
+            {
+              id: 'note',
+              nodeType: 'artifact',
+              label: 'Note',
+              dataType: { media: 'markdown', cardinality: 'single' },
+            },
+          ],
+          edges: [],
+        },
+        ...(baseRunId === undefined ? {} : { baseRunId }),
+      };
+      const countChain = {
+        from: () => countChain,
+        innerJoin: () => countChain,
+        where: () => Promise.resolve([{ total: 1 }]),
+        then: (resolve: (value: unknown) => unknown) =>
+          Promise.resolve([{ total: 1 }]).then(resolve),
+      };
+      const deps = {
+        config: {
+          workspaceId: 'ws-test',
+          signingSecret: 'secret',
+          llm: { baseUrl: '', apiKey: '', defaultModel: '' },
+          imageModel: '',
+        },
+        db: {
+          select: (fields?: unknown) => {
+            if (fields !== undefined) return countChain;
+            return {
+              from: (table: unknown) =>
+                table === runs
+                  ? chainFor([runRow])
+                  : table === nodeExecutions || table === artifactsTable
+                    ? chainFor([])
+                    : chainFor([]),
+            };
+          },
+        },
+        auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+        eventBus: { replayAfterSeq: async () => [] },
+        storage: { getDownloadUrl: async () => 'http://127.0.0.1/x' },
+      } as unknown as Dependencies;
+      const app = createApiRoutes(deps);
+      const response = await app.request(new Request('http://127.0.0.1/runs/run-1'));
+      expect(response.status).toBe(200);
+      const view = (await response.json()) as Record<string, unknown>;
+      expect(view['baseRunId']).toBe(baseRunId);
+    }
   });
 });

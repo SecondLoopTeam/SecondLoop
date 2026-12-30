@@ -18,8 +18,9 @@ import type {
 import type {
   AccountSelectionCandidate,
   AuthWallEvidence,
-  BrowserCheckpointKind,
 } from '../contracts/browser.js';
+import type { PendingCheckpointKind } from '../contracts/step-control.js';
+export type { PendingCheckpointKind } from '../contracts/step-control.js';
 import type { GraphDiff, GraphMutation, TypeDiagnostic } from '../contracts/mutation.js';
 import type { SkillRole } from '../contracts/skill-role.js';
 import type { GraphIssue } from '../graph/topology.js';
@@ -247,6 +248,11 @@ export interface RunView {
    * 每步「本次使用」的渠道名与模型显示名；旧运行缺省或为 null。
    */
   modelSnapshot?: RunModelSnapshotV1 | null;
+  /**
+   * 本次运行续接的上一段运行 id（例如 `resume` 或重跑产生的子 Run）。供下游沿 `baseRunId`
+   * 链追踪完整运行链路；普通根运行缺省。
+   */
+  baseRunId?: string;
 }
 
 export interface RunSummary {
@@ -1135,12 +1141,12 @@ export interface PendingApproval {
   /** The artifact node whose card the operator should be looking at. */
   artifactNodeId: string;
   /**
-   * Discriminates a workflow approval from a browser intervention checkpoint. Absent means
-   * the ordinary artifact checkpoint. `'browser_login'` opens the Live View drawer;
-   * `'local_network_access'` opens the local-origin grant dialog; `'sensitive_action'` opens
-   * the high-risk action confirmation dialog.
+   * Discriminates a workflow approval from a human intervention checkpoint. Absent means
+   * the ordinary artifact checkpoint. Browser kinds (`'browser_login'`, `'local_network_access'`,
+   * `'sensitive_action'`, `'account_selection'`, `'challenge'`) open their dedicated drawers/dialogs;
+   * step-level kinds (`'stalled'`, `'operator_takeover'`) belong to the step-control protocol.
    */
-  checkpointKind?: BrowserCheckpointKind;
+  checkpointKind?: PendingCheckpointKind;
   /** Unique id of the pending browser checkpoint, used to route a decision back to it. */
   checkpointId?: string;
   /** Everything the login drawer needs; present only when `checkpointKind === 'browser_login'`. */

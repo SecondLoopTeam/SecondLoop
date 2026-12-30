@@ -21,6 +21,7 @@ import type {
 import {
   SANDBOX_SIGNATURE_HEADER,
   clearRunSecrets,
+  knownRunSecrets,
   registerRunSecret,
 } from '@secondloop/adapters-selfhost';
 import {
@@ -35,7 +36,12 @@ import {
 } from '@secondloop/db/schema';
 import { createPgliteDatabaseRuntime } from '@secondloop/adapters-selfhost';
 import type { Dependencies } from './deps.js';
-import { createApiRoutes, finalizeAbortedNode, usageFromEvents } from './routes.js';
+import {
+  abortRunById,
+  createApiRoutes,
+  finalizeAbortedNode,
+  usageFromEvents,
+} from './routes.js';
 
 /**
  * A decision or an abort aimed at a run that does not exist must be a 404.
@@ -928,6 +934,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       graph?: unknown;
       artifacts?: unknown[];
       workbench?: unknown;
+      baseRunId?: string;
     } = {},
   ) {
     const runRow = {
@@ -940,6 +947,7 @@ describe('GET /runs/:runId run-data derivations', () => {
       updatedAt: new Date('2026-01-01T00:00:00Z'),
       graphSnapshot: over.graph ?? graph(),
       blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+      ...(over.baseRunId === undefined ? {} : { baseRunId: over.baseRunId }),
     };
 
     // Only the tables named here have rows; every other read (results, approvals) is empty
@@ -1530,6 +1538,11 @@ describe('GET /runs/:runId run-data derivations', () => {
     );
     expect(nodes.get('a-mid')?.['fromCache']).toBeUndefined();
     expect(nodes.get('a-mid')?.['cacheSourceRunId']).toBeUndefined();
+  });
+
+  it('passes through baseRunId for a resumed/derived run (Issue #203)', async () => {
+    const view = await fetchView([], { status: 'succeeded', baseRunId: 'run-parent' });
+    expect(view['baseRunId']).toBe('run-parent');
   });
 });
 
@@ -6094,4 +6107,174 @@ describe('GET /runs stale queued guard with workflow waits', () => {
       await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }, 30_000);
+});
+
+
+describe('abortRunById shared helper (Issue #203)', () => {
+  const STARTED: CanvasStreamEvent = {
+    runId: 'run-abort',
+    nodeId: 'write-note',
+    attempt: 1,
+    seq: 1,
+    ts: 1,
+    kind: 'node_started',
+    payload: {},
+  };
+
+  function harness(options: {
+    status: string;
+    returningRows?: unknown[];
+    sendError?: Error;
+  }) {
+    const published: CanvasStreamEvent[] = [];
+    const updates: unknown[] = [];
+    const send = vi.fn(async () => {
+      if (options.sendError !== undefined) throw options.sendError;
+    });
+    const closeStdioForRun = vi.fn(async () => {});
+    let selectCount = 0;
+    const deps = {
+      config: {
+        workspaceId: 'ws-test',
+        signingSecret: 'secret',
+        llm: { baseUrl: '', apiKey: '', defaultModel: 'gpt-4o-mini' },
+        imageModel: 'gpt-image-2',
+      },
+      db: {
+        select: () => {
+          const isRunLookup = selectCount === 0;
+          selectCount += 1;
+          const rows = isRunLookup
+            ? [{ id: 'run-abort', workspaceId: 'ws-test', status: options.status }]
+            : [];
+          const sub = {
+            from: () => sub,
+            where: () => sub,
+            limit: async () => rows,
+            orderBy: () => sub,
+            then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve),
+          };
+          return sub;
+        },
+        update: () => ({
+          set: (values: unknown) => {
+            updates.push(values);
+            if (options.returningRows !== undefined) {
+              return {
+                where: () =>
+                  Object.assign(Promise.resolve(undefined), {
+                    returning: async () => options.returningRows,
+                  }),
+              };
+            }
+            return { where: async () => undefined };
+          },
+        }),
+      },
+      auth: { verifyRequest: async () => ({ actorId: 'operator' }) },
+      eventBus: {
+        replayAfterSeq: async () => [STARTED],
+        publish: async (runId: string, event: CanvasStreamEvent) => {
+          published.push({ ...event, runId });
+        },
+      },
+      scheduler: { kind: 'local', runtime: { send } },
+      sandbox: { abortJob: async () => {}, killJob: async () => {} },
+      mcpExecution: { closeStdioForRun },
+      durableRunner: { runner: { sendHumanSignal: async () => {} } },
+      repository: { getActiveJobId: async () => null },
+    } as unknown as Dependencies;
+    return { deps, published, updates, send, closeStdioForRun };
+  }
+
+  it('claims and cleans up an active run (events, cancel broadcast, stdio, secrets)', async () => {
+    const { deps, published, updates, send, closeStdioForRun } = harness({
+      status: 'running',
+    });
+    clearRunSecrets('run-abort');
+    registerRunSecret('run-abort', 'sk-transient');
+    expect(knownRunSecrets('run-abort')).toEqual(['sk-transient']);
+
+    const result = await abortRunById(deps, 'run-abort');
+
+    expect(result).toEqual({ ok: true });
+    expect(updates).toHaveLength(1);
+    expect(published.some((event) => event.kind === 'node_aborted' && event.nodeId === 'write-note'))
+      .toBe(true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ data: { runId: 'run-abort' } }));
+    expect(closeStdioForRun).toHaveBeenCalledWith('run-abort');
+    expect(knownRunSecrets('run-abort')).toEqual([]);
+  });
+
+  it('verifies the CAS returning branch: a lost race is a no-op without cleanup', async () => {
+    const { deps, published, updates, send, closeStdioForRun } = harness({
+      status: 'running',
+      returningRows: [],
+    });
+    const result = await abortRunById(deps, 'run-abort');
+    expect(result).toEqual({ ok: true });
+    expect(updates).toHaveLength(1);
+    expect(published).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    expect(closeStdioForRun).not.toHaveBeenCalled();
+  });
+
+  it('verifies the CAS returning branch: a won race cleans up normally', async () => {
+    const { deps, published, send, closeStdioForRun } = harness({
+      status: 'running',
+      returningRows: [{ id: 'run-abort' }],
+    });
+    clearRunSecrets('run-abort');
+    registerRunSecret('run-abort', 'sk-winner');
+
+    const result = await abortRunById(deps, 'run-abort');
+
+    expect(result).toEqual({ ok: true });
+    expect(published.some((event) => event.kind === 'node_aborted')).toBe(true);
+    expect(send).toHaveBeenCalled();
+    expect(closeStdioForRun).toHaveBeenCalledWith('run-abort');
+    expect(knownRunSecrets('run-abort')).toEqual([]);
+  });
+
+  it('still runs stdio + secret cleanup in finally when scheduler.send rejects', async () => {
+    const failure = new Error('scheduler offline');
+    const { deps, closeStdioForRun } = harness({
+      status: 'running',
+      sendError: failure,
+    });
+    clearRunSecrets('run-abort');
+    registerRunSecret('run-abort', 'sk-transient-reject');
+    expect(knownRunSecrets('run-abort')).toEqual(['sk-transient-reject']);
+
+    await expect(abortRunById(deps, 'run-abort')).rejects.toBe(failure);
+
+    expect(closeStdioForRun).toHaveBeenCalledWith('run-abort');
+    expect(knownRunSecrets('run-abort')).toEqual([]);
+  });
+
+  it('is idempotent for terminal runs: returns status and mutates/publishes nothing', async () => {
+    for (const status of ['succeeded', 'failed', 'aborted'] as const) {
+      const { deps, published, updates, send, closeStdioForRun } = harness({ status });
+      const result = await abortRunById(deps, 'run-abort');
+      expect(result).toEqual({ ok: true, status });
+      expect(updates).toHaveLength(0);
+      expect(published).toEqual([]);
+      expect(send).not.toHaveBeenCalled();
+      expect(closeStdioForRun).not.toHaveBeenCalled();
+    }
+  });
+
+  it('returns null for a missing run (route maps that to 404)', async () => {
+    const { deps } = harness({ status: 'running' });
+    // Make the lookup return no row.
+    (deps.db as unknown as { select: () => unknown }).select = () => {
+      const chain = {
+        from: () => chain,
+        where: () => chain,
+        limit: async () => [],
+      };
+      return chain;
+    };
+    expect(await abortRunById(deps, 'missing')).toBeNull();
+  });
 });
