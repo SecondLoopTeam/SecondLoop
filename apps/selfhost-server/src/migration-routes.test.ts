@@ -2607,3 +2607,259 @@ api_call POST /runs
     expect(failed.stderr).toContain('HTTP 409 /runs failed');
   });
 });
+
+describe('migration R4 composite async assertActive fencing', () => {
+  it('fences later batch secret puts after stop and returns 401 channel_closed', async () => {
+    const env = new MemoryEnvironmentStore();
+    const h = harness({ environment: env });
+    const { token } = startChannel(h.channel, { mode: 'create_only' });
+    const originalPut = env.put.bind(env);
+    const puts: string[] = [];
+    let releaseFirst!: () => void;
+    const firstPutEntered = deferred();
+    env.put = async (params) => {
+      puts.push(params.key);
+      if (params.key === 'R4_SECRET_FIRST') {
+        firstPutEntered.resolve();
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return originalPut(params);
+    };
+    const filePath = join(tempRoot, `r4-secrets-${randomUUID()}.env`);
+    writeFileSync(
+      filePath,
+      'R4_SECRET_FIRST=route-first-value-stub\nR4_SECRET_SECOND=route-second-value-stub\n',
+    );
+
+    const pending = h.call(token, 'POST', '/secrets/import-file', { body: { filePath } });
+    await firstPutEntered.promise;
+    await h.channel.stop();
+    releaseFirst();
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(response.json?.code).toBe('channel_closed');
+    expect(puts).toEqual(['R4_SECRET_FIRST']);
+    expect(env.secretValues.has('R4_SECRET_FIRST')).toBe(true);
+    expect(env.secretValues.has('R4_SECRET_SECOND')).toBe(false);
+    expect(response.text).not.toContain('route-first-value-stub');
+    expect(response.text).not.toContain('route-second-value-stub');
+  });
+
+  it('fences placeholder creation when describe finishes after stop', async () => {
+    const env = new MemoryEnvironmentStore();
+    const h = harness({ environment: env });
+    const { token } = startChannel(h.channel, { mode: 'create_only' });
+    const originalDescribe = env.describe.bind(env);
+    const originalPut = env.put.bind(env);
+    let releaseDescribe!: () => void;
+    const describeEntered = deferred();
+    env.describe = async (key) => {
+      if (key === 'PH_KEY_ONE') {
+        describeEntered.resolve();
+        await new Promise<void>((resolve) => {
+          releaseDescribe = resolve;
+        });
+      }
+      return originalDescribe(key);
+    };
+    const puts: string[] = [];
+    env.put = async (params) => {
+      puts.push(params.key);
+      return originalPut(params);
+    };
+
+    const pending = h.call(token, 'POST', '/secrets/placeholders', {
+      body: { keys: ['PH_KEY_ONE', 'R4_PLACEHOLDER_SECOND'] },
+    });
+    await describeEntered.promise;
+    await h.channel.stop();
+    releaseDescribe();
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(response.json?.code).toBe('channel_closed');
+    expect(puts).toEqual([]);
+    expect(env.rows.has('PH_KEY_ONE')).toBe(false);
+    expect(env.rows.has('R4_PLACEHOLDER_SECOND')).toBe(false);
+  });
+
+  it('fences new MCP probe connections after stop, closes the temporary connection and releases no slot', async () => {
+    const graph = graphWithMcp('g-r4-mcp');
+    graph.nodes.push({
+      id: 'write-mcp-2',
+      nodeType: 'step',
+      label: 'MCP 2',
+      kind: 'mcp',
+      executionTier: 'fast',
+      mcp: { serverId: 'srv-2', toolName: 'list', arguments: {} },
+      inputs: [],
+      outputs: [],
+    } as unknown as GraphIR['nodes'][number]);
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-r4-mcp', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    const serverRecord = (id: string) => ({
+      id,
+      name: `Server ${id}`,
+      scope: 'workspace',
+      enabled: true,
+      version: 1,
+      config: { transport: 'stdio', command: 'node', args: [] },
+      credentialRefs: [],
+    });
+    const connectCalls: string[] = [];
+    const clientCloseCalls: string[] = [];
+    const executionCloseCalls: string[] = [];
+    let releaseConnect!: () => void;
+    const connectEntered = deferred();
+    const h = harness({
+      drafts,
+      mcpServers: {
+        async list() {
+          return [];
+        },
+        async describe(_workspaceId: string, id: string) {
+          return id === 'srv-1' || id === 'srv-2' ? serverRecord(id) : null;
+        },
+      },
+      mcpCatalog: {
+        async listTools() {
+          return [{ name: 'list', enabled: true }];
+        },
+        async getToolSchema() {
+          return { name: 'list', inputSchema: { type: 'object', properties: {} } };
+        },
+        async listToolsDetailed() {
+          return [{ name: 'list', description: '', enabled: true }];
+        },
+      },
+      mcpExecution: {
+        async connect(record: { id: string }) {
+          connectCalls.push(record.id);
+          if (record.id === 'srv-1') {
+            connectEntered.resolve();
+            await new Promise<void>((resolve) => {
+              releaseConnect = resolve;
+            });
+          }
+          return {
+            async listTools() {
+              return [];
+            },
+            async callTool() {
+              return { content: [], isError: false };
+            },
+            async close() {
+              clientCloseCalls.push(record.id);
+            },
+          };
+        },
+        async close(serverId: string) {
+          executionCloseCalls.push(serverId);
+        },
+      },
+    });
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-r4-mcp' });
+    const pending = h.call(token, 'POST', '/runs', { graphId: 'g-r4-mcp' });
+    await connectEntered.promise;
+    await h.channel.stop();
+    releaseConnect();
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(response.json?.code).toBe('channel_closed');
+    expect(connectCalls).toEqual(['srv-1']);
+    expect(clientCloseCalls).toEqual(['srv-1']);
+    expect(executionCloseCalls).toEqual(['srv-1']);
+    expect(h.triggered).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+  });
+
+  it('fences seed artifact writes after stop and releases the trial reservation', async () => {
+    const graph = graphWithEntry('g-r4-seed');
+    graph.nodes.push({
+      id: 'brief-2',
+      nodeType: 'artifact',
+      label: '第二个入口',
+      dataType: { media: 'markdown', cardinality: 'single' },
+      sourceInput: { value: '第二个入口主题' },
+    } as unknown as GraphIR['nodes'][number]);
+    const drafts = new Map<string, { graph: GraphIR; blackboard: BlackboardSnapshot; positions: Record<string, { x: number; y: number }>; revision: number }>();
+    drafts.set('g-r4-seed', { graph, blackboard: emptyBlackboard(), positions: {}, revision: 1 });
+    let putCalls = 0;
+    let recordCalls = 0;
+    let releaseFirstPut!: () => void;
+    const firstPutEntered = deferred();
+    const h = harness({
+      drafts,
+      testHooks: {
+        onPutObject: async () => {
+          putCalls += 1;
+          if (putCalls === 1) {
+            firstPutEntered.resolve();
+            await new Promise<void>((resolve) => {
+              releaseFirstPut = resolve;
+            });
+          }
+        },
+      },
+    });
+    (h.deps as unknown as { recordArtifact: () => Promise<void> }).recordArtifact = async () => {
+      recordCalls += 1;
+    };
+    const { token } = startChannel(h.channel, { mode: 'locked_workflow', graphId: 'g-r4-seed' });
+    const pending = h.call(token, 'POST', '/runs', { graphId: 'g-r4-seed' });
+    await firstPutEntered.promise;
+    expect(h.channel.getStatus().activeTrialCount).toBe(1);
+    await h.channel.stop();
+    releaseFirstPut();
+    const response = await pending;
+    expect(response.status).toBe(401);
+    expect(response.json?.code).toBe('channel_closed');
+    expect(putCalls).toBe(1);
+    expect(recordCalls).toBe(0);
+    expect(h.triggered).toEqual([]);
+    expect(h.channel.getStatus().activeTrialCount).toBe(0);
+  });
+
+  it('fences clipboard import controller when stop happens while describe is pending', async () => {
+    const env = new MemoryEnvironmentStore();
+    const h = harness({ environment: env });
+    const channel = createMigrationChannel({ port: PORT });
+    const originalDescribe = env.describe.bind(env);
+    const originalPut = env.put.bind(env);
+    let releaseDescribe!: () => void;
+    const describeEntered = deferred();
+    env.describe = async (key) => {
+      if (key === 'CLIP_FENCE_KEY') {
+        describeEntered.resolve();
+        await new Promise<void>((resolve) => {
+          releaseDescribe = resolve;
+        });
+      }
+      return originalDescribe(key);
+    };
+    const puts: string[] = [];
+    env.put = async (params) => {
+      puts.push(params.key);
+      return originalPut(params);
+    };
+    const controller = createMigrationController({
+      channel,
+      deps: h.deps,
+      getPort: () => PORT,
+      readClipboardText: () => 'clipboard-fence-value-stub',
+    });
+    controller.start({ mode: 'create_only' });
+    const pending = controller.importSecretFromClipboard({ targetKey: 'CLIP_FENCE_KEY' });
+    await describeEntered.promise;
+    await controller.stop();
+    releaseDescribe();
+    await expect(pending).rejects.toMatchObject({
+      code: 'channel_closed',
+      status: 401,
+      statusCode: 401,
+    });
+    expect(puts).toEqual([]);
+    expect(env.secretValues.has('CLIP_FENCE_KEY')).toBe(false);
+  });
+});

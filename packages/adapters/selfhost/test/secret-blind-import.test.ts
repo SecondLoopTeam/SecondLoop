@@ -493,3 +493,144 @@ describe('secret write rules — overwrite CAS, placeholders and zero echo', () 
     ).rejects.toMatchObject({ code: 'secret_already_filled' });
   });
 });
+
+describe('assertActive fencing inside composite blind imports', () => {
+  function stubMeta(key: string): EnvironmentVariableMeta {
+    return {
+      key,
+      scope: 'workspace',
+      kind: 'secret',
+      status: 'ready',
+      filled: true,
+      deliveryMode: 'sandbox_env',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      updatedBy: { type: 'agent', actorId: 'migration-channel' },
+    } as EnvironmentVariableMeta;
+  }
+
+  it('does not call put when assertActive invalidates while describe is pending', async () => {
+    const sentinel = new Error('channel closed while describe pending');
+    let active = true;
+    let markEntered!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const puts: string[] = [];
+    const environment = {
+      async describe(key: string) {
+        if (key === 'FENCE_SINGLE_KEY') {
+          markEntered();
+          await gate;
+        }
+        return null;
+      },
+      async put(params: { key: string }) {
+        puts.push(params.key);
+        return stubMeta(params.key);
+      },
+    } as unknown as EnvironmentStorePort;
+
+    const pending = importSecretValue({
+      environment,
+      targetKey: 'FENCE_SINGLE_KEY',
+      value: 'fence-single-value-stub',
+      assertActive: () => {
+        if (!active) throw sentinel;
+      },
+    });
+    await entered;
+    active = false;
+    release();
+    await expect(pending).rejects.toBe(sentinel);
+    expect(puts).toEqual([]);
+  });
+
+  it('does not start later puts when assertActive invalidates during the first batch put', async () => {
+    const sentinel = new Error('channel closed during first batch put');
+    let active = true;
+    let markEntered!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const puts: string[] = [];
+    const environment = {
+      async describe() {
+        return null;
+      },
+      async put(params: { key: string }) {
+        puts.push(params.key);
+        if (params.key === 'BATCH_FIRST_KEY') {
+          markEntered();
+          await gate;
+        }
+        return stubMeta(params.key);
+      },
+    } as unknown as EnvironmentStorePort;
+    const filePath = writeTemp(
+      'assert-active.env',
+      'BATCH_FIRST_KEY=first-stub\nBATCH_SECOND_KEY=second-stub\n',
+    );
+
+    const pending = importSecretsFromFile({
+      environment,
+      filePath,
+      assertActive: () => {
+        if (!active) throw sentinel;
+      },
+    });
+    await entered;
+    active = false;
+    release();
+    await expect(pending).rejects.toBe(sentinel);
+    expect(puts).toEqual(['BATCH_FIRST_KEY']);
+  });
+
+  it('does not call placeholder put when assertActive invalidates while describe is pending', async () => {
+    const sentinel = new Error('channel closed while placeholder describe pending');
+    let active = true;
+    let markEntered!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const puts: string[] = [];
+    const environment = {
+      async describe(key: string) {
+        if (key === 'PLACEHOLDER_A') {
+          markEntered();
+          await gate;
+        }
+        return null;
+      },
+      async put(params: { key: string }) {
+        puts.push(params.key);
+        return stubMeta(params.key);
+      },
+    } as unknown as EnvironmentStorePort;
+
+    const pending = createSecretPlaceholders({
+      environment,
+      keys: ['PLACEHOLDER_A', 'PLACEHOLDER_B'],
+      assertActive: () => {
+        if (!active) throw sentinel;
+      },
+    });
+    await entered;
+    active = false;
+    release();
+    await expect(pending).rejects.toBe(sentinel);
+    expect(puts).toEqual([]);
+  });
+});

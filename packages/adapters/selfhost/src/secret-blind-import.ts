@@ -783,6 +783,8 @@ export interface BlindImportWriteOptions {
   actorType?: 'user' | 'agent';
   graphId?: string;
   description?: string;
+  /** Optional liveness fence called after each read wait and before every new write. */
+  assertActive?: () => void;
 }
 
 export interface ImportSecretValueParams extends BlindImportWriteOptions {
@@ -896,6 +898,7 @@ async function writeValidatedSecret(params: {
     allowOverwrite,
     ...(expectedVersion === undefined ? {} : { expectedVersion }),
   });
+  writeOptions.assertActive?.();
   // Always pass a CAS version. For a brand-new key that is `expectedVersion: 0`, so a
   // concurrent creator between `describe` and `put` cannot be overwritten (or have a filled
   // secret downgraded to pending). Filling an existing pending row uses its current version;
@@ -1005,6 +1008,7 @@ export async function importSecretsFromFile(
       }
       throw error;
     });
+    params.assertActive?.();
     prepared.push({
       key: entry.key,
       value: entry.value,
@@ -1015,6 +1019,7 @@ export async function importSecretsFromFile(
 
   const results: BlindSecretImportResult[] = [];
   for (const item of prepared) {
+    params.assertActive?.();
     results.push(
       await writeValidatedSecret({
         environment,
@@ -1056,9 +1061,11 @@ export async function createSecretPlaceholders(
 
   const results: BlindSecretPlaceholderResult[] = [];
   for (const key of uniqueKeys) {
+    params.assertActive?.();
     const existing = await environment.describe(key).catch(() => {
       throw new SecretBlindImportError('write_failed', key);
     });
+    params.assertActive?.();
     if (existing !== null) {
       if (existing.kind !== kind) {
         throw new SecretBlindImportError('kind_conflict', key);

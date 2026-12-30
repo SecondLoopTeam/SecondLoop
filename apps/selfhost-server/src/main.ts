@@ -33,6 +33,7 @@ import type {
 import { SecretBlindImportError } from '@secondloop/adapters-selfhost';
 import { importSecretFromClipboardText } from '@secondloop/adapters-selfhost';
 import {
+  MigrationChannelClosedError,
   createMigrationChannel,
   type MigrationChannel,
 } from './migration-channel.js';
@@ -462,11 +463,16 @@ export function createMigrationController(params: {
         actorType: 'user',
         actorId: 'desktop-clipboard',
         ...(graphId === undefined ? {} : { graphId }),
+        assertActive: () => {
+          if (!channel.isGenerationActive(requestGeneration)) {
+            throw new MigrationChannelClosedError();
+          }
+        },
       });
-      if (
-        channel.isGenerationActive(requestGeneration) &&
-        (graphId === undefined || channel.allowsGraph(graphId))
-      ) {
+      if (!channel.isGenerationActive(requestGeneration)) {
+        throw new MigrationChannelClosedError();
+      }
+      if (graphId === undefined || channel.allowsGraph(graphId)) {
         channel.recordSecretImported(result.targetKey, graphId, requestGeneration);
       }
       return result;

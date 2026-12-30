@@ -1210,6 +1210,7 @@ function withMcpProbeTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise
 async function loadStrictMigrationMcpPreflight(
   deps: Dependencies,
   graph: GraphIR,
+  assertActive?: () => void,
 ): Promise<{ deterministic: McpPreflightInput | null; agentic: McpAgenticPreflightInput | null } | null> {
   const steps: McpPreflightStep[] = [];
   const mounts: McpPreflightServerMount[] = [];
@@ -1252,11 +1253,13 @@ async function loadStrictMigrationMcpPreflight(
       records.set(serverId, await store.describe(workspaceId, serverId));
     }),
   );
+  assertActive?.();
 
   const environment = deps.environment;
   let filledEnvKeys: Set<string> | null = null;
   if (environment !== undefined && typeof environment.list === 'function') {
     const envMetas = await environment.list();
+    assertActive?.();
     const list = Array.isArray(envMetas) ? envMetas : [];
     filledEnvKeys = new Set(
       list
@@ -1287,7 +1290,9 @@ async function loadStrictMigrationMcpPreflight(
         const key = slot.slot.slice('env:'.length);
         if (key === '') continue;
         if (slot.kind === 'vault') {
-          if (!(await isVaultFilled(workspaceId, slot.vaultId))) missingEnv.push(key);
+          const vaultFilled = await isVaultFilled(workspaceId, slot.vaultId);
+          assertActive?.();
+          if (!vaultFilled) missingEnv.push(key);
         } else {
           const sourceKey = slot.envKey ?? key;
           if (filledEnvKeys !== null && !filledEnvKeys.has(sourceKey)) {
@@ -1299,7 +1304,9 @@ async function loadStrictMigrationMcpPreflight(
       if (slot.slot.startsWith('header:')) {
         const headerName = slot.slot.slice('header:'.length);
         if (slot.kind === 'vault') {
-          if (!(await isVaultFilled(workspaceId, slot.vaultId))) {
+          const vaultFilled = await isVaultFilled(workspaceId, slot.vaultId);
+          assertActive?.();
+          if (!vaultFilled) {
             missingCredentials.push(`请求头「${headerName}」`);
           }
         } else {
@@ -1337,6 +1344,7 @@ async function loadStrictMigrationMcpPreflight(
         workspaceId,
         record.config.oauthConnectionId,
       );
+      assertActive?.();
       if (conn !== undefined && conn !== null) oauthStatus = conn.status;
       else missingCredentials.push('OAuth 授权连接');
     }
@@ -1348,40 +1356,46 @@ async function loadStrictMigrationMcpPreflight(
   if (execution !== undefined) {
     const timeoutMs = deps.mcpPreflightProbeOptions?.timeoutMs ?? 3000;
     const probeFailures: unknown[] = [];
-    await Promise.all(
-      serverIds.map(async (serverId) => {
-        const entry = metadata.get(serverId);
-        const record = entry?.record ?? null;
-        if (record === null || !record.enabled) return;
-        if ((missingEnvByServer.get(serverId)?.length ?? 0) > 0) return;
-        if ((entry?.missingCredentials.length ?? 0) > 0) return;
-        if (entry?.oauthStatus !== undefined && entry.oauthStatus !== 'authorized') return;
-        let client: Awaited<ReturnType<typeof execution.connect>> | null = null;
-        let probeFailed = false;
-        try {
-          const operation = (async () => {
-            const connected = await execution.connect(record);
-            client = connected;
-            if (probeFailed) {
-              await connected.close().catch(() => undefined);
-              return;
-            }
-            await connected.listTools();
-          })();
-          await withMcpProbeTimeout(operation, timeoutMs);
-          probes.set(serverId, { reachable: true });
-        } catch (error) {
-          probeFailed = true;
-          probeFailures.push(error);
-        } finally {
-          const activeClient = client as Awaited<ReturnType<typeof execution.connect>> | null;
-          if (activeClient !== null) {
-            await activeClient.close().catch(() => undefined);
+    for (const serverId of serverIds) {
+      assertActive?.();
+      const entry = metadata.get(serverId);
+      const record = entry?.record ?? null;
+      if (record === null || !record.enabled) continue;
+      if ((missingEnvByServer.get(serverId)?.length ?? 0) > 0) continue;
+      if ((entry?.missingCredentials.length ?? 0) > 0) continue;
+      if (entry?.oauthStatus !== undefined && entry.oauthStatus !== 'authorized') continue;
+      assertActive?.();
+      let client: Awaited<ReturnType<typeof execution.connect>> | null = null;
+      let probeFailed = false;
+      try {
+        const operation = (async () => {
+          assertActive?.();
+          const connected = await execution.connect(record);
+          client = connected;
+          if (probeFailed) {
+            await connected.close().catch(() => undefined);
+            return;
           }
-          await execution.close(record.id).catch(() => undefined);
+          assertActive?.();
+          await connected.listTools();
+          assertActive?.();
+        })();
+        await withMcpProbeTimeout(operation, timeoutMs);
+        assertActive?.();
+        probes.set(serverId, { reachable: true });
+      } catch (error) {
+        if (error instanceof MigrationChannelClosedError) throw error;
+        probeFailed = true;
+        probeFailures.push(error);
+      } finally {
+        const activeClient = client as Awaited<ReturnType<typeof execution.connect>> | null;
+        if (activeClient !== null) {
+          await activeClient.close().catch(() => undefined);
         }
-      }),
-    );
+        await execution.close(record.id).catch(() => undefined);
+      }
+    }
+    assertActive?.();
     if (probeFailures.length > 0) {
       throw new McpPreflightUnavailableError('MCP 可达性探测失败或超时，无法确认服务器连通性');
     }
@@ -1418,11 +1432,13 @@ async function loadStrictMigrationMcpPreflight(
         throw new McpPreflightUnavailableError('MCP 工具目录缺少工具 Schema 读取能力');
       }
       const schema = await catalog.getToolSchema(workspaceId, serverId, step.toolName);
+      assertActive?.();
       if (schema === null) continue;
       if (typeof catalog.listToolsDetailed !== 'function') {
         throw new McpPreflightUnavailableError('MCP 工具目录缺少工具列表读取能力');
       }
       const detailed = await catalog.listToolsDetailed(workspaceId, serverId);
+      assertActive?.();
       const view = detailed.find((candidate) => candidate.name === step.toolName);
       const signature = mcpToolSchemaSignature(schema.inputSchema);
       tools.push({
@@ -1450,6 +1466,7 @@ async function loadStrictMigrationMcpPreflight(
       )
       .orderBy(desc(runs.createdAt))
       .limit(1);
+    assertActive?.();
     const value = rows[0]?.mcpSnapshot;
     if (value !== null && value !== undefined) {
       const candidate = value as Partial<RunMcpSnapshotV1>;
@@ -1535,6 +1552,11 @@ export function createMigrationRoutes(
           'channel_closed',
           '迁移通道已关闭或已重启，请重新启动通道并获取新令牌',
         );
+  const assertActiveFor = (generation: number): (() => void) => () => {
+    if (!channel.isGenerationActive(generation)) {
+      throw new MigrationChannelClosedError();
+    }
+  };
 
   api.get('/guide', (c) => {
     const port = expectedPort();
@@ -2303,6 +2325,7 @@ export function createMigrationRoutes(
       const results = await importSecretsFromFile({
         environment: deps.environment,
         filePath: filePath.value,
+        assertActive: assertActiveFor(requestGeneration),
         ...(targetKeyField.value === undefined ? {} : { targetKey: targetKeyField.value }),
         ...(formatRaw === 'env' || formatRaw === 'json' ? { format: formatRaw } : {}),
         ...(mappingRaw === undefined
@@ -2364,6 +2387,7 @@ export function createMigrationRoutes(
         environment: deps.environment,
         targetKey: targetKeyField.value,
         value: typeof valueField === 'string' ? valueField : (undefined as unknown as string),
+        assertActive: assertActiveFor(requestGeneration),
         ...(allowOverwrite.value === undefined ? {} : { allowOverwrite: allowOverwrite.value }),
         ...(expectedVersion.value === undefined ? {} : { expectedVersion: expectedVersion.value }),
         ...(description.value === undefined ? {} : { description: description.value }),
@@ -2413,6 +2437,7 @@ export function createMigrationRoutes(
       const results = await createSecretPlaceholders({
         environment: deps.environment,
         keys: keys as string[],
+        assertActive: assertActiveFor(requestGeneration),
         ...(kindRaw === 'secret' || kindRaw === 'plain' ? { kind: kindRaw } : {}),
         actorType: 'agent',
         actorId: 'migration-channel',
@@ -2439,6 +2464,11 @@ export function createMigrationRoutes(
       );
     const ensureChannelActive = (): Response | null =>
       channel.isGenerationActive(requestGeneration) ? null : closedResponse();
+    const assertChannelActive = (): void => {
+      if (!channel.isGenerationActive(requestGeneration)) {
+        throw new MigrationChannelClosedError();
+      }
+    };
     const parsed = await readJsonBody(c);
     if (!parsed.ok) return parsed.response;
     const afterBody = ensureChannelActive();
@@ -2656,7 +2686,7 @@ export function createMigrationRoutes(
     let mcpPreflight: Awaited<ReturnType<typeof loadStrictMigrationMcpPreflight>> = null;
     if (mcpDependency) {
       try {
-        mcpPreflight = await loadStrictMigrationMcpPreflight(deps, graph);
+        mcpPreflight = await loadStrictMigrationMcpPreflight(deps, graph, assertChannelActive);
       } catch {
         const staleInMcp = ensureChannelActive();
         if (staleInMcp !== null) return staleInMcp;
@@ -2758,8 +2788,22 @@ export function createMigrationRoutes(
       throw error;
     }
 
+    const assertSeedActive = (): void => {
+      if (
+        !channel.isGenerationActive(requestGeneration) ||
+        !channel.isTrialReservationActive(runId, requestGeneration)
+      ) {
+        throw new MigrationChannelClosedError();
+      }
+    };
     try {
-      await seedMigrationEntryArtifacts(deps, runId, graphSnapshot, draft.blackboard);
+      await seedMigrationEntryArtifacts(
+        deps,
+        runId,
+        graphSnapshot,
+        draft.blackboard,
+        assertSeedActive,
+      );
       if (
         !channel.isGenerationActive(requestGeneration) ||
         !channel.isTrialReservationActive(runId, requestGeneration)
@@ -2874,6 +2918,7 @@ async function seedMigrationEntryArtifacts(
   runId: string,
   graph: GraphIR,
   blackboard: BlackboardSnapshot,
+  assertActive?: () => void,
 ): Promise<void> {
   const produced = new Set(
     graph.edges
@@ -2885,10 +2930,13 @@ async function seedMigrationEntryArtifacts(
     if (produced.has(node.id)) continue;
     const input = node.sourceInput;
     if (input === undefined) continue;
+    assertActive?.();
     const body = await encodeEntryBody(deps, node.dataType.media, input, blackboard);
+    assertActive?.();
     if (body === null) continue;
     const key = `runs/${runId}/${node.id}-source.${MEDIA_EXTENSIONS[body.type]}`;
     const storageUri = await deps.storage.putObject(key, body.bytes, body.contentType);
+    assertActive?.();
     await deps.recordArtifact({
       artifactId: randomUUID(),
       runId,

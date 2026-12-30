@@ -92,6 +92,7 @@ export class MigrationTrialCircuitOpenError extends Error {
 export class MigrationChannelClosedError extends Error {
   readonly code = 'channel_closed' as const;
   readonly statusCode = 401 as const;
+  readonly status = 401 as const;
 
   constructor(message = '迁移通道已关闭或已重启，请重新启动通道并获取新令牌') {
     super(message);
