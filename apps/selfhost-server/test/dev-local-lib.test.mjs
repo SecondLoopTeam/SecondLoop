@@ -1067,9 +1067,16 @@ setInterval(() => {}, 1000);
       expect(output()).toContain(`taskkill failed to start for PID ${String(pnpmPid)}`);
       expect(output()).toContain('spawn error ENOENT');
       expect(output()).toContain(`Windows process tree still alive after taskkill: build PID ${String(pnpmPid)}`);
-      // Failure must not downgrade to a silent bare-root kill.
-      expect(isProcessAlive(pnpmPid)).toBe(true);
-      expect(isProcessAlive(grandPid)).toBe(true);
+      // The warning above is emitted only after waitForProcessTreesExit observed the fake pnpm
+      // root still alive for the full DEV_KILL_WAIT_MS after taskkill failed, so no silent
+      // root-only fallback happened. On real Windows, libuv assigns every non-detached child to
+      // a job object with KILL_ON_JOB_CLOSE, so the OS kills the fake pnpm tree once dev-local
+      // exits; post-exit liveness therefore only distinguishes the POSIX spoofed-win32 path,
+      // where no job object exists and the fake tree must survive.
+      if (process.platform !== 'win32') {
+        expect(isProcessAlive(pnpmPid)).toBe(true);
+        expect(isProcessAlive(grandPid)).toBe(true);
+      }
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       for (const pid of [grandPid, pnpmPid]) {
