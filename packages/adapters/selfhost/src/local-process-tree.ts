@@ -20,6 +20,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const DEFAULT_KILL_GRACE_MS = 5_000;
 const WINDOWS_TASKKILL_TIMEOUT_MS = 5_000;
+const WINDOWS_PROCESS_QUERY_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 25;
 
 /**
@@ -244,6 +245,7 @@ function runCapture(
   command: string,
   args: string[],
   timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
 ): Promise<CapturedProcess | null> {
   return new Promise<CapturedProcess | null>((resolvePromise) => {
     let stdout = '';
@@ -254,6 +256,7 @@ function runCapture(
         stdio: ['ignore', 'pipe', 'ignore'],
         shell: false,
         windowsHide: true,
+        ...(env === undefined ? {} : { env }),
       });
     } catch {
       resolvePromise(null);
@@ -853,10 +856,108 @@ function isActiveProcessRecord(value: unknown): value is ActiveProcessRecord {
   );
 }
 
+interface WindowsProcessQueryResult {
+  command: string | null;
+  startMs: number | null;
+}
+
+function windowsPowerShellPath(): string {
+  return join(
+    process.env['SystemRoot'] ?? 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+}
+
+/**
+ * Build an env for Windows PowerShell 5.1 that drops PowerShell 7 module paths inherited
+ * from a `pwsh` parent (e.g. CI steps). Keeping PS7 `CimCmdlets` on PSModulePath makes
+ * 5.1 fail/slow down while autoloading `Get-CimInstance`.
+ */
+export function windowsPowerShellEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...sourceEnv };
+  const modulePathKeys = Object.keys(env).filter(
+    (key) => key.toLowerCase() === 'psmodulepath',
+  );
+  if (modulePathKeys.length > 0) {
+    const merged = modulePathKeys
+      .map((key) => env[key])
+      .filter((value): value is string => value !== undefined)
+      .join(';');
+    for (const key of modulePathKeys) delete env[key];
+    const filtered = merged
+      .split(';')
+      .filter(
+        (entry) =>
+          entry !== '' && !/[/\\]PowerShell[/\\]7(?:-preview)?(?:[/\\]|$)/iu.test(entry),
+      );
+    if (filtered.length > 0) env['PSModulePath'] = filtered.join(';');
+  }
+  return env;
+}
+
+function encodePowerShellCommand(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+/**
+ * Read command line and creation time from `Win32_Process` in ONE PowerShell invocation.
+ * Uses `Get-WmiObject` (built-in WMI COM, already loaded in Windows PowerShell 5.1) rather
+ * than `Get-CimInstance` (needs the CimCmdlets module autoload, which is slow/broken under
+ * a PowerShell 7 parent PSModulePath). `-EncodedCommand` avoids Windows argument-quoting
+ * issues for the embedded WQL filter; JSON on stdout keeps unusual characters unambiguous.
+ */
+async function queryWindowsProcess(pid: number): Promise<WindowsProcessQueryResult | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    'try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}',
+    `$p = Get-WmiObject Win32_Process -Filter "ProcessId=${String(pid)}"`,
+    'if ($p) {',
+    '  $start = $null',
+    '  if ($p.CreationDate) { try { $start = ([DateTimeOffset]$p.ConvertToDateTime($p.CreationDate)).ToUnixTimeMilliseconds() } catch { $start = $null } }',
+    '  $command = $null',
+    '  if ($p.CommandLine) { $command = [string]$p.CommandLine }',
+    '  [Console]::Out.WriteLine((([ordered]@{ command = $command; startMs = $start }) | ConvertTo-Json -Compress))',
+    '}',
+  ].join('\n');
+  const result = await runCapture(
+    windowsPowerShellPath(),
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      encodePowerShellCommand(script),
+    ],
+    WINDOWS_PROCESS_QUERY_TIMEOUT_MS,
+    windowsPowerShellEnv(),
+  );
+  if (result === null) return null;
+  if (result.code !== 0) return null;
+  const trimmed = result.stdout.trim();
+  if (trimmed === '') return null;
+  try {
+    const parsed = JSON.parse(trimmed) as { command?: unknown; startMs?: unknown };
+    const command =
+      typeof parsed.command === 'string' && parsed.command !== '' ? parsed.command : null;
+    const startMs =
+      typeof parsed.startMs === 'number' && Number.isFinite(parsed.startMs) && parsed.startMs > 0
+        ? parsed.startMs
+        : null;
+    return { command, startMs };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Read a process's command line for identity verification.
  *
- * POSIX uses `ps -p <pid> -o command=`; Windows uses `Get-CimInstance Win32_Process`.
+ * POSIX uses `ps -p <pid> -o command=`; Windows uses WMI `Win32_Process`.
  * Returns null when the command cannot be read (process gone, tool missing, or output
  * empty) — the caller then declines to kill.
  */
@@ -865,19 +966,8 @@ export async function readProcessCommand(
   platform: NodeJS.Platform = process.platform,
 ): Promise<string | null> {
   if (platform === 'win32') {
-    const result = await runCapture(
-      join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `(Get-CimInstance Win32_Process -Filter "ProcessId=${String(pid)}" | Select-Object -ExpandProperty CommandLine)`,
-      ],
-      WINDOWS_TASKKILL_TIMEOUT_MS,
-    );
-    if (result === null) return null;
-    const trimmed = result.stdout.trim();
-    return trimmed === '' ? null : trimmed;
+    const result = await queryWindowsProcess(pid);
+    return result?.command ?? null;
   }
   // `-ww` prevents `ps` from truncating a long command line, which would drop the nonce
   // we need to confirm identity.
@@ -991,25 +1081,8 @@ export async function readProcessStartMs(
   platform: NodeJS.Platform = process.platform,
 ): Promise<number | null> {
   if (platform === 'win32') {
-    const result = await runCapture(
-      join(
-        process.env['SystemRoot'] ?? 'C:\\Windows',
-        'System32',
-        'WindowsPowerShell',
-        'v1.0',
-        'powershell.exe',
-      ),
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `$p = Get-Process -Id ${String(pid)} -ErrorAction SilentlyContinue; if ($p) { ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() }`,
-      ],
-      WINDOWS_TASKKILL_TIMEOUT_MS,
-    );
-    if (result === null) return null;
-    const parsed = Number(result.stdout.trim());
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    const result = await queryWindowsProcess(pid);
+    return result?.startMs ?? null;
   }
   const result = await runCapture(PS_BINARY, ['-p', String(pid), '-o', 'etime='], 3_000);
   if (result === null) return null;
@@ -1200,6 +1273,7 @@ export class ProcessRegistry {
   private readonly killGraceMs: number;
   private readonly readCommand: (pid: number) => Promise<string | null>;
   private readonly readStartTime: (pid: number) => Promise<number | null>;
+  private readonly hasCustomReaders: boolean;
   private queue: Promise<unknown> = Promise.resolve();
   private startupReconcile?: Promise<ReconcileSummary>;
 
@@ -1213,6 +1287,8 @@ export class ProcessRegistry {
       options.readProcessCommand ?? ((pid) => readProcessCommand(pid, this.platform));
     this.readStartTime =
       options.readProcessStartMs ?? ((pid) => readProcessStartMs(pid, this.platform));
+    this.hasCustomReaders =
+      options.readProcessCommand !== undefined || options.readProcessStartMs !== undefined;
   }
 
   /** Serialise every read/modify/write against a single promise chain. */
@@ -1326,18 +1402,27 @@ export class ProcessRegistry {
         // lives in a closure passed to killProcessTree so it is re-evaluated as close as
         // possible to the first signal — a stale snapshot is never reused for a new PID.
         const verifyTarget = async (): Promise<boolean> => {
+          const useCombinedWindowsQuery = this.platform === 'win32' && !this.hasCustomReaders;
           let command: string | null = null;
-          try {
-            command = await this.readCommand(record.pid);
-          } catch {
-            command = null;
+          let startMs: number | null = null;
+          if (useCombinedWindowsQuery) {
+            const queried = await queryWindowsProcess(record.pid).catch(() => null);
+            command = queried?.command ?? null;
+            startMs = queried?.startMs ?? null;
+          } else {
+            try {
+              command = await this.readCommand(record.pid);
+            } catch {
+              command = null;
+            }
           }
           if (command === null || !identityMatches(record, command)) return false;
-          let startMs: number | null = null;
-          try {
-            startMs = await this.readStartTime(record.pid);
-          } catch {
-            startMs = null;
+          if (!useCombinedWindowsQuery) {
+            try {
+              startMs = await this.readStartTime(record.pid);
+            } catch {
+              startMs = null;
+            }
           }
           if (
             startMs === null ||

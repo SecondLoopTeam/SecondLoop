@@ -1,4 +1,4 @@
-import type { ArtifactEnvelope, BlackboardSnapshot, GraphIR, RepositoryPort } from '@secondloop/core';
+import type { RepositoryPortFixture } from '@secondloop/db';
 import { describe, expect, it } from 'vitest';
 import {
   contentDigest,
@@ -9,47 +9,11 @@ import {
 } from './fixtures.js';
 import { cloneJson, uniqueId } from './support.js';
 
-export interface NodeExecutionRecord {
-  state: string;
-  attempt: number;
-  patch: Record<string, unknown>;
-}
-
-/**
- * `RepositoryPort` is a read/write facade over tables the port exposes no writer
- * for (node executions, artifacts, run rows). The contract suite therefore needs
- * a seeding/observation hook from the adapter's own test harness.
- */
-export interface RepositorySeed {
-  seedRun(params: {
-    runId: string;
-    graph?: GraphIR;
-    blackboard?: BlackboardSnapshot;
-    /** The nodes a partial re-run was seeded at; omitted means the whole graph. */
-    startNodeIds?: string[];
-  }): Promise<void>;
-  seedNodeExecution(params: {
-    runId: string;
-    nodeId: string;
-    state: string;
-    attempt?: number;
-    patch?: Record<string, unknown>;
-  }): Promise<void>;
-  seedArtifact(workspaceId: string, artifact: ArtifactEnvelope): Promise<void>;
-  readNodeExecution(runId: string, nodeId: string): Promise<NodeExecutionRecord | null>;
-  readRunSnapshot(
-    runId: string,
-  ): Promise<{
-    graph: GraphIR;
-    blackboard: BlackboardSnapshot;
-    startNodeIds: string[] | null;
-  } | null>;
-}
-
-export interface RepositoryPortFixture {
-  repository: RepositoryPort;
-  seed: RepositorySeed;
-}
+export type {
+  NodeExecutionRecord,
+  RepositoryPortFixture,
+  RepositorySeed,
+} from '@secondloop/db';
 
 export function describeRepositoryPortContract(
   name: string,

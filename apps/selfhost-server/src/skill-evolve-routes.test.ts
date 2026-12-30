@@ -16,6 +16,7 @@ import { diffSkillVariants } from '@secondloop/core';
 import type { SkillSelfTestRunner } from '@secondloop/adapters-selfhost';
 import { createWorkbenchStore } from '@secondloop/db';
 import {
+  runs,
   skillEvolutionAttempts,
   skillEvolutionClaims,
   skillEvolutionProposals,
@@ -306,20 +307,10 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
 
   it('accepts a pending proposal after the draft moved, keeping current node metadata and pushing undo', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps, workbench }) => {
-      const pending = await insertSkillEvolutionProposal(deps, {
-        workspaceId: 'ws-1',
-        graphId: 'g-1',
-        nodeId: 's-1',
-        baseRevision: 1,
-        preChangeRevision: 1,
-        previousVariant: pkg('old1'),
-        proposedVariant: pkg('new1'),
-        summary: '采纳被搁置的候选',
-        status: 'pending',
-      });
-
       // The operator hand-edits the very node the proposal targets: the draft moves to
-      // revision 2 and the node's variant metadata changes.
+      // revision 2 and the node's variant metadata changes. Under the full schema the variant
+      // change expires pending auto proposals, so the stale-baseline pending row is staged
+      // afterwards (baseRevision still 1) to exercise accept's moved-draft handling.
       const beforeEdit = await workbench.load('ws-1', 'g-1');
       const originalNode = beforeEdit?.graph.nodes.find((n) => n.id === 's-1') as StepNode;
       const originalVariant = originalNode.skillRef?.variant;
@@ -345,6 +336,18 @@ describe('POST /workbench/evolution/proposals/:id/accept', () => {
         label: 'manual edit',
       });
       expect(edited.revision).toBe(2);
+
+      const pending = await insertSkillEvolutionProposal(deps, {
+        workspaceId: 'ws-1',
+        graphId: 'g-1',
+        nodeId: 's-1',
+        baseRevision: 1,
+        preChangeRevision: 1,
+        previousVariant: pkg('old1'),
+        proposedVariant: pkg('new1'),
+        summary: '采纳被搁置的候选',
+        status: 'pending',
+      });
 
       const res = await app.request(
         request('POST', `/workbench/evolution/proposals/${pending.id}/accept`, { baseRevision: 2 }),
@@ -825,8 +828,21 @@ describe('accept re-check (Issue #68)', () => {
   });
 });
 
+async function seedRunRow(db: Dependencies['db'], runId: string): Promise<void> {
+  await db.insert(runs).values({
+    id: runId,
+    workspaceId: 'ws-1',
+    graphId: 'g-1',
+    graphVersion: 1,
+    graphSnapshot: twoStepGraph(pkg('old1'), pkg('old2')),
+    blackboardSnapshot: { version: 1, contentHash: 'h', entries: {}, assetUris: {} },
+    status: 'succeeded',
+  });
+}
+
 describe('records routes (Issue #68)', () => {
   async function seedRecords(db: Dependencies['db']) {
+    await seedRunRow(db, 'run-42');
     const attempt = await startSkillEvolutionAttempt(db, {
       workspaceId: 'ws-1',
       graphId: 'g-1',
@@ -1150,6 +1166,7 @@ describe('failed attempts on the state and records surfaces (Issue #68 P0-1)', (
 describe('evolution state running and interrupted claims (Issue #68)', () => {
   it('reports an active claim with its running attempt', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedRunRow(deps.db, 'run-running');
       const attempt = await startSkillEvolutionAttempt(deps.db, {
         workspaceId: 'ws-1',
         graphId: 'g-1',
@@ -1174,6 +1191,7 @@ describe('evolution state running and interrupted claims (Issue #68)', () => {
 
   it('reports an expired claim as lastInterrupted and normalises its running attempt as interrupted', async () => {
     await withRouteHarness(twoStepGraph(pkg('old1'), pkg('old2')), async ({ app, deps }) => {
+      await seedRunRow(deps.db, 'run-interrupted');
       const attempt = await startSkillEvolutionAttempt(deps.db, {
         workspaceId: 'ws-1',
         graphId: 'g-1',

@@ -1,4 +1,4 @@
-import type { Sql } from 'postgres';
+import type { TestSql } from './db.js';
 
 /**
  * Byte-level test helpers for the browser profile store.
@@ -9,7 +9,7 @@ import type { Sql } from 'postgres';
  */
 
 export async function readStoredCiphertext(
-  sql: Sql,
+  sql: TestSql,
   workspaceId: string,
   ownerActorId: string,
   profileKey: string,
@@ -32,7 +32,7 @@ export async function readStoredCiphertext(
  * than decrypt to garbage.
  */
 export async function tamperStoredCiphertext(
-  sql: Sql,
+  sql: TestSql,
   workspaceId: string,
   ownerActorId: string,
   profileKey: string,

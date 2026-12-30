@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { eq, sql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ArtifactNode,
@@ -188,56 +188,8 @@ function withVariant(graph: GraphIR, patch: Partial<SkillVariantOverride>): Grap
   };
 }
 
-const EXTRA_DDL = [
-  `CREATE TABLE "runs" (
-    "id" text PRIMARY KEY NOT NULL,
-    "workspace_id" text NOT NULL,
-    "graph_id" text NOT NULL,
-    "graph_version" integer NOT NULL,
-    "graph_snapshot" jsonb NOT NULL,
-    "blackboard_snapshot" jsonb NOT NULL,
-    "start_node_ids" jsonb,
-    "base_run_id" text,
-    "trial_scope" jsonb,
-    "retry_item_keys" jsonb,
-    "frozen_lists" jsonb,
-    "model_snapshot" jsonb,
-    "mcp_snapshot" jsonb,
-    "status" text NOT NULL,
-    "favorite" boolean DEFAULT false NOT NULL,
-    "locked_at" timestamp with time zone,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
-  )`,
-  `CREATE TABLE "artifacts" (
-    "id" text PRIMARY KEY NOT NULL,
-    "workspace_id" text NOT NULL,
-    "run_id" text NOT NULL,
-    "node_id" text NOT NULL,
-    "attempt" integer NOT NULL,
-    "input_hash" text NOT NULL,
-    "type" text NOT NULL,
-    "summary" text NOT NULL,
-    "storage_uri" text NOT NULL,
-    "size_bytes" bigint NOT NULL,
-    "manifest_uri" text,
-    "preview_meta" jsonb,
-    "origin" text DEFAULT 'run' NOT NULL,
-    "item_key" text DEFAULT '' NOT NULL,
-    "items" jsonb,
-    "partial" boolean DEFAULT false NOT NULL,
-    "invalidated" boolean DEFAULT false NOT NULL,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL
-  )`,
-];
-
 async function withEvolveDb<T>(run: (db: Parameters<Parameters<typeof withDb>[0]>[0]) => Promise<T>): Promise<T> {
-  return await withDb(async (db) => {
-    for (const statement of EXTRA_DDL) {
-      await db.execute(sql.raw(statement));
-    }
-    return await run(db);
-  });
+  return await withDb(run);
 }
 
 function candidateReply(overrides: {
@@ -2459,32 +2411,6 @@ describe('Issue #109 L2: baseline stats reach the reflection prompt', () => {
     await withEvolveHarness(
       { replies: [candidateReply()], insightOutcome: 'succeeded' },
       async ({ deps, db, llmCalls, request }) => {
-        await db.execute(
-          sql.raw(`CREATE TABLE "skill_version_samples" (
-            "id" text PRIMARY KEY NOT NULL,
-            "workspace_id" text NOT NULL,
-            "graph_id" text NOT NULL,
-            "node_id" text NOT NULL,
-            "content_hash" text,
-            "version_id" text,
-            "run_id" text NOT NULL,
-            "item_key" text DEFAULT '' NOT NULL,
-            "attempt" integer NOT NULL,
-            "skill_id" text NOT NULL,
-            "skill_version" text NOT NULL,
-            "outcome" text NOT NULL,
-            "failure_category" text,
-            "duration_ms" integer,
-            "prompt_tokens" integer,
-            "completion_tokens" integer,
-            "sandbox_seconds" double precision,
-            "model_calls" integer,
-            "step_count" integer,
-            "retries" integer,
-            "signals" jsonb,
-            "created_at" timestamp with time zone DEFAULT now() NOT NULL
-          )`),
-        );
         const seeds = [
           { outcome: 'succeeded' as const, durationMs: 1000, promptTokens: 400, completionTokens: 100, modelCalls: 1 },
           { outcome: 'succeeded' as const, durationMs: 1200, promptTokens: 420, completionTokens: 120, modelCalls: 1 },

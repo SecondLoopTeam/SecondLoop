@@ -120,7 +120,9 @@ async function runTreeKillScenario(mode: 'timeout' | 'abort'): Promise<TreePids>
     mode === 'abort' ? controller.signal : undefined,
   );
 
-  const deadline = Date.now() + 4_000;
+  // Generous wait for a freshly spawned three-process tree under CI load; the assertion is
+  // still that all three PIDs appear and are then killed, not that 4s was enough to boot.
+  const deadline = Date.now() + 15_000;
   let pids: TreePids | undefined;
   while (pids === undefined) {
     try {
@@ -406,19 +408,27 @@ describe('createSkillScriptTool', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
-  it('kills the whole tree (parent/child/grandchild) on timeout', async () => {
-    const pids = await runTreeKillScenario('timeout');
-    await waitForDead(pids.parent);
-    await waitForDead(pids.child);
-    await waitForDead(pids.grandchild);
-  });
+  it(
+    'kills the whole tree (parent/child/grandchild) on timeout',
+    async () => {
+      const pids = await runTreeKillScenario('timeout');
+      await waitForDead(pids.parent);
+      await waitForDead(pids.child);
+      await waitForDead(pids.grandchild);
+    },
+    20_000,
+  );
 
-  it('kills the whole tree (parent/child/grandchild) on AbortSignal', async () => {
-    const pids = await runTreeKillScenario('abort');
-    await waitForDead(pids.parent);
-    await waitForDead(pids.child);
-    await waitForDead(pids.grandchild);
-  });
+  it(
+    'kills the whole tree (parent/child/grandchild) on AbortSignal',
+    async () => {
+      const pids = await runTreeKillScenario('abort');
+      await waitForDead(pids.parent);
+      await waitForDead(pids.child);
+      await waitForDead(pids.grandchild);
+    },
+    20_000,
+  );
 
   it('refuses traversal, absolute paths and symlink escapes with an error result', async () => {
     const escapeMarker = join(workspace, 'escape-ran');

@@ -1,9 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb } from '../test/pglite-test-support.js';
 import type {
   AcceptSkillEvolutionProposalResponse,
   ArtifactNode,
@@ -30,10 +29,6 @@ import type { Dependencies } from './deps.js';
 import { registerSkillEvolutionRoutes } from './workbench-routes.js';
 import { registerVersionCandidate } from './skill-version-state.js';
 import { autoRollback } from './skill-degradation-monitor.js';
-
-const testDatabaseUrl = (): string =>
-  process.env.SECONDLOOP_TEST_DATABASE_URL ??
-  'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
 
 const DDL = [
   `CREATE TABLE "workbench_drafts" (
@@ -160,17 +155,7 @@ const DDL = [
 ];
 
 async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of DDL) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(DDL, (db) => run(db));
 }
 
 const PORT = (slot: string): PortSpec => ({
@@ -804,9 +789,10 @@ describe('Issue #110 A3: version / trial routes', () => {
       expect(acceptBody.proposal.status).toBe('applied');
       expect(acceptBody.graph.nodes.find((n) => n.id === NODE)?.nodeType).toBe('step');
       expect(acceptBody.node.applied?.proposalId).toBe(pendingId);
-      // accept response is decorated with the promoted active version.
+      // accept response is decorated with the promoted active version. Same-millisecond
+      // created_at ties make list order hash-dependent, so assert presence, not index 0.
       expect(acceptBody.node.activeVersion?.status).toBe('active');
-      expect(acceptBody.node.versions?.[0]?.status).toBe('active');
+      expect(acceptBody.node.versions?.some((version) => version.status === 'active')).toBe(true);
       const pointer = (await h.db.select().from(skillVersionPointers))[0]!;
       const proposedHash = skillVariantHash(variantOverride(NODE, proposed));
       const proposedId = computeSkillVersionId(GRAPH, NODE, proposedHash);

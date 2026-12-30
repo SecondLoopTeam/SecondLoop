@@ -1,12 +1,10 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Hono } from 'hono';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb } from '../test/pglite-test-support.js';
 import { createEnvModelCatalog, type SelfhostModelCatalog } from '@secondloop/adapters-selfhost';
 import type { InteractionCardStore } from '@secondloop/core';
 import type { GraphIR, InteractionCardV1 } from '@secondloop/core';
@@ -24,15 +22,6 @@ import { registerAgentChat, createWorkflowAgentTools } from './agent-chat.js';
  * authoritative DB answer, marks it consumed, and rejects a replay.
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
-
 async function loadCardDdl(): Promise<string[]> {
   const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql', '0029_interaction_cards_and_failure_diagnosis.sql'];
   const chunks = await Promise.all(
@@ -48,17 +37,7 @@ async function loadCardDdl(): Promise<string[]> {
 }
 
 async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `agent_chat_interaction_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of await loadCardDdl()) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(await loadCardDdl(), (db) => run(db));
 }
 
 const WS = 'ws-test';

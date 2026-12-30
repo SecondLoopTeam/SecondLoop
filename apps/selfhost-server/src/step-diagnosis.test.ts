@@ -4,11 +4,10 @@ import { describe, expect, it, vi } from 'vitest';
 // can exceed vitest's 5s default. Give the cases room so the assertion never races the migration.
 vi.setConfig({ testTimeout: 30000 });
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
+import type { PgDatabase } from 'drizzle-orm/pg-core';
 import type { BlackboardSnapshot, GraphIR, StepNode } from '@secondloop/core';
+import { withDb } from '../test/run-lifecycle-support.js';
+import type { SqlClient } from '../test/pglite-test-support.js';
 import type { Dependencies } from './deps.js';
 import { collectFailureEvidence, parseTriageResult, renderFailureEvidence } from './step-diagnosis.js';
 import { deriveStepFailureClassForView } from './routes.js';
@@ -21,34 +20,8 @@ import { deriveStepFailureClassForView } from './routes.js';
  * skill_run_insights joins run against the real schema, not a hand-rolled subset.
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
-
-async function withMigratedDb<T>(run: (db: ReturnType<typeof drizzle>, sql: SqlClient) => Promise<T>): Promise<T> {
-  const adminUrl = new URL(testDatabaseUrl());
-  const dbName = `sl_wp2_diag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const admin = postgres(adminUrl.toString(), { max: 1 });
-  const target = new URL(adminUrl.toString());
-  target.pathname = `/${dbName}`;
-  const sql = postgres(target.toString(), { max: 1 });
-  const db = drizzle(sql);
-  try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-    await migrate(db, {
-      migrationsFolder: fileURLToPath(new URL('../../../packages/db/migrations', import.meta.url)),
-    });
-    return await run(db, sql);
-  } finally {
-    await sql.end({ timeout: 5 }).catch(() => undefined);
-    await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`).catch(() => undefined);
-    await admin.end({ timeout: 5 }).catch(() => undefined);
-  }
+async function withMigratedDb<T>(run: (db: PgDatabase<any>, sql: SqlClient) => Promise<T>): Promise<T> {
+  return withDb(run);
 }
 
 const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
@@ -97,7 +70,7 @@ function fixtureGraph(): GraphIR {
   };
 }
 
-function depsWith(db: ReturnType<typeof drizzle>, events: unknown[]): Dependencies {
+function depsWith(db: PgDatabase<any>, events: unknown[]): Dependencies {
   return {
     config: { workspaceId: 'ws-1', actorId: 'operator', skillsRoot: '/tmp/sl-wp2-none' },
     db,

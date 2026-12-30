@@ -1,12 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
 import { eq, sql } from 'drizzle-orm';
+import { withDdlDb } from '../test/pglite-test-support.js';
 import type {
   ArtifactNode,
   BipartiteEdge,
@@ -57,10 +55,6 @@ import { supersedePendingProposals } from './skill-evolve-runtime.js';
 import { resolveEvolutionRollbackContext } from './skill-degradation-monitor.js';
 import { RevisionConflict, mutateDraft, undoDraft } from './workbench-routes.js';
 import { redoDraft } from './redo-routes.js';
-
-const testDatabaseUrl = (): string =>
-  process.env.SECONDLOOP_TEST_DATABASE_URL ??
-  'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
 
 const DDL = [
   `CREATE TABLE "workbench_drafts" (
@@ -147,17 +141,7 @@ const DDL = [
 ];
 
 async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of DDL) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(DDL, (db) => run(db));
 }
 
 /**
@@ -166,47 +150,26 @@ async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
  * older Issue #110 tests deliberately seed duplicate actives and would break under the index.
  */
 async function withActiveIndex<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of DDL) await client.unsafe(statement);
-    await client.unsafe(
+  return withDdlDb(
+    [
+      ...DDL,
       `CREATE UNIQUE INDEX "skill_versions_active_node_idx" ON "skill_versions" ("workspace_id","graph_id","node_id") WHERE "status" = 'active'`,
-    );
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+    ],
+    (db) => run(db),
+  );
 }
 
 /**
- * Same schema as {@link withDb} but with a `max: 2` pooled client whose every connection pins
- * `search_path` to the throwaway schema, so two `registerVersionCandidate` calls actually race on
- * two backends instead of being interleaved on a single connection. `options=-c search_path=…` is
- * a libpq startup parameter applied to every pooled connection.
+ * Same schema as {@link withDb}; kept as a separate seam for the concurrent-reuse case.
+ *
+ * PGlite is a single-connection, query-serial engine: this cannot reproduce a true
+ * cross-connection race. What it exercises is same-process Promise interleaving — two
+ * `registerVersionCandidate` calls started together whose awaits interleave on the one
+ * connection — so the assertions pin single-writer convergence semantics, not SQL-level
+ * concurrent transactions on separate connections.
  */
 async function withConcurrentDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `db_test_${randomUUID().replaceAll('-', '')}`;
-  const admin = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await admin.unsafe(`CREATE SCHEMA "${schema}"`);
-  } finally {
-    await admin.end({ timeout: 5 });
-  }
-  const client = postgres(testDatabaseUrl(), {
-    max: 2,
-    connection: { options: `-c search_path=${schema}` },
-  });
-  try {
-    for (const statement of DDL) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(DDL, (db) => run(db));
 }
 
 const PORT = (slot: string, media: PortSpec['dataType']['media'] = 'markdown'): PortSpec => ({
@@ -2684,8 +2647,10 @@ describe('Issue #152: human summaries, stable version ordinals and restore event
       // A later reuse with a different summary must NOT overwrite the non-empty column.
       const second = await register(deps, v, { summary: '第二个摘要' });
       expect(second.version.summary).toBe('第一个摘要');
-      // Issue #152 R2: two *real concurrent* reuses of the same still-empty contentHash must
-      // converge on whichever summary landed first, never last-writer-wins.
+      // Issue #152 R2: two overlapping (same-process, single PGlite connection) reuses of
+      // the same still-empty contentHash must converge on whichever summary landed first,
+      // never last-writer-wins. This pins Promise-interleaving semantics, not a multi-
+      // connection transaction race (embedded PGlite serialises on one connection).
       const race = pkg('race');
       await register(deps, race);
       const [a, b] = await Promise.all([

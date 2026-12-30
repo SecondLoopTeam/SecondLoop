@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb } from '../test/pglite-test-support.js';
 import type { InteractionCardV1 } from '@secondloop/core';
 import type { Dependencies, StepEditInteractionRespondParams } from './deps.js';
 import { createInteractionCardStore } from './deps.js';
@@ -16,15 +14,6 @@ import { createInteractionCardRoutes } from './interaction-card-routes.js';
  * idempotency (`replayed`) vs different-answer 409, `submitting` 409, universal skip, workspace
  * isolation 404, and the `step_edit` seam contract (unavailable → 501 + revert, injected → routed).
  */
-
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
 
 async function loadCardDdl(): Promise<string[]> {
   // 0029 alters step_edit_tasks, so the 0025/0026 base tables must exist first (mirrors
@@ -43,17 +32,7 @@ async function loadCardDdl(): Promise<string[]> {
 }
 
 async function withDb<T>(run: (db: PgDatabase<any>) => Promise<T>): Promise<T> {
-  const schema = `interaction_card_routes_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of await loadCardDdl()) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(await loadCardDdl(), (db) => run(db));
 }
 
 const WS = 'ws-1';

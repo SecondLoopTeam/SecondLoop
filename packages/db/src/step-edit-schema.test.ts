@@ -1,11 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
 import { stepEditEvents, stepEditTasks } from './schema.js';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase } from './test-support.js';
 
 /**
  * Issue #82 WP0 migration 0025: `step_edit_tasks` + `step_edit_events`, the single-active-task
@@ -107,21 +103,9 @@ describe('step edit schema (Issue #82)', () => {
   });
 
   it('migrates a brand-new database through 0025 and enforces the single-active-task index', async () => {
-    const adminUrl = new URL(testDatabaseUrl());
-    const dbName = `secondloop_step_edit_${Date.now().toString(36)}_${Math.random()
-      .toString(36)
-      .slice(2, 8)}`;
-    const admin = postgres(adminUrl.toString(), { max: 1 });
-    const target = new URL(adminUrl.toString());
-    target.pathname = `/${dbName}`;
-    const sql = postgres(target.toString(), { max: 1 });
-    let created = false;
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
     try {
-      await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-      created = true;
-      await migrate(drizzle(sql), {
-        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
-      });
 
       const insert = (id: string, status: string, node: string) => sql`
         insert into step_edit_tasks
@@ -160,9 +144,7 @@ describe('step edit schema (Issue #82)', () => {
         sql`insert into step_edit_events (task_id, seq, ts, kind, phase, payload) values ('t3', 1, 2, 'stage', 'drafting', '{}'::jsonb)`,
       ).rejects.toMatchObject({ code: '23505' });
     } finally {
-      await sql.end({ timeout: 5 });
-      if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-      await admin.end({ timeout: 5 });
+      await testDb.close();
     }
   }, 60_000);
 });

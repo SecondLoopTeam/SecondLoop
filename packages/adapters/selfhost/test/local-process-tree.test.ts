@@ -11,9 +11,11 @@ import {
   killProcessTree,
   parseEtimeToMs,
   nonceArg,
+  readProcessCommand,
   removeDirWithRetry,
   removeSecretsSafely,
   resolveNodeEnv,
+  windowsPowerShellEnv,
   writeAtomicFileNoFollow,
   type ActiveProcessRecord,
 } from '../src/local-process-tree.js';
@@ -673,7 +675,8 @@ describe('ProcessRegistry.reconcileOrphans', () => {
       await killProcessTree(spawned.pop()).catch(() => false);
       await rm(workdirRoot, { recursive: true, force: true });
     }
-  }, 30_000);
+    // 3-4 cold PowerShell/WMI strict-identity re-verifications take 35-45s on loaded Windows CI.
+  }, 120_000);
 
   it('never kills a same-entry process whose nonce differs (PID-reuse safety)', async () => {
     const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-registry-same-'));
@@ -1047,6 +1050,42 @@ describe('atomic no-follow writes and shared registry', () => {
       await rm(outside, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('merges case variants of PSModulePath and filters PS7 paths with either separator', () => {
+    const env = windowsPowerShellEnv({
+      Path: 'C:\\Windows',
+      PSModulePath: [
+        'C:\\Program Files\\PowerShell\\7\\Modules',
+        'C:\\Program Files\\PowerShell\\7',
+        'C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules',
+      ].join(';'),
+      psmodulepath: [
+        'C:/Program Files/PowerShell/7-preview/Modules',
+        'C:/Program Files/PowerShell/7-preview',
+        '/usr/local/share/powershell/Modules',
+      ].join(';'),
+    });
+    expect(env['PSModulePath']).toBe(
+      'C:\\Windows\\system32\\WindowsPowerShell\\v1.0\\Modules;/usr/local/share/powershell/Modules',
+    );
+    expect(Object.keys(env).filter((key) => key.toLowerCase() === 'psmodulepath')).toEqual([
+      'PSModulePath',
+    ]);
+    expect(env['Path']).toBe('C:\\Windows');
+  });
+
+  it('removes PSModulePath entirely when only PS7 module paths remain', () => {
+    const env = windowsPowerShellEnv({
+      PSModulePath: 'C:\\Program Files\\PowerShell\\7\\Modules',
+    });
+    expect('PSModulePath' in env).toBe(false);
+  });
+
+  it('returns null for invalid Windows PIDs without querying WMI', async () => {
+    for (const pid of [0, -1, 1.5, Number.NaN]) {
+      await expect(readProcessCommand(pid, 'win32')).resolves.toBeNull();
+    }
+  });
 
   it('shares one registry per resolved workdirRoot and never loses concurrent writes', async () => {
     const workdirRoot = await mkdtemp(join(tmpdir(), 'sl-shared-registry-'));

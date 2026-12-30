@@ -270,7 +270,6 @@ async function main() {
       '--external:@hono/*',
       '--external:@electric-sql/pglite',
       '--external:drizzle-orm/pglite',
-      '--external:postgres',
       '--external:drizzle-orm',
       '--external:playwright-core',
       '--external:chromium-bidi',

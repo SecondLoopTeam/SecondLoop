@@ -44,7 +44,7 @@ function contrast(fg: string, bg: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-const css = readFileSync(new URL('../theme.css', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../theme.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const light = tokenBlock(css, ':root');
 const dark = tokenBlock(css, '.dark');
 
@@ -97,7 +97,9 @@ describe('Issue #68 明暗双主题对比度', () => {
       new URL('../../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
     ];
     for (const file of files) {
-      const source = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu, '');
+      const source = readFileSync(file, 'utf8')
+        .replace(/\r\n/g, '\n')
+        .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/gu, '');
       expect(source, file.pathname).not.toMatch(/#[0-9a-fA-F]{3,8}\b/u);
     }
   });

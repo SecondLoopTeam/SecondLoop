@@ -21,12 +21,19 @@
 
 - PGlite databases migrate automatically when the control plane boots (`dev-local` does this
   on every start); pass explicit `autoMigrate`/`SECONDLOOP_DATA_DIR` settings to override.
-- PostgreSQL remains supported via `SECONDLOOP_DATABASE_URL=postgres://...`; migrations live
-  in `packages/db/migrations/` and are applied with
-  `DATABASE_URL=postgres://... pnpm --filter @secondloop/db migrate`.
+- Migrations live in `packages/db/migrations/`; generate new SQL with
+  `pnpm --filter @secondloop/db generate` (`drizzle-kit generate`) and commit it.
 - The project tracks its own migration ledger in `drizzle.__drizzle_migrations`; if that
   table is empty on a database whose tables already exist (restored dump / pre-ledger
   database), insert the already-applied rows from a fresh migration run before migrating.
+
+## CI
+
+- `.github/workflows/ci.yml` runs one Docker-free `check` job across
+  `[ubuntu-latest, macos-latest, windows-latest]` (`fail-fast: false`, `timeout-minutes: 25`)
+  with pnpm 12.4.1 and Node 22.19.0: frozen install, `pnpm run check:core-purity`,
+  `pnpm run typecheck`, `pnpm --filter @secondloop/skill-runner run build`, then the full
+  `pnpm run test`. Everything must pass without Docker on all three platforms.
 
 ## Project Skills
 

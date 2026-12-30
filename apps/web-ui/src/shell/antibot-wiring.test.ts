@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest';
 const settingsCenter = readFileSync(new URL('./SettingsCenter.tsx', import.meta.url), 'utf8');
 const preflightDialog = readFileSync(new URL('./RunPreflightDialog.tsx', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
-const api = readFileSync(new URL('../api.ts', import.meta.url), 'utf8');
+const api = readFileSync(new URL('../api.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const settings = readFileSync(new URL('./AntiBotSettings.tsx', import.meta.url), 'utf8');
 const rules = readFileSync(new URL('./AntiBotRulesSection.tsx', import.meta.url), 'utf8');
 const cards = readFileSync(new URL('./ProxyCard.tsx', import.meta.url), 'utf8');

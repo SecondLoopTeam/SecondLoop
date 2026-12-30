@@ -13,7 +13,7 @@
  *   node .ux-audit/p15-fixtures.mjs clean
  *   node .ux-audit/p15-fixtures.mjs --help
  *
- * Default database: postgres://secondloop:secondloop@127.0.0.1:55432/secondloop
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  *
  * Three deterministic scenarios, one graph + one run each (fixed ids):
  *
@@ -50,7 +50,7 @@
  * before running it again; the other two flows are read-only and never write a draft.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,12 +63,9 @@ const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
 const FIXTURE_STORAGE = join(STORAGE_ROOT, 'p15-fixtures');
 const BACKUP_PATH = join(HERE, '.p15-fixtures-backup.json');
 const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
+  process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost';
 const MOCK_BASE_URL = process.env.SECONDLOOP_MOCK_BASE_URL ?? 'http://127.0.0.1:4599/v1';
-
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
 
 const MANUAL_GRAPH = 'p15-manual';
 const FAILURE_GRAPH = 'p15-failure';
@@ -719,7 +716,7 @@ Commands:
               provider credentials.
   --help      Show this help.
 
-DATABASE_URL defaults to postgres://secondloop:secondloop@127.0.0.1:55432/secondloop.`);
+Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). This script fails fast; see .ux-audit/README.md.`);
 }
 
 const command = process.argv[2];

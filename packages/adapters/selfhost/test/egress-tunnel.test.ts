@@ -388,7 +388,9 @@ describe('sidecar binary acquisition', () => {
     expect(entries.filter((name) => name.endsWith('.download'))).toHaveLength(0);
   });
 
-  it('downloads, verifies SHA-256 and starts a raw binary asset (hysteria)', async () => {
+  // Spawns a POSIX `#!/usr/bin/env node` fake sidecar; the tunnel manager only supports
+  // linux cores, so this end-to-end acquisition/spawn case is POSIX-only.
+  it.skipIf(process.platform === 'win32')('downloads, verifies SHA-256 and starts a raw binary asset (hysteria)', async () => {
     const dir = await makeTempDir('sl-tunnel-download-');
     const scriptDir = await makeTempDir('sl-tunnel-script-');
     const behaviorDir = await makeTempDir('sl-tunnel-behavior-');
@@ -426,7 +428,7 @@ describe('sidecar binary acquisition', () => {
     await assertSocksEcho(tunnel.port);
   });
 
-  it('prefers the env-specified binary path over downloading', async () => {
+  it.skipIf(process.platform === 'win32')('prefers the env-specified binary path over downloading', async () => {
     const dir = await makeTempDir('sl-tunnel-envbin-');
     const behaviorDir = await makeTempDir('sl-tunnel-envbehavior-');
     const pidFile = path.join(behaviorDir, 'pids.txt');
@@ -470,7 +472,9 @@ describe('sidecar binary acquisition', () => {
   });
 });
 
-describe('sidecar process lifecycle', () => {
+// Fake sidecars are POSIX `#!/usr/bin/env node` executables and signal/SIGKILL lifecycle
+// semantics are POSIX-only; the tunnel manager itself only declares linux cores.
+describe.skipIf(process.platform === 'win32')('sidecar process lifecycle', () => {
   it('restarts a crashed child with backoff and disposes it cleanly', async () => {
     const dir = await makeTempDir('sl-tunnel-lifecycle-');
     const pidFile = path.join(dir, 'pids.txt');
@@ -637,7 +641,7 @@ describe('dialer sidecar integration', () => {
     };
   }
 
-  it('dials a vless node through the local sidecar SOCKS5 inbound', async () => {
+  it.skipIf(process.platform === 'win32')('dials a vless node through the local sidecar SOCKS5 inbound', async () => {
     const dir = await makeTempDir('sl-tunnel-dialer-');
     const pidFile = path.join(dir, 'pids.txt');
     const counterFile = path.join(dir, 'starts.txt');
@@ -768,12 +772,16 @@ describe('sidecar supply chain + process hardening', () => {
     return gzipSync(Buffer.concat(parts));
   }
 
-  it('rejects zip-slip / absolute archive entries before extraction', async () => {
+  it('rejects zip-slip / absolute archive entries by path validation', () => {
     expect(() => assertSafeArchiveEntries(['../evil', 'ok'])).toThrow(/路径穿越/u);
     expect(() => assertSafeArchiveEntries(['/etc/passwd'])).toThrow(/绝对路径/u);
     expect(() => assertSafeArchiveEntries(['a/../../b'])).toThrow(/路径穿越/u);
     expect(() => assertSafeArchiveEntries(['ok', './bin/xray'])).not.toThrow();
+  });
 
+  // Real extraction delegates to system `tar`/`unzip` and expects POSIX archive symlink
+  // semantics; exercise it only where the linux sidecar path is supported.
+  it.skipIf(process.platform === 'win32')('rejects zip-slip / absolute archive entries before extraction', async () => {
     const dir = await makeTempDir('sl-tar-slip-');
     const destDir = path.join(dir, 'dest');
     await mkdir(destDir, { recursive: true });
@@ -789,7 +797,7 @@ describe('sidecar supply chain + process hardening', () => {
     await expect(lstat(path.join(dir, 'evil.txt'))).rejects.toThrow();
   });
 
-  it('rejects a symlink extracted in place of the sidecar binary', async () => {
+  it.skipIf(process.platform === 'win32')('rejects a symlink extracted in place of the sidecar binary', async () => {
     const dir = await makeTempDir('sl-tar-link-');
     const destDir = path.join(dir, 'dest');
     await mkdir(destDir, { recursive: true });
@@ -867,7 +875,7 @@ describe('sidecar supply chain + process hardening', () => {
     ).rejects.toThrow();
   });
 
-  it('passes only a minimal whitelisted env to the sidecar child', async () => {
+  it.skipIf(process.platform === 'win32')('passes only a minimal whitelisted env to the sidecar child', async () => {
     const dir = await makeTempDir('sl-tunnel-env-');
     const pidFile = path.join(dir, 'pids.txt');
     const counterFile = path.join(dir, 'starts.txt');
@@ -911,7 +919,7 @@ describe('sidecar supply chain + process hardening', () => {
     }
   });
 
-  it('keeps temp configs under <binRoot>/.tmp and sweeps leftovers at startup', async () => {
+  it.skipIf(process.platform === 'win32')('keeps temp configs under <binRoot>/.tmp and sweeps leftovers at startup', async () => {
     const dir = await makeTempDir('sl-tunnel-tmp-');
     const pidFile = path.join(dir, 'pids.txt');
     const counterFile = path.join(dir, 'starts.txt');
@@ -944,7 +952,7 @@ describe('sidecar supply chain + process hardening', () => {
     expect(info.mode & 0o777).toBe(0o700);
   });
 
-  it('counts a child that crashes right after readiness toward the restart cap', async () => {
+  it.skipIf(process.platform === 'win32')('counts a child that crashes right after readiness toward the restart cap', async () => {
     const dir = await makeTempDir('sl-tunnel-stability-');
     const pidFile = path.join(dir, 'pids.txt');
     const counterFile = path.join(dir, 'starts.txt');

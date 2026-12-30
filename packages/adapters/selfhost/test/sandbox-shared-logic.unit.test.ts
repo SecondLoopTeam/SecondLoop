@@ -137,8 +137,10 @@ describe('sandbox plain env and secret channel', () => {
     expect(Object.keys(secretEnv).filter((key) => key.startsWith('SECRET_PARAM_'))).toHaveLength(1);
     expect(plainEnvVars['SECONDLOOP_ENV_FEISHU_GROUP_NAME']).toBe('运营群');
     expect(await readFile(join(ws, 'input', 'secrets', secretFileName('apiKey')), 'utf8')).toBe(secret);
-    expect((await stat(join(ws, 'input', 'secrets'))).mode & 0o777).toBe(0o700);
-    expect((await stat(join(ws, 'input', 'secrets', secretFileName('apiKey')))).mode & 0o777).toBe(0o600);
+    if (process.platform !== 'win32') {
+      expect((await stat(join(ws, 'input', 'secrets'))).mode & 0o777).toBe(0o700);
+      expect((await stat(join(ws, 'input', 'secrets', secretFileName('apiKey')))).mode & 0o777).toBe(0o600);
+    }
 
     const promptFile = await readFile(join(ws, 'prompt.txt'), 'utf8');
     const blackboard = await readFile(join(ws, 'input', 'blackboard.json'), 'utf8');

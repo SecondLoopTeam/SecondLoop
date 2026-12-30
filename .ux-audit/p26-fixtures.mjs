@@ -35,10 +35,10 @@
  *   node .ux-audit/p26-fixtures.mjs clean
  *   node .ux-audit/p26-fixtures.mjs --help
  *
- * Default database: postgres://secondloop:secondloop@127.0.0.1:55432/secondloop
+ * Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). Invoking fails fast; see .ux-audit/README.md.
  */
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
+import { archivedFixtureDatabase as postgres } from './archived-fixture-db.mjs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -50,11 +50,8 @@ const STORAGE_ROOT = process.env.SECONDLOOP_STORAGE_ROOT
   : join(REPO_ROOT, '.secondloop', 'storage');
 const FIXTURE_STORAGE = join(STORAGE_ROOT, 'p26-fixtures');
 const DATABASE_URL =
-  process.env.DATABASE_URL ?? 'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop';
+  process.env.SECONDLOOP_DATABASE_URL ?? 'pglite:.secondloop/dev/pglite';
 const WORKSPACE_ID = process.env.SECONDLOOP_WORKSPACE_ID ?? 'workspace-selfhost';
-
-const requireFromServer = createRequire(join(REPO_ROOT, 'apps/selfhost-server/package.json'));
-const postgres = requireFromServer('postgres').default;
 
 const LIVE_GRAPH = 'p26-live';
 const LIVE_RUN = 'p26-live-run';
@@ -384,7 +381,7 @@ Commands:
               p26-fixtures storage namespace.
   --help      Show this help.
 
-DATABASE_URL defaults to postgres://secondloop:secondloop@127.0.0.1:55432/secondloop.`);
+Archived seeder: postgres-js was removed in Stage B0; zero-Docker DB is embedded PGlite at .secondloop/dev/pglite (pixi run dev-local). This script fails fast; see .ux-audit/README.md.`);
 }
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;

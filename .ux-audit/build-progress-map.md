@@ -22,7 +22,7 @@
 
 ## 运行前置（两处与后端能力相关）
 
-1. `pixi run dev-local` 起本地栈，打开 <http://127.0.0.1:5174>；Agent / 快速文本 / 生图三处 Base URL 指向 `.ux-audit/mock-provider.mjs`（不花真实额度）。
+1. `pixi run dev-local` 起本地免 Docker 栈（内嵌 PGlite，数据目录 `.secondloop/dev/pglite`），打开 <http://127.0.0.1:5174>；Agent / 快速文本 / 生图三处 Base URL 指向 `.ux-audit/mock-provider.mjs`（不花真实额度）。
 2. **scene1**：mock 建流模式在提交的一句话建流上流式回放短推理后返回一份可通过首轮校验的草案（WP-A 落地后 mock 的 `/api/build-jobs` 流式分支）。
 3. **scene2**：mock 在首轮草案注入一处类型/字段冲突，使校验失败进入第 2 轮自动修复（WP-B 软暂停/修复状态机落地后）。
 4. **scene3**：库中恰有 1 个 `paused_max_rounds`（连续 3 轮失败软暂停）的建流任务——由建流后端真实推进到该态，或后续 WP-A/C 的建流夹具 seed。顶栏「后台建流 · 1 个任务待恢复」徽章为本屏入口。

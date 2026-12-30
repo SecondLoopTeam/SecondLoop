@@ -1,10 +1,8 @@
 export type { LlmConfig, SandboxLimits, SelfhostConfig } from './config.js';
 
 export {
-  createDatabase,
   createDatabaseRuntime,
   createPgliteDatabaseRuntime,
-  createPostgresDatabaseRuntime,
   DEFAULT_MIGRATIONS_DIR,
   loadMigrationFiles,
   type DatabaseRuntime,
@@ -14,7 +12,6 @@ export {
   type MigrationFile,
   type MigrationResult,
   type PgliteRuntimeOptions,
-  type PostgresRuntimeOptions,
   type SelfhostDatabase,
 } from './db.js';
 

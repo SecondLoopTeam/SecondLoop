@@ -1,10 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { drizzle } from 'drizzle-orm/postgres-js';
-import { migrate } from 'drizzle-orm/postgres-js/migrator';
-import postgres from 'postgres';
 import { describe, expect, it } from 'vitest';
-import { testDatabaseUrl } from './test-support.js';
+import { createTestDatabase, type TestSql } from './test-support.js';
 import {
   browserAntibotSettings,
   proxyBindings,
@@ -238,36 +235,22 @@ function statementsOf(sql: string): string[] {
 }
 
 async function withTempDatabase(
-  label: string,
-  run: (sql: postgres.Sql) => Promise<void>,
+  _label: string,
+  run: (sql: TestSql) => Promise<void>,
 ): Promise<void> {
-  const adminUrl = new URL(testDatabaseUrl());
-  const dbName = `secondloop_${label}_${Date.now().toString(36)}_${Math.random()
-    .toString(36)
-    .slice(2, 8)}`;
-  const admin = postgres(adminUrl.toString(), { max: 1 });
-  const target = new URL(adminUrl.toString());
-  target.pathname = `/${dbName}`;
-  const sql = postgres(target.toString(), { max: 1 });
-  let created = false;
+  const testDb = await createTestDatabase({ migrate: false });
   try {
-    await admin.unsafe(`CREATE DATABASE "${dbName}"`);
-    created = true;
-    await run(sql);
+    await run(testDb.sql);
   } finally {
-    await sql.end({ timeout: 5 });
-    if (created) await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}"`);
-    await admin.end({ timeout: 5 });
+    await testDb.close();
   }
 }
 
 describe('browser_max_concurrency migration (Issue #158)', () => {
   it('applies to an empty database with a nullable integer column', async () => {
-    await withTempDatabase('browser_conc_empty', async (sql) => {
-      const db = drizzle(sql);
-      await migrate(db, {
-        migrationsFolder: fileURLToPath(new URL('../migrations', import.meta.url)),
-      });
+    const testDb = await createTestDatabase();
+    const { sql } = testDb;
+    try {
       const columns = await sql<{ data_type: string; is_nullable: string }[]>`
         select data_type, is_nullable from information_schema.columns
         where table_schema = 'public'
@@ -275,7 +258,9 @@ describe('browser_max_concurrency migration (Issue #158)', () => {
           and column_name = 'browser_max_concurrency'
       `;
       expect(columns).toEqual([{ data_type: 'integer', is_nullable: 'YES' }]);
-    });
+    } finally {
+      await testDb.close();
+    }
   }, 90_000);
 
   it('is idempotent on a populated database and preserves existing rows', async () => {

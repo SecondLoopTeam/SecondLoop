@@ -1,11 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { drizzle } from 'drizzle-orm/postgres-js';
 import type { PgDatabase } from 'drizzle-orm/pg-core';
-import postgres from 'postgres';
+import { withDdlDb, type SqlClient } from '../test/pglite-test-support.js';
 import type {
   BlackboardSnapshot,
   GraphIR,
@@ -30,15 +28,6 @@ import { undoDraft } from './workbench-routes.js';
  * store/event bus; a scripted model gateway stands in for the LLM.
  */
 
-type SqlClient = ReturnType<typeof postgres>;
-
-function testDatabaseUrl(): string {
-  return (
-    process.env.SECONDLOOP_TEST_DATABASE_URL ??
-    'postgres://secondloop:secondloop@127.0.0.1:55432/secondloop'
-  );
-}
-
 async function loadStepEditDdl(): Promise<string[]> {
   const files = ['0025_step_edit_tasks.sql', '0026_step_edit_linkage.sql', '0029_interaction_cards_and_failure_diagnosis.sql'];
   const chunks = await Promise.all(
@@ -54,17 +43,7 @@ async function loadStepEditDdl(): Promise<string[]> {
 }
 
 async function withDb<T>(run: (db: PgDatabase<any>, sql: SqlClient) => Promise<T>): Promise<T> {
-  const schema = `step_edit_linkage_${randomUUID().replaceAll('-', '')}`;
-  const client = postgres(testDatabaseUrl(), { max: 1 });
-  try {
-    await client.unsafe(`CREATE SCHEMA "${schema}"`);
-    await client.unsafe(`SET search_path TO "${schema}"`);
-    for (const statement of await loadStepEditDdl()) await client.unsafe(statement);
-    return await run(drizzle(client) as unknown as PgDatabase<any>, client);
-  } finally {
-    await client.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
-    await client.end({ timeout: 5 });
-  }
+  return withDdlDb(await loadStepEditDdl(), run);
 }
 
 const EMPTY_BB: BlackboardSnapshot = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };

@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from './config.js';
 
@@ -51,7 +52,7 @@ describe('BROWSER_MODE and egress tunnel config (Issue #57 M2/M3)', () => {
     delete process.env['SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY'];
     delete process.env['SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA'];
     const base = loadConfig();
-    expect(base.egressTunnelDir.endsWith('/.secondloop/storage/egress-tunnels')).toBe(true);
+    expect(base.egressTunnelDir.endsWith(join('.secondloop', 'storage', 'egress-tunnels'))).toBe(true);
     expect(base.egressTunnelBinXray).toBeUndefined();
     expect(base.egressTunnelBinHysteria).toBeUndefined();
 
@@ -59,7 +60,7 @@ describe('BROWSER_MODE and egress tunnel config (Issue #57 M2/M3)', () => {
     process.env['SECONDLOOP_EGRESS_TUNNEL_BIN_XRAY'] = '/usr/local/bin/xray';
     process.env['SECONDLOOP_EGRESS_TUNNEL_BIN_HYSTERIA'] = '/usr/local/bin/hysteria';
     const overridden = loadConfig();
-    expect(overridden.egressTunnelDir).toBe('/opt/secondloop/tunnels');
+    expect(overridden.egressTunnelDir).toBe(resolve('/opt/secondloop/tunnels'));
     expect(overridden.egressTunnelBinXray).toBe('/usr/local/bin/xray');
     expect(overridden.egressTunnelBinHysteria).toBe('/usr/local/bin/hysteria');
   });

@@ -7,7 +7,7 @@ import { TopBar } from './TopBar.js';
 
 /** Source-level wiring locks for the R1 rework fixes (repo's established pattern). */
 function source(path: string): string {
-  return readFileSync(new URL(path, import.meta.url), 'utf8');
+  return readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 }
 
 const drawer = source('./NodeDetailDrawer.tsx');

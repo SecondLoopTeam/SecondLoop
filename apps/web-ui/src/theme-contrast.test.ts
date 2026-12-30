@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
+function readSource(path: string | URL): string {
+  return readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
+}
+
 /**
  * The role and "manual edit" badges are 11px, so WCAG AA requires 4.5:1. The audit measured
  * 3.99:1 on `text-accent` over `accent-soft`; this test pins the replacement token above
@@ -46,7 +50,7 @@ function contrast(foreground: string, background: string): number {
 }
 
 describe('role badge contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it('keeps the light badge at or above 4.8:1', () => {
     const light = tokenBlock(css, ':root');
@@ -65,7 +69,7 @@ describe('role badge contrast', () => {
   it('paints the 生效来源 badge on the accessible ink token', () => {
     // Issue #47 P1-2: the dark audit measured 3.99:1 on `text-accent`; the fix must land on
     // `text-accent-ink`, not merely leave the token defined. This pins the actual badge.
-    const settings = readFileSync(new URL('./shell/SettingsDialog.tsx', import.meta.url), 'utf8');
+    const settings = readSource(new URL('./shell/SettingsDialog.tsx', import.meta.url));
     const badgeLines = settings
       .split('\n')
       .filter((line) => line.includes('bg-accent-soft/50'));
@@ -78,7 +82,7 @@ describe('role badge contrast', () => {
 });
 
 describe('pending approval badge contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it('keeps the disabled light badge at or above 4.8:1', () => {
     const light = tokenBlock(css, ':root');
@@ -96,7 +100,7 @@ describe('pending approval badge contrast', () => {
 });
 
 describe('artifact badge classes', () => {
-  const read = (source: string): string => readFileSync(new URL(source, import.meta.url), 'utf8');
+  const read = (source: string): string => readSource(new URL(source, import.meta.url));
   const card = read('../../../packages/ui-canvas/src/ArtifactCard.tsx');
 
   /**
@@ -148,9 +152,9 @@ describe('artifact badge classes', () => {
  * too.
  */
 describe('run data panel pill classes', () => {
-  const panel = readFileSync(new URL('./shell/RunDataPanel.tsx', import.meta.url), 'utf8');
-  const shellMenus = readFileSync(new URL('./shell/ShellMenus.tsx', import.meta.url), 'utf8');
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const panel = readSource(new URL('./shell/RunDataPanel.tsx', import.meta.url));
+  const shellMenus = readSource(new URL('./shell/ShellMenus.tsx', import.meta.url));
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it('paints every warning-soft pill with the tested warning ink token', () => {
     const sources = [
@@ -194,9 +198,8 @@ describe('run data panel pill classes', () => {
 });
 
 describe('pending approval button classes', () => {
-  const topBar = readFileSync(
+  const topBar = readSource(
     new URL('./shell/TopBar.tsx', import.meta.url),
-    'utf8',
   );
 
   it('hides the pending button when nothing is pending and pulses it when there is', () => {
@@ -216,7 +219,7 @@ describe('pending approval button classes', () => {
 const MIN_BUTTON_RATIO = 4.5;
 
 describe('primary button contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -263,7 +266,7 @@ describe('primary button classes', () => {
     '../../../packages/ui-canvas/src/ArtifactCard.tsx',
   ].map((source) => ({
     name: source,
-    text: readFileSync(new URL(source, import.meta.url), 'utf8'),
+    text: readSource(new URL(source, import.meta.url)),
   }));
 
   it('uses the solid accent fill for every labelled primary button', () => {
@@ -286,15 +289,14 @@ describe('primary button classes', () => {
   });
 
   it('keeps the top bar primary button on the tested combination', () => {
-    const topBar = readFileSync(new URL('./shell/TopBar.tsx', import.meta.url), 'utf8');
+    const topBar = readSource(new URL('./shell/TopBar.tsx', import.meta.url));
     expect(topBar).toContain("'bg-accent-solid text-white hover:bg-accent-solid-hover'");
     expect(topBar).not.toContain("'bg-accent text-white hover:opacity-90'");
   });
 
   it('keeps the workflow-agent trigger capsule on the solid fill', () => {
-    const floating = readFileSync(
+    const floating = readSource(
       new URL('./shell/CanvasFloating.tsx', import.meta.url),
-      'utf8',
     );
     const solidLines = floating
       .split('\n')
@@ -313,7 +315,7 @@ describe('primary button classes', () => {
       './shell/CanvasFloating.tsx',
     ];
     for (const source of componentSources) {
-      const text = readFileSync(new URL(source, import.meta.url), 'utf8');
+      const text = readSource(new URL(source, import.meta.url));
       const legacy = text
         .split('\n')
         .filter(
@@ -332,7 +334,7 @@ describe('primary button classes', () => {
 const MIN_STATUS_RATIO = 4.5;
 
 describe('status soft tokens', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root', ['--sl-danger-ink', '--sl-danger-soft']],
@@ -361,7 +363,7 @@ describe('status soft tokens', () => {
 });
 
 describe('solid danger button', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -425,7 +427,7 @@ describe('danger fill button classes', () => {
 
   it('never pairs a plain bg-danger with a white label', () => {
     for (const source of sources) {
-      const text = readFileSync(new URL(source, import.meta.url), 'utf8');
+      const text = readSource(new URL(source, import.meta.url));
       const offenders = text
         .split('\n')
         .filter((line) => /bg-danger(?![\w-])/.test(line) && line.includes('text-white'));
@@ -438,7 +440,7 @@ describe('danger fill button classes', () => {
       '../../../packages/ui-canvas/src/StepCard.tsx',
       '../../../packages/ui-canvas/src/ArtifactCard.tsx',
     ]) {
-      const text = readFileSync(new URL(source, import.meta.url), 'utf8');
+      const text = readSource(new URL(source, import.meta.url));
       const solid = text
         .split('\n')
         .filter((line) => line.includes('bg-danger-solid') && line.includes('text-white'));
@@ -453,7 +455,7 @@ describe('danger fill button classes', () => {
  * text must use `--sl-danger-ink` (already the AA ink), not the plain danger token.
  */
 describe('destructive action ink (model centre)', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -466,19 +468,16 @@ describe('destructive action ink (model centre)', () => {
   });
 
   it('paints the channel-row delete and the drawer delete with text-danger-ink', () => {
-    const providers = readFileSync(
+    const providers = readSource(
       new URL('./shell/model-center/ProvidersSection.tsx', import.meta.url),
-      'utf8',
     );
     expect(providers).toContain('font-label-md text-label-md text-danger-ink');
-    const drawer = readFileSync(
+    const drawer = readSource(
       new URL('./shell/model-center/ModelDrawer.tsx', import.meta.url),
-      'utf8',
     );
     expect(drawer).toContain('font-label-md text-label-md text-danger-ink');
-    const library = readFileSync(
+    const library = readSource(
       new URL('./shell/model-center/ModelLibrary.tsx', import.meta.url),
-      'utf8',
     );
     expect(library).toContain('hover:text-danger-ink');
   });
@@ -492,7 +491,7 @@ describe('destructive action ink (model centre)', () => {
 const MIN_CARD_RATIO = 4.5;
 
 describe('direction A card contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -549,7 +548,7 @@ describe('direction A card contrast', () => {
  * it never relies on card-wide opacity.
  */
 describe('running path tokens', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -594,7 +593,7 @@ describe('running path tokens', () => {
 });
 
 describe('direction A hardening', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it('disables the running halo animation under prefers-reduced-motion', () => {
     const start = css.indexOf('@media (prefers-reduced-motion: reduce)');
@@ -615,9 +614,8 @@ describe('direction A hardening', () => {
   });
 
   it('paints the waiting step subtitle with the accessible warning ink token', () => {
-    const step = readFileSync(
+    const step = readSource(
       new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url),
-      'utf8',
     );
     expect(step).toContain('text-warning-ink font-medium');
   });
@@ -629,7 +627,7 @@ describe('direction A hardening', () => {
  * card). Both are 11-12px labels, so both pairings must clear 4.8:1 in light and dark.
  */
 describe('skill unavailable danger contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -655,9 +653,9 @@ describe('skill unavailable danger contrast', () => {
  * `card-artifact` too.
  */
 describe('step model section contrast', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
-  const section = readFileSync(new URL('./shell/model-badge/StepModelSection.tsx', import.meta.url), 'utf8');
-  const card = readFileSync(new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
+  const section = readSource(new URL('./shell/model-badge/StepModelSection.tsx', import.meta.url));
+  const card = readSource(new URL('../../../packages/ui-canvas/src/StepCard.tsx', import.meta.url));
 
   it.each([
     ['light', ':root'],
@@ -762,7 +760,7 @@ describe('step model section contrast', () => {
  * only clears the threshold on white would still fail here.
  */
 describe('JSON and Markdown rendering tokens', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
   const issue67Tokens = [
     '--sl-json-key',
     '--sl-json-string',
@@ -909,7 +907,7 @@ describe('JSON and Markdown rendering tokens', () => {
  * white label sits on must clear AA in light and dark alike.
  */
 describe('scrim and solid status fills', () => {
-  const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8');
+  const css = readSource(new URL('./theme.css', import.meta.url));
 
   it('defines the scrim as a deep ink in both themes', () => {
     expect(token(tokenBlock(css, ':root'), '--sl-scrim')).toBe('#131b2e');

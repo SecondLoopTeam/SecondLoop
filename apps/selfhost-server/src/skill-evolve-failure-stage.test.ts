@@ -1,4 +1,3 @@
-import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   ArtifactNode,
@@ -158,49 +157,6 @@ function graphWith(pkg: SkillVariantPackage): GraphIR {
   };
 }
 
-const EXTRA_DDL = [
-  `CREATE TABLE "runs" (
-    "id" text PRIMARY KEY NOT NULL,
-    "workspace_id" text NOT NULL,
-    "graph_id" text NOT NULL,
-    "graph_version" integer NOT NULL,
-    "graph_snapshot" jsonb NOT NULL,
-    "blackboard_snapshot" jsonb NOT NULL,
-    "start_node_ids" jsonb,
-    "base_run_id" text,
-    "trial_scope" jsonb,
-    "retry_item_keys" jsonb,
-    "frozen_lists" jsonb,
-    "model_snapshot" jsonb,
-    "mcp_snapshot" jsonb,
-    "status" text NOT NULL,
-    "favorite" boolean DEFAULT false NOT NULL,
-    "locked_at" timestamp with time zone,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
-    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
-  )`,
-  `CREATE TABLE "artifacts" (
-    "id" text PRIMARY KEY NOT NULL,
-    "workspace_id" text NOT NULL,
-    "run_id" text NOT NULL,
-    "node_id" text NOT NULL,
-    "attempt" integer NOT NULL,
-    "input_hash" text NOT NULL,
-    "type" text NOT NULL,
-    "summary" text NOT NULL,
-    "storage_uri" text NOT NULL,
-    "size_bytes" bigint NOT NULL,
-    "manifest_uri" text,
-    "preview_meta" jsonb,
-    "origin" text DEFAULT 'run' NOT NULL,
-    "item_key" text DEFAULT '' NOT NULL,
-    "items" jsonb,
-    "partial" boolean DEFAULT false NOT NULL,
-    "invalidated" boolean DEFAULT false NOT NULL,
-    "created_at" timestamp with time zone DEFAULT now() NOT NULL
-  )`,
-];
-
 function candidateReply(overrides: {
   summary?: string;
   skillMarkdown?: string;
@@ -299,9 +255,6 @@ async function withFailureStageEvidence(
   options: { selfTestRunner?: SkillSelfTestRunner } = {},
 ): Promise<void> {
   await withDb(async (db) => {
-    for (const statement of EXTRA_DDL) {
-      await db.execute(sql.raw(statement));
-    }
     const workbench = createWorkbenchStore(db);
     const graph = graphWith(previousPackage());
     const blackboard = { version: 1, contentHash: 'h', entries: {}, assetUris: {} };
