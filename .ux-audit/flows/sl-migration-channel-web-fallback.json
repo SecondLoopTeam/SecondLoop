@@ -1,0 +1,21 @@
+{
+  "targetType": "web",
+  "name": "sl-migration-channel-web-fallback",
+  "description": "Issue #206 纯 Web 退化守卫：无 window.secondloopDesktop 时仍能打开工作流菜单，但绝不出现「从外部助手迁移」入口，顶栏也绝不出现迁移通道胶囊；打开菜单与工作台后 console 零错误。前置：存在名为「示例工作流」的工作流，通过 vars 传入 baseUrl 与 graphId。注意：ux-audit Expectation 无否定式断言，入口与胶囊的缺席由本剧本截图 + ux_probe console 留证，并在验收报告中结合 DOM 读取确认。",
+  "url": "{{baseUrl}}/?graph={{graphId}}",
+  "viewport": "desktop",
+  "colorScheme": "light",
+  "steps": [
+    { "name": "viewport-1440", "action": "viewport", "viewport": { "width": 1440, "height": 900 } },
+    { "name": "open-graph", "action": "goto", "url": "{{baseUrl}}/?graph={{graphId}}" },
+    { "name": "settle", "action": "wait", "ms": 2400 },
+    { "name": "workbench-ready", "action": "assert", "expect": { "text": "运行" } },
+    { "name": "shell-menu-trigger", "action": "assert", "expect": { "visible": "header button:has-text(\"示例工作流\")" } },
+    { "name": "open-workflow-menu", "action": "click", "target": "header button:has-text(\"示例工作流\")" },
+    { "name": "menu-settle", "action": "wait", "ms": 500 },
+    { "name": "import-entry-present", "action": "assert", "expect": { "text": "导入工作流…" } },
+    { "name": "export-entry-present", "action": "assert", "expect": { "text": "导出当前工作流" } },
+    { "name": "shot-menu-without-migration", "action": "wait", "ms": 200, "screenshot": "viewport" },
+    { "name": "probe-console", "action": "assert", "probe": ["console"] }
+  ]
+}

@@ -59,6 +59,8 @@ export interface WorkflowMenuProps {
   onExport?(): void;
   /** Open the local-file import wizard; absent hides the entry. */
   onImport?(): void;
+  /** Open the desktop 「从外部助手迁移」 drawer; absent hides the entry (plain Web). */
+  onMigrate?(): void;
   onClose(): void;
 }
 
@@ -199,6 +201,22 @@ export function WorkflowMenu(props: WorkflowMenuProps) {
             >
               <Icon name="upload_file" size={14} className="text-text-secondary" />
               <span>导入工作流…</span>
+            </button>
+          )}
+          {props.onMigrate === undefined ? null : (
+            <button
+              type="button"
+              data-migration-entry="true"
+              onClick={props.onMigrate}
+              className="flex w-full items-start gap-space-sm rounded-lg px-space-sm py-space-sm text-left transition-colors hover:bg-surface-sunken"
+            >
+              <Icon name="arrow_upward" size={14} className="mt-0.5 text-text-secondary" />
+              <div className="flex min-w-0 flex-col">
+                <span className="font-label-md text-label-md text-text-primary">从外部助手迁移…</span>
+                <span className="font-label-sm text-label-sm text-text-muted">
+                  让 AI 助手直接把旧流程搬进来
+                </span>
+              </div>
             </button>
           )}
           {props.onExport === undefined ? null : (

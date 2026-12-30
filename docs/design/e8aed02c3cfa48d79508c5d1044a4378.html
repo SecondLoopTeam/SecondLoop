@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>SecondLoop — AI 工作流工作台</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "tertiary-fixed": "#ffdcc3",
+            "outline-variant": "#c3c6d7",
+            "surface-container-lowest": "#ffffff",
+            "on-primary-fixed-variant": "#003ea8",
+            "on-primary": "#ffffff",
+            "surface-container-low": "#f2f3ff",
+            "surface-variant": "#dae2fd",
+            "on-error": "#ffffff",
+            "secondary-fixed": "#7ffc97",
+            "tertiary-fixed-dim": "#ffb77d",
+            "surface-container-high": "#e2e7ff",
+            "on-primary-fixed": "#00174b",
+            "inverse-primary": "#b4c5ff",
+            "surface-container-highest": "#dae2fd",
+            "on-surface-variant": "#434655",
+            "surface-bright": "#faf8ff",
+            "on-secondary-fixed": "#002109",
+            "on-tertiary-fixed": "#2f1500",
+            "inverse-surface": "#283044",
+            "outline": "#737686",
+            "on-secondary-fixed-variant": "#005320",
+            "on-primary-container": "#eeefff",
+            "on-tertiary-container": "#ffede1",
+            "surface-tint": "#0053db",
+            "primary-fixed": "#dbe1ff",
+            "surface": "#faf8ff",
+            "secondary": "#006e2d",
+            "inverse-on-surface": "#eef0ff",
+            "on-tertiary-fixed-variant": "#6e3900",
+            "surface-dim": "#d2d9f4",
+            "tertiary": "#824500",
+            "background": "#faf8ff",
+            "on-background": "#131b2e",
+            "on-secondary": "#ffffff",
+            "on-secondary-container": "#007230",
+            "on-tertiary": "#ffffff",
+            "error": "#ba1a1a",
+            "surface-container": "#eaedff",
+            "on-surface": "#131b2e",
+            "primary-fixed-dim": "#b4c5ff",
+            "tertiary-container": "#a65900",
+            "secondary-container": "#7cf994",
+            "primary-container": "#2563eb",
+            "error-container": "#ffdad6",
+            "primary": "#004ac6",
+            "on-error-container": "#93000a",
+            "secondary-fixed-dim": "#62df7d"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem",
+            "gutter": "0.75rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-sm": ["Inter"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "title-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "headline-md": ["18px", { "lineHeight": "26px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "letterSpacing": "0em", "fontWeight": "400" }],
+            "title-md": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.005em", "fontWeight": "600" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-sm": ["15px", { "lineHeight": "22px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #0b0f17;
+      color: #f1f5f9;
+      overflow: hidden;
+    }
+    .canvas-dot-grid {
+      background-color: #0b0f17;
+      background-image: radial-gradient(#1e293b 1.25px, transparent 1.25px);
+      background-size: 16px 16px;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      vertical-align: middle;
+    }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    .breathing-dot {
+      animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 5px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #263147;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col select-none antialiased">
+<!-- 顶部单行栏 (48px) -->
+<header class="h-12 w-full bg-[#111827] border-b border-[#263147] px-4 flex items-center justify-between z-40 shrink-0">
+<!-- 左侧：macOS 交通灯留白区 + Brand + 工作流下拉 + 运行历史 -->
+<div class="flex items-center gap-3">
+<!-- macOS 交通灯留白区 -->
+<div class="flex items-center gap-2 pr-2">
+<span class="w-3 h-3 rounded-full bg-[#ef4444]/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#f59e0b]/80 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-[#22c55e]/80 inline-block"></span>
+</div>
+<!-- SecondLoop 图标与名称 -->
+<div class="flex items-center gap-2 pr-2">
+<div class="w-6 h-6 rounded-lg bg-[#2563eb] flex items-center justify-center text-white">
+<span class="material-symbols-outlined text-[16px]">all_inclusive</span>
+</div>
+<span class="font-headline-sm text-headline-sm font-semibold text-[#f1f5f9] tracking-tight">SecondLoop</span>
+</div>
+<div class="h-4 w-[1px] bg-[#263147]"></div>
+<!-- 工作流下拉菜单 -->
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] hover:border-[#3b4c6b] flex items-center gap-1.5 text-[#f1f5f9] font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">account_tree</span>
+<span>小红书图文自动发布</span>
+<span class="text-[#8a97a8] text-[11px] ml-0.5">▾</span>
+</button>
+<!-- 运行历史 -->
+<button class="h-7 px-2.5 rounded-lg hover:bg-[#1e293b] flex items-center gap-1 text-[#aebccd] hover:text-[#f1f5f9] font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-[15px]">history</span>
+<span>运行历史</span>
+<span class="text-[#8a97a8] text-[11px]">▾</span>
+</button>
+</div>
+<!-- 右侧：告警摘要、停止/运行、交付物、绿色呼吸点状态胶囊、桌面端、太阳图标、设置 -->
+<div class="flex items-center gap-2">
+<!-- 告警错误摘要徽标 -->
+<button class="h-7 px-2 rounded-lg bg-[#2a1f10] border border-[#f59e0b]/25 flex items-center gap-1.5 text-[#fbbf24] font-mono-sm text-mono-sm">
+<span class="w-1.5 h-1.5 rounded-full bg-[#f59e0b]"></span>
+<span>1 项待处理</span>
+</button>
+<!-- 停止 / 运行按钮组 -->
+<div class="flex items-center bg-[#0f172a] border border-[#263147] rounded-lg p-0.5">
+<button class="h-6 px-2 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center gap-1 font-label-md text-label-md transition-colors" title="停止">
+<span class="material-symbols-outlined text-[15px]">stop</span>
+</button>
+<button class="h-6 px-2.5 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white flex items-center gap-1 font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
+<span>运行</span>
+</button>
+</div>
+<!-- 交付物图标按钮 -->
+<button class="h-7 w-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center transition-colors" title="交付物">
+<span class="material-symbols-outlined text-[17px]">download</span>
+</button>
+<!-- 绿色呼吸点状态胶囊 -->
+<div class="h-7 px-2.5 rounded-full bg-[#0d261a] border border-[#22c55e]/25 flex items-center gap-1.5">
+<span class="w-2 h-2 rounded-full bg-[#22c55e] breathing-dot"></span>
+<span class="font-label-sm text-label-sm text-[#4ade80]">迁移通道已开启</span>
+</div>
+<!-- 桌面端按钮 -->
+<button class="h-7 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] text-[#aebccd] hover:text-[#f1f5f9] flex items-center gap-1.5 font-label-md text-label-md transition-colors">
+<span class="material-symbols-outlined text-[15px]">desktop_windows</span>
+<span>桌面端</span>
+</button>
+<!-- 太阳图标（暗色模式切换） -->
+<button class="h-7 w-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center transition-colors" title="切换主题">
+<span class="material-symbols-outlined text-[17px]">light_mode</span>
+</button>
+<!-- 设置图标 -->
+<button class="h-7 w-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center transition-colors" title="设置">
+<span class="material-symbols-outlined text-[17px]">settings</span>
+</button>
+</div>
+</header>
+<!-- 主工作区容器 -->
+<div class="relative flex-1 w-full overflow-hidden flex">
+<!-- 左侧背景画布（深色点阵 #0b0f17 + 工作流节点） -->
+<main class="flex-1 h-full canvas-dot-grid relative overflow-hidden">
+<!-- 模拟节点连线 SVG -->
+<svg class="absolute inset-0 w-full h-full pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+<path d="M 330 220 C 390 220, 390 220, 450 220" fill="none" stroke="#334155" stroke-width="2"></path>
+</svg>
+<!-- 节点 1：已完成 -->
+<div class="absolute left-[70px] top-[150px] w-[260px] bg-[#111827] border border-[#263147] rounded-xl overflow-hidden">
+<div class="h-8 px-3 bg-[#1e293b]/70 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">edit_note</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">1. 热点选题与文案</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#0d261a] text-[#4ade80] font-mono-sm text-mono-sm">已完成</span>
+</div>
+<div class="p-3 space-y-2">
+<div class="flex justify-between font-mono-sm text-mono-sm text-[#8a97a8]">
+<span>MODEL</span>
+<span class="text-[#aebccd]">gpt-4o-mini</span>
+</div>
+<div class="flex justify-between font-mono-sm text-mono-sm text-[#8a97a8]">
+<span>LATENCY</span>
+<span class="text-[#aebccd]">1.24s</span>
+</div>
+</div>
+</div>
+<!-- 节点 2：试跑中 -->
+<div class="absolute left-[450px] top-[150px] w-[260px] bg-[#111827] border border-[#2563eb] rounded-xl overflow-hidden shadow-[0_0_0_2px_rgba(37,99,235,0.2)]">
+<div class="h-8 px-3 bg-[#172554]/60 border-b border-[#263147] flex items-center justify-between">
+<div class="flex items-center gap-2">
+<span class="material-symbols-outlined text-[15px] text-[#93c5fd]">image</span>
+<span class="font-title-md text-title-md text-[#f1f5f9]">2. AI 配图与排版</span>
+</div>
+<span class="px-1.5 py-0.5 rounded-lg bg-[#172554] text-[#93c5fd] font-mono-sm text-mono-sm">试跑中</span>
+</div>
+<div class="p-3 space-y-2">
+<div class="flex justify-between font-mono-sm text-mono-sm text-[#8a97a8]">
+<span>OUT</span>
+<span class="text-[#aebccd]">3:4 封面图 × 4</span>
+</div>
+<div class="flex justify-between font-mono-sm text-mono-sm text-[#8a97a8]">
+<span>PROGRESS</span>
+<span class="text-[#93c5fd]">65%</span>
+</div>
+</div>
+</div>
+<!-- 节点 3：等待人工处理 -->
+<!-- 画布背后遮罩 #020617 55% 透明度 -->
+<div class="absolute inset-0 bg-[#020617]/55 z-10 pointer-events-none"></div>
+</main>
+<!-- 右侧 460px 全高滑出抽屉 -->
+<aside class="w-[460px] h-full bg-[#111827] border-l border-[#263147] flex flex-col z-20 shrink-0">
+<!-- 抽屉固定顶栏 (56px) -->
+<div class="h-14 px-5 border-b border-[#263147] flex items-center justify-between shrink-0">
+<h2 class="text-[15px] font-semibold text-[#f1f5f9]">从外部助手迁移</h2>
+<button class="w-7 h-7 rounded-lg hover:bg-[#1e293b] text-[#aebccd] hover:text-[#f1f5f9] flex items-center justify-center transition-colors text-lg leading-none" title="关闭">
+          ×
+        </button>
+</div>
+<!-- 可滚动正文 -->
+<div class="flex-1 overflow-y-auto custom-scrollbar p-5 space-y-5">
+<!-- 紧凑状态条 -->
+<div class="flex items-center justify-between gap-2">
+<div class="px-2.5 py-1 rounded-full bg-[#0d261a] border border-[#22c55e]/20 flex items-center gap-1.5">
+<span class="w-1.5 h-1.5 rounded-full bg-[#22c55e] breathing-dot"></span>
+<span class="font-label-sm text-label-sm text-[#4ade80]">通道已开启 · 重启自动关闭</span>
+</div>
+<div class="px-2.5 py-1 rounded-lg bg-[#1e293b] border border-[#263147] font-label-sm text-label-sm text-[#aebccd] truncate max-w-[210px]">
+            当前工作流：小红书图文自动发布
+          </div>
+</div>
+<!-- 主引导区（紧凑已复制态） -->
+<div class="p-3.5 rounded-xl bg-[#0f172a] border border-[#263147] space-y-3">
+<p class="font-body-md text-body-md text-[#aebccd]">
+            将迁移指导粘贴给外部 AI 助手，即可把现有脚本与提示词自动导入当前工作台。
+          </p>
+<div class="flex items-center justify-between gap-2">
+<button class="h-8 px-3 rounded-lg bg-[#1e293b] border border-[#263147] hover:border-[#3b4c6b] text-[#f1f5f9] font-label-md text-label-md flex items-center gap-1.5 transition-colors" id="btn-copied-guide">
+<span class="material-symbols-outlined text-[15px] text-[#4ade80]">check_circle</span>
+<span>已复制导入指导</span>
+</button>
+<button class="min-h-[28px] py-1 px-1.5 font-label-md text-label-md text-[#93c5fd] hover:text-[#bfdbfe] flex items-center gap-1 transition-colors" id="toggle-preview-btn"><span id="toggle-preview-arrow">▸</span><span>预览导入指导内容</span></button>
+</div>
+<!-- 默认收起的折叠内容 -->
+<div class="hidden pt-2 border-t border-[#263147]" id="preview-guide-content">
+<pre class="p-2.5 rounded-lg bg-[#111827] border border-[#263147] font-mono-sm text-mono-sm text-[#8a97a8] whitespace-pre-wrap leading-relaxed">请将当前工作流拆解为标准步骤 JSON，并通过本地迁移通道 http://127.0.0.1:43110/import 提交至 SecondLoop。</pre>
+</div>
+</div>
+<!-- 实时迁移动态区 -->
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<h3 class="font-title-md text-title-md text-[#f1f5f9]">实时迁移动态</h3>
+<span class="font-label-sm text-label-sm text-[#4ade80] flex items-center gap-1">
+<span class="w-1.5 h-1.5 rounded-full bg-[#22c55e]"></span>
+              外部助手已连接
+            </span>
+</div>
+<!-- 3 条动作流 -->
+<div class="space-y-2.5 pl-1"><div class="flex items-center justify-between gap-2.5"><div class="flex items-center gap-2.5 min-w-0"><span class="material-symbols-outlined text-[16px] text-[#22c55e] shrink-0" style="font-variation-settings: 'FILL' 1;">check_circle</span><span class="font-body-md text-body-md text-[#f1f5f9] truncate">已创建工作流《小红书图文自动发布》</span></div><span class="font-mono-sm text-mono-sm tabular-nums text-[#8a97a8] shrink-0">14:22</span></div><div class="flex items-center justify-between gap-2.5"><div class="flex items-center gap-2.5 min-w-0"><span class="w-4 h-4 rounded-full border-2 border-[#2563eb] border-t-transparent animate-spin inline-block shrink-0"></span><span class="font-body-md text-body-md text-[#f1f5f9] truncate">正在自动试跑第 2/3 步…</span></div><span class="font-mono-sm text-mono-sm tabular-nums text-[#8a97a8] shrink-0">14:23</span></div><div class="flex items-center justify-between gap-2.5"><div class="flex items-center gap-2.5 min-w-0"><span class="w-4 h-4 flex items-center justify-center shrink-0"><span class="w-2 h-2 rounded-full bg-[#f59e0b]"></span></span><span class="font-body-md text-body-md text-[#f1f5f9] truncate">等待你在页面完成网站登录</span></div><span class="font-mono-sm text-mono-sm tabular-nums text-[#8a97a8] shrink-0">14:23</span></div></div>
+<!-- 轻卡片 -->
+<button class="w-full min-h-[40px] p-3 rounded-xl bg-[#1e293b] border border-[#263147] hover:border-[#3b4c6b] flex items-center justify-between transition-colors text-left" type="button"><div class="flex items-center gap-2"><span class="material-symbols-outlined text-[16px] text-[#aebccd]">workflow</span><span class="font-body-md text-body-md text-[#f1f5f9]">小红书图文自动发布（3 个步骤）</span></div><span class="font-label-md text-label-md text-[#93c5fd] hover:underline shrink-0 py-1 px-1.5">前往画布 →</span></button>
+</div>
+<!-- 待补齐密钥区 -->
+<div class="space-y-3">
+<div class="flex items-center justify-between">
+<h3 class="font-title-md text-title-md text-[#f1f5f9]">待补齐密钥</h3>
+<span class="px-2 py-0.5 rounded-lg bg-[#2a1f10] border border-[#f59e0b]/25 font-label-sm text-label-sm text-[#fbbf24]">
+              1 项待填
+            </span>
+</div>
+<div class="p-3.5 rounded-xl bg-[#0f172a] border border-[#263147] space-y-3.5">
+<!-- 第 1 行：XHS_API_TOKEN -->
+<div class="space-y-1.5">
+<div class="flex items-center justify-between gap-2"><span class="font-mono-md text-mono-md text-[#f1f5f9] min-w-0 truncate">XHS_API_TOKEN</span><span class="font-body-sm text-body-sm text-[#aebccd] min-w-0 truncate">用于调用小红书素材上传接口</span></div>
+<div class="flex items-center gap-2">
+<input class="flex-1 h-8 px-2.5 rounded-lg bg-[#1e293b] border border-[#263147] focus:border-[#2563eb] focus:ring-0 text-[#f1f5f9] font-mono-sm text-mono-sm outline-none" id="xhs-token-input" placeholder="粘贴或输入密钥" type="password" value=""/>
+<button class="h-8 px-2.5 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-md text-label-md whitespace-nowrap transition-colors" id="paste-token-btn">从剪贴板安全粘贴</button>
+</div>
+</div>
+<div class="h-[1px] bg-[#263147]"></div>
+<!-- 第 2 行：OPENAI_API_KEY -->
+<div class="flex items-center justify-between">
+<div class="space-y-0.5 min-w-0"><div class="font-mono-md text-mono-md text-[#f1f5f9] min-w-0 truncate">OPENAI_API_KEY</div><div class="font-body-sm text-body-sm text-[#aebccd] min-w-0 truncate">用于文案润色步骤</div></div>
+<span class="px-2 py-0.5 rounded-lg bg-[#0d261a] text-[#4ade80] font-label-sm text-label-sm">
+                ✓ 已就绪
+              </span>
+</div>
+</div>
+<!-- 底部安心提示 -->
+<p class="font-body-sm text-body-sm text-[#8a97a8] flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[14px]">lock</span>
+<span>密钥直接加密存入本机，不经过外部助手</span>
+</p>
+</div>
+</div>
+<!-- 固定吸底栏 (56px) -->
+<div class="h-14 px-5 bg-[#111827] border-t border-[#263147] flex items-center justify-between shrink-0">
+<button class="h-8 px-3 rounded-lg bg-[#1e293b] border border-[#263147] hover:border-[#3b4c6b] text-[#f1f5f9] font-label-md text-label-md transition-colors">关闭通道</button>
+<button class="h-8 px-4 rounded-lg bg-[#2563eb] hover:bg-[#1d4ed8] text-white font-label-md text-label-md transition-colors" id="footer-copy-btn">
+          复制导入指导
+        </button>
+</div>
+</aside>
+</div>
+<script>
+    const toggleBtn = document.getElementById('toggle-preview-btn');
+    const toggleArrow = document.getElementById('toggle-preview-arrow');
+    const previewContent = document.getElementById('preview-guide-content');
+
+    toggleBtn.addEventListener('click', () => {
+      const isHidden = previewContent.classList.contains('hidden');
+      if (isHidden) {
+        previewContent.classList.remove('hidden');
+        toggleArrow.textContent = '▾';
+      } else {
+        previewContent.classList.add('hidden');
+        toggleArrow.textContent = '▸';
+      }
+    });
+
+    const pasteBtn = document.getElementById('paste-token-btn');
+    const tokenInput = document.getElementById('xhs-token-input');
+    pasteBtn.addEventListener('click', () => {
+      tokenInput.value = 'xhs_live_9f8a7b6c5d4e3f2a1b0c';
+      pasteBtn.textContent = '已安全填入';
+    });
+  </script>
+</body></html>

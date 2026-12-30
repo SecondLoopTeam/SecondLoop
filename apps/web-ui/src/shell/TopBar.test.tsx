@@ -1,6 +1,8 @@
-import React from 'react';
+// @vitest-environment happy-dom
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TopBar } from './TopBar.js';
 import type { TopBarProps } from './TopBar.js';
 
@@ -114,5 +116,88 @@ describe('TopBar narrow-viewport avoidance (Issue #136)', () => {
     expect(html).toMatch(/class="hidden min-\[1440px\]:inline">交付物 \(/u);
     expect(html).toContain('aria-label="交付物清单，共 4 个"');
     expect(html).toContain('第 2 次');
+  });
+});
+
+describe('TopBar migration channel pill (Issue #206)', () => {
+  const roots: Array<ReturnType<typeof createRoot>> = [];
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => root.unmount());
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('renders the light-green h-7 breathing pill between deliverables and desktop controls in desktop migration', () => {
+    const html = renderToStaticMarkup(
+      <TopBar
+        {...props({
+          deliverableCount: 2,
+          showDesktopButton: true,
+          desktopMigrationAvailable: true,
+          migrationChannelActive: true,
+          migrationDrawerOpen: false,
+        })}
+      />,
+    );
+    const parsed = new DOMParser().parseFromString(html, 'text/html');
+    const pill = parsed.querySelector<HTMLElement>('[data-topbar-migration-pill="true"]');
+    expect(pill).not.toBeNull();
+    expect(pill?.textContent).toContain('迁移通道已开启');
+    expect(pill?.getAttribute('title')).toBe(
+      '点击查看导入指导或关闭通道，重启软件自动关闭',
+    );
+    expect(pill?.classList.contains('h-7')).toBe(true);
+    expect(pill?.classList.contains('rounded-full')).toBe(true);
+    expect(pill?.classList.contains('bg-success-soft')).toBe(true);
+    expect(pill?.classList.contains('text-success-ink')).toBe(true);
+    const dot = pill?.querySelector<HTMLElement>('.animate-pulse-dot');
+    expect(dot).not.toBeNull();
+    const deliverablesIndex = html.indexOf('aria-label="交付物清单，共 2 个"');
+    const pillIndex = html.indexOf('data-topbar-migration-pill="true"');
+    const desktopIndex = html.indexOf('data-topbar-desktop="true"');
+    expect(deliverablesIndex).toBeGreaterThanOrEqual(0);
+    expect(pillIndex).toBeGreaterThan(deliverablesIndex);
+    expect(desktopIndex).toBeGreaterThan(pillIndex);
+  });
+
+  it('hides the pill for plain web, inactive channel or an already-open migration drawer', () => {
+    const cases: Array<Partial<TopBarProps>> = [
+      { desktopMigrationAvailable: false, migrationChannelActive: true, migrationDrawerOpen: false },
+      { desktopMigrationAvailable: true, migrationChannelActive: false, migrationDrawerOpen: false },
+      { desktopMigrationAvailable: true, migrationChannelActive: true, migrationDrawerOpen: true },
+    ];
+    for (const over of cases) {
+      const html = renderToStaticMarkup(<TopBar {...props(over)} />);
+      expect(html).not.toContain('data-topbar-migration-pill');
+      expect(html).not.toContain('迁移通道已开启');
+    }
+  });
+
+  it('clicking the pill re-opens the migration drawer', async () => {
+    const onOpenMigrationDrawer = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <TopBar
+          {...props({
+            desktopMigrationAvailable: true,
+            migrationChannelActive: true,
+            migrationDrawerOpen: false,
+            onOpenMigrationDrawer,
+          })}
+        />,
+      );
+    });
+    const pill = container.querySelector<HTMLButtonElement>('[data-topbar-migration-pill="true"]');
+    expect(pill).not.toBeNull();
+    await act(async () => {
+      pill?.click();
+    });
+    expect(onOpenMigrationDrawer).toHaveBeenCalledTimes(1);
   });
 });
